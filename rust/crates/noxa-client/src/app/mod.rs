@@ -1553,6 +1553,9 @@ impl App {
             };
             let src = mgr.identity_path_for(&id_name)?;
             ensure_distinct_export_path(dest, &src)?;
+            for managed in mgr.managed_identity_paths() {
+                ensure_distinct_export_path(dest, &managed)?;
+            }
             let loaded = load_identity_at_strict(&src, mgr.protector())?;
             (src, loaded)
         };

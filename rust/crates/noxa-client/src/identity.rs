@@ -715,39 +715,81 @@ pub fn open_identity_backup(blob: &[u8], passphrase: &str) -> Result<Identity, S
     decode_identity(&plain, protector.as_ref())
 }
 
-fn canonicalize_path_or_parent(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
-    if let Ok(canon) = fs::canonicalize(path) {
-        let parent = canon.parent()?.to_path_buf();
-        let name = canon.file_name()?.to_os_string();
-        return Some((parent, name));
+fn resolve_export_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("export path must not be empty".to_owned());
     }
-    let name = path.file_name()?.to_os_string();
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p).ok()?,
-        _ => fs::canonicalize(".").ok()?,
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current directory: {e}"))?
+            .join(path)
     };
-    Some((parent, name))
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+    let cleaned = clean_path(&abs);
+    if cleaned.file_name().is_none() {
+        return Err("export path must name a file".to_owned());
+    }
+    let mut prefix = cleaned.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut resolved_base = None;
+    loop {
+        if let Ok(canon) = fs::canonicalize(prefix) {
+            resolved_base = Some(canon);
+            break;
+        }
+        let Some(name) = prefix.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match prefix.parent() {
+            Some(parent) if parent != prefix && !parent.as_os_str().is_empty() => {
+                prefix = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut resolved =
+        resolved_base.ok_or_else(|| format!("cannot resolve export path: {}", path.display()))?;
+    for comp in tail.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Ok(resolved)
 }
 
-/// Rejects export destinations that resolve to the active source identity file.
+fn same_resolved_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Rejects export destinations that resolve to a protected identity file,
+/// contain parent-directory (`..`) traversal, or cannot be resolved cleanly.
 pub fn ensure_distinct_export_path(dest: &Path, src: &Path) -> Result<(), String> {
     if dest == src {
-        return Err("refusing to overwrite active identity file with export backup".to_owned());
+        return Err("refusing to overwrite managed identity file with export backup".to_owned());
     }
-    if let (Some((dest_parent, dest_name)), Some((src_parent, src_name))) = (
-        canonicalize_path_or_parent(dest),
-        canonicalize_path_or_parent(src),
-    ) && dest_parent == src_parent
+    let resolved_dest = resolve_export_path(dest)?;
+    let resolved_src = resolve_export_path(src)?;
+    if same_resolved_path(&resolved_dest, &resolved_src) {
+        return Err("refusing to overwrite managed identity file with export backup".to_owned());
+    }
+    if dest
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        #[cfg(windows)]
-        let same_name = dest_name
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&src_name.to_string_lossy());
-        #[cfg(not(windows))]
-        let same_name = dest_name == src_name;
-        if same_name {
-            return Err("refusing to overwrite active identity file with export backup".to_owned());
-        }
+        return Err(
+            "refusing export destination containing parent directory traversal (..)".to_owned(),
+        );
     }
     Ok(())
 }
@@ -998,6 +1040,23 @@ impl IdentityManager {
     /// Returns the file path for identity `id` after validating its identifier.
     pub fn identity_path_for(&self, id: &str) -> Result<PathBuf, String> {
         self.path_for(id)
+    }
+
+    /// Returns all managed identity file paths (the active identity, every
+    /// stored identity under `identities/`, and any legacy `identity.json`).
+    #[must_use]
+    pub fn managed_identity_paths(&self) -> Vec<PathBuf> {
+        let dir = self.identities_dir();
+        let mut paths = Vec::new();
+        paths.push(self.resolve_active().1);
+        for id in identity_ids(&dir) {
+            paths.push(dir.join(format!("{id}.json")));
+        }
+        let legacy = self.root_dir.join("identity.json");
+        if legacy.exists() {
+            paths.push(legacy);
+        }
+        paths
     }
 
     /// Loads or creates the currently active identity and returns `(identity, path)`.
@@ -1671,6 +1730,45 @@ mod tests {
             "plaintext identity file must not be written when strict protection fails"
         );
         assert_eq!(id.protection, PROTECTION_DPAPI);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_distinct_export_path_rejects_nonexistent_parent_traversal_without_creating_dirs() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let root = std::env::temp_dir().join(format!("noxa-id-export-guard-{}", hex::encode(rnd)));
+        let identities_dir = root.join("identities");
+        fs::create_dir_all(&identities_dir).unwrap();
+        let default_json = identities_dir.join("default.json");
+        let original_bytes = b"{\"name\":\"orig\"}";
+        fs::write(&default_json, original_bytes).unwrap();
+
+        let new_dir = identities_dir.join("new");
+        let traversal_dest = new_dir.join("..").join("default.json");
+        let err = ensure_distinct_export_path(&traversal_dest, &default_json)
+            .expect_err("must reject /identities/new/../default.json traversal");
+        assert!(
+            err.contains("refusing"),
+            "expected refusal error, got: {err}"
+        );
+        assert!(
+            !new_dir.exists(),
+            "non-existent intermediate directory must NOT be created"
+        );
+        assert_eq!(
+            fs::read(&default_json).unwrap(),
+            original_bytes,
+            "default.json must remain untouched"
+        );
+
+        // Distinct non-existent subdirectory path without `..` is allowed.
+        let safe_dest = root.join("backups").join("my-backup.noxaid");
+        assert!(ensure_distinct_export_path(&safe_dest, &default_json).is_ok());
+
+        // Empty destination path fails closed.
+        assert!(ensure_distinct_export_path(Path::new(""), &default_json).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

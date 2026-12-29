@@ -28,18 +28,19 @@ use noxa_cmd_client::audio_cues::{
 };
 use noxa_cmd_client::bridge::{
     BRIDGE_EVENT_CHANNEL_CAPACITY, BridgeAsyncOutcome, BridgeConfig, BridgeEvent, BridgeEventSink,
-    ClientUiBridge,
+    ClientUiBridge, LocalRatchetBridgeEvent,
 };
 use noxa_cmd_client::cli::{
     CliCommand, ClientDiagnostics, ClientLaunchConfig, parse_cli_args, parse_protocol_url,
 };
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{
-    DesktopWindowHost, HeadlessWindowHost, UpdateSupervisorPlan, dispatch_cli, run_client_app,
-    run_client_app_with_env, run_update_supervisor_with,
+    DesktopWindowHost, HeadlessRunSummary, HeadlessWindowHost, UpdateSupervisorPlan, dispatch_cli,
+    prepare_client_session, run_client_app, run_client_app_with_env, run_update_supervisor_with,
 };
 use noxa_cmd_client::native_window::{
-    DEFAULT_WINDOW_SIZE, EframeWindowHost, MIN_WINDOW_SIZE, build_native_options,
+    DEFAULT_WINDOW_SIZE, EframeWindowHost, MIN_WINDOW_SIZE, NoxaEframeApp, build_native_options,
+    build_native_options_with_tray,
 };
 use noxa_config::Config;
 use noxa_server::{
@@ -1938,7 +1939,11 @@ async fn native_eframe_host_config_single_instance_flag_and_tracing_log() {
     assert_eq!(opts.viewport.visible, None);
 
     let hidden_opts = build_native_options(noxa_client::desktop::WINDOW_TITLE, true);
-    assert_eq!(hidden_opts.viewport.visible, Some(false));
+    assert_eq!(hidden_opts.viewport.visible, None);
+
+    let tray_hidden_opts =
+        build_native_options_with_tray(noxa_client::desktop::WINDOW_TITLE, true, true);
+    assert_eq!(tray_hidden_opts.viewport.visible, Some(false));
 
     let native_host = EframeWindowHost::default();
     native_host.minimize();
@@ -1951,10 +1956,13 @@ async fn native_eframe_host_config_single_instance_flag_and_tracing_log() {
     assert!(native_host.is_always_on_top());
     native_host.flash();
     assert_eq!(native_host.flash_count(), 1);
+    // Without a real OS tray backend, hide_to_tray minimizes instead of hiding invisibly.
     native_host.hide_to_tray();
-    assert!(native_host.is_hidden());
+    assert!(!native_host.is_hidden());
+    assert!(native_host.is_minimized());
     native_host.show_from_tray();
     assert!(!native_host.is_hidden());
+    assert!(!native_host.is_minimized());
     native_host.focus();
     assert_eq!(native_host.focus_count(), 1);
     native_host.close();
@@ -1962,12 +1970,23 @@ async fn native_eframe_host_config_single_instance_flag_and_tracing_log() {
 
     let cmds = native_host.drain_viewport_commands();
     assert!(cmds.contains(&egui::ViewportCommand::Minimized(true)));
+    assert!(!cmds.contains(&egui::ViewportCommand::Visible(false)));
     assert!(cmds.contains(&egui::ViewportCommand::Maximized(true)));
     assert!(cmds.contains(&egui::ViewportCommand::StartDrag));
     assert!(cmds.contains(&egui::ViewportCommand::WindowLevel(
         egui::WindowLevel::AlwaysOnTop
     )));
     assert!(cmds.contains(&egui::ViewportCommand::Close));
+
+    // When a real OS tray backend is attached (Wave C2), hide_to_tray hides the viewport.
+    let tray_host = EframeWindowHost::default().with_os_tray(true);
+    tray_host.hide_to_tray();
+    assert!(tray_host.is_hidden());
+    assert!(
+        tray_host
+            .drain_viewport_commands()
+            .contains(&egui::ViewportCommand::Visible(false))
+    );
 
     assert!(
         native_host
@@ -2925,6 +2944,7 @@ async fn wave_c1_e2ee_dm_send_receive_and_olm_pending_consumer() {
         .try_send(BridgeEvent::LocalRatchetMessage {
             tab_id: tab_id.clone(),
             record: Box::new(trusted_record.clone()),
+            is_new: true,
         })
         .expect("enqueue trusted ratchet record");
     // Duplicate key must be deduplicated cleanly
@@ -2933,6 +2953,7 @@ async fn wave_c1_e2ee_dm_send_receive_and_olm_pending_consumer() {
         .try_send(BridgeEvent::LocalRatchetMessage {
             tab_id: tab_id.clone(),
             record: Box::new(trusted_record),
+            is_new: true,
         })
         .expect("enqueue duplicate ratchet record");
     bridge.drain_events();
@@ -3352,9 +3373,9 @@ async fn wave_c1_update_supervisor_readiness_success_and_crash_rollback() {
     use std::pin::Pin;
 
     use noxa_client_updater::{
-        ChildProcess, DefaultExclusiveRename, Error as UpdaterError, ProcessLauncher,
-        UPDATE_READY_ADDRESS_ENV, UPDATE_READY_NONCE_ENV, UPDATE_RESTORED_ENV,
-        confirm_update_readiness, hash_update_executable,
+        ChildProcess, Error as UpdaterError, ProcessLauncher, UPDATE_READY_ADDRESS_ENV,
+        UPDATE_READY_NONCE_ENV, UPDATE_RESTORED_ENV, confirm_update_readiness,
+        hash_update_executable,
     };
 
     #[derive(Clone, Copy)]
@@ -3459,6 +3480,19 @@ async fn wave_c1_update_supervisor_readiness_success_and_crash_rollback() {
         }
     }
 
+    struct PortableTestExclusiveRename;
+
+    impl noxa_client_updater::ExclusiveRename for PortableTestExclusiveRename {
+        fn rename_no_replace(
+            &self,
+            source: &std::path::Path,
+            destination: &std::path::Path,
+        ) -> std::io::Result<()> {
+            std::fs::hard_link(source, destination)?;
+            std::fs::remove_file(source)
+        }
+    }
+
     // 1. Happy path: replacement confirms UpdateReadiness and survives stability window.
     let ok_dir = temp_test_dir("wave-c1-sup-ok");
     let target_ok = ok_dir.join("noxa-client.exe");
@@ -3492,7 +3526,7 @@ async fn wave_c1_update_supervisor_readiness_success_and_crash_rollback() {
             pid: 4242,
             saw_restored_env: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
-        Arc::new(DefaultExclusiveRename),
+        Arc::new(PortableTestExclusiveRename),
         &mut out_ok,
     )
     .await
@@ -3539,7 +3573,7 @@ async fn wave_c1_update_supervisor_readiness_success_and_crash_rollback() {
             pid: 5151,
             saw_restored_env: Arc::clone(&saw_restored_crash),
         },
-        Arc::new(DefaultExclusiveRename),
+        Arc::new(PortableTestExclusiveRename),
         &mut out_crash,
     )
     .await
@@ -3594,7 +3628,7 @@ async fn wave_c1_update_supervisor_readiness_success_and_crash_rollback() {
             pid: 6161,
             saw_restored_env: Arc::clone(&saw_restored_to),
         },
-        Arc::new(DefaultExclusiveRename),
+        Arc::new(PortableTestExclusiveRename),
         &mut out_to,
     )
     .await
@@ -4263,6 +4297,7 @@ async fn wave_c1_server_msg_id_namespace_guard_and_self_dm_title() {
         .send(BridgeEvent::LocalRatchetMessage {
             tab_id: "tab-ns".to_owned(),
             record: Box::new(self_rec),
+            is_new: true,
         })
         .await
         .expect("send local ratchet record");
@@ -4278,4 +4313,848 @@ async fn wave_c1_server_msg_id_namespace_guard_and_self_dm_title() {
     );
 
     bridge.shutdown().await;
+}
+
+// =========================================================================
+// 9. CodeRabbit PR #554 Remediation Regression Tests
+// =========================================================================
+
+#[tokio::test]
+async fn pr554_export_protects_all_managed_identities_and_rejects_traversal() {
+    let data_dir = temp_test_dir("pr554-export-all-identities");
+    let id_mgr = IdentityManager::new(&data_dir, "", "off", None);
+    let _ = id_mgr.list_identities(); // materializes "default" (A)
+    let id_b = id_mgr.create_identity("Second").expect("create identity B");
+    id_mgr.switch_identity(&id_b).expect("switch active to B");
+    let path_b = id_mgr.identity_path_for(&id_b).expect("path B");
+    let path_a = id_mgr.identity_path_for("default").expect("path A");
+    let orig_b_bytes = std::fs::read(&path_b).expect("read B before");
+    let orig_a_bytes = std::fs::read(&path_a).expect("read A before");
+
+    let app = noxa_client::app::App::with_config(AppConfig {
+        config_dir: Some(data_dir.clone()),
+        identity_manager: Some(id_mgr),
+        ..AppConfig::default()
+    });
+
+    // 1. With identity B active, exporting identity A onto B's managed file must fail
+    //    without modifying B's identity file.
+    let err = app
+        .export_identity_encrypted("default", &path_b, "strong-passphrase")
+        .expect_err("must refuse overwriting another managed identity file");
+    assert!(err.contains("refusing"), "unexpected error: {err}");
+    assert_eq!(
+        std::fs::read(&path_b).expect("read B after"),
+        orig_b_bytes,
+        "identity B file must remain untouched"
+    );
+
+    // 2. Non-existent intermediate directory traversal onto managed identity A must fail
+    //    without creating `new/` or touching `default.json`.
+    let new_dir = data_dir.join("identities").join("new");
+    let traversal = new_dir.join("..").join("default.json");
+    let trav_err = app
+        .export_identity_encrypted("default", &traversal, "strong-passphrase")
+        .expect_err("must refuse traversal path onto default.json");
+    assert!(
+        trav_err.contains("refusing"),
+        "unexpected error: {trav_err}"
+    );
+    assert!(
+        !new_dir.exists(),
+        "intermediate `new/` directory must not be created"
+    );
+    assert_eq!(
+        std::fs::read(&path_a).expect("read A after"),
+        orig_a_bytes,
+        "default.json must remain untouched"
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn pr554_rejects_unauthenticated_server_mutations_on_encrypted_dm() {
+    use noxa_client::e2ee::{seal_dm, signed_e2e_key_record};
+    use noxa_client::identity::Identity;
+    use noxa_client::runtime::{ConnCapabilities, ConnConfig, ConnManager};
+
+    let data_dir = temp_test_dir("pr554-dm-server-mutation");
+    let id_mgr = IdentityManager::new(&data_dir, "default", "off", None);
+    let (alice_id, _) = id_mgr.active_identity().expect("alice id");
+    let alice_uid = alice_id.unique_id().expect("alice uid");
+    let (alice_x_pub, _) = alice_id.x25519().expect("alice x25519");
+    let alice_record = signed_e2e_key_record(&alice_id, &alice_uid).expect("alice record");
+
+    let bob_id = Identity::generate("bob").expect("bob id");
+    let bob_uid = bob_id.unique_id().expect("bob uid");
+    let (_, bob_x_priv) = bob_id.x25519().expect("bob x25519");
+    let bob_record = signed_e2e_key_record(&bob_id, &bob_uid).expect("bob record");
+
+    let hooks = HostE2eeHooks::new(&data_dir, id_mgr.deletion_fence());
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>)
+        .with_e2ee_hooks(Arc::clone(&hooks));
+    cfg.app_config = AppConfig {
+        config_dir: Some(data_dir.clone()),
+        identity_manager: Some(id_mgr),
+        ..AppConfig::default()
+    };
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    let cm = ConnManager::new(ConnConfig {
+        tab_id: "tab-dm-sec".to_owned(),
+        identity: Some(alice_id.clone()),
+        ..ConnConfig::default()
+    });
+    cm.configure_session_for_test(
+        "127.0.0.1:9987",
+        "cid-alice",
+        &alice_uid,
+        "dev-alice",
+        "legacy",
+        ConnCapabilities::default(),
+    );
+    let tab_id =
+        bridge
+            .app()
+            .register_tab_with_cm(Arc::clone(&cm), "127.0.0.1:9987", "Alice", "", true);
+    bridge.ui_state_mut().show_login = false;
+    bridge.ui_state_mut().servers = vec![ServerTabState {
+        tab_id: tab_id.clone(),
+        label: "Server".to_owned(),
+        connected: true,
+        active_channel_id: 1,
+        ..Default::default()
+    }];
+    bridge.ui_state_mut().active_server_idx = 0;
+
+    // Seed an ordinary plaintext channel message (ID 50) and a legacy decrypted E2EE DM (ID 9001).
+    bridge.apply_app_event_for_tab(
+        Some(&tab_id),
+        "chat_message",
+        &json!({ "id": 50, "channel_id": 1, "from": "Alice", "text": "plain channel msg" }),
+    );
+    let cipher = seal_dm("authentic secret DM", &alice_x_pub, &bob_x_priv).expect("seal dm");
+    bridge.apply_app_event_for_tab(
+        Some(&tab_id),
+        "event",
+        &json!({
+            "type": "chat",
+            "data": {
+                "id": 9001,
+                "from": "Bob",
+                "from_unique_id": bob_uid,
+                "to_unique_id": alice_uid,
+                "direct": true,
+                "enc": true,
+                "sender_public_key": bob_record,
+                "recipient_public_key": alice_record,
+                "text": cipher
+            }
+        }),
+    );
+
+    // Switch view to Bob's DM and verify decrypted message.
+    bridge.dispatch_ui_action(UiAction::SelectDmConversation(bob_uid.clone()));
+    assert_eq!(bridge.ui_state().servers[0].messages.len(), 1);
+    assert_eq!(
+        bridge.ui_state().servers[0].messages[0].text,
+        "authentic secret DM"
+    );
+    assert_eq!(
+        bridge.ui_state().servers[0].messages[0].e2ee_state,
+        E2eeBadgeState::Encrypted
+    );
+
+    // Unauthenticated server `chat_edited` (enc: false) targeting DM ID 9001 MUST BE REJECTED.
+    bridge.apply_app_event_for_tab(
+        Some(&tab_id),
+        "event",
+        &json!({
+            "type": "chat_edited",
+            "data": {
+                "message_id": 9001,
+                "enc": false,
+                "body": "server-injected forged text"
+            }
+        }),
+    );
+    let dm_msg = &bridge.ui_state().servers[0].messages[0];
+    assert_eq!(dm_msg.text, "authentic secret DM");
+    assert!(!dm_msg.edited);
+    assert_eq!(dm_msg.e2ee_state, E2eeBadgeState::Encrypted);
+
+    // Unauthenticated server `chat_deleted` targeting DM ID 9001 MUST BE REJECTED.
+    bridge.apply_app_event_for_tab(
+        Some(&tab_id),
+        "event",
+        &json!({
+            "type": "chat_deleted",
+            "data": { "message_id": 9001 }
+        }),
+    );
+    assert_eq!(bridge.ui_state().servers[0].messages.len(), 1);
+    assert_eq!(
+        bridge.ui_state().servers[0].messages[0].text,
+        "authentic secret DM"
+    );
+
+    // Ordinary non-encrypted channel edit and delete continue working normally.
+    bridge.apply_app_event_for_tab(
+        Some(&tab_id),
+        "event",
+        &json!({
+            "type": "chat_edited",
+            "data": { "message_id": 50, "channel_id": 1, "body": "edited channel msg" }
+        }),
+    );
+    bridge.dispatch_ui_action(UiAction::SelectChannel(1));
+    assert_eq!(bridge.ui_state().servers[0].messages.len(), 1);
+    assert_eq!(
+        bridge.ui_state().servers[0].messages[0].text,
+        "edited channel msg"
+    );
+    assert!(bridge.ui_state().servers[0].messages[0].edited);
+
+    bridge.apply_app_event_for_tab(
+        Some(&tab_id),
+        "event",
+        &json!({
+            "type": "chat_deleted",
+            "data": { "message_id": 50 }
+        }),
+    );
+    assert!(bridge.ui_state().servers[0].messages.is_empty());
+
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn pr554_ratchet_edit_delete_lossless_delivery_and_history_replay_no_spam() {
+    use noxa_client::ratchet::{RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body};
+
+    let host = Arc::new(HeadlessWindowHost::default());
+    let recorder = Arc::new(RecordingAudioPlayback::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.audio_cues =
+        AudioCueResolver::discover(Some(&repo_root_dir().join("client/frontend/src/assets")));
+    cfg.audio_playback = Arc::clone(&recorder) as Arc<dyn noxa_cmd_client::AudioPlaybackBackend>;
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    bridge.ui_state_mut().show_login = false;
+    bridge.ui_state_mut().servers = vec![ServerTabState {
+        tab_id: "tab-r".to_owned(),
+        label: "Server".to_owned(),
+        connected: true,
+        active_channel_id: 1,
+        ..Default::default()
+    }];
+    bridge.ui_state_mut().active_server_idx = 0;
+
+    // 1. Replayed history (`is_new: false`) projects messages WITHOUT unreads, toasts, or "dm" sound.
+    let hist_rec = RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        key: "hist-k-1".to_owned(),
+        logical_id: "hist-op-1".to_owned(),
+        scope: "direct".to_owned(),
+        peer: "bob-uid".to_owned(),
+        sender: "bob-uid".to_owned(),
+        purpose: "chat".to_owned(),
+        body: ratchet_chat_body("archived message 1"),
+        is_self: false,
+        ..Default::default()
+    };
+    bridge
+        .local_ratchet_sender()
+        .send(LocalRatchetBridgeEvent {
+            tab_id: "tab-r".to_owned(),
+            record: Box::new(hist_rec),
+            is_new: false,
+        })
+        .expect("send history replay");
+    bridge.drain_events();
+
+    let srv = &bridge.ui_state().servers[0];
+    let bob_dm = srv
+        .dm_conversations
+        .iter()
+        .find(|d| d.id == "bob-uid")
+        .expect("history DM conversation created");
+    assert_eq!(
+        bob_dm.unread_count, 0,
+        "history replay must not increment dm unread_count"
+    );
+    assert_eq!(
+        srv.unread_count, 0,
+        "history replay must not increment server unread_count"
+    );
+    assert_eq!(
+        bridge.ui_state().unread_notifications,
+        0,
+        "history replay must not increment unread_notifications"
+    );
+    assert!(
+        bridge.ui_state().toasts.is_empty(),
+        "history replay must not push toasts"
+    );
+    assert!(
+        recorder.played().is_empty(),
+        "history replay must not play dm sound"
+    );
+
+    // 2. Saturate the 4096-capacity bounded server event queue completely, then send
+    //    live local ratchet records over the dedicated lossless unbounded channel -> ZERO DROPS!
+    for i in 0..BRIDGE_EVENT_CHANNEL_CAPACITY {
+        bridge
+            .event_sender()
+            .try_send(BridgeEvent::AppEvent {
+                origin_tab_id: Some("tab-r".to_owned()),
+                name: "noop_spam".to_owned(),
+                payload: json!(i),
+            })
+            .expect("fill bounded queue");
+    }
+    assert!(
+        bridge
+            .event_sender()
+            .try_send(BridgeEvent::AppEvent {
+                origin_tab_id: Some("tab-r".to_owned()),
+                name: "overflow".to_owned(),
+                payload: json!(0),
+            })
+            .is_err(),
+        "bounded queue must be full"
+    );
+
+    let live_rec = RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        key: "live-k-2".to_owned(),
+        logical_id: "live-op-2".to_owned(),
+        scope: "direct".to_owned(),
+        peer: "bob-uid".to_owned(),
+        sender: "bob-uid".to_owned(),
+        purpose: "chat".to_owned(),
+        body: ratchet_chat_body("live second message"),
+        is_self: false,
+        ..Default::default()
+    };
+    bridge
+        .local_ratchet_sender()
+        .send(LocalRatchetBridgeEvent {
+            tab_id: "tab-r".to_owned(),
+            record: Box::new(live_rec),
+            is_new: true,
+        })
+        .expect("lossless send succeeds even while bounded queue is full");
+    bridge.drain_events();
+
+    let srv = &bridge.ui_state().servers[0];
+    let bob_dm = srv
+        .dm_conversations
+        .iter()
+        .find(|d| d.id == "bob-uid")
+        .expect("bob dm");
+    assert_eq!(
+        bob_dm.unread_count, 1,
+        "live message must increment unread_count"
+    );
+    assert_eq!(
+        srv.unread_count, 1,
+        "live message must increment server unread_count"
+    );
+    assert_eq!(bridge.ui_state().unread_notifications, 1);
+    assert!(!bridge.ui_state().toasts.is_empty());
+
+    // Switch into Bob's DM and verify both messages exist.
+    bridge.dispatch_ui_action(UiAction::SelectDmConversation("bob-uid".to_owned()));
+    assert_eq!(bridge.ui_state().servers[0].messages.len(), 2);
+
+    // 3. Authenticated ratchet `"edit"` via `reference_key` updates body + `edited = true` + preview!
+    let edit_rec = RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        key: "edit-k-2".to_owned(),
+        logical_id: "edit-op-2".to_owned(),
+        scope: "direct".to_owned(),
+        peer: "bob-uid".to_owned(),
+        sender: "bob-uid".to_owned(),
+        purpose: "edit".to_owned(),
+        reference_key: "live-k-2".to_owned(),
+        body: ratchet_chat_body("live second message (edited)"),
+        is_self: false,
+        ..Default::default()
+    };
+    bridge
+        .local_ratchet_sender()
+        .send(LocalRatchetBridgeEvent {
+            tab_id: "tab-r".to_owned(),
+            record: Box::new(edit_rec),
+            is_new: true,
+        })
+        .expect("send ratchet edit");
+    bridge.drain_events();
+
+    let msgs = &bridge.ui_state().servers[0].messages;
+    assert_eq!(msgs[1].text, "live second message (edited)");
+    assert!(msgs[1].edited);
+    assert_eq!(
+        bridge.ui_state().servers[0]
+            .dm_conversations
+            .iter()
+            .find(|d| d.id == "bob-uid")
+            .unwrap()
+            .last_preview,
+        "live second message (edited)"
+    );
+
+    // 4. Authenticated ratchet `"delete"` (using `reference` fallback when `reference_key` is empty)
+    //    removes the message and rolls back conversation preview to the remaining message!
+    let delete_rec = RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        key: "del-k-2".to_owned(),
+        logical_id: "del-op-2".to_owned(),
+        scope: "direct".to_owned(),
+        peer: "bob-uid".to_owned(),
+        sender: "bob-uid".to_owned(),
+        purpose: "delete".to_owned(),
+        reference: "live-op-2".to_owned(),
+        body: b"{}".to_vec(),
+        is_self: false,
+        ..Default::default()
+    };
+    bridge
+        .local_ratchet_sender()
+        .send(LocalRatchetBridgeEvent {
+            tab_id: "tab-r".to_owned(),
+            record: Box::new(delete_rec),
+            is_new: true,
+        })
+        .expect("send ratchet delete");
+    bridge.drain_events();
+
+    assert_eq!(bridge.ui_state().servers[0].messages.len(), 1);
+    assert_eq!(
+        bridge.ui_state().servers[0].messages[0].text,
+        "archived message 1"
+    );
+    assert_eq!(
+        bridge.ui_state().servers[0]
+            .dm_conversations
+            .iter()
+            .find(|d| d.id == "bob-uid")
+            .unwrap()
+            .last_preview,
+        "archived message 1"
+    );
+
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn pr554_group_ratchet_conversation_preserves_is_group_and_routes_via_send_group() {
+    use noxa_client::app::RatchetAppHook;
+    use noxa_client::identity::Identity;
+    use noxa_client::ratchet::{
+        ConversationSendResult, RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body,
+    };
+    use noxa_client::runtime::{BoxFuture, ConnCapabilities, ConnConfig, ConnManager};
+
+    struct SpyRatchetHook {
+        group_sends: Mutex<Vec<(String, String)>>,
+        direct_sends: Mutex<Vec<(String, String)>>,
+    }
+
+    impl RatchetAppHook for SpyRatchetHook {
+        fn is_configured(&self, _cm: &ConnManager) -> bool {
+            true
+        }
+        fn send_direct<'a>(
+            &'a self,
+            _cm: &'a ConnManager,
+            _pinned_epoch: Option<u64>,
+            _operation_id: &'a str,
+            target: &'a str,
+            text: &'a str,
+            _ttl: i64,
+        ) -> BoxFuture<'a, Result<(), (String, bool)>> {
+            self.direct_sends
+                .lock()
+                .unwrap()
+                .push((target.to_owned(), text.to_owned()));
+            Box::pin(async { Ok(()) })
+        }
+        fn send_group<'a>(
+            &'a self,
+            _cm: &'a ConnManager,
+            group_id: &'a str,
+            _reference: &'a str,
+            text: &'a str,
+        ) -> BoxFuture<'a, Result<ConversationSendResult, String>> {
+            self.group_sends
+                .lock()
+                .unwrap()
+                .push((group_id.to_owned(), text.to_owned()));
+            Box::pin(async {
+                Ok(ConversationSendResult {
+                    protocol: RATCHET_PROTOCOL.to_owned(),
+                    status: "accepted".to_owned(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    let spy = Arc::new(SpyRatchetHook {
+        group_sends: Mutex::new(Vec::new()),
+        direct_sends: Mutex::new(Vec::new()),
+    });
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    cfg.app_config.ratchet_hook = Some(Arc::clone(&spy) as Arc<dyn RatchetAppHook>);
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    let alice_id = Identity::generate("alice").expect("alice");
+    let alice_uid = alice_id.unique_id().expect("alice uid");
+    let cm = ConnManager::new(ConnConfig {
+        tab_id: "tab-grp".to_owned(),
+        identity: Some(alice_id),
+        ..ConnConfig::default()
+    });
+    cm.configure_session_for_test(
+        "127.0.0.1:9987",
+        "cid-alice",
+        &alice_uid,
+        "dev-alice",
+        "legacy",
+        ConnCapabilities {
+            olm: true,
+            ..Default::default()
+        },
+    );
+    let tab_id =
+        bridge
+            .app()
+            .register_tab_with_cm(Arc::clone(&cm), "127.0.0.1:9987", "Alice", "", true);
+    bridge.ui_state_mut().show_login = false;
+    bridge.ui_state_mut().servers = vec![ServerTabState {
+        tab_id: tab_id.clone(),
+        label: "Server".to_owned(),
+        connected: true,
+        ..Default::default()
+    }];
+    bridge.ui_state_mut().active_server_idx = 0;
+
+    let group_id = "11111111-2222-4333-8444-555555555555";
+    let grp_rec = RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        key: "grp-k-1".to_owned(),
+        logical_id: "grp-op-1".to_owned(),
+        scope: "group".to_owned(),
+        conversation: group_id.to_owned(),
+        sender: "bob-uid".to_owned(),
+        purpose: "chat".to_owned(),
+        body: ratchet_chat_body("hello private group"),
+        is_self: false,
+        ..Default::default()
+    };
+    bridge
+        .local_ratchet_sender()
+        .send(LocalRatchetBridgeEvent {
+            tab_id,
+            record: Box::new(grp_rec),
+            is_new: true,
+        })
+        .expect("send group record");
+    bridge.drain_events();
+
+    let conv = bridge.ui_state().servers[0]
+        .dm_conversations
+        .iter()
+        .find(|d| d.id == group_id)
+        .expect("group conversation created");
+    assert!(
+        conv.is_group,
+        "group ratchet message must preserve is_group = true"
+    );
+    assert!(
+        conv.peer_uid.is_empty(),
+        "group conversation must not set peer_uid"
+    );
+
+    // Select the group conversation and reply via UiAction::SendMessage -> MUST route to send_group!
+    bridge.dispatch_ui_action(UiAction::SelectDmConversation(group_id.to_owned()));
+    bridge.dispatch_ui_action(UiAction::SendMessage {
+        channel_id: 0,
+        dm_id: Some(group_id.to_owned()),
+        scope: ComposerScope::Direct,
+        text: "replying to group".to_owned(),
+        reply_to_id: None,
+    });
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        bridge.drain_events();
+        if !spy.group_sends.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+
+    assert_eq!(
+        *spy.group_sends.lock().unwrap(),
+        vec![(group_id.to_owned(), "replying to group".to_owned())],
+        "replies to group conversations must route through send_group / send_ratchet_group"
+    );
+    assert!(
+        spy.direct_sends.lock().unwrap().is_empty(),
+        "replies to group conversations must NOT route through send_direct"
+    );
+
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn pr554_check_outbox_cancelable_blocks_pending_and_allows_resolved_or_ack() {
+    use noxa_client::app::RatchetAppHook;
+    use noxa_client::app::chat_tools::ChatOutboxEntry;
+    use noxa_client::identity::Identity;
+    use noxa_client::ratchet::{
+        OwnedStoreLocks, RatchetConfig, RatchetConnectionContext, RatchetError, RatchetSessionHost,
+        RatchetSessionManager,
+    };
+    use noxa_client::runtime::{ConnCapabilities, ConnConfig, ConnManager};
+    use noxa_cmd_client::HostRatchetHook;
+    use noxa_netproto::{OlmAdmissionRequest, OlmDirectoryRequest, OlmDirectoryResult};
+
+    struct DummyHost;
+    impl RatchetSessionHost for DummyHost {
+        fn admission_request(
+            &self,
+            _conn_id: u64,
+            _req: OlmAdmissionRequest,
+        ) -> Result<Vec<u8>, RatchetError> {
+            Err(RatchetError::wrapped("transport", "unused"))
+        }
+        fn directory_request(
+            &self,
+            _conn_id: u64,
+            _req: OlmDirectoryRequest,
+        ) -> Result<OlmDirectoryResult, RatchetError> {
+            Err(RatchetError::wrapped("transport", "unused"))
+        }
+        fn device_key(
+            &self,
+            _principal: &str,
+            _device: &str,
+            _fresh: bool,
+        ) -> Result<[u8; 32], RatchetError> {
+            Err(RatchetError::wrapped("device_unavailable", "unused"))
+        }
+    }
+
+    let data_dir = temp_test_dir("pr554-outbox-cancelable");
+    let id_mgr = IdentityManager::new(&data_dir, "default", "off", None);
+    let (alice_id, _) = id_mgr.active_identity().expect("alice id");
+    let alice_uid = alice_id.unique_id().expect("alice uid");
+    let bob_uid = Identity::generate("bob")
+        .expect("bob id")
+        .unique_id()
+        .expect("bob uid");
+
+    let hooks = HostE2eeHooks::new(&data_dir, id_mgr.deletion_fence());
+    let ratchet_hook = HostRatchetHook::new(Arc::clone(&hooks));
+
+    let cm = ConnManager::new(ConnConfig {
+        tab_id: "tab-outbox".to_owned(),
+        identity: Some(alice_id.clone()),
+        ..ConnConfig::default()
+    });
+    cm.configure_session_for_test(
+        "127.0.0.1:9987",
+        "cid-alice",
+        &alice_uid,
+        "dev-alice",
+        "legacy",
+        ConnCapabilities {
+            olm: true,
+            ..Default::default()
+        },
+    );
+
+    let attempted_entry = ChatOutboxEntry {
+        id: "op-pending-1".to_owned(),
+        scope: "direct".to_owned(),
+        target: bob_uid.clone(),
+        text: "uncertain dm".to_owned(),
+        state: "uncertain".to_owned(),
+        attempted: true,
+        ..Default::default()
+    };
+
+    // 1. Without an attached/ready ratchet consumer, canceling an attempted direct entry fails closed.
+    let offline_err = ratchet_hook
+        .check_outbox_cancelable(&cm, &attempted_entry)
+        .await
+        .expect_err("attempted direct entry without consumer must fail closed");
+    assert!(
+        offline_err.contains("may still be delivered"),
+        "unexpected error: {offline_err}"
+    );
+
+    // 2. Never-attempted direct entry remains cancellable offline.
+    let unattempted_entry = ChatOutboxEntry {
+        attempted: false,
+        ..attempted_entry.clone()
+    };
+    assert!(
+        ratchet_hook
+            .check_outbox_cancelable(&cm, &unattempted_entry)
+            .await
+            .is_ok()
+    );
+
+    // 3. Attach a real durable ratchet store with a committed `"pending"` attempt -> MUST REJECT cancel.
+    let tls_fp = "a".repeat(64);
+    let mgr = Arc::new(RatchetSessionManager::new(
+        Arc::new(DummyHost),
+        id_mgr.deletion_fence(),
+        Arc::new(OwnedStoreLocks::new()),
+        true,
+        Some(RatchetConfig {
+            dir: data_dir.join("ratchet"),
+            binding: format!("tls-sha256:{tls_fp}"),
+            poll: Duration::from_secs(60),
+            protection: None,
+            attempt_ttl: 300,
+        }),
+    ));
+    mgr.attach_connection(RatchetConnectionContext {
+        conn_id: 1,
+        epoch: 1,
+        identity: Some(alice_id),
+        unique_id: alice_uid.clone(),
+        device_id: "dev-alice".to_owned(),
+        fingerprint: tls_fp,
+        keyless: false,
+        supports_olm: true,
+    });
+    mgr.start_ratchet_recorded(1).expect("start ratchet");
+    let consumer = mgr.ratchet_consumer_on(Some(1)).expect("consumer");
+    let attempt_id = consumer
+        .seed_pending_attempt_for_test("op-pending-1", &bob_uid)
+        .expect("seed pending attempt");
+    hooks.install_ratchet_manager_for_test(Arc::clone(&cm), Arc::clone(&mgr));
+
+    let pending_err = ratchet_hook
+        .check_outbox_cancelable(&cm, &attempted_entry)
+        .await
+        .expect_err("pending durable attempt must block cancel");
+    assert!(
+        pending_err.contains("may still be delivered"),
+        "unexpected error: {pending_err}"
+    );
+
+    // 4. Once the attempt resolves to a terminal receipt (`"accepted"`), cancel succeeds.
+    consumer
+        .resolve_attempt_for_test(&attempt_id, "op-pending-1", "accepted")
+        .expect("resolve attempt");
+    assert!(
+        ratchet_hook
+            .check_outbox_cancelable(&cm, &attempted_entry)
+            .await
+            .is_ok(),
+        "resolved attempt must be cancelable"
+    );
+
+    hooks.close_all();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn pr554_native_mode_defers_updater_readiness_until_first_frame() {
+    use noxa_client_updater::{
+        CancelToken, UPDATE_READY_ADDRESS_ENV, UPDATE_READY_NONCE_ENV, UpdateReadiness,
+    };
+
+    let data_dir = temp_test_dir("pr554-deferred-readiness");
+    let readiness = UpdateReadiness::bind().await.expect("bind readiness");
+    let addr = readiness.address();
+    let nonce = readiness.nonce().to_owned();
+
+    let host = Arc::new(EframeWindowHost::default());
+    let cfg = ClientLaunchConfig {
+        data_dir: Some(data_dir.clone()),
+        headless: false,
+        ..Default::default()
+    };
+
+    let session = prepare_client_session(
+        &cfg,
+        Arc::clone(&host) as Arc<dyn DesktopWindowHost>,
+        Arc::new(NullAudioPlayback),
+        |k| match k {
+            k if k == UPDATE_READY_ADDRESS_ENV => Some(addr.clone()),
+            k if k == UPDATE_READY_NONCE_ENV => Some(nonce.clone()),
+            _ => None,
+        },
+    )
+    .await
+    .expect("prepare native session");
+
+    let confirmation = session
+        .pending_startup_confirmation
+        .expect("native mode must defer StartupConfirmation instead of confirming during prepare");
+    let bridge = session.bridge.expect("bridge created");
+
+    // Readiness listener must STILL be waiting before first frame renders.
+    let short_cancel = CancelToken::with_timeout(Duration::from_millis(60));
+    assert!(
+        readiness
+            .wait(&short_cancel, u64::from(std::process::id()))
+            .await
+            .is_err(),
+        "updater readiness must NOT be confirmed before first eframe render"
+    );
+
+    // Wire the deferred confirmation onto NoxaEframeApp and render the first frame.
+    let rt_handle = tokio::runtime::Handle::current();
+    let summary = Arc::new(Mutex::new(HeadlessRunSummary {
+        frames_rendered: 0,
+        total_events_drained: 0,
+        total_actions_dispatched: 0,
+        close_requested: false,
+    }));
+    let mut app = NoxaEframeApp::new(bridge, host, rt_handle.clone(), Arc::clone(&summary))
+        .with_on_first_frame(Box::new(move || {
+            rt_handle.spawn(async move {
+                let _ = confirmation.confirm(u64::from(std::process::id())).await;
+            });
+        }));
+
+    let wait_cancel = CancelToken::with_timeout(Duration::from_secs(5));
+    let wait_task = tokio::spawn({
+        let my_pid = u64::from(std::process::id());
+        async move { readiness.wait(&wait_cancel, my_pid).await }
+    });
+
+    let ctx = egui::Context::default();
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_max(
+            egui::pos2(0.0, 0.0),
+            egui::pos2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw_input, |ui| {
+        app.render_ui_frame(ui);
+    });
+    out.textures_delta.clear();
+
+    assert_eq!(summary.lock().unwrap().frames_rendered, 1);
+    wait_task
+        .await
+        .expect("join wait task")
+        .expect("first rendered eframe frame must confirm updater readiness");
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&data_dir);
 }

@@ -20,7 +20,9 @@ use noxa_client::desktop::{
 use noxa_client::e2ee::{
     DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, open_scope, signed_e2e_key_record, unseal_channel_key,
 };
-use noxa_client::ratchet::{RATCHET_PROTOCOL, RatchetRecord, ratchet_body_text};
+use noxa_client::ratchet::{
+    RATCHET_PROTOCOL, RatchetRecord, new_client_msg_id, ratchet_body_text, ratchet_semantic_key,
+};
 use noxa_client::runtime::{EventSink, set_audio_state, set_screen_share, set_video_quality};
 use noxa_client::security::external_url::external_url;
 use noxa_client::settings::{RecentServer, Settings, default_settings};
@@ -57,6 +59,15 @@ pub const LOCAL_RATCHET_MSG_ID_BASE: u64 = 1u64 << 63;
 /// async worker completions) and maximum events drained per frame.
 pub const BRIDGE_EVENT_CHANNEL_CAPACITY: usize = 4096;
 
+/// Locally decrypted Olm Double Ratchet event delivered over the dedicated
+/// lossless in-process channel from [`HostE2eeHooks`] to [`ClientUiBridge`].
+#[derive(Debug)]
+pub struct LocalRatchetBridgeEvent {
+    pub tab_id: String,
+    pub record: Box<RatchetRecord>,
+    pub is_new: bool,
+}
+
 /// Events queued from `noxa-client`, desktop controllers, and async worker tasks
 /// into [`ClientUiBridge`].
 pub enum BridgeEvent {
@@ -82,6 +93,7 @@ pub enum BridgeEvent {
     LocalRatchetMessage {
         tab_id: String,
         record: Box<RatchetRecord>,
+        is_new: bool,
     },
     /// Completion of an async action dispatched by [`ClientUiBridge`].
     AsyncOutcome(BridgeAsyncOutcome),
@@ -106,10 +118,15 @@ impl fmt::Debug for BridgeEvent {
                 .field("event", event)
                 .field("payload", payload)
                 .finish(),
-            Self::LocalRatchetMessage { tab_id, record } => f
+            Self::LocalRatchetMessage {
+                tab_id,
+                record,
+                is_new,
+            } => f
                 .debug_struct("LocalRatchetMessage")
                 .field("tab_id", tab_id)
                 .field("key", &record.key)
+                .field("is_new", is_new)
                 .finish_non_exhaustive(),
             Self::AsyncOutcome(out) => f.debug_tuple("AsyncOutcome").field(out).finish(),
         }
@@ -547,6 +564,8 @@ pub struct ClientUiBridge {
     dm_e2ee_supported: bool,
     event_tx: mpsc::Sender<BridgeEvent>,
     event_rx: mpsc::Receiver<BridgeEvent>,
+    local_ratchet_tx: mpsc::UnboundedSender<LocalRatchetBridgeEvent>,
+    local_ratchet_rx: mpsc::UnboundedReceiver<LocalRatchetBridgeEvent>,
     event_overflowed: Arc<AtomicBool>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     next_toast_id: AtomicU64,
@@ -560,6 +579,7 @@ pub struct ClientUiBridge {
     committed_voice: HashMap<String, (i64, Option<ActiveCallState>)>,
     scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
     seen_ratchet_keys: HashMap<String, HashSet<String>>,
+    ratchet_msg_lookup: HashMap<(String, String), (ChatScope, u64)>,
     client_id_to_uid: HashMap<String, HashMap<String, String>>,
     toast_origins: HashMap<String, (String, String)>,
     toast_origin_order: VecDeque<String>,
@@ -614,6 +634,7 @@ impl ClientUiBridge {
     #[must_use]
     pub fn new(mut cfg: BridgeConfig) -> Self {
         let (event_tx, event_rx) = mpsc::channel(BRIDGE_EVENT_CHANNEL_CAPACITY);
+        let (local_ratchet_tx, local_ratchet_rx) = mpsc::unbounded_channel();
 
         let tray_backend = BridgeTrayBackend::new(Arc::clone(&cfg.host), event_tx.clone());
         let tray = Arc::new(TrayController::new(
@@ -705,7 +726,7 @@ impl ClientUiBridge {
         event_sink.bind_app(&app);
         if let Some(ref hooks) = e2ee_hooks {
             hooks.bind_app(&app);
-            hooks.attach_local_bridge_sink(event_tx.clone(), Arc::clone(&repaint_ctx));
+            hooks.attach_local_bridge_sink(local_ratchet_tx.clone(), Arc::clone(&repaint_ctx));
         }
         hotkeys.apply_settings_hotkeys(&initial_settings);
 
@@ -769,6 +790,8 @@ impl ClientUiBridge {
             dm_e2ee_supported,
             event_tx,
             event_rx,
+            local_ratchet_tx,
+            local_ratchet_rx,
             event_overflowed,
             repaint_ctx,
             next_toast_id: AtomicU64::new(2),
@@ -782,6 +805,7 @@ impl ClientUiBridge {
             committed_voice: HashMap::new(),
             scoped_messages: HashMap::new(),
             seen_ratchet_keys: HashMap::new(),
+            ratchet_msg_lookup: HashMap::new(),
             client_id_to_uid: HashMap::new(),
             toast_origins: HashMap::new(),
             toast_origin_order: VecDeque::new(),
@@ -864,6 +888,13 @@ impl ClientUiBridge {
         self.event_tx.clone()
     }
 
+    /// Returns a clone of the dedicated lossless unbounded sender for locally
+    /// decrypted Olm Double Ratchet records.
+    #[must_use]
+    pub fn local_ratchet_sender(&self) -> mpsc::UnboundedSender<LocalRatchetBridgeEvent> {
+        self.local_ratchet_tx.clone()
+    }
+
     #[must_use]
     pub fn last_copied_text(&self) -> Option<&str> {
         self.clipboard_last_copied.as_deref()
@@ -912,16 +943,26 @@ impl ClientUiBridge {
         self.shell.render_ui(ui, &mut self.ui_state, dt_secs)
     }
 
-    /// Drains up to [`BRIDGE_EVENT_CHANNEL_CAPACITY`] pending [`BridgeEvent`]s
-    /// without blocking and applies them to `UiState` and desktop controllers.
+    /// Drains all pending lossless local ratchet records and up to
+    /// [`BRIDGE_EVENT_CHANNEL_CAPACITY`] pending [`BridgeEvent`]s without
+    /// blocking, applying them to `UiState` and desktop controllers.
     /// Returns the number of processed events.
     pub fn drain_events(&mut self) -> usize {
         self.in_flight_tasks.retain(|h| !h.is_finished());
         let mut count = 0usize;
-        while count < BRIDGE_EVENT_CHANNEL_CAPACITY {
+        // Drain locally authenticated ratchet records losslessly before/alongside
+        // the bounded server-event queue so remote traffic can never drop local
+        // ratchet history replay or live decrypted messages.
+        while let Ok(ev) = self.local_ratchet_rx.try_recv() {
+            count += 1;
+            self.project_local_ratchet_message(Some(&ev.tab_id), *ev.record, ev.is_new);
+        }
+        let mut bounded_drained = 0usize;
+        while bounded_drained < BRIDGE_EVENT_CHANNEL_CAPACITY {
             let Ok(ev) = self.event_rx.try_recv() else {
                 break;
             };
+            bounded_drained += 1;
             count += 1;
             match ev {
                 BridgeEvent::AppEvent {
@@ -934,8 +975,12 @@ impl ClientUiBridge {
                 BridgeEvent::TrayCommand { event, payload } => {
                     self.apply_tray_command(&event, payload.as_deref());
                 }
-                BridgeEvent::LocalRatchetMessage { tab_id, record } => {
-                    self.project_local_ratchet_message(Some(&tab_id), *record);
+                BridgeEvent::LocalRatchetMessage {
+                    tab_id,
+                    record,
+                    is_new,
+                } => {
+                    self.project_local_ratchet_message(Some(&tab_id), *record, is_new);
                 }
                 BridgeEvent::AsyncOutcome(outcome) => self.apply_async_outcome(outcome),
             }
@@ -1017,8 +1062,13 @@ impl ClientUiBridge {
             "event" => self.project_wrapped_server_event(origin_tab_id, payload),
             "local_ratchet_message" => {
                 let obj = parse_json_payload(payload);
-                if let Ok(rec) = serde_json::from_value::<RatchetRecord>(obj) {
-                    self.project_local_ratchet_message(origin_tab_id, rec);
+                if let Some(rec_val) = obj.get("record")
+                    && let Ok(rec) = serde_json::from_value::<RatchetRecord>(rec_val.clone())
+                {
+                    let is_new = obj.get("is_new").and_then(Value::as_bool).unwrap_or(true);
+                    self.project_local_ratchet_message(origin_tab_id, rec, is_new);
+                } else if let Ok(rec) = serde_json::from_value::<RatchetRecord>(obj) {
+                    self.project_local_ratchet_message(origin_tab_id, rec, true);
                 }
             }
             "channel_key" => self.install_channel_key_event(origin_tab_id, payload),
@@ -1125,6 +1175,7 @@ impl ClientUiBridge {
                         hooks.close_tab_nonblocking(tab_id);
                     }
                     self.seen_ratchet_keys.remove(tab_id);
+                    self.ratchet_msg_lookup.retain(|(tid, _), _| tid != tab_id);
                     if let Some(idx) = self
                         .ui_state
                         .servers
@@ -1270,14 +1321,25 @@ impl ClientUiBridge {
                 let Some(tab_id) = self.target_tab_id(origin_tab_id) else {
                     return;
                 };
+                // Reject unauthenticated server mutations against authenticated
+                // E2EE messages (especially legacy/multi-device DMs that retain
+                // lower-range server IDs). Authenticated ratchet edits flow
+                // through `project_local_ratchet_message`.
+                if self.message_is_encrypted_dm(&tab_id, msg_id) {
+                    return;
+                }
+                let is_existing_encrypted = self.message_is_encrypted(&tab_id, msg_id);
                 let enc = data.get("enc").and_then(Value::as_bool).unwrap_or(false);
+                if is_existing_encrypted && !enc {
+                    return;
+                }
                 // `App` writes decrypted edited text into `body` (removing `enc` & `key_id`).
                 let raw_body = data
                     .get("body")
                     .or_else(|| data.get("new_text"))
                     .or_else(|| data.get("text"))
                     .and_then(Value::as_str);
-                let resolved_text: Option<String> = if enc {
+                let (resolved_text, decrypted_ok): (Option<String>, bool) = if enc {
                     let channel_id = data.get("channel_id").and_then(Value::as_i64).unwrap_or(0);
                     let key_id_opt = data
                         .get("key_id")
@@ -1289,15 +1351,18 @@ impl ClientUiBridge {
                         && let Some(key) = cm.scope_keys().get(channel_id, key_id)
                     {
                         match open_scope(raw, &key) {
-                            Ok(plain) => Some(plain),
-                            Err(_) => Some(DECRYPT_FAILED_TEXT.to_owned()),
+                            Ok(plain) => (Some(plain), true),
+                            Err(_) => (Some(DECRYPT_FAILED_TEXT.to_owned()), false),
                         }
                     } else {
-                        Some(MISSING_KEY_TEXT.to_owned())
+                        (Some(MISSING_KEY_TEXT.to_owned()), false)
                     }
                 } else {
-                    raw_body.map(str::to_owned)
+                    (raw_body.map(str::to_owned), false)
                 };
+                if is_existing_encrypted && !decrypted_ok {
+                    return;
+                }
                 if msg_id > 0
                     && let Some(new_text) = resolved_text
                 {
@@ -1313,6 +1378,12 @@ impl ClientUiBridge {
                     && msg_id < LOCAL_RATCHET_MSG_ID_BASE
                     && let Some(tab_id) = self.target_tab_id(origin_tab_id)
                 {
+                    // Never allow untrusted server `chat_deleted` to delete an
+                    // authenticated E2EE message; ratchet deletes travel over
+                    // the authenticated local ratchet channel.
+                    if self.message_is_encrypted(&tab_id, msg_id) {
+                        return;
+                    }
                     self.delete_tab_message(&tab_id, msg_id);
                 }
             }
@@ -2315,18 +2386,15 @@ impl ClientUiBridge {
         self.sync_unread_tray();
     }
 
-    fn project_local_ratchet_message(&mut self, origin_tab_id: Option<&str>, rec: RatchetRecord) {
-        if rec.protocol != RATCHET_PROTOCOL || rec.purpose != "chat" {
+    fn project_local_ratchet_message(
+        &mut self,
+        origin_tab_id: Option<&str>,
+        rec: RatchetRecord,
+        is_new: bool,
+    ) {
+        if rec.protocol != RATCHET_PROTOCOL {
             return;
         }
-        let plain = ratchet_body_text(&rec.body);
-        let dm_id = if !rec.peer.is_empty() {
-            rec.peer.clone()
-        } else if !rec.conversation.is_empty() {
-            rec.conversation.clone()
-        } else {
-            rec.sender.clone()
-        };
         let target_idx = if let Some(tid) = origin_tab_id.filter(|s| !s.is_empty()) {
             let Some(pos) = self.ui_state.servers.iter().position(|s| s.tab_id == tid) else {
                 return;
@@ -2339,6 +2407,120 @@ impl ClientUiBridge {
                 .min(self.ui_state.servers.len() - 1)
         };
         let tab_id = self.ui_state.servers[target_idx].tab_id.clone();
+
+        if rec.purpose == "edit" || rec.purpose == "delete" {
+            if !rec.key.is_empty() {
+                let seen = self.seen_ratchet_keys.entry(tab_id.clone()).or_default();
+                if !seen.insert(rec.key.clone()) {
+                    return;
+                }
+            }
+            let target_lookup = if !rec.reference_key.is_empty() {
+                self.ratchet_msg_lookup
+                    .get(&(tab_id.clone(), rec.reference_key.clone()))
+                    .cloned()
+            } else if !rec.reference.is_empty() {
+                let sem = ratchet_semantic_key(&rec.sender, &rec.reference);
+                self.ratchet_msg_lookup
+                    .get(&(tab_id.clone(), sem))
+                    .or_else(|| {
+                        self.ratchet_msg_lookup
+                            .get(&(tab_id.clone(), rec.reference.clone()))
+                    })
+                    .cloned()
+            } else {
+                None
+            };
+            let Some((scope, msg_id)) = target_lookup else {
+                return;
+            };
+            // Verify sender ownership so only the original author can mutate
+            // their ratchet message.
+            if !rec.sender.is_empty() {
+                let sender_matches = self
+                    .scoped_messages
+                    .get(&(tab_id.clone(), scope.clone()))
+                    .and_then(|msgs| msgs.iter().find(|m| m.id == msg_id))
+                    .is_some_and(|m| m.author_uid.is_empty() || m.author_uid == rec.sender);
+                if !sender_matches {
+                    return;
+                }
+            }
+            if rec.purpose == "edit" {
+                let new_text = ratchet_body_text(&rec.body);
+                if new_text.trim().is_empty() {
+                    return;
+                }
+                if let Some(msgs) = self
+                    .scoped_messages
+                    .get_mut(&(tab_id.clone(), scope.clone()))
+                    && let Some(m) = msgs.iter_mut().find(|m| m.id == msg_id)
+                {
+                    m.text = new_text.clone();
+                    m.edited = true;
+                }
+                let srv = &mut self.ui_state.servers[target_idx];
+                if let Some(m) = srv.messages.iter_mut().find(|m| m.id == msg_id) {
+                    m.text = new_text;
+                    m.edited = true;
+                }
+                if let ChatScope::Dm(ref dm_id) = scope {
+                    let preview = self
+                        .scoped_messages
+                        .get(&(tab_id, scope.clone()))
+                        .and_then(|msgs| msgs.last())
+                        .map(|m| m.text.clone())
+                        .unwrap_or_default();
+                    if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id) {
+                        dm.last_preview = preview;
+                    }
+                }
+            } else {
+                if let Some(msgs) = self
+                    .scoped_messages
+                    .get_mut(&(tab_id.clone(), scope.clone()))
+                {
+                    msgs.retain(|m| m.id != msg_id);
+                }
+                let srv = &mut self.ui_state.servers[target_idx];
+                srv.messages.retain(|m| m.id != msg_id);
+                self.ratchet_msg_lookup
+                    .retain(|(tid, _), (_, id)| !(tid == &tab_id && *id == msg_id));
+                if let ChatScope::Dm(ref dm_id) = scope {
+                    let preview = self
+                        .scoped_messages
+                        .get(&(tab_id, scope.clone()))
+                        .and_then(|msgs| msgs.last())
+                        .map(|m| m.text.clone())
+                        .unwrap_or_default();
+                    if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id) {
+                        dm.last_preview = preview;
+                    }
+                }
+            }
+            return;
+        }
+
+        if rec.purpose != "chat" {
+            return;
+        }
+        let plain = ratchet_body_text(&rec.body);
+        let is_group = rec.scope == "group";
+        let dm_id = if is_group {
+            if !rec.conversation.is_empty() {
+                rec.conversation.clone()
+            } else if !rec.peer.is_empty() {
+                rec.peer.clone()
+            } else {
+                rec.sender.clone()
+            }
+        } else if !rec.peer.is_empty() {
+            rec.peer.clone()
+        } else if !rec.conversation.is_empty() {
+            rec.conversation.clone()
+        } else {
+            rec.sender.clone()
+        };
         if !rec.key.is_empty() {
             let seen = self.seen_ratchet_keys.entry(tab_id.clone()).or_default();
             if !seen.insert(rec.key.clone()) {
@@ -2368,6 +2550,19 @@ impl ClientUiBridge {
             ..Default::default()
         };
         let msg_scope = ChatScope::Dm(dm_id.clone());
+        if !rec.key.is_empty() {
+            self.ratchet_msg_lookup
+                .insert((tab_id.clone(), rec.key.clone()), (msg_scope.clone(), id));
+        }
+        if !rec.logical_id.is_empty() {
+            let sem = ratchet_semantic_key(&rec.sender, &rec.logical_id);
+            self.ratchet_msg_lookup
+                .entry((tab_id.clone(), sem))
+                .or_insert_with(|| (msg_scope.clone(), id));
+            self.ratchet_msg_lookup
+                .entry((tab_id.clone(), rec.logical_id.clone()))
+                .or_insert_with(|| (msg_scope.clone(), id));
+        }
         let is_active_tab = target_idx == self.ui_state.active_server_idx;
         let view_matches = {
             let srv = &mut self.ui_state.servers[target_idx];
@@ -2386,11 +2581,16 @@ impl ClientUiBridge {
         if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
             dm.last_preview = plain.clone();
             dm.e2ee_state = E2eeBadgeState::Encrypted;
-            if !rec.is_self && !view_matches {
+            if is_group {
+                dm.is_group = true;
+                dm.peer_uid.clear();
+            }
+            if is_new && !rec.is_self && !view_matches {
                 dm.unread_count = dm.unread_count.saturating_add(1);
             }
         } else {
-            let conv_title = if rec.is_self
+            let conv_title = if is_group
+                || rec.is_self
                 || rec.sender.is_empty()
                 || (!local_uid.is_empty() && rec.sender == local_uid)
             {
@@ -2400,16 +2600,21 @@ impl ClientUiBridge {
             };
             srv.dm_conversations.push(DmConversationItem {
                 id: dm_id.clone(),
-                peer_uid: dm_id.clone(),
+                peer_uid: if is_group {
+                    String::new()
+                } else {
+                    dm_id.clone()
+                },
                 title: sanitize_display_text(&conv_title),
+                is_group,
                 last_preview: plain.clone(),
                 last_timestamp: String::new(),
-                unread_count: u32::from(!rec.is_self && !view_matches),
+                unread_count: u32::from(is_new && !rec.is_self && !view_matches),
                 e2ee_state: E2eeBadgeState::Encrypted,
                 ..Default::default()
             });
         }
-        if !rec.is_self {
+        if is_new && !rec.is_self {
             if !view_matches {
                 srv.unread_count = srv.unread_count.saturating_add(1);
             }
@@ -2420,7 +2625,9 @@ impl ClientUiBridge {
             self.maybe_show_native_toast(&tab_id, &dm_id, &title, &plain, true);
             self.play_sound_cue("dm");
         }
-        self.sync_unread_tray();
+        if is_new {
+            self.sync_unread_tray();
+        }
     }
 
     fn project_decrypted_multidevice_dm(
@@ -5101,6 +5308,8 @@ impl ClientUiBridge {
         self.scoped_messages
             .retain(|(tid, _), _| tid != &removed.tab_id);
         self.seen_ratchet_keys.remove(&removed.tab_id);
+        self.ratchet_msg_lookup
+            .retain(|(tid, _), _| tid != &removed.tab_id);
         self.client_id_to_uid.remove(&removed.tab_id);
         self.role_policy_revision.remove(&removed.tab_id);
         self.server_roles_by_tab.remove(&removed.tab_id);
@@ -5360,24 +5569,35 @@ impl ClientUiBridge {
             self.latest_send_seq_by_tab.insert(tab_id.clone(), send_seq);
         }
 
-        let (wire_scope, target) = match scope {
-            ComposerScope::Server => ("global", String::new()),
+        let (wire_scope, target, is_group_conversation) = match scope {
+            ComposerScope::Server => ("global", String::new(), false),
             ComposerScope::Direct => {
-                let peer = dm_id
-                    .or_else(|| {
-                        target_idx
-                            .and_then(|idx| self.ui_state.servers.get(idx))
-                            .and_then(|s| s.active_dm())
-                            .map(|d| {
+                let srv_opt = target_idx.and_then(|idx| self.ui_state.servers.get(idx));
+                let matched_conv = srv_opt.and_then(|s| match dm_id.as_deref() {
+                    Some(id) => s
+                        .dm_conversations
+                        .iter()
+                        .find(|d| d.id == id || (!d.peer_uid.is_empty() && d.peer_uid == id)),
+                    None => s.active_dm(),
+                });
+                if let Some(conv) = matched_conv
+                    && conv.is_group
+                {
+                    ("group", conv.id.clone(), true)
+                } else {
+                    let peer = dm_id
+                        .or_else(|| {
+                            matched_conv.map(|d| {
                                 if !d.peer_uid.is_empty() {
                                     d.peer_uid.clone()
                                 } else {
                                     d.id.clone()
                                 }
                             })
-                    })
-                    .unwrap_or_default();
-                ("direct", peer)
+                        })
+                        .unwrap_or_default();
+                    ("direct", peer, false)
+                }
             }
             ComposerScope::Channel => {
                 let ch = if channel_id > 0 {
@@ -5388,9 +5608,9 @@ impl ClientUiBridge {
                         .map_or(0, |s| s.active_channel_id)
                 };
                 if ch > 0 {
-                    ("channel", ch.to_string())
+                    ("channel", ch.to_string(), false)
                 } else {
-                    ("global", String::new())
+                    ("global", String::new(), false)
                 }
             }
         };
@@ -5403,7 +5623,21 @@ impl ClientUiBridge {
         let tab_for_task = tab_id.clone();
         let reply_for_task = reply_preview.clone();
         if !self.spawn_task(async move {
-            let res = if !tab_for_task.is_empty() {
+            let res = if is_group_conversation {
+                let effective_tab = if !tab_for_task.is_empty() {
+                    tab_for_task.clone()
+                } else {
+                    app.list_tabs()
+                        .into_iter()
+                        .find(|t| t.active)
+                        .map(|t| t.id)
+                        .unwrap_or_default()
+                };
+                let reference = new_client_msg_id();
+                app.send_conversation_for_tab(&effective_tab, &target, &body, &reference)
+                    .await
+                    .map(|_| ())
+            } else if !tab_for_task.is_empty() {
                 app.send_chat_reply_for_tab(&tab_for_task, &scope_str, &target, &body, reply_i64)
                     .await
             } else {
@@ -5492,6 +5726,38 @@ impl ClientUiBridge {
         if let Some(srv) = self.ui_state.active_server_mut() {
             srv.messages = cached;
         }
+    }
+
+    fn message_is_encrypted(&self, tab_id: &str, msg_id: u64) -> bool {
+        if self
+            .ui_state
+            .servers
+            .iter()
+            .find(|s| s.tab_id == tab_id)
+            .is_some_and(|srv| {
+                srv.messages
+                    .iter()
+                    .any(|m| m.id == msg_id && m.e2ee_state == E2eeBadgeState::Encrypted)
+            })
+        {
+            return true;
+        }
+        self.scoped_messages.iter().any(|((tid, _), msgs)| {
+            tid == tab_id
+                && msgs
+                    .iter()
+                    .any(|m| m.id == msg_id && m.e2ee_state == E2eeBadgeState::Encrypted)
+        })
+    }
+
+    fn message_is_encrypted_dm(&self, tab_id: &str, msg_id: u64) -> bool {
+        self.scoped_messages.iter().any(|((tid, scope), msgs)| {
+            tid == tab_id
+                && matches!(scope, ChatScope::Dm(_))
+                && msgs
+                    .iter()
+                    .any(|m| m.id == msg_id && m.e2ee_state == E2eeBadgeState::Encrypted)
+        })
     }
 
     fn mutate_tab_message<F>(&mut self, tab_id: &str, msg_id: u64, mut f: F)

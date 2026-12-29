@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use noxa_client::app::chat_tools::ChatOutboxEntry;
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
     DmDeviceCache, DmTrustStore, DmTrustedDevice, ERR_DM_DEVICES_UNVERIFIED, ERR_PEER_NO_E2E_KEY,
@@ -41,7 +42,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 use zeroize::Zeroizing;
 
-use crate::bridge::BridgeEvent;
+use crate::bridge::LocalRatchetBridgeEvent;
 
 const KEY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const OLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -83,7 +84,7 @@ struct TabRatchetEntry {
 }
 
 struct LocalBridgeSink {
-    tx: mpsc::Sender<BridgeEvent>,
+    tx: mpsc::UnboundedSender<LocalRatchetBridgeEvent>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
 }
 
@@ -140,12 +141,13 @@ impl HostE2eeHooks {
         *self.app.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(app);
     }
 
-    /// Attaches the trusted local bridge event sender so locally decrypted
-    /// ratchet records flow directly into [`ClientUiBridge`] without ever
-    /// passing through the untrusted `"event"` server stream.
+    /// Attaches the dedicated lossless local bridge event sender so locally
+    /// decrypted ratchet records flow directly into [`ClientUiBridge`] without
+    /// ever passing through the untrusted `"event"` server stream or dropping
+    /// on bounded server-event queue pressure.
     pub fn attach_local_bridge_sink(
         &self,
-        tx: mpsc::Sender<BridgeEvent>,
+        tx: mpsc::UnboundedSender<LocalRatchetBridgeEvent>,
         repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     ) {
         *self
@@ -897,7 +899,7 @@ impl HostE2eeHooks {
         }
     }
 
-    fn emit_local_ratchet_record(&self, cm: &ConnManager, rec: RatchetRecord) {
+    fn emit_local_ratchet_record(&self, cm: &ConnManager, rec: RatchetRecord, is_new: bool) {
         if rec.protocol != RATCHET_PROTOCOL {
             return;
         }
@@ -907,9 +909,10 @@ impl HostE2eeHooks {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(sink) = sink_guard.as_ref() {
-            let _ = sink.tx.try_send(BridgeEvent::LocalRatchetMessage {
+            let _ = sink.tx.send(LocalRatchetBridgeEvent {
                 tab_id,
                 record: Box::new(rec),
+                is_new,
             });
             if let Some(ctx) = sink
                 .repaint_ctx
@@ -921,7 +924,13 @@ impl HostE2eeHooks {
             }
         } else if let Ok(val) = serde_json::to_value(&rec) {
             // Dedicated event name that ConnManager never emits from MSG_EVENT.
-            cm.emit("local_ratchet_message", val);
+            cm.emit(
+                "local_ratchet_message",
+                serde_json::json!({
+                    "record": val,
+                    "is_new": is_new,
+                }),
+            );
         }
     }
 }
@@ -1153,6 +1162,45 @@ impl RatchetAppHook for HostRatchetHook {
         })
     }
 
+    fn check_outbox_cancelable<'a>(
+        &'a self,
+        cm: &'a ConnManager,
+        entry: &'a ChatOutboxEntry,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if entry.scope != "direct" || !entry.attempted || !self.is_configured(cm) {
+                return Ok(());
+            }
+            let consumer = if let Some(c) = self.hooks.active_ratchet_consumer(cm) {
+                Some(c)
+            } else {
+                self.hooks
+                    .ensure_manager_for_ref_async(cm)
+                    .await
+                    .ok()
+                    .and_then(|mgr| mgr.ratchet_consumer_on(None).ok())
+            };
+            let Some(consumer) = consumer else {
+                return Err(
+                    "this message may still be delivered: connect to resolve it first, or remove it acknowledging that it may still arrive"
+                        .to_owned(),
+                );
+            };
+            let entry_id = entry.id.clone();
+            let state = tokio::task::spawn_blocking(move || consumer.logical_state(&entry_id))
+                .await
+                .map_err(|e| format!("ratchet outbox check task panicked: {e}"))?
+                .map_err(|e| ratchet_failure(&e))?;
+            if state == "pending" {
+                return Err(
+                    "this message may still be delivered; retry to resolve it, or remove it acknowledging that it may still arrive"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        })
+    }
+
     fn erase_cleared_archive(&self, cm: &ConnManager, peer: &str) {
         self.hooks.erase_cleared_archive_on(cm, peer);
     }
@@ -1328,7 +1376,8 @@ impl RatchetSessionHost for ConnRatchetHost {
             return;
         }
         for rec in records {
-            self.hooks.emit_local_ratchet_record(&self.cm, rec.clone());
+            self.hooks
+                .emit_local_ratchet_record(&self.cm, rec.clone(), false);
         }
     }
 
@@ -1342,7 +1391,7 @@ impl RatchetSessionHost for ConnRatchetHost {
         let data = val.get("data").unwrap_or(&Value::Null);
         if kind == "ratchet_message" {
             if let Ok(rec) = serde_json::from_value::<RatchetRecord>(data.clone()) {
-                self.hooks.emit_local_ratchet_record(&self.cm, rec);
+                self.hooks.emit_local_ratchet_record(&self.cm, rec, true);
             }
             return;
         }

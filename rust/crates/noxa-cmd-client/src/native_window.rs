@@ -32,14 +32,31 @@ const MAX_OPEN_HISTORY: usize = 64;
 
 /// Builds the ADR-001 frameless [`eframe::NativeOptions`] viewport
 /// (`with_decorations(false)`, `1280×800`, min `960×600`).
+///
+/// Until a real OS tray icon backend is attached (`has_os_tray == true`),
+/// starting minimized leaves the viewport visible on the OS taskbar (minimized
+/// via [`ViewportCommand::Minimized(true)`] in [`EframeWindowHost::hide_to_tray`])
+/// instead of hiding it invisibly with `with_visible(false)` so the user can
+/// always restore the window from the taskbar.
 #[must_use]
 pub fn build_native_options(title: &str, start_hidden: bool) -> eframe::NativeOptions {
+    build_native_options_with_tray(title, start_hidden, false)
+}
+
+/// Same as [`build_native_options`] with an explicit flag indicating whether a
+/// real OS system tray icon is available to restore an invisibly hidden window.
+#[must_use]
+pub fn build_native_options_with_tray(
+    title: &str,
+    start_hidden: bool,
+    has_os_tray: bool,
+) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
         .with_decorations(false)
         .with_inner_size(DEFAULT_WINDOW_SIZE)
         .with_min_inner_size(MIN_WINDOW_SIZE);
-    if start_hidden {
+    if start_hidden && has_os_tray {
         viewport = viewport.with_visible(false);
     }
     eframe::NativeOptions {
@@ -53,6 +70,7 @@ pub fn build_native_options(title: &str, start_hidden: bool) -> eframe::NativeOp
 /// [`egui::ViewportCommand`]s.
 pub struct EframeWindowHost {
     title: String,
+    has_os_tray: bool,
     egui_ctx: Mutex<Option<egui::Context>>,
     pending_commands: Mutex<VecDeque<ViewportCommand>>,
     close_requested: AtomicBool,
@@ -79,6 +97,7 @@ impl EframeWindowHost {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
+            has_os_tray: false,
             egui_ctx: Mutex::new(None),
             pending_commands: Mutex::new(VecDeque::new()),
             close_requested: AtomicBool::new(false),
@@ -93,6 +112,20 @@ impl EframeWindowHost {
             opened_urls: Mutex::new(VecDeque::new()),
             opened_folders: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Configures whether a real OS system tray icon is available to restore a
+    /// hidden window (defaults to `false` until Wave C2 wires a native tray).
+    #[must_use]
+    pub fn with_os_tray(mut self, has_os_tray: bool) -> Self {
+        self.has_os_tray = has_os_tray;
+        self
+    }
+
+    /// Reports whether a real OS system tray backend is attached.
+    #[must_use]
+    pub fn has_os_tray(&self) -> bool {
+        self.has_os_tray
     }
 
     /// Attaches the live `eframe` [`egui::Context`] so background calls to
@@ -189,8 +222,15 @@ impl DesktopWindowHost for EframeWindowHost {
     }
 
     fn hide_to_tray(&self) {
-        self.hidden.store(true, Ordering::Release);
-        self.enqueue(ViewportCommand::Visible(false));
+        if self.has_os_tray {
+            self.hidden.store(true, Ordering::Release);
+            self.enqueue(ViewportCommand::Visible(false));
+        } else {
+            // Without a real OS tray icon, minimize to the taskbar rather than
+            // hiding invisibly so the user can always restore the window.
+            self.minimized.store(true, Ordering::Release);
+            self.enqueue(ViewportCommand::Minimized(true));
+        }
     }
 
     fn show_from_tray(&self) {
@@ -328,6 +368,7 @@ pub struct NoxaEframeApp {
     last_frame_at: Instant,
     summary: Arc<Mutex<HeadlessRunSummary>>,
     ctx_attached: bool,
+    on_first_frame: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl NoxaEframeApp {
@@ -345,6 +386,54 @@ impl NoxaEframeApp {
             last_frame_at: Instant::now(),
             summary,
             ctx_attached: false,
+            on_first_frame: None,
+        }
+    }
+
+    /// Registers a one-shot callback fired immediately after the first
+    /// successful frame render (used to defer post-update readiness
+    /// confirmation until `eframe` GPU/window initialization succeeds).
+    #[must_use]
+    pub fn with_on_first_frame(mut self, callback: Box<dyn FnOnce() + Send>) -> Self {
+        self.on_first_frame = Some(callback);
+        self
+    }
+
+    /// Executes one UI render pass, flushes queued viewport commands, records
+    /// frame stats, and triggers the deferred first-frame callback once.
+    pub fn render_ui_frame(&mut self, ui: &mut egui::Ui) {
+        let now = Instant::now();
+        let dt_secs = now
+            .saturating_duration_since(self.last_frame_at)
+            .as_secs_f32()
+            .clamp(1.0 / 240.0, 0.1);
+        self.last_frame_at = now;
+
+        let Some(bridge) = self.bridge.as_mut() else {
+            return;
+        };
+
+        let _rt_guard = self.runtime.enter();
+
+        let actions = bridge.render_ui(ui, dt_secs);
+        let action_count = actions.len();
+        for action in actions {
+            bridge.dispatch_rendered_ui_action(action);
+        }
+
+        resize_edges(ui);
+
+        self.flush_viewport_commands(ui.ctx());
+
+        {
+            let mut s = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+            s.frames_rendered += 1;
+            s.total_actions_dispatched += action_count;
+            s.close_requested = self.host.is_close_requested();
+        }
+
+        if let Some(cb) = self.on_first_frame.take() {
+            cb();
         }
     }
 
@@ -420,33 +509,7 @@ impl eframe::App for NoxaEframeApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let now = Instant::now();
-        let dt_secs = now
-            .saturating_duration_since(self.last_frame_at)
-            .as_secs_f32()
-            .clamp(1.0 / 240.0, 0.1);
-        self.last_frame_at = now;
-
-        let Some(bridge) = self.bridge.as_mut() else {
-            return;
-        };
-
-        let _rt_guard = self.runtime.enter();
-
-        let actions = bridge.render_ui(ui, dt_secs);
-        let action_count = actions.len();
-        for action in actions {
-            bridge.dispatch_rendered_ui_action(action);
-        }
-
-        resize_edges(ui);
-
-        self.flush_viewport_commands(ui.ctx());
-
-        let mut s = self.summary.lock().unwrap_or_else(|e| e.into_inner());
-        s.frames_rendered += 1;
-        s.total_actions_dispatched += action_count;
-        s.close_requested = self.host.is_close_requested();
+        self.render_ui_frame(ui);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -464,7 +527,20 @@ pub fn run_eframe_host(
     bridge: ClientUiBridge,
     runtime: tokio::runtime::Handle,
 ) -> Result<HeadlessRunSummary, String> {
-    let options = build_native_options(title, start_hidden);
+    run_eframe_host_with_ready_hook(title, start_hidden, host, bridge, runtime, None)
+}
+
+/// Same as [`run_eframe_host`] with an optional one-shot callback invoked after
+/// the first successful frame render.
+pub fn run_eframe_host_with_ready_hook(
+    title: &str,
+    start_hidden: bool,
+    host: Arc<EframeWindowHost>,
+    bridge: ClientUiBridge,
+    runtime: tokio::runtime::Handle,
+    on_first_frame: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<HeadlessRunSummary, String> {
+    let options = build_native_options_with_tray(title, start_hidden, host.has_os_tray());
     let summary = Arc::new(Mutex::new(HeadlessRunSummary {
         frames_rendered: 0,
         total_events_drained: 0,
@@ -480,12 +556,14 @@ pub fn run_eframe_host(
         Box::new(move |cc| {
             host.attach_context(cc.egui_ctx.clone());
             bridge.attach_repaint_context(cc.egui_ctx.clone());
-            Ok(Box::new(NoxaEframeApp::new(
-                bridge,
-                host,
-                runtime,
-                summary_for_app,
-            )))
+            if start_hidden && !host.has_os_tray() && !host.is_minimized() {
+                host.minimize();
+            }
+            let mut app = NoxaEframeApp::new(bridge, host, runtime, summary_for_app);
+            if let Some(cb) = on_first_frame {
+                app = app.with_on_first_frame(cb);
+            }
+            Ok(Box::new(app))
         }),
     );
 
@@ -506,7 +584,11 @@ pub(crate) fn normalize_windows_explorer_path(path: &Path) -> PathBuf {
         return path.to_path_buf();
     };
     if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
             return PathBuf::from(format!(r"\\{}", &rest[4..]));
         }
         if rest.len() >= 3
@@ -587,6 +669,14 @@ mod tests {
         assert_eq!(
             normalize_windows_explorer_path(Path::new("/home/user/downloads")),
             PathBuf::from("/home/user/downloads")
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\C:\数据")),
+            PathBuf::from(r"C:\数据")
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\UNC\服务器\共享")),
+            PathBuf::from(r"\\服务器\共享")
         );
     }
 }

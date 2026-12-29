@@ -33,7 +33,7 @@ use crate::audio_cues::{AudioCueResolver, AudioPlaybackBackend, NullAudioPlaybac
 use crate::bridge::{BridgeConfig, ClientUiBridge};
 use crate::cli::{CliCommand, ClientDiagnostics, ClientLaunchConfig, USAGE, parse_cli_args};
 use crate::e2ee_hooks::HostE2eeHooks;
-use crate::native_window::{EframeWindowHost, run_eframe_host};
+use crate::native_window::{EframeWindowHost, run_eframe_host_with_ready_hook};
 
 /// Platform desktop window surface contract.
 ///
@@ -558,6 +558,13 @@ impl UpdateSupervisorPlan {
     }
 }
 
+pub(crate) fn ensure_production_exclusive_rename_supported(is_linux: bool) -> Result<(), String> {
+    if !is_linux {
+        return Err("update supervisor rollback is not supported on this platform yet".to_owned());
+    }
+    Ok(())
+}
+
 /// Runs updater supervisor handoff mode (`--noxa-update-supervisor`), reading
 /// the bounded [`UpdateSupervisorPlan`] JSON from stdin and supervising the
 /// replacement child via [`RecoveryManager::launch_updated_client`].
@@ -565,6 +572,9 @@ impl UpdateSupervisorPlan {
 /// The supervisor NEVER confirms the replacement client's readiness itself —
 /// only the launched replacement child calls [`StartupConfirmation::confirm`].
 pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Result<(), String> {
+    // Fail closed before launching an unrecoverable replacement on platforms
+    // where DefaultExclusiveRename is not yet implemented (Wave C2 Win32/macOS).
+    ensure_production_exclusive_rename_supported(cfg!(target_os = "linux"))?;
     let current_exe =
         std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
     let stdin = std::io::stdin();
@@ -576,7 +586,6 @@ pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Res
         &current_exe,
         &env,
         &OsProcessLauncher,
-        // shortcut: DefaultExclusiveRename returns Unsupported on Windows/macOS; wire Win32 ReplaceFileW/MoveFileExW adapter in Wave C2
         Arc::new(DefaultExclusiveRename),
         out,
     )
@@ -725,6 +734,9 @@ pub struct PreparedClientSession {
     pub single_instance_acquired: bool,
     pub start_hidden: bool,
     pub bridge: Option<ClientUiBridge>,
+    /// Deferred post-update readiness handshake for native `eframe` mode;
+    /// confirmed only after the first successful GPU frame render.
+    pub pending_startup_confirmation: Option<StartupConfirmation>,
     _single_instance_guard: Option<FileSingleInstanceLock>,
     _log_guard: Option<DailyLogGuard>,
 }
@@ -804,6 +816,7 @@ where
                     single_instance_acquired: false,
                     start_hidden,
                     bridge: None,
+                    pending_startup_confirmation: None,
                     _single_instance_guard: None,
                     _log_guard: log_guard,
                 });
@@ -866,19 +879,30 @@ where
     let _ = host.set_opacity(settings.window_opacity);
     host.set_always_on_top(settings.always_on_top);
 
-    if started_after_update {
-        confirmation
-            .confirm(u64::from(std::process::id()))
-            .await
-            .map_err(|e| format!("confirm post-update startup readiness: {e}"))?;
-        info!("confirmed post-update startup readiness with parent updater");
-    }
+    let pending_startup_confirmation = if started_after_update {
+        if cfg.headless {
+            confirmation
+                .confirm(u64::from(std::process::id()))
+                .await
+                .map_err(|e| format!("confirm post-update startup readiness: {e}"))?;
+            info!("confirmed post-update startup readiness with parent updater");
+            None
+        } else {
+            // Defer confirmation in native eframe mode until the first GPU
+            // frame renders successfully so GPU/window init failures still
+            // trigger updater rollback.
+            Some(confirmation)
+        }
+    } else {
+        None
+    };
 
     Ok(PreparedClientSession {
         data_dir,
         single_instance_acquired,
         start_hidden,
         bridge: Some(bridge),
+        pending_startup_confirmation,
         _single_instance_guard: single_instance_guard,
         _log_guard: log_guard,
     })
@@ -945,6 +969,7 @@ where
         single_instance_acquired,
         start_hidden,
         bridge,
+        pending_startup_confirmation,
         _single_instance_guard,
         _log_guard,
     } = session;
@@ -962,8 +987,38 @@ where
         });
     };
 
+    let rt_handle = runtime.handle().clone();
+    let on_first_frame: Option<Box<dyn FnOnce() + Send>> =
+        pending_startup_confirmation.map(|confirmation| {
+            let rt = rt_handle.clone();
+            Box::new(move || {
+                rt.spawn(async move {
+                    match confirmation.confirm(u64::from(std::process::id())).await {
+                        Ok(()) => {
+                            info!(
+                                "confirmed post-update startup readiness with parent updater after first frame"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "failed to confirm post-update startup readiness after first frame"
+                            );
+                        }
+                    }
+                });
+            }) as Box<dyn FnOnce() + Send>
+        });
+
     let title = host.title().to_owned();
-    let summary = run_eframe_host(&title, start_hidden, host, bridge, runtime.handle().clone())?;
+    let summary = run_eframe_host_with_ready_hook(
+        &title,
+        start_hidden,
+        host,
+        bridge,
+        rt_handle,
+        on_first_frame,
+    )?;
     info!(
         frames = summary.frames_rendered,
         events = summary.total_events_drained,
@@ -1274,5 +1329,21 @@ pub async fn dispatch_cli<S: AsRef<str>>(argv: &[S], out: &mut impl Write) -> Re
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_production_exclusive_rename_supported;
+
+    #[test]
+    fn production_exclusive_rename_fails_closed_on_non_linux() {
+        assert!(ensure_production_exclusive_rename_supported(true).is_ok());
+        let err = ensure_production_exclusive_rename_supported(false)
+            .expect_err("non-Linux production supervisor must fail closed");
+        assert!(
+            err.contains("not supported on this platform"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -22,7 +22,7 @@ pub use audio_cues::{
 pub use bridge::{
     BRIDGE_EVENT_CHANNEL_CAPACITY, BridgeAsyncOutcome, BridgeConfig, BridgeDesktopHooks,
     BridgeEvent, BridgeEventSink, BridgeTrayBackend, ClientUiBridge, LOCAL_RATCHET_MSG_ID_BASE,
-    TraySnapshot,
+    LocalRatchetBridgeEvent, TraySnapshot,
 };
 pub use cli::{
     CliCommand, ClientDiagnostics, ClientLaunchConfig, DesktopCapabilities, ProtocolUrl, USAGE,
@@ -39,5 +39,5 @@ pub use host::{
 };
 pub use native_window::{
     DEFAULT_WINDOW_SIZE, EframeWindowHost, MIN_WINDOW_SIZE, NoxaEframeApp, build_native_options,
-    run_eframe_host,
+    build_native_options_with_tray, run_eframe_host, run_eframe_host_with_ready_hook,
 };
