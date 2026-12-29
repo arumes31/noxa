@@ -2847,6 +2847,7 @@ dependencies = [
  "noxa-safecast",
  "noxa-tlscert",
  "noxa-traffic",
+ "rcgen",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -2859,6 +2860,7 @@ dependencies = [
  "tokio-postgres-rustls",
  "tracing",
  "url",
+ "x509-parser",
  "zeroize",
 ]
 
