@@ -2026,6 +2026,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-cmd-client"
+version = "0.7.1"
+dependencies = [
+ "async-trait",
+ "cap-std",
+ "egui",
+ "noxa-auth",
+ "noxa-authorization",
+ "noxa-broadcast",
+ "noxa-chatcrypto",
+ "noxa-client",
+ "noxa-client-updater",
+ "noxa-config",
+ "noxa-netproto",
+ "noxa-server",
+ "noxa-state",
+ "noxa-store",
+ "noxa-tlscert",
+ "noxa-ui",
+ "noxa-version",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "noxa-cmd-e2e"
 version = "0.7.1"
 dependencies = [
