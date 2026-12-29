@@ -246,10 +246,10 @@ fn ensure_recording_directory(dir: &Path) -> Result<bool, RecorderError> {
     }
     #[cfg(windows)]
     {
-        return Err(RecorderError::with_context(
+        Err(RecorderError::with_context(
             ErrorKind::InvalidConfig,
             "Windows recording directory must already exist with its acknowledged restricted NTFS DACL",
-        ));
+        ))
     }
     #[cfg(not(windows))]
     {

@@ -2620,6 +2620,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxa-client-win32"
+version = "0.7.1"
+dependencies = [
+ "noxa-client",
+ "noxa-client-updater",
+ "serde_json",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "noxa-cmd-adduser"
 version = "0.7.1"
 dependencies = [
@@ -2654,15 +2666,18 @@ dependencies = [
  "noxa-chatcrypto",
  "noxa-client",
  "noxa-client-updater",
+ "noxa-client-win32",
  "noxa-config",
  "noxa-e2ee",
  "noxa-netproto",
+ "noxa-quicconn",
  "noxa-server",
  "noxa-state",
  "noxa-store",
  "noxa-tlscert",
  "noxa-ui",
  "noxa-version",
+ "rustls",
  "serde",
  "serde_json",
  "time",

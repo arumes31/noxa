@@ -158,6 +158,7 @@ pub fn open_shared(
 ) -> Result<Handle, Error> {
     let (resolved, dir_meta) = canonical_dir(dir.as_ref())?;
     let ns_json = encode_namespace(&ns);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut key = registry_key(&resolved, &ns_json);
 
     let mut map = shared_stores()

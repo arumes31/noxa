@@ -20,13 +20,16 @@ noxa-auth = { path = "../noxa-auth" }
 noxa-authorization = { path = "../noxa-authorization" }
 noxa-client = { path = "../noxa-client" }
 noxa-client-updater = { path = "../noxa-client-updater" }
+noxa-client-win32 = { path = "../noxa-client-win32" }
 noxa-e2ee = { path = "../noxa-e2ee" }
 noxa-netproto = { path = "../noxa-netproto" }
+noxa-quicconn = { path = "../noxa-quicconn" }
 noxa-ui = { path = "../noxa-ui" }
 noxa-version = { path = "../noxa-version" }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 url = "2"
 zeroize = "1"

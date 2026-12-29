@@ -11,19 +11,22 @@ use std::time::Duration;
 
 use egui::{RawInput, Rect, pos2};
 use noxa_client::desktop::{
-    FileSingleInstanceLock, StartupMode, StartupRequest, UPDATE_SUPERVISOR_ARGUMENT, WINDOW_TITLE,
-    build_window_launch_options, capture_launch, detect_startup_mode, prepare_startup,
+    BalloonNotifier, CaptureBoost, CpuSampler, DisplayCapturePower, FileSingleInstanceLock,
+    GamingOverlayController, StartupMode, StartupRequest, TrayBackend, UPDATE_SUPERVISOR_ARGUMENT,
+    WINDOW_TITLE, build_window_launch_options, capture_launch, detect_startup_mode,
+    prepare_startup,
 };
 use noxa_client::identity::IdentityManager;
+use noxa_client::login_passwords::LoginPasswordStore;
 use noxa_client::security::external_url::external_url;
 use noxa_client::security::logrotate::DailyLogWriter;
 use noxa_client::settings::load_settings_at;
 use noxa_client::tofu::KnownServers;
 use noxa_client_updater::{
-    AppliedClientUpdate, CancelToken, DefaultExclusiveRename, Error as UpdaterError,
-    ExclusiveRename, OsProcessLauncher, ProcessLauncher, RecoveryManager, StartupConfirmation,
-    StartupVerificationConfig, UpdateReadiness, UpdaterConfig, UpdaterEngine,
-    confirm_update_readiness, hash_update_executable, restored_child_environment,
+    AppliedClientUpdate, CancelToken, Error as UpdaterError, ExclusiveRename, OsProcessLauncher,
+    ProcessLauncher, RecoveryManager, StartupConfirmation, StartupVerificationConfig,
+    UpdateReadiness, UpdaterConfig, UpdaterEngine, confirm_update_readiness,
+    hash_update_executable, restored_child_environment,
 };
 use noxa_ui::UiAction;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -34,6 +37,7 @@ use crate::bridge::{BridgeConfig, ClientUiBridge};
 use crate::cli::{CliCommand, ClientDiagnostics, ClientLaunchConfig, USAGE, parse_cli_args};
 use crate::e2ee_hooks::HostE2eeHooks;
 use crate::native_window::{EframeWindowHost, run_eframe_host_with_ready_hook};
+use crate::quic_dialer::QuinnQuicDialer;
 
 /// Platform desktop window surface contract.
 ///
@@ -558,8 +562,10 @@ impl UpdateSupervisorPlan {
     }
 }
 
-pub(crate) fn ensure_production_exclusive_rename_supported(is_linux: bool) -> Result<(), String> {
-    if !is_linux {
+pub(crate) fn ensure_production_exclusive_rename_supported(
+    is_supported: bool,
+) -> Result<(), String> {
+    if !is_supported {
         return Err("update supervisor rollback is not supported on this platform yet".to_owned());
     }
     Ok(())
@@ -573,8 +579,12 @@ pub(crate) fn ensure_production_exclusive_rename_supported(is_linux: bool) -> Re
 /// only the launched replacement child calls [`StartupConfirmation::confirm`].
 pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Result<(), String> {
     // Fail closed before launching an unrecoverable replacement on platforms
-    // where DefaultExclusiveRename is not yet implemented (Wave C2 Win32/macOS).
-    ensure_production_exclusive_rename_supported(cfg!(target_os = "linux"))?;
+    // without an atomic no-replace rename backend (Linux uses renameat2,
+    // Windows uses Win32ExclusiveRename MoveFileExW(src, dst, 0)).
+    ensure_production_exclusive_rename_supported(cfg!(any(
+        target_os = "linux",
+        target_os = "windows"
+    )))?;
     let current_exe =
         std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
     let stdin = std::io::stdin();
@@ -586,7 +596,7 @@ pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Res
         &current_exe,
         &env,
         &OsProcessLauncher,
-        Arc::new(DefaultExclusiveRename),
+        noxa_client_win32::default_exclusive_rename(),
         out,
     )
     .await
@@ -850,13 +860,20 @@ where
     let settings_path = data_dir.join("settings.json");
     let settings = load_settings_at(&settings_path);
     let known_servers = Arc::new(KnownServers::load_at(data_dir.join("known_servers.json")));
+    let key_protector = noxa_client_win32::default_key_protector();
     let identity_manager = IdentityManager::new(
         &data_dir,
         settings.active_identity.clone(),
         settings.identity_key_protection.clone(),
-        None,
+        Some(Arc::clone(&key_protector)),
     );
-    let e2ee_hooks = HostE2eeHooks::new(&data_dir, identity_manager.deletion_fence());
+    let e2ee_hooks = HostE2eeHooks::new_with_key_protector(
+        &data_dir,
+        identity_manager.deletion_fence(),
+        Arc::clone(&key_protector),
+    );
+    let login_password_store =
+        LoginPasswordStore::new(data_dir.join("login-passwords"), Arc::clone(&key_protector));
 
     let updater = Some(Arc::new(UpdaterEngine::new(UpdaterConfig::default())));
 
@@ -868,14 +885,62 @@ where
     bridge_cfg.app_config.config_dir = Some(data_dir.clone());
     bridge_cfg.app_config.known_servers = Some(known_servers);
     bridge_cfg.app_config.identity_manager = Some(identity_manager);
+    bridge_cfg.app_config.quic_dialer = Some(Arc::new(QuinnQuicDialer::new()));
     bridge_cfg.audio_cues = audio_cues;
     bridge_cfg.audio_playback = audio_playback;
     bridge_cfg.updater = updater;
     bridge_cfg.launch_hidden = start_hidden;
     bridge_cfg.initial_server_addr = cfg.initial_server_addr().map(str::to_owned);
     bridge_cfg.deep_link_url = cfg.protocol_url.as_ref().map(|u| u.server_addr.clone());
+    bridge_cfg.login_password_store = Some(login_password_store);
+
+    if !cfg.headless {
+        let platform = noxa_client_win32::build_platform_backends(None);
+        if cfg.data_dir.is_none()
+            && let Ok(exe) = std::env::current_exe()
+            && let Some(exe_str) = exe.to_str()
+        {
+            let _ = platform
+                .desktop_integration
+                .register_desktop_integration(exe_str);
+        }
+        bridge_cfg.taskbar_backend = Some(platform.taskbar_backend);
+        bridge_cfg.hotkeys_backend = Some(platform.hotkey_backend);
+        bridge_cfg.desktop_integration = Some(platform.desktop_integration);
+        bridge_cfg.display_power = Some(Arc::new(DisplayCapturePower::new(
+            platform.display_power_backend,
+        )));
+        bridge_cfg.priority_boost =
+            Some(Arc::new(CaptureBoost::new(platform.priority_boost_backend)));
+        bridge_cfg.cpu_sampler = Some(Arc::new(CpuSampler::new(platform.cpu_backend)));
+        bridge_cfg.balloon_notifier =
+            Some(Arc::new(BalloonNotifier::new(platform.balloon_backend)));
+        bridge_cfg.gaming_overlay = Some(Arc::new(GamingOverlayController::new(
+            platform.gaming_overlay_backend,
+        )));
+        bridge_cfg.toast_backend = Some(platform.toast_backend);
+        if noxa_client_win32::has_os_tray() {
+            bridge_cfg.os_tray_factory =
+                Some(Box::new(
+                    |callbacks| match noxa_client_win32::Win32TrayBackend::new(callbacks) {
+                        Ok(tray) => Some(tray as Arc<dyn TrayBackend>),
+                        Err(err) => {
+                            warn!(error = %err, "failed to initialize native OS tray backend");
+                            None
+                        }
+                    },
+                ));
+        }
+    }
 
     let bridge = ClientUiBridge::new(bridge_cfg);
+    if !cfg.headless
+        && cfg.data_dir.is_none()
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(exe_str) = exe.to_str()
+    {
+        let _ = bridge.toasts().init(exe_str, "");
+    }
     let _ = host.set_opacity(settings.window_opacity);
     host.set_always_on_top(settings.always_on_top);
 
@@ -956,7 +1021,11 @@ where
                 .to_owned(),
         );
     }
-    let host = Arc::new(EframeWindowHost::new(WINDOW_TITLE));
+    let host = Arc::new(
+        EframeWindowHost::new(WINDOW_TITLE)
+            .with_os_tray(noxa_client_win32::has_os_tray())
+            .with_window_control(noxa_client_win32::default_window_control_backend()),
+    );
     let session = runtime.block_on(prepare_client_session(
         cfg,
         Arc::clone(&host) as Arc<dyn DesktopWindowHost>,

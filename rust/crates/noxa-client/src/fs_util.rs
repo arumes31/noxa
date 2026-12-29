@@ -197,10 +197,10 @@ pub fn user_config_dir() -> io::Result<PathBuf> {
         {
             return Ok(PathBuf::from(appdata));
         }
-        return Err(io::Error::new(
+        Err(io::Error::new(
             io::ErrorKind::NotFound,
             "%AppData% is not defined",
-        ));
+        ))
     }
     #[cfg(target_os = "macos")]
     {

@@ -354,6 +354,7 @@ impl OsCommand {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn replace_command_arg(args: &mut [String], old_value: &str, new_value: &str) -> bool {
     let mut found = false;
     for arg in args.iter_mut() {
@@ -387,7 +388,7 @@ impl Command for OsCommand {
         #[cfg(windows)]
         {
             let _ = (root, sdp_name, output_name);
-            return Ok(());
+            Ok(())
         }
         #[cfg(target_os = "linux")]
         {

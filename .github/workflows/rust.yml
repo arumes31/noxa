@@ -87,3 +87,33 @@ jobs:
         run: rust/tools/parity.sh
       - name: Lane C units against the committed answers of Go
         run: rust/tools/golden.sh
+
+  windows-client:
+    name: Windows desktop client
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --component rustfmt --component clippy
+      - name: Clippy Windows client crates
+        run: cargo clippy --locked -p noxa-client-win32 -p noxa-cmd-client --all-targets -- -D warnings
+      - name: Test Windows client crates
+        run: cargo test --locked -p noxa-client-win32 -p noxa-cmd-client
+      - name: Build release binary
+        run: cargo build --release --locked -p noxa-cmd-client --bin noxa-client
+      - name: Smoke-check release binary
+        run: |
+          $ver = & target\release\noxa-client.exe --version
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($ver)) {
+            throw "noxa-client.exe --version failed (exit=$LASTEXITCODE)"
+          }
+          Write-Host "noxa-client.exe --version => $ver"

@@ -14,6 +14,7 @@ pub mod cli;
 pub mod e2ee_hooks;
 pub mod host;
 pub mod native_window;
+pub mod quic_dialer;
 
 pub use audio_cues::{
     AudioCueKind, AudioCueResolver, AudioPlaybackBackend, MAX_AUDIO_CUE_BYTES, NullAudioPlayback,
@@ -41,3 +42,4 @@ pub use native_window::{
     DEFAULT_WINDOW_SIZE, EframeWindowHost, MIN_WINDOW_SIZE, NoxaEframeApp, build_native_options,
     build_native_options_with_tray, run_eframe_host, run_eframe_host_with_ready_hook,
 };
+pub use quic_dialer::QuinnQuicDialer;

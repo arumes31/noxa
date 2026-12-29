@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{CursorIcon, ResizeDirection, UserAttentionType, ViewportCommand, WindowLevel};
-use noxa_client::desktop::WINDOW_TITLE;
+use noxa_client::desktop::{WINDOW_TITLE, WindowControlBackend, normalize_window_opacity};
 use noxa_client::security::external_url::external_url;
 use noxa_ui::UiAction;
 use tracing::{info, warn};
@@ -71,6 +71,7 @@ pub fn build_native_options_with_tray(
 pub struct EframeWindowHost {
     title: String,
     has_os_tray: bool,
+    window_control: Option<Arc<dyn WindowControlBackend>>,
     egui_ctx: Mutex<Option<egui::Context>>,
     pending_commands: Mutex<VecDeque<ViewportCommand>>,
     close_requested: AtomicBool,
@@ -98,6 +99,7 @@ impl EframeWindowHost {
         Self {
             title: title.into(),
             has_os_tray: false,
+            window_control: None,
             egui_ctx: Mutex::new(None),
             pending_commands: Mutex::new(VecDeque::new()),
             close_requested: AtomicBool::new(false),
@@ -115,10 +117,18 @@ impl EframeWindowHost {
     }
 
     /// Configures whether a real OS system tray icon is available to restore a
-    /// hidden window (defaults to `false` until Wave C2 wires a native tray).
+    /// hidden window (defaults to `false`; set via `noxa_client_win32::has_os_tray()`).
     #[must_use]
     pub fn with_os_tray(mut self, has_os_tray: bool) -> Self {
         self.has_os_tray = has_os_tray;
+        self
+    }
+
+    /// Attaches a platform [`WindowControlBackend`] (e.g. `Win32WindowControlBackend`
+    /// on Windows) to enable real layered-window opacity and taskbar flashing.
+    #[must_use]
+    pub fn with_window_control(mut self, backend: Arc<dyn WindowControlBackend>) -> Self {
+        self.window_control = Some(backend);
         self
     }
 
@@ -241,8 +251,14 @@ impl DesktopWindowHost for EframeWindowHost {
         self.enqueue(ViewportCommand::Focus);
     }
 
-    fn set_opacity(&self, _pct: i32) -> Result<(), String> {
-        Err("native window opacity is not supported by eframe/winit".to_owned())
+    fn set_opacity(&self, pct: i32) -> Result<(), String> {
+        let Some(ref wc) = self.window_control else {
+            return Err("native window opacity is not supported by eframe/winit".to_owned());
+        };
+        let normalized = normalize_window_opacity(pct);
+        wc.set_window_opacity(normalized)?;
+        self.opacity.store(normalized, Ordering::Release);
+        Ok(())
     }
 
     fn set_always_on_top(&self, on: bool) {
@@ -261,6 +277,9 @@ impl DesktopWindowHost for EframeWindowHost {
 
     fn flash(&self) {
         self.flash_count.fetch_add(1, Ordering::AcqRel);
+        if let Some(ref wc) = self.window_control {
+            let _ = wc.flash_window_once();
+        }
         self.enqueue(ViewportCommand::RequestUserAttention(
             UserAttentionType::Informational,
         ));

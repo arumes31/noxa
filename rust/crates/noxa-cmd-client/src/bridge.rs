@@ -11,15 +11,17 @@ use std::time::Instant;
 use noxa_authorization::{Capability, Role, RoleChange, RoleChangeKind};
 use noxa_client::app::{App, AppConfig, ConnectTabResult, DesktopHooks, TabInfo};
 use noxa_client::desktop::{
-    DisplayCapturePower, GamingOverlayController, GamingOverlaySnapshot, GamingOverlaySpeaker,
-    HotkeyEvent, HotkeyManager, NativeToastActivation, NativeToastManager, NativeToastRequest,
-    NoopTaskbarBackend, TrayBackend, TrayController, TrayIconKey, TrayMenuState,
-    UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend, UnsupportedHotkeyBackend,
-    UnsupportedToastBackend,
+    BalloonNotifier, CaptureBoost, CpuSampler, DesktopIntegrationBackend, DisplayCapturePower,
+    GamingOverlayController, GamingOverlaySnapshot, GamingOverlaySpeaker, HotkeyEvent,
+    HotkeyManager, NativeToastActivation, NativeToastManager, NativeToastRequest,
+    NoopDesktopIntegrationBackend, NoopTaskbarBackend, TaskbarBackend, TrayBackend, TrayController,
+    TrayIconKey, TrayMenuState, UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend,
+    UnsupportedHotkeyBackend, UnsupportedToastBackend,
 };
 use noxa_client::e2ee::{
     DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, open_scope, signed_e2e_key_record, unseal_channel_key,
 };
+use noxa_client::login_passwords::{LoginPasswordStore, LoginPasswords};
 use noxa_client::ratchet::{
     RATCHET_PROTOCOL, RatchetRecord, new_client_msg_id, ratchet_body_text, ratchet_semantic_key,
 };
@@ -328,19 +330,31 @@ pub struct TraySnapshot {
 }
 
 /// Safe `TrayBackend` implementation bridging [`TrayController`] to
-/// [`DesktopWindowHost`] and [`ClientUiBridge`].
+/// [`DesktopWindowHost`], [`ClientUiBridge`], and an optional native OS tray
+/// delegate (such as `Win32TrayBackend` on Windows).
 pub struct BridgeTrayBackend {
     host: Arc<dyn DesktopWindowHost>,
     tx: mpsc::Sender<BridgeEvent>,
+    delegate: Option<Arc<dyn TrayBackend>>,
     state: Mutex<TraySnapshot>,
 }
 
 impl BridgeTrayBackend {
     #[must_use]
     pub fn new(host: Arc<dyn DesktopWindowHost>, tx: mpsc::Sender<BridgeEvent>) -> Arc<Self> {
+        Self::with_delegate(host, tx, None)
+    }
+
+    #[must_use]
+    pub fn with_delegate(
+        host: Arc<dyn DesktopWindowHost>,
+        tx: mpsc::Sender<BridgeEvent>,
+        delegate: Option<Arc<dyn TrayBackend>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             host,
             tx,
+            delegate,
             state: Mutex::new(TraySnapshot::default()),
         })
     }
@@ -352,23 +366,35 @@ impl BridgeTrayBackend {
 }
 
 impl TrayBackend for BridgeTrayBackend {
-    fn set_icon(&self, key: TrayIconKey, _icon_bytes: &[u8]) {
+    fn set_icon(&self, key: TrayIconKey, icon_bytes: &[u8]) {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .icon_key = Some(key);
+        if let Some(ref delegate) = self.delegate {
+            delegate.set_icon(key, icon_bytes);
+        }
     }
 
     fn set_title(&self, title: &str) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).title = title.to_owned();
+        if let Some(ref delegate) = self.delegate {
+            delegate.set_title(title);
+        }
     }
 
     fn set_tooltip(&self, tooltip: &str) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).tooltip = tooltip.to_owned();
+        if let Some(ref delegate) = self.delegate {
+            delegate.set_tooltip(tooltip);
+        }
     }
 
     fn update_menu(&self, menu: &TrayMenuState) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).menu = Some(menu.clone());
+        if let Some(ref delegate) = self.delegate {
+            delegate.update_menu(menu);
+        }
     }
 
     fn show_window(&self) {
@@ -461,6 +487,11 @@ impl DesktopHooks for BridgeDesktopHooks {
     }
 }
 
+/// Factory constructing a native OS [`TrayBackend`] wired to the bridge's
+/// tray callbacks (show/hide window + command emission).
+pub type OsTrayBackendFactory =
+    Box<dyn FnOnce(noxa_client_win32::Win32TrayCallbacks) -> Option<Arc<dyn TrayBackend>>>;
+
 /// Optional dependency overrides for constructing a [`ClientUiBridge`].
 pub struct BridgeConfig {
     pub app_config: AppConfig,
@@ -475,6 +506,13 @@ pub struct BridgeConfig {
     pub display_power: Option<Arc<DisplayCapturePower>>,
     pub hotkeys_backend: Option<Arc<dyn noxa_client::desktop::HotkeyBackend>>,
     pub toast_backend: Option<Arc<dyn noxa_client::desktop::ToastBackend>>,
+    pub taskbar_backend: Option<Arc<dyn TaskbarBackend>>,
+    pub os_tray_factory: Option<OsTrayBackendFactory>,
+    pub desktop_integration: Option<Arc<dyn DesktopIntegrationBackend>>,
+    pub priority_boost: Option<Arc<CaptureBoost>>,
+    pub cpu_sampler: Option<Arc<CpuSampler>>,
+    pub balloon_notifier: Option<Arc<BalloonNotifier>>,
+    pub login_password_store: Option<LoginPasswordStore>,
     pub e2ee_hooks: Option<Arc<HostE2eeHooks>>,
 }
 
@@ -494,6 +532,13 @@ impl BridgeConfig {
             display_power: None,
             hotkeys_backend: None,
             toast_backend: None,
+            taskbar_backend: None,
+            os_tray_factory: None,
+            desktop_integration: None,
+            priority_boost: None,
+            cpu_sampler: None,
+            balloon_notifier: None,
+            login_password_store: None,
             e2ee_hooks: None,
         }
     }
@@ -554,6 +599,11 @@ pub struct ClientUiBridge {
     toasts: Arc<NativeToastManager>,
     gaming_overlay: Arc<GamingOverlayController>,
     display_power: Arc<DisplayCapturePower>,
+    desktop_integration: Arc<dyn DesktopIntegrationBackend>,
+    priority_boost: Arc<CaptureBoost>,
+    cpu_sampler: Arc<CpuSampler>,
+    balloon_notifier: Arc<BalloonNotifier>,
+    login_password_store: Option<LoginPasswordStore>,
     audio_cues: AudioCueResolver,
     audio_playback: Arc<dyn AudioPlaybackBackend>,
     updater: Option<Arc<UpdaterEngine>>,
@@ -602,6 +652,7 @@ impl Drop for ClientUiBridge {
         }
         if let Some((_, lease)) = self.active_capture_lease.take() {
             let _ = self.display_power.release(&lease);
+            self.priority_boost.set("capture", false);
         }
         self.pending_connect = None;
         self.ui_state.login.password.zeroize();
@@ -636,11 +687,42 @@ impl ClientUiBridge {
     pub fn new(mut cfg: BridgeConfig) -> Self {
         let (event_tx, event_rx) = mpsc::channel(BRIDGE_EVENT_CHANNEL_CAPACITY);
         let (local_ratchet_tx, local_ratchet_rx) = mpsc::unbounded_channel();
+        let repaint_ctx = Arc::new(Mutex::new(None));
 
-        let tray_backend = BridgeTrayBackend::new(Arc::clone(&cfg.host), event_tx.clone());
+        let os_tray_delegate = cfg.os_tray_factory.take().and_then(|factory| {
+            let show_host = Arc::clone(&cfg.host);
+            let hide_host = Arc::clone(&cfg.host);
+            let tray_tx = event_tx.clone();
+            let tray_repaint = Arc::clone(&repaint_ctx);
+            factory(noxa_client_win32::Win32TrayCallbacks {
+                show_window: Arc::new(move || {
+                    show_host.show_from_tray();
+                    show_host.focus();
+                }),
+                hide_window: Arc::new(move || {
+                    hide_host.hide_to_tray();
+                }),
+                emit_event: Arc::new(move |event, payload| {
+                    let _ = tray_tx.try_send(BridgeEvent::TrayCommand {
+                        event: event.to_owned(),
+                        payload: payload.map(str::to_owned),
+                    });
+                    wake_repaint(&tray_repaint);
+                }),
+            })
+        });
+        let tray_backend = BridgeTrayBackend::with_delegate(
+            Arc::clone(&cfg.host),
+            event_tx.clone(),
+            os_tray_delegate,
+        );
+        let taskbar_backend = cfg
+            .taskbar_backend
+            .take()
+            .unwrap_or_else(|| Arc::new(NoopTaskbarBackend));
         let tray = Arc::new(TrayController::new(
             Arc::clone(&tray_backend) as Arc<dyn TrayBackend>,
-            Arc::new(NoopTaskbarBackend),
+            taskbar_backend,
             cfg.launch_hidden,
             cfg!(target_os = "windows"),
         ));
@@ -687,6 +769,24 @@ impl ClientUiBridge {
             )))
         });
 
+        let desktop_integration = cfg
+            .desktop_integration
+            .take()
+            .unwrap_or_else(|| Arc::new(NoopDesktopIntegrationBackend));
+        let priority_boost = cfg
+            .priority_boost
+            .take()
+            .unwrap_or_else(|| Arc::new(CaptureBoost::noop()));
+        let cpu_sampler = cfg
+            .cpu_sampler
+            .take()
+            .unwrap_or_else(|| Arc::new(CpuSampler::unsupported()));
+        let balloon_notifier = cfg
+            .balloon_notifier
+            .take()
+            .unwrap_or_else(|| Arc::new(BalloonNotifier::unsupported()));
+        let login_password_store = cfg.login_password_store.take();
+
         let initial_settings = cfg.app_config.settings.clone();
         let settings_snapshot = Arc::new(Mutex::new(initial_settings.clone()));
         let known_servers = cfg.app_config.known_servers.clone();
@@ -706,7 +806,6 @@ impl ClientUiBridge {
         let dm_e2ee_supported =
             cfg.app_config.ratchet_hook.is_some() || cfg.app_config.e2ee_hook.is_some();
         let event_overflowed = Arc::new(AtomicBool::new(false));
-        let repaint_ctx = Arc::new(Mutex::new(None));
 
         let event_sink = Arc::new(BridgeEventSink::with_overflow_and_waker(
             event_tx.clone(),
@@ -781,6 +880,11 @@ impl ClientUiBridge {
             toasts,
             gaming_overlay,
             display_power,
+            desktop_integration,
+            priority_boost,
+            cpu_sampler,
+            balloon_notifier,
+            login_password_store,
             audio_cues: cfg.audio_cues,
             audio_playback: cfg.audio_playback,
             updater: cfg.updater,
@@ -878,6 +982,31 @@ impl ClientUiBridge {
     #[must_use]
     pub fn display_power(&self) -> &Arc<DisplayCapturePower> {
         &self.display_power
+    }
+
+    #[must_use]
+    pub fn desktop_integration(&self) -> &Arc<dyn DesktopIntegrationBackend> {
+        &self.desktop_integration
+    }
+
+    #[must_use]
+    pub fn priority_boost(&self) -> &Arc<CaptureBoost> {
+        &self.priority_boost
+    }
+
+    #[must_use]
+    pub fn cpu_sampler(&self) -> &Arc<CpuSampler> {
+        &self.cpu_sampler
+    }
+
+    #[must_use]
+    pub fn balloon_notifier(&self) -> &Arc<BalloonNotifier> {
+        &self.balloon_notifier
+    }
+
+    #[must_use]
+    pub fn login_password_store(&self) -> Option<&LoginPasswordStore> {
+        self.login_password_store.as_ref()
     }
 
     #[must_use]
@@ -1028,6 +1157,7 @@ impl ClientUiBridge {
         }
         if let Some((_, lease)) = self.active_capture_lease.take() {
             let _ = self.display_power.release(&lease);
+            self.priority_boost.set("capture", false);
         }
         self.pending_connect = None;
         self.ui_state.login.password.zeroize();
@@ -3380,6 +3510,8 @@ impl ClientUiBridge {
             }
             "tray_mute" => self.dispatch_ui_action(UiAction::ToggleMicMute),
             "tray_deafen" => self.dispatch_ui_action(UiAction::ToggleDeafen),
+            "tray_toggle_window" => self.tray.toggle_window(),
+            "tray_quit" => self.host.close(),
             _ => {}
         }
     }
@@ -3968,18 +4100,29 @@ impl ClientUiBridge {
                 nickname,
                 display_name,
                 password,
-                remember_password: _,
+                remember_password,
                 guest_mode,
             } => {
                 // Zeroize raw password from LoginFormState immediately after submission.
                 self.ui_state.login.password.zeroize();
-                self.start_connect(
-                    addr,
-                    nickname,
-                    display_name,
-                    Zeroizing::new(password),
-                    guest_mode,
-                );
+                let mut effective_password = Zeroizing::new(password);
+                if let Some(ref store) = self.login_password_store
+                    && store.is_available()
+                {
+                    if remember_password && !effective_password.is_empty() {
+                        let creds = LoginPasswords {
+                            password: (*effective_password).clone(),
+                            server_password: String::new(),
+                        };
+                        let _ = store.save(&addr, &nickname, &creds);
+                    } else if effective_password.is_empty()
+                        && let Ok(saved) = store.load(&addr, &nickname)
+                        && !saved.password.is_empty()
+                    {
+                        effective_password = Zeroizing::new(saved.password.clone());
+                    }
+                }
+                self.start_connect(addr, nickname, display_name, effective_password, guest_mode);
             }
             UiAction::SelectBookmark(idx) => {
                 if let Some(bm) = self.ui_state.login.bookmarks.get(idx).cloned() {
@@ -4418,6 +4561,7 @@ impl ClientUiBridge {
                         && let Ok(lease) = self.display_power.acquire()
                     {
                         self.active_capture_lease = Some((tab_id.clone(), lease));
+                        self.priority_boost.set("capture", true);
                     }
                 } else {
                     self.release_capture_lease_for_tab(&tab_id);
@@ -5769,6 +5913,7 @@ impl ClientUiBridge {
             && let Some((_, lease)) = self.active_capture_lease.take()
         {
             let _ = self.display_power.release(&lease);
+            self.priority_boost.set("capture", false);
         }
     }
 

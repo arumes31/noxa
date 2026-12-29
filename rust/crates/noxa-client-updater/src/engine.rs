@@ -816,6 +816,7 @@ impl TempStagingDir {
             getrandom::fill(&mut rnd)
                 .map_err(|e| Error::msg(format!("create staging dir: {e}")))?;
             let path = root.join(format!("noxa-update-{}", hex::encode(rnd)));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
