@@ -37,6 +37,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::macros::format_description;
 use tokio::sync::oneshot;
+use zeroize::Zeroizing;
 
 use crate::e2ee::{DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice};
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
@@ -53,7 +54,7 @@ use crate::security::srv::server_address;
 use crate::settings::{Settings, default_settings, format_auto_away_message};
 use crate::tofu::{KnownServers, normalize_fingerprint};
 
-use self::tabs::TabsState;
+use self::tabs::{PublishSequencer, TabsState};
 
 // --- Constants (`app.go`, `app_close.go`, `meta.go`, `misc.go`) --------------
 
@@ -195,6 +196,11 @@ pub trait E2eeAppHook: Send + Sync {
     fn dm_disappearing_ttl(&self, _cm: &ConnManager, _peer: &str) -> i64 {
         0
     }
+    fn forget_peer_pub_key(&self, _cm: &ConnManager, _uid: &str, _rejected: [u8; 32]) {}
+    fn forget_dm_devices(&self, _cm: &ConnManager, _peer_uid: &str, _own_uid: &str) {}
+    fn dm_devices_active(&self, cm: &ConnManager) -> bool {
+        cm.capabilities().dm_devices
+    }
 }
 
 /// Test/runtime seam overriding attachment ciphertext fetching
@@ -256,11 +262,29 @@ pub(crate) struct OutboxRuntimeState {
     pub(crate) sending: HashSet<String>,
 }
 
+enum CloseTimerCancel {
+    Tokio(oneshot::Sender<()>),
+    Sync(std::sync::mpsc::Sender<()>),
+}
+
+impl CloseTimerCancel {
+    fn cancel(self) {
+        match self {
+            Self::Tokio(tx) => {
+                let _ = tx.send(());
+            }
+            Self::Sync(tx) => {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct CloseState {
     notifications_ready: bool,
     pending: bool,
-    timer_cancel: Option<oneshot::Sender<()>>,
+    timer_cancel: Option<CloseTimerCancel>,
 }
 
 /// Headless client application coordinator (`App` in `client/app.go`).
@@ -278,9 +302,10 @@ pub struct App {
 
     active_cm: Mutex<Option<Arc<ConnManager>>>,
     pub(crate) tabs_mu: Mutex<TabsState>,
-    pub(crate) activation_publish_mu: Mutex<()>,
+    pub(crate) publish_seq: PublishSequencer,
     tab_seq: AtomicU64,
 
+    settings_save_mu: Mutex<()>,
     settings_mu: Mutex<Settings>,
     settings_path: Option<PathBuf>,
     config_dir: Option<PathBuf>,
@@ -329,8 +354,9 @@ impl App {
             close_timeout: cfg.close_timeout,
             active_cm: Mutex::new(None),
             tabs_mu: Mutex::new(TabsState::default()),
-            activation_publish_mu: Mutex::new(()),
+            publish_seq: PublishSequencer::default(),
             tab_seq: AtomicU64::new(0),
+            settings_save_mu: Mutex::new(()),
             settings_mu: Mutex::new(cfg.settings),
             settings_path: cfg.settings_path,
             config_dir: cfg.config_dir,
@@ -399,10 +425,16 @@ impl App {
     }
 
     /// Mutates in-memory settings (and persists if `settings_path` is set).
+    /// Serializes concurrent writers across mutation and disk persistence so an
+    /// older snapshot can never overwrite a newer one.
     pub fn update_settings<F>(&self, f: F) -> Result<Settings, String>
     where
         F: FnOnce(&mut Settings),
     {
+        let _save_guard = self
+            .settings_save_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let next = {
             let mut s = self
                 .settings_mu
@@ -601,6 +633,28 @@ impl App {
             .map_or(0, |h| h.dm_disappearing_ttl(cm, peer))
     }
 
+    pub(crate) fn forget_peer_pub_key(&self, cm: &ConnManager, uid: &str, rejected: [u8; 32]) {
+        if let Some(ref h) = self.e2ee_hook {
+            h.forget_peer_pub_key(cm, uid, rejected);
+        }
+    }
+
+    pub(crate) fn forget_dm_devices(&self, cm: &ConnManager, peer_uid: &str, own_uid: &str) {
+        if let Some(ref h) = self.e2ee_hook {
+            h.forget_dm_devices(cm, peer_uid, own_uid);
+        }
+    }
+
+    pub(crate) fn dm_devices_active(&self, cm: &ConnManager) -> bool {
+        self.e2ee_hook
+            .as_ref()
+            .map_or_else(|| cm.capabilities().dm_devices, |h| h.dm_devices_active(cm))
+    }
+
+    pub(crate) fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
     // --- Close Handshake (`client/app_close.go`) ---
 
     /// Enables the graceful goodbye close handshake (`ReadyForCloseNotifications`).
@@ -628,12 +682,11 @@ impl App {
             return false;
         }
         st.pending = true;
-        let (tx, rx) = oneshot::channel();
-        st.timer_cancel = Some(tx);
         let timeout = self.close_timeout;
-        drop(st);
-
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let (tx, rx) = oneshot::channel();
+            st.timer_cancel = Some(CloseTimerCancel::Tokio(tx));
+            drop(st);
             let app = Arc::clone(self);
             handle.spawn(async move {
                 tokio::select! {
@@ -643,6 +696,28 @@ impl App {
                     _ = rx => {}
                 }
             });
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            st.timer_cancel = Some(CloseTimerCancel::Sync(tx));
+            drop(st);
+            let app = Arc::clone(self);
+            if std::thread::Builder::new()
+                .name("noxa-close-timer".to_owned())
+                .spawn(move || {
+                    if matches!(
+                        rx.recv_timeout(timeout),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        app.complete_close();
+                    }
+                })
+                .is_err()
+            {
+                let mut st = self.close_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                st.pending = false;
+                st.timer_cancel = None;
+                return false;
+            }
         }
         self.emit_plain("app_closing", Value::Null);
         true
@@ -656,8 +731,8 @@ impl App {
                 return;
             }
             st.pending = false;
-            if let Some(tx) = st.timer_cancel.take() {
-                let _ = tx.send(());
+            if let Some(cancel) = st.timer_cancel.take() {
+                cancel.cancel();
             }
             self.quitting.swap(true, Ordering::SeqCst)
         };
@@ -671,8 +746,8 @@ impl App {
         let mut st = self.close_mu.lock().unwrap_or_else(PoisonError::into_inner);
         self.quitting.store(true, Ordering::SeqCst);
         st.pending = false;
-        if let Some(tx) = st.timer_cancel.take() {
-            let _ = tx.send(());
+        if let Some(cancel) = st.timer_cancel.take() {
+            cancel.cancel();
         }
     }
 
@@ -683,10 +758,25 @@ impl App {
         }
     }
 
-    /// Tears down all tabs, cancels close timers, and flushes daily logs (`shutdown`).
+    /// Tears down all tabs (including pending reconnect replacements), cancels
+    /// close timers, blocks new connections, and flushes daily logs (`shutdown`).
     pub async fn shutdown(&self) {
         self.cancel_close_notification();
-        let managers = self.all_tab_managers();
+        let managers = {
+            let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut list = Vec::with_capacity(st.tabs.len());
+            for (_, ts) in st.tabs.drain() {
+                list.push(ts.cm);
+                if let Some(rep) = ts.replacement {
+                    list.push(rep.cm);
+                }
+            }
+            st.order.clear();
+            st.active_id.clear();
+            st.activation_generation = st.activation_generation.wrapping_add(1);
+            self.cm_store(None);
+            list
+        };
         for cm in managers {
             cm.disconnect().await;
         }
@@ -1207,7 +1297,7 @@ impl App {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         portable.exported_at = now;
-        let raw = serde_json::to_vec_pretty(&portable).map_err(|e| e.to_string())?;
+        let raw = Zeroizing::new(serde_json::to_vec_pretty(&portable).map_err(|e| e.to_string())?);
         write_private_file_atomic(dest, &raw).map_err(|e| e.to_string())?;
         let _guard = self
             .identity_mu
@@ -1223,7 +1313,7 @@ impl App {
     /// Imports an identity JSON file from `src` as a new active identity without
     /// overwriting existing keys (`RestoreIdentity` / `ImportIdentity`).
     pub fn restore_identity_from(&self, src: &Path) -> Result<String, String> {
-        let data = fs::read(src).map_err(|e| e.to_string())?;
+        let data = Zeroizing::new(fs::read(src).map_err(|e| e.to_string())?);
         let mgr = self
             .identity_manager
             .as_ref()
@@ -1470,12 +1560,12 @@ pub fn export_logs_from_dir(log_dir: &Path, dest: &Path) -> Result<(), String> {
     {
         let entry = entry_res.map_err(|e| format!("list log directory: {e}"))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let meta = match entry.metadata() {
+        let meta = match root.symlink_metadata(&name) {
             Ok(m) => m,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(format!("read log {name:?}: {err}")),
         };
-        if meta.is_dir() || !name.ends_with(".log") {
+        if meta.is_symlink() || !meta.is_file() || !name.ends_with(".log") {
             continue;
         }
         let raw = match root.read(&name) {
@@ -1489,17 +1579,7 @@ pub fn export_logs_from_dir(log_dir: &Path, dest: &Path) -> Result<(), String> {
 
     let mut archive = Vec::new();
     write_zip_store(&mut archive, &entries).map_err(|e| e.to_string())?;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut out = opts.open(dest).map_err(|e| e.to_string())?;
-    out.write_all(&archive)
-        .and_then(|()| out.sync_all())
-        .map_err(|e| e.to_string())
+    write_private_file_atomic(dest, &archive).map_err(|e| e.to_string())
 }
 
 /// Writes a valid PKZIP STORE-mode archive with standard IEEE CRC-32 checksums.
@@ -1616,10 +1696,11 @@ pub use assets::{
 };
 pub use chat::{
     CHAT_EXPORT_DEFAULT_MAX, CHAT_SEARCH_DEFAULT_MAX, CHAT_SEARCH_PAGE, ChatScanProgress,
-    ChatSearchResult, EXPORT_ARGON_MEMORY_KIB, EXPORT_ARGON_THREADS, EXPORT_ARGON_TIME,
-    EXPORT_MAGIC, EXPORT_SALT_LEN, chat_history_request, chat_history_with, chat_scan_with,
-    install_page_keys, open_chat_entry, open_export, seal_export, send_chat_acknowledged_on,
-    text_export_path, valid_operation_id, write_chat_mutation, write_text_export,
+    ChatSearchResult, ERR_DEVICE_UNCONFIRMED, EXPORT_ARGON_MEMORY_KIB, EXPORT_ARGON_THREADS,
+    EXPORT_ARGON_TIME, EXPORT_MAGIC, EXPORT_SALT_LEN, chat_history_request, chat_history_with,
+    chat_scan_with, install_page_keys, open_chat_entry, open_export, seal_export,
+    send_chat_acknowledged_on, text_export_path, valid_operation_id, write_chat_mutation,
+    write_text_export,
 };
 pub use chat_attachments::{
     ATTACHMENT_META_VERSION, AttachmentLocation, AttachmentMeta, ERR_ATTACHMENT_CONTENT_MISMATCH,
@@ -1654,7 +1735,7 @@ pub use files::{
     FtEndpoint, FtProgress, MAX_FILE_GRANTS, MAX_LEGACY_TRANSFER_BYTES, UPLOAD_RESUME_RETRIES,
     UploadRequest, UploadSource, canonical_file_path, default_upload_retry_delay,
     ft_download_approved, ft_download_stream, ft_emit, ft_get_bytes_in_folder_with_limit,
-    ft_put_bytes_in_folder, init_upload_on, mutate_file_on, pinned_ft_tls_config,
+    ft_put_bytes_in_folder, init_upload_on, mark_downloaded, mutate_file_on, pinned_ft_tls_config,
     resolve_ft_target, sha256_of_source, upload_with_resume,
 };
 pub use previews::{

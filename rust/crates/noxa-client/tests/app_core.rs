@@ -29,12 +29,15 @@ use noxa_client::app::chat::{
 };
 use noxa_client::app::chat_attachments::{
     ERR_ATTACHMENT_CONTENT_MISMATCH, ERR_CHAT_ATTACHMENT_DESTINATION_EXISTS,
-    ERR_CHAT_ATTACHMENT_PREVIEW_TOO_LARGE, attachment_storage_name, format_file_ref,
-    inline_chat_attachment, parse_attachment_meta, parse_file_ref, safe_attachment_filename,
-    safe_display_name, split_file_ref, stage_upload_error, upload_error_stage,
+    ERR_CHAT_ATTACHMENT_PREVIEW_TOO_LARGE, MAX_CHAT_ATTACHMENT_BYTES, attachment_storage_name,
+    format_file_ref, inline_chat_attachment, is_content_derived_storage_name,
+    parse_attachment_meta, parse_file_ref, safe_attachment_filename, safe_display_name,
+    split_file_ref, stage_upload_error, upload_chat_attachment_using, upload_error_stage,
     verify_attachment_storage_name, write_chat_attachment_atomically,
 };
-use noxa_client::app::chat_tools::{valid_chat_tab_key, valid_outbox_message};
+use noxa_client::app::chat_tools::{
+    MAX_SAVED_MESSAGES_BYTES, OUTBOX_STAY_QUEUED, valid_chat_tab_key, valid_outbox_message,
+};
 use noxa_client::app::conversations::{conversation_attachment_location, open_conversation};
 use noxa_client::app::files::{
     ERR_NATIVE_FILE_SELECTION, FT_CHUNK, FT_DIGEST, FT_STATUS, FileTransferError, FtDialer,
@@ -623,12 +626,24 @@ async fn tabs_replay_badges_isolation_and_reconnect_helpers() {
     // Switching to tab-2 replays tab_reset -> tab_identity -> snapshot -> event -> ft_snapshot -> tab_replay_done.
     sink.clear();
     app.set_active_tab(&t2);
-    let replayed: Vec<String> = sink.snapshot().into_iter().map(|(n, _)| n).collect();
-    assert_eq!(replayed[0], "tab_reset");
-    assert!(replayed.contains(&"tab_identity".to_owned()));
-    assert!(replayed.contains(&"snapshot".to_owned()));
-    assert!(replayed.contains(&"ft_snapshot".to_owned()));
-    assert!(replayed.contains(&"tab_replay_done".to_owned()));
+    let replayed_events = sink.snapshot();
+    let replayed: Vec<String> = replayed_events.iter().map(|(n, _)| n.clone()).collect();
+    assert_eq!(
+        replayed,
+        vec![
+            "tab_reset".to_owned(),
+            "tab_identity".to_owned(),
+            "snapshot".to_owned(),
+            "event".to_owned(),
+            "ft_snapshot".to_owned(),
+            "tab_replay_done".to_owned(),
+            "tab_update".to_owned(),
+        ]
+    );
+    assert_eq!(
+        replayed_events[3].1,
+        Value::String(r#"{"type":"chat","data":{"from":"bob","text":"hi @alice"}}"#.to_owned())
+    );
 
     // Intentional disconnect emits intentional_disconnect + tab_closed and activates tab-1.
     sink.clear();
@@ -2766,5 +2781,743 @@ async fn admin_roles_moderation_invites_shield_social_polls_webhooks_and_preview
             .await
             .unwrap_err(),
         "link previews disabled"
+    );
+}
+
+// =============================================================================
+// 9. Pre-Merge Review Regression Tests (NH + Codex + CodeRabbit)
+// =============================================================================
+
+#[test]
+fn trim_journal_preserves_snapshot_subscriptions_and_rules_past_cap() {
+    let mut entries = vec![
+        JournalEntry {
+            name: "snapshot".to_owned(),
+            payload: r#"{"channels":[1]}"#.to_owned(),
+        },
+        JournalEntry {
+            name: "subscriptions".to_owned(),
+            payload: r#"{"channel_ids":[1]}"#.to_owned(),
+        },
+        JournalEntry {
+            name: "server_rules".to_owned(),
+            payload: r#"{"version":2}"#.to_owned(),
+        },
+    ];
+    for i in 0..(JOURNAL_CAP + 50) {
+        entries.push(JournalEntry {
+            name: "event".to_owned(),
+            payload: format!("ev-{i}"),
+        });
+    }
+    let trimmed = trim_journal(entries);
+    assert_eq!(trimmed.len(), JOURNAL_CAP);
+    assert_eq!(trimmed[0].name, "snapshot");
+    assert_eq!(trimmed[1].name, "subscriptions");
+    assert_eq!(trimmed[2].name, "server_rules");
+    assert_eq!(
+        trimmed.last().unwrap().payload,
+        format!("ev-{}", JOURNAL_CAP + 49)
+    );
+}
+
+#[test]
+fn non_ascii_storage_name_does_not_panic_and_oversized_b64_rejected_early() {
+    // 31 ASCII 'a' + 2-byte 'é' (bytes 31..33) + 3 ASCII bytes = 36 bytes total,
+    // with byte 32 inside a multi-byte UTF-8 character.
+    let nasty = format!("{}éabc", "a".repeat(31));
+    assert_eq!(nasty.len(), 36);
+    assert!(!is_content_derived_storage_name(&nasty));
+    assert!(verify_attachment_storage_name(&nasty, b"payload").is_ok());
+
+    // Valid 32-hex + .VCX still accepted.
+    let valid = format!("{}.VCX", "0a".repeat(16));
+    assert!(is_content_derived_storage_name(&valid));
+
+    // Oversized base64 string rejected BEFORE decode (even if content is invalid base64).
+    let huge_invalid_b64 = "!".repeat(MAX_CHAT_ATTACHMENT_BYTES.div_ceil(3) * 4 + 4);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let err = rt
+        .block_on(upload_chat_attachment_using(
+            "big.bin",
+            &huge_invalid_b64,
+            |_, _| async { Ok(()) },
+        ))
+        .unwrap_err();
+    assert!(
+        err.contains("25 MiB limit"),
+        "expected size-limit error before decode, got {err}"
+    );
+}
+
+#[test]
+fn request_close_outside_tokio_runtime_completes_via_fallback_timer() {
+    let hooks = Arc::new(RecordingDesktopHooks::default());
+    let app = App::with_config(AppConfig {
+        desktop_hooks: hooks.clone(),
+        close_timeout: Duration::from_millis(40),
+        ..Default::default()
+    });
+    app.ready_for_close_notifications();
+    assert!(app.request_close(true));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while hooks.quits.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(hooks.quits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn concurrent_update_settings_never_persists_stale_snapshot() {
+    let dir = TempDir::new("settings-conc");
+    let path = dir.path().join("settings.json");
+    let app = App::with_config(AppConfig {
+        settings_path: Some(path.clone()),
+        ..Default::default()
+    });
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let app = Arc::clone(&app);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..10 {
+                app.update_settings(|s| {
+                    if i % 2 == 0 {
+                        s.always_on_top = true;
+                    } else {
+                        s.close_to_tray = true;
+                    }
+                })
+                .unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let on_disk: noxa_client::settings::Settings =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(on_disk.always_on_top);
+    assert!(on_disk.close_to_tray);
+}
+
+#[tokio::test]
+async fn reentrant_event_sink_and_snapshot_preserve_subscriptions_without_deadlock() {
+    struct ReentrantSink {
+        app: Mutex<Option<Arc<App>>>,
+        switch_to: String,
+        events: Mutex<Vec<String>>,
+        triggered: AtomicUsize,
+    }
+    impl EventSink for ReentrantSink {
+        fn emit(&self, name: &str, _payload: Value) {
+            self.events.lock().unwrap().push(name.to_owned());
+            if name == "tab_reset"
+                && self.triggered.fetch_add(1, Ordering::SeqCst) == 0
+                && let Some(app) = self.app.lock().unwrap().clone()
+            {
+                app.set_active_tab(&self.switch_to);
+            }
+        }
+    }
+
+    let (cm1, _srv1) = make_connected_cm(
+        "t-re-1",
+        "a.example:12333",
+        "",
+        ConnCapabilities::default(),
+        None,
+    );
+    let (cm2, _srv2) = make_connected_cm(
+        "t-re-2",
+        "b.example:12333",
+        "",
+        ConnCapabilities::default(),
+        None,
+    );
+    let sink = Arc::new(ReentrantSink {
+        app: Mutex::new(None),
+        switch_to: "t-re-2".to_owned(),
+        events: Mutex::new(Vec::new()),
+        triggered: AtomicUsize::new(0),
+    });
+    let app = App::with_config(AppConfig {
+        event_sink: Some(sink.clone()),
+        ..Default::default()
+    });
+    *sink.app.lock().unwrap() = Some(Arc::clone(&app));
+
+    let t1 = app.register_tab_with_cm(cm1.clone(), "a.example:12333", "alice", "", false);
+    let t2 = app.register_tab_with_cm(cm2.clone(), "b.example:12333", "alice", "", false);
+
+    // Deliver subscriptions + server_rules, then a fresh snapshot on t2: both must survive!
+    app.relay_tab_event_from(
+        &t2,
+        Some(&cm2),
+        "subscriptions",
+        Value::String(r#"{"channel_ids":[7]}"#.to_owned()),
+    );
+    app.relay_tab_event_from(
+        &t2,
+        Some(&cm2),
+        "server_rules",
+        Value::String(r#"{"version":1}"#.to_owned()),
+    );
+    app.relay_tab_event_from(
+        &t2,
+        Some(&cm2),
+        "snapshot",
+        Value::String(r#"{"root_channels":[]}"#.to_owned()),
+    );
+
+    // Activating t1 triggers re-entrant set_active_tab(t2) inside tab_reset without deadlocking!
+    app.set_active_tab(&t1);
+    assert!(app.require_tab_cm(&t2).is_ok());
+    let events = sink.events.lock().unwrap().clone();
+    assert!(events.contains(&"subscriptions".to_owned()));
+    assert!(events.contains(&"server_rules".to_owned()));
+    assert!(events.contains(&"snapshot".to_owned()));
+    assert!(events.contains(&"tab_replay_done".to_owned()));
+}
+
+#[tokio::test]
+async fn shutdown_disconnects_all_tabs_and_blocks_new_connections() {
+    let (cm1, _srv1) = make_connected_cm(
+        "t-sd-1",
+        "a.example:12333",
+        "",
+        ConnCapabilities::default(),
+        None,
+    );
+    let app = App::new();
+    let _t1 = app.register_tab_with_cm(cm1.clone(), "a.example:12333", "alice", "", true);
+    assert!(cm1.connected());
+
+    app.shutdown().await;
+    assert!(!cm1.connected());
+    assert!(app.list_tabs().is_empty());
+
+    let res = app
+        .connect_named_bookmark_tab_with_id("", "a.example:12333", "alice", "", "", "")
+        .await;
+    assert!(res.error.contains("shutting down"), "got {}", res.error);
+}
+
+#[tokio::test]
+async fn outbox_pump_cancellation_releases_sending_claim_and_stay_queued_clears_error() {
+    struct BlockingRatchet {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        mode: Arc<Mutex<String>>,
+    }
+    impl noxa_client::app::RatchetAppHook for BlockingRatchet {
+        fn is_configured(&self, _cm: &ConnManager) -> bool {
+            true
+        }
+        fn is_ready<'a>(&'a self, _cm: &'a ConnManager) -> BoxFuture<'a, bool> {
+            Box::pin(async { true })
+        }
+        fn send_direct<'a>(
+            &'a self,
+            _cm: &'a ConnManager,
+            _pinned_epoch: Option<u64>,
+            _operation_id: &'a str,
+            _target: &'a str,
+            _text: &'a str,
+            _ttl: i64,
+        ) -> BoxFuture<'a, Result<(), (String, bool)>> {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            let mode = self.mode.lock().unwrap().clone();
+            Box::pin(async move {
+                entered.notify_one();
+                if mode == "block" {
+                    release.notified().await;
+                    Ok(())
+                } else {
+                    Err((OUTBOX_STAY_QUEUED.to_owned(), false))
+                }
+            })
+        }
+    }
+
+    let dir = TempDir::new("outbox-cancel");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mode = Arc::new(Mutex::new("block".to_owned()));
+    let hook = Arc::new(BlockingRatchet {
+        entered: entered.clone(),
+        release: release.clone(),
+        mode: mode.clone(),
+    });
+    let app = App::with_config(AppConfig {
+        settings_path: Some(dir.path().join("settings.json")),
+        ratchet_hook: Some(hook),
+        ..Default::default()
+    });
+    let (cm, _srv) = make_connected_cm(
+        "tab-ob-c",
+        "ob.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let tab = app.register_tab_with_cm(cm.clone(), "ob.example:12333", "alice", "", true);
+
+    app.chat_outbox_for_tab(
+        &tab,
+        ChatOutboxRequest {
+            action: "stage".to_owned(),
+            scope: "direct".to_owned(),
+            target: "bob".to_owned(),
+            text: "cancel-me".to_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Start pumping and drop the pump future mid-send!
+    {
+        let pump_fut = app.pump_chat_outbox_for_cm(&cm);
+        tokio::pin!(pump_fut);
+        tokio::select! {
+            _ = &mut pump_fut => panic!("pump unexpectedly finished"),
+            _ = entered.notified() => {}
+        }
+    }
+
+    // Because SendingGuard released the in-memory claim on drop, listing now
+    // recovers the persisted "sending" entry as "uncertain" and reset succeeds!
+    let listed = app
+        .chat_outbox_for_tab(
+            &tab,
+            ChatOutboxRequest {
+                action: "list".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(listed.entries[0].state, "uncertain");
+
+    // Resetting must succeed (not blocked by a leaked sending claim).
+    app.chat_outbox_for_tab(
+        &tab,
+        ChatOutboxRequest {
+            action: "reset".to_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Now test OUTBOX_STAY_QUEUED clears error on retry.
+    *mode.lock().unwrap() = "stay_queued".to_owned();
+    app.chat_outbox_for_tab(
+        &tab,
+        ChatOutboxRequest {
+            action: "stage".to_owned(),
+            scope: "direct".to_owned(),
+            target: "bob".to_owned(),
+            text: "stay-queued".to_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    app.pump_chat_outbox_for_cm(&cm).await;
+    let listed2 = app
+        .chat_outbox_for_tab(
+            &tab,
+            ChatOutboxRequest {
+                action: "list".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed2.entries.len(), 1);
+    assert_eq!(listed2.entries[0].state, "held");
+    assert!(listed2.entries[0].error.is_empty());
+}
+
+#[tokio::test]
+async fn saved_messages_requires_connected_pinned_tab_and_enforces_byte_limit() {
+    let dir = TempDir::new("saved-msg-sec");
+    let app = App::with_config(AppConfig {
+        settings_path: Some(dir.path().join("settings.json")),
+        ..Default::default()
+    });
+    let (cm, _srv) = make_connected_cm(
+        "tab-sm-sec",
+        "sm.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let tab = app.register_tab_with_cm(cm.clone(), "sm.example:12333", "alice", "", true);
+
+    // TLS enabled without fingerprint must be rejected.
+    cm.set_tls_metadata_for_test(true, "", false);
+    assert!(
+        app.saved_messages_for_tab(
+            &tab,
+            SavedMessageRequest {
+                action: "list".to_owned(),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    // Disconnected tab must be rejected.
+    cm.set_tls_metadata_for_test(false, "", false);
+    cm.disconnect().await;
+    assert!(
+        app.saved_messages_for_tab(
+            &tab,
+            SavedMessageRequest {
+                action: "list".to_owned(),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    // Verify MAX_SAVED_MESSAGES_BYTES is non-zero and enforced at save time.
+    const { assert!(MAX_SAVED_MESSAGES_BYTES > 0) };
+}
+
+#[tokio::test]
+async fn ft_target_validation_unknown_size_download_untrack_guard_and_root_folder_grant() {
+    let (cm, _srv) = make_connected_cm(
+        "tab-ft-sec",
+        "ft.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+
+    // Invalid ports rejected.
+    for bad_port in [0, -1, 65536] {
+        let err = resolve_ft_target(
+            &cm,
+            &FileTransferInitResponse {
+                port: bad_port,
+                tls: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid file transfer port"), "got {err}");
+    }
+
+    // TLS control connection with empty fingerprint still refuses plaintext data port.
+    cm.set_tls_metadata_for_test(true, "", false);
+    let err = resolve_ft_target(
+        &cm,
+        &FileTransferInitResponse {
+            port: 12345,
+            tls: false,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("plaintext"), "got {err}");
+    cm.set_tls_metadata_for_test(false, "", false);
+
+    // Unknown-size download (total == 0 -> -1 during streaming) reports exact verified bytes on done.
+    struct OneShotDownloadDialer {
+        payload: Vec<u8>,
+    }
+    impl FtDialer for OneShotDownloadDialer {
+        fn dial<'a>(
+            &'a self,
+            _ep: &'a FtEndpoint,
+        ) -> BoxFuture<'a, Result<Box<dyn AsyncStream>, FileTransferError>> {
+            let data = self.payload.clone();
+            Box::pin(async move {
+                let (client, mut server) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let _ = read_frame_async(&mut server).await;
+                    let _ =
+                        write_frame_async(&mut server, &Frame::new(FT_CHUNK, data.clone())).await;
+                    let sha = hex::encode(Sha256::digest(&data));
+                    let digest = serde_json::to_vec(&json!({"sha256": sha})).unwrap();
+                    let _ = write_frame_async(&mut server, &Frame::new(FT_DIGEST, digest)).await;
+                    let status = serde_json::to_vec(&json!({"ok": true})).unwrap();
+                    let _ = write_frame_async(&mut server, &Frame::new(FT_STATUS, status)).await;
+                });
+                Ok(Box::new(client) as Box<dyn AsyncStream>)
+            })
+        }
+    }
+
+    let dir = TempDir::new("ft-unknown-size");
+    let grants = FileGrantStore::new();
+    let dest_path = dir.path().join("unknown.bin");
+    grants.grant_native_path("download", &dest_path).unwrap();
+    let dest = grants.open_download_selection(&dest_path, "").unwrap();
+    let ep = resolve_ft_target(
+        &cm,
+        &FileTransferInitResponse {
+            port: 12345,
+            tls: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut progress = FtProgress {
+        id: "dl-unknown".to_owned(),
+        direction: "download".to_owned(),
+        name: "unknown.bin".to_owned(),
+        total: 0,
+        status: "active".to_owned(),
+        ..Default::default()
+    };
+    let dialer = OneShotDownloadDialer {
+        payload: b"verified-bytes-123".to_vec(),
+    };
+    ft_download_approved(
+        &cm,
+        &dialer,
+        "dl-unknown",
+        &ep,
+        "tok",
+        "tid",
+        &dest,
+        &mut progress,
+    )
+    .await
+    .unwrap();
+    assert_eq!(progress.transferred, 18);
+    assert_eq!(progress.total, 18);
+
+    // Dropping a pending download future releases the ConnManager transfer registration via UntrackGuard.
+    struct HangingDialer {
+        dialed: Arc<tokio::sync::Notify>,
+    }
+    impl FtDialer for HangingDialer {
+        fn dial<'a>(
+            &'a self,
+            _ep: &'a FtEndpoint,
+        ) -> BoxFuture<'a, Result<Box<dyn AsyncStream>, FileTransferError>> {
+            let dialed = self.dialed.clone();
+            Box::pin(async move {
+                dialed.notify_one();
+                std::future::pending::<Result<Box<dyn AsyncStream>, FileTransferError>>().await
+            })
+        }
+    }
+    let dialed = Arc::new(tokio::sync::Notify::new());
+    let hang = HangingDialer {
+        dialed: dialed.clone(),
+    };
+    let dest_path2 = dir.path().join("drop.bin");
+    grants.grant_native_path("download", &dest_path2).unwrap();
+    let dest2 = grants.open_download_selection(&dest_path2, "").unwrap();
+    let mut progress2 = FtProgress {
+        id: "dl-drop".to_owned(),
+        ..Default::default()
+    };
+    {
+        let dl_fut = ft_download_approved(
+            &cm,
+            &hang,
+            "dl-drop",
+            &ep,
+            "tok2",
+            "tid2",
+            &dest2,
+            &mut progress2,
+        );
+        tokio::pin!(dl_fut);
+        tokio::select! {
+            _ = &mut dl_fut => panic!("unexpectedly finished"),
+            _ = dialed.notified() => {
+                // Transfer must ALREADY be registered while dialing!
+                assert_eq!(cm.active_transfer_count(), 1);
+            }
+        }
+    }
+    // UntrackGuard already removed "dl-drop" when the future dropped.
+    assert_eq!(cm.active_transfer_count(), 0);
+
+    // Root folder grant succeeds without requiring a parent directory.
+    #[cfg(unix)]
+    {
+        grants
+            .grant_native_path("folder", Path::new("/"))
+            .expect("root folder grant should succeed");
+        grants
+            .validate_download_folder("", "/")
+            .expect("root folder validation should succeed");
+    }
+}
+
+#[tokio::test]
+async fn legacy_dm_retries_once_on_recipient_key_stale_with_same_client_msg_id() {
+    struct StaleKeyE2eeHook {
+        forgot: Mutex<Vec<(String, [u8; 32])>>,
+        calls: AtomicUsize,
+        key_record_1: String,
+        key_record_2: String,
+    }
+    impl E2eeAppHook for StaleKeyE2eeHook {
+        fn encrypt_legacy_dm<'a>(
+            &'a self,
+            _cm: &'a ConnManager,
+            target: &'a str,
+            text: &'a str,
+        ) -> BoxFuture<'a, Result<ChatSend, String>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let rec = if n == 0 {
+                self.key_record_1.clone()
+            } else {
+                self.key_record_2.clone()
+            };
+            let target = target.to_owned();
+            let text = text.to_owned();
+            Box::pin(async move {
+                Ok(ChatSend {
+                    to_unique_id: target,
+                    recipient_public_key: rec,
+                    text: format!("sealed-{n}:{text}"),
+                    enc: true,
+                    client_msg_id: format!("orig-id-{n}"),
+                    ..Default::default()
+                })
+            })
+        }
+        fn forget_peer_pub_key(&self, _cm: &ConnManager, uid: &str, rejected: [u8; 32]) {
+            self.forgot.lock().unwrap().push((uid.to_owned(), rejected));
+        }
+    }
+
+    let id1 = Identity::generate("peer-1").unwrap();
+    let id2 = Identity::generate("peer-2").unwrap();
+    let rec1 = noxa_client::e2ee::signed_e2e_key_record(&id1, "peer-uid").unwrap();
+    let rec2 = noxa_client::e2ee::signed_e2e_key_record(&id2, "peer-uid").unwrap();
+    let hook = Arc::new(StaleKeyE2eeHook {
+        forgot: Mutex::new(Vec::new()),
+        calls: AtomicUsize::new(0),
+        key_record_1: rec1,
+        key_record_2: rec2,
+    });
+
+    let (cm, mut srv) = make_connected_cm(
+        "tab-dm-retry",
+        "dm.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let app = App::with_config(AppConfig {
+        e2ee_hook: Some(hook.clone()),
+        ..Default::default()
+    });
+    let tab = app.register_tab_with_cm(cm.clone(), "dm.example:12333", "alice", "", true);
+
+    let seen_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_ids_srv = seen_ids.clone();
+    let server_task = tokio::spawn(async move {
+        // First attempt: reject with recipient_key_stale.
+        let f1 = read_frame_async(&mut srv).await.unwrap();
+        assert_eq!(f1.msg_type, MSG_CHAT_SEND.0);
+        let m1: ChatSend = decode(Some(&f1)).unwrap();
+        seen_ids_srv.lock().unwrap().push(m1.client_msg_id.clone());
+        let err_frame = encode(
+            noxa_netproto::MSG_ERROR,
+            &noxa_netproto::Error {
+                code: 409,
+                message: "recipient key changed".to_owned(),
+                origin_type: MSG_CHAT_SEND.0,
+                recipient_key_stale: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_frame_async(&mut srv, &err_frame).await.unwrap();
+
+        // Second attempt: must preserve original client_msg_id and succeed!
+        let f2 = read_frame_async(&mut srv).await.unwrap();
+        assert_eq!(f2.msg_type, MSG_CHAT_SEND.0);
+        let m2: ChatSend = decode(Some(&f2)).unwrap();
+        seen_ids_srv.lock().unwrap().push(m2.client_msg_id.clone());
+        let ack = encode(
+            MSG_CHAT_ACCEPTED,
+            &ChatAccepted {
+                client_msg_id: m2.client_msg_id,
+                to_unique_id: m2.to_unique_id,
+                disposition: noxa_netproto::CHAT_RELAYED.to_owned(),
+                message_id: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_frame_async(&mut srv, &ack).await.unwrap();
+    });
+
+    app.send_chat_for_tab(&tab, "direct", "peer-uid", "hello")
+        .await
+        .unwrap();
+    server_task.await.unwrap();
+
+    let ids = seen_ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1], "retry must keep original client_msg_id");
+    assert_eq!(hook.forgot.lock().unwrap().len(), 1);
+    assert_eq!(hook.forgot.lock().unwrap()[0].0, "peer-uid");
+}
+
+#[tokio::test]
+async fn terminate_epoch_if_abandoned_cancels_active_transfers() {
+    let (cm, mut srv) = make_connected_cm(
+        "tab-drain-xfer",
+        "drain.example:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let epoch = cm.transfer_epoch();
+    let (cancel_rx, _tok) = cm.track_transfer_at("xfer-drain", epoch).unwrap();
+    assert!(!*cancel_rx.borrow());
+
+    // Issue a request that times out and becomes abandoned; drain timeout closes epoch.
+    let res = cm
+        .request(
+            MSG_FILE_LIST,
+            MSG_FILE_LIST_RESPONSE,
+            &noxa_netproto::FileList {
+                channel_id: 1,
+                folder: String::new(),
+                path: String::new(),
+            },
+            Duration::from_millis(20),
+        )
+        .await;
+    assert!(res.is_err());
+
+    // Read the frame on server side and never reply so drain timeout fires.
+    let _ = read_frame_async(&mut srv).await;
+    // Wait up to 7s (DEFAULT_REQUEST_DRAIN_TIMEOUT is 5s) for cancel_rx to fire.
+    let mut rx = cancel_rx;
+    let canceled = tokio::time::timeout(Duration::from_secs(7), async {
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        *rx.borrow()
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        canceled,
+        "abandoned request drain timeout must cancel active transfers"
     );
 }

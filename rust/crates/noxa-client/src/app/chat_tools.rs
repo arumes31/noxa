@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cap_std::ambient_authority;
@@ -36,11 +36,8 @@ use crate::ratchet::new_client_msg_id;
 use crate::runtime::ConnManager;
 use crate::security::srv::canonical_server_destination;
 
-use super::App;
-use super::chat::{
-    CHAT_SEARCH_PAGE, chat_history_with, install_page_keys, open_chat_entry,
-    send_chat_acknowledged_on,
-};
+use super::chat::{CHAT_SEARCH_PAGE, chat_history_with, install_page_keys, open_chat_entry};
+use super::{App, OutboxRuntimeState};
 
 // --- Constants ---------------------------------------------------------------
 
@@ -288,27 +285,27 @@ impl ChatTabLayout {
 /// Standard RFC 2104 HMAC-SHA256 using `sha2::Sha256` (zero extra crates).
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
-    let mut k_block = [0u8; BLOCK];
+    let mut k_block = Zeroizing::new([0u8; BLOCK]);
     if key.len() > BLOCK {
-        let hashed = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&hashed);
+        let hashed = Zeroizing::new(Sha256::digest(key));
+        k_block[..32].copy_from_slice(hashed.as_slice());
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
-    let mut ipad = [0x36u8; BLOCK];
-    let mut opad = [0x5cu8; BLOCK];
+    let mut ipad = Zeroizing::new([0x36u8; BLOCK]);
+    let mut opad = Zeroizing::new([0x5cu8; BLOCK]);
     for i in 0..BLOCK {
         ipad[i] ^= k_block[i];
         opad[i] ^= k_block[i];
     }
     let mut inner = Sha256::new();
-    inner.update(ipad);
+    inner.update(*ipad);
     inner.update(data);
-    let inner_hash = inner.finalize();
+    let inner_hash = Zeroizing::new(inner.finalize());
 
     let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
+    outer.update(*opad);
+    outer.update(inner_hash.as_slice());
     outer.finalize().into()
 }
 
@@ -920,24 +917,43 @@ impl App {
             (entry, prev_state, key)
         };
 
+        struct SendingGuard<'a> {
+            outbox_mu: &'a Mutex<OutboxRuntimeState>,
+            key: Option<String>,
+        }
+        impl Drop for SendingGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(key) = self.key.take() {
+                    let mut st = self
+                        .outbox_mu
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st.sending.remove(&key);
+                }
+            }
+        }
+
         let (entry, prev_state, key) = claim;
+        let mut guard = SendingGuard {
+            outbox_mu: &self.outbox_mu,
+            key: Some(key.clone()),
+        };
         let failure = self.send_outbox_entry(cm, &store, &entry).await;
 
         let mut st = self
             .outbox_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        st.sending.remove(&key);
-        let Ok(mut entries) = store.load(&st.sending) else {
-            return;
-        };
-        if let Some(pos) = entries.iter().position(|e| e.id == entry.id) {
+        if let Ok(mut entries) = store.load(&st.sending)
+            && let Some(pos) = entries.iter().position(|e| e.id == entry.id)
+        {
             match failure {
                 Ok(()) => {
                     entries.remove(pos);
                 }
                 Err(ref msg) if msg == OUTBOX_STAY_QUEUED => {
                     entries[pos].state = prev_state;
+                    entries[pos].error.clear();
                 }
                 Err(msg) => {
                     entries[pos].state = "uncertain".to_owned();
@@ -946,6 +962,8 @@ impl App {
             }
             let _ = store.save(&entries, &self.deletion_fence);
         }
+        st.sending.remove(&key);
+        guard.key = None;
     }
 
     async fn send_outbox_entry(
@@ -1000,7 +1018,8 @@ impl App {
         if !still_same {
             return Err("connection or identity changed; check history before retrying".to_owned());
         }
-        send_chat_acknowledged_on(cm, captured_epoch, msg).await
+        self.send_chat_with_key_retry_on(cm, captured_epoch, msg, &entry.text)
+            .await
     }
 
     /// Records an uncertain composer send under `operation_id` (`keepOutboxOperation`).
@@ -1200,7 +1219,8 @@ impl App {
             pub_key = dm_id.x25519_public()?;
         }
         let snap = cm.session_snapshot();
-        if snap.addr.is_empty() {
+        if !snap.connected || snap.addr.is_empty() || (snap.tls_used && snap.fingerprint.is_empty())
+        {
             return Err("server identity unavailable".to_owned());
         }
         let canonical = canonical_server_destination(&snap.addr)?;
@@ -1258,6 +1278,9 @@ impl App {
             _ => unreachable!(),
         }
         let raw = serde_json::to_vec(&references).map_err(|e| e.to_string())?;
+        if raw.len() > MAX_SAVED_MESSAGES_BYTES {
+            return Err("saved messages size limit exceeded".to_owned());
+        }
         create_dir_all_mode(&dir, 0o700).map_err(|e| e.to_string())?;
         if self.deletion_fence.is_deleted(&identity.public_key) {
             return Err(ERR_IDENTITY_DELETED.to_owned());

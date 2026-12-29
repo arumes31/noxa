@@ -4,8 +4,9 @@
 //! `client/tab_requests.go`, `client/tab_transfers.go`, and
 //! `client/tab_transfer_reconnect.go`).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::thread::ThreadId;
 
 use noxa_netproto::JoinChannel;
 use serde::{Deserialize, Serialize};
@@ -161,7 +162,9 @@ impl TabState {
 }
 
 /// Drops the oldest journal entries beyond [`JOURNAL_CAP`] or
-/// [`JOURNAL_BYTE_CAP`], always retaining the newest entry (`trimJournal`).
+/// [`JOURNAL_BYTE_CAP`], always retaining the newest entry as well as the
+/// latest `"snapshot"` (and latest `"subscriptions"` / `"server_rules"`)
+/// state entries so tab activation can reconstruct the tree (`trimJournal`).
 pub fn trim_journal(mut journal: Vec<JournalEntry>) -> Vec<JournalEntry> {
     let start = journal.len().saturating_sub(JOURNAL_CAP);
     let mut total = 0usize;
@@ -174,10 +177,46 @@ pub fn trim_journal(mut journal: Vec<JournalEntry>) -> Vec<JournalEntry> {
         total = next;
         keep -= 1;
     }
-    if keep > 0 {
-        journal.drain(..keep);
+    if keep == 0 {
+        return journal;
     }
-    journal
+    // Rescue the latest sticky base-state entries from the dropped prefix so
+    // > JOURNAL_CAP events never evict the tree snapshot, subscriptions, or
+    // pending server rules needed to rebuild state on tab switch.
+    let mut sticky_indices: Vec<usize> = Vec::with_capacity(3);
+    for sticky_name in ["snapshot", "subscriptions", "server_rules"] {
+        let present_in_tail = journal[keep..].iter().any(|e| e.name == sticky_name);
+        if !present_in_tail
+            && let Some(idx) = journal[..keep].iter().rposition(|e| e.name == sticky_name)
+        {
+            sticky_indices.push(idx);
+        }
+    }
+    if sticky_indices.is_empty() {
+        journal.drain(..keep);
+        return journal;
+    }
+    sticky_indices.sort_unstable();
+    let mut out = Vec::with_capacity(JOURNAL_CAP.min(journal.len()));
+    let mut sticky_bytes = 0usize;
+    for &idx in &sticky_indices {
+        sticky_bytes = sticky_bytes.saturating_add(journal[idx].payload.len());
+        out.push(journal[idx].clone());
+    }
+    let remaining_cap = JOURNAL_CAP.saturating_sub(out.len());
+    let tail_start = journal.len().saturating_sub(remaining_cap).max(keep);
+    let mut tail_keep = journal.len();
+    let mut tail_total = sticky_bytes;
+    while tail_keep > tail_start {
+        let next = tail_total.saturating_add(journal[tail_keep - 1].payload.len());
+        if next > JOURNAL_BYTE_CAP && tail_keep < journal.len() {
+            break;
+        }
+        tail_total = next;
+        tail_keep -= 1;
+    }
+    out.extend(journal.drain(tail_keep..));
+    out
 }
 
 /// Recognizes an exact Unicode case-insensitive `@nickname` mention terminated
@@ -438,6 +477,83 @@ impl EventSink for TabSink {
     }
 }
 
+type PublishTask = Box<dyn FnOnce(&App) + Send>;
+
+#[derive(Default)]
+struct PublishSeqState {
+    owner: Option<ThreadId>,
+    queue: VecDeque<PublishTask>,
+}
+
+/// Serializes tab activation and event publication across threads without ever
+/// holding a mutex while invoking external [`EventSink`] or [`DesktopHooks`]
+/// callbacks. Same-thread re-entrant callbacks enqueue in FIFO order instead
+/// of deadlocking.
+#[derive(Default)]
+pub(crate) struct PublishSequencer {
+    state: Mutex<PublishSeqState>,
+    cvar: Condvar,
+}
+
+impl PublishSequencer {
+    pub(crate) fn serialize<R, F>(&self, app: &App, commit: F) -> R
+    where
+        F: FnOnce() -> (R, Option<PublishTask>),
+    {
+        let me = std::thread::current().id();
+        let reentrant = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(owner) = st.owner {
+                if owner == me {
+                    break;
+                }
+                st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+            if st.owner == Some(me) {
+                true
+            } else {
+                st.owner = Some(me);
+                false
+            }
+        };
+
+        if reentrant {
+            let (ret, task) = commit();
+            if let Some(task) = task {
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.queue.push_back(task);
+            }
+            return ret;
+        }
+
+        struct OwnerGuard<'a>(&'a PublishSequencer);
+        impl Drop for OwnerGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.owner = None;
+                self.0.cvar.notify_all();
+            }
+        }
+        let _owner = OwnerGuard(self);
+
+        let (ret, task) = commit();
+        if let Some(task) = task {
+            task(app);
+        }
+        loop {
+            let next = {
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.queue.pop_front()
+            };
+            match next {
+                Some(task) => task(app),
+                None => break,
+            }
+        }
+        ret
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TabsState {
     pub(crate) tabs: HashMap<String, TabState>,
@@ -507,11 +623,19 @@ impl App {
         st.tabs.get(tab_id).map(|t| Arc::clone(&t.cm))
     }
 
-    /// Returns all registered tab `ConnManager`s (detached snapshot).
+    /// Returns all registered tab `ConnManager`s including pending reconnect
+    /// replacements (detached snapshot).
     #[must_use]
     pub fn all_tab_managers(&self) -> Vec<Arc<ConnManager>> {
         let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        st.tabs.values().map(|t| Arc::clone(&t.cm)).collect()
+        let mut out = Vec::with_capacity(st.tabs.len());
+        for t in st.tabs.values() {
+            out.push(Arc::clone(&t.cm));
+            if let Some(ref rep) = t.replacement {
+                out.push(Arc::clone(&rep.cm));
+            }
+        }
+        out
     }
 
     /// Returns `(active_id, has_tab_cm, cm_matches_active, activation_gen)`
@@ -603,19 +727,43 @@ impl App {
                     }
                 }
                 "snapshot" => {
+                    let latest_subs = target
+                        .journal
+                        .iter()
+                        .rfind(|e| e.name == "subscriptions")
+                        .cloned();
+                    let latest_rules = target
+                        .journal
+                        .iter()
+                        .rfind(|e| e.name == "server_rules")
+                        .cloned();
                     target.journal.clear();
                     target.journal.push(JournalEntry {
                         name: name.to_owned(),
                         payload: text.clone(),
                     });
+                    if let Some(subs) = latest_subs {
+                        target.journal.push(subs);
+                    }
+                    if let Some(rules) = latest_rules {
+                        target.journal.push(rules);
+                    }
                 }
-                "subscriptions" | "server_rules" | "event" => {
+                "subscriptions" | "server_rules" => {
+                    target.journal.retain(|e| e.name != name);
                     target.journal.push(JournalEntry {
                         name: name.to_owned(),
                         payload: text.clone(),
                     });
                     target.journal = trim_journal(std::mem::take(&mut target.journal));
-                    if !active && name == "event" {
+                }
+                "event" => {
+                    target.journal.push(JournalEntry {
+                        name: name.to_owned(),
+                        payload: text.clone(),
+                    });
+                    target.journal = trim_journal(std::mem::take(&mut target.journal));
+                    if !active {
                         mention = count_badge(&mut target.info, &text, &nickname);
                     }
                 }
@@ -646,47 +794,52 @@ impl App {
             self.emit_plain("tab_shutdown_hint", val);
         }
         if suppressed {
-            let _pub = self
-                .activation_publish_mu
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let current = {
-                let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-                st.tabs
-                    .get(tab_id)
-                    .is_some_and(|t| Arc::as_ptr(&t.cm) as usize == owner_ptr)
-            };
-            if current {
-                self.emit_plain("tab_reconnect_disabled", Value::String(tab_id.to_owned()));
-            }
+            let tab_id_owned = tab_id.to_owned();
+            self.publish_seq.serialize(self, || {
+                let current = {
+                    let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.tabs
+                        .get(&tab_id_owned)
+                        .is_some_and(|t| Arc::as_ptr(&t.cm) as usize == owner_ptr)
+                };
+                let task: Option<PublishTask> = current.then(|| {
+                    Box::new(move |app: &App| {
+                        app.emit_plain("tab_reconnect_disabled", Value::String(tab_id_owned));
+                    }) as PublishTask
+                });
+                ((), task)
+            });
         }
         if provisional {
             return;
         }
         if name == "disconnected" {
-            let _pub = self
-                .activation_publish_mu
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let (current, selected, allowed) = {
-                let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-                match st.tabs.get(tab_id) {
-                    Some(t) if Arc::as_ptr(&t.cm) as usize == owner_ptr => {
-                        (true, st.active_id == tab_id, t.reconnect_allowed)
+            let tab_id_owned = tab_id.to_owned();
+            let name_owned = name.to_owned();
+            self.publish_seq.serialize(self, || {
+                let (current, selected, allowed) = {
+                    let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                    match st.tabs.get(&tab_id_owned) {
+                        Some(t) if Arc::as_ptr(&t.cm) as usize == owner_ptr => {
+                            (true, st.active_id == tab_id_owned, t.reconnect_allowed)
+                        }
+                        _ => (false, false, false),
                     }
-                    _ => (false, false, false),
-                }
-            };
-            if current {
-                if selected {
-                    self.desktop_hooks.set_tray_connected(false);
-                    self.emit_plain(name, payload);
-                }
-                if allowed {
-                    self.emit_plain("tab_disconnected", Value::String(tab_id.to_owned()));
-                }
-                self.emit_tabs_update();
-            }
+                };
+                let task: Option<PublishTask> = current.then(|| {
+                    Box::new(move |app: &App| {
+                        if selected {
+                            app.desktop_hooks.set_tray_connected(false);
+                            app.emit_plain(&name_owned, payload);
+                        }
+                        if allowed {
+                            app.emit_plain("tab_disconnected", Value::String(tab_id_owned));
+                        }
+                        app.emit_tabs_update();
+                    }) as PublishTask
+                });
+                ((), task)
+            });
             return;
         }
         if mention {
@@ -694,22 +847,25 @@ impl App {
             self.desktop_hooks.add_tray_mention();
         }
         if active {
-            let _pub = self
-                .activation_publish_mu
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let still_active = {
-                let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-                st.active_id == tab_id
-                    && st.activation_generation == generation
-                    && st
-                        .tabs
-                        .get(tab_id)
-                        .is_some_and(|t| Arc::as_ptr(&t.cm) as usize == owner_ptr)
-            };
-            if still_active {
-                self.emit_plain(name, payload);
-            }
+            let tab_id_owned = tab_id.to_owned();
+            let name_owned = name.to_owned();
+            self.publish_seq.serialize(self, || {
+                let still_active = {
+                    let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.active_id == tab_id_owned
+                        && st.activation_generation == generation
+                        && st
+                            .tabs
+                            .get(&tab_id_owned)
+                            .is_some_and(|t| Arc::as_ptr(&t.cm) as usize == owner_ptr)
+                };
+                let task: Option<PublishTask> = still_active.then(|| {
+                    Box::new(move |app: &App| {
+                        app.emit_plain(&name_owned, payload);
+                    }) as PublishTask
+                });
+                ((), task)
+            });
             return;
         }
         if !matches!(
@@ -763,18 +919,24 @@ impl App {
     }
 
     pub(crate) fn activate(&self, tab_id: &str) {
-        let _pub = self
-            .activation_publish_mu
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let committed = {
-            let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            self.activate_locked(&mut st, tab_id)
-        };
-        let Some((active_cm, journal, generation)) = committed else {
-            return;
-        };
-        self.finish_activate_serialized(tab_id, active_cm.as_ref(), &journal, generation);
+        let tab_id_owned = tab_id.to_owned();
+        self.publish_seq.serialize(self, || {
+            let committed = {
+                let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                self.activate_locked(&mut st, &tab_id_owned)
+            };
+            let task: Option<PublishTask> = committed.map(|(active_cm, journal, generation)| {
+                Box::new(move |app: &App| {
+                    app.finish_activate_serialized(
+                        &tab_id_owned,
+                        active_cm.as_ref(),
+                        &journal,
+                        generation,
+                    );
+                }) as PublishTask
+            });
+            ((), task)
+        });
     }
 
     pub(crate) fn activate_locked(
@@ -927,6 +1089,9 @@ impl App {
         let cm = self.build_tab_manager(&tab_id, Some(id_val));
         let ts = TabState::new(tab_id.clone(), Arc::clone(&cm));
         let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_quitting() {
+            return Err("application is shutting down".to_owned());
+        }
         st.tabs.insert(tab_id.clone(), ts);
         st.order.push(tab_id.clone());
         Ok((tab_id, cm))
@@ -943,6 +1108,12 @@ impl App {
         password: &str,
         server_password: &str,
     ) -> ConnectTabResult {
+        if self.is_quitting() {
+            return ConnectTabResult {
+                error: "application is shutting down".to_owned(),
+                ..Default::default()
+            };
+        }
         if self.desktop_hooks.update_startup_pending() {
             return ConnectTabResult {
                 error: "update startup pending; wait a moment before connecting".to_owned(),
@@ -964,6 +1135,43 @@ impl App {
                 };
             }
         };
+
+        struct PendingTabGuard<'a> {
+            app: &'a App,
+            tab_id: String,
+            cm: Arc<ConnManager>,
+            armed: bool,
+        }
+        impl Drop for PendingTabGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                {
+                    let mut st = self
+                        .app
+                        .tabs_mu
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if st
+                        .tabs
+                        .get(&self.tab_id)
+                        .is_some_and(|ts| Arc::ptr_eq(&ts.cm, &self.cm))
+                    {
+                        st.tabs.remove(&self.tab_id);
+                        st.order.retain(|id| id != &self.tab_id);
+                    }
+                }
+                self.cm.close_now();
+            }
+        }
+        let mut pending_guard = PendingTabGuard {
+            app: self,
+            tab_id: tab_id.clone(),
+            cm: Arc::clone(&cm),
+            armed: true,
+        };
+
         let creds = ConnectCredentials {
             addr: addr.to_owned(),
             trust_addr: None,
@@ -973,6 +1181,7 @@ impl App {
             server_password: Zeroizing::new(server_password.to_owned()),
         };
         if let Err(err) = cm.connect_named(creds).await {
+            pending_guard.armed = false;
             self.remove_tab(&tab_id).await;
             let msg = format_connect_error(&cm, &err);
             return ConnectTabResult {
@@ -982,7 +1191,17 @@ impl App {
         }
         let still_registered = {
             let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(ts) = st.tabs.get_mut(&tab_id)
+            if self.is_quitting() {
+                if st
+                    .tabs
+                    .get(&tab_id)
+                    .is_some_and(|ts| Arc::ptr_eq(&ts.cm, &cm))
+                {
+                    st.tabs.remove(&tab_id);
+                    st.order.retain(|id| id != &tab_id);
+                }
+                false
+            } else if let Some(ts) = st.tabs.get_mut(&tab_id)
                 && Arc::ptr_eq(&ts.cm, &cm)
             {
                 ts.info.addr = addr.to_owned();
@@ -999,12 +1218,14 @@ impl App {
             }
         };
         if !still_registered {
+            pending_guard.armed = false;
             cm.disconnect().await;
             return ConnectTabResult {
                 error: ERR_TAB_CLOSED_WHILE_CONNECTING.to_owned(),
                 ..Default::default()
             };
         }
+        pending_guard.armed = false;
         self.on_tab_connected(&cm, bookmark, addr, nickname);
         self.activate(&tab_id);
         ConnectTabResult {
@@ -1067,68 +1288,62 @@ impl App {
     }
 
     async fn close_tab_inner(&self, tab_id: &str, intentional: bool) {
-        let (candidate_cm, was_active_pre) = {
-            let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(ts) = st.tabs.get(tab_id) else {
-                return;
-            };
-            (Arc::clone(&ts.cm), st.active_id == tab_id)
-        };
-        let was_connected = intentional && was_active_pre && candidate_cm.connected();
-
-        let removed = {
-            let _pub = self
-                .activation_publish_mu
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            let still_same = st
-                .tabs
-                .get(tab_id)
-                .is_some_and(|t| Arc::ptr_eq(&t.cm, &candidate_cm))
-                && (st.active_id == tab_id) == was_active_pre;
-            if !still_same {
-                return;
-            }
-            let ts = st.tabs.remove(tab_id).expect("checked present");
-            let idx = st.order.iter().position(|id| id == tab_id);
-            if let Some(i) = idx {
-                st.order.remove(i);
-            }
-            let next_activation = if was_active_pre {
-                let next = if let Some(i) = idx
-                    && i < st.order.len()
-                {
-                    st.order[i].clone()
-                } else {
-                    st.order.last().cloned().unwrap_or_default()
+        let tab_id_owned = tab_id.to_owned();
+        let removed = self.publish_seq.serialize(self, || {
+            let (old_cm, rep_cm, was_active, next_activation) = {
+                let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(ts) = st.tabs.remove(&tab_id_owned) else {
+                    return (None, None);
                 };
-                let act = self.activate_locked(&mut st, &next);
-                Some((next, act))
-            } else {
-                None
+                let was_active = st.active_id == tab_id_owned;
+                let idx = st.order.iter().position(|id| id == &tab_id_owned);
+                if let Some(i) = idx {
+                    st.order.remove(i);
+                }
+                let next_activation = if was_active {
+                    let next = if let Some(i) = idx
+                        && i < st.order.len()
+                    {
+                        st.order[i].clone()
+                    } else {
+                        st.order.last().cloned().unwrap_or_default()
+                    };
+                    let act = self.activate_locked(&mut st, &next);
+                    Some((next, act))
+                } else {
+                    None
+                };
+                (
+                    ts.cm,
+                    ts.replacement.map(|r| r.cm),
+                    was_active,
+                    next_activation,
+                )
             };
-            drop(st);
-            if was_connected {
-                self.emit_plain("intentional_disconnect", Value::String(tab_id.to_owned()));
-            }
-            self.emit_plain("tab_closed", Value::String(tab_id.to_owned()));
-            (ts.cm, ts.replacement.map(|r| r.cm), next_activation)
-        };
+            let was_connected = intentional && was_active && old_cm.connected();
+            let publish_tab_id = tab_id_owned.clone();
+            let task: PublishTask = Box::new(move |app: &App| {
+                if was_connected {
+                    app.emit_plain(
+                        "intentional_disconnect",
+                        Value::String(publish_tab_id.clone()),
+                    );
+                }
+                app.emit_plain("tab_closed", Value::String(publish_tab_id));
+                if let Some((next, Some((active_cm, journal, generation)))) = next_activation {
+                    app.finish_activate_serialized(&next, active_cm.as_ref(), &journal, generation);
+                } else {
+                    app.emit_tabs_update();
+                }
+            });
+            (Some((old_cm, rep_cm)), Some(task))
+        });
 
-        let (old_cm, rep_cm, next_activation) = removed;
-        old_cm.disconnect().await;
-        if let Some(rcm) = rep_cm {
-            rcm.disconnect().await;
-        }
-        let _pub = self
-            .activation_publish_mu
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some((next, Some((active_cm, journal, generation)))) = next_activation {
-            self.finish_activate_serialized(&next, active_cm.as_ref(), &journal, generation);
-        } else {
-            self.emit_tabs_update();
+        if let Some((old_cm, rep_cm)) = removed {
+            old_cm.disconnect().await;
+            if let Some(rcm) = rep_cm {
+                rcm.disconnect().await;
+            }
         }
     }
 
@@ -1154,6 +1369,12 @@ impl App {
         mut password: String,
         mut server_password: String,
     ) -> ConnectTabResult {
+        if self.is_quitting() {
+            return ConnectTabResult {
+                error: "application is shutting down".to_owned(),
+                ..Default::default()
+            };
+        }
         if !self.desktop_hooks.handover_settled() {
             return ConnectTabResult {
                 error: "waiting for the previous version to close".to_owned(),
@@ -1224,6 +1445,12 @@ impl App {
         let source_ptr = Arc::as_ptr(&old_cm) as usize;
         {
             let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_quitting() {
+                return ConnectTabResult {
+                    error: "application is shutting down".to_owned(),
+                    ..Default::default()
+                };
+            }
             let Some(source) = st.tabs.get_mut(tab_id) else {
                 return ConnectTabResult {
                     error: "server tab changed before reconnect".to_owned(),
@@ -1242,6 +1469,33 @@ impl App {
             source.replacement = Some(Box::new(candidate));
         }
 
+        struct PendingReplacementGuard<'a> {
+            app: &'a App,
+            tab_id: String,
+            source_ptr: usize,
+            candidate_ptr: usize,
+            cm: Arc<ConnManager>,
+            armed: bool,
+        }
+        impl Drop for PendingReplacementGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.app
+                    .clear_replacement(&self.tab_id, self.source_ptr, self.candidate_ptr);
+                self.cm.close_now();
+            }
+        }
+        let mut rep_guard = PendingReplacementGuard {
+            app: self,
+            tab_id: tab_id.to_owned(),
+            source_ptr,
+            candidate_ptr,
+            cm: Arc::clone(&cm),
+            armed: true,
+        };
+
         let creds = ConnectCredentials {
             addr: info.addr.clone(),
             trust_addr: None,
@@ -1251,6 +1505,7 @@ impl App {
             server_password: Zeroizing::new(server_password),
         };
         if let Err(err) = cm.connect_named(creds).await {
+            rep_guard.armed = false;
             self.clear_replacement(tab_id, source_ptr, candidate_ptr);
             let terminal = cm.reconnect_terminal();
             let failure = format_connect_error(&cm, &err);
@@ -1265,7 +1520,8 @@ impl App {
         let owned = {
             let enabled = self.get_settings().reconnect_on_loss;
             let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            enabled
+            !self.is_quitting()
+                && enabled
                 && st.tabs.get(tab_id).is_some_and(|source| {
                     Arc::as_ptr(&source.cm) as usize == source_ptr
                         && source.reconnect_allowed
@@ -1275,6 +1531,7 @@ impl App {
                 })
         };
         if !owned {
+            rep_guard.armed = false;
             self.clear_replacement(tab_id, source_ptr, candidate_ptr);
             cm.disconnect().await;
             return ConnectTabResult {
@@ -1311,15 +1568,15 @@ impl App {
 
         let connected = cm.connected();
         let enabled = self.get_settings().reconnect_on_loss;
-        let commit_res = {
-            let _pub = self
-                .activation_publish_mu
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+        let warning_empty = warning.is_empty();
+        let tab_id_owned = tab_id.to_owned();
+        let cm_for_publish = Arc::clone(&cm);
+        let committed = self.publish_seq.serialize(self, || {
             let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            let can_commit = enabled
+            let can_commit = !self.is_quitting()
+                && enabled
                 && connected
-                && st.tabs.get(tab_id).is_some_and(|source| {
+                && st.tabs.get(&tab_id_owned).is_some_and(|source| {
                     Arc::as_ptr(&source.cm) as usize == source_ptr
                         && source.reconnect_allowed
                         && source.replacement.as_ref().is_some_and(|c| {
@@ -1329,53 +1586,58 @@ impl App {
                         })
                 });
             if !can_commit {
-                None
-            } else {
-                let mut source = st.tabs.remove(tab_id).expect("checked present");
-                let mut cand = *source.replacement.take().expect("checked replacement");
-                cand.inherit_transfer_history(&source);
-                cand.info.connected = true;
-                st.tabs.insert(tab_id.to_owned(), cand);
-                let selected = st.active_id == tab_id;
-                let activation = if selected {
-                    self.activate_locked(&mut st, tab_id)
-                } else {
-                    None
-                };
-                Some((selected, activation))
+                return (false, None);
             }
-        };
-        let Some((selected, activation)) = commit_res else {
+            let mut source = st.tabs.remove(&tab_id_owned).expect("checked present");
+            let mut cand = *source.replacement.take().expect("checked replacement");
+            cand.inherit_transfer_history(&source);
+            cand.info.connected = true;
+            st.tabs.insert(tab_id_owned.clone(), cand);
+            let selected = st.active_id == tab_id_owned;
+            let activation = if selected {
+                self.activate_locked(&mut st, &tab_id_owned)
+            } else {
+                None
+            };
+            drop(st);
+            let task: PublishTask = Box::new(move |app: &App| {
+                if channel > 0 && warning_empty {
+                    app.emit_plain(
+                        "tab_voice_restored",
+                        json!({
+                            "tab_id": tab_id_owned,
+                            "client_id": cm_for_publish.client_id_snapshot(),
+                            "channel_id": channel,
+                        }),
+                    );
+                }
+                if selected {
+                    if let Some((_, journal, generation)) = activation {
+                        app.finish_activate_serialized(
+                            &tab_id_owned,
+                            Some(&cm_for_publish),
+                            &journal,
+                            generation,
+                        );
+                    }
+                } else {
+                    app.emit_tabs_update();
+                }
+            });
+            (true, Some(task))
+        });
+        if !committed {
+            rep_guard.armed = false;
             self.clear_replacement(tab_id, source_ptr, candidate_ptr);
             cm.disconnect().await;
             return ConnectTabResult {
                 error: "server tab changed during reconnect".to_owned(),
                 ..Default::default()
             };
-        };
+        }
 
+        rep_guard.armed = false;
         old_cm.disconnect().await;
-        if channel > 0 && warning.is_empty() {
-            self.emit_plain(
-                "tab_voice_restored",
-                json!({
-                    "tab_id": tab_id,
-                    "client_id": cm.client_id_snapshot(),
-                    "channel_id": channel,
-                }),
-            );
-        }
-        let _pub = self
-            .activation_publish_mu
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if selected {
-            if let Some((_, journal, generation)) = activation {
-                self.finish_activate_serialized(tab_id, Some(&cm), &journal, generation);
-            }
-        } else {
-            self.emit_tabs_update();
-        }
         ConnectTabResult {
             tab_id: tab_id.to_owned(),
             warning,

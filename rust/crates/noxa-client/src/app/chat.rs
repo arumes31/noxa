@@ -32,11 +32,12 @@ use zeroize::Zeroizing;
 use crate::e2ee::nacl::{NACL_NONCE_LEN, random_bytes, secretbox_open, secretbox_seal};
 use crate::e2ee::{
     ChatExportResult, DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT,
-    chat_export_line, dm_export_messages, is_canonical_uuid, open_scope, seal_scope,
+    chat_export_line, dm_export_messages, is_canonical_uuid, open_scope, parse_dm_public_key,
+    seal_scope,
 };
 use crate::fs_util::write_private_file_atomic;
 use crate::ratchet::new_client_msg_id;
-use crate::runtime::ConnManager;
+use crate::runtime::{ConnError, ConnManager};
 
 use super::App;
 use super::assets::mutate_asset_on;
@@ -57,6 +58,11 @@ pub const EXPORT_MAGIC: &[u8] = b"VOICXCHAT1";
 
 /// Salt length for encrypted `.noxachat` exports (`exportSaltLen`).
 pub const EXPORT_SALT_LEN: usize = 16;
+
+/// Error when a legacy DM to a multi-device peer is rejected because this
+/// desktop has not been confirmed yet (`errDeviceUnconfirmed` in
+/// `client/dm_binding.go`).
+pub const ERR_DEVICE_UNCONFIRMED: &str = "this desktop is not confirmed for direct messages yet; confirm it under \"PWA / Mobile login\" on your first noXa device";
 
 /// Argon2id parameters matching Go's `exportArgonTime/Memory/Threads`.
 pub const EXPORT_ARGON_TIME: u32 = 1;
@@ -210,21 +216,19 @@ pub async fn write_chat_mutation<T: WireEncode>(
 }
 
 /// Sends a `ChatSend` frame pinned to `epoch`, awaiting and validating
-/// `ChatAccepted` in role mode (`sendChatAcknowledgedOn`).
-pub async fn send_chat_acknowledged_on(
+/// `ChatAccepted` in role mode while preserving structured [`ConnError`]
+/// rejections (`sendChatAcknowledgedOn`).
+pub(crate) async fn send_chat_acknowledged_raw_on(
     cm: &ConnManager,
     epoch: u64,
     mut msg: ChatSend,
-) -> Result<(), String> {
+) -> Result<(), ConnError> {
     if !cm.is_epoch_active(epoch) {
-        return Err("not connected".to_owned());
+        return Err(ConnError::NotConnected);
     }
     msg.ack_requested = cm.uses_role_authorization();
     if !msg.ack_requested {
-        return cm
-            .write_on(epoch, MSG_CHAT_SEND, &msg)
-            .await
-            .map_err(|e| e.to_string());
+        return cm.write_on(epoch, MSG_CHAT_SEND, &msg).await;
     }
     let frame = cm
         .request_on(
@@ -234,16 +238,28 @@ pub async fn send_chat_acknowledged_on(
             &msg,
             Duration::from_secs(15),
         )
-        .await
-        .map_err(|e| e.to_string())?;
-    let accepted = decode::<ChatAccepted>(Some(&frame)).map_err(|e| e.to_string())?;
+        .await?;
+    let accepted =
+        decode::<ChatAccepted>(Some(&frame)).map_err(|e| ConnError::Protocol(e.to_string()))?;
     if !accepted.matches(&msg) {
-        return Err(
+        return Err(ConnError::Protocol(
             "send acknowledgement does not match the message; check history before retrying"
                 .to_owned(),
-        );
+        ));
     }
     Ok(())
+}
+
+/// Sends a `ChatSend` frame pinned to `epoch`, awaiting and validating
+/// `ChatAccepted` in role mode (`sendChatAcknowledgedOn`).
+pub async fn send_chat_acknowledged_on(
+    cm: &ConnManager,
+    epoch: u64,
+    msg: ChatSend,
+) -> Result<(), String> {
+    send_chat_acknowledged_raw_on(cm, epoch, msg)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Validates a caller-supplied composer operation ID (`validOperationID`).
@@ -274,7 +290,7 @@ where
     let mut scanned = 0usize;
     let mut before: i64 = 0;
     while scanned < max_messages {
-        let remaining = (max_messages - scanned) as i64;
+        let remaining = i64::try_from(max_messages - scanned).unwrap_or(i64::MAX);
         let page_size = CHAT_SEARCH_PAGE.min(remaining);
         let resp = match chat_history_with(cm, channel_id, before, page_size).await {
             Ok(r) => r,
@@ -301,7 +317,7 @@ where
             return Ok((scanned, false));
         }
         before = next_before;
-        if (page_len as i64) < page_size {
+        if i64::try_from(page_len).unwrap_or(i64::MAX) < page_size {
             return Ok((scanned, true));
         }
         if !progress_event.is_empty() {
@@ -362,9 +378,12 @@ pub fn write_text_export(chosen: &Path, contents: &str) -> Result<PathBuf, Strin
         }
         Err(err) => return Err(err.to_string()),
     };
-    f.write_all(contents.as_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| e.to_string())?;
+    let write_res = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&path);
+        return Err(err.to_string());
+    }
     Ok(path)
 }
 
@@ -853,9 +872,110 @@ impl App {
         if scope != "direct" {
             msg.reply_to_id = reply_to_id;
         }
-        send_chat_acknowledged_on(cm, epoch, msg)
+        self.send_chat_with_key_retry_on(cm, epoch, msg, text)
             .await
             .map_err(|e| (e, false))
+    }
+
+    /// Retries only an explicit pre-delivery `recipient_key_stale` or
+    /// `recipient_devices_stale` rejection on `MSG_CHAT_SEND`, resealing once
+    /// under the original `client_msg_id`. Transport errors and timeouts are
+    /// never retried (`sendChatWithKeyRetryOn` in `client/dm_binding.go`).
+    pub(crate) async fn send_chat_with_key_retry_on(
+        &self,
+        cm: &Arc<ConnManager>,
+        epoch: u64,
+        msg: ChatSend,
+        plaintext: &str,
+    ) -> Result<(), String> {
+        let err = match send_chat_acknowledged_raw_on(cm, epoch, msg.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        let ConnError::Server(ref failure) = err else {
+            return Err(err.to_string());
+        };
+        if failure.origin_type != MSG_CHAT_SEND.0 {
+            return Err(err.to_string());
+        }
+        if !msg.to_unique_id.is_empty()
+            && failure.recipient_devices_stale
+            && self.dm_devices_active(cm)
+        {
+            return self
+                .retry_stale_devices_on(cm, epoch, msg, plaintext, err)
+                .await;
+        }
+        if msg.to_unique_id.is_empty()
+            || msg.recipient_public_key.is_empty()
+            || !failure.recipient_key_stale
+        {
+            return Err(err.to_string());
+        }
+        if !cm.is_epoch_active(epoch) {
+            return Err(err.to_string());
+        }
+        let Some(rejected) = parse_dm_public_key(&msg.recipient_public_key) else {
+            return Err(err.to_string());
+        };
+        self.forget_peer_pub_key(cm, &msg.to_unique_id, rejected);
+        let mut retry = self
+            .encrypt_chat_for_send(cm, "direct", &msg.to_unique_id, plaintext)
+            .await?;
+        retry.client_msg_id = msg.client_msg_id;
+        send_chat_acknowledged_raw_on(cm, epoch, retry)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn retry_stale_devices_on(
+        &self,
+        cm: &Arc<ConnManager>,
+        epoch: u64,
+        msg: ChatSend,
+        plaintext: &str,
+        original_err: ConnError,
+    ) -> Result<(), String> {
+        if !cm.is_epoch_active(epoch) {
+            return Err(original_err.to_string());
+        }
+        let own_uid = cm.session_snapshot().unique_id;
+        self.forget_dm_devices(cm, &msg.to_unique_id, &own_uid);
+        let mut retry = self
+            .encrypt_chat_for_send(cm, "direct", &msg.to_unique_id, plaintext)
+            .await?;
+        retry.client_msg_id = msg.client_msg_id;
+        let retry_copies_empty = retry.copies.is_empty();
+        match send_chat_acknowledged_raw_on(cm, epoch, retry).await {
+            Ok(()) => Ok(()),
+            Err(ConnError::Server(ref failure))
+                if retry_copies_empty
+                    && failure.recipient_devices_stale
+                    && !self.self_device_trusted(cm).await =>
+            {
+                Err(ERR_DEVICE_UNCONFIRMED.to_owned())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn self_device_trusted(&self, cm: &Arc<ConnManager>) -> bool {
+        let Ok(id) = cm.identity() else {
+            return false;
+        };
+        let Ok(own_pub) = id.x25519_public() else {
+            return false;
+        };
+        let snap = cm.session_snapshot();
+        if snap.unique_id.is_empty() || snap.device_id.is_empty() {
+            return false;
+        }
+        let Ok(devices) = self.lookup_dm_device_list(cm, &snap.unique_id, false).await else {
+            return false;
+        };
+        devices
+            .iter()
+            .any(|d| d.device_id == snap.device_id && d.x25519 == own_pub)
     }
 
     /// Encrypts a channel/global chat message with the scope's current key (or

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,10 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 
-use crate::runtime::{AsyncStream, BoxFuture, ConnManager, read_frame_async, write_frame_async};
+use crate::runtime::{
+    AsyncStream, BoxFuture, ConnManager, FrameReadErr, TransferTargetSnapshot, read_frame_async,
+    write_frame_async,
+};
 use crate::security::download::{PART_SUFFIX, reserve_download_destination};
 use crate::tofu::{join_host_port, secure_equal_fold, split_host_port};
 
@@ -153,58 +156,173 @@ impl fmt::Display for FileTransferError {
 
 impl std::error::Error for FileTransferError {}
 
+// --- Cancellation-Safe Transfer Tracking Guard -------------------------------
+
+/// RAII guard that removes a transfer registration from [`ConnManager`] on
+/// every exit path, including future cancellation/drop.
+pub(crate) struct UntrackGuard<'a> {
+    cm: &'a ConnManager,
+    token: u64,
+}
+
+impl<'a> UntrackGuard<'a> {
+    pub(crate) fn new(cm: &'a ConnManager, token: u64) -> Self {
+        Self { cm, token }
+    }
+}
+
+impl Drop for UntrackGuard<'_> {
+    fn drop(&mut self) {
+        self.cm.untrack_transfer(self.token);
+    }
+}
+
+/// Tags a saved download with the Windows Mark-of-the-Web
+/// (`[ZoneTransfer]\r\nZoneId=3\r\n` on `<path>:Zone.Identifier`).
+/// Best effort: non-NTFS volumes without alternate data streams ignore it
+/// (`markDownloaded` in `client/motw_windows.go`).
+pub fn mark_downloaded(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut ads = path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let _ = fs::write(ads, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
 // --- Native Picker File Grants (`client/file_grants.go`) ---------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
     ino: u64,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    volume: u64,
+    #[cfg(windows)]
+    index: u64,
+    #[cfg(not(any(unix, windows)))]
     is_dir: bool,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     is_file: bool,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     len: u64,
 }
 
 impl FileIdentity {
-    fn from_std(meta: &Metadata) -> Self {
+    fn from_path(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            Self {
+            let meta = fs::symlink_metadata(path)?;
+            Ok(Self {
                 dev: meta.dev(),
                 ino: meta.ino(),
-            }
+            })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            Self {
+            let handle = winapi_util::Handle::from_path_any(path)?;
+            let info = winapi_util::file::information(&handle)?;
+            Ok(Self {
+                volume: info.volume_serial_number(),
+                index: info.file_index(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let meta = fs::symlink_metadata(path)?;
+            Ok(Self {
                 is_dir: meta.is_dir(),
                 is_file: meta.is_file(),
                 len: meta.len(),
-            }
+            })
         }
     }
 
-    fn from_cap(meta: &cap_std::fs::Metadata) -> Self {
+    fn from_std_file(file: &File) -> io::Result<Self> {
         #[cfg(unix)]
         {
-            use cap_std::fs::MetadataExt;
-            Self {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            Ok(Self {
                 dev: meta.dev(),
                 ino: meta.ino(),
-            }
+            })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            Self {
+            let info = winapi_util::file::information(file)?;
+            Ok(Self {
+                volume: info.volume_serial_number(),
+                index: info.file_index(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let meta = file.metadata()?;
+            Ok(Self {
                 is_dir: meta.is_dir(),
                 is_file: meta.is_file(),
                 len: meta.len(),
-            }
+            })
+        }
+    }
+
+    fn from_cap_dir(dir: &Dir) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt;
+            let meta = dir.dir_metadata()?;
+            Ok(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let std_file = dir.try_clone()?.into_std_file();
+            Self::from_std_file(&std_file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let meta = dir.dir_metadata()?;
+            Ok(Self {
+                is_dir: meta.is_dir(),
+                is_file: meta.is_file(),
+                len: meta.len(),
+            })
+        }
+    }
+
+    fn from_cap_regular_file(dir: &Dir, leaf: &str) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt;
+            let meta = dir.symlink_metadata(leaf)?;
+            Ok(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let std_file = dir.open(leaf)?.into_std();
+            Self::from_std_file(&std_file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let meta = dir.symlink_metadata(leaf)?;
+            Ok(Self {
+                is_dir: meta.is_dir(),
+                is_file: meta.is_file(),
+                len: meta.len(),
+            })
         }
     }
 }
@@ -276,14 +394,6 @@ impl FileGrantStore {
         } else {
             canonical_file_path(path)?
         };
-        let parent_dir = canonical
-            .parent()
-            .ok_or_else(|| ERR_NATIVE_FILE_SELECTION.to_owned())?;
-        let parent_meta =
-            fs::metadata(parent_dir).map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
-        if !parent_meta.is_dir() {
-            return Err(ERR_NATIVE_FILE_SELECTION.to_owned());
-        }
         let file_meta = match fs::symlink_metadata(&canonical) {
             Ok(meta) => Some(meta),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -301,6 +411,30 @@ impl FileGrantStore {
         if (kind == "upload" || kind == "folder") && file_meta.is_none() {
             return Err(ERR_NATIVE_FILE_SELECTION.to_owned());
         }
+
+        let file_id = if file_meta.is_some() {
+            Some(
+                FileIdentity::from_path(&canonical)
+                    .map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?,
+            )
+        } else {
+            None
+        };
+        let parent_id = match canonical.parent() {
+            Some(parent_dir) => {
+                let parent_meta =
+                    fs::metadata(parent_dir).map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
+                if !parent_meta.is_dir() {
+                    return Err(ERR_NATIVE_FILE_SELECTION.to_owned());
+                }
+                FileIdentity::from_path(parent_dir)
+                    .map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?
+            }
+            None if kind == "folder" => {
+                file_id.ok_or_else(|| ERR_NATIVE_FILE_SELECTION.to_owned())?
+            }
+            None => return Err(ERR_NATIVE_FILE_SELECTION.to_owned()),
+        };
 
         let now = Instant::now();
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -328,8 +462,8 @@ impl FileGrantStore {
             key,
             FileGrant {
                 path: canonical.clone(),
-                parent: FileIdentity::from_std(&parent_meta),
-                file: file_meta.as_ref().map(FileIdentity::from_std),
+                parent: parent_id,
+                file: file_id,
                 expires,
                 selected,
             },
@@ -369,20 +503,22 @@ impl FileGrantStore {
         let before = root
             .symlink_metadata(leaf)
             .map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
-        if before.is_symlink()
-            || !before.is_file()
-            || FileIdentity::from_cap(&before) != *expected_file
+        if before.is_symlink() || !before.is_file() {
+            return Err(ERR_NATIVE_FILE_SELECTION.to_owned());
+        }
+        if FileIdentity::from_cap_regular_file(&root, leaf)
+            .map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?
+            != *expected_file
         {
             return Err(ERR_NATIVE_FILE_SELECTION.to_owned());
         }
-        let cap_file = root.open(leaf).map_err(|e| e.to_string())?;
-        let opened = cap_file
-            .metadata()
+        let std_file = root.open(leaf).map_err(|e| e.to_string())?.into_std();
+        let opened_id = FileIdentity::from_std_file(&std_file)
             .map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
-        if FileIdentity::from_cap(&opened) != *expected_file {
+        if opened_id != *expected_file {
             return Err(ERR_NATIVE_FILE_SELECTION.to_owned());
         }
-        Ok((cap_file.into_std(), canonical))
+        Ok((std_file, canonical))
     }
 
     /// Validates a newly selected download folder against native folder grants
@@ -405,7 +541,9 @@ impl FileGrantStore {
         let info = root
             .dir_metadata()
             .map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
-        if !info.is_dir() || FileIdentity::from_cap(&info) != *expected {
+        let dir_id =
+            FileIdentity::from_cap_dir(&root).map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
+        if !info.is_dir() || dir_id != *expected {
             return Err(ERR_NATIVE_FILE_SELECTION.to_owned());
         }
         Ok(())
@@ -440,9 +578,11 @@ impl FileGrantStore {
                 if !parent_meta.is_dir() {
                     return Err(ERR_NATIVE_FILE_SELECTION.to_owned());
                 }
+                let parent_id = FileIdentity::from_path(&dir)
+                    .map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
                 FileGrant {
                     path: canonical.clone(),
-                    parent: FileIdentity::from_std(&parent_meta),
+                    parent: parent_id,
                     file: None,
                     expires: None,
                     selected: 0,
@@ -476,10 +616,9 @@ fn open_grant_parent(grant: &FileGrant) -> Result<Dir, String> {
         .parent()
         .ok_or_else(|| ERR_NATIVE_FILE_SELECTION.to_owned())?;
     let root = Dir::open_ambient_dir(parent, ambient_authority()).map_err(|e| e.to_string())?;
-    let info = root
-        .dir_metadata()
-        .map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
-    if FileIdentity::from_cap(&info) != grant.parent {
+    let dir_id =
+        FileIdentity::from_cap_dir(&root).map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
+    if dir_id != grant.parent {
         return Err(ERR_NATIVE_FILE_SELECTION.to_owned());
     }
     Ok(root)
@@ -528,10 +667,10 @@ impl DownloadDestination {
             Ok(info) => {
                 let matches = !info.is_symlink()
                     && info.is_file()
-                    && self
-                        .existing
-                        .as_ref()
-                        .is_some_and(|ex| FileIdentity::from_cap(&info) == *ex);
+                    && self.existing.as_ref().is_some_and(|ex| {
+                        FileIdentity::from_cap_regular_file(&self.root, &self.leaf)
+                            .is_ok_and(|cur| cur == *ex)
+                    });
                 if !matches {
                     return Err(
                         "destination already exists or changed; choose another filename".to_owned(),
@@ -552,7 +691,9 @@ impl DownloadDestination {
                 if meta.is_symlink() || !meta.is_file() {
                     return Err("invalid partial download".to_owned());
                 }
-                Some(FileIdentity::from_cap(&meta))
+                let id = FileIdentity::from_cap_regular_file(&self.root, &part)
+                    .map_err(|_| "invalid partial download".to_owned())?;
+                Some(id)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(err.to_string()),
@@ -574,14 +715,12 @@ impl DownloadDestination {
         let opened = cap_file
             .metadata()
             .map_err(|_| "partial download changed".to_owned())?;
-        if !opened.is_file()
-            || before
-                .as_ref()
-                .is_some_and(|b| FileIdentity::from_cap(&opened) != *b)
-        {
+        let mut std_file = cap_file.into_std();
+        let opened_id = FileIdentity::from_std_file(&std_file)
+            .map_err(|_| "partial download changed".to_owned())?;
+        if !opened.is_file() || before.as_ref().is_some_and(|b| opened_id != *b) {
             return Err("partial download changed".to_owned());
         }
-        let mut std_file = cap_file.into_std();
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 32 * 1024];
         let mut have: i64 = 0;
@@ -602,10 +741,14 @@ impl DownloadDestination {
         let _ = self.root.remove_file(self.part_name());
     }
 
-    /// Atomically publishes `<leaf>.vcxpart` to `<leaf>` and removes the
-    /// partial file (`finalize` / `publish` in `client/file_grants.go`).
+    /// Atomically publishes `<leaf>.vcxpart` to `<leaf>`, tags it with
+    /// Mark-of-the-Web on Windows, and removes the partial file (`finalize` /
+    /// `publish` in `client/file_grants.go`).
     pub fn finalize(&self) -> Result<(), String> {
         self.publish()?;
+        // Mark before the partial cleanup so a cleanup failure never leaves an
+        // unmarked download.
+        mark_downloaded(&self.full_path());
         if self.existing.is_some() {
             return Ok(());
         }
@@ -637,13 +780,16 @@ impl DownloadDestination {
             let mut out = self
                 .root
                 .open_with(&self.leaf, &opts)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+                .into_std();
             let copy_res = io::copy(&mut src, &mut out).and_then(|_| out.sync_all());
-            let info = out.metadata().ok().map(|m| FileIdentity::from_cap(&m));
+            let info = FileIdentity::from_std_file(&out).ok();
             drop(out);
             if let Err(err) = copy_res {
-                if let (Some(expected), Ok(cur)) = (info, self.root.symlink_metadata(&self.leaf))
-                    && FileIdentity::from_cap(&cur) == expected
+                if let (Some(expected), Ok(cur)) = (
+                    info,
+                    FileIdentity::from_cap_regular_file(&self.root, &self.leaf),
+                ) && cur == expected
                 {
                     let _ = self.root.remove_file(&self.leaf);
                 }
@@ -667,8 +813,8 @@ pub struct FtEndpoint {
 }
 
 /// Resolves the file-transfer data-port target from an atomic `ConnManager`
-/// snapshot, refusing TLS-to-plaintext downgrades and mismatched pins
-/// (`ftTarget` in `client/file_transfer_control.go`).
+/// snapshot, refusing invalid ports, TLS-to-plaintext downgrades, and
+/// mismatched pins (`ftTarget` in `client/file_transfer_control.go`).
 pub fn resolve_ft_target(
     cm: &ConnManager,
     init: &FileTransferInitResponse,
@@ -676,10 +822,20 @@ pub fn resolve_ft_target(
     let snap = cm
         .transfer_target_snapshot()
         .ok_or_else(|| "not connected".to_owned())?;
+    resolve_ft_target_from_snapshot(&snap, init)
+}
+
+fn resolve_ft_target_from_snapshot(
+    snap: &TransferTargetSnapshot,
+    init: &FileTransferInitResponse,
+) -> Result<FtEndpoint, String> {
+    if !(1..=65535).contains(&init.port) {
+        return Err("invalid file transfer port".to_owned());
+    }
     let (host, _) = split_host_port(&snap.remote_addr)?;
     let addr = join_host_port(host, &init.port.to_string());
     if !init.tls {
-        if !snap.fingerprint.is_empty() {
+        if snap.tls_used || !snap.fingerprint.is_empty() {
             return Err(
                 "server offered a plaintext file transfer port — refusing the transfer".to_owned(),
             );
@@ -714,10 +870,37 @@ pub fn resolve_ft_target(
     Ok(FtEndpoint {
         addr,
         fingerprint,
-        cert_der: snap.peer_certificate_der,
+        cert_der: snap.peer_certificate_der.clone(),
         tls: true,
         epoch: snap.transfer_epoch,
     })
+}
+
+/// Sends an epoch-pinned `MSG_FILE_TRANSFER_INIT` request and resolves the
+/// resulting data-port endpoint against the exact same control snapshot.
+async fn init_file_transfer_on(
+    cm: &ConnManager,
+    req: &FileTransferInit,
+) -> Result<(FileTransferInitResponse, FtEndpoint), String> {
+    let snap = cm
+        .transfer_target_snapshot()
+        .ok_or_else(|| "not connected".to_owned())?;
+    let frame = cm
+        .request_on(
+            snap.control_epoch,
+            MSG_FILE_TRANSFER_INIT,
+            MSG_FILE_TRANSFER_INIT_RESPONSE,
+            req,
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if !cm.is_epoch_active(snap.control_epoch) {
+        return Err("not connected".to_owned());
+    }
+    let init = decode::<FileTransferInitResponse>(Some(&frame)).map_err(|e| e.to_string())?;
+    let ep = resolve_ft_target_from_snapshot(&snap, &init)?;
+    Ok((init, ep))
 }
 
 /// Verifier that pins the data port to the exact DER leaf certificate and
@@ -855,20 +1038,61 @@ impl FtDialer for DefaultFtDialer {
     }
 }
 
-async fn ft_write_frame(
-    stream: &mut dyn AsyncStream,
-    frame: &Frame,
+fn is_any_canceled(
+    cancel_rx: &watch::Receiver<bool>,
+    external_cancel: Option<&watch::Receiver<bool>>,
+) -> bool {
+    *cancel_rx.borrow() || external_cancel.is_some_and(|r| *r.borrow())
+}
+
+async fn wait_any_cancel(
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), FileTransferError> {
-    if *cancel_rx.borrow() {
+    external_cancel: Option<&mut watch::Receiver<bool>>,
+) {
+    if is_any_canceled(cancel_rx, external_cancel.as_deref()) {
+        return;
+    }
+    if let Some(ext) = external_cancel {
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {}
+            _ = ext.changed() => {}
+        }
+    } else {
+        let _ = cancel_rx.changed().await;
+    }
+}
+
+async fn ft_dial_cancellable(
+    dialer: &dyn FtDialer,
+    ep: &FtEndpoint,
+    cancel_rx: &mut watch::Receiver<bool>,
+    external_cancel: Option<&mut watch::Receiver<bool>>,
+) -> Result<Box<dyn AsyncStream>, FileTransferError> {
+    if is_any_canceled(cancel_rx, external_cancel.as_deref()) {
         return Err(FileTransferError::Canceled);
     }
     tokio::select! {
         biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                return Err(FileTransferError::Canceled);
-            }
+        () = wait_any_cancel(cancel_rx, external_cancel) => {
+            Err(FileTransferError::Canceled)
+        }
+        res = dialer.dial(ep) => res,
+    }
+}
+
+async fn ft_write_frame_ext(
+    stream: &mut dyn AsyncStream,
+    frame: &Frame,
+    cancel_rx: &mut watch::Receiver<bool>,
+    external_cancel: Option<&mut watch::Receiver<bool>>,
+) -> Result<(), FileTransferError> {
+    if is_any_canceled(cancel_rx, external_cancel.as_deref()) {
+        return Err(FileTransferError::Canceled);
+    }
+    tokio::select! {
+        biased;
+        () = wait_any_cancel(cancel_rx, external_cancel) => {
             Err(FileTransferError::Canceled)
         }
         res = tokio::time::timeout(FILE_TRANSFER_IDLE_TIMEOUT, write_frame_async(stream, frame)) => {
@@ -887,41 +1111,60 @@ async fn ft_write_json<T: Serialize>(
     value: &T,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), FileTransferError> {
+    ft_write_json_ext(stream, frame_type, value, cancel_rx, None).await
+}
+
+async fn ft_write_json_ext<T: Serialize>(
+    stream: &mut dyn AsyncStream,
+    frame_type: u16,
+    value: &T,
+    cancel_rx: &mut watch::Receiver<bool>,
+    external_cancel: Option<&mut watch::Receiver<bool>>,
+) -> Result<(), FileTransferError> {
     let payload = serde_json::to_vec(value).map_err(|e| FileTransferError::Other(e.to_string()))?;
     let frame = Frame::new(frame_type, payload);
-    ft_write_frame(stream, &frame, cancel_rx).await
+    ft_write_frame_ext(stream, &frame, cancel_rx, external_cancel).await
 }
 
 async fn ft_read_frame(
     stream: &mut dyn AsyncStream,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Frame, FileTransferError> {
-    if *cancel_rx.borrow() {
+    ft_read_frame_ext(stream, cancel_rx, None).await
+}
+
+async fn ft_read_frame_ext(
+    stream: &mut dyn AsyncStream,
+    cancel_rx: &mut watch::Receiver<bool>,
+    external_cancel: Option<&mut watch::Receiver<bool>>,
+) -> Result<Frame, FileTransferError> {
+    if is_any_canceled(cancel_rx, external_cancel.as_deref()) {
         return Err(FileTransferError::Canceled);
     }
     tokio::select! {
         biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                return Err(FileTransferError::Canceled);
-            }
+        () = wait_any_cancel(cancel_rx, external_cancel) => {
             Err(FileTransferError::Canceled)
         }
         res = tokio::time::timeout(FILE_TRANSFER_IDLE_TIMEOUT, read_frame_async(stream)) => {
             match res {
                 Err(_) => Err(FileTransferError::RetryableIo("file transfer read timed out".to_owned())),
                 Ok(Ok(frame)) => Ok(frame),
+                Ok(Err(err @ (FrameReadErr::TooLarge | FrameReadErr::InvalidLength(_)))) => {
+                    Err(FileTransferError::Other(err.to_string()))
+                }
                 Ok(Err(err)) => Err(FileTransferError::RetryableIo(err.to_string())),
             }
         }
     }
 }
 
-async fn ft_read_status(
+async fn ft_read_status_ext(
     stream: &mut dyn AsyncStream,
     cancel_rx: &mut watch::Receiver<bool>,
+    external_cancel: Option<&mut watch::Receiver<bool>>,
 ) -> Result<(), FileTransferError> {
-    let frame = ft_read_frame(stream, cancel_rx).await?;
+    let frame = ft_read_frame_ext(stream, cancel_rx, external_cancel).await?;
     if frame.msg_type != FT_STATUS {
         return Err(FileTransferError::Other(format!(
             "expected status frame, got {}",
@@ -1006,7 +1249,7 @@ where
                 if d.sha256 != computed {
                     return Err(FileTransferError::DigestMismatch);
                 }
-                ft_read_status(stream, cancel_rx).await?;
+                ft_read_status_ext(stream, cancel_rx, None).await?;
                 return Ok(total);
             }
             other => {
@@ -1102,28 +1345,32 @@ pub const fn default_upload_retry_delay(attempt: usize) -> Duration {
     Duration::from_secs(1_u64 << shift)
 }
 
-/// Requests an upload transfer token on the control channel (`initUpload`).
+/// Requests an epoch-pinned upload transfer token on the control channel
+/// (`initUpload`).
 pub async fn init_upload_on(
     cm: &ConnManager,
     req: &UploadRequest,
 ) -> Result<FileTransferInitResponse, String> {
-    let frame = cm
-        .request(
-            MSG_FILE_TRANSFER_INIT,
-            MSG_FILE_TRANSFER_INIT_RESPONSE,
-            &FileTransferInit {
-                channel_id: req.channel_id,
-                folder: req.folder.clone(),
-                direction: "upload".to_owned(),
-                name: req.name.clone(),
-                size: req.size,
-                sha256: req.sum.clone(),
-            },
-            Duration::from_secs(10),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    decode::<FileTransferInitResponse>(Some(&frame)).map_err(|e| e.to_string())
+    let (init, _) = init_upload_with_target_on(cm, req).await?;
+    Ok(init)
+}
+
+async fn init_upload_with_target_on(
+    cm: &ConnManager,
+    req: &UploadRequest,
+) -> Result<(FileTransferInitResponse, FtEndpoint), String> {
+    init_file_transfer_on(
+        cm,
+        &FileTransferInit {
+            channel_id: req.channel_id,
+            folder: req.folder.clone(),
+            direction: "upload".to_owned(),
+            name: req.name.clone(),
+            size: req.size,
+            sha256: req.sum.clone(),
+        },
+    )
+    .await
 }
 
 /// Streams `src` to the data port with automatic resume and exponential
@@ -1145,54 +1392,101 @@ where
 {
     let is_ext_canceled =
         |rx: &Option<watch::Receiver<bool>>| rx.as_ref().is_some_and(|r| *r.borrow());
+    // When the caller supplies a stable transfer ID, register cancellation once
+    // up front and keep it registered across init, dial, streaming, and retries
+    // so cancel_transfer_for_tab never misses a window between attempts.
+    let mut persistent_track = if !track_id.is_empty() {
+        let Some((rx, tok)) = cm.track_transfer_at(track_id, cm.transfer_epoch()) else {
+            return Err(FileTransferError::Canceled);
+        };
+        Some((rx, UntrackGuard::new(cm, tok)))
+    } else {
+        None
+    };
+
     let mut last_err: Option<FileTransferError> = None;
     for attempt in 0..=UPLOAD_RESUME_RETRIES {
-        if is_ext_canceled(&external_cancel) {
+        if is_ext_canceled(&external_cancel)
+            || persistent_track
+                .as_ref()
+                .is_some_and(|(rx, _)| *rx.borrow())
+        {
             return Err(FileTransferError::Canceled);
         }
-        let init = match first.take() {
-            Some(i) => i,
-            None => match init_upload_on(cm, req).await {
-                Ok(i) => i,
-                Err(err) => {
-                    if let Some(prev) = last_err {
-                        return Err(prev);
+        let (init, ep) = match first.take() {
+            Some(i) => {
+                let ep = resolve_ft_target(cm, &i).map_err(FileTransferError::Other)?;
+                (i, ep)
+            }
+            None => {
+                let init_fut = init_upload_with_target_on(cm, req);
+                let init_res = if let Some((ref mut rx, _)) = persistent_track {
+                    tokio::select! {
+                        biased;
+                        () = wait_any_cancel(rx, external_cancel.as_mut()) => {
+                            return Err(FileTransferError::Canceled);
+                        }
+                        res = init_fut => res,
                     }
-                    return Err(FileTransferError::Other(err));
+                } else if let Some(ref mut ext) = external_cancel {
+                    tokio::select! {
+                        biased;
+                        _ = ext.changed() => {
+                            return Err(FileTransferError::Canceled);
+                        }
+                        res = init_fut => res,
+                    }
+                } else {
+                    init_fut.await
+                };
+                match init_res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if let Some(prev) = last_err {
+                            return Err(prev);
+                        }
+                        return Err(FileTransferError::Other(err));
+                    }
                 }
-            },
+            }
         };
-        let ep = resolve_ft_target(cm, &init).map_err(FileTransferError::Other)?;
-        if is_ext_canceled(&external_cancel) {
+        let mut attempt_track = if persistent_track.is_none() {
+            let Some((rx, tok)) = cm.track_transfer_at(&init.transfer_id, ep.epoch) else {
+                return Err(FileTransferError::Canceled);
+            };
+            Some((rx, UntrackGuard::new(cm, tok)))
+        } else {
+            None
+        };
+        let cancel_rx = if let Some((ref mut rx, _)) = persistent_track {
+            rx
+        } else {
+            &mut attempt_track.as_mut().expect("tracked").0
+        };
+        if is_any_canceled(cancel_rx, external_cancel.as_ref()) {
             return Err(FileTransferError::Canceled);
         }
-        let id = if track_id.is_empty() {
-            init.transfer_id.as_str()
-        } else {
-            track_id
-        };
         let offset = if init.resumable && init.resume_offset > 0 && init.resume_offset <= req.size {
             init.resume_offset
         } else {
             0
         };
         match send_upload_range(
-            cm,
             dialer,
-            id,
             &ep,
             &init,
             offset,
             src,
             req,
             &mut progress,
+            cancel_rx,
             external_cancel.as_mut(),
         )
         .await
         {
             Ok(()) => return Ok(()),
             Err(err) => {
-                if is_ext_canceled(&external_cancel) {
+                if is_any_canceled(cancel_rx, external_cancel.as_ref()) {
                     return Err(FileTransferError::Canceled);
                 }
                 if attempt >= UPLOAD_RESUME_RETRIES || !err.is_retryable_upload() {
@@ -1200,7 +1494,7 @@ where
                 }
                 last_err = Some(err);
                 let delay = retry_delay(attempt + 1);
-                if !wait_before_retry(cm, id, ep.epoch, delay, external_cancel.as_mut()).await {
+                if !wait_before_retry(delay, cancel_rx, external_cancel.as_mut()).await {
                     return Err(FileTransferError::Canceled);
                 }
             }
@@ -1211,38 +1505,21 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn send_upload_range<P>(
-    cm: &ConnManager,
     dialer: &dyn FtDialer,
-    id: &str,
     ep: &FtEndpoint,
     init: &FileTransferInitResponse,
     offset: i64,
     src: &dyn UploadSource,
     req: &UploadRequest,
     progress: &mut P,
-    external_cancel: Option<&mut watch::Receiver<bool>>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    mut external_cancel: Option<&mut watch::Receiver<bool>>,
 ) -> Result<(), FileTransferError>
 where
     P: FnMut(i64),
 {
-    let mut stream = dialer.dial(ep).await?;
-    let Some((mut cancel_rx, token)) = cm.track_transfer_at(id, ep.epoch) else {
-        return Err(FileTransferError::Canceled);
-    };
-    struct UntrackGuard<'a> {
-        cm: &'a ConnManager,
-        token: u64,
-    }
-    impl Drop for UntrackGuard<'_> {
-        fn drop(&mut self) {
-            self.cm.untrack_transfer(self.token);
-        }
-    }
-    let _guard = UntrackGuard { cm, token };
-
-    if external_cancel.as_ref().is_some_and(|r| *r.borrow()) {
-        return Err(FileTransferError::Canceled);
-    }
+    let mut stream =
+        ft_dial_cancellable(dialer, ep, cancel_rx, external_cancel.as_deref_mut()).await?;
 
     let mut init_frame = serde_json::json!({
         "token": init.token,
@@ -1251,13 +1528,20 @@ where
     if init.resumable && offset > 0 {
         init_frame["offset"] = serde_json::json!(offset);
     }
-    ft_write_json(stream.as_mut(), FT_INIT, &init_frame, &mut cancel_rx).await?;
+    ft_write_json_ext(
+        stream.as_mut(),
+        FT_INIT,
+        &init_frame,
+        cancel_rx,
+        external_cancel.as_deref_mut(),
+    )
+    .await?;
 
     let mut buf = vec![0u8; 32 * 1024];
     let mut sent = offset;
     progress(sent);
     while sent < req.size {
-        if external_cancel.as_ref().is_some_and(|r| *r.borrow()) {
+        if is_any_canceled(cancel_rx, external_cancel.as_deref()) {
             return Err(FileTransferError::Canceled);
         }
         let want = ((req.size - sent) as usize).min(buf.len());
@@ -1271,53 +1555,40 @@ where
             )));
         }
         let chunk = Frame::new(FT_CHUNK, buf[..n].to_vec());
-        ft_write_frame(stream.as_mut(), &chunk, &mut cancel_rx).await?;
+        ft_write_frame_ext(
+            stream.as_mut(),
+            &chunk,
+            cancel_rx,
+            external_cancel.as_deref_mut(),
+        )
+        .await?;
         sent += n as i64;
         progress(sent);
     }
     let digest = serde_json::json!({ "sha256": req.sum });
-    ft_write_json(stream.as_mut(), FT_DIGEST, &digest, &mut cancel_rx).await?;
-    ft_read_status(stream.as_mut(), &mut cancel_rx).await
+    ft_write_json_ext(
+        stream.as_mut(),
+        FT_DIGEST,
+        &digest,
+        cancel_rx,
+        external_cancel.as_deref_mut(),
+    )
+    .await?;
+    ft_read_status_ext(stream.as_mut(), cancel_rx, external_cancel).await
 }
 
 async fn wait_before_retry(
-    cm: &ConnManager,
-    id: &str,
-    epoch: u64,
     delay: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
     external_cancel: Option<&mut watch::Receiver<bool>>,
 ) -> bool {
-    let Some((mut cancel_rx, token)) = cm.track_transfer_at(id, epoch) else {
-        return false;
-    };
-    struct UntrackGuard<'a> {
-        cm: &'a ConnManager,
-        token: u64,
-    }
-    impl Drop for UntrackGuard<'_> {
-        fn drop(&mut self) {
-            self.cm.untrack_transfer(self.token);
-        }
-    }
-    let _guard = UntrackGuard { cm, token };
-
-    if *cancel_rx.borrow() {
+    if is_any_canceled(cancel_rx, external_cancel.as_deref()) {
         return false;
     }
-    if let Some(ext) = external_cancel {
-        if *ext.borrow() {
-            return false;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => true,
-            _ = cancel_rx.changed() => false,
-            _ = ext.changed() => false,
-        }
-    } else {
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => true,
-            _ = cancel_rx.changed() => false,
-        }
+    tokio::select! {
+        biased;
+        () = wait_any_cancel(cancel_rx, external_cancel) => false,
+        () = tokio::time::sleep(delay) => true,
     }
 }
 
@@ -1456,35 +1727,32 @@ pub async fn ft_get_bytes_in_folder_with_limit(
     name: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let frame = cm
-        .request(
-            MSG_FILE_TRANSFER_INIT,
-            MSG_FILE_TRANSFER_INIT_RESPONSE,
-            &FileTransferInit {
-                channel_id,
-                folder: folder.to_owned(),
-                direction: "download".to_owned(),
-                name: name.to_owned(),
-                size: 0,
-                sha256: String::new(),
-            },
-            Duration::from_secs(10),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let init = decode::<FileTransferInitResponse>(Some(&frame)).map_err(|e| e.to_string())?;
-    let ep = resolve_ft_target(cm, &init)?;
-    let mut stream = dialer.dial(&ep).await.map_err(|e| e.to_string())?;
+    let (init, ep) = init_file_transfer_on(
+        cm,
+        &FileTransferInit {
+            channel_id,
+            folder: folder.to_owned(),
+            direction: "download".to_owned(),
+            name: name.to_owned(),
+            size: 0,
+            sha256: String::new(),
+        },
+    )
+    .await?;
     let Some((mut cancel_rx, token)) = cm.track_transfer_at(&init.transfer_id, ep.epoch) else {
         return Err(ERR_TRANSFER_CANCELED.to_owned());
     };
+    let _untrack = UntrackGuard::new(cm, token);
+    let mut stream = ft_dial_cancellable(dialer, &ep, &mut cancel_rx, None)
+        .await
+        .map_err(|e| e.to_string())?;
     let init_payload = serde_json::json!({
         "token": init.token,
         "transfer_id": init.transfer_id,
     });
     let mut out = Vec::new();
     let mut hasher = Sha256::new();
-    let res = ft_download_stream(
+    ft_download_stream(
         stream.as_mut(),
         &init_payload,
         &mut out,
@@ -1494,9 +1762,8 @@ pub async fn ft_get_bytes_in_folder_with_limit(
         &mut cancel_rx,
         |_| Ok(()),
     )
-    .await;
-    cm.untrack_transfer(token);
-    res.map_err(|e| e.to_string())?;
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -1545,10 +1812,11 @@ pub async fn ft_download_approved(
     progress.transferred = have;
     progress.resumed = have;
 
-    let mut stream = dialer.dial(ep).await?;
     let Some((mut cancel_rx, track_tok)) = cm.track_transfer_at(id, ep.epoch) else {
         return Err(FileTransferError::Canceled);
     };
+    let _untrack = UntrackGuard::new(cm, track_tok);
+    let mut stream = ft_dial_cancellable(dialer, ep, &mut cancel_rx, None).await?;
     let start = Instant::now();
     let init_payload = serde_json::json!({
         "token": token,
@@ -1577,22 +1845,28 @@ pub async fn ft_download_approved(
         },
     )
     .await;
-    cm.untrack_transfer(track_tok);
+    drop(_untrack);
     let sync_res = out.flush().and_then(|()| out.sync_all());
     drop(out);
 
-    if let Err(err) = res {
-        if err.is_digest_mismatch()
-            || (have > 0 && progress.transferred == have && err.is_rejected())
-        {
-            dest.remove_partial();
+    let verified_total = match res {
+        Ok(total_bytes) => total_bytes,
+        Err(err) => {
+            if err.is_digest_mismatch()
+                || (have > 0 && progress.transferred == have && err.is_rejected())
+            {
+                dest.remove_partial();
+            }
+            return Err(err);
         }
-        return Err(err);
-    }
+    };
     if let Err(err) = sync_res {
         return Err(FileTransferError::Other(err.to_string()));
     }
-    dest.finalize().map_err(FileTransferError::Other)
+    dest.finalize().map_err(FileTransferError::Other)?;
+    progress.transferred = verified_total;
+    progress.total = verified_total;
+    Ok(())
 }
 
 async fn file_list_on(
@@ -1930,8 +2204,7 @@ impl App {
             size: data.len() as i64,
             sum,
         };
-        let init = init_upload_on(cm, &req).await?;
-        let _ = resolve_ft_target(cm, &init)?;
+        let (init, _) = init_upload_with_target_on(cm, &req).await?;
         let mut p = FtProgress {
             id: id.to_owned(),
             direction: "upload".to_owned(),
@@ -2041,8 +2314,7 @@ impl App {
             size,
             sum,
         };
-        let init = init_upload_on(cm, &req).await?;
-        let _ = resolve_ft_target(cm, &init)?;
+        let (init, _) = init_upload_with_target_on(cm, &req).await?;
         let mut p = FtProgress {
             id: id.to_owned(),
             direction: "upload".to_owned(),
@@ -2165,24 +2437,18 @@ impl App {
         total: i64,
         dest: &DownloadDestination,
     ) -> Result<(), String> {
-        let frame = cm
-            .request(
-                MSG_FILE_TRANSFER_INIT,
-                MSG_FILE_TRANSFER_INIT_RESPONSE,
-                &FileTransferInit {
-                    channel_id,
-                    direction: "download".to_owned(),
-                    folder: folder.to_owned(),
-                    name: name.to_owned(),
-                    size: 0,
-                    sha256: String::new(),
-                },
-                Duration::from_secs(10),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let init = decode::<FileTransferInitResponse>(Some(&frame)).map_err(|e| e.to_string())?;
-        let ep = resolve_ft_target(cm, &init)?;
+        let (init, ep) = init_file_transfer_on(
+            cm,
+            &FileTransferInit {
+                channel_id,
+                direction: "download".to_owned(),
+                folder: folder.to_owned(),
+                name: name.to_owned(),
+                size: 0,
+                sha256: String::new(),
+            },
+        )
+        .await?;
         let mut p = FtProgress {
             id: id.to_owned(),
             direction: "download".to_owned(),
@@ -2206,7 +2472,9 @@ impl App {
             Ok(()) => {
                 cm.downloads().remember(id, &dest.full_path());
                 p.status = "done".to_owned();
-                p.transferred = p.total;
+                if p.total <= 0 {
+                    p.total = p.transferred;
+                }
                 ft_emit(cm, &p);
                 Ok(())
             }
@@ -2262,39 +2530,32 @@ impl App {
         name: &str,
         expected_sha: &str,
     ) -> Result<bool, String> {
-        let frame = cm
-            .request(
-                MSG_FILE_TRANSFER_INIT,
-                MSG_FILE_TRANSFER_INIT_RESPONSE,
-                &FileTransferInit {
-                    channel_id,
-                    direction: "download".to_owned(),
-                    folder: folder.to_owned(),
-                    name: name.to_owned(),
-                    size: 0,
-                    sha256: String::new(),
-                },
-                Duration::from_secs(10),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let init = decode::<FileTransferInitResponse>(Some(&frame)).map_err(|e| e.to_string())?;
-        let ep = resolve_ft_target(cm, &init)?;
-        let mut stream = self
-            .ft_dialer()
-            .dial(&ep)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (init, ep) = init_file_transfer_on(
+            cm,
+            &FileTransferInit {
+                channel_id,
+                direction: "download".to_owned(),
+                folder: folder.to_owned(),
+                name: name.to_owned(),
+                size: 0,
+                sha256: String::new(),
+            },
+        )
+        .await?;
         let Some((mut cancel_rx, tok)) = cm.track_transfer_at(id, ep.epoch) else {
             return Err(ERR_TRANSFER_CANCELED.to_owned());
         };
+        let _untrack = UntrackGuard::new(cm, tok);
+        let mut stream = ft_dial_cancellable(self.ft_dialer(), &ep, &mut cancel_rx, None)
+            .await
+            .map_err(|e| e.to_string())?;
         let init_payload = serde_json::json!({
             "token": init.token,
             "transfer_id": init.transfer_id,
         });
         let mut sink = io::sink();
         let mut hasher = Sha256::new();
-        let res = ft_download_stream(
+        ft_download_stream(
             stream.as_mut(),
             &init_payload,
             &mut sink,
@@ -2304,9 +2565,8 @@ impl App {
             &mut cancel_rx,
             |_| Ok(()),
         )
-        .await;
-        cm.untrack_transfer(tok);
-        res.map_err(|e| e.to_string())?;
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(hex::encode(hasher.finalize()) == expected_sha)
     }
 }

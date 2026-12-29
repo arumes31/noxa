@@ -17,6 +17,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use noxa_netproto::valid_file_leaf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::e2ee::{
     ATTACHMENT_GCM_HEADER, open_file_limited, seal_file, sealed_attachment_size_for_plaintext,
@@ -25,8 +26,8 @@ use crate::runtime::ConnManager;
 
 use super::App;
 use super::files::{
-    ERR_TRANSFER_CANCELED, FtProgress, UploadRequest, ft_emit, ft_get_bytes_in_folder_with_limit,
-    ft_put_bytes_in_folder, upload_with_resume,
+    ERR_TRANSFER_CANCELED, FtProgress, UntrackGuard, UploadRequest, ft_emit,
+    ft_get_bytes_in_folder_with_limit, ft_put_bytes_in_folder, mark_downloaded, upload_with_resume,
 };
 
 // --- Attachment Metadata Segment (`client/chat_attachment_meta.go`) ----------
@@ -289,11 +290,10 @@ pub fn attachment_storage_name(blob: &[u8]) -> String {
 /// (`isContentDerivedStorageName`).
 #[must_use]
 pub fn is_content_derived_storage_name(storage: &str) -> bool {
-    if storage.len() != 36 {
-        return false;
-    }
-    let (prefix, suffix) = storage.split_at(32);
-    suffix.eq_ignore_ascii_case(".vcx") && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+    let bytes = storage.as_bytes();
+    bytes.len() == 36
+        && bytes[..32].iter().all(u8::is_ascii_hexdigit)
+        && bytes[32..].eq_ignore_ascii_case(b".vcx")
 }
 
 /// Verifies downloaded ciphertext against its content-derived storage name to
@@ -484,6 +484,13 @@ where
     F: FnOnce(String, Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    let max_b64 = MAX_CHAT_ATTACHMENT_BYTES.div_ceil(3).saturating_mul(4);
+    if data_base64.len() > max_b64 {
+        return Err(stage_upload_error(
+            UploadStage::Read,
+            "attachment exceeds 25 MiB limit",
+        ));
+    }
     let data = BASE64_STD
         .decode(data_base64.as_bytes())
         .map_err(|_| stage_upload_error(UploadStage::Read, "invalid file data"))?;
@@ -493,8 +500,8 @@ where
             "attachment exceeds 25 MiB limit",
         ));
     }
-    let mut key = [0u8; 32];
-    getrandom::fill(&mut key)
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *key)
         .map_err(|e| stage_upload_error(UploadStage::Encrypt, &e.to_string()))?;
     let blob = seal_file(&data, &key).map_err(|e| stage_upload_error(UploadStage::Encrypt, &e))?;
     let storage = attachment_storage_name(&blob);
@@ -505,12 +512,8 @@ where
         size: data.len() as i64,
         ..Default::default()
     };
-    Ok(format_file_ref(
-        &storage,
-        &BASE64_STD.encode(key),
-        &meta,
-        name,
-    ))
+    let key_b64 = Zeroizing::new(BASE64_STD.encode(*key));
+    Ok(format_file_ref(&storage, &key_b64, &meta, name))
 }
 
 impl App {
@@ -598,9 +601,10 @@ impl App {
         let Some((cancel_rx, token)) = cm.track_transfer_at(id, epoch) else {
             return Err(ERR_TRANSFER_CANCELED.to_owned());
         };
+        let _untrack = UntrackGuard::new(&cm, token);
         let dialer = self.ft_dialer();
         let retry_delay = self.upload_retry_delay_fn();
-        let res = upload_chat_attachment_using(name, data_base64, |storage, blob| {
+        upload_chat_attachment_using(name, data_base64, |storage, blob| {
             let cm = Arc::clone(&cm);
             let id = id.to_owned();
             let name = name.to_owned();
@@ -663,9 +667,7 @@ impl App {
                 }
             }
         })
-        .await;
-        cm.untrack_transfer(token);
-        res
+        .await
     }
 
     pub(crate) async fn chat_attachment_bytes_at(
@@ -684,11 +686,13 @@ impl App {
         if storage.is_empty() {
             return Err("invalid attachment storage".to_owned());
         }
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         if !key_b64.is_empty() {
-            let raw = BASE64_STD
-                .decode(key_b64.as_bytes())
-                .map_err(|_| "invalid attachment key".to_owned())?;
+            let raw = Zeroizing::new(
+                BASE64_STD
+                    .decode(key_b64.as_bytes())
+                    .map_err(|_| "invalid attachment key".to_owned())?,
+            );
             if raw.len() != 32 {
                 return Err("invalid attachment key".to_owned());
             }
@@ -847,6 +851,7 @@ impl App {
             .chat_attachment_bytes_at(&cm, location, storage, key_b64)
             .await?;
         write_chat_attachment_atomically(&dest, &plain)?;
+        mark_downloaded(&dest);
         Ok(dest)
     }
 }

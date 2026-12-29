@@ -203,6 +203,7 @@ pub struct TransferTargetSnapshot {
     pub fingerprint: String,
     pub peer_certificate_der: Vec<u8>,
     pub transfer_epoch: u64,
+    pub control_epoch: u64,
 }
 
 /// Authenticated `(addr, fingerprint, x25519_public_key)` namespace retained
@@ -1189,6 +1190,7 @@ impl ConnManager {
             fingerprint: st.fingerprint.clone(),
             peer_certificate_der: st.peer_certificate_der.clone(),
             transfer_epoch: st.transfer_epoch,
+            control_epoch: st.epoch,
         })
     }
 
@@ -1225,6 +1227,16 @@ impl ConnManager {
         reg.entries.remove(&token);
     }
 
+    /// Returns the number of currently tracked active transfers.
+    #[must_use]
+    pub fn active_transfer_count(&self) -> usize {
+        self.transfers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
     /// Cancels every tracked transfer sharing `frontend_id` on this manager
     /// (`cancelTransfers` in `client/files.go`).
     pub fn cancel_transfers(&self, frontend_id: &str) {
@@ -1248,6 +1260,10 @@ impl ConnManager {
 
     /// Detaches all tracked transfers while the caller holds `self.state`.
     fn detach_transfers_locked(&self) -> Vec<watch::Sender<bool>> {
+        self.transfer_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let mut reg = self
             .transfers
             .lock()
@@ -2882,7 +2898,7 @@ impl ConnManager {
         reply: MessageType,
         req_id: u64,
     ) -> bool {
-        let (shutdown_tx, waiters) = {
+        let (shutdown_tx, waiters, cancels) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let matches = st
                 .transport
@@ -2897,11 +2913,13 @@ impl ConnManager {
             }
             let shutdown_tx = st.transport.take().map(|t| t.shutdown_tx);
             let waiters = detach_state_locked(&mut st);
-            (shutdown_tx, waiters)
+            let cancels = self.detach_transfers_locked();
+            (shutdown_tx, waiters, cancels)
         };
         info!(
             "control connection closed reason={CONTROL_CLOSE_REQUEST_DRAIN_TIMEOUT} epoch={expected_epoch}"
         );
+        signal_transfer_cancels(cancels);
         if let Some(tx) = shutdown_tx {
             let _ = tx.send(true);
         }
@@ -3279,6 +3297,28 @@ impl ConnManager {
         }
         let _ = shutdown_tx.send(true);
         info!("control connection closed reason={CONTROL_CLOSE_LOCAL} epoch={epoch}");
+        notify_waiters_closed(waiters);
+    }
+
+    /// Synchronously detaches any active transport, cancels tracked transfers,
+    /// and wakes pending waiters without sending a `Goodbye` frame. Used from
+    /// cancellation `Drop` guards where `.await` cannot run.
+    pub fn close_now(&self) {
+        let (shutdown_tx, waiters, cancels) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let cancels = self.detach_transfers_locked();
+            if let Some(transport) = st.transport.take() {
+                let waiters = detach_state_locked(&mut st);
+                (Some(transport.shutdown_tx), waiters, cancels)
+            } else {
+                let waiters = drain_pending_locked(&mut st);
+                (None, waiters, cancels)
+            }
+        };
+        signal_transfer_cancels(cancels);
+        if let Some(tx) = shutdown_tx {
+            let _ = tx.send(true);
+        }
         notify_waiters_closed(waiters);
     }
 
