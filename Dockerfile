@@ -1,15 +1,13 @@
 # syntax=docker/dockerfile:1.24.0@sha256:87999aa3d42bdc6bea60565083ee17e86d1f3339802f543c0d03998580f9cb89
 # =============================================================================
-# noxa - voice/video server (Phase 1 base image)
+# noxa - voice/video server
 # =============================================================================
 # Multi-stage build:
-#   1. builder  - cross-compiles a static Go binary from Go 1.27.5/Alpine 3.24
-#   2. runtime  - minimal Alpine 3.24 image running as a non-root user
-#
-# NOTE on CGO: Phase 1 keeps CGO_ENABLED=0 to produce a fully static binary
-# that runs on scratch/alpine without libc dependencies. Later phases that
-# require FFmpeg/cgo bindings will need to switch to CGO_ENABLED=1 with an
-# appropriate toolchain (e.g. gcc/musl-gcc) and a matching runtime base.
+#   1. mobile       - builds the standalone PWA into /out/web/app
+#   2. rust-sysroot - target-arch musl headers/libs for cross-compilation
+#   3. builder      - compiles stripped Rust server and operator binaries
+#   4. speech*      - sherpa-onnx TTS CLI, Supertonic 3 model, private glibc
+#   5. runtime      - minimal Alpine 3.25 image running as a non-root user
 # =============================================================================
 
 # -----------------------------------------------------------------------------
@@ -30,62 +28,107 @@ COPY tools/media-e2ee-notices.mjs tools/frontend-notices.mjs /src/tools/
 RUN npx vite build --outDir /out/web/app && npx vite build -c vite.sw.config.js --outDir /out/web/app
 
 # -----------------------------------------------------------------------------
-# Builder stage
+# Target-architecture musl sysroot for cross-compiling C dependencies
+# (aws-lc-sys, zstd-sys) without running rustc under QEMU emulation.
 # -----------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS rust-sysroot
+RUN apk add --no-cache musl-dev libgcc libgcc-static
 
-ARG TARGETOS
+# -----------------------------------------------------------------------------
+# Rust builder stage (pinned to rust/rust-toolchain.toml 1.100.1 on Alpine 3.25)
+# -----------------------------------------------------------------------------
+FROM --platform=$BUILDPLATFORM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder
+
+ARG BUILDARCH
 ARG TARGETARCH
 
 # Version metadata is normally injected via --build-arg by Make/CI. A direct
 # Docker build has no .git directory, so the build falls back to a deterministic
-# hash of the copied source tree.
-ARG NOXA_VERSION
-ARG NOXA_COMMIT
-ARG NOXA_DIRTY=false
-ARG NOXA_BUILD_DATE
-ARG NOXA_UPDATE_REPO=arumes31/noxa
+# hash of the copied source tree computed by noxa-cmd-version.
+ARG NOXA_VERSION=""
+ARG NOXA_COMMIT=""
+ARG NOXA_DIRTY="false"
+ARG NOXA_BUILD_DATE=""
+ARG NOXA_UPDATE_REPO="arumes31/noxa"
 
-# git is required by `go mod download` for modules that reference VCS sources.
-RUN apk add --no-cache git
+RUN set -eu; \
+    apk add --no-cache cmake make perl; \
+    if [ "${TARGETARCH}" != "${BUILDARCH}" ]; then \
+      apk add --no-cache clang lld llvm; \
+      case "${TARGETARCH}" in \
+        amd64) rustup target add x86_64-unknown-linux-musl ;; \
+        arm64) rustup target add aarch64-unknown-linux-musl ;; \
+        *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+      esac; \
+    fi
+
+COPY --from=rust-sysroot /usr/include /sysroot/usr/include
+COPY --from=rust-sysroot /usr/lib /sysroot/usr/lib
+COPY --from=rust-sysroot /lib /sysroot/lib
 
 WORKDIR /src
 
-# Cache module downloads: copy only the module manifests first so that
-# subsequent source changes do not invalidate the mod-download layer.
-COPY go.mod go.sum ./
-RUN --mount=type=cache,target=/go/pkg/mod \
-    go mod download && go mod verify
+# Copy only what the Rust server/operator workspace needs: VERSION + go.mod
+# (repo root markers for noxa-cmd-version fallback), SQL migrations embedded by
+# noxa-store/build.rs, and the rust/ workspace itself.
+COPY VERSION go.mod ./
+COPY internal/store/migrations ./internal/store/migrations
+COPY rust ./rust
 
-# Copy the rest of the source tree.
-COPY . .
-
-# Build a stripped, static binary with embedded version metadata.
-#   -s : strip symbol table
-#   -w : strip DWARF debug info
-# CGO_ENABLED=0 ensures a static binary with no libc dependency.
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    if [ -n "${NOXA_VERSION}" ]; then \
-      NOXA_LDFLAGS="-X=noxa/internal/version.Version=${NOXA_VERSION} \
-        -X=noxa/internal/version.Commit=${NOXA_COMMIT} \
-        -X=noxa/internal/version.BuildDate=${NOXA_BUILD_DATE} \
-        -X=noxa/internal/version.Dirty=${NOXA_DIRTY}"; \
-    else \
-      NOXA_LDFLAGS="$(go run ./cmd/version -format ldflags)"; \
+RUN --mount=type=cache,id=noxa-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=noxa-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=noxa-cargo-target-${TARGETARCH},target=/src/rust/target \
+    set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) RUST_TARGET="x86_64-unknown-linux-musl"; CLANG_TARGET="x86_64-alpine-linux-musl"; CMAKE_ARCH="x86_64" ;; \
+      arm64) RUST_TARGET="aarch64-unknown-linux-musl"; CLANG_TARGET="aarch64-alpine-linux-musl"; CMAKE_ARCH="aarch64" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    export RUSTUP_TOOLCHAIN=1.100.1; \
+    cd /src/rust; \
+    if [ -z "${NOXA_VERSION}" ]; then \
+      cargo build --release --locked -p noxa-cmd-version; \
+      NOXA_VERSION="$(/src/rust/target/release/noxa-cmd-version -root /src -format version)"; \
     fi; \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
-    -mod=readonly -trimpath \
-    -ldflags="-s -w -buildid= ${NOXA_LDFLAGS} \
-      -X=noxa/internal/version.UpdateRepo=${NOXA_UPDATE_REPO}" \
-    -o /out/noxa ./cmd/server && \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/migrate ./cmd/migrate && \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/adduser ./cmd/adduser && \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/role-setup ./cmd/role-setup
+    export NOXA_VERSION NOXA_COMMIT NOXA_DIRTY NOXA_BUILD_DATE NOXA_UPDATE_REPO; \
+    export CARGO_PROFILE_RELEASE_STRIP=symbols; \
+    if [ "${TARGETARCH}" != "${BUILDARCH}" ]; then \
+      TARGET_ENV="$(printf '%s' "${RUST_TARGET}" | tr '-' '_')"; \
+      TARGET_UPPER="$(printf '%s' "${TARGET_ENV}" | tr 'a-z' 'A-Z')"; \
+      export "CC_${TARGET_ENV}=clang"; \
+      export "CXX_${TARGET_ENV}=clang++"; \
+      export "AR_${TARGET_ENV}=llvm-ar"; \
+      export "CFLAGS_${TARGET_ENV}=--target=${CLANG_TARGET} --sysroot=/sysroot"; \
+      export "CXXFLAGS_${TARGET_ENV}=--target=${CLANG_TARGET} --sysroot=/sysroot"; \
+      export "CARGO_TARGET_${TARGET_UPPER}_LINKER=clang"; \
+      export "CARGO_TARGET_${TARGET_UPPER}_RUSTFLAGS=-C target-feature=+crt-static -C link-arg=--target=${CLANG_TARGET} -C link-arg=--sysroot=/sysroot -C link-arg=-fuse-ld=lld"; \
+      export CMAKE_SYSTEM_NAME=Linux; \
+      export CMAKE_SYSTEM_PROCESSOR="${CMAKE_ARCH}"; \
+      export CMAKE_C_COMPILER=clang; \
+      export CMAKE_C_COMPILER_TARGET="${CLANG_TARGET}"; \
+      export CMAKE_ASM_COMPILER=clang; \
+      export CMAKE_ASM_COMPILER_TARGET="${CLANG_TARGET}"; \
+      export CMAKE_AR=/usr/bin/llvm-ar; \
+      export CMAKE_RANLIB=/usr/bin/llvm-ranlib; \
+      export CMAKE_SYSROOT=/sysroot; \
+      export CMAKE_C_COMPILER_WORKS=1; \
+    else \
+      export RUSTFLAGS="-C target-feature=+crt-static"; \
+    fi; \
+    cargo build --release --locked --target "${RUST_TARGET}" \
+      -p noxa-cmd-server --bin noxa-server \
+      -p noxa-cmd-migrate --bin noxa-migrate \
+      -p noxa-cmd-adduser --bin noxa-adduser \
+      -p noxa-cmd-role-setup --bin noxa-role-setup; \
+    mkdir -p /out; \
+    cp "/src/rust/target/${RUST_TARGET}/release/noxa-server" /out/noxa; \
+    cp "/src/rust/target/${RUST_TARGET}/release/noxa-migrate" /out/migrate; \
+    cp "/src/rust/target/${RUST_TARGET}/release/noxa-adduser" /out/adduser; \
+    cp "/src/rust/target/${RUST_TARGET}/release/noxa-role-setup" /out/role-setup
 
 # -----------------------------------------------------------------------------
 # Speech engine stage: the sherpa-onnx TTS CLI and the Supertonic 3 int8 model
-# for spoken names (internal/speechnames), pinned in tools/voices/ST13.json.
+# for spoken names (noxa-speechnames), pinned in tools/voices/ST13.json.
 # -----------------------------------------------------------------------------
 FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS speech
 ARG TARGETARCH
@@ -145,7 +188,7 @@ RUN addgroup -S -g 10001 noxa \
 RUN mkdir -p /data/files /data/recordings \
     && chown -R 10001:10001 /data
 
-# Copy the compiled binary from the builder stage.
+# Copy the compiled binaries from the builder stage.
 COPY --from=builder --chown=10001:10001 /out/noxa /out/noxa
 COPY --from=builder --chown=10001:10001 /out/adduser /out/role-setup /out/migrate /out/
 # The mobile web app; web.app_dir defaults to ./web/app relative to /.
@@ -160,12 +203,6 @@ COPY --chmod=0555 --chown=10001:10001 scripts/noxa-entrypoint.sh /usr/local/bin/
 
 # Drop privileges: run as the non-root noxa user.
 USER 10001:10001
-
-# Soft Go heap limit sized for a 1 GiB container: the GC works harder before
-# the kernel OOM-kills. It leaves room for one spoken-name synthesis (a
-# separate ~250 MB process outside Go's heap). Raise it with a larger memory
-# limit (or set GOMEMLIMIT=off to disable it).
-ENV GOMEMLIMIT=700MiB
 
 # Expose the service ports:
 #   12333/tcp  - TLS control channel

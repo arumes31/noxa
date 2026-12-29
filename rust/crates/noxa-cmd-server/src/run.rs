@@ -462,7 +462,7 @@ async fn run_with_store_inner(
     // 7. Bounded Prometheus/OpenMetrics registry.
     let metrics = Arc::new(Metrics::with_build_info(
         noxa_version::string(),
-        noxa_version::Metadata::default().commit,
+        noxa_version::current().commit,
     ));
     {
         let store_stats = Arc::clone(&db_store);
@@ -1129,6 +1129,7 @@ async fn run_with_store_inner(
             media_limits_management: true,
         },
     );
+    tcp_server.set_server_short_version(Some(noxa_version::short()));
 
     // Bind post-construction weak/OnceLock references so every subsystem holds the live TcpServer.
     let _ = reconcile_target.set((Arc::downgrade(&tcp_server), Arc::downgrade(&roles_ext)));

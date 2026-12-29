@@ -22,11 +22,17 @@ pub const DECLARED_RELEASE: &str = "0.7.1";
 pub const DEFAULT_VERSION: &str = "0.7.1-dev";
 
 /// GitHub "owner/repo" slug used for client auto-updates.
-pub const UPDATE_REPO: &str = "arumes31/noxa";
+pub const UPDATE_REPO: &str = match option_env!("NOXA_UPDATE_REPO") {
+    Some(repo) if !repo.is_empty() => repo,
+    _ => "arumes31/noxa",
+};
 
 /// Comma-separated, base64-encoded Ed25519 public keys trusted to authenticate
 /// client update manifests. Defaults to empty so non-release builds fail closed.
-pub const UPDATE_PUBLIC_KEYS: &str = "";
+pub const UPDATE_PUBLIC_KEYS: &str = match option_env!("NOXA_UPDATE_PUBLIC_KEYS") {
+    Some(keys) => keys,
+    None => "",
+};
 
 /// Disables the recommended client version.
 pub const CLIENT_RECOMMENDED_NONE: &str = "none";
