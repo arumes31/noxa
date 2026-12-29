@@ -329,5 +329,5 @@ pub use role_management::{
 };
 pub use role_reconcile::{
     ChannelManagerReconciler, OwnChannelMoveTracker, RECONCILE_FANOUT_WORKERS, ReconcileMediaHooks,
-    RecordingOwnershipTracker, RoleChannelReconciler, compute_snapshot_digest,
+    RecordingOwnershipTracker, RoleChannelReconciler, RoleOfferLeaseGuard, compute_snapshot_digest,
 };

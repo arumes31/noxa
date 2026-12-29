@@ -14,7 +14,9 @@ use noxa_authorization::{
     capabilities as authz_capabilities,
 };
 use noxa_channels::ChannelManager;
-use noxa_filetransfer::{Error as FtError, MutationRights, Principal as FtPrincipal};
+use noxa_filetransfer::{
+    Error as FtError, MutationRights, Principal as FtPrincipal, RequestContext as FtRequestContext,
+};
 use noxa_netproto::{
     CONTROL_CLOSE_KICKED, FileLink, FileTransferInit, FileTransferInitResponse, Frame,
     MAX_BAN_DURATION_SECONDS, MSG_CHANNEL_KEY, MSG_FILE_TRANSFER_INIT_RESPONSE,
@@ -437,6 +439,7 @@ pub trait RoleFileTransferOps: Send + Sync {
     /// Fails closed by default so unwired implementations cannot bypass conversation guards.
     async fn guard_conversation_transfer(
         &self,
+        _ctx: &FtRequestContext,
         _client: &Client,
         _scope: i64,
     ) -> Result<(), FtError> {
@@ -793,6 +796,26 @@ impl RolesAdminExtension {
         F: FnOnce(FtPrincipal, MutationRights) -> Fut,
         Fut: std::future::Future<Output = Result<(), FtError>>,
     {
+        let ctx = FtRequestContext::new();
+        self.guard_role_file_transfer_with_ctx(server, &ctx, principal, scope, direction, effect)
+            .await
+    }
+
+    /// Context-aware variant of [`Self::guard_role_file_transfer`] carrying the
+    /// real transfer folder in `ctx` for `scope == 0` conversation-folder checks.
+    pub async fn guard_role_file_transfer_with_ctx<F, Fut>(
+        &self,
+        server: &TcpServer,
+        ctx: &FtRequestContext,
+        principal: FtPrincipal,
+        scope: i64,
+        direction: &str,
+        effect: F,
+    ) -> Result<(), FtError>
+    where
+        F: FnOnce(FtPrincipal, MutationRights) -> Fut,
+        Fut: std::future::Future<Output = Result<(), FtError>>,
+    {
         let Some(cap) = file_capability(direction) else {
             return Err(FtError::AccessRevoked);
         };
@@ -823,7 +846,7 @@ impl RolesAdminExtension {
             return Err(FtError::AccessRevoked);
         }
         if let Some(ops) = self.file_ops.as_ref() {
-            ops.guard_conversation_transfer(&client, scope).await?;
+            ops.guard_conversation_transfer(ctx, &client, scope).await?;
         }
         let rights = MutationRights {
             scope,

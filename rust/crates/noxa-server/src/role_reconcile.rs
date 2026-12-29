@@ -866,7 +866,7 @@ impl RolesAdminExtension {
         write: W,
     ) -> Result<(), AuthzError>
     where
-        W: FnOnce() -> Result<(), AuthzError> + Send,
+        W: FnOnce() -> Result<(), AuthzError>,
     {
         let Some(sm) = server.deps.state.as_ref() else {
             return Err(AuthzError::Unavailable(None));
@@ -1031,4 +1031,54 @@ impl RolesAdminExtension {
             Ok(())
         }))
     }
+
+    /// Acquires a shared `CONNECT` role-channel lease for server-initiated
+    /// WebRTC renegotiation offers (matching Go `internal/server/tcp.go:588-600`).
+    /// Holds the shared policy lease, `role_metadata_mu`, and a shared
+    /// `client.role_action_mu` read fence until the returned guard is dropped.
+    pub async fn acquire_role_offer_lease(
+        &self,
+        server: &TcpServer,
+        client_id: &str,
+    ) -> Result<RoleOfferLeaseGuard, AuthzError> {
+        let client = server
+            .client_by_id(client_id)
+            .ok_or(AuthzError::RoleForbidden)?;
+        // Global lock order: policy_gate (shared) -> role_metadata_mu -> role_action_mu (read).
+        let policy = self.acquire_shared_policy(server).await?;
+        let meta = Arc::clone(&server.role_metadata_mu).lock_owned().await;
+        let action = client.read_role_action_owned().await;
+        if !client.is_authed() || client.session_revoked() || client.rules_blocked() {
+            return Err(AuthzError::RoleForbidden);
+        }
+        let state = server
+            .deps
+            .state
+            .as_ref()
+            .ok_or(AuthzError::Unavailable(None))?;
+        let (channel_id, _) = state
+            .client_channel_state(&client.id())
+            .ok_or(AuthzError::RoleForbidden)?;
+        if channel_id <= 0
+            || !policy
+                .evaluate(client.user_id(), channel_id, &Capability::CONNECT)
+                .allowed
+        {
+            return Err(AuthzError::RoleForbidden);
+        }
+        Ok(RoleOfferLeaseGuard {
+            _policy: policy,
+            _meta: meta,
+            _action: action,
+        })
+    }
+}
+
+/// RAII lease guard returned by [`RolesAdminExtension::acquire_role_offer_lease`],
+/// pinning the shared policy lease, `role_metadata_mu`, and shared client
+/// `role_action_mu` read fence across a renegotiation offer send.
+pub struct RoleOfferLeaseGuard {
+    _policy: crate::role_management::PolicyLease,
+    _meta: tokio::sync::OwnedMutexGuard<()>,
+    _action: tokio::sync::OwnedRwLockReadGuard<()>,
 }

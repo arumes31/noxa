@@ -1098,6 +1098,28 @@ feature `deterministic-for-parity` outside a dev-dependency.
   Unified Search, Quick Switcher, and Updater). Live OS window hosting
   (`eframe`/Win32 snap-layout flyout) waits for the desktop binary host wrapper.
 
+- `noxa-cmd-server` (Phase 6 Wave 6E-2, `cmd/server/`): final runnable server
+  binary (`noxa-server`) composing `noxa-server` (Waves 6A–6E-1 via
+  `CompositeExtensionDispatcher`: `RolesAdminExtension`, `ChatContentExtension`,
+  `FilesAssetsExtension`, and `MediaExtension` sharing
+  `Arc<ConversationFileAccess>`) with PostgreSQL (`noxa-store`), `roles-v1`
+  authorization (`ActiveRolePolicyBackend` + `FullAuthorityHandle`), WebRTC SFU
+  (`noxa-webrtc` with E2EE media policy), managed TURN (`noxa-turn` +
+  `managed_turn_config`), file transfers (`noxa-filetransfer` with fail-closed
+  boot upgraded to live `RoleFileAccessGuard`), `noxa-health` (`/healthz`,
+  `/readyz` gated on `serving_ready`, `/metrics` with `noxa_eventbus_*`,
+  `/api/v1/schema/version`, streaming `/dl/`, WebSocket upgrade `/events`,
+  `/hooks/` incoming webhooks, loopback diagnostics `/debug/voice`,
+  `/debug/streams`, `/debug/stream-route`, `/debug/stream-timing`, opt-in
+  `/debug/pprof/*`), `noxa-query` (TCP + SSH host-key verification),
+  `noxa-grpcserver`, `noxa-web`, `noxa-recorder`, `noxa-speechnames`,
+  `noxa-retention`, CLI entrypoints (`--version`/`-version`,
+  `rewrap-chat-keys`, `--reset-chat-keys`), shutdown grace reminders with
+  second-signal skip, and ordered graceful shutdown. Zero `unsafe`, zero
+  `ring`; `/debug/pprof/{profile,trace}` return safe diagnostic stubs rather
+  than Go runtime profiles, and `query_ssh_enabled` verifies the persistent
+  host key while the SSH-2 wire listener awaits a ring-free Rust SSH crate.
+
 ## Verification crates
 
 | Crate | Go unit | Product crate | Cases | State |
@@ -1187,4 +1209,4 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 7 | `internal/query/` | 2160 | C | golden (55 lines) |
 | 7 | `internal/server/` | 23231 | C | golden (41 lines) |
 | 8 | `internal/grpcserver/` | 2415 | C | golden (54 lines) |
-| 9 | `cmd/server/` | 1241 | - | todo |
+| 9 | `cmd/server/` | 1241 | - | done |

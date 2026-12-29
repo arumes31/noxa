@@ -4,12 +4,14 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::sync::Mutex as AsyncMutex;
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -143,7 +145,32 @@ impl WsConn {
             write_frame_raw(&mut self.stream, 0x88, &[], None),
         )
         .await;
-        self.stream.shutdown().await
+        let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, self.stream.shutdown()).await;
+        Ok(())
+    }
+
+    /// Splits the connection into an independent [`WsReader`] and cloneable
+    /// [`WsWriter`] so inbound frame decoding is never cancelled by concurrent
+    /// outbound writes and full-duplex backpressure cannot deadlock.
+    #[must_use]
+    pub fn split(self) -> (WsReader, WsWriter) {
+        let (reader, writer) = tokio::io::split(self.stream);
+        let shared_writer = Arc::new(AsyncMutex::new(writer));
+        let ws_reader = WsReader {
+            reader,
+            writer: Arc::clone(&shared_writer),
+            max_payload_bytes: self.max_payload_bytes,
+            read_buf: self.read_buf,
+            read_pos: self.read_pos,
+            in_fragment: self.in_fragment,
+            eof: self.eof,
+            #[cfg(test)]
+            now: self.now,
+        };
+        let ws_writer = WsWriter {
+            writer: shared_writer,
+        };
+        (ws_reader, ws_writer)
     }
 
     async fn read_next_data_frame(&mut self) -> io::Result<bool> {
@@ -235,6 +262,199 @@ impl WsConn {
                         CONTROL_WRITE_TIMEOUT,
                         write_frame_raw(&mut self.stream, 0x8A, &payload, None),
                     )
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "WebSocket pong write timeout")
+                    })??;
+                }
+                // Pong -> ignore
+                0xA => {
+                    non_data_frames += 1;
+                    if non_data_frames > MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many consecutive empty or control WebSocket frames",
+                        ));
+                    }
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unsupported WebSocket opcode {other:#x}"),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Read half returned by [`WsConn::split`]. Shares the underlying write half
+/// under an async mutex solely to reflect RFC 6455 Pong and Close control
+/// frames without interleaving with concurrent [`WsWriter`] binary frames.
+pub struct WsReader {
+    reader: ReadHalf<Box<dyn AsyncStream>>,
+    writer: Arc<AsyncMutex<WriteHalf<Box<dyn AsyncStream>>>>,
+    max_payload_bytes: usize,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    in_fragment: bool,
+    eof: bool,
+    #[cfg(test)]
+    now: Box<dyn Fn() -> Instant + Send>,
+}
+
+/// Cloneable write half returned by [`WsConn::split`].
+#[derive(Clone)]
+pub struct WsWriter {
+    writer: Arc<AsyncMutex<WriteHalf<Box<dyn AsyncStream>>>>,
+}
+
+impl WsWriter {
+    /// Writes `data` as a single unmasked RFC 6455 Binary frame.
+    pub async fn write_bytes(&self, data: &[u8]) -> io::Result<()> {
+        let mut w = self.writer.lock().await;
+        write_frame_raw(&mut *w, 0x82, data, None).await
+    }
+
+    /// Sends a Close frame and shuts down the underlying stream within
+    /// `CONTROL_WRITE_TIMEOUT`.
+    pub async fn close(&self) -> io::Result<()> {
+        let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, async {
+            let mut w = self.writer.lock().await;
+            let _ = write_frame_raw(&mut *w, 0x88, &[], None).await;
+            let _ = w.shutdown().await;
+        })
+        .await;
+        Ok(())
+    }
+}
+
+impl WsReader {
+    fn current_instant(&self) -> Instant {
+        #[cfg(test)]
+        {
+            (self.now)()
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    /// Reads the next payload chunk into `buf` (returns `0` on clean Close/EOF).
+    pub async fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.read_pos >= self.read_buf.len() {
+            if self.eof {
+                return Ok(0);
+            }
+            if !self.read_next_data_frame().await? {
+                self.eof = true;
+                return Ok(0);
+            }
+        }
+        let avail = self.read_buf.len() - self.read_pos;
+        let n = avail.min(buf.len());
+        buf[..n].copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
+        self.read_pos += n;
+        if self.read_pos == self.read_buf.len() {
+            self.read_buf.clear();
+            self.read_pos = 0;
+        }
+        Ok(n)
+    }
+
+    async fn read_next_data_frame(&mut self) -> io::Result<bool> {
+        let mut non_data_frames = 0usize;
+        let mut last_ping: Option<Instant> = None;
+        loop {
+            let Some((fin, opcode, payload)) =
+                read_frame_raw(&mut self.reader, true, self.max_payload_bytes).await?
+            else {
+                return Ok(false);
+            };
+            match opcode {
+                // Continuation (RFC 6455 §5.4)
+                0x0 => {
+                    if !self.in_fragment {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unsolicited WebSocket continuation frame",
+                        ));
+                    }
+                    if fin {
+                        self.in_fragment = false;
+                    }
+                    if payload.is_empty() {
+                        non_data_frames += 1;
+                        if non_data_frames > MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "too many consecutive empty or control WebSocket frames",
+                            ));
+                        }
+                        continue;
+                    }
+                    self.read_buf = payload;
+                    self.read_pos = 0;
+                    return Ok(true);
+                }
+                // Text / Binary (RFC 6455 §5.4)
+                0x1 | 0x2 => {
+                    if self.in_fragment {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "interleaved WebSocket data frame during fragmentation",
+                        ));
+                    }
+                    if !fin {
+                        self.in_fragment = true;
+                    }
+                    if payload.is_empty() {
+                        non_data_frames += 1;
+                        if non_data_frames > MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "too many consecutive empty or control WebSocket frames",
+                            ));
+                        }
+                        continue;
+                    }
+                    self.read_buf = payload;
+                    self.read_pos = 0;
+                    return Ok(true);
+                }
+                // Close
+                0x8 => {
+                    let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, async {
+                        let mut w = self.writer.lock().await;
+                        let _ = write_frame_raw(&mut *w, 0x88, &[], None).await;
+                    })
+                    .await;
+                    return Ok(false);
+                }
+                // Ping -> Pong (payload already bounded to <= 125 bytes by read_frame_raw)
+                0x9 => {
+                    let now = self.current_instant();
+                    let spaced_keepalive = last_ping.is_some_and(|prev| {
+                        now.saturating_duration_since(prev) >= KEEPALIVE_PING_MIN_INTERVAL
+                    });
+                    last_ping = Some(now);
+                    if !spaced_keepalive {
+                        non_data_frames += 1;
+                        if non_data_frames > MAX_CONSECUTIVE_CONTROL_OR_EMPTY_FRAMES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "too many consecutive empty or control WebSocket frames",
+                            ));
+                        }
+                    }
+                    tokio::time::timeout(CONTROL_WRITE_TIMEOUT, async {
+                        let mut w = self.writer.lock().await;
+                        write_frame_raw(&mut *w, 0x8A, &payload, None).await
+                    })
                     .await
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "WebSocket pong write timeout")
@@ -631,5 +851,55 @@ mod tests {
 
         let err = reader.await.unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn split_conn_full_duplex_and_ping_pong() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let conn = WsConn::new(server, test_addr(), "https://example.test".into(), 65536);
+        let (mut ws_read, ws_write) = conn.split();
+
+        let writer_task = tokio::spawn(async move {
+            ws_write.write_bytes(b"server-hello").await.unwrap();
+            ws_write
+        });
+
+        // Client sends a Ping followed by a Binary frame while server writes concurrently.
+        write_frame_raw(&mut client, 0x89, b"ping!", Some([1, 2, 3, 4]))
+            .await
+            .unwrap();
+        write_frame_raw(&mut client, 0x82, b"client-hello", Some([5, 6, 7, 8]))
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 32];
+        let n = ws_read.read_bytes(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"client-hello");
+
+        let ws_write = writer_task.await.unwrap();
+
+        // Client receives both the server Binary frame and the Pong (order may interleave safely).
+        let mut saw_binary = false;
+        let mut saw_pong = false;
+        for _ in 0..2 {
+            let (fin, opcode, payload) = read_frame_raw(&mut client, false, 4096)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(fin);
+            match opcode {
+                0x2 => {
+                    assert_eq!(payload, b"server-hello");
+                    saw_binary = true;
+                }
+                0xA => {
+                    assert_eq!(payload, b"ping!");
+                    saw_pong = true;
+                }
+                other => panic!("unexpected opcode {other:#x}"),
+            }
+        }
+        assert!(saw_binary && saw_pong);
+        ws_write.close().await.unwrap();
     }
 }
