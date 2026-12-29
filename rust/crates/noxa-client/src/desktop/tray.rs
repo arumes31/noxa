@@ -309,9 +309,13 @@ type TraySdf = Box<dyn Fn(f64, f64) -> f64>;
 
 impl TrayCanvas {
     pub fn new(size: usize) -> Self {
+        let len = size
+            .checked_mul(size)
+            .and_then(|n| n.checked_mul(4))
+            .expect("tray canvas dimensions overflow");
         Self {
             size,
-            px: vec![0.0; size * size * 4],
+            px: vec![0.0; len],
         }
     }
 
@@ -1094,15 +1098,15 @@ impl TrayController {
     }
 
     pub fn toggle_window(&self) {
-        let (visible, ready, menu) = {
+        let (visible, menu) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.window_ready {
+                return;
+            }
             guard.visible = !guard.visible;
             let menu = Self::menu_state(&guard);
-            (guard.visible, guard.window_ready, menu)
+            (guard.visible, menu)
         };
-        if !ready {
-            return;
-        }
         self.backend.update_menu(&menu);
         if visible {
             self.backend.show_window();
@@ -1138,10 +1142,11 @@ impl TrayController {
     pub fn refresh_window_icon(&self) {
         let key = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.last.as_ref().map(|p| p.icon).unwrap_or(TrayIconKey {
-                state: TrayIconState::Idle,
-                unread: 0,
-            })
+            guard
+                .last
+                .as_ref()
+                .map(|p| p.icon)
+                .unwrap_or_else(|| tray_present(guard.status).icon)
         };
         if let Err(err) = self.taskbar.set_taskbar_icon(key) {
             warn!(error = %err, "taskbar icon refresh failed");

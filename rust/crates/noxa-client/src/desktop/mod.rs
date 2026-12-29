@@ -52,20 +52,21 @@ pub use native_capture::{
     rank_encoders, scene_sources, slice_count, split_annex_b, take_flight,
 };
 pub use native_share::{
-    CallCandidate, CallTargetDiff, ERR_SENDER_TRACE_UNAVAILABLE, MirroredMediaKey,
-    NATIVE_CALL_ANSWER_TIMEOUT, NATIVE_CALL_CANDIDATE_BATCH, NATIVE_CALL_MAX_CANDIDATES,
-    NATIVE_CONNECT_TIMEOUT, NATIVE_DIAGNOSTICS_LIMIT, NATIVE_OVERLAY_BYTES, NATIVE_OVERLAY_SIDE,
-    NATIVE_REASON_LIMIT, NATIVE_RECONNECT_LIMIT, NATIVE_SHARE_EVENT, NATIVE_THUMBNAIL_LIMIT,
-    NATIVE_VIDEO_TIMEOUT, NativeCallFanoutState, NativeCallPeerState, NativeCallShareRequest,
-    NativeFrameDiag, NativeKeyOp, NativeMediaKeyring, NativeQualityLevel, NativeSample,
-    NativeSenderStats, NativeShareEventData, NativeShareKeyStore, NativeShareRequest,
-    NativeShareSessionState, NativeShareSnapshot, NativeShareStatus, NativeShareUpdate,
-    NativeStallState, NativeStudioScene, SenderTraceBackend, UnsupportedSenderTraceBackend,
-    arm_sender_trace_checked, call_relay_servers, compute_native_share_status, decode_overlays,
-    native_bitrate_cap, native_call_available, native_camera_reason, native_diagnostics_row,
-    native_picker_source, native_screen_preview, native_screen_thumbnails,
-    native_share_codec_unsupported, native_share_decision, native_stall_idle, native_stall_reason,
-    native_stats_at, studio_audio, validate_call_uuid,
+    CallCandidate, CallTargetDiff, ERR_SENDER_TRACE_UNAVAILABLE, MEDIA_KEYRING_SLOTS,
+    MEDIA_MAX_EPOCHS, MirroredMediaKey, NATIVE_CALL_ANSWER_TIMEOUT, NATIVE_CALL_CANDIDATE_BATCH,
+    NATIVE_CALL_MAX_CANDIDATES, NATIVE_CALL_MAX_CANDIDATES_PAYLOAD, NATIVE_CONNECT_TIMEOUT,
+    NATIVE_DIAGNOSTICS_LIMIT, NATIVE_OVERLAY_BYTES, NATIVE_OVERLAY_SIDE, NATIVE_REASON_LIMIT,
+    NATIVE_RECONNECT_LIMIT, NATIVE_SHARE_EVENT, NATIVE_THUMBNAIL_LIMIT, NATIVE_VIDEO_TIMEOUT,
+    NativeCallFanoutState, NativeCallPeerState, NativeCallShareRequest, NativeFrameDiag,
+    NativeKeyOp, NativeMediaKeyring, NativeQualityLevel, NativeSample, NativeSenderStats,
+    NativeShareEventData, NativeShareKeyStore, NativeShareRequest, NativeShareSessionState,
+    NativeShareSnapshot, NativeShareStatus, NativeShareUpdate, NativeStallState, NativeStudioScene,
+    SenderTraceBackend, UnsupportedSenderTraceBackend, arm_sender_trace_checked,
+    call_relay_servers, compute_native_share_status, decode_overlays, native_bitrate_cap,
+    native_call_available, native_camera_reason, native_diagnostics_row, native_picker_source,
+    native_screen_preview, native_screen_thumbnails, native_share_codec_unsupported,
+    native_share_decision, native_stall_idle, native_stall_reason, native_stats_at, studio_audio,
+    validate_call_uuid,
 };
 pub use notifications::{
     BalloonBackend, BalloonNotifier, ERR_BALLOON_UNSUPPORTED, ERR_INVALID_NATIVE_TOAST,
@@ -84,8 +85,8 @@ pub use notifications::{
 };
 pub use startup::{
     DEFAULT_WINDOW_BG_RGBA, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, StartupMode, StartupPlan,
-    StartupRequest, WINDOW_TITLE, WindowLaunchOptions, build_window_launch_options, client_log_dir,
-    detect_startup_mode, prepare_startup,
+    StartupRequest, UPDATE_SUPERVISOR_ARGUMENT, WINDOW_TITLE, WindowLaunchOptions,
+    build_window_launch_options, client_log_dir, detect_startup_mode, prepare_startup,
 };
 pub use system::{
     AUTOSTART_RUN_KEY, AUTOSTART_VALUE_NAME, BoostedProcess, CaptureBoost, CpuSampler,
@@ -98,8 +99,8 @@ pub use system::{
     NoopPriorityBoostBackend, NoopWindowControlBackend, OPACITY_FLOOR, OpenFolderBackend,
     OsMotwBackend, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
     PRIORITY_ABOVE_NORMAL_CLASS, PRIORITY_BELOW_NORMAL_CLASS, PRIORITY_IDLE_CLASS,
-    PRIORITY_NORMAL_CLASS, PROTOCOL_COMMAND_KEY, PROTOCOL_DESCRIPTION, PROTOCOL_KEY,
-    PowerTransitionTracker, PriorityBoostBackend, SINGLE_INSTANCE_ADOPT_RETRY,
+    PRIORITY_NORMAL_CLASS, PROTOCOL_COMMAND_KEY, PROTOCOL_DESCRIPTION, PROTOCOL_KEY, PowerCancelFn,
+    PowerScheduleFn, PowerTransitionTracker, PriorityBoostBackend, SINGLE_INSTANCE_ADOPT_RETRY,
     SINGLE_INSTANCE_COPY_KIND, SINGLE_INSTANCE_COPY_MAX, SINGLE_INSTANCE_ID,
     STATUS_INVALID_PARAMETER, SecondInstanceData, SystemOpenFolderBackend, SystemTimes,
     UPDATE_HANDOVER_ENV, UPDATE_READY_ADDRESS_ENV, UPDATE_READY_NONCE_ENV, UPDATE_RECONNECT_ENV,
@@ -108,8 +109,8 @@ pub use system::{
     WindowCandidate, WindowControlBackend, ZONE_IDENTIFIER, autostart_command, capture_launch,
     compute_boosted_priorities, deep_link_arg, filetime_value, mark_downloaded,
     mark_downloaded_with, normalize_window_opacity, opacity_to_alpha, parse_second_instance_copy,
-    protocol_command, protocol_registry_entries, read_launch_args, run_windows_desktop,
-    select_window_for_process, single_instance_allowed, validate_local_folder,
+    protocol_command, protocol_registry_entries, read_launch_args, resolve_windows_explorer_path,
+    run_windows_desktop, select_window_for_process, single_instance_allowed, validate_local_folder,
     validate_motw_target_path,
 };
 pub use tray::{

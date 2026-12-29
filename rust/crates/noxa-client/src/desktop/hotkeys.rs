@@ -360,6 +360,9 @@ struct HotkeyManagerInner {
 pub struct HotkeyManager {
     backend: Arc<dyn HotkeyBackend>,
     emit: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
+    /// Serializes event emission with registration replacement and closure.
+    /// Lock order: always `emit_mu` before `inner`.
+    emit_mu: Mutex<()>,
     inner: Mutex<HotkeyManagerInner>,
 }
 
@@ -371,6 +374,7 @@ impl HotkeyManager {
         Arc::new(Self {
             backend,
             emit,
+            emit_mu: Mutex::new(()),
             inner: Mutex::new(HotkeyManagerInner {
                 closed: false,
                 allow_registration: true,
@@ -444,12 +448,13 @@ impl HotkeyManager {
         if !is_valid_hotkey_action(action) {
             return Err(format!("unknown action {action}"));
         }
+        let spec = spec.trim();
         let windows_keys = self
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .windows_keys;
-        if !spec.trim().is_empty() {
+        if !spec.is_empty() {
             let parsed = if windows_keys {
                 parse_hotkey_spec_windows(spec)
             } else {
@@ -478,13 +483,16 @@ impl HotkeyManager {
         mute_spec: &str,
         whisper_reply_spec: &str,
     ) -> Result<(), String> {
+        let ptt_spec = ptt_spec.trim();
+        let mute_spec = mute_spec.trim();
+        let whisper_reply_spec = whisper_reply_spec.trim();
         let windows_keys = self
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .windows_keys;
         let check = |label: &str, s: &str| -> Result<(), String> {
-            if s.trim().is_empty() {
+            if s.is_empty() {
                 return Ok(());
             }
             let res = if windows_keys {
@@ -507,41 +515,47 @@ impl HotkeyManager {
     /// Tears down any prior registration for `action` and binds `spec`
     /// (or unbinds when `spec` is empty).
     pub fn apply_hotkey(self: &Arc<Self>, action: &str, spec: &str) {
-        let (generation, prev_handle, release_ptt, allow_reg, windows_keys) = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.closed {
-                return;
-            }
-            let gen_entry = guard.generations.entry(action.to_string()).or_insert(0);
-            *gen_entry += 1;
-            let generation = *gen_entry;
-            let mut prev_handle = None;
-            let mut release_ptt = false;
-            if let Some(reg) = guard.registrations.remove(action) {
-                if action == "ptt" && reg.pressed {
-                    release_ptt = true;
+        let spec = spec.trim();
+        let (generation, prev_handle, allow_reg, windows_keys) = {
+            let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let (generation, prev_handle, release_ptt, allow_reg, windows_keys) = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.closed {
+                    return;
                 }
-                prev_handle = reg.handle;
+                let gen_entry = guard.generations.entry(action.to_string()).or_insert(0);
+                *gen_entry += 1;
+                let generation = *gen_entry;
+                let mut prev_handle = None;
+                let mut release_ptt = false;
+                if let Some(reg) = guard.registrations.remove(action) {
+                    if action == "ptt" && reg.pressed {
+                        release_ptt = true;
+                    }
+                    prev_handle = reg.handle;
+                }
+                (
+                    generation,
+                    prev_handle,
+                    release_ptt,
+                    guard.allow_registration,
+                    guard.windows_keys,
+                )
+            };
+
+            if release_ptt {
+                (self.emit)(HotkeyEvent::Triggered("ptt_up".to_string()));
             }
-            (
-                generation,
-                prev_handle,
-                release_ptt,
-                guard.allow_registration,
-                guard.windows_keys,
-            )
+            (self.emit)(HotkeyEvent::Binding(HotkeyBinding {
+                action: action.to_string(),
+                spec: spec.to_string(),
+            }));
+            (generation, prev_handle, allow_reg, windows_keys)
         };
 
-        if release_ptt {
-            (self.emit)(HotkeyEvent::Triggered("ptt_up".to_string()));
-        }
         if let Some(handle) = prev_handle {
             handle.stop();
         }
-        (self.emit)(HotkeyEvent::Binding(HotkeyBinding {
-            action: action.to_string(),
-            spec: spec.to_string(),
-        }));
 
         if spec.is_empty() {
             return;
@@ -572,6 +586,30 @@ impl HotkeyManager {
             return;
         }
 
+        // Pre-insert the registration slot before calling `backend.register` so
+        // an immediate key-down callback fired during registration is never dropped.
+        let pre_inserted = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed
+                || guard.generations.get(action).copied() != Some(generation)
+                || guard.registrations.contains_key(action)
+            {
+                false
+            } else {
+                guard.registrations.insert(
+                    action.to_string(),
+                    ActiveRegistration {
+                        handle: None,
+                        pressed: false,
+                    },
+                );
+                true
+            }
+        };
+        if !pre_inserted {
+            return;
+        }
+
         let weak = Arc::downgrade(self);
         let action_owned = action.to_string();
         let on_press: HotkeyPressCallback = Arc::new(move |pressed| {
@@ -584,20 +622,13 @@ impl HotkeyManager {
             Ok(handle) => {
                 let stale = {
                     let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.closed
-                        || guard.generations.get(action).copied() != Some(generation)
-                        || guard.registrations.contains_key(action)
-                    {
+                    if guard.closed || guard.generations.get(action).copied() != Some(generation) {
                         true
-                    } else {
-                        guard.registrations.insert(
-                            action.to_string(),
-                            ActiveRegistration {
-                                handle: Some(Arc::clone(&handle)),
-                                pressed: false,
-                            },
-                        );
+                    } else if let Some(reg) = guard.registrations.get_mut(action) {
+                        reg.handle = Some(Arc::clone(&handle));
                         false
+                    } else {
+                        true
                     }
                 };
                 if stale {
@@ -615,20 +646,36 @@ impl HotkeyManager {
             }
             Err(err) => {
                 warn!(action, error = %err, "hotkey registration disabled");
-                self.publish_status(
-                    HotkeyStatus {
+                let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
+                let (release_ptt, still_current) = {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.generations.get(action).copied() == Some(generation) {
+                        let release_ptt = guard
+                            .registrations
+                            .remove(action)
+                            .is_some_and(|reg| action == "ptt" && reg.pressed);
+                        (release_ptt, !guard.closed)
+                    } else {
+                        (false, false)
+                    }
+                };
+                if release_ptt {
+                    (self.emit)(HotkeyEvent::Triggered("ptt_up".to_string()));
+                }
+                if still_current {
+                    (self.emit)(HotkeyEvent::Status(HotkeyStatus {
                         action: action.to_string(),
                         registered: false,
                         error: err,
-                    },
-                    generation,
-                );
+                    }));
+                }
             }
         }
     }
 
     /// Publishes a press/release transition if `generation` is still current.
     pub fn publish_press(&self, action: &str, generation: u64, pressed: bool) {
+        let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
         let to_emit = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed || guard.generations.get(action).copied() != Some(generation) {
@@ -659,6 +706,7 @@ impl HotkeyManager {
     }
 
     fn publish_status(&self, status: HotkeyStatus, generation: u64) {
+        let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
         let should_emit = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             !guard.closed && guard.generations.get(&status.action).copied() == Some(generation)
@@ -668,16 +716,30 @@ impl HotkeyManager {
         }
     }
 
-    /// Stops all live registrations and prevents any subsequent event emission.
+    /// Stops all live registrations, releases any held PTT key, and prevents
+    /// any subsequent event emission.
     pub fn close(&self) {
         let handles: Vec<Arc<dyn HotkeyRegistrationHandle>> = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.closed = true;
-            guard
-                .registrations
-                .drain()
-                .filter_map(|(_, reg)| reg.handle)
-                .collect()
+            let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let (release_ptt, handles) = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.closed = true;
+                let mut release_ptt = false;
+                let mut handles = Vec::new();
+                for (action, reg) in guard.registrations.drain() {
+                    if action == "ptt" && reg.pressed {
+                        release_ptt = true;
+                    }
+                    if let Some(handle) = reg.handle {
+                        handles.push(handle);
+                    }
+                }
+                (release_ptt, handles)
+            };
+            if release_ptt {
+                (self.emit)(HotkeyEvent::Triggered("ptt_up".to_string()));
+            }
+            handles
         };
         for handle in handles {
             handle.stop();

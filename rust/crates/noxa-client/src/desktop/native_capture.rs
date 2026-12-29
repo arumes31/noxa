@@ -130,6 +130,9 @@ impl AudioFramer {
     where
         F: FnMut(&[i16], Instant),
     {
+        // Trim any trailing odd sample so stereo L/R channel alignment is preserved.
+        let usable = pcm.len() - (pcm.len() % AUDIO_CHANNELS);
+        let pcm = &pcm[..usable];
         if !self.buf.is_empty()
             && let Some(start) = self.start
         {
@@ -143,6 +146,9 @@ impl AudioFramer {
             if discontinuity || delta > AUDIO_FRAME_DURATION {
                 self.buf.clear();
             }
+        }
+        if pcm.is_empty() {
+            return;
         }
         if self.buf.is_empty() {
             self.start = Some(at);
@@ -281,44 +287,38 @@ impl MultiSliceTracker {
     }
 }
 
+fn find_annex_b_start_code(b: &[u8]) -> Option<usize> {
+    b.windows(3).position(|w| w == [0, 0, 1])
+}
+
+fn trim_annex_b_trailing_zeros(b: &[u8]) -> &[u8] {
+    &b[..b.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1)]
+}
+
 /// Splits an Annex-B byte stream into individual NAL units (3-byte or 4-byte
-/// start codes), matching `framecrypt.SplitAnnexB`.
+/// start codes), matching `framecrypt.SplitAnnexB` / `noxa_framecrypt::split_annex_b`:
+/// rejects non-zero leading data before the first `00 00 01`, strips trailing
+/// `0x00` bytes from each NAL, and drops empty NALs.
 pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
     let mut nals = Vec::new();
-    let len = data.len();
-    let mut i = 0;
-    let mut start: Option<usize> = None;
-    while i < len {
-        let sc_len = if i + 3 < len
-            && data[i] == 0
-            && data[i + 1] == 0
-            && data[i + 2] == 0
-            && data[i + 3] == 1
-        {
-            4
-        } else if i + 2 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            3
-        } else {
-            0
-        };
-        if sc_len > 0 {
-            if let Some(s) = start
-                && i > s
-            {
-                nals.push(&data[s..i]);
-            }
-            i += sc_len;
-            start = Some(i);
-        } else {
-            i += 1;
+    let Some(first) = find_annex_b_start_code(data) else {
+        return nals;
+    };
+    if data[..first].iter().any(|&x| x != 0) {
+        return nals;
+    }
+    let mut rest = &data[first + 3..];
+    loop {
+        let next = find_annex_b_start_code(rest);
+        let nal = trim_annex_b_trailing_zeros(&rest[..next.unwrap_or(rest.len())]);
+        if !nal.is_empty() {
+            nals.push(nal);
+        }
+        match next {
+            Some(pos) => rest = &rest[pos + 3..],
+            None => return nals,
         }
     }
-    if let Some(s) = start
-        && len > s
-    {
-        nals.push(&data[s..len]);
-    }
-    nals
 }
 
 /// Counts coded slices (H.264 NAL types 1 and 5) in an Annex-B access unit.
@@ -361,7 +361,17 @@ fn deserialize_u64_string<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Err
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0_f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Region {
     #[serde(default)]
     pub x: f64,
@@ -373,9 +383,30 @@ pub struct Region {
     pub height: f64,
 }
 
-/// Manual Eq/Hash for `Source` matching Go's comparable struct (only used when
-/// Region is `None` or compared by IEEE bits).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+impl PartialEq for Region {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_f64_bits(self.x) == canonical_f64_bits(other.x)
+            && canonical_f64_bits(self.y) == canonical_f64_bits(other.y)
+            && canonical_f64_bits(self.width) == canonical_f64_bits(other.width)
+            && canonical_f64_bits(self.height) == canonical_f64_bits(other.height)
+    }
+}
+
+impl Eq for Region {}
+
+impl std::hash::Hash for Region {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        canonical_f64_bits(self.x).hash(state);
+        canonical_f64_bits(self.y).hash(state);
+        canonical_f64_bits(self.width).hash(state);
+        canonical_f64_bits(self.height).hash(state);
+    }
+}
+
+/// Canonical `PartialEq`/`Eq`/`Hash` for `Source` matching Go's comparable
+/// struct (normalizing `-0.0` to `0.0` and canonicalizing NaN consistently
+/// across equality and hashing).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Source {
     #[serde(default)]
     pub monitor: i32,
@@ -389,25 +420,6 @@ pub struct Source {
     pub region: Option<Region>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub studio: bool,
-}
-
-impl Eq for Source {}
-
-impl std::hash::Hash for Source {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.monitor.hash(state);
-        self.window.hash(state);
-        self.studio.hash(state);
-        if let Some(r) = &self.region {
-            true.hash(state);
-            r.x.to_bits().hash(state);
-            r.y.to_bits().hash(state);
-            r.width.to_bits().hash(state);
-            r.height.to_bits().hash(state);
-        } else {
-            false.hash(state);
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -440,9 +452,10 @@ pub fn crop_rect(w: i32, h: i32, r: Option<&Region>) -> PixelRect {
 }
 
 /// Fits `(w, h)` inside `(max_w, max_h)` preserving aspect ratio with even
-/// NV12/H.264 dimensions; never upscales (`outputSize`).
+/// NV12/H.264 dimensions; never upscales (`outputSize`). Returns `(0, 0)` when
+/// inputs cannot produce a positive even output within bounds.
 pub fn output_size(w: i32, h: i32, mut max_w: i32, mut max_h: i32) -> (i32, i32) {
-    if w <= 0 || h <= 0 {
+    if w < 2 || h < 2 {
         return (0, 0);
     }
     if max_w <= 0 {
@@ -451,12 +464,18 @@ pub fn output_size(w: i32, h: i32, mut max_w: i32, mut max_h: i32) -> (i32, i32)
     if max_h <= 0 {
         max_h = h;
     }
+    if max_w < 2 || max_h < 2 {
+        return (0, 0);
+    }
     let scale = 1.0_f64
         .min(f64::from(max_w) / f64::from(w))
         .min(f64::from(max_h) / f64::from(h));
     let ow = ((f64::from(w) * scale) as i32) & !1;
     let oh = ((f64::from(h) * scale) as i32) & !1;
-    (ow.max(2), oh.max(2))
+    if ow < 2 || oh < 2 {
+        return (0, 0);
+    }
+    (ow, oh)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,21 +486,23 @@ pub struct Flight {
 }
 
 /// Pops in-flight pictures up to `ts` (or the oldest picture when `has_ts` is
-/// false), returning `(remaining, capture_time)`.
+/// false), returning `(remaining, capture_time)`. When `has_ts` is true and no
+/// tracked flight is at or before `ts`, preserves `in_flight` and returns `None`.
 pub fn take_flight(in_flight: &[Flight], ts: i64, has_ts: bool) -> (Vec<Flight>, Option<Instant>) {
-    let mut n = 0usize;
+    if in_flight.is_empty() {
+        return (Vec::new(), None);
+    }
     if has_ts {
+        let mut n = 0usize;
         while n < in_flight.len() && in_flight[n].ts <= ts {
             n += 1;
         }
-    }
-    if n == 0 {
-        if in_flight.is_empty() {
-            return (Vec::new(), None);
+        if n == 0 {
+            return (in_flight.to_vec(), None);
         }
-        n = 1;
+        return (in_flight[n..].to_vec(), Some(in_flight[n - 1].at));
     }
-    (in_flight[n..].to_vec(), Some(in_flight[n - 1].at))
+    (in_flight[1..].to_vec(), Some(in_flight[0].at))
 }
 
 /// Debounces source dimension changes until stable for [`RESIZE_SETTLE`].
@@ -697,26 +718,45 @@ pub fn clamp_scene(s: &Scene, overlay_count: usize) -> Scene {
 /// Computes normalized destination and texture UV rectangles for a Studio layer
 /// (`placement` in `studio.go`).
 pub fn placement(l: &Layer, canvas_w: i32, canvas_h: i32, w: i32, h: i32) -> (RectF, RectF) {
+    let finite_or = |v: f64, fallback: f64| if v.is_finite() { v } else { fallback };
+    let crop_l = finite_or(l.crop.l, 0.0).clamp(0.0, 0.45);
+    let crop_t = finite_or(l.crop.t, 0.0).clamp(0.0, 0.45);
+    let crop_r = finite_or(l.crop.r, 0.0).clamp(0.0, 0.45);
+    let crop_b = finite_or(l.crop.b, 0.0).clamp(0.0, 0.45);
     let uv = RectF {
-        x: l.crop.l,
-        y: l.crop.t,
-        w: 1.0 - l.crop.l - l.crop.r,
-        h: 1.0 - l.crop.t - l.crop.b,
+        x: crop_l,
+        y: crop_t,
+        w: (1.0 - crop_l - crop_r).max(0.0),
+        h: (1.0 - crop_t - crop_b).max(0.0),
     };
     let box_rect = RectF {
-        x: l.x,
-        y: l.y,
-        w: l.w,
-        h: l.h,
+        x: finite_or(l.x, 0.0),
+        y: finite_or(l.y, 0.0),
+        w: finite_or(l.w, 0.0).max(0.0),
+        h: finite_or(l.h, 0.0).max(0.0),
     };
-    if w <= 0 || h <= 0 || canvas_w <= 0 || canvas_h <= 0 {
+    if w <= 0
+        || h <= 0
+        || canvas_w <= 0
+        || canvas_h <= 0
+        || uv.w <= 0.0
+        || uv.h <= 0.0
+        || box_rect.w <= 0.0
+        || box_rect.h <= 0.0
+    {
         return (box_rect, uv);
     }
     let cw = f64::from(w) * uv.w;
     let ch = f64::from(h) * uv.h;
+    if !cw.is_finite() || !ch.is_finite() || cw <= 0.0 || ch <= 0.0 {
+        return (box_rect, uv);
+    }
     let bw = box_rect.w * f64::from(canvas_w);
     let bh = box_rect.h * f64::from(canvas_h);
     let scale = (bw / cw).min(bh / ch);
+    if !scale.is_finite() || scale <= 0.0 {
+        return (box_rect, uv);
+    }
     let fw = cw * scale / f64::from(canvas_w);
     let fh = ch * scale / f64::from(canvas_h);
     (

@@ -439,27 +439,35 @@ pub fn gaming_overlay_placement_sized(
     width: i32,
     height: i32,
 ) -> (i32, i32, i32, i32) {
-    let margin = 16.min(0.max((monitor.work_width - width).min(monitor.work_height - height) / 2));
-    let mut x = monitor.work_width - width - margin;
+    let work_w = i64::from(monitor.work_width.max(0));
+    let work_h = i64::from(monitor.work_height.max(0));
+    let w = i64::from(width.max(0)).min(work_w);
+    let h = i64::from(height.max(0)).min(work_h);
+    let margin = 16_i64.min(0_i64.max((work_w - w).min(work_h - h) / 2));
+    let mut x = work_w - w - margin;
     let mut y = margin;
     if s.position.ends_with("left") {
         x = margin;
     }
     if s.position.starts_with("bottom") {
-        y = monitor.work_height - height - margin;
+        y = work_h - h - margin;
     }
     if s.position == "center-left" {
-        y = monitor.work_height * 45 / 100 - height / 2;
+        y = work_h * 45 / 100 - h / 2;
     }
     if s.position == "custom" {
-        x = (monitor.work_width - width) * s.x / 100;
-        y = (monitor.work_height - height) * s.y / 100;
+        let sx = i64::from(s.x.clamp(0, 100));
+        let sy = i64::from(s.y.clamp(0, 100));
+        x = (work_w - w) * sx / 100;
+        y = (work_h - h) * sy / 100;
     }
+    let clamped_x = x.clamp(0, i64::from(i32::MAX)) as i32;
+    let clamped_y = y.clamp(0, i64::from(i32::MAX)) as i32;
     (
-        monitor.work_left + x.max(0),
-        monitor.work_top + y.max(0),
-        width,
-        height,
+        monitor.work_left.saturating_add(clamped_x),
+        monitor.work_top.saturating_add(clamped_y),
+        w as i32,
+        h as i32,
     )
 }
 
@@ -665,10 +673,13 @@ pub struct AlphaMask {
 
 impl AlphaMask {
     pub fn new(width: usize, height: usize) -> Self {
+        let len = width
+            .checked_mul(height)
+            .expect("alpha mask dimensions overflow");
         Self {
             width,
             height,
-            pix: vec![0; width * height],
+            pix: vec![0; len],
         }
     }
 
@@ -697,10 +708,14 @@ pub struct RgbaSurface {
 
 impl RgbaSurface {
     pub fn new(width: usize, height: usize) -> Self {
+        let len = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(4))
+            .expect("rgba surface dimensions overflow");
         Self {
             width,
             height,
-            pix: vec![0; width * height * 4],
+            pix: vec![0; len],
         }
     }
 
@@ -777,22 +792,24 @@ impl RgbaSurface {
         let op = u32::from(opacity);
         for y in area.min_y..area.max_y {
             for x in area.min_x..area.max_x {
-                let idx = (y as usize * self.width + x as usize) * 4;
-                let sr = (u32::from(src.pix[idx]) * op + 127) / 255;
-                let sg = (u32::from(src.pix[idx + 1]) * op + 127) / 255;
-                let sb = (u32::from(src.pix[idx + 2]) * op + 127) / 255;
-                let sa = (u32::from(src.pix[idx + 3]) * op + 127) / 255;
+                let dst_idx = (y as usize * self.width + x as usize) * 4;
+                let src_idx = (y as usize * src.width + x as usize) * 4;
+                let sr = (u32::from(src.pix[src_idx]) * op + 127) / 255;
+                let sg = (u32::from(src.pix[src_idx + 1]) * op + 127) / 255;
+                let sb = (u32::from(src.pix[src_idx + 2]) * op + 127) / 255;
+                let sa = (u32::from(src.pix[src_idx + 3]) * op + 127) / 255;
                 if sa == 0 {
                     continue;
                 }
                 let inv = 255 - sa;
-                self.pix[idx] = (sr + (u32::from(self.pix[idx]) * inv + 127) / 255).min(255) as u8;
-                self.pix[idx + 1] =
-                    (sg + (u32::from(self.pix[idx + 1]) * inv + 127) / 255).min(255) as u8;
-                self.pix[idx + 2] =
-                    (sb + (u32::from(self.pix[idx + 2]) * inv + 127) / 255).min(255) as u8;
-                self.pix[idx + 3] =
-                    (sa + (u32::from(self.pix[idx + 3]) * inv + 127) / 255).min(255) as u8;
+                self.pix[dst_idx] =
+                    (sr + (u32::from(self.pix[dst_idx]) * inv + 127) / 255).min(255) as u8;
+                self.pix[dst_idx + 1] =
+                    (sg + (u32::from(self.pix[dst_idx + 1]) * inv + 127) / 255).min(255) as u8;
+                self.pix[dst_idx + 2] =
+                    (sb + (u32::from(self.pix[dst_idx + 2]) * inv + 127) / 255).min(255) as u8;
+                self.pix[dst_idx + 3] =
+                    (sa + (u32::from(self.pix[dst_idx + 3]) * inv + 127) / 255).min(255) as u8;
             }
         }
     }
@@ -833,7 +850,7 @@ impl OverlayLabelRasterizer for FallbackLabelRasterizer {
             return Ok(mask);
         }
         let glyph_w = (font_size / 2).max(4);
-        let glyph_h = font_size.clamp(5, h);
+        let glyph_h = font_size.clamp(h.min(5), h);
         let step = glyph_w + 1;
         let total_w = (chars.len() * step).saturating_sub(1).min(w);
         let start_x = if centered {
@@ -911,6 +928,9 @@ pub fn overlay_name_contour(
     origin_y: i32,
     scale: f64,
 ) -> Vec<OverlayContourColumn> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Vec::new();
+    }
     let width = overlay_ink_width(mask);
     let mut tops = vec![-1i32; width];
     let mut bottoms = vec![-1i32; width];
@@ -975,7 +995,8 @@ impl OverlayRenderer {
         height: usize,
         label: &dyn OverlayLabelRasterizer,
     ) -> Result<Self, String> {
-        if width < 1 || height < 1 || s.scale < 1 {
+        validate_overlay_surface_size(width, height)?;
+        if s.scale < 1 {
             return Err(format!(
                 "invalid overlay dimensions {width}x{height} at scale {}",
                 s.scale

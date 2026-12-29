@@ -15,6 +15,7 @@
 //! - `client/single_instance_windows.go`
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 #[cfg(target_os = "windows")]
@@ -155,18 +156,35 @@ where
     true
 }
 
+fn is_valid_command_executable(exe: &str) -> bool {
+    !exe.is_empty() && !exe.chars().any(|c| c.is_control() || c == '"')
+}
+
 /// Formats the per-user HKCU Run autostart command line.
+/// Returns `""` if `exe` is empty or contains quotes/control characters.
 pub fn autostart_command(exe: &str) -> String {
+    if !is_valid_command_executable(exe) {
+        return String::new();
+    }
     format!("\"{exe}\" {MINIMIZED_ARGUMENT}")
 }
 
 /// Formats the per-user `noxa://` protocol open command line.
+/// Returns `""` if `exe` is empty or contains quotes/control characters.
 pub fn protocol_command(exe: &str) -> String {
+    if !is_valid_command_executable(exe) {
+        return String::new();
+    }
     format!("\"{exe}\" \"%1\"")
 }
 
 /// Registry entries required to register the `noxa://` URL protocol under HKCU.
+/// Returns an empty list if `exe` fails validation.
 pub fn protocol_registry_entries(exe: &str) -> Vec<(String, String, String)> {
+    let cmd = protocol_command(exe);
+    if cmd.is_empty() {
+        return Vec::new();
+    }
     vec![
         (
             PROTOCOL_KEY.to_string(),
@@ -178,11 +196,7 @@ pub fn protocol_registry_entries(exe: &str) -> Vec<(String, String, String)> {
             "URL Protocol".to_string(),
             String::new(),
         ),
-        (
-            PROTOCOL_COMMAND_KEY.to_string(),
-            String::new(),
-            protocol_command(exe),
-        ),
+        (PROTOCOL_COMMAND_KEY.to_string(), String::new(), cmd),
     ]
 }
 
@@ -377,11 +391,19 @@ where
                     });
                 })
             };
-            let signal_ready_defer = Arc::clone(&signal_ready);
+            // Drop local sender holder before spawning/waiting so a panicking
+            // tray worker disconnects `ready_rx` instead of deadlocking startup.
+            drop(ready_tx_shared);
+            struct UnwindSignalGuard(Arc<dyn Fn() + Send + Sync>);
+            impl Drop for UnwindSignalGuard {
+                fn drop(&mut self) {
+                    (self.0)();
+                }
+            }
             let done_tx = done_tx.clone();
             std::thread::spawn(move || {
+                let _guard = UnwindSignalGuard(Arc::clone(&signal_ready));
                 tray_fn(signal_ready);
-                signal_ready_defer();
                 let _ = done_tx.send(());
             });
             let _ = ready_rx.recv();
@@ -449,10 +471,10 @@ impl CpuSampler {
     /// Returns aggregate CPU percentage (`0.0..=100.0`) since the previous
     /// sample, or `-1.0` on the first sample or when unavailable.
     pub fn sample_percent(&self) -> f64 {
+        let mut guard = self.prev.lock().unwrap_or_else(|e| e.into_inner());
         let Some(cur) = self.backend.system_times() else {
             return -1.0;
         };
-        let mut guard = self.prev.lock().unwrap_or_else(|e| e.into_inner());
         let Some(prev) = *guard else {
             *guard = Some(cur);
             return -1.0;
@@ -583,23 +605,44 @@ impl DisplayCapturePowerBackend for UnsupportedDisplayCapturePower {
 
 type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 type BoostHookFn = Arc<dyn Fn(bool) + Send + Sync>;
+pub type PowerCancelFn = Box<dyn FnOnce() + Send>;
+pub type PowerScheduleFn =
+    Arc<dyn Fn(Duration, Box<dyn FnOnce() + Send>) -> PowerCancelFn + Send + Sync>;
 
 struct DisplayCapturePowerInner {
     leases: HashMap<String, Instant>,
     handle: usize,
     closed: bool,
+    timer_epoch: u64,
+    cancel_timer: Option<PowerCancelFn>,
     power_epoch: u64,
     power_seen: bool,
     lease_seq: u64,
 }
 
-/// Lease-counted display/system keep-awake manager with power-transition
-/// invalidation, bounded lease count (16), and priority-boost linkage.
-pub struct DisplayCapturePower {
+struct DisplayCapturePowerCore {
     backend: Arc<dyn DisplayCapturePowerBackend>,
     now: ClockFn,
     boost: Option<BoostHookFn>,
+    schedule: Option<PowerScheduleFn>,
     inner: Mutex<DisplayCapturePowerInner>,
+}
+
+/// Lease-counted display/system keep-awake manager with power-transition
+/// invalidation, bounded lease count (16), deadline scheduling, and
+/// priority-boost linkage.
+pub struct DisplayCapturePower {
+    core: Arc<DisplayCapturePowerCore>,
+}
+
+impl Drop for DisplayCapturePower {
+    fn drop(&mut self) {
+        let mut guard = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.timer_epoch = guard.timer_epoch.wrapping_add(1);
+        if let Some(cancel) = guard.cancel_timer.take() {
+            cancel();
+        }
+    }
 }
 
 impl DisplayCapturePower {
@@ -612,17 +655,31 @@ impl DisplayCapturePower {
         now: ClockFn,
         boost: Option<BoostHookFn>,
     ) -> Self {
+        Self::with_scheduler(backend, now, boost, None)
+    }
+
+    pub fn with_scheduler(
+        backend: Arc<dyn DisplayCapturePowerBackend>,
+        now: ClockFn,
+        boost: Option<BoostHookFn>,
+        schedule: Option<PowerScheduleFn>,
+    ) -> Self {
         Self {
-            backend,
-            now,
-            boost,
-            inner: Mutex::new(DisplayCapturePowerInner {
-                leases: HashMap::new(),
-                handle: 0,
-                closed: false,
-                power_epoch: 0,
-                power_seen: false,
-                lease_seq: 0,
+            core: Arc::new(DisplayCapturePowerCore {
+                backend,
+                now,
+                boost,
+                schedule,
+                inner: Mutex::new(DisplayCapturePowerInner {
+                    leases: HashMap::new(),
+                    handle: 0,
+                    closed: false,
+                    timer_epoch: 0,
+                    cancel_timer: None,
+                    power_epoch: 0,
+                    power_seen: false,
+                    lease_seq: 0,
+                }),
             }),
         }
     }
@@ -633,15 +690,122 @@ impl DisplayCapturePower {
 
     /// Acquires a new keep-awake lease for an active display capture.
     pub fn acquire(&self) -> Result<String, String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             return Err("display capture power manager is closed".to_string());
         }
-        let result = self.acquire_locked(&mut guard);
-        self.notify_boost(&guard);
+        let result = self.core.acquire_locked(&mut guard);
+        self.core.arm_locked(&mut guard);
         result
     }
 
+    /// Renews an active lease; expired or missing leases return an error.
+    pub fn refresh(&self, id: &str) -> Result<(), String> {
+        let mut guard = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err("display capture power manager is closed".to_string());
+        }
+        let now = (self.core.now)();
+        let mut errs = Vec::new();
+        if let Err(e) = self.core.expire_locked(&mut guard, now) {
+            errs.push(Some(e));
+        }
+        if !guard.leases.is_empty()
+            && let Err(e) = self.core.synchronize_power_locked(&mut guard)
+        {
+            errs.push(Some(e));
+        }
+        if !guard.leases.contains_key(id) {
+            self.core.arm_locked(&mut guard);
+            errs.insert(
+                0,
+                Some("display capture lease is missing or expired".to_string()),
+            );
+            return Err(join_errors(errs));
+        }
+        guard
+            .leases
+            .insert(id.to_string(), now + DISPLAY_CAPTURE_LEASE_TTL);
+        self.core.arm_locked(&mut guard);
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(join_errors(errs))
+        }
+    }
+
+    /// Releases a single lease idempotently and clears the OS power request
+    /// when the last lease ends.
+    pub fn release(&self, id: &str) -> Result<(), String> {
+        let mut guard = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Ok(());
+        }
+        guard.leases.remove(id);
+        let now = (self.core.now)();
+        let res = self.core.expire_locked(&mut guard, now);
+        self.core.arm_locked(&mut guard);
+        res
+    }
+
+    /// Explicitly sweeps expired leases (useful for deterministic clocks/tests).
+    pub fn sweep_expired(&self) -> Result<(), String> {
+        let mut guard = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Ok(());
+        }
+        let now = (self.core.now)();
+        let res = self.core.expire_locked(&mut guard, now);
+        self.core.arm_locked(&mut guard);
+        res
+    }
+
+    /// Returns the earliest expiration instant among currently tracked leases.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        let guard = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return None;
+        }
+        guard.leases.values().copied().min()
+    }
+
+    /// Returns the number of currently tracked leases.
+    pub fn active_lease_count(&self) -> usize {
+        self.core
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .leases
+            .len()
+    }
+
+    /// Closes all active leases, releases the OS power request, and shuts down
+    /// the backend.
+    pub fn shutdown(&self) -> Result<(), String> {
+        let mut guard = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Ok(());
+        }
+        guard.closed = true;
+        guard.timer_epoch = guard.timer_epoch.wrapping_add(1);
+        if let Some(cancel) = guard.cancel_timer.take() {
+            cancel();
+        }
+        guard.leases.clear();
+        if let Some(boost) = &self.core.boost {
+            boost(false);
+        }
+        let close_err = self.core.close_handle_locked(&mut guard).err();
+        let shut_err = self.core.backend.shutdown().err();
+        if close_err.is_none() && shut_err.is_none() {
+            Ok(())
+        } else {
+            Err(join_errors(vec![close_err, shut_err]))
+        }
+    }
+}
+
+impl DisplayCapturePowerCore {
     fn acquire_locked(&self, guard: &mut DisplayCapturePowerInner) -> Result<String, String> {
         let now = (self.now)();
         self.expire_locked(guard, now)?;
@@ -680,101 +844,46 @@ impl DisplayCapturePower {
         Ok(id)
     }
 
-    /// Renews an active lease; expired or missing leases return an error.
-    pub fn refresh(&self, id: &str) -> Result<(), String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return Err("display capture power manager is closed".to_string());
-        }
-        let now = (self.now)();
-        let mut errs = Vec::new();
-        if let Err(e) = self.expire_locked(&mut guard, now) {
-            errs.push(Some(e));
-        }
-        if !guard.leases.is_empty()
-            && let Err(e) = self.synchronize_power_locked(&mut guard)
-        {
-            errs.push(Some(e));
-        }
-        if !guard.leases.contains_key(id) {
-            self.notify_boost(&guard);
-            errs.insert(
-                0,
-                Some("display capture lease is missing or expired".to_string()),
-            );
-            return Err(join_errors(errs));
-        }
-        guard
-            .leases
-            .insert(id.to_string(), now + DISPLAY_CAPTURE_LEASE_TTL);
-        self.notify_boost(&guard);
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            Err(join_errors(errs))
-        }
-    }
-
-    /// Releases a single lease idempotently and clears the OS power request
-    /// when the last lease ends.
-    pub fn release(&self, id: &str) -> Result<(), String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return Ok(());
-        }
-        guard.leases.remove(id);
-        let now = (self.now)();
-        let res = self.expire_locked(&mut guard, now);
-        self.notify_boost(&guard);
-        res
-    }
-
-    /// Explicitly sweeps expired leases (useful for deterministic clocks/tests).
-    pub fn sweep_expired(&self) -> Result<(), String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return Ok(());
-        }
-        let now = (self.now)();
-        let res = self.expire_locked(&mut guard, now);
-        self.notify_boost(&guard);
-        res
-    }
-
-    /// Returns the number of currently tracked leases.
-    pub fn active_lease_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .leases
-            .len()
-    }
-
-    /// Closes all active leases, releases the OS power request, and shuts down
-    /// the backend.
-    pub fn shutdown(&self) -> Result<(), String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return Ok(());
-        }
-        guard.closed = true;
-        guard.leases.clear();
-        if let Some(boost) = &self.boost {
-            boost(false);
-        }
-        let close_err = self.close_handle_locked(&mut guard).err();
-        let shut_err = self.backend.shutdown().err();
-        if close_err.is_none() && shut_err.is_none() {
-            Ok(())
-        } else {
-            Err(join_errors(vec![close_err, shut_err]))
-        }
-    }
-
-    fn notify_boost(&self, guard: &DisplayCapturePowerInner) {
+    fn arm_locked(self: &Arc<Self>, guard: &mut DisplayCapturePowerInner) {
         if let Some(boost) = &self.boost {
             boost(!guard.closed && !guard.leases.is_empty());
         }
+        guard.timer_epoch = guard.timer_epoch.wrapping_add(1);
+        let epoch = guard.timer_epoch;
+        if let Some(cancel) = guard.cancel_timer.take() {
+            cancel();
+        }
+        if guard.closed || guard.leases.is_empty() {
+            return;
+        }
+        let Some(schedule) = &self.schedule else {
+            return;
+        };
+        let Some(earliest) = guard.leases.values().copied().min() else {
+            return;
+        };
+        let delay = earliest.saturating_duration_since((self.now)());
+        let weak = Arc::downgrade(self);
+        guard.cancel_timer = Some(schedule(
+            delay,
+            Box::new(move || {
+                if let Some(core) = weak.upgrade() {
+                    core.on_timer(epoch);
+                }
+            }),
+        ));
+    }
+
+    fn on_timer(self: &Arc<Self>, epoch: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || guard.timer_epoch != epoch {
+            return;
+        }
+        let now = (self.now)();
+        if let Err(err) = self.expire_locked(&mut guard, now) {
+            warn!(error = %err, "display capture power cleanup");
+        }
+        self.arm_locked(&mut guard);
     }
 
     fn close_handle_locked(&self, guard: &mut DisplayCapturePowerInner) -> Result<(), String> {
@@ -821,7 +930,7 @@ impl DisplayCapturePower {
             }
         };
         let mut close_err = None;
-        if guard.power_seen && epoch != guard.power_epoch {
+        if blocked || (guard.power_seen && epoch != guard.power_epoch) {
             guard.leases.clear();
             close_err = self.close_handle_locked(guard).err();
         }
@@ -1072,6 +1181,7 @@ pub enum MotwPathError {
     Empty,
     ContainsNul,
     RelativeTraversal,
+    DriveRelative,
     ContainsStreamColon,
     MissingFileName,
 }
@@ -1082,6 +1192,7 @@ impl fmt::Display for MotwPathError {
             Self::Empty => "MOTW target path is empty",
             Self::ContainsNul => "MOTW target path contains NUL byte",
             Self::RelativeTraversal => "MOTW target path must not contain parent traversal",
+            Self::DriveRelative => "MOTW target path must not be drive-relative",
             Self::ContainsStreamColon => "MOTW target path must not already specify an ADS colon",
             Self::MissingFileName => "MOTW target path must name a file",
         })
@@ -1091,40 +1202,66 @@ impl fmt::Display for MotwPathError {
 impl std::error::Error for MotwPathError {}
 
 /// Validates `path` strictly before constructing an NTFS `:Zone.Identifier`
-/// alternate data stream path. Rejects empty paths, NUL bytes, parent `..`
-/// traversal, directory-only paths, and embedded `:` outside a Windows drive
-/// prefix (`C:\...`).
-pub fn validate_motw_target_path(path: &Path) -> Result<String, MotwPathError> {
-    let raw = path.to_string_lossy();
-    if raw.is_empty() {
+/// alternate data stream path. Preserves native `OsString`/`PathBuf` bytes
+/// losslessly, accepts standard (`C:\...`) and verbatim (`\\?\C:\...`) Windows
+/// drive prefixes, rejects drive-relative paths (`C:foo`), NUL bytes, parent
+/// `..` segments (including backslash-delimited on non-Windows), directory-only
+/// paths, and embedded ADS colons.
+pub fn validate_motw_target_path(path: &Path) -> Result<PathBuf, MotwPathError> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
         return Err(MotwPathError::Empty);
     }
-    if raw.contains('\0') {
+    if bytes.contains(&0) {
         return Err(MotwPathError::ContainsNul);
     }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if path.components().any(|c| matches!(c, Component::ParentDir))
+        || bytes
+            .split(|&b| b == b'/' || b == b'\\')
+            .any(|seg| seg == b"..")
+    {
         return Err(MotwPathError::RelativeTraversal);
     }
-    if path.file_name().is_none() || raw.ends_with('/') || raw.ends_with('\\') {
+    if bytes.ends_with(b"/") || bytes.ends_with(b"\\") || path.file_name().is_none() {
         return Err(MotwPathError::MissingFileName);
     }
-    // Allow a single drive-letter colon at byte index 1 (e.g. `C:\dir\file`),
-    // disallow any other colon so callers cannot redirect to another NTFS stream.
-    let bytes = raw.as_bytes();
-    let check_from = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    let last_seg = bytes
+        .rsplit(|&b| b == b'/' || b == b'\\')
+        .next()
+        .unwrap_or(&[]);
+    if last_seg.is_empty() || last_seg == b"." || last_seg == b".." {
+        return Err(MotwPathError::MissingFileName);
+    }
+
+    let check_from = if bytes.starts_with(br"\\?\") {
+        if bytes.len() >= 6 && bytes[4].is_ascii_alphabetic() && bytes[5] == b':' {
+            if bytes.len() == 6 || bytes[6] != b'\\' {
+                return Err(MotwPathError::DriveRelative);
+            }
+            6
+        } else {
+            0
+        }
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() == 2 || (bytes[2] != b'\\' && bytes[2] != b'/') {
+            return Err(MotwPathError::DriveRelative);
+        }
         2
     } else {
         0
     };
-    if raw[check_from..].contains(':') {
+
+    if bytes[check_from..].contains(&b':') {
         return Err(MotwPathError::ContainsStreamColon);
     }
-    Ok(format!("{raw}:Zone.Identifier"))
+    let mut ads = OsString::from(path.as_os_str());
+    ads.push(":Zone.Identifier");
+    Ok(PathBuf::from(ads))
 }
 
 /// Platform backend for applying Mark-of-the-Web to downloaded files.
 pub trait MotwBackend: Send + Sync {
-    fn write_zone_identifier(&self, ads_path: &str, content: &str) -> std::io::Result<()>;
+    fn write_zone_identifier(&self, ads_path: &Path, content: &str) -> std::io::Result<()>;
 }
 
 /// Default OS MOTW writer (writes `<path>:Zone.Identifier` on Windows NTFS,
@@ -1133,7 +1270,7 @@ pub trait MotwBackend: Send + Sync {
 pub struct OsMotwBackend;
 
 impl MotwBackend for OsMotwBackend {
-    fn write_zone_identifier(&self, ads_path: &str, content: &str) -> std::io::Result<()> {
+    fn write_zone_identifier(&self, ads_path: &Path, content: &str) -> std::io::Result<()> {
         #[cfg(target_os = "windows")]
         {
             let mut file = OpenOptions::new()
@@ -1176,11 +1313,26 @@ pub trait OpenFolderBackend: Send + Sync {
     fn open_folder(&self, path: &Path) -> Result<(), String>;
 }
 
-/// Validates that `path` exists and is a directory (matching
+/// Validates that `path` is a safe absolute directory path (rejecting empty,
+/// relative, control/NUL, and CLI switch-like prefixes such as `-`, `,`, or
+/// Windows `/` switches) and exists as a directory (matching
 /// `open_folder_windows.go`'s `"download folder is no longer a directory"`).
 pub fn validate_local_folder(path: &Path) -> Result<(), String> {
-    if path.as_os_str().is_empty() {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
         return Err("download folder is empty".to_string());
+    }
+    if bytes.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err("download folder contains invalid characters".to_string());
+    }
+    if bytes[0] == b'-' || bytes[0] == b',' {
+        return Err("download folder must not start with a CLI switch character".to_string());
+    }
+    if cfg!(target_os = "windows") && bytes[0] == b'/' {
+        return Err("download folder must not start with a Windows switch character".to_string());
+    }
+    if !path.is_absolute() {
+        return Err("download folder must be an absolute path".to_string());
     }
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_dir() {
@@ -1189,31 +1341,64 @@ pub fn validate_local_folder(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Safe OS folder opener using fixed executables with a single argument and no
-/// command shell (`xdg-open` on Linux, `open` on macOS, `explorer` on Windows).
+/// Resolves the Windows Explorer binary under `%SystemRoot%\explorer.exe`
+/// (never bare `"explorer"` on `PATH`).
+pub fn resolve_windows_explorer_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("explorer.exe")
+}
+
+/// Safe OS folder opener using fixed executables with canonicalized absolute
+/// paths and no command shell (`xdg-open` on Linux, `open --` on macOS,
+/// `%SystemRoot%\explorer.exe` on Windows).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemOpenFolderBackend;
 
 impl OpenFolderBackend for SystemOpenFolderBackend {
     fn open_folder(&self, path: &Path) -> Result<(), String> {
         validate_local_folder(path)?;
-        let program = if cfg!(target_os = "windows") {
-            "explorer"
+        let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let mut cmd = if cfg!(target_os = "windows") {
+            let target = strip_windows_verbatim_drive(&canonical);
+            validate_local_folder(&target)?;
+            let mut c = Command::new(resolve_windows_explorer_path());
+            c.arg(&target);
+            c
         } else if cfg!(target_os = "macos") {
-            "open"
+            validate_local_folder(&canonical)?;
+            let mut c = Command::new("/usr/bin/open");
+            c.arg("--").arg(&canonical);
+            c
         } else {
-            "xdg-open"
+            validate_local_folder(&canonical)?;
+            let mut c = Command::new("xdg-open");
+            c.arg(&canonical);
+            c
         };
-        let mut child = Command::new(program)
-            .arg(path)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         // Reap the spawned viewer asynchronously to avoid zombies.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
         Ok(())
     }
+}
+
+fn strip_windows_verbatim_drive(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.len() >= 7
+        && bytes.starts_with(br"\\?\")
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && bytes[6] == b'\\'
+        && let Ok(s) = std::str::from_utf8(&bytes[4..])
+    {
+        return PathBuf::from(s);
+    }
+    path.to_path_buf()
 }
 
 /// Convenience snapshot of per-process Windows registry values for tests.

@@ -277,13 +277,13 @@ fn system_cpu_opacity_window_select_motw_and_open_folder() {
     );
 
     // MOTW path validation & writer.
-    struct MockMotw(Mutex<Vec<(String, String)>>);
+    struct MockMotw(Mutex<Vec<(PathBuf, String)>>);
     impl MotwBackend for MockMotw {
-        fn write_zone_identifier(&self, ads_path: &str, content: &str) -> std::io::Result<()> {
+        fn write_zone_identifier(&self, ads_path: &Path, content: &str) -> std::io::Result<()> {
             self.0
                 .lock()
                 .unwrap()
-                .push((ads_path.to_string(), content.to_string()));
+                .push((ads_path.to_path_buf(), content.to_string()));
             Ok(())
         }
     }
@@ -293,9 +293,13 @@ fn system_cpu_opacity_window_select_motw_and_open_folder() {
     assert_eq!(
         *motw.0.lock().unwrap(),
         vec![(
-            r"C:\Users\alice\Downloads\file.zip:Zone.Identifier".to_string(),
+            PathBuf::from(r"C:\Users\alice\Downloads\file.zip:Zone.Identifier"),
             ZONE_IDENTIFIER.to_string()
         )]
+    );
+    assert_eq!(
+        validate_motw_target_path(Path::new(r"\\?\C:\Downloads\file.exe")),
+        Ok(PathBuf::from(r"\\?\C:\Downloads\file.exe:Zone.Identifier"))
     );
     assert_eq!(
         validate_motw_target_path(Path::new("")),
@@ -310,7 +314,23 @@ fn system_cpu_opacity_window_select_motw_and_open_folder() {
         Err(MotwPathError::RelativeTraversal)
     );
     assert_eq!(
+        validate_motw_target_path(Path::new(r"C:\dir\..\escape.exe")),
+        Err(MotwPathError::RelativeTraversal)
+    );
+    assert_eq!(
+        validate_motw_target_path(Path::new("C:relative.exe")),
+        Err(MotwPathError::DriveRelative)
+    );
+    assert_eq!(
+        validate_motw_target_path(Path::new(r"\\?\C:relative.exe")),
+        Err(MotwPathError::DriveRelative)
+    );
+    assert_eq!(
         validate_motw_target_path(Path::new(r"C:\dir\file.txt:evil")),
+        Err(MotwPathError::ContainsStreamColon)
+    );
+    assert_eq!(
+        validate_motw_target_path(Path::new(r"\\?\C:\dir\file.txt:evil")),
         Err(MotwPathError::ContainsStreamColon)
     );
     assert_eq!(
@@ -448,9 +468,17 @@ fn system_display_capture_power_and_priority_boost() {
 #[test]
 fn startup_bootstrap_modes_and_window_options() {
     assert!(matches!(
-        detect_startup_mode(&["--update-supervisor"]),
+        detect_startup_mode(&[UPDATE_SUPERVISOR_ARGUMENT]),
         StartupMode::UpdateSupervisor { .. }
     ));
+    assert_eq!(
+        detect_startup_mode(&["--update-supervisor"]),
+        StartupMode::Normal
+    );
+    assert_eq!(
+        detect_startup_mode(&[UPDATE_SUPERVISOR_ARGUMENT, "--extra"]),
+        StartupMode::Normal
+    );
     let dir = temp_dir("startup");
     let plan = prepare_startup(
         StartupRequest {
@@ -1518,4 +1546,823 @@ fn native_share_diagnostics_keyring_sessions_sender_trace_and_call_fanout() {
     assert!(
         native_screen_preview("m:0", &MockCaptureBackend).starts_with("data:image/jpeg;base64,")
     );
+}
+
+// ===========================================================================
+// 6. Targeted Review-Fix Regressions (All Three Pre-Merge Reviews)
+// ===========================================================================
+
+#[test]
+fn review_regression_media_keyring_invariants_and_keystore_isolation() {
+    let mut ring = NativeMediaKeyring::new();
+    let k1 = BASE64_STD.encode([1u8; 32]);
+    let k2 = BASE64_STD.encode([2u8; 32]);
+    let k3 = BASE64_STD.encode([3u8; 32]);
+    let k4 = BASE64_STD.encode([4u8; 32]);
+    let k5 = BASE64_STD.encode([5u8; 32]);
+    let k6 = BASE64_STD.encode([6u8; 32]);
+
+    // Invalid epoch (0, > i64::MAX) and kid >= 16 are rejected.
+    assert!(
+        ring.apply(&NativeKeyOp {
+            op: "key".to_string(),
+            epoch: 0,
+            kid: 0,
+            key: k1.clone(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        ring.apply(&NativeKeyOp {
+            op: "key".to_string(),
+            epoch: (i64::MAX as u64) + 1,
+            kid: 0,
+            key: k1.clone(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        ring.apply(&NativeKeyOp {
+            op: "key".to_string(),
+            epoch: 1,
+            kid: MEDIA_KEYRING_SLOTS,
+            key: k1.clone(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // Install epoch 1, idempotent re-install succeeds, conflicting key fails.
+    ring.apply(&NativeKeyOp {
+        op: "key".to_string(),
+        epoch: 1,
+        kid: 1,
+        key: k1.clone(),
+        ..Default::default()
+    })
+    .expect("install epoch 1");
+    ring.apply(&NativeKeyOp {
+        op: "key".to_string(),
+        epoch: 1,
+        kid: 1,
+        key: k1.clone(),
+        ..Default::default()
+    })
+    .expect("idempotent re-install");
+    assert!(
+        ring.apply(&NativeKeyOp {
+            op: "key".to_string(),
+            epoch: 1,
+            kid: 1,
+            key: k2.clone(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        ring.apply(&NativeKeyOp {
+            op: "key".to_string(),
+            epoch: 1,
+            kid: 2,
+            key: k1.clone(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // Install epoch 3 on kid 3, then reject older epoch 2 trying to take kid 3.
+    ring.apply(&NativeKeyOp {
+        op: "key".to_string(),
+        epoch: 3,
+        kid: 3,
+        key: k3.clone(),
+        ..Default::default()
+    })
+    .expect("install epoch 3");
+    assert!(
+        ring.apply(&NativeKeyOp {
+            op: "key".to_string(),
+            epoch: 2,
+            kid: 3,
+            key: k2.clone(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    // Epoch 2 on free slot 2 succeeds; activate 3, then reject downgrade to 1.
+    ring.apply(&NativeKeyOp {
+        op: "key".to_string(),
+        epoch: 2,
+        kid: 2,
+        key: k2.clone(),
+        ..Default::default()
+    })
+    .expect("install epoch 2");
+    ring.apply(&NativeKeyOp {
+        op: "activate".to_string(),
+        epoch: 3,
+        ..Default::default()
+    })
+    .expect("activate 3");
+    assert!(
+        ring.apply(&NativeKeyOp {
+            op: "activate".to_string(),
+            epoch: 1,
+            ..Default::default()
+        })
+        .is_err()
+    );
+    // Debug must not leak key bytes.
+    assert!(format!("{:?}", ring.active().unwrap()).contains("REDACTED"));
+
+    // Exceeding max_epochs (4) evicts & retires the oldest epoch (1).
+    ring.apply(&NativeKeyOp {
+        op: "key".to_string(),
+        epoch: 4,
+        kid: 4,
+        key: k4,
+        ..Default::default()
+    })
+    .expect("install epoch 4");
+    ring.apply(&NativeKeyOp {
+        op: "key".to_string(),
+        epoch: 5,
+        kid: 5,
+        key: k5,
+        ..Default::default()
+    })
+    .expect("install epoch 5 evicts 1");
+    assert_eq!(ring.epoch_count(), MEDIA_MAX_EPOCHS);
+    assert_eq!(ring.retired_through(), 1);
+    assert!(
+        ring.apply(&NativeKeyOp {
+            op: "key".to_string(),
+            epoch: 1,
+            kid: 6,
+            key: k1.clone(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // Forget retires through newest (5) so epoch 5 cannot return.
+    ring.apply(&NativeKeyOp {
+        op: "forget".to_string(),
+        ..Default::default()
+    })
+    .expect("forget");
+    assert_eq!(ring.epoch_count(), 0);
+    assert!(ring.active().is_none());
+    assert!(
+        ring.apply(&NativeKeyOp {
+            op: "key".to_string(),
+            epoch: 5,
+            kid: 5,
+            key: k6,
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // NativeShareKeyStore must NOT wipe an active call on invalid call UUID or malformed op.
+    let mut ks = NativeShareKeyStore::new();
+    let call1 = "11111111-2222-3333-4444-555555555555";
+    let call2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    ks.apply(&NativeKeyOp {
+        slot: "screen".to_string(),
+        call: call1.to_string(),
+        op: "key".to_string(),
+        epoch: 1,
+        kid: 0,
+        key: k1,
+    })
+    .expect("call1 key");
+    ks.apply(&NativeKeyOp {
+        slot: "screen".to_string(),
+        call: call1.to_string(),
+        op: "activate".to_string(),
+        epoch: 1,
+        ..Default::default()
+    })
+    .expect("call1 activate");
+    assert!(
+        ks.apply(&NativeKeyOp {
+            slot: "screen".to_string(),
+            call: "NOT-A-UUID".to_string(),
+            op: "forget".to_string(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        ks.apply(&NativeKeyOp {
+            slot: "screen".to_string(),
+            call: call2.to_string(),
+            op: "key".to_string(),
+            epoch: 0, // invalid
+            kid: 0,
+            key: "not-base64!".to_string(),
+        })
+        .is_err()
+    );
+    assert!(
+        ks.call_video(call1).unwrap().active().is_some(),
+        "invalid op for another call must not wipe live call keys"
+    );
+}
+
+#[test]
+fn review_regression_studio_base64_overlays_and_clamped_audio_consistency() {
+    let png = sample_png_bytes(4, 4, [255, 128, 0, 255]);
+    let b64 = BASE64_STD.encode(&png);
+    let json = format!(
+        r#"{{"take":"3","layers":[],"transition":{{"kind":"cut","ms":0}},"overlays":["{b64}"]}}"#
+    );
+    let parsed: NativeStudioScene =
+        serde_json::from_str(&json).expect("deserialize base64 overlays from JS");
+    assert_eq!(parsed.scene.take, 3);
+    assert_eq!(parsed.overlays, vec![png.clone()]);
+    let roundtrip = serde_json::to_string(&parsed).expect("serialize base64 overlays");
+    assert!(roundtrip.contains(&b64));
+
+    // Null overlays also deserialize cleanly to empty Vec.
+    let null_scene: NativeStudioScene =
+        serde_json::from_str(r#"{"take":"1","layers":[],"overlays":null}"#).unwrap();
+    assert!(null_scene.overlays.is_empty());
+
+    // 17 valid overlay layers + 18th audio-enabled display layer: clamp_scene drops
+    // the 18th layer so session audio MUST be None (matching clamped video).
+    let mut layers = Vec::new();
+    for _ in 0..MAX_STUDIO_LAYERS {
+        layers.push(Layer {
+            kind: LAYER_OVERLAY.to_string(),
+            overlay: 0,
+            ..Default::default()
+        });
+    }
+    layers.push(Layer {
+        kind: LAYER_DISPLAY.to_string(),
+        source: Source {
+            monitor: 0,
+            ..Default::default()
+        },
+        audio: true,
+        ..Default::default()
+    });
+    let req = NativeShareRequest {
+        id: "studio-clamp".to_string(),
+        source: Source {
+            studio: true,
+            ..Default::default()
+        },
+        studio: Some(NativeStudioScene {
+            scene: Scene {
+                take: 1,
+                layers: layers.clone(),
+                ..Default::default()
+            },
+            overlays: vec![png.clone()],
+        }),
+        ..Default::default()
+    };
+    let (mut session, _) = NativeShareSessionState::from_request(&req).expect("from_request");
+    assert_eq!(session.scene.layers.len(), MAX_STUDIO_LAYERS);
+    assert_eq!(session.audio_mode, AudioMode::None);
+
+    let (applied, audio_changed, _) = session
+        .apply_studio_scene(
+            "studio-clamp",
+            &NativeStudioScene {
+                scene: Scene {
+                    take: 2,
+                    layers,
+                    ..Default::default()
+                },
+                overlays: vec![png],
+            },
+        )
+        .expect("apply_studio_scene");
+    assert!(applied);
+    assert!(!audio_changed);
+    assert_eq!(session.audio_mode, AudioMode::None);
+}
+
+#[test]
+fn review_regression_relay_filter_diagnostics_underflow_and_call_fanout() {
+    // Mixed IceServer.urls must strip stun: and malformed/whitespace turn: URLs.
+    let mixed = vec![IceServer {
+        urls: vec![
+            "stun:stun.example:3478".to_string(),
+            "turn: bad host:3478".to_string(),
+            "turn:".to_string(),
+            "turns:relay.example:5349?transport=tcp".to_string(),
+        ],
+        username: "u".to_string(),
+        credential: "p".to_string(),
+    }];
+    let relays = call_relay_servers(&mixed).expect("filtered relay");
+    assert_eq!(
+        relays[0].urls,
+        vec!["turns:relay.example:5349?transport=tcp".to_string()]
+    );
+
+    // Counter reset in native_diagnostics_row must not underflow panic.
+    let t0 = Instant::now();
+    let prev = NativeSample {
+        at: t0,
+        captured: 100,
+        encoded: 50,
+        sent: 100,
+        keyframes: 1,
+        bytes: 10_000,
+        retransmit_bytes: 0,
+        encode_time: Duration::from_millis(10),
+    };
+    let cur_reset = NativeSample {
+        at: t0 + Duration::from_secs(1),
+        captured: 10, // reset < prev.captured
+        encoded: 60,
+        sent: 5, // reset < prev.sent
+        keyframes: 1,
+        bytes: 20_000,
+        retransmit_bytes: 0,
+        encode_time: Duration::from_millis(20),
+    };
+    let row = native_diagnostics_row(
+        Some(prev),
+        cur_reset,
+        &CaptureStats::default(),
+        &NativeSenderStats::default(),
+        &EncoderInfo::default(),
+        NativeQualityLevel::default(),
+        1,
+    );
+    assert!(row.sample_ms.is_none());
+
+    // native_bitrate_cap must not overflow on i64::MAX limits.
+    assert_eq!(
+        native_bitrate_cap(
+            5_000_000,
+            MediaLimits {
+                video_max_bitrate: i64::MAX,
+                ..Default::default()
+            }
+        ),
+        5_000_000
+    );
+
+    // Call fanout: reconnect resets ICE candidate budgets & rotates link_id;
+    // stale link callbacks are rejected; close() rejects subsequent set_targets.
+    let fanout =
+        NativeCallFanoutState::new("123e4567-e89b-12d3-a456-426614174000", "self").unwrap();
+    fanout.set_targets(&["bob".to_string()]).unwrap();
+    let link1 = fanout.active_link_id("bob").expect("link 1");
+    for i in 0..NATIVE_CALL_MAX_CANDIDATES {
+        fanout
+            .queue_local_candidate_for_link(
+                "bob",
+                link1,
+                &IceCandidate {
+                    candidate: format!("c{i}"),
+                    ..Default::default()
+                },
+            )
+            .expect("fill 64 local candidates");
+    }
+    assert!(
+        fanout
+            .queue_local_candidate_for_link("bob", link1, &IceCandidate::default())
+            .is_err()
+    );
+    assert_eq!(fanout.record_peer_lost_for_link("bob", link1), Some(false));
+    let link2 = fanout.active_link_id("bob").expect("link 2");
+    assert_ne!(link1, link2);
+    // Stale link1 callbacks rejected.
+    assert!(
+        fanout
+            .queue_local_candidate_for_link("bob", link1, &IceCandidate::default())
+            .is_err()
+    );
+    assert!(fanout.record_peer_lost_for_link("bob", link1).is_none());
+    // Fresh link2 has full 64-candidate budget again.
+    fanout
+        .queue_local_candidate_for_link("bob", link2, &IceCandidate::default())
+        .expect("fresh candidate budget after reconnect");
+    // Oversized remote candidates payload rejected.
+    let huge = " ".repeat(NATIVE_CALL_MAX_CANDIDATES_PAYLOAD + 1);
+    assert!(fanout.accept_remote_candidates("bob", &huge).is_err());
+
+    fanout.close();
+    assert!(fanout.is_closed());
+    assert!(fanout.set_targets(&["carol".to_string()]).is_err());
+    assert_eq!(fanout.viewer_count(), 0);
+}
+
+#[test]
+fn review_regression_hotkeys_immediate_press_close_release_and_trim() {
+    // Immediate synchronous key-down fired inside backend.register must not be dropped,
+    // and close() while PTT is held must emit ptt_up.
+    struct ImmediatePressBackend;
+    impl HotkeyBackend for ImmediatePressBackend {
+        fn passive_available(&self) -> bool {
+            true
+        }
+        fn register(
+            &self,
+            action: &str,
+            _spec: &HotkeySpec,
+            on_press: HotkeyPressCallback,
+        ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String> {
+            if action == "ptt" {
+                on_press(true);
+            }
+            Ok(FlagRegistrationHandle::new())
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev_c = Arc::clone(&events);
+    let mgr = HotkeyManager::new(
+        Arc::new(ImmediatePressBackend),
+        Arc::new(move |ev| ev_c.lock().unwrap().push(ev)),
+    );
+    let mut settings = Settings::default();
+    mgr.set_hotkey(&mut settings, "ptt", "  F5  ")
+        .expect("trimmed ptt");
+    assert_eq!(settings.hotkey_ptt, "F5");
+    mgr.close();
+
+    let triggered: Vec<String> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            HotkeyEvent::Triggered(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(triggered, vec!["ptt_down", "ptt_up"]);
+}
+
+#[test]
+fn review_regression_tray_overlay_capture_notifications_and_system() {
+    // 1. Tray: toggle_window before window_ready does not flip visible;
+    //    refresh_window_icon derives Disconnected from initial status.
+    struct RecordingTaskbar(Mutex<Vec<TrayIconKey>>);
+    impl TaskbarBackend for RecordingTaskbar {
+        fn set_taskbar_icon(&self, key: TrayIconKey) -> Result<(), String> {
+            self.0.lock().unwrap().push(key);
+            Ok(())
+        }
+        fn shutdown_taskbar_overlay(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    struct NoopTray;
+    impl TrayBackend for NoopTray {
+        fn set_icon(&self, _k: TrayIconKey, _b: &[u8]) {}
+        fn set_title(&self, _t: &str) {}
+        fn set_tooltip(&self, _t: &str) {}
+        fn update_menu(&self, _m: &TrayMenuState) {}
+        fn show_window(&self) {}
+        fn hide_window(&self) {}
+        fn emit_event(&self, _e: &str, _p: Option<&str>) {}
+    }
+    let taskbar = Arc::new(RecordingTaskbar(Mutex::new(Vec::new())));
+    let ctl = TrayController::new(
+        Arc::new(NoopTray),
+        Arc::clone(&taskbar) as Arc<dyn TaskbarBackend>,
+        true,
+        false,
+    );
+    assert!(!ctl.visible());
+    ctl.toggle_window(); // not ready yet -> visible must remain false
+    assert!(!ctl.visible());
+    ctl.refresh_window_icon();
+    assert_eq!(
+        taskbar.0.lock().unwrap()[0].state,
+        TrayIconState::Disconnected
+    );
+
+    // 2. Gaming overlay: oversized surface rejected, tiny glyph mask (<5px) no panic,
+    //    non-positive/NaN contour scale returns empty, extreme placement no overflow.
+    let snap = GamingOverlaySnapshot {
+        active: true,
+        scale: 100,
+        position: "custom".to_string(),
+        x: 50,
+        y: 50,
+        speakers: vec![GamingOverlaySpeaker {
+            id: "a".to_string(),
+            name: "A".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(
+        OverlayRenderer::new(
+            &snap,
+            OVERLAY_MAX_SURFACE_WIDTH + 1,
+            100,
+            &FallbackLabelRasterizer
+        )
+        .is_err()
+    );
+    let tiny_mask = FallbackLabelRasterizer
+        .rasterize("Hi", 10, 3, 12, false)
+        .expect("tiny height < 5 must not panic");
+    assert_eq!(tiny_mask.height, 3);
+    assert!(overlay_name_contour(&tiny_mask, 0, 0, 0.0).is_empty());
+    assert!(overlay_name_contour(&tiny_mask, 0, 0, f64::NAN).is_empty());
+    let big_mon = GamingOverlayMonitor {
+        work_left: 0,
+        work_top: 0,
+        work_width: i32::MAX,
+        work_height: i32::MAX,
+        ..Default::default()
+    };
+    let (_, _, pw, ph) = gaming_overlay_placement_sized(&snap, &big_mon, 100, 100);
+    assert_eq!((pw, ph), (100, 100));
+
+    // 3. Native capture: split_annex_b leading non-zero rejection & trailing zero trim,
+    //    Source Eq/Hash consistency for -0.0 and NaN, output_size no upscale, take_flight
+    //    preserves flights when ts < oldest, placement guards NaN/0, AudioFramer trims odd PCM.
+    assert!(split_annex_b(&[0xFF, 0, 0, 1, 0x65]).is_empty());
+    assert_eq!(
+        split_annex_b(&[0, 0, 0, 1, 0x65, 0x88, 0, 0]),
+        vec![&[0x65u8, 0x88][..]]
+    );
+    let s_pos_zero = Source {
+        region: Some(Region {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        }),
+        ..Default::default()
+    };
+    let s_neg_zero = Source {
+        region: Some(Region {
+            x: -0.0,
+            y: -0.0,
+            width: 1.0,
+            height: 1.0,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(s_pos_zero, s_neg_zero);
+    let mut source_set = std::collections::HashSet::new();
+    source_set.insert(s_pos_zero);
+    assert!(source_set.contains(&s_neg_zero));
+    let s_nan1 = Source {
+        region: Some(Region {
+            x: f64::NAN,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        }),
+        ..Default::default()
+    };
+    let s_nan2 = Source {
+        region: Some(Region {
+            x: f64::NAN,
+            y: -0.0,
+            width: 1.0,
+            height: 1.0,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(s_nan1, s_nan2);
+    source_set.insert(s_nan1);
+    assert!(source_set.contains(&s_nan2));
+
+    assert_eq!(output_size(1, 100, 1, 100), (0, 0));
+    let t0 = Instant::now();
+    let fl = vec![Flight {
+        at: t0,
+        slot: 0,
+        ts: 10,
+    }];
+    let (rem, got) = take_flight(&fl, 9, true);
+    assert_eq!(rem.len(), 1);
+    assert!(got.is_none());
+    let (rem_no_ts, got_no_ts) = take_flight(&fl, 9, false);
+    assert!(rem_no_ts.is_empty());
+    assert_eq!(got_no_ts, Some(t0));
+
+    let bad_layer = Layer {
+        x: f64::NAN,
+        y: f64::INFINITY,
+        w: 0.5,
+        h: 0.5,
+        crop: Crop {
+            l: 0.5,
+            r: 0.5,
+            t: 0.0,
+            b: 0.0,
+        },
+        ..Default::default()
+    };
+    let (dst, uv) = placement(&bad_layer, 1920, 1080, 1920, 1080);
+    assert!(dst.x.is_finite() && dst.y.is_finite() && uv.w.is_finite());
+
+    let mut framer = AudioFramer::new();
+    framer.push(&[1, 2, 3], t0, false, |_, _| {});
+    assert_eq!(framer.buffered_samples(), 2);
+
+    // 4. Notifications: UTF-16 surrogate pair not split, non-replyable rejects reply,
+    //    plan_wintoast_registration validates fields & uses clsid_normalized,
+    //    register failure clears callback.
+    let title_with_emoji = format!("{}😀", "a".repeat(NOTIFY_TITLE_MAX_UTF16 - 1));
+    let balloon = build_silent_balloon_data(&title_with_emoji, "ok");
+    assert_eq!(balloon.title_utf16.len(), NOTIFY_TITLE_MAX_UTF16 - 1);
+    assert!(String::from_utf16(&balloon.title_utf16).is_ok());
+
+    let plan = plan_wintoast_registration(&WinToastAppData {
+        app_id: "noXa.Desktop".to_string(),
+        display_name: "noXa".to_string(),
+        clsid: "{13143946-1c65-46e6-a846-858a8077f17a}".to_string(),
+        executable: r"C:\Apps\noXa.exe".to_string(),
+        icon_path: String::new(),
+    })
+    .expect("plan");
+    assert!(plan.server_key.contains(NATIVE_TOAST_CLSID));
+    assert!(
+        plan_wintoast_registration(&WinToastAppData {
+            app_id: r"bad\id".to_string(),
+            clsid: NATIVE_TOAST_CLSID.to_string(),
+            executable: r"C:\Apps\noXa.exe".to_string(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        plan_wintoast_registration(&WinToastAppData {
+            app_id: "noXa.Desktop".to_string(),
+            clsid: NATIVE_TOAST_CLSID.to_string(),
+            executable: "C:\\bad\"exe".to_string(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    struct FailRegToast(Mutex<bool>);
+    impl ToastBackend for FailRegToast {
+        fn set_callback(&self, cb: Option<ToastActivationCallback>) {
+            *self.0.lock().unwrap() = cb.is_some();
+        }
+        fn register(&self, _d: &WinToastAppData) -> Result<(), WinToastError> {
+            Err(WinToastError::Platform("boom".to_string()))
+        }
+        fn show(&self, _a: &str, _t: &WinToast) -> Result<(), WinToastError> {
+            Ok(())
+        }
+        fn remove(&self, _a: &str, _g: &str, _t: &str) -> Result<(), WinToastError> {
+            Ok(())
+        }
+        fn clear(&self, _a: &str) -> Result<(), WinToastError> {
+            Ok(())
+        }
+    }
+    let fail_toast_backend = Arc::new(FailRegToast(Mutex::new(false)));
+    let fail_mgr = NativeToastManager::new(
+        Arc::clone(&fail_toast_backend) as Arc<dyn ToastBackend>,
+        Arc::new(|_| {}),
+        Arc::new(|| {}),
+    );
+    assert!(!fail_mgr.init(r"C:\Apps\noXa.exe", ""));
+    assert!(
+        !*fail_toast_backend.0.lock().unwrap(),
+        "callback must be cleared when register fails"
+    );
+
+    struct OkToast;
+    impl ToastBackend for OkToast {
+        fn set_callback(&self, _cb: Option<ToastActivationCallback>) {}
+        fn register(&self, _d: &WinToastAppData) -> Result<(), WinToastError> {
+            Ok(())
+        }
+        fn show(&self, _a: &str, _t: &WinToast) -> Result<(), WinToastError> {
+            Ok(())
+        }
+        fn remove(&self, _a: &str, _g: &str, _t: &str) -> Result<(), WinToastError> {
+            Ok(())
+        }
+        fn clear(&self, _a: &str) -> Result<(), WinToastError> {
+            Ok(())
+        }
+    }
+    let emitted_toasts = Arc::new(Mutex::new(Vec::new()));
+    let et = Arc::clone(&emitted_toasts);
+    let ok_mgr = NativeToastManager::new(
+        Arc::new(OkToast),
+        Arc::new(move |act| et.lock().unwrap().push(act)),
+        Arc::new(|| {}),
+    );
+    assert!(ok_mgr.init(r"C:\Apps\noXa.exe", ""));
+    let non_reply_tok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    ok_mgr
+        .show(
+            &NativeToastRequest {
+                token: non_reply_tok.clone(),
+                conversation: "dm:bob".to_string(),
+                title: "Bob".to_string(),
+                replyable: false,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    ok_mgr.handle_activation(
+        &format!("{NATIVE_TOAST_PREFIX}reply:{non_reply_tok}"),
+        &[WinToastUserData {
+            key: NATIVE_TOAST_INPUT_ID.to_string(),
+            value: "forged".to_string(),
+        }],
+        t0 + Duration::from_secs(1),
+    );
+    assert!(emitted_toasts.lock().unwrap().is_empty());
+
+    // 5. System: run_windows_desktop unblocks if tray_fn panics; folder/command hardening;
+    //    DisplayCapturePower clears handle when blocked even without epoch change & runs scheduler.
+    run_windows_desktop(
+        |start_tray| start_tray(),
+        |_ready| panic!("simulated tray worker panic"),
+        || {},
+    );
+    assert!(validate_local_folder(Path::new("-rf")).is_err());
+    assert!(validate_local_folder(Path::new(",select")).is_err());
+    assert!(validate_local_folder(Path::new("relative/path")).is_err());
+    assert!(autostart_command("C:\\bad\"quote.exe").is_empty());
+    assert!(protocol_command("C:\\bad\nnewline.exe").is_empty());
+    assert!(protocol_registry_entries("C:\\bad\"quote.exe").is_empty());
+    assert!(
+        resolve_windows_explorer_path()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("explorer.exe")
+    );
+
+    struct BlockedSameEpochBackend {
+        blocked: AtomicBool,
+        closed: AtomicUsize,
+    }
+    impl DisplayCapturePowerBackend for BlockedSameEpochBackend {
+        fn create(&self) -> Result<usize, String> {
+            Ok(1)
+        }
+        fn set(&self, _h: usize, _k: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn clear(&self, _h: usize, _k: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&self, _h: usize) -> Result<(), String> {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn state(&self) -> Result<(u64, bool), String> {
+            Ok((0, self.blocked.load(Ordering::SeqCst)))
+        }
+        fn shutdown(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let p_backend = Arc::new(BlockedSameEpochBackend {
+        blocked: AtomicBool::new(false),
+        closed: AtomicUsize::new(0),
+    });
+    type ScheduledCb = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+    let scheduled_cb: ScheduledCb = Arc::new(Mutex::new(None));
+    let sc_c = Arc::clone(&scheduled_cb);
+    let now_clk = Arc::new(Mutex::new(t0));
+    let nc = Arc::clone(&now_clk);
+    let power = DisplayCapturePower::with_scheduler(
+        Arc::clone(&p_backend) as Arc<dyn DisplayCapturePowerBackend>,
+        Arc::new(move || *nc.lock().unwrap()),
+        None,
+        Some(Arc::new(move |_delay, cb| {
+            *sc_c.lock().unwrap() = Some(cb);
+            Box::new(|| {})
+        })),
+    );
+    let lease = power.acquire().expect("acquire");
+    assert!(power.next_expiry().is_some());
+    // Blocked becomes true WITHOUT epoch changing -> must clear leases and close handle.
+    p_backend.blocked.store(true, Ordering::SeqCst);
+    assert!(power.refresh(&lease).is_err());
+    assert_eq!(power.active_lease_count(), 0);
+    assert_eq!(p_backend.closed.load(Ordering::SeqCst), 1);
+
+    // Unblock, re-acquire, advance clock past TTL, fire scheduled callback.
+    p_backend.blocked.store(false, Ordering::SeqCst);
+    let _lease2 = power.acquire().expect("re-acquire");
+    assert_eq!(power.active_lease_count(), 1);
+    *now_clk.lock().unwrap() += DISPLAY_CAPTURE_LEASE_TTL + Duration::from_secs(1);
+    if let Some(cb) = scheduled_cb.lock().unwrap().take() {
+        cb();
+    }
+    assert_eq!(power.active_lease_count(), 0);
 }

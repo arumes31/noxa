@@ -40,11 +40,25 @@ pub struct SilentBalloonData {
     pub info_utf16: Vec<u16>,
 }
 
+fn encode_utf16_bounded(value: &str, max_units: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(max_units.min(value.len()));
+    let mut buf = [0u16; 2];
+    for ch in value.chars() {
+        let units = ch.encode_utf16(&mut buf);
+        if out.len() + units.len() > max_units {
+            break;
+        }
+        out.extend_from_slice(units);
+    }
+    out
+}
+
 /// Encodes `title` and `text` into bounded UTF-16 buffers (63 / 255 code units)
-/// with `NIF_INFO | NIF_REALTIME` and `NIIF_INFO | NIIF_NOSOUND`.
+/// without splitting surrogate pairs, with `NIF_INFO | NIF_REALTIME` and
+/// `NIIF_INFO | NIIF_NOSOUND`.
 pub fn build_silent_balloon_data(title: &str, text: &str) -> SilentBalloonData {
-    let title_utf16: Vec<u16> = title.encode_utf16().take(NOTIFY_TITLE_MAX_UTF16).collect();
-    let info_utf16: Vec<u16> = text.encode_utf16().take(NOTIFY_INFO_MAX_UTF16).collect();
+    let title_utf16 = encode_utf16_bounded(title, NOTIFY_TITLE_MAX_UTF16);
+    let info_utf16 = encode_utf16_bounded(text, NOTIFY_INFO_MAX_UTF16);
     SilentBalloonData {
         id: NOTIFY_ICON_ID,
         flags: NOTIFY_NIF_INFO | NOTIFY_NIF_REALTIME,
@@ -202,6 +216,21 @@ pub fn plan_wintoast_registration(
     if data.app_id.is_empty() || data.clsid.is_empty() || data.executable.is_empty() {
         return Err(WinToastError::MissingRegistrationFields);
     }
+    if data.app_id.len() > 128
+        || data.app_id.contains("..")
+        || data
+            .app_id
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | '/' | '"' | '\''))
+    {
+        return Err(WinToastError::Platform("invalid AppID".to_string()));
+    }
+    if data.executable.chars().any(|c| c.is_control() || c == '"') {
+        return Err(WinToastError::Platform("invalid Executable".to_string()));
+    }
+    if data.icon_path.chars().any(|c| c.is_control() || c == '"') {
+        return Err(WinToastError::Platform("invalid IconPath".to_string()));
+    }
     let clsid_normalized = parse_windows_guid(&data.clsid)?;
     let display_name = if data.display_name.is_empty() {
         data.app_id.clone()
@@ -211,12 +240,12 @@ pub fn plan_wintoast_registration(
     let app_key = format!(r"Software\Classes\AppUserModelId\{}", data.app_id);
     let mut app_values = vec![
         ("DisplayName".to_string(), display_name),
-        ("CustomActivator".to_string(), data.clsid.clone()),
+        ("CustomActivator".to_string(), clsid_normalized.clone()),
     ];
     if !data.icon_path.is_empty() {
         app_values.push(("IconUri".to_string(), data.icon_path.clone()));
     }
-    let server_key = format!(r"Software\Classes\CLSID\{}\LocalServer32", data.clsid);
+    let server_key = format!(r"Software\Classes\CLSID\{clsid_normalized}\LocalServer32");
     let server_value = format!("\"{}\"", data.executable);
     Ok(WinToastRegistrationPlan {
         app_key,
@@ -486,6 +515,7 @@ pub fn parse_toast_activation(
 #[derive(Debug, Clone)]
 struct NativeToastEntry {
     conversation: String,
+    replyable: bool,
     expires: Instant,
 }
 
@@ -512,6 +542,19 @@ impl NativeToastState {
     /// Remembers `token` for `conversation`, pruning expired entries and
     /// evicting the oldest entry when at [`NATIVE_TOAST_MAX_TOKENS`].
     pub fn issue(&mut self, token: &str, conversation: &str, now: Instant) {
+        self.issue_with_replyable(token, conversation, true, now);
+    }
+
+    /// Remembers `token` for `conversation` with its `replyable` capability,
+    /// pruning expired entries and evicting the oldest entry when at
+    /// [`NATIVE_TOAST_MAX_TOKENS`].
+    pub fn issue_with_replyable(
+        &mut self,
+        token: &str,
+        conversation: &str,
+        replyable: bool,
+        now: Instant,
+    ) {
         self.tokens.retain(|_, entry| now < entry.expires);
         while self.tokens.len() >= NATIVE_TOAST_MAX_TOKENS {
             let oldest = self
@@ -529,6 +572,7 @@ impl NativeToastState {
             token.to_string(),
             NativeToastEntry {
                 conversation: conversation.to_string(),
+                replyable,
                 expires: now + NATIVE_TOAST_TOKEN_TTL,
             },
         );
@@ -536,8 +580,17 @@ impl NativeToastState {
 
     /// Consumes `token` at most once, returning its conversation if live.
     pub fn take(&mut self, token: &str, now: Instant) -> Option<String> {
+        self.take_for_action(token, "open", now)
+    }
+
+    /// Consumes `token` at most once for `action`, rejecting `"reply"` on
+    /// non-replyable toasts.
+    pub fn take_for_action(&mut self, token: &str, action: &str, now: Instant) -> Option<String> {
         let entry = self.tokens.remove(token)?;
         if now >= entry.expires {
+            return None;
+        }
+        if action == "reply" && !entry.replyable {
             return None;
         }
         Some(entry.conversation)
@@ -577,6 +630,9 @@ pub struct NativeToastManager {
     backend: Arc<dyn ToastBackend>,
     emit: Arc<dyn Fn(NativeToastActivation) + Send + Sync>,
     raise: Arc<dyn Fn() + Send + Sync>,
+    /// Serializes `show` and `clear` transactions so replacement and settlement
+    /// never race, while keeping `state` free for activation callbacks.
+    op_lock: Mutex<()>,
     state: Mutex<NativeToastState>,
 }
 
@@ -590,6 +646,7 @@ impl NativeToastManager {
             backend,
             emit,
             raise,
+            op_lock: Mutex::new(()),
             state: Mutex::new(NativeToastState::new()),
         })
     }
@@ -613,6 +670,7 @@ impl NativeToastManager {
                 }
             })));
         if let Err(err) = self.backend.register(&data) {
+            self.backend.set_callback(None);
             if err != WinToastError::Unsupported {
                 warn!(error = %err, "native notifications unavailable");
             }
@@ -635,15 +693,15 @@ impl NativeToastManager {
 
     /// Shows or replaces the conversation's toast (`ShowNativeToast`).
     pub fn show(&self, req: &NativeToastRequest, now: Instant) -> Result<(), String> {
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.available() {
             return Err("native notifications are unavailable".to_string());
         }
         let xml = build_toast_xml(req)?;
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).issue(
-            &req.token,
-            &req.conversation,
-            now,
-        );
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .issue_with_replyable(&req.token, &req.conversation, req.replyable, now);
 
         let toast = WinToast {
             xml,
@@ -666,6 +724,7 @@ impl NativeToastManager {
 
     /// Removes the conversation's toast (or all toasts when `conversation` is empty).
     pub fn clear(&self, conversation: &str) {
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.available() {
             return;
         }
@@ -698,7 +757,7 @@ impl NativeToastManager {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take(&activation.token, now);
+            .take_for_action(&activation.token, &activation.action, now);
         if let Some(conv) = conversation {
             activation.conversation = conv;
             (self.emit)(activation.clone());

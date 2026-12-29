@@ -70,14 +70,13 @@ pub struct StartupPlan {
     pub window: WindowLaunchOptions,
 }
 
+/// Exact CLI flag that enters hidden updater supervisor mode (`client/updater_handoff_windows.go`).
+pub const UPDATE_SUPERVISOR_ARGUMENT: &str = "--noxa-update-supervisor";
+
 /// Detects whether CLI arguments request the hidden updater supervisor mode.
 pub fn detect_startup_mode<S: AsRef<str>>(args: &[S]) -> StartupMode {
     let raw: Vec<String> = args.iter().map(|s| s.as_ref().to_string()).collect();
-    if raw.iter().any(|arg| {
-        arg == "--update-supervisor"
-            || arg == "-update-supervisor"
-            || arg == "--apply-update-supervisor"
-    }) {
+    if raw.len() == 1 && raw[0] == UPDATE_SUPERVISOR_ARGUMENT {
         return StartupMode::UpdateSupervisor { args: raw };
     }
     StartupMode::Normal

@@ -21,12 +21,14 @@ use noxa_netproto::{
     IceCandidate, IceServer, MAX_CONVERSATION_MEMBERS, MediaLimits, VideoSenderDiagnostics,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use subtle::ConstantTimeEq;
 use tracing::info;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::desktop::native_capture::{
     AudioMode, CaptureError, CaptureStats, ERR_CAPTURE_CAMERA_BUSY, EncoderInfo, LAYER_DISPLAY,
     MAX_STUDIO_LAYERS, MonitorTarget, NativeCaptureBackend, OverlayImage, Scene, Source,
-    WindowTarget,
+    WindowTarget, clamp_scene,
 };
 
 // ---------------------------------------------------------------------------
@@ -320,11 +322,46 @@ fn deserialize_u64_str<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error>
     }
 }
 
+mod serde_base64_overlays {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STD;
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(overlays: &[Vec<u8>], s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(overlays.len()))?;
+        for bytes in overlays {
+            seq.serialize_element(&BASE64_STD.encode(bytes))?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
+        let items: Option<Vec<Option<String>>> = Option::deserialize(d)?;
+        let Some(items) = items else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                None => out.push(Vec::new()),
+                Some(b64) => {
+                    let bytes = BASE64_STD
+                        .decode(b64.as_bytes())
+                        .map_err(serde::de::Error::custom)?;
+                    out.push(bytes);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NativeStudioScene {
     #[serde(flatten)]
     pub scene: Scene,
-    #[serde(default)]
+    #[serde(default, with = "serde_base64_overlays")]
     pub overlays: Vec<Vec<u8>>,
 }
 
@@ -446,7 +483,8 @@ pub fn studio_audio(scene: &Scene) -> (AudioMode, u64) {
 pub fn native_bitrate_cap(requested: i64, limits: MediaLimits) -> i64 {
     let mut bitrate = requested.max(500_000);
     if limits.video_max_bitrate > 0 {
-        bitrate = bitrate.min(limits.video_max_bitrate * 85 / 100);
+        let cap = (i128::from(limits.video_max_bitrate) * 85 / 100) as i64;
+        bitrate = bitrate.min(cap);
     }
     bitrate
 }
@@ -662,7 +700,12 @@ pub fn native_diagnostics_row(
         return row;
     }
     let elapsed = cur.at.duration_since(prev.at);
-    if elapsed > NATIVE_DIAGNOSTICS_LIMIT || cur.encoded < prev.encoded || cur.bytes < prev.bytes {
+    if elapsed > NATIVE_DIAGNOSTICS_LIMIT
+        || cur.captured < prev.captured
+        || cur.encoded < prev.encoded
+        || cur.sent < prev.sent
+        || cur.bytes < prev.bytes
+    {
         return row;
     }
     let ms = elapsed.as_secs_f64() * 1000.0;
@@ -699,18 +742,33 @@ pub fn native_diagnostics_row(
 // Mirrored media key ring (`applyNativeKeyOp`, `callKeys`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+pub const MEDIA_KEYRING_SLOTS: u8 = 16;
+pub const MEDIA_MAX_EPOCHS: usize = 4;
+
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct MirroredMediaKey {
     pub epoch: u64,
     pub kid: u8,
     pub material: [u8; 32],
 }
 
-/// Epoch-isolated mirrored media keyring for `"screen"` / `"screenaudio"` slots.
+impl fmt::Debug for MirroredMediaKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MirroredMediaKey")
+            .field("epoch", &self.epoch)
+            .field("kid", &self.kid)
+            .field("material", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Epoch-isolated mirrored media keyring for `"screen"` / `"screenaudio"` slots,
+/// enforcing all Go `framecrypt.Encryptor` invariants.
 #[derive(Debug, Default)]
 pub struct NativeMediaKeyring {
     keys: BTreeMap<u64, MirroredMediaKey>,
     active_epoch: Option<u64>,
+    retired: u64,
 }
 
 impl NativeMediaKeyring {
@@ -718,19 +776,73 @@ impl NativeMediaKeyring {
         Self::default()
     }
 
+    fn retire_one(&mut self, epoch: u64) {
+        if self.keys.remove(&epoch).is_none() {
+            return;
+        }
+        self.retired = self.retired.max(epoch);
+        if self.active_epoch == Some(epoch) {
+            self.active_epoch = None;
+        }
+    }
+
     /// Applies one mirrored [`NativeKeyOp`] (`key`, `activate`, `retire`,
-    /// `retireOne`, `forget`), enforcing 32-byte key material and epoch safety.
+    /// `retireOne`, `forget`), enforcing 32-byte key material, monotonic
+    /// retirement high-water mark, slot collision safety, 4-epoch cap, and
+    /// monotonic activation matching `framecrypt.Encryptor`.
     pub fn apply(&mut self, op: &NativeKeyOp) -> Result<(), String> {
         match op.op.as_str() {
             "key" => {
-                let raw = BASE64_STD
+                if op.kid >= MEDIA_KEYRING_SLOTS || op.epoch == 0 || op.epoch > i64::MAX as u64 {
+                    return Err("invalid media key".to_string());
+                }
+                let mut raw = BASE64_STD
                     .decode(&op.key)
                     .map_err(|_| "invalid media key".to_string())?;
                 if raw.len() != 32 {
+                    raw.zeroize();
                     return Err("invalid media key length".to_string());
                 }
                 let mut material = [0u8; 32];
                 material.copy_from_slice(&raw);
+                raw.zeroize();
+
+                if op.epoch <= self.retired {
+                    material.zeroize();
+                    return Err("retired media epoch".to_string());
+                }
+                if let Some(old) = self.keys.get(&op.epoch) {
+                    let same_material = bool::from(old.material.ct_eq(&material));
+                    material.zeroize();
+                    if !same_material || old.kid != op.kid {
+                        return Err("conflicting media key for epoch".to_string());
+                    }
+                    return Ok(());
+                }
+                if self
+                    .keys
+                    .iter()
+                    .any(|(&other, entry)| entry.kid == op.kid && other > op.epoch)
+                {
+                    material.zeroize();
+                    return Err("a newer media epoch holds this key slot".to_string());
+                }
+                let same_slot: Vec<u64> = self
+                    .keys
+                    .iter()
+                    .filter(|(_, entry)| entry.kid == op.kid)
+                    .map(|(&epoch, _)| epoch)
+                    .collect();
+                for other in same_slot {
+                    self.retire_one(other);
+                }
+                while self.keys.len() >= MEDIA_MAX_EPOCHS {
+                    if let Some(&oldest) = self.keys.keys().next() {
+                        self.retire_one(oldest);
+                    } else {
+                        break;
+                    }
+                }
                 self.keys.insert(
                     op.epoch,
                     MirroredMediaKey {
@@ -743,7 +855,10 @@ impl NativeMediaKeyring {
             }
             "activate" => {
                 if !self.keys.contains_key(&op.epoch) {
-                    return Err("media key epoch not loaded".to_string());
+                    return Err("unknown media epoch".to_string());
+                }
+                if self.active_epoch.is_some_and(|active| op.epoch < active) {
+                    return Err("media epoch is older than the active one".to_string());
                 }
                 self.active_epoch = Some(op.epoch);
                 Ok(())
@@ -753,16 +868,17 @@ impl NativeMediaKeyring {
                 if self.active_epoch.is_some_and(|e| e <= op.epoch) {
                     self.active_epoch = None;
                 }
+                self.retired = self.retired.max(op.epoch);
                 Ok(())
             }
             "retireOne" => {
-                self.keys.remove(&op.epoch);
-                if self.active_epoch == Some(op.epoch) {
-                    self.active_epoch = None;
-                }
+                self.retire_one(op.epoch);
                 Ok(())
             }
             "forget" => {
+                if let Some((&newest, _)) = self.keys.last_key_value() {
+                    self.retired = self.retired.max(newest);
+                }
                 self.keys.clear();
                 self.active_epoch = None;
                 Ok(())
@@ -777,6 +893,10 @@ impl NativeMediaKeyring {
 
     pub fn epoch_count(&self) -> usize {
         self.keys.len()
+    }
+
+    pub fn retired_through(&self) -> u64 {
+        self.retired
     }
 }
 
@@ -801,12 +921,31 @@ impl NativeShareKeyStore {
         if !op.slot.is_empty() && op.slot != "screen" && op.slot != "screenaudio" {
             return Err("unknown media key slot".to_string());
         }
+        if !matches!(
+            op.op.as_str(),
+            "key" | "activate" | "retire" | "retireOne" | "forget"
+        ) {
+            return Err("unknown media key operation".to_string());
+        }
         let is_audio = op.slot == "screenaudio";
         if !op.call.is_empty() {
+            if !validate_call_uuid(&op.call) {
+                return Err("invalid call".to_string());
+            }
             if self.call_id != op.call {
+                // Validate and apply onto fresh keyrings before wiping the
+                // active call so a malformed op cannot zero out live call keys.
+                let mut next_video = NativeMediaKeyring::new();
+                let mut next_audio = NativeMediaKeyring::new();
+                if is_audio {
+                    next_audio.apply(op)?;
+                } else {
+                    next_video.apply(op)?;
+                }
                 self.call_id = op.call.clone();
-                self.call_video = NativeMediaKeyring::new();
-                self.call_audio = NativeMediaKeyring::new();
+                self.call_video = next_video;
+                self.call_audio = next_audio;
+                return Ok(());
             }
             if is_audio {
                 self.call_audio.apply(op)
@@ -864,8 +1003,9 @@ impl NativeShareSessionState {
                 return Err("studio scene missing".to_string());
             };
             let decoded = decode_overlays(&studio.overlays)?;
-            let (mode, window) = studio_audio(&studio.scene);
-            (studio.scene.clone(), decoded, mode, window)
+            let clamped = clamp_scene(&studio.scene, decoded.len());
+            let (mode, window) = studio_audio(&clamped);
+            (clamped, decoded, mode, window)
         } else {
             if req.studio.is_some() {
                 return Err("scene for a non-Studio share".to_string());
@@ -927,12 +1067,13 @@ impl NativeShareSessionState {
             return Err("stale native screen share".to_string());
         }
         let overlays = decode_overlays(&update.overlays)?;
-        if update.scene.take < self.scene.take {
+        let clamped = clamp_scene(&update.scene, overlays.len());
+        if clamped.take < self.scene.take {
             return Ok((false, false, Vec::new()));
         }
-        let (mode, window) = studio_audio(&update.scene);
+        let (mode, window) = studio_audio(&clamped);
         let audio_changed = mode != self.audio_mode || window != self.audio_window;
-        self.scene = update.scene.clone();
+        self.scene = clamped;
         self.audio_mode = mode;
         self.audio_window = window;
         Ok((true, audio_changed, overlays))
@@ -962,6 +1103,7 @@ impl NativeShareSessionState {
 pub const NATIVE_CALL_ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 pub const NATIVE_CALL_MAX_CANDIDATES: usize = 64;
 pub const NATIVE_CALL_CANDIDATE_BATCH: usize = 16;
+pub const NATIVE_CALL_MAX_CANDIDATES_PAYLOAD: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NativeCallShareRequest {
@@ -1008,17 +1150,58 @@ pub fn validate_call_uuid(call_id: &str) -> bool {
     })
 }
 
+fn is_valid_turn_url(raw: &str) -> bool {
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    let rest = if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("turns:") {
+        &raw[6..]
+    } else if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("turn:") {
+        &raw[5..]
+    } else {
+        return false;
+    };
+    let host_port = rest.split('?').next().unwrap_or("");
+    if host_port.is_empty() {
+        return false;
+    }
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((ipv6, tail))
+                if !ipv6.is_empty() && (tail.is_empty() || tail.starts_with(':')) =>
+            {
+                ipv6
+            }
+            _ => return false,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+}
+
 /// Filters ICE servers to relay-only TURN/TURNS entries with credentials
-/// (`callRelayServers` in `native_call_share.go`).
+/// (`callRelayServers` in `native_call_share.go`), stripping any non-TURN or
+/// malformed URLs from mixed `IceServer.urls` lists.
 pub fn call_relay_servers(servers: &[IceServer]) -> Result<Vec<IceServer>, String> {
     let mut out = Vec::new();
     for s in servers {
-        let is_turn = s.urls.iter().any(|u| {
-            let lower = u.to_ascii_lowercase();
-            lower.starts_with("turn:") || lower.starts_with("turns:")
-        });
-        if is_turn && !s.username.is_empty() && !s.credential.is_empty() {
-            out.push(s.clone());
+        if s.username.is_empty() || s.credential.is_empty() {
+            continue;
+        }
+        let turn_urls: Vec<String> = s
+            .urls
+            .iter()
+            .filter(|u| is_valid_turn_url(u))
+            .cloned()
+            .collect();
+        if !turn_urls.is_empty() {
+            let mut filtered = s.clone();
+            filtered.urls = turn_urls;
+            out.push(filtered);
         }
     }
     if out.is_empty() {
@@ -1074,7 +1257,7 @@ impl NativeCallFanoutState {
     }
 
     /// Updates viewer targets, enforcing [`MAX_CONVERSATION_MEMBERS`], non-empty
-    /// IDs, `len <= 128`, and excluding `self_uid`.
+    /// IDs, `len <= 128`, excluding `self_uid`, and rejecting updates once closed.
     pub fn set_targets(&self, targets: &[String]) -> Result<CallTargetDiff, String> {
         if targets.len() > MAX_CONVERSATION_MEMBERS {
             return Err("too many call viewers".to_string());
@@ -1087,6 +1270,9 @@ impl NativeCallFanoutState {
             want.insert(uid.clone());
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err("native call share is closed".to_string());
+        }
         let mut diff = CallTargetDiff::default();
         let existing: Vec<String> = guard.peers.keys().cloned().collect();
         for uid in existing {
@@ -1115,13 +1301,38 @@ impl NativeCallFanoutState {
         Ok(diff)
     }
 
+    /// Returns the active link generation for `uid`, or `None` if closed/missing
+    /// or no active link exists.
+    pub fn active_link_id(&self, uid: &str) -> Option<u64> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return None;
+        }
+        guard
+            .peers
+            .get(uid)
+            .map(|p| p.active_link_id)
+            .filter(|&id| id != 0)
+    }
+
     /// Records a viewer's bandwidth estimate and returns the slowest active
     /// viewer's estimate (driving the shared encoder).
     pub fn record_estimate(&self, uid: &str, bps: i64) -> Option<i64> {
+        let link_id = self.active_link_id(uid)?;
+        self.record_estimate_for_link(uid, link_id, bps)
+    }
+
+    /// Link-fenced variant of [`Self::record_estimate`]; ignores stale links.
+    pub fn record_estimate_for_link(&self, uid: &str, link_id: u64, bps: i64) -> Option<i64> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(peer) = guard.peers.get_mut(uid) {
-            peer.estimate_bps = bps;
+        if guard.closed || link_id == 0 {
+            return None;
         }
+        let peer = guard.peers.get_mut(uid)?;
+        if peer.active_link_id != link_id {
+            return None;
+        }
+        peer.estimate_bps = bps;
         guard
             .peers
             .values()
@@ -1132,10 +1343,29 @@ impl NativeCallFanoutState {
 
     /// Queues one local ICE candidate for `uid`, enforcing the 64-candidate cap.
     pub fn queue_local_candidate(&self, uid: &str, c: &IceCandidate) -> Result<(), String> {
+        let link_id = self
+            .active_link_id(uid)
+            .ok_or_else(|| "unknown call viewer".to_string())?;
+        self.queue_local_candidate_for_link(uid, link_id, c)
+    }
+
+    /// Link-fenced variant of [`Self::queue_local_candidate`].
+    pub fn queue_local_candidate_for_link(
+        &self,
+        uid: &str,
+        link_id: u64,
+        c: &IceCandidate,
+    ) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err("native call share is closed".to_string());
+        }
         let Some(peer) = guard.peers.get_mut(uid) else {
             return Err("unknown call viewer".to_string());
         };
+        if link_id == 0 || peer.active_link_id != link_id {
+            return Err("stale call link".to_string());
+        }
         if peer.local_count >= NATIVE_CALL_MAX_CANDIDATES {
             return Err("too many call candidates".to_string());
         }
@@ -1149,30 +1379,74 @@ impl NativeCallFanoutState {
     }
 
     /// Pops up to [`NATIVE_CALL_CANDIDATE_BATCH`] (16) queued local candidates
-    /// for `uid` as a JSON array string.
+    /// for `uid`.
     pub fn take_local_candidate_batch(&self, uid: &str) -> Vec<CallCandidate> {
+        let Some(link_id) = self.active_link_id(uid) else {
+            return Vec::new();
+        };
+        self.take_local_candidate_batch_for_link(uid, link_id)
+    }
+
+    /// Link-fenced variant of [`Self::take_local_candidate_batch`].
+    pub fn take_local_candidate_batch_for_link(
+        &self,
+        uid: &str,
+        link_id: u64,
+    ) -> Vec<CallCandidate> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || link_id == 0 {
+            return Vec::new();
+        }
         let Some(peer) = guard.peers.get_mut(uid) else {
             return Vec::new();
         };
+        if peer.active_link_id != link_id {
+            return Vec::new();
+        }
         let n = peer.local_candidates.len().min(NATIVE_CALL_CANDIDATE_BATCH);
         peer.local_candidates.drain(..n).collect()
     }
 
     /// Accepts a JSON-encoded remote `"candidates"` batch from `uid`, enforcing
-    /// the 64-candidate cap per connection.
+    /// the 64-candidate cap per connection and payload size bound.
     pub fn accept_remote_candidates(
         &self,
         uid: &str,
         json_payload: &str,
     ) -> Result<Vec<IceCandidate>, String> {
+        let link_id = self
+            .active_link_id(uid)
+            .ok_or_else(|| "unknown call viewer".to_string())?;
+        self.accept_remote_candidates_for_link(uid, link_id, json_payload)
+    }
+
+    /// Link-fenced variant of [`Self::accept_remote_candidates`].
+    pub fn accept_remote_candidates_for_link(
+        &self,
+        uid: &str,
+        link_id: u64,
+        json_payload: &str,
+    ) -> Result<Vec<IceCandidate>, String> {
+        if json_payload.len() > NATIVE_CALL_MAX_CANDIDATES_PAYLOAD {
+            return Err("remote call candidates payload too large".to_string());
+        }
         let list: Vec<CallCandidate> =
             serde_json::from_str(json_payload).map_err(|e| e.to_string())?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err("native call share is closed".to_string());
+        }
         let Some(peer) = guard.peers.get_mut(uid) else {
             return Err("unknown call viewer".to_string());
         };
-        if peer.remote_count + list.len() > NATIVE_CALL_MAX_CANDIDATES {
+        if link_id == 0 || peer.active_link_id != link_id {
+            return Err("stale call link".to_string());
+        }
+        if peer
+            .remote_count
+            .checked_add(list.len())
+            .is_none_or(|total| total > NATIVE_CALL_MAX_CANDIDATES)
+        {
             return Err("too many remote call candidates".to_string());
         }
         peer.remote_count += list.len();
@@ -1189,30 +1463,78 @@ impl NativeCallFanoutState {
         Ok(converted)
     }
 
-    /// Records a reconnect failure for `uid`, returning `true` if consecutive
-    /// failures exceeded [`NATIVE_RECONNECT_LIMIT`] (3).
+    /// Records a reconnect failure for `uid`, resetting its ICE candidate
+    /// queues/counters and issuing a fresh link generation (or clearing
+    /// `active_link_id` once consecutive failures exceed
+    /// [`NATIVE_RECONNECT_LIMIT`] = 3).
     pub fn record_peer_lost(&self, uid: &str) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(peer) = guard.peers.get_mut(uid) else {
+        let Some(link_id) = self.active_link_id(uid) else {
             return false;
         };
+        self.record_peer_lost_for_link(uid, link_id)
+            .unwrap_or(false)
+    }
+
+    /// Link-fenced variant of [`Self::record_peer_lost`]. Returns `None` if
+    /// closed, unknown viewer, or `link_id` does not match the current link;
+    /// otherwise resets candidate state, rotates `active_link_id` for the next
+    /// attempt, and returns `Some(exceeded)`.
+    pub fn record_peer_lost_for_link(&self, uid: &str, link_id: u64) -> Option<bool> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || link_id == 0 {
+            return None;
+        }
+        if guard.peers.get(uid).map(|p| p.active_link_id) != Some(link_id) {
+            return None;
+        }
+        let next_id = guard.next_link_id + 1;
+        let peer = guard.peers.get_mut(uid)?;
         peer.reconnects += 1;
-        peer.reconnects > NATIVE_RECONNECT_LIMIT
+        peer.remote_candidates.clear();
+        peer.remote_count = 0;
+        peer.local_candidates.clear();
+        peer.local_count = 0;
+        peer.estimate_bps = 0;
+        let exceeded = peer.reconnects > NATIVE_RECONNECT_LIMIT;
+        if exceeded {
+            peer.active_link_id = 0;
+        } else {
+            peer.active_link_id = next_id;
+            guard.next_link_id = next_id;
+        }
+        Some(exceeded)
     }
 
     pub fn record_peer_connected(&self, uid: &str) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(peer) = guard.peers.get_mut(uid) {
-            peer.reconnects = 0;
+        if let Some(link_id) = self.active_link_id(uid) {
+            let _ = self.record_peer_connected_for_link(uid, link_id);
         }
     }
 
+    /// Link-fenced variant of [`Self::record_peer_connected`]; returns `false`
+    /// for stale links or when closed.
+    pub fn record_peer_connected_for_link(&self, uid: &str, link_id: u64) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || link_id == 0 {
+            return false;
+        }
+        let Some(peer) = guard.peers.get_mut(uid) else {
+            return false;
+        };
+        if peer.active_link_id != link_id {
+            return false;
+        }
+        peer.reconnects = 0;
+        true
+    }
+
     pub fn viewer_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .peers
-            .len()
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed { 0 } else { guard.peers.len() }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 
     pub fn close(&self) {
