@@ -673,6 +673,8 @@ impl ChannelLifecycleBackend for StateChannelLifecycle {
 struct MemCallStore {
     saved: Mutex<HashMap<String, CallSession>>,
     groups: Mutex<HashMap<String, Conversation>>,
+    fail_after_commit: Mutex<bool>,
+    save_delay: Mutex<Option<Duration>>,
 }
 
 impl MemCallStore {
@@ -680,6 +682,8 @@ impl MemCallStore {
         Arc::new(Self {
             saved: Mutex::new(HashMap::new()),
             groups: Mutex::new(HashMap::new()),
+            fail_after_commit: Mutex::new(false),
+            save_delay: Mutex::new(None),
         })
     }
 }
@@ -687,13 +691,29 @@ impl MemCallStore {
 #[async_trait]
 impl PrivateCallStore for MemCallStore {
     async fn save_private_call(&self, call: &CallSession) -> Result<(), BackendError> {
+        let delay = *self.save_delay.lock().unwrap();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         let mut map = self.saved.lock().unwrap();
-        if let Some(existing) = map.get(&call.id)
-            && call.revision <= existing.revision
-        {
-            return Ok(());
+        if let Some(existing) = map.get(&call.id) {
+            if call.revision == existing.revision && existing != call {
+                return Err(BackendError::Internal(
+                    "private call revision conflict".to_string(),
+                ));
+            }
+            if call.revision <= existing.revision {
+                return Ok(());
+            }
         }
         map.insert(call.id.clone(), call.clone());
+        let mut fail_once = self.fail_after_commit.lock().unwrap();
+        if *fail_once {
+            *fail_once = false;
+            return Err(BackendError::Unavailable(
+                "simulated ack failure after commit".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -4987,7 +5007,7 @@ async fn cr_gh_major6_conversation_remove_ends_group_call_and_rejects_signal() {
             action: "signal".to_string(),
             id: call_id.clone(),
             target: "uid-alice".to_string(),
-            signal: STANDARD.encode(b"encrypted-offer"),
+            signal: STANDARD.encode([0x42u8; 48]),
             ..Default::default()
         },
     )
@@ -5005,6 +5025,17 @@ async fn cr_gh_major6_conversation_remove_ends_group_call_and_rejects_signal() {
         reply.msg_type,
         MSG_ERROR.raw(),
         "removed conversation member must have subsequent group-call signals rejected"
+    );
+    let err: WireError = decode(Some(&reply)).unwrap();
+    assert_eq!(
+        err.code, ERR_CODE_PERMISSION_DENIED,
+        "valid 48-byte signal after removal must fail with ERR_CODE_PERMISSION_DENIED, not malformed"
+    );
+    let live = media_ext.private_calls().live_call(&call_id).await.unwrap();
+    assert_eq!(
+        live.participant("uid-bob").unwrap().state,
+        "left",
+        "Bob's group call participation must transition to left after conversation removal"
     );
 
     h_a.abort();
@@ -5266,5 +5297,425 @@ async fn codex_p1_offer_sender_live_visibility_guard_and_signed_dm_key_private_c
     assert_eq!(wire_offer.sdp, "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n");
 
     h_a.abort();
+    h_b.abort();
+}
+
+#[tokio::test]
+async fn cr_review2_all_findings_recording_loopback_preview_diag_connecting_limits_and_calls() {
+    use noxa_server::{
+        ExtensionDispatcher as _, MediaLimitsCommitter, PersistMediaLimitsFn,
+        WebRtcMediaVoiceBackend, broadcast_channel_updated, is_direct_loopback,
+    };
+    use std::net::{IpAddr, Ipv6Addr};
+
+    // 1. Minor #5: Canonicalize IPv4-mapped IPv6 loopback addresses.
+    let empty_hdrs = HashMap::new();
+    assert!(is_direct_loopback(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        &empty_hdrs
+    ));
+    assert!(is_direct_loopback(
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        &empty_hdrs
+    ));
+    assert!(is_direct_loopback(
+        "::ffff:127.0.0.1".parse().unwrap(),
+        &empty_hdrs
+    ));
+    assert!(!is_direct_loopback(
+        "::ffff:192.0.2.1".parse().unwrap(),
+        &empty_hdrs
+    ));
+
+    // 2. Minor #6 + Minor #1: Generation-bound preview timestamp + WebRtcMediaVoiceBackend diagnostics.
+    let engine = noxa_webrtc::Engine::new_with_network(
+        &[],
+        false,
+        noxa_webrtc::NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("engine");
+    let router = noxa_webrtc::Router::new();
+    let webrtc_voice = noxa_webrtc::Voice::new(Arc::clone(&engine), Arc::clone(&router));
+    let voice_backend = Arc::new(WebRtcMediaVoiceBackend::new(Arc::clone(&webrtc_voice)));
+    router.join_channel(1, "pub-1");
+    router.join_channel(1, "sub-1");
+    let g1 = router.publish_video("pub-1", SLOT_SCREEN, 0, true).unwrap();
+    router.revoke_video("pub-1", SLOT_SCREEN);
+    let g2 = router.publish_video("pub-1", SLOT_SCREEN, 0, true).unwrap();
+    assert_ne!(g1, g2);
+    // Stale g1 timestamp update must NOT pollute g2's publication.
+    router.set_video_preview_timestamp_ms("pub-1", SLOT_SCREEN, g1, 999_999);
+    let pubs = router.video_publications("sub-1");
+    assert_eq!(pubs.len(), 1);
+    assert_eq!(pubs[0].generation, g2);
+    assert_eq!(
+        pubs[0].preview_at, 0,
+        "stale generation must not write preview_at onto newer publication"
+    );
+    router.set_video_preview_timestamp_ms("pub-1", SLOT_SCREEN, g2, 123_456);
+    assert_eq!(router.video_publications("sub-1")[0].preview_at, 123_456);
+
+    // Production diagnostics adapter reports real data instead of inherited defaults.
+    assert!(voice_backend.supports_stream_diagnostics());
+    let sdiag = voice_backend
+        .stream_diagnostics("sub-1", "pub-1", SLOT_SCREEN, g2, 1)
+        .expect("stream diagnostics");
+    assert_eq!(sdiag.publisher_id, "pub-1");
+    assert_eq!(sdiag.generation, g2);
+    let op = voice_backend
+        .video_operator_diagnostics()
+        .expect("operator snapshot");
+    assert_eq!(op.publications.len(), 1);
+    assert_eq!(op.publications[0].publisher_id, "pub-1");
+    let vdiag = voice_backend
+        .voice_diagnostics("pub-1")
+        .expect("voice diagnostics");
+    assert_eq!(vdiag.connection_state, "disconnected");
+    let route = voice_backend
+        .stream_route_diagnostics(&StreamRouteRequest {
+            publisher_id: "pub-1".to_string(),
+            slot: SLOT_SCREEN.to_string(),
+            generation: g2,
+            ssrc: 1234,
+            route_token: "tok".to_string(),
+        })
+        .expect("route diagnostics");
+    assert_eq!(route.channel_id, 1);
+    let timing = voice_backend
+        .stream_timing_diagnostics(
+            &StreamTimingRequest {
+                route: StreamRouteRequest {
+                    publisher_id: "pub-1".to_string(),
+                    slot: SLOT_SCREEN.to_string(),
+                    generation: g2,
+                    ssrc: 1234,
+                    route_token: "tok".to_string(),
+                },
+                peer_id: "pub-1".to_string(),
+                ingress_started_at: 1,
+            },
+            "start",
+        )
+        .expect("timing start");
+    assert_eq!(timing.generation, g2);
+
+    // 3. Major #4 (parent_id + order_index in recording channel_updated),
+    //    Major #5 (RECORD_CHANNEL revocation stops active recording),
+    //    Minor #4 (dropped done sender on shutdown completes instead of incomplete audit),
+    //    Minor #2 (VoiceConnecting decorates build_role_snapshot).
+    let state = Arc::new(StateManager::new());
+    let mut nested = make_channel(10, "Nested");
+    nested.parent_id = 1;
+    nested.order_index = 4;
+    state.add_channel(make_channel(1, "Root"));
+    state.add_channel(nested);
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let audit = MemAudit::new();
+    let recorder = MockRecorder::new();
+    let auth = MapAuthBackend::new(vec![
+        (1, "uid-owner", "Owner", "pw"),
+        (2, "uid-mod", "Mod", "pw"),
+        (3, "uid-bob", "Bob", "pw"),
+    ]);
+    let policy = full_role_policy(1, 2, 3);
+    let eval = noxa_authorization::RoleEvaluator::new(policy.clone()).unwrap();
+    let authority = Arc::new(StaticRoleAuthority::new(policy));
+    let call_store = MemCallStore::new();
+    let settings = MemSettings::new();
+
+    let mut mb = MediaExtension::builder();
+    mb.voice = Some(Arc::clone(&voice_backend) as Arc<dyn MediaVoiceBackend>);
+    mb.recorder = Some(Arc::clone(&recorder) as Arc<dyn MediaRecorderBackend>);
+    mb.private_call_store = Some(Arc::clone(&call_store) as Arc<dyn PrivateCallStore>);
+    let ext = mb.build();
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc.clone()),
+            authority: Some(authority),
+            audit: Some(audit.clone()),
+            settings: Some(settings.clone()),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+    ext.install_voice_handlers(&server);
+
+    let (_owner_c, _owner_cli, _, h_o) =
+        login_external_client(&server, &state, "Owner", "pw", 10).await;
+    let (bob_c, mut bob_cli, _, h_b) = login_external_client(&server, &state, "Bob", "pw", 1).await;
+
+    // Major #4: broadcast_channel_updated includes parent_id and order_index.
+    let mut tap_rx = bc.register("tap-cu").expect("register broadcast tap");
+    broadcast_channel_updated(&server, 10);
+    let raw = tap_rx.try_recv().expect("channel_updated broadcast");
+    let text = String::from_utf8_lossy(&raw);
+    bc.unregister("tap-cu");
+    assert!(
+        text.contains("\"parent_id\":1") && text.contains("\"order_index\":4"),
+        "channel_updated must include parent_id and order_index: {text}"
+    );
+
+    // Minor #2: VoiceConnecting marks member on channel join and decorates live build_role_snapshot.
+    ext.on_channel_joined(&server, &bob_c.id());
+    let snap = server.build_role_snapshot(&eval, bob_c.user_id(), &bob_c.unique_id());
+    let bob_in_snap = snap
+        .root_channels
+        .iter()
+        .flat_map(|c| c.clients.iter())
+        .find(|m| m.client_id == bob_c.id())
+        .expect("bob in snapshot");
+    assert!(
+        bob_in_snap.connecting,
+        "build_role_snapshot must decorate connecting=true for joining member"
+    );
+    ext.voice_state()
+        .connecting
+        .on_peer_state(&server, &bob_c.id(), true);
+    let snap_after = server.build_role_snapshot(&eval, bob_c.user_id(), &bob_c.unique_id());
+    let bob_after = snap_after
+        .root_channels
+        .iter()
+        .flat_map(|c| c.clients.iter())
+        .find(|m| m.client_id == bob_c.id())
+        .expect("bob in snapshot");
+    assert!(
+        !bob_after.connecting,
+        "connecting must clear once peer state becomes connected"
+    );
+
+    // Major #5: Removing RECORD_CHANNEL via policy reconcile stops active recording & clears owner.
+    let started = recorder.start(10).await.unwrap();
+    {
+        let _g = ext.recordings().lock_handle().lock().await;
+        ext.recordings().set_owner(10, 2);
+        ext.recordings()
+            .start_notice(&server, 10, "Mod".to_string(), started.done)
+            .await;
+    }
+    assert!(ext.recordings().has_active_notice(10));
+    // Reconcile against a policy where user 2 (Moderator) lost RECORD_CHANNEL.
+    let mut no_rec_policy = full_role_policy(1, 2, 3);
+    for role in &mut no_rec_policy.roles {
+        if role.id == 2 {
+            role.permissions
+                .retain(|c| *c != Capability::RECORD_CHANNEL);
+        }
+    }
+    let no_rec_eval = noxa_authorization::RoleEvaluator::new(no_rec_policy).unwrap();
+    ext.on_policy_reconcile(&server, &no_rec_eval).await;
+    assert!(
+        !ext.recordings().has_active_notice(10),
+        "policy reconciliation must stop active recording when owner loses RECORD_CHANNEL"
+    );
+    assert!(ext.recordings().owner(10).is_none());
+
+    // Major #6: MediaLimitsManager reconciles uncertain timeout when DB actually committed.
+    struct TimeoutAfterCommitCommitter {
+        applied: Mutex<Vec<i64>>,
+    }
+    #[async_trait]
+    impl MediaLimitsCommitter for TimeoutAfterCommitCommitter {
+        async fn commit_video_limits(
+            &self,
+            bitrate: i64,
+            _bounds: VideoBounds,
+            persist: PersistMediaLimitsFn,
+        ) -> Result<(), BackendError> {
+            persist().await?;
+            let mut list = self.applied.lock().unwrap();
+            if list.is_empty() {
+                list.push(-1); // simulate timeout after DB commit on first call
+                return Err(BackendError::Internal(
+                    "context deadline exceeded".to_string(),
+                ));
+            }
+            list.push(bitrate);
+            Ok(())
+        }
+    }
+    let flaky_committer: Arc<dyn MediaLimitsCommitter> = Arc::new(TimeoutAfterCommitCommitter {
+        applied: Mutex::new(Vec::new()),
+    });
+    let saved_limits = MediaLimits {
+        video_max_bitrate: 3_500_000,
+        video_max_width: 1920,
+        video_max_height: 1080,
+    };
+    let res = ext
+        .media_limits()
+        .save_media_limits(&server, Some(&flaky_committer), "Owner", saved_limits)
+        .await
+        .expect("reconciliation must recover committed limits after timeout");
+    assert_eq!(res.limits, saved_limits);
+    assert_eq!(ext.media_limits().snapshot(&server).limits, saved_limits);
+
+    // Major #7 & #8: Lock-free call persistence + never reusing revision after uncertain save.
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[0x66u8; 32]);
+    let mut priv64 = [0u8; 64];
+    priv64[..32].copy_from_slice(&signing.to_bytes());
+    priv64[32..].copy_from_slice(signing.verifying_key().as_bytes());
+    let enc_kp = noxa_e2ee::generate_x25519().unwrap();
+    let enc32: [u8; 32] = enc_kp.public.as_slice().try_into().unwrap();
+    let signed_owner = noxa_e2ee::sign_key_record("uid-owner", &enc32, &priv64).unwrap();
+    let signed_bob = noxa_e2ee::sign_key_record("uid-bob", &enc32, &priv64).unwrap();
+    _owner_c.set_dm_key_record(signed_owner);
+    bob_c.set_dm_key_record(signed_bob);
+
+    // Slow store save (250ms) must NOT hold server.role_metadata_mu (concurrent
+    // MSG_SET_STATUS from Bob completes immediately in < 150ms!).
+    *call_store.save_delay.lock().unwrap() = Some(Duration::from_millis(250));
+    let start_req = encode(
+        MSG_CALL_REQUEST,
+        &CallRequest {
+            action: "start".to_string(),
+            target: "uid-bob".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let srv_bg = Arc::clone(&server);
+    let owner_bg = Arc::clone(&_owner_c);
+    let start_task = tokio::spawn(async move {
+        let _ = srv_bg.dispatch(&owner_bg, &start_req).await;
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let status_req = encode(
+        noxa_netproto::MSG_SET_STATUS,
+        &noxa_netproto::SetStatus {
+            status: "away".to_string(),
+            message: "checking lock freedom".to_string(),
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut bob_cli, &status_req)
+        .await
+        .unwrap();
+    let status_elapsed = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_millis(150), async {
+        loop {
+            let f = read_next_frame(&mut bob_cli).await;
+            if f.msg_type == noxa_netproto::MSG_STATUS_SAVED.raw() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect(
+        "MSG_SET_STATUS (which acquires role_metadata_mu) must not block behind slow call save",
+    );
+    assert!(status_elapsed.elapsed() < Duration::from_millis(150));
+    start_task.await.unwrap();
+    *call_store.save_delay.lock().unwrap() = None;
+
+    let call_id = call_store
+        .saved
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .cloned()
+        .expect("call saved");
+
+    // Simulate accept committing to store at revision 2 before returning an ack failure.
+    *call_store.fail_after_commit.lock().unwrap() = true;
+    let accept_req = encode(
+        MSG_CALL_REQUEST,
+        &CallRequest {
+            action: "accept".to_string(),
+            id: call_id.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut bob_cli, &accept_req)
+        .await
+        .unwrap();
+    let acc_reply = loop {
+        let f = read_next_frame(&mut bob_cli).await;
+        if f.msg_type == MSG_ERROR.raw() {
+            break f;
+        }
+    };
+    assert_eq!(acc_reply.msg_type, MSG_ERROR.raw());
+    assert_eq!(
+        call_store
+            .saved
+            .lock()
+            .unwrap()
+            .get(&call_id)
+            .unwrap()
+            .revision,
+        2,
+        "simulated uncertain save actually committed revision 2"
+    );
+
+    // Subsequent decline MUST NOT reuse revision 2 — it must advance to revision 3
+    // and overwrite storage cleanly so live and stored call both match (ended_at > 0).
+    let decline_req = encode(
+        MSG_CALL_REQUEST,
+        &CallRequest {
+            action: "decline".to_string(),
+            id: call_id.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut bob_cli, &decline_req)
+        .await
+        .unwrap();
+    let dec_reply = loop {
+        let f = read_next_frame(&mut bob_cli).await;
+        if f.msg_type == noxa_netproto::MSG_CALL_RESULT.raw() {
+            break f;
+        }
+    };
+    let dec_res: CallResult = decode(Some(&dec_reply)).unwrap();
+    let live_declined = dec_res.call.unwrap();
+    let stored_declined = call_store
+        .saved
+        .lock()
+        .unwrap()
+        .get(&call_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        live_declined.revision, 3,
+        "decline after uncertain save at rev 2 must advance to rev 3"
+    );
+    assert_eq!(stored_declined.revision, 3);
+    assert_ne!(stored_declined.ended_at, 0);
+    assert_eq!(
+        stored_declined.participant("uid-bob").unwrap().state,
+        "declined"
+    );
+
+    // Minor #4: Dropped completion sender on shutdown completes cleanly (no incomplete audit).
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let _g = ext.recordings().lock_handle().lock().await;
+        ext.recordings()
+            .start_notice(&server, 1, "Owner".to_string(), Some(done_rx))
+            .await;
+    }
+    drop(done_tx); // sender dropped without sending value -> treated as completed!
+    server.shutdown(Duration::from_secs(2)).await.ok();
+    assert!(
+        !audit
+            .list()
+            .iter()
+            .any(|(_, act, ..)| act == "recording_cleanup_incomplete"),
+        "dropped completion sender must not emit recording_cleanup_incomplete"
+    );
+
+    h_o.abort();
     h_b.abort();
 }

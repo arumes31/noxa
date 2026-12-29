@@ -481,4 +481,36 @@ impl ExtensionDispatcher for CompositeExtensionDispatcher {
             ext.on_shutdown();
         }
     }
+
+    async fn on_shutdown_drain(&self, budget: std::time::Duration) {
+        let deadline = std::time::Instant::now() + budget;
+        for ext in &self.extensions {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            ext.on_shutdown_drain(rem).await;
+        }
+    }
+
+    fn decorate_snapshot(&self, snapshot: &mut noxa_broadcast::TreeSnapshot) {
+        for ext in &self.extensions {
+            ext.decorate_snapshot(snapshot);
+        }
+    }
+
+    fn on_presence_changed(&self, server: &TcpServer, client_id: &str) {
+        for ext in &self.extensions {
+            ext.on_presence_changed(server, client_id);
+        }
+    }
+
+    fn on_channel_joined(&self, server: &Arc<TcpServer>, client_id: &str) {
+        for ext in &self.extensions {
+            ext.on_channel_joined(server, client_id);
+        }
+    }
+
+    async fn on_policy_reconcile(&self, server: &TcpServer, evaluator: &RoleEvaluator) {
+        for ext in &self.extensions {
+            ext.on_policy_reconcile(server, evaluator).await;
+        }
+    }
 }

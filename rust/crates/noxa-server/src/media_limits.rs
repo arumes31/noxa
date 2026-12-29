@@ -187,6 +187,7 @@ struct ClientDeliveryState {
 pub struct MediaLimitsManager {
     revision: Mutex<u64>,
     deliveries: Arc<Mutex<HashMap<String, ClientDeliveryState>>>,
+    uncertain: Mutex<bool>,
 }
 
 impl Default for MediaLimitsManager {
@@ -201,7 +202,81 @@ impl MediaLimitsManager {
         Self {
             revision: Mutex::new(0),
             deliveries: Arc::new(Mutex::new(HashMap::new())),
+            uncertain: Mutex::new(false),
         }
+    }
+
+    async fn read_persisted_limits(
+        settings: &Arc<dyn crate::deps::ServerSettingsStore>,
+    ) -> Result<Option<MediaLimits>, BackendError> {
+        let rows = tokio::time::timeout(
+            Duration::from_secs(3),
+            settings.get_plain_server_settings(&[
+                "video_max_bitrate",
+                "video_max_width",
+                "video_max_height",
+            ]),
+        )
+        .await
+        .map_err(|_| BackendError::Unavailable("reading media limits timed out".to_string()))??;
+        let (Some(b), Some(w), Some(h)) = (
+            rows.get("video_max_bitrate")
+                .and_then(|s| s.parse::<i64>().ok()),
+            rows.get("video_max_width")
+                .and_then(|s| s.parse::<i64>().ok()),
+            rows.get("video_max_height")
+                .and_then(|s| s.parse::<i64>().ok()),
+        ) else {
+            return Ok(None);
+        };
+        let parsed = MediaLimits {
+            video_max_bitrate: b,
+            video_max_width: w,
+            video_max_height: h,
+        };
+        if parsed.valid() {
+            Ok(Some(parsed))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn is_uncertain_outcome(err: &BackendError) -> bool {
+        let lower = err.to_string().to_ascii_lowercase();
+        lower.contains("deadline") || lower.contains("timed out") || lower.contains("canceled")
+    }
+
+    async fn reconcile_uncertain_locked(
+        &self,
+        server: &TcpServer,
+        settings: &Arc<dyn crate::deps::ServerSettingsStore>,
+        committer: &Arc<dyn MediaLimitsCommitter>,
+    ) -> Result<Option<MediaLimits>, MediaLimitsError> {
+        let persisted = Self::read_persisted_limits(settings)
+            .await
+            .map_err(|e| MediaLimitsError::SaveFailed(format!("reconciling media limits: {e}")))?;
+        if let Some(db_limits) = persisted {
+            let current = self.snapshot(server).limits;
+            if db_limits != current {
+                let width = i32::try_from(db_limits.video_max_width)
+                    .map_err(|_| MediaLimitsError::Invalid)?;
+                let height = i32::try_from(db_limits.video_max_height)
+                    .map_err(|_| MediaLimitsError::Invalid)?;
+                let bounds = VideoBounds { width, height };
+                let noop_persist: PersistMediaLimitsFn = Box::new(|| Box::pin(async { Ok(()) }));
+                committer
+                    .commit_video_limits(db_limits.video_max_bitrate, bounds, noop_persist)
+                    .await
+                    .map_err(|e| {
+                        MediaLimitsError::SaveFailed(format!(
+                            "reconciling engine media limits: {e}"
+                        ))
+                    })?;
+                self.publish_locked(server, db_limits)?;
+            }
+        }
+        *self.uncertain.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        Ok(persisted)
     }
 
     /// Sets the revision counter directly (used by tests for exhaustion checks).
@@ -345,6 +420,12 @@ impl MediaLimitsManager {
                 .require_role_access(client, 0, &Capability::MANAGE_SERVER)
                 .map_err(MediaLimitsError::Role)?;
         }
+        // If a prior save ended with an uncertain timeout, reconcile DB state
+        // into the live engine before admitting any new save.
+        if *self.uncertain.lock().unwrap_or_else(|e| e.into_inner()) {
+            self.reconcile_uncertain_locked(server, &settings, committer)
+                .await?;
+        }
         let current = self.snapshot(server);
         if current.limits != limits && current.revision == u64::MAX {
             return Err(MediaLimitsError::RevisionExhausted);
@@ -366,15 +447,44 @@ impl MediaLimitsManager {
         let height =
             i32::try_from(limits.video_max_height).map_err(|_| MediaLimitsError::Invalid)?;
         let bounds = VideoBounds { width, height };
+        let settings_persist = Arc::clone(&settings);
         let persist: PersistMediaLimitsFn = Box::new(move || {
-            Box::pin(async move { settings.set_server_settings(&values, 0).await })
+            Box::pin(async move { settings_persist.set_server_settings(&values, 0).await })
         });
-        committer
+        if let Err(err) = committer
             .commit_video_limits(limits.video_max_bitrate, bounds, persist)
             .await
-            .map_err(|e| MediaLimitsError::SaveFailed(format!("saving media limits: {e}")))?;
+        {
+            if Self::is_uncertain_outcome(&err) {
+                *self.uncertain.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                // Reconcile immediately: if the DB commit actually landed before
+                // the timeout fired, bring the engine + live snapshot in sync
+                // rather than silently retaining stale limits.
+                if let Ok(Some(db_limits)) = self
+                    .reconcile_uncertain_locked(server, &settings, committer)
+                    .await
+                    && db_limits == limits
+                {
+                    let result = self.snapshot(server);
+                    let detail = format!(
+                        "video_bitrate={} width={} height={}",
+                        limits.video_max_bitrate, limits.video_max_width, limits.video_max_height
+                    );
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        server.audit(actor, "media_limits_set", "server", &detail),
+                    )
+                    .await;
+                    return Ok(result);
+                }
+            }
+            return Err(MediaLimitsError::SaveFailed(format!(
+                "saving media limits: {err}"
+            )));
+        }
 
         // Once persistence confirms success, publish unconditionally.
+        *self.uncertain.lock().unwrap_or_else(|e| e.into_inner()) = false;
         self.publish_locked(server, limits)?;
         let result = self.snapshot(server);
         let detail = format!(

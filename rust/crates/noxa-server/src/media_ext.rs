@@ -2,8 +2,8 @@
 //! (Voice, Video, Media E2EE, Media Limits, Video Streams, Diagnostics, Managed
 //! Relay, and Private Calls).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use noxa_authorization::RoleEvaluator;
@@ -70,7 +70,7 @@ impl MediaExtensionBuilder {
             media_limits: MediaLimitsManager::new(),
             recordings: RecordingNoticeManager::new(),
             voice_state: Arc::new(VoiceState::new()),
-            voice_handlers_installed: AtomicBool::new(false),
+            voice_handlers_installed: Mutex::new(false),
             relay_state: RelayState::new(),
             private_calls: self.private_calls.unwrap_or_default(),
         })
@@ -90,7 +90,7 @@ pub struct MediaExtension {
     media_limits: MediaLimitsManager,
     recordings: RecordingNoticeManager,
     voice_state: Arc<VoiceState>,
-    voice_handlers_installed: AtomicBool,
+    voice_handlers_installed: Mutex<bool>,
     relay_state: RelayState,
     private_calls: PrivateCallsManager,
 }
@@ -140,7 +140,11 @@ impl MediaExtension {
         let Some(voice) = self.voice.as_ref() else {
             return;
         };
-        if self.voice_handlers_installed.swap(true, Ordering::AcqRel) {
+        let mut installed = self
+            .voice_handlers_installed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *installed {
             return;
         }
         let srv_talk = Arc::downgrade(server);
@@ -168,6 +172,15 @@ impl MediaExtension {
                 .upgrade()
                 .is_some_and(|srv| vs_video.can_publish_video(&srv, cid))
         });
+
+        let srv_peer = Arc::downgrade(server);
+        let vs_peer = Arc::clone(&self.voice_state);
+        let peer_state_cb: noxa_webrtc::PeerConnectedCallback =
+            Arc::new(move |cid: &str, connected: bool| {
+                if let Some(srv) = srv_peer.upgrade() {
+                    vs_peer.connecting.on_peer_state(&srv, cid, connected);
+                }
+            });
 
         let srv_offer = Arc::downgrade(server);
         let rt_handle = tokio::runtime::Handle::try_current().ok();
@@ -207,6 +220,7 @@ impl MediaExtension {
         voice.set_handlers(Some(can_talk), Some(on_speaking));
         voice.set_video_handlers(Some(can_video));
         voice.set_offer_sender(Some(offer_sender));
+        voice.set_peer_state_handler(peer_state_cb);
         if let Ok(eval) = server.role_evaluator() {
             refresh_role_publishers(
                 server,
@@ -215,6 +229,7 @@ impl MediaExtension {
                 &eval,
             );
         }
+        *installed = true;
     }
 
     #[must_use]
@@ -658,6 +673,47 @@ impl ExtensionDispatcher for MediaExtension {
 
     fn on_shutdown(&self) {
         self.recordings.signal_shutdown();
+    }
+
+    async fn on_shutdown_drain(&self, budget: Duration) {
+        self.recordings.drain_watchers(budget).await;
+    }
+
+    fn decorate_snapshot(&self, snapshot: &mut noxa_broadcast::TreeSnapshot) {
+        self.voice_state.connecting.decorate(snapshot);
+    }
+
+    fn on_presence_changed(&self, server: &TcpServer, _client_id: &str) {
+        if let Some(voice) = self.voice.as_ref()
+            && let Ok(eval) = server.role_evaluator()
+        {
+            refresh_role_publishers(
+                server,
+                voice.as_ref(),
+                &self.voice_state.publisher_guard_mu,
+                &eval,
+            );
+        }
+    }
+
+    fn on_channel_joined(&self, server: &Arc<TcpServer>, client_id: &str) {
+        if !self.voice_state.connecting.is_connected(client_id) {
+            self.voice_state.connecting.mark(server, client_id, true);
+        }
+    }
+
+    async fn on_policy_reconcile(&self, server: &TcpServer, evaluator: &RoleEvaluator) {
+        if let Some(voice) = self.voice.as_ref() {
+            refresh_role_publishers(
+                server,
+                voice.as_ref(),
+                &self.voice_state.publisher_guard_mu,
+                evaluator,
+            );
+        }
+        self.recordings
+            .reconcile_revoked_owners(server, self.recorder.as_ref(), evaluator)
+            .await;
     }
 }
 

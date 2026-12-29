@@ -16,7 +16,9 @@ use noxa_netproto::{
 use serde::Serialize;
 use tokio::sync::watch;
 
+use crate::channel_handlers::channel_updated_event_for;
 use crate::hub::{Client, DispatchError, EVENT_CHANNEL_UPDATED, TcpServer};
+use crate::voice_handlers::MediaRecorderBackend;
 
 /// Broadcast event announcing the device of a session publishing/receiving
 /// encrypted channel media (`eventMediaDeviceChanged` in `media_e2ee.go`).
@@ -605,43 +607,9 @@ pub async fn acknowledge_media_control(
 
 // --- Recording Notices (recording_notice.go) ---
 
-/// Broadcast payload for `channel_updated` when recording state toggles.
-#[derive(Debug, Clone, Serialize)]
-struct ChannelUpdatedEvent {
-    recording: bool,
-    channel_id: i64,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    topic: String,
-    #[serde(skip_serializing_if = "is_zero_i64")]
-    max_clients: i64,
-    #[serde(skip_serializing_if = "is_zero_i64")]
-    opus_bitrate: i64,
-    #[serde(skip_serializing_if = "is_false")]
-    opus_fec: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    opus_dtx: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    opus_stereo: bool,
-    #[serde(skip_serializing_if = "is_zero_i64")]
-    slow_mode_seconds: i64,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    description: String,
-    #[serde(skip_serializing_if = "is_false")]
-    has_password: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    text_only: bool,
-}
-
-fn is_zero_i64(v: &i64) -> bool {
-    *v == 0
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-/// Broadcasts `channel_updated` with the channel's current fields
-/// (`BroadcastChannelUpdated` in `handlers_channels.go`).
+/// Broadcasts `channel_updated` with the channel's current fields (including
+/// hierarchy `parent_id` and `order_index`) (`BroadcastChannelUpdated` in
+/// `handlers_channels.go`).
 pub fn broadcast_channel_updated(server: &TcpServer, channel_id: i64) {
     let Some(state) = server.deps.state.as_ref() else {
         return;
@@ -649,23 +617,7 @@ pub fn broadcast_channel_updated(server: &TcpServer, channel_id: i64) {
     let Some(ch) = state.get_channel(channel_id) else {
         return;
     };
-    server.broadcast_event(
-        EVENT_CHANNEL_UPDATED,
-        &ChannelUpdatedEvent {
-            recording: ch.recording,
-            channel_id: ch.channel_id,
-            topic: ch.topic,
-            max_clients: ch.max_clients,
-            opus_bitrate: ch.opus_bitrate,
-            opus_fec: ch.opus_fec,
-            opus_dtx: ch.opus_dtx,
-            opus_stereo: ch.opus_stereo,
-            slow_mode_seconds: ch.slow_mode_seconds,
-            description: ch.description,
-            has_password: ch.has_password,
-            text_only: ch.text_only,
-        },
-    );
+    server.broadcast_event(EVENT_CHANNEL_UPDATED, &channel_updated_event_for(&ch));
 }
 
 #[derive(Debug)]
@@ -703,6 +655,7 @@ pub struct RecordingNoticeManager {
     owners: Arc<Mutex<HashMap<i64, i64>>>,
     revoked: Arc<Mutex<HashSet<i64>>>,
     stop_tx: watch::Sender<bool>,
+    watchers: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Default for RecordingNoticeManager {
@@ -721,6 +674,7 @@ impl RecordingNoticeManager {
             owners: Arc::new(Mutex::new(HashMap::new())),
             revoked: Arc::new(Mutex::new(HashSet::new())),
             stop_tx,
+            watchers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -800,6 +754,82 @@ impl RecordingNoticeManager {
         let _ = self.stop_tx.send_replace(true);
     }
 
+    /// Waits for all spawned recording-completion watchers to finish within
+    /// `budget` so shutdown does not drop in-flight `recording_cleanup_incomplete`
+    /// audits.
+    pub async fn drain_watchers(&self, budget: Duration) {
+        let handles = {
+            let mut list = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *list)
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(budget, async {
+            for h in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
+    }
+
+    /// Reconciles active channel recordings against an updated policy
+    /// evaluator (`reconcileRoleMedia` in `role_media_reconcile.go`): any
+    /// recording whose owner lost `RECORD_CHANNEL` is marked revoked, stopped
+    /// via `recorder` (or `server.deps.recorder`), finalized, and cleared.
+    pub async fn reconcile_revoked_owners(
+        &self,
+        server: &TcpServer,
+        recorder: Option<&Arc<dyn MediaRecorderBackend>>,
+        eval: &noxa_authorization::RoleEvaluator,
+    ) {
+        let snapshot: Vec<(i64, i64)> = self
+            .owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&ch, &uid)| (ch, uid))
+            .collect();
+        for (channel_id, owner_uid) in snapshot {
+            if eval
+                .evaluate(
+                    owner_uid,
+                    channel_id,
+                    &noxa_authorization::Capability::RECORD_CHANNEL,
+                )
+                .allowed
+            {
+                continue;
+            }
+            self.mark_revoked(channel_id);
+            let stop_res = if let Some(rec) = recorder {
+                rec.stop(channel_id)
+            } else if let Some(rec) = server.deps.recorder.as_ref() {
+                rec.stop(channel_id)
+            } else {
+                Ok(())
+            };
+            let stopped = match stop_res {
+                Ok(()) => true,
+                Err(crate::deps::BackendError::NotFound) => true,
+                Err(err) => {
+                    let lower = err.to_string().to_ascii_lowercase();
+                    lower.contains("not recording")
+                }
+            };
+            if stopped {
+                let _guard = self.recording_mu.lock().await;
+                // Re-verify owner still matches before finalizing in case a new
+                // authorized owner started a fresh recording concurrently.
+                if self.owner(channel_id) == Some(owner_uid) {
+                    self.set_stop_actor(channel_id, "system".to_string());
+                    self.finish_notice(server, channel_id, None).await;
+                    self.clear_owner(channel_id);
+                }
+            }
+        }
+    }
+
     /// Starts a recording notice for `channel_id`. Caller must hold
     /// [`Self::lock_handle`]. If `done_rx` is provided, spawns a watcher task
     /// that finalizes the notice when capture ends or audits incomplete cleanup
@@ -826,10 +856,13 @@ impl RecordingNoticeManager {
             let notices = Arc::clone(&self.notices);
             let owners = Arc::clone(&self.owners);
             let revoked = Arc::clone(&self.revoked);
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 let completed = tokio::select! {
                     _ = &mut done => true,
-                    _ = stop_rx.wait_for(|&s| s) => done.try_recv().is_ok(),
+                    _ = stop_rx.wait_for(|&s| s) => !matches!(
+                        done.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ),
                 };
                 if !completed {
                     if let Some(audit) = srv.deps.audit.as_ref() {
@@ -852,6 +885,9 @@ impl RecordingNoticeManager {
                 finish_notice_inner(&srv, &notices, &owners, &revoked, channel_id, Some(&notice))
                     .await;
             });
+            let mut list = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|h| !h.is_finished());
+            list.push(handle);
         }
     }
 

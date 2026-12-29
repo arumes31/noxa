@@ -2189,6 +2189,27 @@ pub trait ExtensionDispatcher: Send + Sync {
     /// Signals extensions that the server is shutting down so background
     /// watchers (such as recording capture watchers) can exit promptly.
     fn on_shutdown(&self) {}
+
+    /// Drains any background extension tasks (e.g. recording completion
+    /// watchers) within `budget` during server shutdown.
+    async fn on_shutdown_drain(&self, _budget: Duration) {}
+
+    /// Decorates a built role snapshot before encoding (e.g. setting
+    /// `connecting = true` on members whose voice peers are still connecting).
+    fn decorate_snapshot(&self, _snapshot: &mut noxa_broadcast::TreeSnapshot) {}
+
+    /// Notifies extensions that a client's status/visibility changed so
+    /// publisher guards and active forwarding pairs can be re-evaluated.
+    fn on_presence_changed(&self, _server: &TcpServer, _client_id: &str) {}
+
+    /// Notifies extensions that a client joined a voice channel (e.g. to mark
+    /// the voice connecting indicator).
+    fn on_channel_joined(&self, _server: &Arc<TcpServer>, _client_id: &str) {}
+
+    /// Reconciles extension-owned active media/recording state after a policy
+    /// or authority update (e.g. stopping active channel recordings whose
+    /// owner lost `RECORD_CHANNEL`).
+    async fn on_policy_reconcile(&self, _server: &TcpServer, _evaluator: &RoleEvaluator) {}
 }
 
 /// Server password verifier callback type.

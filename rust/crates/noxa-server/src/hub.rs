@@ -2257,6 +2257,10 @@ impl TcpServer {
         snapshot.total_channels = visit_ctx.total_channels;
         snapshot.total_clients = visit_ctx.total_clients;
 
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
+            ext.decorate_snapshot(&mut snapshot);
+        }
+
         if let Some(obs) = self.deps.observe_snapshot.as_ref() {
             obs(started.elapsed());
         }
@@ -3345,6 +3349,8 @@ impl TcpServer {
         }
         if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
             ext.on_shutdown();
+            let ext_budget = deadline.saturating_duration_since(Instant::now());
+            ext.on_shutdown_drain(ext_budget).await;
         }
         let audit_budget = deadline.saturating_duration_since(Instant::now());
         self.drain_shield_audits(audit_budget).await;

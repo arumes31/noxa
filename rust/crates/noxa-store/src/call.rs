@@ -156,7 +156,7 @@ async fn save_private_call_on<C: GenericClient>(
         .iter()
         .map(|p| p.unique_id.clone())
         .collect();
-    client
+    let rows = client
         .execute(
             "INSERT INTO private_call_history(call_id, revision, created_at, ended_at, participant_uids, state) \
              VALUES($1::text::uuid, $2, $3, $4, $5, $6::text::jsonb) \
@@ -174,6 +174,24 @@ async fn save_private_call_on<C: GenericClient>(
         )
         .await
         .map_err(|e| Error::database("saving private call", e))?;
+    if rows == 0
+        && let Some(existing) = client
+            .query_opt(
+                "SELECT revision, state::text FROM private_call_history WHERE call_id = $1::text::uuid",
+                &[&call.id],
+            )
+            .await
+            .map_err(|e| Error::database("verifying private call revision", e))?
+    {
+        let stored_rev: i64 = existing.get(0);
+        let stored_state: String = existing.get(1);
+        if stored_rev == call.revision {
+            let stored_call = decode_call_session(&stored_state)?;
+            if stored_call != *call {
+                return Err(Error::message("private call revision conflict"));
+            }
+        }
+    }
     Ok(())
 }
 

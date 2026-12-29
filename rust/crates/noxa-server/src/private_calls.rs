@@ -271,12 +271,56 @@ struct PrivateCallsState {
     by_client: HashMap<String, String>,
     hidden: HashMap<String, HashSet<String>>,
     dirty: HashSet<String>,
+    max_attempted_revision: HashMap<String, i64>,
+}
+
+#[derive(Debug, Default)]
+struct PendingCallOps {
+    clients: HashSet<String>,
+    calls: HashSet<String>,
+    starts: usize,
+}
+
+struct PendingOpGuard {
+    pending: Arc<Mutex<PendingCallOps>>,
+    clients: Vec<String>,
+    call_id: Option<String>,
+    count_start: bool,
+}
+
+impl Drop for PendingOpGuard {
+    fn drop(&mut self) {
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for cid in &self.clients {
+            p.clients.remove(cid);
+        }
+        if let Some(ref call_id) = self.call_id {
+            p.calls.remove(call_id);
+        }
+        if self.count_start {
+            p.starts = p.starts.saturating_sub(1);
+        }
+    }
+}
+
+fn reserve_next_revision(st: &mut PrivateCallsState, next: &mut CallSession) {
+    let floor = st
+        .max_attempted_revision
+        .get(&next.id)
+        .copied()
+        .unwrap_or(0);
+    if next.revision <= floor {
+        next.revision = floor.saturating_add(1);
+    }
+    st.max_attempted_revision
+        .insert(next.id.clone(), next.revision);
 }
 
 /// Manages live private calls, call signaling, rate limits, expiry, retirement,
 /// and disconnect cleanup (`private_calls.go`).
 pub struct PrivateCallsManager {
     state: Arc<tokio::sync::Mutex<PrivateCallsState>>,
+    pending: Arc<Mutex<PendingCallOps>>,
     dm_key_records: Mutex<HashMap<String, String>>,
     call_action_rate: SlidingRateLimiter,
     call_signal_rate: SlidingRateLimiter,
@@ -300,6 +344,7 @@ impl PrivateCallsManager {
     pub fn with_timeouts(ring_timeout: Duration, retire_delay: Duration) -> Self {
         Self {
             state: Arc::new(tokio::sync::Mutex::new(PrivateCallsState::default())),
+            pending: Arc::new(Mutex::new(PendingCallOps::default())),
             dm_key_records: Mutex::new(HashMap::new()),
             // Matches Go's allowLimit(..., 4) over a 10s window.
             call_action_rate: SlidingRateLimiter::new(4, Duration::from_secs(10)),
@@ -363,6 +408,7 @@ impl PrivateCallsManager {
     }
 
     fn call_targets(
+        &self,
         st: &PrivateCallsState,
         server: &TcpServer,
         evaluator: &RoleEvaluator,
@@ -379,7 +425,15 @@ impl PrivateCallsManager {
                 hidden.push(target);
                 continue;
             }
-            if target.rules_blocked() || st.by_client.contains_key(&target.id()) {
+            if target.rules_blocked()
+                || st.by_client.contains_key(&target.id())
+                || self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clients
+                    .contains(&target.id())
+            {
                 continue;
             }
             sessions.push(target);
@@ -748,268 +802,397 @@ impl PrivateCallsManager {
             );
         }
 
-        let _meta = server.role_metadata_mu.lock().await;
-        let mut st = self.state.lock().await;
-        // Re-verify fresh policy + session validity after all pre-lock awaits.
-        let evaluator = match server.require_role_session(client) {
-            Ok(e) => e,
-            Err(err) => {
-                drop(st);
-                drop(_meta);
-                return server.send_role_error(client, origin, err).await;
-            }
-        };
-        if !client.is_authed()
-            || client.user_id() <= 0
-            || client.rules_blocked()
-            || !evaluator
-                .evaluate(client.user_id(), 0, &Capability::CONNECT)
-                .allowed
-        {
-            drop(st);
-            drop(_meta);
-            return server
-                .send_role_error(client, origin, AuthzError::RoleForbidden)
-                .await;
-        }
-        let cid = client.id();
-        if st.by_client.contains_key(&cid) || st.calls.len() >= MAX_LIVE_PRIVATE_CALLS {
-            drop(st);
-            drop(_meta);
-            return server
-                .send_metadata_error_for(
-                    client,
-                    origin,
-                    ERR_CODE_UNAVAILABLE,
-                    "already in a call or call capacity reached",
-                )
-                .await;
+        // Phase 1: Under `role_metadata_mu` + `self.state`, validate auth,
+        // capacity, and session bindings, reserve participating client sessions
+        // in `self.pending`, and build any direct candidate call — then release
+        // BOTH locks BEFORE awaiting store persistence so slow DB I/O never
+        // blocks server-wide snapshots, broadcasts, or disconnect cleanup.
+        enum StartPlan {
+            Direct {
+                call: CallSession,
+                hidden_ids: HashSet<String>,
+            },
+            Group {
+                st_by_client: HashMap<String, String>,
+                evaluator: RoleEvaluator,
+                dm_records: HashMap<String, String>,
+            },
         }
 
-        let mut hidden_ids: HashSet<String> = HashSet::new();
+        let cid = client.id();
         let caller_uid = client.unique_id();
         let caller_dev = client.device_id();
         let ring_secs = ring_timeout_secs(self.ring_timeout);
 
-        let call_result: Result<CallSession, BackendError> = if request.conversation_id.is_empty() {
-            let built = self.build_call_participants(
-                &st,
-                server,
-                &evaluator,
-                client,
-                &caller_uid,
-                &cid,
-                &caller_key,
-                &caller_dev,
-                "",
-                std::slice::from_ref(&request.target),
-                &pre_accounts,
-                &pre_push,
-                &mut hidden_ids,
-            );
-            match built {
-                Ok(call) => {
-                    match tokio::time::timeout(
-                        Duration::from_secs(5),
-                        backend.save_private_call(&call),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => Ok(call),
-                        Ok(Err(err)) => Err(err),
-                        Err(_) => Err(BackendError::Unavailable(
-                            "saving private call timed out".to_string(),
-                        )),
-                    }
+        let (plan, _start_guard) = {
+            let _meta = server.role_metadata_mu.lock().await;
+            let st = self.state.lock().await;
+            let evaluator = match server.require_role_session(client) {
+                Ok(e) => e,
+                Err(err) => {
+                    drop(st);
+                    drop(_meta);
+                    return server.send_role_error(client, origin, err).await;
                 }
-                Err(err) => Err(err),
+            };
+            if !client.is_authed()
+                || client.user_id() <= 0
+                || client.rules_blocked()
+                || !evaluator
+                    .evaluate(client.user_id(), 0, &Capability::CONNECT)
+                    .allowed
+            {
+                drop(st);
+                drop(_meta);
+                return server
+                    .send_role_error(client, origin, AuthzError::RoleForbidden)
+                    .await;
             }
-        } else {
-            // For group calls, run inside the store's locked transaction with a
-            // shared 2s lookup budget for offline accounts and push reachability.
-            let st_by_client = st.by_client.clone();
-            let srv = Arc::clone(server);
-            let eval_clone = evaluator.clone();
-            let caller_id = cid.clone();
-            let caller_uid_c = caller_uid.clone();
-            let caller_key_c = caller_key.clone();
-            let caller_dev_c = caller_dev.clone();
-            let conv_id = request.conversation_id.clone();
-            let push_clone = push.cloned();
-            let dm_records = self
-                .dm_key_records
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let hidden_out = Arc::new(Mutex::new(HashSet::<String>::new()));
-            let hidden_capture = Arc::clone(&hidden_out);
-            let group_fut = backend.start_private_group_call(
-                &caller_uid,
-                &request.conversation_id,
-                Box::new(move |group: Conversation| {
-                    Box::pin(async move {
-                        let Some(caller_client) = srv.client_by_id(&caller_id) else {
-                            return Err(BackendError::Unavailable(CallError::Denied.to_string()));
+            let (already_pending, in_flight_starts) = {
+                let p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                (p.clients.contains(&cid), p.starts)
+            };
+            if st.by_client.contains_key(&cid)
+                || already_pending
+                || st.calls.len() + in_flight_starts >= MAX_LIVE_PRIVATE_CALLS
+            {
+                drop(st);
+                drop(_meta);
+                return server
+                    .send_metadata_error_for(
+                        client,
+                        origin,
+                        ERR_CODE_UNAVAILABLE,
+                        "already in a call or call capacity reached",
+                    )
+                    .await;
+            }
+
+            if request.conversation_id.is_empty() {
+                let mut hidden_ids = HashSet::new();
+                let built = self.build_call_participants(
+                    &st,
+                    server,
+                    &evaluator,
+                    client,
+                    &caller_uid,
+                    &cid,
+                    &caller_key,
+                    &caller_dev,
+                    "",
+                    std::slice::from_ref(&request.target),
+                    &pre_accounts,
+                    &pre_push,
+                    &mut hidden_ids,
+                );
+                let call = match built {
+                    Ok(c) => c,
+                    Err(err) => {
+                        drop(st);
+                        drop(_meta);
+                        let msg = err.to_string();
+                        let wire_msg = if msg == ERR_CALL_KEY_UNAVAILABLE {
+                            ERR_CALL_KEY_UNAVAILABLE
+                        } else {
+                            "call unavailable: no available participants or storage failure"
                         };
-                        let call_id = new_uuid_v4()
-                            .map_err(|_| BackendError::Unavailable("call id unavailable".into()))?;
-                        let uids: Vec<String> = group
-                            .members
-                            .iter()
-                            .filter(|m| !m.pending)
-                            .map(|m| m.unique_id.clone())
-                            .collect();
-                        let lookup_deadline = Instant::now() + Duration::from_secs(2);
-                        let now = now_unix_secs();
-                        let mut call = CallSession {
-                            id: call_id,
-                            conversation_id: conv_id,
-                            caller: caller_uid_c.clone(),
-                            created_at: now,
-                            ring_until: now + ring_secs,
-                            ended_at: 0,
-                            revision: 1,
-                            key_binding: true,
-                            participants: vec![CallParticipant {
-                                unique_id: caller_uid_c.clone(),
-                                client_id: caller_id.clone(),
-                                state: "accepted".to_string(),
-                                public_key: caller_key_c,
-                                device_id: caller_dev_c,
-                            }],
-                        };
-                        let mut hidden_local = HashSet::new();
-                        for uid in uids {
-                            if uid == caller_uid_c {
-                                continue;
+                        return server
+                            .send_metadata_error_for(client, origin, ERR_CODE_UNAVAILABLE, wire_msg)
+                            .await;
+                    }
+                };
+                let reserved_opt: Option<Vec<String>> = {
+                    let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut reserved = Vec::new();
+                    let mut conflict = false;
+                    for part in &call.participants {
+                        if !part.client_id.is_empty() {
+                            if st.by_client.contains_key(&part.client_id)
+                                || p.clients.contains(&part.client_id)
+                            {
+                                for prev in &reserved {
+                                    p.clients.remove(prev);
+                                }
+                                conflict = true;
+                                break;
                             }
-                            let remaining =
-                                lookup_deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
+                            p.clients.insert(part.client_id.clone());
+                            reserved.push(part.client_id.clone());
+                        }
+                    }
+                    if conflict {
+                        None
+                    } else {
+                        p.starts += 1;
+                        Some(reserved)
+                    }
+                };
+                let Some(reserved) = reserved_opt else {
+                    drop(st);
+                    drop(_meta);
+                    return server
+                        .send_metadata_error_for(
+                            client,
+                            origin,
+                            ERR_CODE_UNAVAILABLE,
+                            "already in a call or call capacity reached",
+                        )
+                        .await;
+                };
+                let guard = PendingOpGuard {
+                    pending: Arc::clone(&self.pending),
+                    clients: reserved,
+                    call_id: None,
+                    count_start: true,
+                };
+                (StartPlan::Direct { call, hidden_ids }, guard)
+            } else {
+                let mut st_by_client = st.by_client.clone();
+                {
+                    let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    for pending_cid in &p.clients {
+                        st_by_client
+                            .entry(pending_cid.clone())
+                            .or_insert_with(|| "__pending__".to_string());
+                    }
+                    p.clients.insert(cid.clone());
+                    p.starts += 1;
+                }
+                let guard = PendingOpGuard {
+                    pending: Arc::clone(&self.pending),
+                    clients: vec![cid.clone()],
+                    call_id: None,
+                    count_start: true,
+                };
+                let dm_records = self
+                    .dm_key_records
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                (
+                    StartPlan::Group {
+                        st_by_client,
+                        evaluator,
+                        dm_records,
+                    },
+                    guard,
+                )
+            }
+        };
+
+        // Phase 2: Persist OUTSIDE `role_metadata_mu` and `self.state`.
+        let mut hidden_ids: HashSet<String> = HashSet::new();
+        let call_result: Result<CallSession, BackendError> = match plan {
+            StartPlan::Direct {
+                call,
+                hidden_ids: h,
+            } => {
+                hidden_ids = h;
+                match tokio::time::timeout(Duration::from_secs(5), backend.save_private_call(&call))
+                    .await
+                {
+                    Ok(Ok(())) => Ok(call),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(BackendError::Unavailable(
+                        "saving private call timed out".to_string(),
+                    )),
+                }
+            }
+            StartPlan::Group {
+                st_by_client,
+                evaluator,
+                dm_records,
+            } => {
+                // For group calls, run inside the store's locked transaction with a
+                // shared 2s lookup budget for offline accounts and push reachability.
+                let srv = Arc::clone(server);
+                let eval_clone = evaluator;
+                let caller_id = cid.clone();
+                let caller_uid_c = caller_uid.clone();
+                let caller_key_c = caller_key.clone();
+                let caller_dev_c = caller_dev.clone();
+                let conv_id = request.conversation_id.clone();
+                let push_clone = push.cloned();
+                let hidden_out = Arc::new(Mutex::new(HashSet::<String>::new()));
+                let hidden_capture = Arc::clone(&hidden_out);
+                let group_fut = backend.start_private_group_call(
+                    &caller_uid,
+                    &request.conversation_id,
+                    Box::new(move |group: Conversation| {
+                        Box::pin(async move {
+                            let Some(caller_client) = srv.client_by_id(&caller_id) else {
                                 return Err(BackendError::Unavailable(
-                                    "call participant lookup timed out".to_string(),
+                                    CallError::Denied.to_string(),
                                 ));
-                            }
-                            let account =
-                                match Self::callee_account_id_within(&srv, &uid, remaining).await {
-                                    Ok(Some(id)) => id,
-                                    Ok(None) => continue,
+                            };
+                            let call_id = new_uuid_v4().map_err(|_| {
+                                BackendError::Unavailable("call id unavailable".into())
+                            })?;
+                            let uids: Vec<String> = group
+                                .members
+                                .iter()
+                                .filter(|m| !m.pending)
+                                .map(|m| m.unique_id.clone())
+                                .collect();
+                            let lookup_deadline = Instant::now() + Duration::from_secs(2);
+                            let now = now_unix_secs();
+                            let mut call = CallSession {
+                                id: call_id,
+                                conversation_id: conv_id,
+                                caller: caller_uid_c.clone(),
+                                created_at: now,
+                                ring_until: now + ring_secs,
+                                ended_at: 0,
+                                revision: 1,
+                                key_binding: true,
+                                participants: vec![CallParticipant {
+                                    unique_id: caller_uid_c.clone(),
+                                    client_id: caller_id.clone(),
+                                    state: "accepted".to_string(),
+                                    public_key: caller_key_c,
+                                    device_id: caller_dev_c,
+                                }],
+                            };
+                            let mut hidden_local = HashSet::new();
+                            for uid in uids {
+                                if uid == caller_uid_c {
+                                    continue;
+                                }
+                                let remaining =
+                                    lookup_deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    return Err(BackendError::Unavailable(
+                                        "call participant lookup timed out".to_string(),
+                                    ));
+                                }
+                                let account =
+                                    match Self::callee_account_id_within(&srv, &uid, remaining)
+                                        .await
+                                    {
+                                        Ok(Some(id)) => id,
+                                        Ok(None) => continue,
+                                        Err(()) => {
+                                            return Err(BackendError::Unavailable(
+                                                "call participant lookup timed out".to_string(),
+                                            ));
+                                        }
+                                    };
+                                if !eval_clone
+                                    .evaluate(account, 0, &Capability::CONNECT)
+                                    .allowed
+                                {
+                                    continue;
+                                }
+                                let mut sessions = Vec::new();
+                                for target in Self::sessions_of(&srv, &uid) {
+                                    if !target.is_authed() || target.user_id() <= 0 {
+                                        continue;
+                                    }
+                                    if !srv.role_poke_target_visible(
+                                        &eval_clone,
+                                        &caller_client,
+                                        &target.id(),
+                                    ) {
+                                        hidden_local.insert(target.id());
+                                        continue;
+                                    }
+                                    if target.rules_blocked()
+                                        || st_by_client.contains_key(&target.id())
+                                    {
+                                        continue;
+                                    }
+                                    sessions.push(target);
+                                }
+                                let remaining =
+                                    lookup_deadline.saturating_duration_since(Instant::now());
+                                let phones = match Self::push_reachable_within(
+                                    push_clone.as_ref(),
+                                    &uid,
+                                    remaining,
+                                )
+                                .await
+                                {
+                                    Ok(r) => r,
                                     Err(()) => {
                                         return Err(BackendError::Unavailable(
                                             "call participant lookup timed out".to_string(),
                                         ));
                                     }
                                 };
-                            if !eval_clone
-                                .evaluate(account, 0, &Capability::CONNECT)
-                                .allowed
-                            {
-                                continue;
+                                if sessions.len() == 1 && !phones {
+                                    let target = &sessions[0];
+                                    let client_rec = target.dm_key_record();
+                                    let target_key = if !client_rec.is_empty() {
+                                        Some(client_rec)
+                                    } else {
+                                        dm_records
+                                            .get(&target.id())
+                                            .filter(|r| !r.is_empty())
+                                            .cloned()
+                                            .or_else(|| {
+                                                srv.deps
+                                                    .state
+                                                    .as_ref()
+                                                    .and_then(|s| s.get_client(&target.id()))
+                                                    .and_then(|sc| {
+                                                        canonical_dm_key(&sc.e2e_public_key)
+                                                    })
+                                            })
+                                    };
+                                    let Some(key) = target_key else {
+                                        continue;
+                                    };
+                                    call.participants.push(CallParticipant {
+                                        unique_id: uid,
+                                        client_id: target.id(),
+                                        state: "ringing".to_string(),
+                                        public_key: key,
+                                        device_id: target.device_id(),
+                                    });
+                                } else if !sessions.is_empty() || phones {
+                                    call.participants.push(CallParticipant {
+                                        unique_id: uid,
+                                        client_id: String::new(),
+                                        state: "ringing".to_string(),
+                                        public_key: String::new(),
+                                        device_id: String::new(),
+                                    });
+                                }
                             }
-                            let mut sessions = Vec::new();
-                            for target in Self::sessions_of(&srv, &uid) {
-                                if !target.is_authed() || target.user_id() <= 0 {
-                                    continue;
-                                }
-                                if !srv.role_poke_target_visible(
-                                    &eval_clone,
-                                    &caller_client,
-                                    &target.id(),
-                                ) {
-                                    hidden_local.insert(target.id());
-                                    continue;
-                                }
-                                if target.rules_blocked() || st_by_client.contains_key(&target.id())
-                                {
-                                    continue;
-                                }
-                                sessions.push(target);
+                            if Instant::now() >= lookup_deadline {
+                                return Err(BackendError::Unavailable(
+                                    "call participant lookup timed out".to_string(),
+                                ));
                             }
-                            let remaining =
-                                lookup_deadline.saturating_duration_since(Instant::now());
-                            let phones = match Self::push_reachable_within(
-                                push_clone.as_ref(),
-                                &uid,
-                                remaining,
-                            )
-                            .await
-                            {
-                                Ok(r) => r,
-                                Err(()) => {
-                                    return Err(BackendError::Unavailable(
-                                        "call participant lookup timed out".to_string(),
-                                    ));
-                                }
-                            };
-                            if sessions.len() == 1 && !phones {
-                                let target = &sessions[0];
-                                let client_rec = target.dm_key_record();
-                                let target_key = if !client_rec.is_empty() {
-                                    Some(client_rec)
-                                } else {
-                                    dm_records
-                                        .get(&target.id())
-                                        .filter(|r| !r.is_empty())
-                                        .cloned()
-                                        .or_else(|| {
-                                            srv.deps
-                                                .state
-                                                .as_ref()
-                                                .and_then(|s| s.get_client(&target.id()))
-                                                .and_then(|sc| canonical_dm_key(&sc.e2e_public_key))
-                                        })
-                                };
-                                let Some(key) = target_key else {
-                                    continue;
-                                };
-                                call.participants.push(CallParticipant {
-                                    unique_id: uid,
-                                    client_id: target.id(),
-                                    state: "ringing".to_string(),
-                                    public_key: key,
-                                    device_id: target.device_id(),
-                                });
-                            } else if !sessions.is_empty() || phones {
-                                call.participants.push(CallParticipant {
-                                    unique_id: uid,
-                                    client_id: String::new(),
-                                    state: "ringing".to_string(),
-                                    public_key: String::new(),
-                                    device_id: String::new(),
-                                });
+                            if call.participants.len() < 2 {
+                                return Err(BackendError::Unavailable(
+                                    CallError::Denied.to_string(),
+                                ));
                             }
-                        }
-                        if Instant::now() >= lookup_deadline {
-                            return Err(BackendError::Unavailable(
-                                "call participant lookup timed out".to_string(),
-                            ));
-                        }
-                        if call.participants.len() < 2 {
-                            return Err(BackendError::Unavailable(CallError::Denied.to_string()));
-                        }
-                        *hidden_capture.lock().unwrap_or_else(|e| e.into_inner()) = hidden_local;
-                        Ok(call)
-                    })
-                }),
-            );
-            let res = match tokio::time::timeout(Duration::from_secs(5), group_fut).await {
-                Ok(r) => r,
-                Err(_) => Err(BackendError::Unavailable(
-                    "starting private group call timed out".to_string(),
-                )),
-            };
-            if res.is_ok() {
-                hidden_ids =
-                    std::mem::take(&mut *hidden_out.lock().unwrap_or_else(|e| e.into_inner()));
+                            *hidden_capture.lock().unwrap_or_else(|e| e.into_inner()) =
+                                hidden_local;
+                            Ok(call)
+                        })
+                    }),
+                );
+                let res = match tokio::time::timeout(Duration::from_secs(5), group_fut).await {
+                    Ok(r) => r,
+                    Err(_) => Err(BackendError::Unavailable(
+                        "starting private group call timed out".to_string(),
+                    )),
+                };
+                if res.is_ok() {
+                    hidden_ids =
+                        std::mem::take(&mut *hidden_out.lock().unwrap_or_else(|e| e.into_inner()));
+                }
+                res
             }
-            res
         };
 
-        let call = match call_result {
+        let mut call = match call_result {
             Ok(c) => c,
             Err(err) => {
-                drop(st);
-                drop(_meta);
+                drop(_start_guard);
                 let msg = err.to_string();
                 let wire_msg = if msg == ERR_CALL_KEY_UNAVAILABLE {
                     ERR_CALL_KEY_UNAVAILABLE
@@ -1022,13 +1205,85 @@ impl PrivateCallsManager {
             }
         };
 
-        if !hidden_ids.is_empty() {
-            st.hidden.insert(call.id.clone(), hidden_ids);
+        // Phase 3: Re-acquire locks, revalidate caller authorization and
+        // session availability, and publish atomically.
+        let abort_cleanup = {
+            let _meta = server.role_metadata_mu.lock().await;
+            let mut st = self.state.lock().await;
+            let eval_ok = server.require_role_session(client).ok().is_some_and(|ev| {
+                client.is_authed()
+                    && !client.is_closed()
+                    && client.user_id() > 0
+                    && !client.rules_blocked()
+                    && ev
+                        .evaluate(client.user_id(), 0, &Capability::CONNECT)
+                        .allowed
+            });
+            let caller_free = !st.by_client.contains_key(&cid);
+            // If any bound callee session became busy during persistence, unbind
+            // it to multi-device ringing or cancel if caller is gone.
+            let mut valid = eval_ok && caller_free;
+            if valid {
+                for part in &mut call.participants {
+                    if part.client_id != cid
+                        && !part.client_id.is_empty()
+                        && st.by_client.contains_key(&part.client_id)
+                    {
+                        if call.conversation_id.is_empty() {
+                            valid = false;
+                            break;
+                        }
+                        part.client_id.clear();
+                        part.public_key.clear();
+                        part.device_id.clear();
+                    }
+                }
+            }
+            if !valid {
+                drop(st);
+                drop(_meta);
+                drop(_start_guard);
+                let ended = call
+                    .change(&caller_uid, "leave", now_unix_secs())
+                    .ok()
+                    .map(|mut c| {
+                        c.revision = call.revision.saturating_add(1);
+                        c
+                    });
+                Some(ended)
+            } else {
+                st.max_attempted_revision
+                    .insert(call.id.clone(), call.revision);
+                if !hidden_ids.is_empty() {
+                    st.hidden.insert(call.id.clone(), hidden_ids);
+                }
+                self.publish_call_locked(&mut st, server, push, call.clone());
+                drop(st);
+                drop(_meta);
+                drop(_start_guard);
+                None
+            }
+        };
+        if let Some(ended_opt) = abort_cleanup {
+            if let Some(ended) = ended_opt {
+                save_call_cleanup_inner(
+                    Arc::clone(&self.state),
+                    Arc::clone(server),
+                    Some(Arc::clone(backend)),
+                    vec![ended],
+                )
+                .await;
+            }
+            return server
+                .send_metadata_error_for(
+                    client,
+                    origin,
+                    ERR_CODE_UNAVAILABLE,
+                    "call unavailable: session changed during setup",
+                )
+                .await;
         }
-        self.publish_call_locked(&mut st, server, push, call.clone());
         let call_id = call.id.clone();
-        drop(st);
-        drop(_meta);
 
         // Schedule ring expiry timer from `call.ring_until`, accounting for
         // time already spent in participant lookups and persistence.
@@ -1121,7 +1376,7 @@ impl PrivateCallsManager {
             if !evaluator.evaluate(account, 0, &Capability::CONNECT).allowed {
                 continue;
             }
-            let (sessions, unseen) = Self::call_targets(st, server, evaluator, caller, uid);
+            let (sessions, unseen) = self.call_targets(st, server, evaluator, caller, uid);
             for s in unseen {
                 hidden_out.insert(s.id());
             }
@@ -1351,27 +1606,94 @@ impl PrivateCallsManager {
                                                             ERR_CALL_KEY_UNAVAILABLE.to_string(),
                                                         )
                                                     } else {
-                                                        let save_res = tokio::time::timeout(
-                                                            Duration::from_secs(5),
-                                                            backend.save_private_call(&next),
-                                                        )
-                                                        .await;
-                                                        if save_res.is_err()
-                                                            || save_res.is_ok_and(|r| r.is_err())
-                                                        {
+                                                        // Advance revision strictly past any
+                                                        // previously attempted save (never reusing
+                                                        // a revision after an uncertain save outcome)
+                                                        // and serialize per-call persistence.
+                                                        let can_persist = {
+                                                            let mut p = self
+                                                                .pending
+                                                                .lock()
+                                                                .unwrap_or_else(|e| e.into_inner());
+                                                            if p.calls.contains(&call.id)
+                                                                || (unbound
+                                                                    && request.action == "accept"
+                                                                    && p.clients.contains(&cid))
+                                                            {
+                                                                false
+                                                            } else {
+                                                                p.calls.insert(call.id.clone());
+                                                                if unbound
+                                                                    && request.action == "accept"
+                                                                {
+                                                                    p.clients.insert(cid.clone());
+                                                                }
+                                                                true
+                                                            }
+                                                        };
+                                                        if !can_persist {
                                                             ActionOutcome::Refuse(
                                                                 ERR_CODE_UNAVAILABLE,
-                                                                "call change could not be saved"
+                                                                "call transition already in progress"
                                                                     .to_string(),
                                                             )
                                                         } else {
-                                                            self.publish_call_locked(
-                                                                &mut st,
-                                                                server,
-                                                                push,
-                                                                next.clone(),
+                                                            let _op_guard = PendingOpGuard {
+                                                                pending: Arc::clone(&self.pending),
+                                                                clients: if unbound
+                                                                    && request.action == "accept"
+                                                                {
+                                                                    vec![cid.clone()]
+                                                                } else {
+                                                                    Vec::new()
+                                                                },
+                                                                call_id: Some(call.id.clone()),
+                                                                count_start: false,
+                                                            };
+                                                            reserve_next_revision(
+                                                                &mut st, &mut next,
                                                             );
-                                                            ActionOutcome::Reply(next)
+                                                            let expected_rev = call.revision;
+                                                            drop(st);
+                                                            let save_res = tokio::time::timeout(
+                                                                Duration::from_secs(5),
+                                                                backend.save_private_call(&next),
+                                                            )
+                                                            .await;
+                                                            if save_res.is_err()
+                                                                || save_res
+                                                                    .is_ok_and(|r| r.is_err())
+                                                            {
+                                                                ActionOutcome::Refuse(
+                                                                    ERR_CODE_UNAVAILABLE,
+                                                                    "call change could not be saved"
+                                                                        .to_string(),
+                                                                )
+                                                            } else {
+                                                                let mut st =
+                                                                    self.state.lock().await;
+                                                                let still_current = st
+                                                                    .calls
+                                                                    .get(&next.id)
+                                                                    .is_some_and(|cur| {
+                                                                        cur.revision == expected_rev
+                                                                    });
+                                                                if !still_current {
+                                                                    ActionOutcome::Refuse(
+                                                                        ERR_CODE_UNAVAILABLE,
+                                                                        "call state changed during save"
+                                                                            .to_string(),
+                                                                    )
+                                                                } else {
+                                                                    self.publish_call_locked(
+                                                                        &mut st,
+                                                                        server,
+                                                                        push,
+                                                                        next.clone(),
+                                                                    );
+                                                                    ActionOutcome::Reply(next)
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -1478,7 +1800,8 @@ impl PrivateCallsManager {
                 } else {
                     "leave"
                 };
-                if let Ok(next) = call.change(&p.unique_id, action, now_unix_secs()) {
+                if let Ok(mut next) = call.change(&p.unique_id, action, now_unix_secs()) {
+                    reserve_next_revision(&mut st, &mut next);
                     self.publish_call_locked(&mut st, server, push, next.clone());
                     updated = Some(next);
                 }
@@ -1526,7 +1849,8 @@ impl PrivateCallsManager {
                 } else {
                     "leave"
                 };
-                if let Ok(next) = call.change(uid, action, now) {
+                if let Ok(mut next) = call.change(uid, action, now) {
+                    reserve_next_revision(&mut st, &mut next);
                     self.publish_call_locked(&mut st, server, push, next.clone());
                     updated.push(next);
                 }
@@ -1668,10 +1992,11 @@ async fn expire_private_call_inner(
             if now < call.ring_until {
                 Err((call.ring_until - now) as u64)
             } else {
-                let (next, changed) = call.expire(now);
+                let (mut next, changed) = call.expire(now);
                 if !changed {
                     return;
                 }
+                reserve_next_revision(&mut st, &mut next);
                 publish_call_locked_inner(
                     &mut st,
                     &server,
@@ -1794,6 +2119,7 @@ async fn retire_private_call_inner(
             } else {
                 st.calls.remove(&call_id);
                 st.hidden.remove(&call_id);
+                st.max_attempted_revision.remove(&call_id);
                 false
             }
         };

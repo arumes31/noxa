@@ -622,7 +622,7 @@ pub fn stream_timing_query(raw: &str) -> Option<StreamTimingRequest> {
 /// forwarding headers (`health.DirectLoopback` in `stream_operator_timing.go`).
 #[must_use]
 pub fn is_direct_loopback(remote_ip: IpAddr, headers: &HashMap<String, String>) -> bool {
-    if !remote_ip.is_loopback() {
+    if !remote_ip.to_canonical().is_loopback() {
         return false;
     }
     for key in headers.keys() {

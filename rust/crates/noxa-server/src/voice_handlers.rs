@@ -5,7 +5,7 @@
 //! `voice_diagnostics.go`, `voice_queue.go`, `audio_state.go`,
 //! `native_peer.go`, `role_media_controls.go`, and `role_publishers.go`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -29,10 +29,11 @@ use noxa_netproto::{
 };
 use noxa_state::Client as StateClient;
 use noxa_webrtc::{
-    CanTalkFn, CanVideoFn, LocalCandidateCallback, OfferSenderFn, OnSpeakingFn, PeerError,
-    PublisherAccess, PublisherGuardFn, SLOT_SCREEN, StreamRouteDiagnostics, StreamRouteRequest,
-    StreamTimingDiagnostics, StreamTimingRequest, VideoPublication, Voice as WebRtcVoice,
-    native_peer_id, now_time, unix_milli,
+    CanTalkFn, CanVideoFn, LocalCandidateCallback, OfferSenderFn, OnSpeakingFn,
+    PeerConnectedCallback, PeerError, PublisherAccess, PublisherGuardFn, SLOT_SCREEN,
+    StreamRouteDiagnostics, StreamRouteRequest, StreamTimingDiagnostics, StreamTimingRequest,
+    UpstreamTimingSession, VideoPublication, Voice as WebRtcVoice, native_peer_id, now_time,
+    unix_milli,
 };
 use serde::Serialize;
 
@@ -222,6 +223,8 @@ pub trait MediaVoiceBackend: Send + Sync {
     fn set_video_handlers(&self, _can_video: Option<CanVideoFn>) {}
 
     fn set_offer_sender(&self, _sender: Option<OfferSenderFn>) {}
+
+    fn set_peer_state_handler(&self, _cb: PeerConnectedCallback) {}
 
     fn close_peer(&self, client_id: &str);
 
@@ -528,6 +531,10 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
         self.voice.set_offer_sender(sender);
     }
 
+    fn set_peer_state_handler(&self, cb: PeerConnectedCallback) {
+        self.voice.set_peer_state_handler(cb);
+    }
+
     fn close_peer(&self, client_id: &str) {
         self.voice.close_peer(client_id);
     }
@@ -717,10 +724,180 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
                 .set_video_preview(publisher, slot, generation, jpeg, now, active)
                 .map_err(|e| e.to_string())?;
         }
-        self.voice
-            .router()
-            .set_video_preview_timestamp_ms(publisher, slot, unix_milli(now));
+        self.voice.router().set_video_preview_timestamp_ms(
+            publisher,
+            slot,
+            generation,
+            unix_milli(now),
+        );
         Ok(())
+    }
+
+    fn supports_stream_diagnostics(&self) -> bool {
+        true
+    }
+
+    fn stream_diagnostics(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        session: u64,
+    ) -> Result<VideoStreamDiagnostics, String> {
+        let valid = self
+            .voice
+            .video_publications(subscriber)
+            .into_iter()
+            .any(|p| p.publisher_id == publisher && p.slot == slot && p.generation == generation);
+        if !valid {
+            return Err("stream publication not found".to_string());
+        }
+        Ok(VideoStreamDiagnostics {
+            publisher_id: publisher.to_string(),
+            slot: slot.to_string(),
+            generation,
+            session,
+            sampled_at: unix_milli(now_time()),
+            ..Default::default()
+        })
+    }
+
+    fn video_operator_diagnostics(&self) -> Option<VideoOperatorDiagnostics> {
+        let (sampled_at, truncated, raw_pubs) =
+            self.voice.router().video_operator_diagnostics_snapshot(
+                noxa_netproto::MAX_VIDEO_OPERATOR_PUBLICATIONS,
+                noxa_netproto::MAX_VIDEO_OPERATOR_VIEWERS,
+            );
+        let publications = raw_pubs
+            .into_iter()
+            .map(
+                |(publisher_id, slot, generation, channel_id, viewers_truncated, raw_viewers)| {
+                    let viewers = raw_viewers
+                        .into_iter()
+                        .map(
+                            |(client_id, output_exists)| noxa_netproto::VideoOperatorViewer {
+                                client_id,
+                                watching: true,
+                                output_exists,
+                                output_active: output_exists,
+                                ..Default::default()
+                            },
+                        )
+                        .collect();
+                    noxa_netproto::VideoOperatorPublication {
+                        publisher_id,
+                        slot,
+                        generation,
+                        channel_id,
+                        viewers,
+                        viewers_truncated,
+                        ..Default::default()
+                    }
+                },
+            )
+            .collect();
+        Some(VideoOperatorDiagnostics {
+            sampled_at,
+            publications,
+            truncated,
+        })
+    }
+
+    fn voice_diagnostics(&self, client_id: &str) -> Option<VoiceTransportDiagnostics> {
+        let conn_state = self
+            .voice
+            .engine()
+            .peer_connection(client_id)
+            .map(|pc| format!("{:?}", pc.connection_state()).to_ascii_lowercase())
+            .unwrap_or_else(|| "disconnected".to_string());
+        let receiver_reports = self
+            .voice
+            .router()
+            .voice_receiver_reports(client_id)
+            .into_iter()
+            .map(|(publisher_id, slot)| noxa_netproto::VoiceServerTrack {
+                publisher_id,
+                slot,
+                ..Default::default()
+            })
+            .collect();
+        Some(VoiceTransportDiagnostics {
+            connection_state: conn_state,
+            receiver_reports,
+            paths: Vec::new(),
+        })
+    }
+
+    fn stream_route_diagnostics(
+        &self,
+        req: &StreamRouteRequest,
+    ) -> Result<StreamRouteDiagnostics, String> {
+        let Some(channel_id) = self.voice.router().channel_of(&req.publisher_id) else {
+            return Err("stream route unavailable".to_string());
+        };
+        let active = self
+            .voice
+            .video_publications(&req.publisher_id)
+            .into_iter()
+            .any(|p| {
+                p.publisher_id == req.publisher_id
+                    && p.slot == req.slot
+                    && (req.generation == 0 || p.generation == req.generation)
+            });
+        if !active {
+            return Err("stream route unavailable".to_string());
+        }
+        Ok(StreamRouteDiagnostics {
+            sampled_at: unix_milli(now_time()),
+            publisher_id: req.publisher_id.clone(),
+            slot: req.slot.clone(),
+            generation: req.generation,
+            channel_id,
+            ssrc: req.ssrc,
+            rid: String::new(),
+            ingress_started_at: 0,
+            peer_id: req.publisher_id.clone(),
+            route_token: req.route_token.clone(),
+            local: Default::default(),
+            remote: Default::default(),
+        })
+    }
+
+    fn stream_timing_diagnostics(
+        &self,
+        req: &StreamTimingRequest,
+        action: &str,
+    ) -> Result<StreamTimingDiagnostics, String> {
+        let now = now_time();
+        let mut guard = self
+            .voice
+            .router()
+            .timing_diagnostic()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match action {
+            "start" => {
+                let sess = UpstreamTimingSession::new(req.clone(), now, false);
+                let snap = sess.snapshot(now);
+                *guard = Some(sess);
+                Ok(snap)
+            }
+            "stop" => {
+                let Some(sess) = guard.as_ref() else {
+                    return Err("timing unavailable".to_string());
+                };
+                sess.stop("operator_stop", now);
+                Ok(sess.snapshot(now))
+            }
+            "read" | "" => {
+                let Some(sess) = guard.as_ref() else {
+                    return Err("timing unavailable".to_string());
+                };
+                Ok(sess.snapshot(now))
+            }
+            other => Err(format!("unsupported timing action: {other}")),
+        }
     }
 
     fn video_preview(
@@ -1137,12 +1314,22 @@ pub fn resolve_talk(
 #[derive(Debug, Clone, Default)]
 pub struct VoiceConnecting {
     since: Arc<Mutex<HashMap<String, Instant>>>,
+    connected: Arc<Mutex<HashSet<String>>>,
 }
 
 impl VoiceConnecting {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reports whether `client_id`'s SFU peer has reported `connected`.
+    #[must_use]
+    pub fn is_connected(&self, client_id: &str) -> bool {
+        self.connected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(client_id)
     }
 
     /// Marks `client_id` as connecting and schedules automatic expiry after
@@ -1217,6 +1404,10 @@ impl VoiceConnecting {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(client_id);
+        self.connected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(client_id);
     }
 
     /// Reports whether `client_id` is currently marked connecting.
@@ -1231,9 +1422,17 @@ impl VoiceConnecting {
     /// Handles an SFU peer state transition (`onPeerState` in `voice_connecting.go`).
     pub fn on_peer_state(&self, server: &Arc<TcpServer>, client_id: &str, connected: bool) {
         if connected {
+            self.connected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(client_id.to_string());
             self.clear(server, client_id, None);
             return;
         }
+        self.connected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(client_id);
         if let Some(state) = server.deps.state.as_ref()
             && let Some(member) = state.get_client(client_id)
             && member.channel_id > 0

@@ -293,14 +293,20 @@ impl VideoWatchManager {
         self.recording_consumer = check.map(|f| Box::new(f) as RecordingCheckFn);
     }
 
-    pub fn set_preview_timestamp_ms(&mut self, publisher: &str, slot: &str, captured_ms: i64) {
-        self.preview_captured_ms.insert(
-            PublicationKey {
-                publisher: publisher.to_owned(),
-                slot: slot.to_owned(),
-            },
-            captured_ms,
-        );
+    pub fn set_preview_timestamp_ms(
+        &mut self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        captured_ms: i64,
+    ) {
+        let key = PublicationKey {
+            publisher: publisher.to_owned(),
+            slot: slot.to_owned(),
+        };
+        if self.publications.get(&key).copied() == Some(generation) {
+            self.preview_captured_ms.insert(key, captured_ms);
+        }
     }
 
     fn publisher_allowed(&self, subscriber: &str, publisher: &str) -> bool {

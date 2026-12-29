@@ -604,6 +604,12 @@ impl ChatContentExtension {
             }
             voice.join_channel(client_id, channel_id);
         }
+        if channel_id > 0
+            && let Some(ext) = server.deps.extension_dispatcher.as_ref()
+            && let Some(arc_srv) = server.self_arc()
+        {
+            ext.on_channel_joined(&arc_srv, client_id);
+        }
         let rotated_scope = if previous_channel_id > 0 && previous_channel_id != channel_id {
             Some(previous_channel_id)
         } else {

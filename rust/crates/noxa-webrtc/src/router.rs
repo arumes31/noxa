@@ -2719,12 +2719,19 @@ impl Router {
     }
 
     /// Publishes the capture timestamp for a committed screen-share preview so
-    /// `video_publications` advertises a nonzero `preview_at` to viewers.
-    pub fn set_video_preview_timestamp_ms(&self, publisher: &str, slot: &str, captured_ms: i64) {
+    /// `video_publications` advertises a nonzero `preview_at` to viewers, only
+    /// while the publication still matches `generation`.
+    pub fn set_video_preview_timestamp_ms(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        captured_ms: i64,
+    ) {
         self.watch_mgr
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .set_preview_timestamp_ms(publisher, slot, captured_ms);
+            .set_preview_timestamp_ms(publisher, slot, generation, captured_ms);
     }
 
     pub fn source_timing(&self) -> &SourceTimingTable {
@@ -2733,6 +2740,95 @@ impl Router {
 
     pub fn timing_diagnostic(&self) -> &Mutex<Option<UpstreamTimingSession>> {
         &self.timing_diagnostic
+    }
+
+    /// Snapshots active publications and viewers for operator `/debug/streams`
+    /// diagnostics as `(sampled_at_ms, truncated, publications)` where each
+    /// publication is `(publisher_id, slot, generation, channel_id, viewers_truncated, viewers)`
+    /// and each viewer is `(client_id, output_exists)`.
+    #[allow(clippy::type_complexity)]
+    pub fn video_operator_diagnostics_snapshot(
+        &self,
+        max_publications: usize,
+        max_viewers: usize,
+    ) -> (
+        i64,
+        bool,
+        Vec<(String, String, u64, i64, bool, Vec<(String, bool)>)>,
+    ) {
+        let now_ms = crate::rtp::unix_milli(now_time());
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let wm = self.watch_mgr.read().unwrap_or_else(|e| e.into_inner());
+        let mut all_pubs: Vec<(String, String, u64, i64)> = Vec::new();
+        for (client_id, &ch_id) in &st.client_chan {
+            for pub_item in wm.video_publications(client_id) {
+                if pub_item.publisher_id == *client_id {
+                    all_pubs.push((
+                        pub_item.publisher_id,
+                        pub_item.slot,
+                        pub_item.generation,
+                        ch_id,
+                    ));
+                }
+            }
+        }
+        all_pubs.sort();
+        all_pubs.dedup();
+        let truncated = all_pubs.len() > max_publications;
+        all_pubs.truncate(max_publications);
+
+        let mut publications = Vec::with_capacity(all_pubs.len());
+        for (publisher_id, slot, generation, channel_id) in all_pubs {
+            let mut viewers = Vec::new();
+            let mut viewers_truncated = false;
+            if let Some(members) = st.members.get(&channel_id) {
+                for sub_id in members {
+                    if sub_id == &publisher_id {
+                        continue;
+                    }
+                    let (watching_pairs, _) = wm.video_watch_pairs(sub_id);
+                    let watching = watching_pairs
+                        .iter()
+                        .any(|(p, s)| p == &publisher_id && s == &slot);
+                    if !watching {
+                        continue;
+                    }
+                    if viewers.len() >= max_viewers {
+                        viewers_truncated = true;
+                        break;
+                    }
+                    let output_exists = st
+                        .pub_tracks
+                        .get(sub_id)
+                        .and_then(|m| m.get(&publisher_id))
+                        .is_some_and(|pt| pt.video.contains_key(&slot));
+                    viewers.push((sub_id.clone(), output_exists));
+                }
+            }
+            publications.push((
+                publisher_id,
+                slot,
+                generation,
+                channel_id,
+                viewers_truncated,
+                viewers,
+            ));
+        }
+        (now_ms, truncated, publications)
+    }
+
+    /// Snapshots active audio output `(publisher_id, slot)` tracks for `client_id`.
+    pub fn voice_receiver_reports(&self, client_id: &str) -> Vec<(String, String)> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        if let Some(by_pub) = st.pub_tracks.get(client_id) {
+            for (pub_id, pt) in by_pub {
+                for slot in pt.audio.keys() {
+                    out.push((pub_id.clone(), slot.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Sets subscriber's preferred simulcast quality (`"high"`, `"mid"`, `"low"`)
