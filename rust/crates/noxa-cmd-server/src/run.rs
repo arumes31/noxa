@@ -1226,6 +1226,14 @@ async fn run_with_store_inner(
         );
     }
 
+    let quic_tls_cert = if cfg.tls_enabled && cfg.quic_enabled {
+        tls_cert.as_ref().map(|c| TlsCertificate {
+            chain: c.chain.clone(),
+            key: c.key.clone_key(),
+        })
+    } else {
+        None
+    };
     if let Some(cert) = tls_cert {
         tcp_server.use_tls_material(cert, tls_fp);
     }
@@ -1425,6 +1433,42 @@ async fn run_with_store_inner(
             ts.start().await
         });
     }
+    let quic_task = if let Some(qcert) = quic_tls_cert {
+        if tcp_server.quic_port_shared() {
+            tracing::warn!(
+                addr = %tcp_server.quic_addr(),
+                "QUIC control listener skipped: another UDP listener uses its port"
+            );
+            None
+        } else {
+            let qaddr = tcp_server.quic_addr();
+            if qaddr.ends_with(":0") && cfg.quic_addr.is_empty() {
+                None
+            } else {
+                match TcpServer::bind_quic_endpoint(&qaddr, &qcert).await {
+                    Ok(endpoint) => {
+                        if let Ok(bound) = endpoint.local_addr() {
+                            tracing::info!(addr = %bound, "QUIC control listener started");
+                        }
+                        let ts = Arc::clone(&tcp_server);
+                        Some(tokio::spawn(async move { ts.serve_quic(endpoint).await }))
+                    }
+                    Err(err) => {
+                        // QUIC is optional alongside TCP TLS 1.3; a busy UDP port
+                        // must not stop the server. Clients fall back to TCP.
+                        tracing::warn!(
+                            addr = %qaddr,
+                            error = %err,
+                            "QUIC control listener unavailable, serving TCP only"
+                        );
+                        None
+                    }
+                }
+            }
+        }
+    } else {
+        None
+    };
     let (query_ready_tx, query_ready_rx) = oneshot::channel::<SocketAddr>();
     {
         let qs = Arc::clone(&query_server);
@@ -1613,6 +1657,31 @@ async fn run_with_store_inner(
     }
     if let Err(err) = tcp_server.shutdown(remaining()).await {
         run_err = join_shutdown_error(run_err, "TCP control server", Some(&err), false);
+    }
+    if let Some(mut qt) = quic_task {
+        match tokio::time::timeout(remaining(), &mut qt).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                run_err = join_shutdown_error(run_err, "QUIC control server", Some(&err), false);
+            }
+            Ok(Err(err)) => {
+                run_err = join_shutdown_error(
+                    run_err,
+                    "QUIC control server",
+                    Some(&err.to_string()),
+                    false,
+                );
+            }
+            Err(_) => {
+                qt.abort();
+                run_err = join_shutdown_error(
+                    run_err,
+                    "QUIC control server",
+                    Some("context deadline exceeded"),
+                    false,
+                );
+            }
+        }
     }
     query_server.close().await;
     match grpc_shutdown.await {

@@ -317,6 +317,16 @@ feature `deterministic-for-parity` outside a dev-dependency.
   console timestamps default to UTC (`Z`) unless a fixed timezone offset
   is configured via `with_offset`.
 
+- `noxa-quicconn`: wraps `quinn 0.11` (`quinn-proto 0.11.19+`, `rustls-aws-lc-rs`,
+  zero `ring` on all native targets per ADR-012/ADR-015) as a Tokio
+  `AsyncRead` + `AsyncWrite` stream (`QuicConn`) with `ALPN = "noxa-control/1"`,
+  500 ms close linger (`CLOSE_LINGER`) on explicit `close()` and on `Drop`,
+  idempotent `close()`, `io::ErrorKind::NotConnected` after local close, and
+  dynamic `remote_addr()` across QUIC path migration. Wired into `noxa-server`
+  (`TcpServer::bind_quic_endpoint`, `run_quic_listener`, `serve_quic`,
+  `quic_addr`, `quic_port_shared`, QUIC Retry source-address validation,
+  shared pre-auth caps & auth deadline, `"quic"` transport label) and
+  `noxa-cmd-server` alongside TCP TLS 1.3.
 - `noxa-tlscert`: a certificate it makes has the same fields as Go's and
   its three extensions in another order (names, key usage, extended key
   usage; Go: key usage, extended key usage, names). The key exchange groups
@@ -1189,7 +1199,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
 | 0 | `internal/mediacc/ntp/` | 24 | B | gated (`ntp-rs`, through an adapter) |
 | 0 | `internal/mediacc/sim/` | 1 | - | skip: test helper |
 | 0 | `internal/netguard/` | 26 | B | gated (`netguard-rs`, through an adapter) |
-| 0 | `internal/quicconn/` | 60 | C | todo |
+| 0 | `internal/quicconn/` | 60 | - | done: ported in `noxa-quicconn` (`quinn` 0.11 + `aws-lc-rs`, ADR-015) and wired into `noxa-server` / `noxa-cmd-server` |
 | 0 | `internal/retention/` | 38 | C | part (16 lines): the rounds after a tick are checked in Rust only |
 | 0 | `internal/rules/` | 96 | C | golden (102 lines) |
 | 0 | `internal/safecast/` | 56 | A | matches (`safecast-rs`); gate open: error cases, ADR-009 |

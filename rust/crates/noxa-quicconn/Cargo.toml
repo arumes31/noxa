@@ -1,0 +1,20 @@
+[package]
+name = "noxa-quicconn"
+description = "QUIC connection + single bidirectional stream adapter for the noXa control channel (port of internal/quicconn)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+noxa-tlscert = { path = "../noxa-tlscert" }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio = { version = "1.55.0", features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

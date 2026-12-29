@@ -1409,6 +1409,7 @@ pub(crate) enum LifecycleState {
 pub(crate) struct LifecycleInner {
     pub state: LifecycleState,
     pub local_addr: Option<std::net::SocketAddr>,
+    pub quic_local_addr: Option<std::net::SocketAddr>,
     pub tls_fingerprint: String,
     pub tls_cert: Option<Arc<TlsCertificate>>,
     pub active_conns: usize,
@@ -1525,6 +1526,7 @@ impl TcpServer {
             lifecycle: Mutex::new(LifecycleInner {
                 state: LifecycleState::New,
                 local_addr: None,
+                quic_local_addr: None,
                 tls_fingerprint: String::new(),
                 tls_cert: None,
                 active_conns: 0,
@@ -1638,6 +1640,15 @@ impl TcpServer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .local_addr
+    }
+
+    /// Returns the bound QUIC control listener address while running.
+    #[must_use]
+    pub fn quic_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quic_local_addr
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
