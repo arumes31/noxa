@@ -3,6 +3,7 @@
 
 pub mod candidate_budget;
 pub mod measurement;
+pub mod rtc_peer;
 pub mod tls;
 
 use std::collections::VecDeque;
@@ -35,6 +36,10 @@ pub use candidate_budget::{
     bounded_ice_servers,
 };
 pub use measurement::{BenchmarkResult, Measurement, Timing, timing};
+pub use rtc_peer::{
+    BENCHMARK_STREAM_ID, BENCHMARK_TRACK_ID, LocalCandidate, RtcMediaPeer, RtcMediaPeerConfig,
+    RtcMediaPeerFactory,
+};
 pub use tls::{PinError, parse_pin, trusted_tls_config, verify_pinned_certs};
 
 /// Boxed `Send` future for [`MediaPeer`] and [`MediaPeerFactory`] methods.
@@ -458,6 +463,7 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], Error> {
 async fn authenticate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     c: &mut Control<R, W>,
     server_password: &str,
+    client_version: &str,
 ) -> Result<(WireAuthResponse, WireServerInfoResponse), Error> {
     let secret = StaticSecret::from(random_bytes::<32>()?);
     let public = PublicKey::from(&secret);
@@ -470,7 +476,7 @@ async fn authenticate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         server_password: server_password.to_owned(),
         authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.to_owned()],
         x25519_public_key: STANDARD.encode(public.as_bytes()),
-        client_version: noxa_version::short(),
+        client_version: client_version.to_owned(),
     };
     c.write_json(MSG_AUTHENTICATE, &request).await?;
     let frame = c.read_until(MSG_AUTH_RESPONSE).await?;
@@ -523,37 +529,21 @@ async fn join_echo<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Runs the benchmark safety handshake and returns [`Error::WebRtcUnavailable`]
-/// once a live WebRTC peer connection would be required. Use [`run_with_peer`]
-/// to supply a [`MediaPeerFactory`].
+/// Runs the complete synthetic RTP benchmark using live `rtc` 0.21.5
+/// (`crypto-aws-lc-rs`, zero `ring`) WebRTC peers: 20 seconds of synthetic
+/// Opus packets followed by a 2-second drain, bounded to 45 seconds total.
 pub async fn run(
     options: Options,
     progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
 ) -> Result<BenchmarkResult, Error> {
-    struct UnavailableFactory;
-    impl MediaPeerFactory for UnavailableFactory {
-        fn create_peer(
-            &self,
-            _ice_servers: Vec<IceServer>,
-            _events: mpsc::UnboundedSender<PeerEvent>,
-        ) -> BoxFuture<'_, Result<Arc<dyn MediaPeer>, String>> {
-            Box::pin(async { Err(Error::WebRtcUnavailable.to_string()) })
-        }
-    }
-    match run_with_peer(
+    run_with_optional_peer(
         options,
         progress,
         Duration::from_secs(20),
         Duration::from_secs(2),
-        &UnavailableFactory,
+        None,
     )
     .await
-    {
-        Err(Error::Message(m)) if m == Error::WebRtcUnavailable.to_string() => {
-            Err(Error::WebRtcUnavailable)
-        }
-        other => other,
-    }
 }
 
 /// Runs the complete synthetic RTP benchmark over a pinned TLS 1.3 control
@@ -564,6 +554,16 @@ pub async fn run_with_peer(
     duration: Duration,
     drain: Duration,
     peer_factory: &dyn MediaPeerFactory,
+) -> Result<BenchmarkResult, Error> {
+    run_with_optional_peer(options, progress, duration, drain, Some(peer_factory)).await
+}
+
+async fn run_with_optional_peer(
+    options: Options,
+    progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+    duration: Duration,
+    drain: Duration,
+    peer_factory: Option<&dyn MediaPeerFactory>,
 ) -> Result<BenchmarkResult, Error> {
     let tls_cfg = trusted_tls_config(&options.fingerprint)?;
     tokio::time::timeout(
@@ -580,7 +580,7 @@ async fn run_inner(
     progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
     duration: Duration,
     drain: Duration,
-    peer_factory: &dyn MediaPeerFactory,
+    peer_factory: Option<&dyn MediaPeerFactory>,
 ) -> Result<BenchmarkResult, Error> {
     let report = |phase: &str, seconds: i64| {
         if let Some(cb) = &progress {
@@ -592,10 +592,17 @@ async fn run_inner(
     };
     report("connecting", 0);
 
+    // Resolve binary version off the async worker thread while still bounded
+    // by the overall 45-second benchmark timeout.
+    let client_version = tokio::task::spawn_blocking(noxa_version::short)
+        .await
+        .unwrap_or_else(|_| noxa_version::DEFAULT_VERSION.to_owned());
+
     let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&options.address))
         .await
         .map_err(|_| Error::Message("benchmark connection failed: timeout".into()))?
         .map_err(|e| Error::Message(format!("benchmark connection failed: {e}")))?;
+    let resolved_peer_addr = tcp.peer_addr().ok();
 
     let connector = TlsConnector::from(Arc::new(tls_cfg));
     let server_name = server_name_for_address(&options.address);
@@ -609,7 +616,8 @@ async fn run_inner(
     let mut ctrl = Control::new(reader, writer);
 
     let (auth, info) = tokio::time::timeout(Duration::from_secs(15), async {
-        let (auth, info) = authenticate(&mut ctrl, &options.server_password).await?;
+        let (auth, info) =
+            authenticate(&mut ctrl, &options.server_password, &client_version).await?;
         join_echo(&mut ctrl, &auth.client_id, info.echo_channel_id).await?;
         Ok::<_, Error>((auth, info))
     })
@@ -634,7 +642,18 @@ async fn run_inner(
     let ice_servers = bounded_ice_servers(&raw_ice);
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let peer = peer_factory
+    let default_factory;
+    let factory: &dyn MediaPeerFactory = match peer_factory {
+        Some(f) => f,
+        None => {
+            let target = resolved_peer_addr
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| options.address.clone());
+            default_factory = RtcMediaPeerFactory::for_address(&target);
+            &default_factory
+        }
+    };
+    let peer = factory
         .create_peer(ice_servers, event_tx)
         .await
         .map_err(Error::Message)?;
@@ -1545,6 +1564,8 @@ mod tests {
         }
 
         let (options, _) = spawn_fixture_server(true, true, false).await;
+        // Warm up one-time binary fingerprint before starting the 15s assertion timeout.
+        let _ = tokio::task::spawn_blocking(noxa_version::short).await;
         let res = tokio::time::timeout(
             Duration::from_secs(15),
             run_with_peer(
@@ -1750,6 +1771,8 @@ mod tests {
             writes: Arc::clone(&writes),
             closed: Arc::clone(&closed),
         };
+        // Warm up one-time binary fingerprint before starting the 15s assertion timeout.
+        let _ = tokio::task::spawn_blocking(noxa_version::short).await;
         let err = tokio::time::timeout(
             Duration::from_secs(15),
             run_with_peer(

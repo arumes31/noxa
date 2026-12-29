@@ -1,11 +1,16 @@
-//! In-process receiver for [`noxa_nativesender::Sender`]: answers native
+//! In-process and live `rtc` 0.21.5 (`crypto-aws-lc-rs`, zero `ring`)
+//! loopback receivers for [`noxa_nativesender::Sender`]: answers native
 //! offers, exchanges ICE candidates, depacketizes H.264 RTP packets into
 //! Annex-B access units, and decrypts H.264 and Opus frames identically to
 //! LiveKit's `decodeFunction` (port of `internal/nativesender/sendertest`).
 
+pub mod rtc_receiver;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
+
+pub use rtc_receiver::RtcLoopbackReceiver;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Nonce};
