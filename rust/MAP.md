@@ -1106,6 +1106,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
   (`ProcessLauncher`, `HandoverPlatform`, `SecretProtector`,
   `WindowPlacementBackend`, `ExclusiveRename`) without `unsafe` in portable
   code; logging goes through `tracing`.
+- `noxa-client-audio`: the voice engine that the browser provided before.
+  Microphone processing (echo cancellation, noise suppression, gain, voice
+  activation, push-to-talk), Opus with FEC and DTX, adaptive jitter buffer,
+  per-user volume, limiter, spatial mixer and microphone check. Devices are
+  WASAPI streams from `noxa-client-win32`; other platforms report
+  `Unsupported`. Device IDs saved by the browser client name no Windows device
+  and become the default device, reported once.
 - `noxa-ui` (Phase 7 Wave 7E): native `egui` 0.38.1 design-system crate and
   desktop UI shell (`#![forbid(unsafe_code)]`, pure-Rust `egui` with
   `default-features = false` so `epaint_default_fonts` / `OFL-1.1` /
