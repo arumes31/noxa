@@ -397,13 +397,17 @@ async fn test_pprof_endpoints_are_opt_in_and_loopback_only() {
 
     let enabled = HealthServer::new("127.0.0.1:0", None);
     register_pprof_endpoints(&enabled, true);
-    for path in [
-        "/debug/pprof/",
-        "/debug/pprof/goroutine?debug=1",
-        "/debug/pprof/cmdline",
-    ] {
+    for path in ["/debug/pprof/", "/debug/pprof/cmdline"] {
         let resp = (enabled.handler())(make_req(Method::GET, path, "127.0.0.1:1234", &[])).await;
         assert_eq!(resp.status(), StatusCode::OK, "local GET {path} failed");
+    }
+    for path in [
+        "/debug/pprof/goroutine?debug=1",
+        "/debug/pprof/profile",
+        "/debug/pprof/trace",
+    ] {
+        let resp = (enabled.handler())(make_req(Method::GET, path, "127.0.0.1:1234", &[])).await;
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "{path}");
     }
 
     let remote_resp = (enabled.handler())(make_req(
@@ -1001,8 +1005,8 @@ async fn test_start_service_reports_panic_exit() {
 
 #[test]
 fn test_normalize_listen_addr() {
-    assert_eq!(normalize_listen_addr(":12333"), "0.0.0.0:12333");
-    assert_eq!(normalize_listen_addr(" :12342 "), "0.0.0.0:12342");
+    assert_eq!(normalize_listen_addr(":12333"), "[::]:12333");
+    assert_eq!(normalize_listen_addr(" :12342 "), "[::]:12342");
     assert_eq!(normalize_listen_addr("127.0.0.1:12337"), "127.0.0.1:12337");
     assert_eq!(normalize_listen_addr("[::]:12333"), "[::]:12333");
     assert_eq!(normalize_listen_addr("::1"), "::1");

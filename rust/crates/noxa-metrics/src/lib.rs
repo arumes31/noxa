@@ -1,6 +1,7 @@
 //! Prometheus and OpenMetrics registry with a narrow [`Sink`] trait and
 //! bounded label allowlists (port of `internal/metrics`).
 
+mod process;
 mod render;
 
 use std::collections::BTreeMap;
@@ -752,7 +753,8 @@ impl Metrics {
         }
         let _guard = Guard(&self.in_flight);
 
-        let families = self.gather();
+        let mut families = self.gather();
+        families.extend(process::families());
         if let Some(content_type) = accept_header.and_then(negotiate_openmetrics) {
             ScrapeResponse {
                 status: 200,
