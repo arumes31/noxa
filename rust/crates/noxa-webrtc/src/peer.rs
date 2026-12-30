@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,9 @@ use noxa_mediacc_gcc::{
     NoOpPacer, RtcpPacket as GccRtcpPacket, SendSideBwe, SendSideBweConfig, TRANSPORT_CC_URI,
 };
 use rtc::ice::mdns::MulticastDnsMode;
-use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
+use rtc::interceptor::{
+    Attribute, AttributedPacket, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket,
+};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::certificate::RTCCertificate;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
@@ -41,6 +43,9 @@ use rtc::rtcp::sender_report::SenderReport as RtcSenderReport;
 use rtc::rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk as RtcTwccChunk, SymbolTypeTcc, TransportLayerCc as RtcTransportLayerCc,
 };
+use rtc::rtcp::transport_feedbacks::transport_layer_nack::{
+    NackPair as RtcNackPair, TransportLayerNack as RtcTransportLayerNack,
+};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RTCRtpHeaderExtensionCapability, RtpCodecKind,
@@ -59,6 +64,9 @@ use tracing::{debug, info, warn};
 use crate::codec::{VideoBounds, admitted_video_formats};
 use crate::media_delivery::{MediaWriteError, TrackWriter};
 use crate::media_egress::{EgressLookup, MediaEgressRegistry, MediaPacketKind};
+use crate::media_feedback::{
+    RepairNackFilter, RepairReceiptToken, bounded_transport_feedback, observe_repair_receipt,
+};
 use crate::media_pacer::{MEDIA_INITIAL_BITRATE, MediaPacer};
 use crate::media_socket::{MEDIA_OPUS_PAYLOAD_TYPE, MediaUdpSocket};
 use crate::peer_video_repair_rtt::{
@@ -75,6 +83,9 @@ use crate::sdp_helpers::{
     description_candidates, extract_sdp_pwd, extract_sdp_ufrag, filter_sdp_candidates,
     inspect_offered_video_sections, offer_restarts_ice, stabilize_offer_extensions,
 };
+
+use crate::video_startup::VideoReceiverRecoveryState;
+use noxa_webrtc_nackgen::{NackPair, TransportLayerNack};
 
 /// Monotonic per-instance peer ID used to namespace egress registry bindings.
 static NEXT_PEER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -238,6 +249,284 @@ impl Interceptor for DeliverRtcp {
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 }
 
+/// Repairs the pacer released, waiting for the interceptor chain.
+type ReleasedRepairs = Arc<Mutex<VecDeque<rtc::rtp::Packet>>>;
+
+/// Coalescing ticket of a queued repair. The egress guard looks up the real
+/// ticket; the pacer only needs a non-zero one to spot duplicates.
+const QUEUED_REPAIR_CSRC: [u32; 2] = [0, 1];
+
+/// Sends the NACK responder's RTX packets through the peer's [`MediaPacer`]
+/// (`media_feedback.go:AddStream`, `media_pacer_repair.go`). They re-enter the
+/// chain here, so numbering and the egress guard see them when they really leave.
+///
+/// shortcut: a retransmission without a negotiated RTX stream is not paced,
+/// because it is indistinguishable from the original in the pacer; add a kind
+/// to the queue if a client without RTX appears.
+struct RepairPacer {
+    pacer: Arc<MediaPacer>,
+    released: ReleasedRepairs,
+    rtx_to_primary: HashMap<u32, u32>,
+    read: VecDeque<TaggedPacket>,
+    write: VecDeque<TaggedPacket>,
+}
+
+impl RepairPacer {
+    fn new(pacer: Arc<MediaPacer>, released: ReleasedRepairs) -> Self {
+        Self {
+            pacer,
+            released,
+            rtx_to_primary: HashMap::new(),
+            read: VecDeque::new(),
+            write: VecDeque::new(),
+        }
+    }
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for RepairPacer {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = RtcError;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), RtcError> {
+        self.read.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.read.pop_front()
+    }
+
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), RtcError> {
+        if msg.message.has(&Attribute::Retransmission)
+            && let Packet::Rtp(ref packet) = msg.message.packet
+            && let Some(&primary) = self.rtx_to_primary.get(&packet.header.ssrc)
+            // Tracks outside the router have no paced stream.
+            && self.pacer.video_stream_ready(primary)
+        {
+            let mut header = from_rtc_rtp(packet).header;
+            header.csrc = QUEUED_REPAIR_CSRC.to_vec();
+            // A full queue drops the repair, as it drops new media.
+            let _ = self.pacer.write(&header, &packet.payload);
+            return Ok(());
+        }
+        self.write.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        if let Some(msg) = self.write.pop_front() {
+            return Some(msg);
+        }
+        let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(packet) = released.pop_front() {
+            // A repair of a sender that is gone would no longer meet its guard.
+            if self.rtx_to_primary.contains_key(&packet.header.ssrc) {
+                return Some(TaggedPacket {
+                    now: Instant::now(),
+                    transport: TransportContext::default(),
+                    message: AttributedPacket::new(Packet::Rtp(packet))
+                        .with(Attribute::Retransmission),
+                });
+            }
+        }
+        None
+    }
+
+    fn handle_timeout(&mut self, _now: Instant) -> Result<(), RtcError> {
+        Ok(())
+    }
+
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        None
+    }
+}
+
+impl Interceptor for RepairPacer {
+    fn bind_local_stream(&mut self, info: &StreamInfo) {
+        let rtx = info.ssrc_rtx.unwrap_or(0);
+        self.rtx_to_primary
+            .retain(|&bound, primary| *primary != info.ssrc || bound == rtx);
+        if rtx != 0 {
+            self.rtx_to_primary.insert(rtx, info.ssrc);
+        }
+        self.pacer
+            .bind_negotiated(info.ssrc, rtx, twcc_extension_id(info).is_some());
+    }
+
+    fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.rtx_to_primary
+            .retain(|_, primary| *primary != info.ssrc);
+        self.pacer.unbind_negotiated(info.ssrc);
+    }
+
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
+
+fn twcc_extension_id(info: &StreamInfo) -> Option<u8> {
+    info.rtp_header_extensions
+        .iter()
+        .find(|e| e.uri == TRANSPORT_CC_URI)
+        .and_then(|e| u8::try_from(e.id).ok())
+        .filter(|&id| id != 0)
+}
+
+/// Keeps the NACK generator from asking again for packets that RTX already
+/// delivered: the generator only sees the RTX stream's own numbers
+/// (`media_nack_receipt.go`).
+#[derive(Default)]
+struct RepairReceipts {
+    filter: RepairNackFilter,
+    streams: HashMap<u32, ReceiptStream>,
+    rtx_to_primary: HashMap<u32, u32>,
+    read: VecDeque<TaggedPacket>,
+    write: VecDeque<TaggedPacket>,
+}
+
+struct ReceiptStream {
+    token: RepairReceiptToken,
+    seen: Option<RepairReceiptToken>,
+}
+
+impl RepairReceipts {
+    fn observe(&mut self, packet: &rtc::rtp::Packet) {
+        let mut header = RtpHeader {
+            ssrc: packet.header.ssrc,
+            sequence_number: packet.header.sequence_number,
+            ..RtpHeader::default()
+        };
+        let mut rtx_ssrc = 0;
+        if let Some(&primary) = self.rtx_to_primary.get(&packet.header.ssrc) {
+            // Two bytes of original sequence number, then the media.
+            let [high, low, _, ..] = packet.payload[..] else {
+                return;
+            };
+            rtx_ssrc = packet.header.ssrc;
+            header.ssrc = primary;
+            header.sequence_number = u16::from_be_bytes([high, low]);
+        }
+        let Some(stream) = self.streams.get_mut(&header.ssrc) else {
+            return;
+        };
+        let token = stream.token.clone();
+        observe_repair_receipt(
+            &mut stream.seen,
+            &RtpPacket {
+                header,
+                payload: Vec::new(),
+                padding_size: 0,
+            },
+            (rtx_ssrc == 0).then_some(&token),
+            rtx_ssrc,
+        );
+    }
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for RepairReceipts {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = RtcError;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), RtcError> {
+        if let Packet::Rtp(ref packet) = msg.message.packet {
+            self.observe(packet);
+        }
+        self.read.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.read.pop_front()
+    }
+
+    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), RtcError> {
+        if let Packet::Rtcp(ref mut packets) = msg.message.packet {
+            packets.retain_mut(|packet| {
+                let Some(nack) = packet.as_any().downcast_ref::<RtcTransportLayerNack>() else {
+                    return true;
+                };
+                let asked = TransportLayerNack {
+                    sender_ssrc: nack.sender_ssrc,
+                    media_ssrc: nack.media_ssrc,
+                    nacks: nack
+                        .nacks
+                        .iter()
+                        .map(|pair| NackPair {
+                            packet_id: pair.packet_id,
+                            lost_packets: pair.lost_packets,
+                        })
+                        .collect(),
+                };
+                let Some(wanted) = self.filter.filter_nack(&asked) else {
+                    return false;
+                };
+                *packet = Box::new(RtcTransportLayerNack {
+                    sender_ssrc: wanted.sender_ssrc,
+                    media_ssrc: wanted.media_ssrc,
+                    nacks: wanted
+                        .nacks
+                        .iter()
+                        .map(|pair| RtcNackPair {
+                            packet_id: pair.packet_id,
+                            lost_packets: pair.lost_packets,
+                        })
+                        .collect(),
+                });
+                true
+            });
+            if packets.is_empty() {
+                return Ok(());
+            }
+        }
+        self.write.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.write.pop_front()
+    }
+
+    fn handle_timeout(&mut self, _now: Instant) -> Result<(), RtcError> {
+        Ok(())
+    }
+
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        None
+    }
+}
+
+impl Interceptor for RepairReceipts {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+
+    fn bind_remote_stream(&mut self, info: &StreamInfo) {
+        // An RTX stream is also bound on its own; it carries no media to track.
+        if self.rtx_to_primary.contains_key(&info.ssrc) {
+            return;
+        }
+        let Some(token) = self.filter.bind_remote_stream(info.ssrc, &info.mime_type) else {
+            return;
+        };
+        self.streams
+            .insert(info.ssrc, ReceiptStream { token, seen: None });
+        if let Some(rtx) = info.ssrc_rtx {
+            self.rtx_to_primary.insert(rtx, info.ssrc);
+        }
+    }
+
+    fn unbind_remote_stream(&mut self, info: &StreamInfo) {
+        self.filter.unbind_remote_stream(info.ssrc);
+        self.streams.remove(&info.ssrc);
+        self.rtx_to_primary
+            .retain(|rtx, primary| *rtx != info.ssrc && *primary != info.ssrc);
+    }
+}
+
 type SeqTicketEntry = (HashMap<u16, (u32, u32)>, VecDeque<u16>);
 
 /// Wire-most interceptor (`Slot::from(500)`, below `NackResponder` and
@@ -251,6 +540,8 @@ struct EgressGuardInterceptor {
     pacer: Arc<MediaPacer>,
     rtx_to_primary: HashMap<u32, u32>,
     twcc_ext_by_ssrc: HashMap<u32, u8>,
+    /// Packets numbered for transport-wide feedback so far.
+    twcc_sent: u64,
     seq_tickets: HashMap<u32, SeqTicketEntry>,
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
@@ -270,6 +561,7 @@ impl EgressGuardInterceptor {
             pacer,
             rtx_to_primary: HashMap::new(),
             twcc_ext_by_ssrc: HashMap::new(),
+            twcc_sent: 0,
             seq_tickets: HashMap::new(),
             read: VecDeque::new(),
             write: VecDeque::new(),
@@ -357,11 +649,15 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
             let now = now_time();
             for pkt in pkts {
                 if let Some(twcc) = pkt.as_any().downcast_ref::<RtcTransportLayerCc>() {
-                    let cc_fb = convert_twcc(twcc);
-                    let _ = self
-                        .bwe
-                        .write_rtcp(&[GccRtcpPacket::TransportLayerCc(cc_fb)]);
-                    self.pacer.record_video_feedback(now);
+                    // Padding and evicted history are not evidence of loss.
+                    if let Some(feedback) =
+                        bounded_transport_feedback(&convert_twcc(twcc), self.twcc_sent)
+                    {
+                        let _ = self
+                            .bwe
+                            .write_rtcp(&[GccRtcpPacket::TransportLayerCc(feedback)]);
+                        self.pacer.record_video_feedback(now);
+                    }
                 } else if let Some(rr) = pkt.as_any().downcast_ref::<RtcReceiverReport>() {
                     if let Some(ref reg) = self.egress {
                         for r in &rr.reports {
@@ -485,8 +781,20 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
                     Some(EgressLookup::Unmanaged) | None => {}
                 }
 
-                let cc_hdr = to_cc_header(&rtc_pkt.header);
                 let twcc_id = self.twcc_ext_by_ssrc.get(&ssrc).copied();
+                if let Some(id) = twcc_id {
+                    // Number only what really leaves: a packet refused above
+                    // must not look like loss, and repairs count as traffic.
+                    let sequence = (self.twcc_sent & 0xffff) as u16;
+                    if rtc_pkt
+                        .header
+                        .set_extension(id, Bytes::copy_from_slice(&sequence.to_be_bytes()))
+                        .is_ok()
+                    {
+                        self.twcc_sent += 1;
+                    }
+                }
+                let cc_hdr = to_cc_header(&rtc_pkt.header);
                 let _ =
                     self.bwe
                         .on_sent(now_time(), &cc_hdr, rtc_pkt.payload.len() as i64, twcc_id);
@@ -540,13 +848,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
 
 impl Interceptor for EgressGuardInterceptor {
     fn bind_local_stream(&mut self, info: &StreamInfo) {
-        let twcc_id = info
-            .rtp_header_extensions
-            .iter()
-            .find(|e| e.uri == TRANSPORT_CC_URI)
-            .and_then(|e| u8::try_from(e.id).ok())
-            .filter(|&id| id != 0);
-        if let Some(id) = twcc_id {
+        if let Some(id) = twcc_extension_id(info) {
             self.twcc_ext_by_ssrc.insert(info.ssrc, id);
             if let Some(rtx) = info.ssrc_rtx {
                 self.twcc_ext_by_ssrc.insert(rtx, id);
@@ -691,6 +993,7 @@ pub(crate) fn build_rtc_peer_connection(
     egress: Option<Arc<MediaEgressRegistry>>,
     bwe: Arc<SendSideBwe>,
     pacer: Arc<MediaPacer>,
+    released_repairs: ReleasedRepairs,
 ) -> Result<RTCPeerConnection, PeerError> {
     let mut media = MediaEngine::default();
     register_media_engine_codecs(&mut media, enable_av1, bounds, policy)?;
@@ -698,8 +1001,11 @@ pub(crate) fn build_rtc_peer_connection(
     let registry = Registry::new()
         .with(
             Slot::from(500),
-            EgressGuardInterceptor::new(peer_instance_id, egress, bwe, pacer),
+            EgressGuardInterceptor::new(peer_instance_id, egress, bwe, Arc::clone(&pacer)),
         )
+        .with(Slot::Pacer, RepairPacer::new(pacer, released_repairs))
+        // Between the wire and the NACK generator on both legs.
+        .with(Slot::from(6_500), RepairReceipts::default())
         .with(Slot::from(14_000), DeliverRtcp::default());
     let registry = configure_nack(registry, &mut media);
     media
@@ -1083,6 +1389,38 @@ impl LocalTrack {
     }
 }
 
+impl LocalTrack {
+    /// Puts a repair packet the pacer released on the wire. The egress guard
+    /// still checks its ticket.
+    pub(crate) fn write_repair(&self, header: &RtpHeader, payload: &[u8]) -> Result<(), PeerError> {
+        if self.closed.load(Ordering::Acquire) || self.inner.closed.load(Ordering::Acquire) {
+            return Err(PeerError::Other("track closed".to_owned()));
+        }
+        let packet = rtc::rtp::Packet {
+            header: rtc::rtp::header::Header {
+                version: 2,
+                marker: header.marker,
+                payload_type: header.payload_type,
+                sequence_number: header.sequence_number,
+                timestamp: header.timestamp,
+                ssrc: header.ssrc,
+                ..Default::default()
+            },
+            payload: Bytes::copy_from_slice(payload),
+        };
+        let outbound = {
+            let mut st = self.inner.pc.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner
+                .released_repairs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(packet);
+            st.drain_writes()
+        };
+        self.inner.send_datagrams(outbound)
+    }
+}
+
 impl TrackWriter for LocalTrack {
     fn write_rtp(&self, pkt: &RtpPacket) -> Result<(), MediaWriteError> {
         self.write_rtp_packet(pkt)
@@ -1269,6 +1607,8 @@ pub(crate) struct PeerInner {
     egress: Option<Arc<MediaEgressRegistry>>,
     bwe: Arc<SendSideBwe>,
     pacer: Arc<MediaPacer>,
+    released_repairs: ReleasedRepairs,
+    video_recovery: Mutex<VideoReceiverRecoveryState>,
     candidates: Mutex<CandidateState>,
     callbacks: Mutex<PeerCallbacks>,
     rtt_tracker: VideoRepairRttTracker,
@@ -1899,6 +2239,13 @@ impl PeerConnectionWrapper {
                 p.set_target_bitrate(rate);
             }
         });
+        let weak_bwe = Arc::downgrade(&bwe);
+        pacer.set_start_video_probe(Arc::new(move |demand| {
+            weak_bwe
+                .upgrade()
+                .is_some_and(|bwe| bwe.start_video_probe(demand))
+        }));
+        let released_repairs = ReleasedRepairs::default();
         let pc = build_rtc_peer_connection(
             peer_instance_id,
             certificate,
@@ -1909,6 +2256,7 @@ impl PeerConnectionWrapper {
             egress.clone(),
             Arc::clone(&bwe),
             Arc::clone(&pacer),
+            Arc::clone(&released_repairs),
         )?;
         let sock_port = socket.local_addr().port();
         let local_candidate_addrs: Vec<SocketAddr> = local_candidate_lines
@@ -1960,6 +2308,8 @@ impl PeerConnectionWrapper {
             egress,
             bwe,
             pacer,
+            released_repairs,
+            video_recovery: Mutex::default(),
             candidates: Mutex::new(CandidateState::default()),
             callbacks: Mutex::new(PeerCallbacks {
                 on_state: state_hook,
@@ -2486,31 +2836,49 @@ impl PeerConnectionWrapper {
     ) -> Result<Arc<LocalTrack>, PeerError> {
         let mut st = self.inner.pc.lock().unwrap_or_else(|e| e.into_inner());
         let ssrc = allocate_global_ssrc();
-        let track = MediaStreamTrack::new(
-            stream_id.to_owned(),
-            track_id.to_owned(),
-            track_id.to_owned(),
-            if is_video {
-                RtpCodecKind::Video
-            } else {
-                RtpCodecKind::Audio
-            },
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(ssrc),
-                    ..Default::default()
+        let track = |codec: RTCRtpCodec| {
+            MediaStreamTrack::new(
+                stream_id.to_owned(),
+                track_id.to_owned(),
+                track_id.to_owned(),
+                if is_video {
+                    RtpCodecKind::Video
+                } else {
+                    RtpCodecKind::Audio
                 },
-                ..Default::default()
-            }],
-        );
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(ssrc),
+                        ..Default::default()
+                    },
+                    codec,
+                    ..Default::default()
+                }],
+            )
+        };
+        let unnamed = track(RTCRtpCodec::default());
         let sender_id = if st.add_track_would_hit_client_sendonly(is_video) {
             st.pc
-                .add_transceiver_from_track(track, None)
+                .add_transceiver_from_track(unnamed, None)
                 .map(RTCRtpSenderId::from)
         } else {
-            st.pc.add_track(track)
+            st.pc.add_track(unnamed)
         }
         .map_err(|e| PeerError::Other(format!("adding track: {e}")))?;
+        // `rtc` binds only streams with a codec to the interceptors, and without
+        // that nothing answers NACKs. Naming it above would drop all other
+        // codecs from the offer. The format line is left out so the payload type
+        // is the one `resolve_sender_pt` picks.
+        if let Some(mut sender) = st.pc.rtp_sender(sender_id) {
+            sender
+                .replace_track(track(RTCRtpCodec {
+                    mime_type: codec.mime_type.clone(),
+                    clock_rate: codec.clock_rate,
+                    channels: codec.channels,
+                    ..Default::default()
+                }))
+                .map_err(|e| PeerError::Other(format!("naming the track's codec: {e}")))?;
+        }
 
         st.own_transceivers.insert(sender_id.into(), is_video);
         Ok(Arc::new(LocalTrack {
@@ -2523,6 +2891,37 @@ impl PeerConnectionWrapper {
             strip_extensions,
             closed: AtomicBool::new(false),
         }))
+    }
+
+    /// Excludes offer and answer handling while the guard lives.
+    pub(crate) fn lock_signaling(&self) -> MutexGuard<'_, ()> {
+        self.inner
+            .signal_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reports whether signaling completed for `sender_id` and it may send.
+    pub(crate) fn sender_negotiated(&self, sender_id: RTCRtpSenderId) -> bool {
+        let mut st = self.inner.pc.lock().unwrap_or_else(|e| e.into_inner());
+        st.pc.rtp_transceiver(sender_id.into()).is_some_and(|t| {
+            t.sender().is_some()
+                && t.mid().is_some()
+                && matches!(
+                    t.direction(),
+                    RTCRtpTransceiverDirection::Sendonly | RTCRtpTransceiverDirection::Sendrecv
+                )
+        })
+    }
+
+    pub(crate) fn transceiver_count(&self) -> usize {
+        let st = self.inner.pc.lock().unwrap_or_else(|e| e.into_inner());
+        st.pc.get_transceivers().count()
+    }
+
+    /// Receiver recovery budget of this connection; it outlives single watches.
+    pub(crate) fn video_recovery(&self) -> &Mutex<VideoReceiverRecoveryState> {
+        &self.inner.video_recovery
     }
 
     /// Removes an outbound sender, deferring removal if signaling is currently
@@ -2766,11 +3165,23 @@ mod tests {
     use super::*;
     use crate::engine::{Engine, NetworkConfig};
     use crate::media_egress::{MediaDelivery, MediaEgressStream, MediaTicket};
+    use crate::media_pacer::PacedStreamConfig;
     use crate::rtp::{MIME_TYPE_VP8, SLOT_CAM};
     use rtc::rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 
-    #[test]
-    fn retired_egress_drops_real_nack_retransmission_while_removal_deferred() {
+    struct VideoPair {
+        srv_engine: Arc<Engine>,
+        cli_engine: Arc<Engine>,
+        srv_pc: Arc<PeerConnectionWrapper>,
+        cli_pc: Arc<PeerConnectionWrapper>,
+        video: Arc<LocalTrack>,
+        egress: Arc<MediaEgressStream>,
+        received: Arc<Mutex<Vec<RtpPacket>>>,
+    }
+
+    /// Connects a server and a client peer, delivers video packet 500 and
+    /// loses packet 501.
+    fn connected_video_pair() -> VideoPair {
         let srv_engine = Engine::new_with_network(
             &[],
             false,
@@ -2845,7 +3256,6 @@ mod tests {
         }
         assert_eq!(srv_pc.connection_state(), ConnectionState::Connected);
 
-        // Transmit ticketed packet seq=500 so NackResponder caches it.
         let now = now_time();
         let raw = RtpPacket {
             header: RtpHeader {
@@ -2860,7 +3270,7 @@ mod tests {
             payload: vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xe0, 0x00],
             padding_size: 0,
         };
-        let ticket = MediaTicket {
+        let ticket = || MediaTicket {
             id: reg.ticket_id(),
             delivery: MediaDelivery {
                 sender_id: "alice".to_owned(),
@@ -2870,7 +3280,7 @@ mod tests {
             },
             ..MediaTicket::default()
         };
-        let ticketed = egress.prepare(&raw, ticket, now).expect("prepare ticket");
+        let ticketed = egress.prepare(&raw, ticket(), now).expect("prepare ticket");
         srv_video
             .write_rtp_packet(&ticketed)
             .expect("write primary packet");
@@ -2880,43 +3290,182 @@ mod tests {
         }
         assert_eq!(received.lock().unwrap().len(), 1);
 
+        let mut lost = raw;
+        lost.header.sequence_number = 501;
+        let ticketed = egress.prepare(&lost, ticket(), now).expect("prepare");
+        let socket = &srv_pc.inner.socket;
+        socket.set_fault(Some(Arc::new(|_| Err(std::io::Error::other("lost")))));
+        assert!(srv_video.write_rtp_packet(&ticketed).is_err());
+        socket.set_fault(None);
+        VideoPair {
+            srv_engine,
+            cli_engine,
+            srv_pc,
+            cli_pc,
+            video: srv_video,
+            egress,
+            received,
+        }
+    }
+
+    impl VideoPair {
+        /// Sends a real RTCP NACK for packet 501 from client to server.
+        fn nack_lost_packet(&self) {
+            let (cli_pc, ssrc) = (&self.cli_pc, self.video.ssrc());
+            let outbound = {
+                let mut st = cli_pc.inner.pc.lock().unwrap();
+                let recv_id = st
+                    .receivers
+                    .values()
+                    .find(|m| m.track.is_video())
+                    .map(|m| m.receiver_id)
+                    .expect("client video receiver");
+                let mut recv = st.pc.rtp_receiver(recv_id).expect("rtp_receiver");
+                recv.write_rtcp(
+                    Instant::now(),
+                    vec![Box::new(TransportLayerNack {
+                        sender_ssrc: 0,
+                        media_ssrc: ssrc,
+                        nacks: vec![NackPair {
+                            packet_id: 501,
+                            lost_packets: 0,
+                        }],
+                    })],
+                )
+                .expect("write NACK");
+                st.drain_writes()
+            };
+            cli_pc
+                .inner
+                .send_datagrams(outbound)
+                .expect("send NACK datagram");
+        }
+
+        fn close(&self) {
+            self.cli_pc.close();
+            self.srv_pc.close();
+            self.cli_engine.close();
+            self.srv_engine.close();
+        }
+    }
+
+    #[test]
+    fn nack_repairs_leave_through_the_pacer() {
+        let pair = connected_video_pair();
+        let ssrc = pair.video.ssrc();
+        let repairs = Arc::new(Mutex::new(Vec::<RtpHeader>::new()));
+        let (track, seen) = (Arc::clone(&pair.video), Arc::clone(&repairs));
+        pair.srv_pc.pacer().add_stream(
+            ssrc,
+            PacedStreamConfig::default(),
+            Arc::new(move |header, payload| {
+                assert_ne!(header.ssrc, track.ssrc());
+                seen.lock().unwrap().push(header.clone());
+                track
+                    .write_repair(header, payload)
+                    .map(|()| payload.len())
+                    .map_err(|_| crate::media_egress::WriteErrorKind::Other)
+            }),
+        );
+
+        pair.nack_lost_packet();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && pair.received.lock().unwrap().len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(repairs.lock().unwrap().len(), 1, "repair skipped the pacer");
+        let received = pair.received.lock().unwrap();
+        assert_eq!(received.len(), 2, "repair did not reach the client");
+        assert_eq!(received[1].header.sequence_number, 501);
+        assert_eq!(received[1].payload, received[0].payload);
+        drop(received);
+        pair.close();
+    }
+
+    #[test]
+    fn packets_repaired_by_rtx_are_not_requested_again() {
+        let mut receipts = RepairReceipts::default();
+        receipts.bind_remote_stream(&StreamInfo {
+            ssrc: 11,
+            ssrc_rtx: Some(22),
+            mime_type: "video/VP8".to_owned(),
+            ..StreamInfo::default()
+        });
+        let tagged = |packet| TaggedPacket {
+            now: Instant::now(),
+            transport: TransportContext::default(),
+            message: AttributedPacket::new(packet),
+        };
+        for (ssrc, sequence_number, payload) in [
+            (11, 100, &[1u8, 2, 3][..]),
+            (11, 103, &[1, 2, 3]),
+            (22, 7, &[0, 101, 9]),
+        ] {
+            let mut packet = rtc::rtp::Packet {
+                payload: Bytes::copy_from_slice(payload),
+                ..Default::default()
+            };
+            packet.header.ssrc = ssrc;
+            packet.header.sequence_number = sequence_number;
+            receipts.handle_read(tagged(Packet::Rtp(packet))).unwrap();
+            assert!(receipts.poll_read().is_some());
+        }
+        let mut ask = |packet_id, lost_packets| {
+            receipts
+                .handle_write(tagged(Packet::Rtcp(vec![Box::new(TransportLayerNack {
+                    sender_ssrc: 1,
+                    media_ssrc: 11,
+                    nacks: vec![NackPair {
+                        packet_id,
+                        lost_packets,
+                    }],
+                })])))
+                .unwrap();
+            receipts.poll_write().map(|msg| {
+                let Packet::Rtcp(packets) = msg.message.packet else {
+                    panic!("not RTCP");
+                };
+                packets[0]
+                    .as_any()
+                    .downcast_ref::<TransportLayerNack>()
+                    .unwrap()
+                    .nacks
+                    .clone()
+            })
+        };
+        assert!(ask(101, 0).is_none());
+        assert_eq!(
+            ask(101, 1),
+            Some(vec![NackPair {
+                packet_id: 102,
+                lost_packets: 0
+            }])
+        );
+    }
+
+    #[test]
+    fn retired_egress_drops_real_nack_retransmission_while_removal_deferred() {
+        let pair = connected_video_pair();
+        let VideoPair {
+            srv_pc,
+            video: srv_video,
+            egress,
+            received,
+            ..
+        } = &pair;
+        let reg = srv_pc.egress().expect("srv egress").clone();
+        let binding_id = srv_pc.egress_binding_id(srv_video.ssrc());
+
         // Keep a local offer outstanding so remove_sender() is deferred.
         let _reneg = srv_pc.create_offer().expect("outstanding offer");
         assert_eq!(srv_pc.signaling_state(), SignalingState::HaveLocalOffer);
 
         // Retire egress (simulating Router::stop_egress) and defer sender removal.
         egress.stop();
-        reg.retire(&binding_id, &egress);
+        reg.retire(&binding_id, egress);
         srv_pc.remove_sender(srv_video.sender_id());
 
-        // Send a REAL RTCP TransportLayerNack for seq=500 from client to server.
-        let outbound = {
-            let mut st = cli_pc.inner.pc.lock().unwrap();
-            let recv_id = st
-                .receivers
-                .values()
-                .find(|m| m.track.is_video())
-                .map(|m| m.receiver_id)
-                .expect("client video receiver");
-            let mut recv = st.pc.rtp_receiver(recv_id).expect("rtp_receiver");
-            recv.write_rtcp(
-                Instant::now(),
-                vec![Box::new(TransportLayerNack {
-                    sender_ssrc: 0,
-                    media_ssrc: ssrc,
-                    nacks: vec![NackPair {
-                        packet_id: 500,
-                        lost_packets: 0,
-                    }],
-                })],
-            )
-            .expect("write NACK");
-            st.drain_writes()
-        };
-        cli_pc
-            .inner
-            .send_datagrams(outbound)
-            .expect("send NACK datagram");
+        pair.nack_lost_packet();
 
         std::thread::sleep(Duration::from_millis(250));
         assert_eq!(
@@ -2925,9 +3474,6 @@ mod tests {
             "retired managed egress stream MUST drop NACK retransmissions while sender removal is deferred"
         );
 
-        cli_pc.close();
-        srv_pc.close();
-        cli_engine.close();
-        srv_engine.close();
+        pair.close();
     }
 }

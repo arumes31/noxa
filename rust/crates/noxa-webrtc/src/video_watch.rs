@@ -799,6 +799,60 @@ impl VideoWatchManager {
             && self.publications.get(&pub_key).copied() == Some(delivery.publication)
     }
 
+    /// Reports whether `subscriber` holds exactly this active watch on the
+    /// current publication (`video_receiver_recovery.go`).
+    pub fn watch_current(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        session: u64,
+        revision: u64,
+    ) -> bool {
+        let publication = PublicationKey {
+            publisher: publisher.to_owned(),
+            slot: slot.to_owned(),
+        };
+        self.watches
+            .get(&WatchKey {
+                subscriber: subscriber.to_owned(),
+                publisher: publisher.to_owned(),
+                slot: slot.to_owned(),
+            })
+            .is_some_and(|watch| {
+                watch.active
+                    && watch.publication == generation
+                    && watch.session == session
+                    && watch.revision == revision
+            })
+            && self.publications.get(&publication) == Some(&generation)
+            && self.watch_sessions.get(subscriber) == Some(&session)
+    }
+
+    /// Lists the `(publisher, slot, preferred RID)` streams `subscriber` watches
+    /// right now (`video_startup.go:videoStartupDemand`).
+    pub fn watched_streams(&self, subscriber: &str) -> Vec<(String, String, String)> {
+        self.watches
+            .iter()
+            .filter(|(key, watch)| {
+                key.subscriber == subscriber
+                    && self.watch_current(
+                        subscriber,
+                        &key.publisher,
+                        &key.slot,
+                        watch.publication,
+                        watch.session,
+                        watch.revision,
+                    )
+            })
+            .map(|(key, _)| {
+                let preferred = self.stream_layer_pref(subscriber, &key.publisher, &key.slot);
+                (key.publisher.clone(), key.slot.clone(), preferred)
+            })
+            .collect()
+    }
+
     /// Lists active `(publisher, slot)` pairs watched by `client_id` and active
     /// `(subscriber, slot)` pairs watching `client_id` (`videoWatchPairs`).
     pub fn video_watch_pairs(&self, client_id: &str) -> VideoWatchPairs {

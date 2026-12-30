@@ -15,11 +15,11 @@ use noxa_webrtc::{
     AUDIO_LEVEL_URI, CancelFlag, ChannelAudio, ConnectionState, Engine, LocalTrack,
     MAX_REMOTE_ICE_CANDIDATES, MEDIA_OPUS_PAYLOAD_TYPE, MIME_TYPE_H264, MIME_TYPE_H265,
     MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaCommit, MediaDelivery, MediaEgressStream, MediaPolicy,
-    MediaTicket, MediaWriteError, NetworkConfig, PeerConnectionWrapper, PeerError, RemoteIcePolicy,
-    RemoteTrack, Router, RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket, SLOT_CAM,
-    SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, ScopedTrackWriter, SignalingState, TrackReader,
-    TrackWriter, VideoBounds, VideoTrackReader, Voice, extract_sdp_ufrag, now_time,
-    offer_restarts_ice,
+    MediaTicket, MediaWriteError, NetworkConfig, PeerConnectionWrapper, PeerError,
+    ReceiverRecoveryError, RemoteIcePolicy, RemoteTrack, Router, RtpCodecCapability,
+    RtpCodecParameters, RtpHeader, RtpPacket, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO,
+    ScopedTrackWriter, SignalingState, TrackReader, TrackWriter, VideoBounds, VideoTrackReader,
+    Voice, extract_sdp_ufrag, now_time, offer_restarts_ice,
 };
 
 struct RecordingTap {
@@ -501,6 +501,128 @@ fn live_loopback_two_peer_audio_video_fanout_and_recorder_tap() {
     );
 
     voice.remove_tap("rec-ch1");
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
+fn late_viewer_probes_bandwidth_and_a_stalled_receiver_can_be_replaced() {
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("server engine");
+    let voice = Voice::new(Arc::clone(&engine), Router::new());
+    voice.set_renegotiation_timings(
+        Duration::from_millis(20),
+        Duration::from_millis(50),
+        Duration::from_secs(2),
+    );
+    let clients_map = Arc::new(Mutex::new(HashMap::new()));
+    wire_renegotiation(&voice, Arc::clone(&clients_map));
+    let alice = LoopbackClient::new("alice");
+    let bob = LoopbackClient::new("bob");
+    for client in [&alice, &bob] {
+        clients_map
+            .lock()
+            .unwrap()
+            .insert(client.id.clone(), Arc::clone(&client.pc));
+        voice.join_channel(&client.id, 1);
+        client.connect_to(&voice);
+    }
+    assert!(alice.wait_connected(Duration::from_secs(10)));
+    assert!(bob.wait_connected(Duration::from_secs(10)));
+    let bob_srv = engine.peer_connection("bob").expect("bob's server peer");
+    assert!(wait_until(Duration::from_secs(5), || {
+        bob_srv.connection_state() == ConnectionState::Connected
+            && bob_srv.signaling_state() == SignalingState::Stable
+    }));
+
+    let probes = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let seen = Arc::clone(&probes);
+    bob_srv
+        .pacer()
+        .set_start_video_probe(Arc::new(move |demand| {
+            seen.lock().unwrap().push(demand);
+            true
+        }));
+
+    let generation = voice
+        .publish_video("alice", SLOT_CAM, 0, true)
+        .expect("publish");
+    let mut seq = 0u16;
+    let mut send = |frames: u16| {
+        for _ in 0..frames {
+            seq += 1;
+            let ts = u32::from(seq) * 1800;
+            let _ = alice
+                .video_tx
+                .write_rtp_packet(&make_vp8_keyframe(seq, ts, 640, 360, seq));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // The probe needs a measured rate, so the publisher runs before anybody watches.
+    send(30);
+    assert!(probes.lock().unwrap().is_empty(), "nobody watches yet");
+
+    let session = voice.video_watch_session("bob");
+    assert!(
+        voice
+            .watch_video("bob", "alice", SLOT_CAM, generation, 1, session, true)
+            .expect("watch")
+    );
+    send(20);
+    assert!(wait_until(Duration::from_secs(5), || bob.video_count() > 5));
+    let demands = probes.lock().unwrap().clone();
+    assert_eq!(demands.len(), 1, "the probe runs once: {demands:?}");
+    assert!(demands[0] > 0);
+
+    let reset = |generation, session, revision| {
+        voice.reset_stream_receiver("bob", "alice", SLOT_CAM, generation, session, revision)
+    };
+    for (g, s, r) in [
+        (generation + 1, session, 1),
+        (generation, session + 1, 1),
+        (generation, session, 2),
+        (0, session, 1),
+    ] {
+        assert_eq!(reset(g, s, r), Err(ReceiverRecoveryError::WatchUnavailable));
+    }
+    assert!(wait_until(Duration::from_secs(5), || {
+        bob_srv.signaling_state() == SignalingState::Stable
+    }));
+    let old_video: Vec<u32> = bob
+        .received_video
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p.header.ssrc)
+        .collect();
+    reset(generation, session, 1).expect("recoverable");
+    // Refused while the replacement negotiates, and by the cooldown after it.
+    assert!(reset(generation, session, 1).is_err());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        reset(generation, session, 1),
+        Err(ReceiverRecoveryError::LimitReached)
+    );
+    send(20);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            bob.received_video
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| !old_video.contains(&p.header.ssrc))
+        }),
+        "video must resume on the replacement output"
+    );
+
     alice.close();
     bob.close();
     voice.close();
