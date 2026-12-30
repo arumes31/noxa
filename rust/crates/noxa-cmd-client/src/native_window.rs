@@ -270,6 +270,10 @@ impl DesktopWindowHost for EframeWindowHost {
         self.enqueue(ViewportCommand::Focus);
     }
 
+    fn set_os_tray(&self, active: bool) {
+        EframeWindowHost::set_os_tray(self, active);
+    }
+
     fn set_opacity(&self, pct: i32) -> Result<(), String> {
         let Some(ref wc) = self.window_control else {
             return Err("native window opacity is not supported by eframe/winit".to_owned());

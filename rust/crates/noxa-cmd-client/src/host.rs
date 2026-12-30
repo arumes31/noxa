@@ -54,6 +54,7 @@ pub trait DesktopWindowHost: Send + Sync {
     fn focus(&self);
     fn hide_to_tray(&self);
     fn show_from_tray(&self);
+    fn set_os_tray(&self, _active: bool) {}
     fn set_opacity(&self, pct: i32) -> Result<(), String>;
     fn set_always_on_top(&self, on: bool);
     fn start_drag(&self);

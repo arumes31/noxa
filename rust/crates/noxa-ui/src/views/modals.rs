@@ -4923,8 +4923,17 @@ fn render_screen_share_picker_modal(
                                     let src = &picker.sources[idx];
                                     let is_selected =
                                         picker.selected_source_id.as_deref() == Some(&src.id);
+                                    let title = sanitize_display_text(&src.title);
                                     let (rect, resp) = ui
                                         .allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                                    resp.widget_info(|| {
+                                        WidgetInfo::selected(
+                                            egui::Role::RadioButton,
+                                            ui.is_enabled(),
+                                            is_selected,
+                                            title.clone(),
+                                        )
+                                    });
                                     if resp.hovered() {
                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                     }
@@ -4949,6 +4958,14 @@ fn render_screen_share_picker_modal(
                                         Stroke::new(if is_selected { 1.5 } else { 1.0 }, border),
                                         StrokeKind::Inside,
                                     );
+                                    if resp.has_focus() {
+                                        ui.painter().rect_stroke(
+                                            rect.expand(1.5),
+                                            CornerRadius::same(theme.radius.md.saturating_add(2)),
+                                            Stroke::new(1.5, theme.colors.text),
+                                            StrokeKind::Outside,
+                                        );
+                                    }
                                     let thumb_rect = Rect::from_min_max(
                                         pos2(rect.left() + 8.0, rect.top() + 8.0),
                                         pos2(rect.right() - 8.0, rect.top() + 88.0),
@@ -5044,14 +5061,26 @@ fn render_screen_share_picker_modal(
                                             },
                                         );
                                     }
-                                    let title = sanitize_display_text(&src.title);
-                                    let galley = ui.painter().layout(
-                                        title,
-                                        theme.typography.body_font(theme.typography.xs),
-                                        theme.colors.text,
-                                        card_w - 16.0,
+                                    let mut title_job = egui::text::LayoutJob::single_section(
+                                        title.clone(),
+                                        egui::TextFormat::simple(
+                                            theme.typography.body_font(theme.typography.xs),
+                                            theme.colors.text,
+                                        ),
                                     );
-                                    ui.painter().galley(
+                                    title_job.wrap = egui::text::TextWrapping {
+                                        max_width: (card_w - 16.0).max(24.0),
+                                        max_rows: 1,
+                                        break_anywhere: true,
+                                        overflow_character: Some('…'),
+                                    };
+                                    let galley = ui.painter().layout_job(title_job);
+                                    let title_elided = galley.elided;
+                                    let label_clip = Rect::from_min_max(
+                                        pos2(rect.left() + 8.0, rect.top() + 92.0),
+                                        pos2(rect.right() - 8.0, rect.bottom() - 22.0),
+                                    );
+                                    ui.painter().with_clip_rect(label_clip).galley(
                                         pos2(rect.left() + 8.0, rect.top() + 94.0),
                                         galley,
                                         theme.colors.text,
@@ -5076,7 +5105,11 @@ fn render_screen_share_picker_modal(
                                             theme.colors.text_faint,
                                         );
                                     }
-                                    if resp.clicked() {
+                                    let clicked = resp.clicked();
+                                    if title_elided {
+                                        resp.on_hover_text(&title);
+                                    }
+                                    if clicked {
                                         picker.selected_source_id = Some(src.id.clone());
                                     }
                                 }

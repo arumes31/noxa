@@ -3299,12 +3299,32 @@ fn render_composer(
                     "chat-composer-input"
                 });
                 let is_focused = ui.memory(|m| m.has_focus(composer_id));
-                // Consume plain Enter (never Shift+Enter!) when focused so Enter sends
-                // while Shift+Enter inserts a newline inside TextEdit.
+                // Consume plain Enter (never Shift+Enter!) using the modifiers
+                // recorded on the Enter key event itself so a Shift change before
+                // the frame runs never misclassifies plain Enter vs Shift+Enter.
                 let plain_enter_pressed = can_compose
                     && is_focused
                     && ui.input_mut(|i| {
-                        !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                        if let Some(pos) = i.events.iter().position(|ev| {
+                            matches!(
+                                ev,
+                                egui::Event::Key {
+                                    key: Key::Enter,
+                                    pressed: true,
+                                    modifiers,
+                                    ..
+                                } if !modifiers.shift
+                                    && !modifiers.ctrl
+                                    && !modifiers.alt
+                                    && !modifiers.command
+                                    && !modifiers.mac_cmd
+                            )
+                        }) {
+                            i.events.remove(pos);
+                            true
+                        } else {
+                            false
+                        }
                     });
 
                 let char_count = srv.composer_text.chars().count();
