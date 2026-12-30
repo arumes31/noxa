@@ -440,6 +440,10 @@ fn apply_local_navigation_actions(state: &mut UiState, actions: &[UiAction]) {
             UiAction::OpenAbout => {
                 state.dialog = DialogState::About;
             }
+            UiAction::OpenNotifications => {
+                state.unread_notifications = 0;
+                state.dialog = DialogState::Notifications;
+            }
             UiAction::OpenVoiceDiagnostics => {
                 state.settings_draft.begin_edit();
                 state.settings_draft.active_tab = SettingsTab::NetworkDiagnostics;

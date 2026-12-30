@@ -1087,6 +1087,43 @@ fn settings_to_json_map(s: &Settings) -> Map<String, Value> {
     }
 }
 
+/// Parses a strict 24-hour `HH:MM` clock string (`00:00`..=`23:59`) into minutes since midnight.
+pub fn parse_hhmm_minutes(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    let (h, m) = trimmed.split_once(':')?;
+    if h.len() != 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: u16 = h.parse().ok()?;
+    let minute: u16 = m.parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 60 + minute)
+}
+
+/// Returns `true` when `current_minute_of_day` (`0..1440`) falls inside the
+/// configured `[dnd_from, dnd_to)` quiet-hours window (supporting overnight wraparound).
+pub fn is_in_dnd_quiet_hours(dnd_from: &str, dnd_to: &str, current_minute_of_day: u16) -> bool {
+    let (Some(start), Some(end)) = (parse_hhmm_minutes(dnd_from), parse_hhmm_minutes(dnd_to))
+    else {
+        return false;
+    };
+    if start == end {
+        return false;
+    }
+    let now = current_minute_of_day % 1440;
+    if start < end {
+        now >= start && now < end
+    } else {
+        now >= start || now < end
+    }
+}
+
 /// Validates structural settings fields (`SaveSettings` checks in `settings.go`).
 pub fn validate_settings(s: &Settings) -> Result<(), String> {
     if let Err(err) = validate_hotkey_spec(&s.hotkey_ptt) {
@@ -1156,6 +1193,17 @@ pub fn validate_settings(s: &Settings) -> Result<(), String> {
     }
     if !matches!(s.speech_language.as_str(), "" | "interface" | "en" | "de") {
         return Err("invalid announcement language".to_string());
+    }
+    let has_dnd_from = !s.dnd_from.trim().is_empty();
+    let has_dnd_to = !s.dnd_to.trim().is_empty();
+    if has_dnd_from != has_dnd_to {
+        return Err("quiet hours require both start and end time (HH:MM)".to_string());
+    }
+    if has_dnd_from && parse_hhmm_minutes(&s.dnd_from).is_none() {
+        return Err("invalid quiet hours start time (expected HH:MM)".to_string());
+    }
+    if has_dnd_to && parse_hhmm_minutes(&s.dnd_to).is_none() {
+        return Err("invalid quiet hours end time (expected HH:MM)".to_string());
     }
     Ok(())
 }

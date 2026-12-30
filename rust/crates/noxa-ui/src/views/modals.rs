@@ -12,8 +12,9 @@ use crate::animations::{
 };
 use crate::audio_catalog::{SOUND_CATALOG, SoundCategory, SpeechLocale, sound_cues_in_category};
 use crate::model::{
-    AdminTab, CenterViewMode, DialogState, SearchScopeTab, SettingsTab, UiAction, UiState,
-    UpdaterPhase, safe_clamp_f32, sanitize_display_text, sanitize_multiline_text,
+    AdminTab, CenterViewMode, DialogState, SafetyNumberTarget, SearchScopeTab, SettingsTab,
+    UiAction, UiState, UpdaterPhase, safe_clamp_f32, sanitize_display_text,
+    sanitize_multiline_text,
 };
 use crate::theme::{Theme, ThemeId, blend, parse_hex_color, rgb};
 use crate::widgets::{
@@ -129,6 +130,7 @@ pub fn render(
             peer_name,
             fingerprint,
             verified,
+            target,
         } => render_safety_number_modal(
             ctx,
             theme,
@@ -136,6 +138,7 @@ pub fn render(
             &peer_name,
             &fingerprint,
             verified,
+            &target,
             actions,
         ),
         DialogState::Confirm(cfg) => {
@@ -274,9 +277,12 @@ fn render_settings_modal(
         "Settings",
         vec2(1060.0, 720.0),
         |ui| {
-            let avail_h = ui.available_height().max(320.0);
-            let rail_scroll_h = (avail_h - 86.0).clamp(200.0, 540.0);
-            let body_scroll_h = (avail_h - 134.0).clamp(180.0, 500.0);
+            let avail_h = ui.available_height();
+            let font_scale = (theme.typography.body / 14.0).clamp(0.85, 1.5);
+            let rail_reserve = 88.0 * font_scale;
+            let body_reserve = 148.0 * font_scale;
+            let rail_scroll_h = (avail_h - rail_reserve).clamp(110.0, 540.0);
+            let body_scroll_h = (avail_h - body_reserve).clamp(96.0, 500.0);
             ui.horizontal_top(|ui| {
                 // Left 236px Arctic Night category rail (`arctic-settings.css .settings-rail`)
                 egui::Frame::NONE
@@ -311,6 +317,7 @@ fn render_settings_modal(
                                 .id_salt("settings-rail-scroll")
                                 .max_height(rail_scroll_h)
                                 .show(ui, |ui| {
+                                    let mut matched = 0usize;
                                     for &tab in SettingsTab::ALL {
                                         if !q.is_empty()
                                             && !tab.label().to_ascii_lowercase().contains(&q)
@@ -319,6 +326,7 @@ fn render_settings_modal(
                                         {
                                             continue;
                                         }
+                                        matched += 1;
                                         // `arctic-settings.css .rail-more-start` divider before Network & Diagnostics
                                         if tab == SettingsTab::NetworkDiagnostics && q.is_empty() {
                                             ui.add_space(6.0);
@@ -332,6 +340,14 @@ fn render_settings_modal(
                                             state.settings_draft.active_tab = tab;
                                             actions.push(UiAction::OpenSettings(tab));
                                         }
+                                    }
+                                    if matched == 0 {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new("No matching settings.")
+                                                .size(theme.typography.xs)
+                                                .color(c.text_faint),
+                                        );
                                     }
                                 });
                         });
@@ -365,15 +381,24 @@ fn render_settings_modal(
                     ui.separator();
                     ui.add_space(8.0);
 
-                    // Footer: Reset, Status, Cancel, Save
+                    // Footer: Reset (draft-only until Save), Status, Cancel, Save
                     ui.horizontal(|ui| {
                         if button(ui, theme, "Reset Defaults", ButtonVariant::Ghost).clicked() {
-                            state.settings_draft.settings = noxa_client::Settings::default();
+                            let cur = &state.settings_draft.settings;
+                            let reset = noxa_client::Settings {
+                                bookmarks: cur.bookmarks.clone(),
+                                recents: cur.recents.clone(),
+                                contacts: cur.contacts.clone(),
+                                e2ee_verified: cur.e2ee_verified.clone(),
+                                ..noxa_client::Settings::default()
+                            };
+                            state.settings_draft.settings = reset;
                             state.settings_draft.speech_locale = SpeechLocale::from_code(
                                 &state.settings_draft.settings.speech_language,
                             );
                             state.settings_draft.dirty = true;
-                            actions.push(UiAction::ResetSettingsDefaults);
+                            state.settings_draft.save_status =
+                                Some("Defaults staged — Save to apply".to_owned());
                         }
                         if let Some(status) = &state.settings_draft.save_status {
                             ui.label(
@@ -524,7 +549,7 @@ fn render_settings_tab_body(
                     .color(c.text),
             );
             let mut revoke_id = None;
-            let mut verify_device: Option<(String, String, bool)> = None;
+            let mut verify_device: Option<(String, String, String, bool)> = None;
             for dev in &draft.linked_devices {
                 ui.horizontal(|ui| {
                     ui.label(sanitize_display_text(&dev.label));
@@ -543,6 +568,7 @@ fn render_settings_tab_body(
                         && button(ui, theme, "Safety #", ButtonVariant::Ghost).clicked()
                     {
                         verify_device = Some((
+                            dev.device_id.clone(),
                             sanitize_display_text(&dev.label),
                             sanitize_display_text(&dev.fingerprint),
                             dev.verified,
@@ -558,11 +584,15 @@ fn render_settings_tab_body(
             if let Some(id) = revoke_id {
                 actions.push(UiAction::RevokeDevice(id));
             }
-            if let Some((peer_name, fingerprint, verified)) = verify_device {
+            if let Some((device_id, peer_name, fingerprint, verified)) = verify_device {
                 state.dialog = DialogState::SafetyNumber {
                     peer_name,
                     fingerprint,
                     verified,
+                    target: SafetyNumberTarget::Device {
+                        device_id,
+                        return_to_settings: true,
+                    },
                 };
             }
         }
@@ -619,29 +649,31 @@ fn render_settings_tab_body(
                     if !s.vad_threshold.is_finite() {
                         s.vad_threshold = 50.0;
                     }
-                    ui.vertical(|ui| {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                         if ui
                             .add(egui::Slider::new(&mut s.vad_threshold, 1.0..=100.0).suffix("%"))
                             .changed()
                         {
                             draft.dirty = true;
                         }
-                        // Visual Mic Check threshold bar
+                        // Gate indicator: left muted zone below threshold, right active speaking zone
                         let (bar_r, _) = ui.allocate_exact_size(vec2(190.0, 8.0), Sense::hover());
                         if ui.is_rect_visible(bar_r) {
                             let thresh_frac =
                                 ((s.vad_threshold - 1.0) / 99.0).clamp(0.0, 1.0) as f32;
                             ui.painter()
                                 .rect_filled(bar_r, CornerRadius::same(4), c.bg_panel);
-                            let active_w = bar_r.width() * thresh_frac;
+                            let gate_x = bar_r.left() + bar_r.width() * thresh_frac;
                             ui.painter().rect_filled(
-                                Rect::from_min_size(bar_r.min, vec2(active_w, bar_r.height())),
+                                Rect::from_min_max(pos2(gate_x, bar_r.top()), bar_r.max),
                                 CornerRadius::same(4),
                                 c.accent.gamma_multiply(0.55),
                             );
-                            let mx = bar_r.left() + active_w;
                             ui.painter().line_segment(
-                                [pos2(mx, bar_r.top() - 1.0), pos2(mx, bar_r.bottom() + 1.0)],
+                                [
+                                    pos2(gate_x, bar_r.top() - 1.0),
+                                    pos2(gate_x, bar_r.bottom() + 1.0),
+                                ],
                                 Stroke::new(2.0, c.text),
                             );
                         }
@@ -1076,35 +1108,50 @@ fn render_settings_tab_body(
                 "Quiet hours schedule",
                 "Optional 24h window (HH:MM) for automatic Do Not Disturb.",
                 |ui| {
-                    ui.horizontal(|ui| {
-                        if text_input_with_width(
-                            ui,
-                            theme,
-                            "set-dnd-from",
-                            &mut s.dnd_from,
-                            "22:00",
-                            false,
-                            "DND start time",
-                            72.0,
-                        )
-                        .changed()
-                        {
-                            draft.dirty = true;
-                        }
-                        ui.label(egui::RichText::new("to").color(c.text_faint));
-                        if text_input_with_width(
-                            ui,
-                            theme,
-                            "set-dnd-to",
-                            &mut s.dnd_to,
-                            "08:00",
-                            false,
-                            "DND end time",
-                            72.0,
-                        )
-                        .changed()
-                        {
-                            draft.dirty = true;
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                        ui.horizontal(|ui| {
+                            if text_input_with_width(
+                                ui,
+                                theme,
+                                "set-dnd-from",
+                                &mut s.dnd_from,
+                                "22:00",
+                                false,
+                                "DND start time",
+                                72.0,
+                            )
+                            .changed()
+                            {
+                                draft.dirty = true;
+                            }
+                            ui.label(egui::RichText::new("to").color(c.text_faint));
+                            if text_input_with_width(
+                                ui,
+                                theme,
+                                "set-dnd-to",
+                                &mut s.dnd_to,
+                                "08:00",
+                                false,
+                                "DND end time",
+                                72.0,
+                            )
+                            .changed()
+                            {
+                                draft.dirty = true;
+                            }
+                        });
+                        let has_from = !s.dnd_from.trim().is_empty();
+                        let has_to = !s.dnd_to.trim().is_empty();
+                        let invalid_from =
+                            has_from && noxa_client::parse_hhmm_minutes(&s.dnd_from).is_none();
+                        let invalid_to =
+                            has_to && noxa_client::parse_hhmm_minutes(&s.dnd_to).is_none();
+                        if has_from != has_to || invalid_from || invalid_to {
+                            ui.label(
+                                egui::RichText::new("Use 24h HH:MM for both start and end")
+                                    .size(theme.typography.xs)
+                                    .color(c.danger),
+                            );
                         }
                     });
                 },
@@ -1368,7 +1415,6 @@ fn render_settings_tab_body(
                                             r#"{{"rtt_ms":{},"jitter_ms":{jitter:.1},"packet_loss_pct":{loss:.2},"codec":"{escaped_codec}","bitrate_kbps":{},"e2ee_epoch":{}}}"#,
                                             d.rtt_ms, d.bitrate_kbps, d.e2ee_epoch
                                         );
-                                        ui.ctx().copy_text(json.clone());
                                         actions.push(UiAction::CopyText(json));
                                     }
                                 },
@@ -1621,8 +1667,9 @@ fn render_gaming_overlay_preview_and_anchors(
                             .unwrap_or((0.06, 0.50))
                     };
                     let opacity = (s.gaming_overlay_opacity.clamp(20, 100) as f32) / 100.0;
-                    let pill_w = 96.0;
-                    let pill_h = 26.0;
+                    let scale = (s.gaming_overlay_scale.clamp(75, 200) as f32) / 100.0;
+                    let pill_w = (92.0 * scale).clamp(72.0, stage_w - 16.0);
+                    let pill_h = (24.0 * scale).clamp(20.0, stage_h * 0.42);
                     let px = (stage_r.left() + stage_r.width() * ax - pill_w * ax)
                         .clamp(stage_r.left() + 8.0, stage_r.right() - pill_w - 8.0);
                     let py = (stage_r.top() + stage_r.height() * ay - pill_h * ay)
@@ -1720,6 +1767,14 @@ fn render_gaming_overlay_preview_and_anchors(
                                                     stroke,
                                                     StrokeKind::Inside,
                                                 );
+                                                if resp.has_focus() {
+                                                    ui.painter().rect_stroke(
+                                                        r.shrink(1.0),
+                                                        CornerRadius::same(4),
+                                                        Stroke::new(2.0, c.border_accent),
+                                                        StrokeKind::Inside,
+                                                    );
+                                                }
                                             }
                                             if resp
                                                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -1783,6 +1838,11 @@ fn render_admin_modal(
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
+    let active_ch_id = state
+        .active_server()
+        .map(|s| s.active_channel_id)
+        .filter(|&id| id > 0)
+        .unwrap_or(0);
     let active_ch_name = state
         .active_server()
         .and_then(|s| s.active_channel())
@@ -1812,15 +1872,33 @@ fn render_admin_modal(
                     .clicked()
                     {
                         state.admin_panel.active_tab = tab;
+                        if tab == AdminTab::ChannelInvites
+                            && state.admin_panel.invite_channel_id <= 0
+                            && active_ch_id > 0
+                        {
+                            state.admin_panel.invite_channel_id = active_ch_id;
+                        }
                     }
                 }
             });
             ui.separator();
 
+            let status_reserve = if state.admin_panel.status_message.is_some() {
+                28.0
+            } else {
+                8.0
+            };
+            let body_h = (ui.available_height() - status_reserve).clamp(120.0, 480.0);
+
             match state.admin_panel.active_tab {
                 AdminTab::Roles => {
                     // 2-column Roles Manager (`roles-ui.js`): left role list, right capability matrix
-                    if state.admin_panel.selected_role_id.is_none() {
+                    let sel_valid = state
+                        .admin_panel
+                        .selected_role_id
+                        .as_deref()
+                        .is_some_and(|id| state.admin_panel.roles.iter().any(|r| r.id == id));
+                    if !sel_valid {
                         state.admin_panel.selected_role_id =
                             state.admin_panel.roles.first().map(|r| r.id.clone());
                     }
@@ -1849,7 +1927,7 @@ fn render_admin_modal(
                                     ui.add_space(6.0);
                                     ScrollArea::vertical()
                                         .id_salt("admin-roles-list")
-                                        .max_height(430.0)
+                                        .max_height((body_h - 46.0).max(80.0))
                                         .show(ui, |ui| {
                                             for role in &state.admin_panel.roles {
                                                 let is_sel = selected_id.as_deref()
@@ -1883,6 +1961,14 @@ fn render_admin_modal(
                                                         CornerRadius::same(6),
                                                         fill,
                                                     );
+                                                    if resp.has_focus() {
+                                                        ui.painter().rect_stroke(
+                                                            r.shrink(1.0),
+                                                            CornerRadius::same(6),
+                                                            Stroke::new(2.0, c.border_accent),
+                                                            StrokeKind::Inside,
+                                                        );
+                                                    }
                                                     ui.painter().circle_filled(
                                                         pos2(r.left() + 12.0, r.center().y),
                                                         4.5,
@@ -1926,7 +2012,7 @@ fn render_admin_modal(
                         // Right capability matrix for the selected role
                         ScrollArea::vertical()
                             .id_salt("admin-role-caps")
-                            .max_height(460.0)
+                            .max_height(body_h)
                             .show(ui, |ui| {
                                 if let Some(role) = state
                                     .admin_panel
@@ -1935,73 +2021,77 @@ fn render_admin_modal(
                                     .find(|r| selected_id.as_deref() == Some(r.id.as_str()))
                                 {
                                     let safe_role = sanitize_display_text(&role.name);
-                                    egui::Frame::NONE
-                                        .fill(c.bg_panel)
-                                        .stroke(c.border_stroke())
-                                        .corner_radius(CornerRadius::same(theme.radius.md))
-                                        .inner_margin(egui::Margin::same(14))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(&safe_role)
-                                                        .font(
-                                                            theme
-                                                                .typography
-                                                                .display_semibold_font(17.0),
-                                                        )
-                                                        .color(c.text),
-                                                );
-                                                badge_pill(
-                                                    ui,
-                                                    theme,
-                                                    &format!("{} members", role.member_count),
-                                                    BadgeTone::Neutral,
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if button(
-                                                            ui,
-                                                            theme,
-                                                            "Save Role",
-                                                            ButtonVariant::Primary,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            save_role = Some((
-                                                                role.id.clone(),
-                                                                role.capabilities.clone(),
-                                                            ));
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            ui.add_space(8.0);
-                                            ui.separator();
-                                            ui.add_space(6.0);
-                                            for (cap, granted) in &mut role.capabilities {
+                                    ui.push_id(&role.id, |ui| {
+                                        egui::Frame::NONE
+                                            .fill(c.bg_panel)
+                                            .stroke(c.border_stroke())
+                                            .corner_radius(CornerRadius::same(theme.radius.md))
+                                            .inner_margin(egui::Margin::same(14))
+                                            .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
                                                     ui.label(
-                                                        egui::RichText::new(sanitize_display_text(
-                                                            cap,
-                                                        ))
-                                                        .size(theme.typography.sm)
-                                                        .color(c.text),
+                                                        egui::RichText::new(&safe_role)
+                                                            .font(
+                                                                theme
+                                                                    .typography
+                                                                    .display_semibold_font(17.0),
+                                                            )
+                                                            .color(c.text),
+                                                    );
+                                                    badge_pill(
+                                                        ui,
+                                                        theme,
+                                                        &format!("{} members", role.member_count),
+                                                        BadgeTone::Neutral,
                                                     );
                                                     ui.with_layout(
                                                         egui::Layout::right_to_left(
                                                             egui::Align::Center,
                                                         ),
                                                         |ui| {
-                                                            toggle_switch(ui, theme, granted, cap);
+                                                            if button(
+                                                                ui,
+                                                                theme,
+                                                                "Save Role",
+                                                                ButtonVariant::Primary,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                save_role = Some((
+                                                                    role.id.clone(),
+                                                                    role.capabilities.clone(),
+                                                                ));
+                                                            }
                                                         },
                                                     );
                                                 });
-                                                ui.add_space(4.0);
-                                            }
-                                        });
+                                                ui.add_space(8.0);
+                                                ui.separator();
+                                                ui.add_space(6.0);
+                                                for (cap, granted) in &mut role.capabilities {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                sanitize_display_text(cap),
+                                                            )
+                                                            .size(theme.typography.sm)
+                                                            .color(c.text),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                toggle_switch(
+                                                                    ui, theme, granted, cap,
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.add_space(4.0);
+                                                }
+                                            });
+                                    });
                                 } else {
                                     ui.label(
                                         egui::RichText::new("No roles configured on this server.")
@@ -2033,7 +2123,7 @@ fn render_admin_modal(
                     let mut revoke_ban = None;
                     ScrollArea::vertical()
                         .id_salt("admin-bans-scroll")
-                        .max_height(420.0)
+                        .max_height((body_h - 42.0).max(80.0))
                         .show(ui, |ui| {
                             let mut any = false;
                             for ban in &state.admin_panel.bans {
@@ -2071,9 +2161,12 @@ fn render_admin_modal(
                                 ui.separator();
                             }
                             if !any {
-                                ui.label(
-                                    egui::RichText::new("No active bans.").color(c.text_faint),
-                                );
+                                let empty_msg = if state.admin_panel.bans.is_empty() {
+                                    "No active bans."
+                                } else {
+                                    "No bans match your filter."
+                                };
+                                ui.label(egui::RichText::new(empty_msg).color(c.text_faint));
                             }
                         });
                     if let Some(id) = revoke_ban {
@@ -2106,12 +2199,21 @@ fn render_admin_modal(
                         .collect();
                     ScrollArea::vertical()
                         .id_salt("admin-audit-scroll")
-                        .max_height(420.0)
+                        .max_height((body_h - 42.0).max(80.0))
                         .auto_shrink([false, false])
-                        .show_rows(ui, 28.0, matching.len(), |ui, row_range| {
-                            for pos in row_range {
-                                let entry = &state.admin_panel.audit_entries[matching[pos]];
-                                ui.horizontal(|ui| {
+                        .show(ui, |ui| {
+                            if matching.is_empty() {
+                                let empty_msg = if state.admin_panel.audit_entries.is_empty() {
+                                    "No audit log entries."
+                                } else {
+                                    "No audit entries match your filter."
+                                };
+                                ui.label(egui::RichText::new(empty_msg).color(c.text_faint));
+                                return;
+                            }
+                            for idx in matching {
+                                let entry = &state.admin_panel.audit_entries[idx];
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         egui::RichText::new(sanitize_display_text(
                                             &entry.timestamp,
@@ -2138,7 +2240,7 @@ fn render_admin_modal(
                 AdminTab::Webhooks => {
                     ScrollArea::vertical()
                         .id_salt("admin-webhooks-scroll")
-                        .max_height(460.0)
+                        .max_height(body_h)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let input_w = (ui.available_width() - 154.0).max(160.0);
@@ -2264,10 +2366,15 @@ fn render_admin_modal(
                     );
                     ui.add_space(4.0);
                     let clean_url = sanitize_display_text(&state.admin_panel.invite_url);
+                    let target_ch_id = if state.admin_panel.invite_channel_id > 0 {
+                        state.admin_panel.invite_channel_id
+                    } else {
+                        active_ch_id
+                    };
                     ui.horizontal(|ui| {
                         let url_w = (ui.available_width() - 108.0).max(160.0);
                         let mut readonly_slice = clean_url.as_str();
-                        ui.add(
+                        let url_resp = ui.add(
                             TextEdit::singleline(&mut readonly_slice)
                                 .id_salt("invite-url")
                                 .hint_text("No active invite link")
@@ -2275,6 +2382,9 @@ fn render_admin_modal(
                                 .font(theme.typography.mono_font(theme.typography.sm))
                                 .text_color(c.text),
                         );
+                        url_resp.widget_info(|| {
+                            WidgetInfo::labeled(Role::TextInput, true, "Channel invite link")
+                        });
                         if button_enabled(
                             ui,
                             theme,
@@ -2284,7 +2394,6 @@ fn render_admin_modal(
                         )
                         .clicked()
                         {
-                            ui.ctx().copy_text(clean_url.clone());
                             actions.push(UiAction::CopyText(clean_url.clone()));
                         }
                     });
@@ -2292,14 +2401,25 @@ fn render_admin_modal(
                     ui.horizontal(|ui| {
                         if button(ui, theme, "Regenerate Invite", ButtonVariant::Primary).clicked()
                         {
+                            state.admin_panel.invite_channel_id = target_ch_id;
+                            state.admin_panel.invite_access_kind = access_kind.clone();
                             actions.push(UiAction::RegenerateChannelInvite {
-                                channel_id: state.admin_panel.invite_channel_id,
-                                access_kind: state.admin_panel.invite_access_kind.clone(),
+                                channel_id: target_ch_id,
+                                access_kind: access_kind.clone(),
                             });
                         }
-                        if button(ui, theme, "Revoke Invite", ButtonVariant::Danger).clicked() {
+                        if button_enabled(
+                            ui,
+                            theme,
+                            "Revoke Invite",
+                            ButtonVariant::Danger,
+                            has_link,
+                        )
+                        .clicked()
+                        {
+                            state.admin_panel.invite_channel_id = target_ch_id;
                             actions.push(UiAction::RevokeChannelInvite {
-                                channel_id: state.admin_panel.invite_channel_id,
+                                channel_id: target_ch_id,
                             });
                         }
                     });
@@ -2451,70 +2571,171 @@ fn render_unified_search_modal(
             let ch_filter = state.unified_search.channel_filter;
             let scope_tab = state.unified_search.scope_tab;
 
-            let filtered_indices: Vec<usize> = state
-                .unified_search
-                .hits
-                .iter()
-                .enumerate()
-                .filter(|(_, hit)| {
-                    if (state.unified_search.has_attachment || scope_tab == SearchScopeTab::Files)
-                        && !hit.has_attachment
-                    {
-                        return false;
+            #[derive(Clone)]
+            enum SearchRowItem {
+                Message {
+                    hit_idx: usize,
+                },
+                File {
+                    id: String,
+                    name: String,
+                    size_bytes: u64,
+                    encrypted: bool,
+                },
+                Member {
+                    uid: String,
+                    name: String,
+                    status_label: String,
+                    role_name: Option<String>,
+                },
+                Channel {
+                    id: i64,
+                    name: String,
+                    topic: String,
+                    user_count: u32,
+                },
+            }
+
+            let mut results: Vec<SearchRowItem> = Vec::new();
+            let include_messages =
+                matches!(scope_tab, SearchScopeTab::All | SearchScopeTab::Messages);
+            let include_files = matches!(scope_tab, SearchScopeTab::All | SearchScopeTab::Files);
+            let include_members = matches!(scope_tab, SearchScopeTab::Members);
+            let include_channels = matches!(scope_tab, SearchScopeTab::Channels);
+
+            if include_messages || scope_tab == SearchScopeTab::Files {
+                for (i, hit) in state.unified_search.hits.iter().enumerate() {
+                    if state.unified_search.has_attachment && !hit.has_attachment {
+                        continue;
+                    }
+                    if scope_tab == SearchScopeTab::Files && !hit.has_attachment {
+                        continue;
                     }
                     if let Some(cid) = ch_filter
                         && hit.channel_id != cid
                     {
-                        return false;
+                        continue;
                     }
                     if !q.is_empty()
                         && !hit.snippet.to_ascii_lowercase().contains(&q)
                         && !hit.author_name.to_ascii_lowercase().contains(&q)
                         && !hit.channel_name.to_ascii_lowercase().contains(&q)
                     {
-                        return false;
+                        continue;
                     }
                     if !author_q.is_empty()
                         && !hit.author_name.to_ascii_lowercase().contains(&author_q)
                     {
-                        return false;
+                        continue;
                     }
-                    true
-                })
-                .map(|(i, _)| i)
-                .collect();
+                    results.push(SearchRowItem::Message { hit_idx: i });
+                }
+            }
+            if include_files && let Some(srv) = state.active_server() {
+                for m in &srv.messages {
+                    for f in &m.attachments {
+                        if !q.is_empty() && !f.file_name.to_ascii_lowercase().contains(&q) {
+                            continue;
+                        }
+                        results.push(SearchRowItem::File {
+                            id: f.id.clone(),
+                            name: f.file_name.clone(),
+                            size_bytes: f.size_bytes,
+                            encrypted: f.encrypted,
+                        });
+                    }
+                }
+            }
+            if include_members && let Some(srv) = state.active_server() {
+                for m in &srv.members {
+                    let match_q = q.is_empty()
+                        || m.nickname.to_ascii_lowercase().contains(&q)
+                        || m.unique_id.to_ascii_lowercase().contains(&q);
+                    let match_author =
+                        author_q.is_empty() || m.nickname.to_ascii_lowercase().contains(&author_q);
+                    if !match_q || !match_author {
+                        continue;
+                    }
+                    results.push(SearchRowItem::Member {
+                        uid: m.unique_id.clone(),
+                        name: m.nickname.clone(),
+                        status_label: format!("{:?}", m.presence),
+                        role_name: (!m.role_name.is_empty()).then(|| m.role_name.clone()),
+                    });
+                }
+            }
+            if include_channels && let Some(srv) = state.active_server() {
+                for ch in &srv.channels {
+                    if let Some(cid) = ch_filter
+                        && ch.id != cid
+                    {
+                        continue;
+                    }
+                    if !q.is_empty()
+                        && !ch.name.to_ascii_lowercase().contains(&q)
+                        && !ch.topic.to_ascii_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    let voice_count = srv
+                        .members
+                        .iter()
+                        .filter(|m| m.voice_channel_id == ch.id)
+                        .count() as u32;
+                    results.push(SearchRowItem::Channel {
+                        id: ch.id,
+                        name: ch.name.clone(),
+                        topic: ch.topic.clone(),
+                        user_count: voice_count,
+                    });
+                }
+            }
 
-            if let Some(sel) = state.unified_search.selected_hit
-                && !filtered_indices.contains(&sel)
-            {
-                state.unified_search.selected_hit = filtered_indices.first().copied();
-            } else if state.unified_search.selected_hit.is_none() {
-                state.unified_search.selected_hit = filtered_indices.first().copied();
+            if results.is_empty() {
+                state.unified_search.selected_hit = None;
+            } else {
+                let sel = state.unified_search.selected_hit.unwrap_or(0);
+                state.unified_search.selected_hit = Some(sel.min(results.len() - 1));
             }
 
             let mut jump = None;
+            let mut open_file: Option<String> = None;
+            let mut open_member_dm: Option<String> = None;
+            let mut select_channel: Option<i64> = None;
             let mut next_selected = state.unified_search.selected_hit;
-            let avail_w = ui.available_width().max(480.0);
-            let show_preview = avail_w >= 680.0;
+            let avail_w = ui.available_width().max(320.0);
+            let col_h = ui.available_height().clamp(120.0, 390.0);
+            let show_preview = avail_w >= 620.0;
             let left_w = if show_preview {
-                (avail_w * 0.56).max(280.0)
+                (avail_w * 0.56).max(260.0)
             } else {
                 avail_w
             };
+            let right_w = (avail_w - left_w - 14.0).max(180.0);
 
             ui.horizontal_top(|ui| {
-                // Left column: virtualized hits
-                ui.allocate_ui(vec2(left_w, 380.0), |ui| {
+                // Left column: results list (non-overlapping click selection + action button)
+                ui.allocate_ui(vec2(left_w, col_h), |ui| {
                     ScrollArea::vertical()
                         .id_salt("unified-search-hits")
-                        .max_height(380.0)
+                        .max_height(col_h)
                         .auto_shrink([false, false])
-                        .show_rows(ui, 76.0, filtered_indices.len(), |ui, row_range| {
-                            for pos in row_range {
-                                let idx = filtered_indices[pos];
-                                let hit = &state.unified_search.hits[idx];
-                                let is_sel = next_selected == Some(idx);
-                                let card_resp = egui::Frame::NONE
+                        .show(ui, |ui| {
+                            if results.is_empty() {
+                                ui.add_space(16.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "No matching {} results.",
+                                        scope_tab.label().to_ascii_lowercase()
+                                    ))
+                                    .size(theme.typography.sm)
+                                    .color(c.text_faint),
+                                );
+                                return;
+                            }
+                            for (pos, item) in results.iter().enumerate() {
+                                let is_sel = next_selected == Some(pos);
+                                egui::Frame::NONE
                                     .fill(if is_sel { c.accent_dim } else { c.bg_panel })
                                     .stroke(if is_sel {
                                         c.accent_stroke()
@@ -2523,65 +2744,254 @@ fn render_unified_search_modal(
                                     })
                                     .corner_radius(CornerRadius::same(theme.radius.md))
                                     .inner_margin(egui::Margin::same(10))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            badge_pill(
-                                                ui,
-                                                theme,
-                                                &format!(
-                                                    "#{}",
-                                                    sanitize_display_text(&hit.channel_name)
-                                                ),
-                                                BadgeTone::Neutral,
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(sanitize_display_text(
-                                                    &hit.author_name,
-                                                ))
-                                                .strong(),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(sanitize_display_text(
-                                                    &hit.timestamp,
-                                                ))
-                                                .font(
-                                                    theme.typography.mono_font(theme.typography.xs),
+                                    .show(ui, |ui| match item {
+                                        SearchRowItem::Message { hit_idx } => {
+                                            let hit = &state.unified_search.hits[*hit_idx];
+                                            ui.horizontal(|ui| {
+                                                badge_pill(
+                                                    ui,
+                                                    theme,
+                                                    &format!(
+                                                        "#{}",
+                                                        sanitize_display_text(&hit.channel_name)
+                                                    ),
+                                                    BadgeTone::Neutral,
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(sanitize_display_text(
+                                                        &hit.author_name,
+                                                    ))
+                                                    .strong(),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(sanitize_display_text(
+                                                        &hit.timestamp,
+                                                    ))
+                                                    .font(
+                                                        theme
+                                                            .typography
+                                                            .mono_font(theme.typography.xs),
+                                                    )
+                                                    .color(c.text_faint),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if button(
+                                                            ui,
+                                                            theme,
+                                                            "Jump",
+                                                            ButtonVariant::Secondary,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            jump = Some((
+                                                                hit.channel_id,
+                                                                hit.message_id,
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            let snippet = sanitize_display_text(&hit.snippet);
+                                            let sel_resp = ui
+                                                .add(
+                                                    egui::Label::new(snippet.clone())
+                                                        .wrap()
+                                                        .sense(Sense::click()),
                                                 )
-                                                .color(c.text_faint),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if button(
+                                                .on_hover_cursor(CursorIcon::PointingHand);
+                                            sel_resp.widget_info(|| {
+                                                WidgetInfo::selected(
+                                                    Role::ListItem,
+                                                    true,
+                                                    is_sel,
+                                                    &snippet,
+                                                )
+                                            });
+                                            if sel_resp.clicked() {
+                                                next_selected = Some(pos);
+                                            }
+                                        }
+                                        SearchRowItem::File {
+                                            id,
+                                            name,
+                                            size_bytes,
+                                            encrypted,
+                                        } => {
+                                            let safe_name = sanitize_display_text(name);
+                                            ui.horizontal(|ui| {
+                                                badge_pill(ui, theme, "File", BadgeTone::Accent);
+                                                let lbl = ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&safe_name)
+                                                                .strong(),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                                if lbl.clicked() {
+                                                    next_selected = Some(pos);
+                                                }
+                                                if *encrypted {
+                                                    badge_pill(
                                                         ui,
                                                         theme,
-                                                        "Jump",
-                                                        ButtonVariant::Secondary,
+                                                        "E2EE",
+                                                        BadgeTone::Success,
+                                                    );
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(format_bytes_human(
+                                                        *size_bytes as f64,
+                                                    ))
+                                                    .font(
+                                                        theme
+                                                            .typography
+                                                            .mono_font(theme.typography.xs),
                                                     )
-                                                    .clicked()
-                                                    {
-                                                        jump =
-                                                            Some((hit.channel_id, hit.message_id));
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        ui.label(sanitize_display_text(&hit.snippet));
-                                    })
-                                    .response;
-                                if card_resp
-                                    .interact(Sense::click())
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    next_selected = Some(idx);
-                                }
+                                                    .color(c.text_faint),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if button(
+                                                            ui,
+                                                            theme,
+                                                            "Open",
+                                                            ButtonVariant::Secondary,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            open_file = Some(id.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
+                                        SearchRowItem::Member {
+                                            uid,
+                                            name,
+                                            status_label,
+                                            role_name,
+                                        } => {
+                                            let safe_name = sanitize_display_text(name);
+                                            ui.horizontal(|ui| {
+                                                let lbl = ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&safe_name)
+                                                                .strong(),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                                if lbl.clicked() {
+                                                    next_selected = Some(pos);
+                                                }
+                                                badge_pill(
+                                                    ui,
+                                                    theme,
+                                                    status_label,
+                                                    BadgeTone::Neutral,
+                                                );
+                                                if let Some(rn) = role_name {
+                                                    badge_pill(
+                                                        ui,
+                                                        theme,
+                                                        &sanitize_display_text(rn),
+                                                        BadgeTone::Accent,
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if button(
+                                                            ui,
+                                                            theme,
+                                                            "Message",
+                                                            ButtonVariant::Secondary,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            open_member_dm = Some(uid.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
+                                        SearchRowItem::Channel {
+                                            id,
+                                            name,
+                                            topic,
+                                            user_count,
+                                        } => {
+                                            let safe_name = sanitize_display_text(name);
+                                            ui.horizontal(|ui| {
+                                                let lbl = ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!(
+                                                                "# {safe_name}"
+                                                            ))
+                                                            .strong(),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                                if lbl.clicked() {
+                                                    next_selected = Some(pos);
+                                                }
+                                                if *user_count > 0 {
+                                                    badge_pill(
+                                                        ui,
+                                                        theme,
+                                                        &format!("{user_count} in voice"),
+                                                        BadgeTone::Success,
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if button(
+                                                            ui,
+                                                            theme,
+                                                            "Open",
+                                                            ButtonVariant::Secondary,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            select_channel = Some(*id);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            if !topic.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(sanitize_display_text(
+                                                        topic,
+                                                    ))
+                                                    .size(theme.typography.xs)
+                                                    .color(c.text_faint),
+                                                );
+                                            }
+                                        }
+                                    });
                                 ui.add_space(4.0);
                             }
                         });
                 });
 
-                // Right column: Context Preview Pane (`midnight.css .search-workspace`)
+                // Right column: bounded scrollable Context Preview Pane (`midnight.css .search-workspace`)
                 if show_preview {
                     ui.add_space(10.0);
                     egui::Frame::NONE
@@ -2591,7 +3001,10 @@ fn render_unified_search_modal(
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
-                                ui.set_min_size(vec2((avail_w - left_w - 38.0).max(180.0), 352.0));
+                                let inner_w = (right_w - 28.0).max(160.0);
+                                let inner_h = (col_h - 28.0).max(96.0);
+                                ui.set_min_width(inner_w);
+                                ui.set_max_width(inner_w);
                                 ui.label(
                                     egui::RichText::new("CONTEXT PREVIEW")
                                         .font(theme.typography.semibold_font(10.5))
@@ -2599,65 +3012,238 @@ fn render_unified_search_modal(
                                         .color(c.text_faint),
                                 );
                                 ui.add_space(8.0);
-                                if let Some(hit) =
-                                    next_selected.and_then(|idx| state.unified_search.hits.get(idx))
-                                {
-                                    ui.horizontal(|ui| {
-                                        badge_pill(
-                                            ui,
-                                            theme,
-                                            &format!(
-                                                "#{}",
-                                                sanitize_display_text(&hit.channel_name)
-                                            ),
-                                            BadgeTone::Accent,
-                                        );
-                                        if hit.has_attachment {
-                                            badge_pill(ui, theme, "Attachment", BadgeTone::Neutral);
+                                ScrollArea::vertical()
+                                    .id_salt("unified-search-preview")
+                                    .max_height((inner_h - 28.0).max(64.0))
+                                    .show(ui, |ui| {
+                                        match next_selected.and_then(|p| results.get(p)) {
+                                            Some(SearchRowItem::Message { hit_idx }) => {
+                                                let hit = &state.unified_search.hits[*hit_idx];
+                                                ui.horizontal(|ui| {
+                                                    badge_pill(
+                                                        ui,
+                                                        theme,
+                                                        &format!(
+                                                            "#{}",
+                                                            sanitize_display_text(
+                                                                &hit.channel_name
+                                                            )
+                                                        ),
+                                                        BadgeTone::Accent,
+                                                    );
+                                                    if hit.has_attachment {
+                                                        badge_pill(
+                                                            ui,
+                                                            theme,
+                                                            "Attachment",
+                                                            BadgeTone::Neutral,
+                                                        );
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    egui::RichText::new(sanitize_display_text(
+                                                        &hit.author_name,
+                                                    ))
+                                                    .font(
+                                                        theme
+                                                            .typography
+                                                            .semibold_font(theme.typography.md),
+                                                    )
+                                                    .color(c.text),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(sanitize_display_text(
+                                                        &hit.timestamp,
+                                                    ))
+                                                    .font(
+                                                        theme
+                                                            .typography
+                                                            .mono_font(theme.typography.xs),
+                                                    )
+                                                    .color(c.text_faint),
+                                                );
+                                                ui.add_space(10.0);
+                                                ui.separator();
+                                                ui.add_space(8.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(
+                                                            sanitize_multiline_text(&hit.snippet),
+                                                        )
+                                                        .size(theme.typography.body)
+                                                        .color(c.text),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(true),
+                                                );
+                                                ui.add_space(14.0);
+                                                if button(
+                                                    ui,
+                                                    theme,
+                                                    "Jump to message",
+                                                    ButtonVariant::Primary,
+                                                )
+                                                .clicked()
+                                                {
+                                                    jump = Some((hit.channel_id, hit.message_id));
+                                                }
+                                            }
+                                            Some(SearchRowItem::File {
+                                                id,
+                                                name,
+                                                size_bytes,
+                                                encrypted,
+                                            }) => {
+                                                ui.label(
+                                                    egui::RichText::new(sanitize_display_text(
+                                                        name,
+                                                    ))
+                                                    .font(
+                                                        theme
+                                                            .typography
+                                                            .semibold_font(theme.typography.md),
+                                                    )
+                                                    .color(c.text),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    egui::RichText::new(format_bytes_human(
+                                                        *size_bytes as f64,
+                                                    ))
+                                                    .font(
+                                                        theme
+                                                            .typography
+                                                            .mono_font(theme.typography.xs),
+                                                    )
+                                                    .color(c.text_faint),
+                                                );
+                                                if *encrypted {
+                                                    ui.add_space(6.0);
+                                                    badge_pill(
+                                                        ui,
+                                                        theme,
+                                                        "End-to-end encrypted",
+                                                        BadgeTone::Success,
+                                                    );
+                                                }
+                                                ui.add_space(12.0);
+                                                if button(
+                                                    ui,
+                                                    theme,
+                                                    "Open attachment",
+                                                    ButtonVariant::Primary,
+                                                )
+                                                .clicked()
+                                                {
+                                                    open_file = Some(id.clone());
+                                                }
+                                            }
+                                            Some(SearchRowItem::Member {
+                                                uid,
+                                                name,
+                                                status_label,
+                                                role_name,
+                                            }) => {
+                                                ui.label(
+                                                    egui::RichText::new(sanitize_display_text(
+                                                        name,
+                                                    ))
+                                                    .font(
+                                                        theme
+                                                            .typography
+                                                            .semibold_font(theme.typography.md),
+                                                    )
+                                                    .color(c.text),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    badge_pill(
+                                                        ui,
+                                                        theme,
+                                                        status_label,
+                                                        BadgeTone::Neutral,
+                                                    );
+                                                    if let Some(rn) = role_name {
+                                                        badge_pill(
+                                                            ui,
+                                                            theme,
+                                                            &sanitize_display_text(rn),
+                                                            BadgeTone::Accent,
+                                                        );
+                                                    }
+                                                });
+                                                ui.add_space(12.0);
+                                                if button(
+                                                    ui,
+                                                    theme,
+                                                    "Open Direct Message",
+                                                    ButtonVariant::Primary,
+                                                )
+                                                .clicked()
+                                                {
+                                                    open_member_dm = Some(uid.clone());
+                                                }
+                                            }
+                                            Some(SearchRowItem::Channel {
+                                                id,
+                                                name,
+                                                topic,
+                                                user_count,
+                                            }) => {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "# {}",
+                                                        sanitize_display_text(name)
+                                                    ))
+                                                    .font(
+                                                        theme
+                                                            .typography
+                                                            .semibold_font(theme.typography.md),
+                                                    )
+                                                    .color(c.text),
+                                                );
+                                                if !topic.is_empty() {
+                                                    ui.add_space(6.0);
+                                                    ui.label(
+                                                        egui::RichText::new(sanitize_display_text(
+                                                            topic,
+                                                        ))
+                                                        .size(theme.typography.sm)
+                                                        .color(c.text_dim),
+                                                    );
+                                                }
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{user_count} active in voice"
+                                                    ))
+                                                    .size(theme.typography.xs)
+                                                    .color(c.text_faint),
+                                                );
+                                                ui.add_space(12.0);
+                                                if button(
+                                                    ui,
+                                                    theme,
+                                                    "Switch to channel",
+                                                    ButtonVariant::Primary,
+                                                )
+                                                .clicked()
+                                                {
+                                                    select_channel = Some(*id);
+                                                }
+                                            }
+                                            None => {
+                                                ui.label(
+                                                egui::RichText::new(
+                                                    "Select a search result to inspect context.",
+                                                )
+                                                .size(theme.typography.sm)
+                                                .color(c.text_faint),
+                                            );
+                                            }
                                         }
                                     });
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(sanitize_display_text(
-                                            &hit.author_name,
-                                        ))
-                                        .font(theme.typography.semibold_font(theme.typography.md))
-                                        .color(c.text),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(sanitize_display_text(&hit.timestamp))
-                                            .font(theme.typography.mono_font(theme.typography.xs))
-                                            .color(c.text_faint),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(8.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(sanitize_multiline_text(
-                                                &hit.snippet,
-                                            ))
-                                            .size(theme.typography.body)
-                                            .color(c.text),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                    ui.add_space(14.0);
-                                    if button(ui, theme, "Jump to message", ButtonVariant::Primary)
-                                        .clicked()
-                                    {
-                                        jump = Some((hit.channel_id, hit.message_id));
-                                    }
-                                } else {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Select a search result to inspect context.",
-                                        )
-                                        .size(theme.typography.sm)
-                                        .color(c.text_faint),
-                                    );
-                                }
                             });
                         });
                 }
@@ -2670,6 +3256,19 @@ fn render_unified_search_modal(
                     channel_id,
                     message_id,
                 });
+            } else if let Some(att_id) = open_file {
+                state.dialog = DialogState::None;
+                actions.push(UiAction::OpenAttachment(att_id));
+            } else if let Some(uid) = open_member_dm {
+                state.dialog = DialogState::None;
+                actions.push(UiAction::OpenMemberDm(uid));
+            } else if let Some(ch_id) = select_channel {
+                if let Some(srv) = state.active_server_mut() {
+                    srv.active_channel_id = ch_id;
+                    srv.center_mode = CenterViewMode::ChannelChat;
+                }
+                state.dialog = DialogState::None;
+                actions.push(UiAction::SelectChannel(ch_id));
             }
         },
     );
@@ -2681,7 +3280,7 @@ fn render_unified_search_modal(
 }
 
 /// Spotlight `Ctrl+K` Quick Switcher (`480px`) with keyboard `ArrowUp`/`ArrowDown`/`Enter`
-/// navigation, right-aligned kind hints, and help footer.
+/// navigation, right-aligned kind hints, auto-focus on open, and help footer.
 fn render_quick_switcher_modal(
     ctx: &egui::Context,
     theme: &Theme,
@@ -2690,6 +3289,19 @@ fn render_quick_switcher_modal(
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
+    let sel_id = Id::unique("qs-selected-index");
+    let open_pass_id = Id::unique("qs-last-open-pass");
+    let pass = ctx.cumulative_pass_nr();
+    let just_opened = ctx.data_mut(|d| {
+        let prev = d.get_temp::<u64>(open_pass_id).unwrap_or(0);
+        let opened = prev == 0 || pass.saturating_sub(prev) > 2;
+        d.insert_temp(open_pass_id, pass);
+        if opened {
+            d.insert_temp(sel_id, 0usize);
+        }
+        opened
+    });
+
     let closed = modal_frame(
         ctx,
         theme,
@@ -2697,7 +3309,17 @@ fn render_quick_switcher_modal(
         "Quick Switcher",
         vec2(480.0, 440.0),
         |ui| {
-            search_input(
+            // Consume ArrowUp / ArrowDown / Enter BEFORE search_input so focused TextEdit
+            // does not steal vertical arrow keys or surrender focus on Enter.
+            let (up, down, enter) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                )
+            });
+
+            let search_resp = search_input(
                 ui,
                 theme,
                 "qs-input",
@@ -2705,6 +3327,9 @@ fn render_quick_switcher_modal(
                 "Jump to a channel, DM, or settings page…",
                 "Quick switcher query",
             );
+            if just_opened {
+                search_resp.request_focus();
+            }
             ui.add_space(8.0);
             let needle = query.trim().to_ascii_lowercase();
 
@@ -2740,22 +3365,15 @@ fn render_quick_switcher_modal(
                 items.push((label, "Settings", QuickTarget::Settings(tab)));
             }
 
-            // Keyboard Up/Down/Enter navigation
-            let sel_id = Id::unique("qs-selected-index");
-            let mut selected_idx = ui.ctx().data(|d| d.get_temp::<usize>(sel_id).unwrap_or(0));
+            let mut selected_idx = if search_resp.changed() {
+                0
+            } else {
+                ui.ctx().data(|d| d.get_temp::<usize>(sel_id).unwrap_or(0))
+            };
             if items.is_empty() {
                 selected_idx = 0;
             } else {
                 selected_idx = selected_idx.min(items.len() - 1);
-            }
-            let (up, down, enter) = ui.input_mut(|i| {
-                (
-                    i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
-                    i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
-                    i.consume_key(egui::Modifiers::NONE, Key::Enter),
-                )
-            });
-            if !items.is_empty() {
                 if up {
                     selected_idx = selected_idx.saturating_sub(1);
                 } else if down {
@@ -2770,9 +3388,11 @@ fn render_quick_switcher_modal(
                 None
             };
 
+            let pointer_moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO);
+            let list_h = (ui.available_height() - 34.0).clamp(96.0, 276.0);
             ScrollArea::vertical()
                 .id_salt("qs-results")
-                .max_height(276.0)
+                .max_height(list_h)
                 .show(ui, |ui| {
                     for (idx, (label, kind, target)) in items.iter().enumerate() {
                         let is_sel = idx == selected_idx;
@@ -2781,6 +3401,9 @@ fn render_quick_switcher_modal(
                         resp.widget_info(|| {
                             WidgetInfo::selected(Role::Button, true, is_sel, label)
                         });
+                        if is_sel && (up || down) {
+                            ui.scroll_to_rect(r, None);
+                        }
                         if ui.is_rect_visible(r) {
                             let fill = if is_sel {
                                 c.accent_dim
@@ -2790,6 +3413,14 @@ fn render_quick_switcher_modal(
                                 Color32::TRANSPARENT
                             };
                             ui.painter().rect_filled(r, CornerRadius::same(6), fill);
+                            if resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    r.shrink(1.0),
+                                    CornerRadius::same(6),
+                                    Stroke::new(2.0, c.border_accent),
+                                    StrokeKind::Inside,
+                                );
+                            }
                             ui.painter().text(
                                 pos2(r.right() - 10.0, r.center().y),
                                 Align2::RIGHT_CENTER,
@@ -2813,7 +3444,7 @@ fn render_quick_switcher_modal(
                                 if is_sel { c.text } else { c.text_dim },
                             );
                         }
-                        if resp.hovered() {
+                        if resp.hovered() && pointer_moved {
                             ui.ctx().data_mut(|d| d.insert_temp(sel_id, idx));
                         }
                         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -2840,6 +3471,7 @@ fn render_quick_switcher_modal(
 
             match chosen {
                 Some(QuickTarget::Channel(ch_id)) => {
+                    ui.ctx().data_mut(|d| d.insert_temp(sel_id, 0usize));
                     if let Some(srv) = state.active_server_mut() {
                         srv.active_channel_id = ch_id;
                         srv.selected_member_uid = None;
@@ -2855,6 +3487,7 @@ fn render_quick_switcher_modal(
                     state.dialog = DialogState::None;
                 }
                 Some(QuickTarget::Dm(dm_id)) => {
+                    ui.ctx().data_mut(|d| d.insert_temp(sel_id, 0usize));
                     if let Some(srv) = state.active_server_mut() {
                         srv.active_dm_id = Some(dm_id.clone());
                         srv.active_thread_msg_id = None;
@@ -2864,6 +3497,7 @@ fn render_quick_switcher_modal(
                     state.dialog = DialogState::None;
                 }
                 Some(QuickTarget::Settings(tab)) => {
+                    ui.ctx().data_mut(|d| d.insert_temp(sel_id, 0usize));
                     actions.push(UiAction::OpenSettings(tab));
                     state.dialog = DialogState::None;
                 }
@@ -2875,6 +3509,7 @@ fn render_quick_switcher_modal(
     );
 
     if closed {
+        ctx.data_mut(|d| d.insert_temp(sel_id, 0usize));
         state.dialog = DialogState::None;
         actions.push(UiAction::CloseDialog);
     }
@@ -2915,9 +3550,10 @@ fn render_notifications_modal(
             ui.separator();
             ui.add_space(6.0);
 
+            let list_h = ui.available_height().clamp(96.0, 320.0);
             ScrollArea::vertical()
                 .id_salt("notifications-center-scroll")
-                .max_height(320.0)
+                .max_height(list_h)
                 .show(ui, |ui| {
                     if state.notifications.is_empty() {
                         ui.vertical_centered(|ui| {
@@ -2932,12 +3568,23 @@ fn render_notifications_modal(
                     }
                     for item in &state.notifications {
                         egui::Frame::NONE
-                            .fill(c.bg_panel)
-                            .stroke(c.border_stroke())
+                            .fill(if item.unread {
+                                c.bg_panel.blend(c.accent.gamma_multiply(0.08))
+                            } else {
+                                c.bg_panel
+                            })
+                            .stroke(if item.unread {
+                                c.accent_stroke()
+                            } else {
+                                c.border_stroke()
+                            })
                             .corner_radius(CornerRadius::same(theme.radius.md))
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    if item.unread {
+                                        badge_pill(ui, theme, "New", BadgeTone::Accent);
+                                    }
                                     ui.label(
                                         egui::RichText::new(sanitize_display_text(&item.title))
                                             .strong()
@@ -2969,12 +3616,34 @@ fn render_notifications_modal(
     );
 
     if closed {
+        for n in &mut state.notifications {
+            n.unread = false;
+        }
         state.dialog = DialogState::None;
         actions.push(UiAction::CloseDialog);
     }
 }
 
+/// Cross-platform deterministic 64-bit FNV-1a hash for Safety Number visual fingerprints.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// SplitMix64 mixing function for uniform per-cell QR grid bits without banding.
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// E2EE Safety Number & deterministic 21x21 QR verification modal (`DialogState::SafetyNumber`).
+#[allow(clippy::too_many_arguments)]
 fn render_safety_number_modal(
     ctx: &egui::Context,
     theme: &Theme,
@@ -2982,13 +3651,19 @@ fn render_safety_number_modal(
     peer_name: &str,
     fingerprint: &str,
     verified: bool,
+    target: &SafetyNumberTarget,
     actions: &mut Vec<UiAction>,
 ) {
-    use std::hash::{Hash as _, Hasher as _};
-
     let c = &theme.colors;
     let safe_peer = sanitize_display_text(peer_name);
     let safe_fp = sanitize_display_text(fingerprint);
+    let return_to_settings = matches!(
+        target,
+        SafetyNumberTarget::Device {
+            return_to_settings: true,
+            ..
+        }
+    );
     let closed = modal_frame(
         ctx,
         theme,
@@ -3016,7 +3691,7 @@ fn render_safety_number_modal(
                 });
                 ui.add_space(10.0);
 
-                // Deterministic 21x21 QR-style visual verification grid
+                // Deterministic 21x21 QR-style visual verification grid (FNV-1a + SplitMix64)
                 let qr_sz = 168.0;
                 let (qr_r, _) = ui.allocate_exact_size(vec2(qr_sz, qr_sz), Sense::hover());
                 if ui.is_rect_visible(qr_r) {
@@ -3025,9 +3700,7 @@ fn render_safety_number_modal(
                     let inner = qr_r.shrink(12.0);
                     let cells = 21usize;
                     let cell = inner.width() / cells as f32;
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    safe_fp.hash(&mut h);
-                    let seed = h.finish();
+                    let seed = fnv1a_64(safe_fp.as_bytes());
                     let is_finder = |x: usize, y: usize| -> Option<bool> {
                         let check_box = |ox: usize, oy: usize| -> Option<bool> {
                             if x >= ox && x < ox + 7 && y >= oy && y < oy + 7 {
@@ -3050,10 +3723,8 @@ fn render_safety_number_modal(
                                 Some(v) => v,
                                 None => {
                                     let idx = (y * cells + x) as u64;
-                                    let bit = seed
-                                        .wrapping_mul(6364136223846793005)
-                                        .wrapping_add(idx.wrapping_mul(1442695040888963407));
-                                    (bit >> 60) & 1 == 1
+                                    splitmix64(seed ^ idx.wrapping_mul(0x9e37_79b9_7f4a_7c15)) & 1
+                                        == 1
                                 }
                             };
                             if on {
@@ -3092,14 +3763,36 @@ fn render_safety_number_modal(
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     if button(ui, theme, "Copy Fingerprint", ButtonVariant::Secondary).clicked() {
-                        ui.ctx().copy_text(safe_fp.clone());
                         actions.push(UiAction::CopyText(safe_fp.clone()));
                     }
                     if !verified
                         && button(ui, theme, "Mark Verified", ButtonVariant::Primary).clicked()
                     {
-                        actions.push(UiAction::VerifyCallSafetyNumber);
-                        state.dialog = DialogState::None;
+                        match target {
+                            SafetyNumberTarget::Call => {
+                                actions.push(UiAction::VerifyCallSafetyNumber);
+                                state.dialog = DialogState::None;
+                            }
+                            SafetyNumberTarget::Device {
+                                device_id,
+                                return_to_settings,
+                            } => {
+                                for dev in &mut state.settings_draft.linked_devices {
+                                    if dev.device_id == *device_id {
+                                        dev.verified = true;
+                                    }
+                                }
+                                actions.push(UiAction::VerifyDeviceSafetyNumber {
+                                    device_id: device_id.clone(),
+                                    fingerprint: safe_fp.clone(),
+                                });
+                                state.dialog = if *return_to_settings {
+                                    DialogState::Settings
+                                } else {
+                                    DialogState::None
+                                };
+                            }
+                        }
                     }
                 });
             });
@@ -3107,8 +3800,14 @@ fn render_safety_number_modal(
     );
 
     if closed {
-        state.dialog = DialogState::None;
-        actions.push(UiAction::CloseDialog);
+        state.dialog = if return_to_settings {
+            DialogState::Settings
+        } else {
+            DialogState::None
+        };
+        if !return_to_settings {
+            actions.push(UiAction::CloseDialog);
+        }
     }
 }
 

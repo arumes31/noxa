@@ -1487,6 +1487,17 @@ pub struct ConfirmDialogState {
     pub danger: bool,
 }
 
+/// Target context for the E2EE Safety Number modal (`DialogState::SafetyNumber`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SafetyNumberTarget {
+    #[default]
+    Call,
+    Device {
+        device_id: String,
+        return_to_settings: bool,
+    },
+}
+
 /// Active modal dialog overlay (`Escape` closes).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DialogState {
@@ -1504,6 +1515,7 @@ pub enum DialogState {
         peer_name: String,
         fingerprint: String,
         verified: bool,
+        target: SafetyNumberTarget,
     },
     Confirm(ConfirmDialogState),
     About,
@@ -1891,6 +1903,10 @@ pub enum UiAction {
     },
     SelectStageAudioSource(String),
     VerifyCallSafetyNumber,
+    VerifyDeviceSafetyNumber {
+        device_id: String,
+        fingerprint: String,
+    },
 
     // Chat & messages
     SendMessage {
@@ -2078,6 +2094,14 @@ impl fmt::Debug for UiAction {
                 f.debug_tuple("SelectStageAudioSource").field(v).finish()
             }
             Self::VerifyCallSafetyNumber => f.write_str("VerifyCallSafetyNumber"),
+            Self::VerifyDeviceSafetyNumber {
+                device_id,
+                fingerprint,
+            } => f
+                .debug_struct("VerifyDeviceSafetyNumber")
+                .field("device_id", device_id)
+                .field("fingerprint", fingerprint)
+                .finish(),
             Self::SendMessage {
                 channel_id,
                 dm_id,
