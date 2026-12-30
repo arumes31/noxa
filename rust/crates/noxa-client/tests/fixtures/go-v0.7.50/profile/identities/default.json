@@ -1,0 +1,8 @@
+{
+  "public_key": "-----BEGIN PUBLIC KEY-----\naUANGIybVSSlwrytUcwuFjSYGF+GkkJbYU4Mh4RWFsE=\n-----END PUBLIC KEY-----\n",
+  "private_key": "-----BEGIN PRIVATE KEY-----\nFftDzfG2Wrdog8RMpwXQfFu3SkKAzGjHYw7Odn/MkHFpQA0YjJtVJKXCvK1RzC4W\nNJgYX4aSQlthTgyHhFYWwQ==\n-----END PRIVATE KEY-----\n",
+  "x25519_public": "rPaB6P6RAsGMoRHtsoyli7u+E2uNVmMFoFxjGmvV6Es=",
+  "x25519_private": "ubIUGcFp7JdkOQHKZCLVtYXROnqfQVG+qW6d/SzUJcw=",
+  "name": "Änne",
+  "created_at": 1798666266
+}

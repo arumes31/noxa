@@ -1,0 +1,311 @@
+{
+  "settings_version": 15,
+  "bookmarks": [
+    {
+      "name": "Name äß \u003c\u0026\u003e\u2028",
+      "addr": "Addr äß \u003c\u0026\u003e\u2028",
+      "nickname": "Nickname äß \u003c\u0026\u003e\u2028",
+      "folder": "Folder äß \u003c\u0026\u003e\u2028",
+      "order": 1,
+      "color": "Color äß \u003c\u0026\u003e\u2028",
+      "auto_connect": true,
+      "profile": "Profile äß \u003c\u0026\u003e\u2028",
+      "nickname_override": "NicknameOverride äß \u003c\u0026\u003e\u2028",
+      "avatar_override_b64": "AvatarOverrideB64 äß \u003c\u0026\u003e\u2028"
+    },
+    {
+      "name": "Name äß \u003c\u0026\u003e\u2028",
+      "addr": "Addr äß \u003c\u0026\u003e\u2028",
+      "nickname": "Nickname äß \u003c\u0026\u003e\u2028",
+      "folder": "Folder äß \u003c\u0026\u003e\u2028",
+      "order": 1,
+      "color": "Color äß \u003c\u0026\u003e\u2028",
+      "auto_connect": true,
+      "profile": "Profile äß \u003c\u0026\u003e\u2028",
+      "nickname_override": "NicknameOverride äß \u003c\u0026\u003e\u2028",
+      "avatar_override_b64": "AvatarOverrideB64 äß \u003c\u0026\u003e\u2028"
+    }
+  ],
+  "recents": [
+    {
+      "addr": "Addr äß \u003c\u0026\u003e\u2028",
+      "nickname": "Nickname äß \u003c\u0026\u003e\u2028",
+      "display_name": "DisplayName äß \u003c\u0026\u003e\u2028",
+      "last_used": 1
+    },
+    {
+      "addr": "Addr äß \u003c\u0026\u003e\u2028",
+      "nickname": "Nickname äß \u003c\u0026\u003e\u2028",
+      "display_name": "DisplayName äß \u003c\u0026\u003e\u2028",
+      "last_used": 1
+    }
+  ],
+  "display_name": "DisplayName äß \u003c\u0026\u003e\u2028",
+  "always_on_top": true,
+  "minimize_to_tray": true,
+  "close_to_tray": true,
+  "compact_mode": true,
+  "theme": "midnight",
+  "accent_color": "AccentColor äß \u003c\u0026\u003e\u2028",
+  "user_css": "UserCSS äß \u003c\u0026\u003e\u2028",
+  "ui_font": "UIFont äß \u003c\u0026\u003e\u2028",
+  "ui_font_size": 15,
+  "window_opacity": 100,
+  "language": "Language äß \u003c\u0026\u003e\u2028",
+  "reduce_motion": true,
+  "sidebar_width": 160,
+  "details_width": 160,
+  "dnd_enabled": true,
+  "notification_snooze_until": 1,
+  "dnd_from": "DNDFrom äß \u003c\u0026\u003e\u2028",
+  "dnd_to": "DNDTo äß \u003c\u0026\u003e\u2028",
+  "capture_device_id": "CaptureDeviceID äß \u003c\u0026\u003e\u2028",
+  "activation_mode": "ActivationMode äß \u003c\u0026\u003e\u2028",
+  "vad_threshold": 50.5,
+  "echo_cancellation": false,
+  "noise_suppression": false,
+  "playback_device_id": "PlaybackDeviceID äß \u003c\u0026\u003e\u2028",
+  "volume": 101,
+  "hotkey_ptt": "HotkeyPTT äß \u003c\u0026\u003e\u2028",
+  "hotkey_mute": "HotkeyMute äß \u003c\u0026\u003e\u2028",
+  "hotkey_deafen": "HotkeyDeafen äß \u003c\u0026\u003e\u2028",
+  "hotkey_zen": "HotkeyZen äß \u003c\u0026\u003e\u2028",
+  "hotkey_compact": "HotkeyCompact äß \u003c\u0026\u003e\u2028",
+  "hotkey_profiles": {
+    "example.com:12333#7": {
+      "ptt": "PTT äß \u003c\u0026\u003e\u2028",
+      "mute_toggle": "Mute äß \u003c\u0026\u003e\u2028",
+      "whisper_reply": "WhisperReply äß \u003c\u0026\u003e\u2028",
+      "compact_toggle": "Compact äß \u003c\u0026\u003e\u2028",
+      "zen_toggle": "Zen äß \u003c\u0026\u003e\u2028",
+      "deafen_toggle": "Deafen äß \u003c\u0026\u003e\u2028"
+    }
+  },
+  "chat_max_lines": 201,
+  "log_channel_chat": true,
+  "log_private_chat": true,
+  "log_server_chat": true,
+  "notify_join_leave": false,
+  "notify_connection": false,
+  "play_sounds": false,
+  "whisper_sound": false,
+  "chat_notification_level": "ChatNotificationLevel äß \u003c\u0026\u003e\u2028",
+  "whisper_clients": [
+    "WhisperClients0 äß \u003c\u0026\u003e\u2028",
+    "WhisperClients1 äß \u003c\u0026\u003e\u2028"
+  ],
+  "whisper_channels": [
+    1,
+    1
+  ],
+  "whisper_channels_server": "WhisperChannelsServer äß \u003c\u0026\u003e\u2028",
+  "whisper_active": true,
+  "download_folder": "DownloadFolder äß \u003c\u0026\u003e\u2028",
+  "reconnect_on_loss": false,
+  "updates_auto_check": false,
+  "updates_auto_install": false,
+  "updates_check_on_reconnect": false,
+  "updates_check_periodically": false,
+  "updates_check_interval_hours": 2,
+  "user_volumes": {
+    "example.com:12333#7": 1
+  },
+  "user_share_volumes": {
+    "example.com:12333#7": 1
+  },
+  "muted_share_users": [
+    "MutedShareUsers0 äß \u003c\u0026\u003e\u2028",
+    "MutedShareUsers1 äß \u003c\u0026\u003e\u2028"
+  ],
+  "muted_users": [
+    "MutedUsers0 äß \u003c\u0026\u003e\u2028",
+    "MutedUsers1 äß \u003c\u0026\u003e\u2028"
+  ],
+  "ptt_release_delay_ms": 1,
+  "warn_muted_talking": false,
+  "warn_empty_channel": false,
+  "sound_pack": "noxa",
+  "sound_volume": 101,
+  "effects_enabled": false,
+  "duck_effects_while_speaking": true,
+  "spoken_messages": false,
+  "speech_volume": 101,
+  "speech_language": "SpeechLanguage äß \u003c\u0026\u003e\u2028",
+  "speech_connection": false,
+  "speech_channel": false,
+  "speech_admin": false,
+  "speech_removal": false,
+  "speech_permissions": false,
+  "speech_names": false,
+  "speech_events": {
+    "example.com:12333#7": true
+  },
+  "event_sounds": {
+    "announcement": true,
+    "ban": true,
+    "buddy_online": true,
+    "channel_message": true,
+    "channel_watch": true,
+    "connection_connected": true,
+    "connection_disconnected": true,
+    "connection_failed": true,
+    "connection_lost": true,
+    "connection_reconnected": true,
+    "connection_reconnecting": true,
+    "deafen_off": true,
+    "deafen_on": true,
+    "dm": true,
+    "example.com:12333#7": true,
+    "join": true,
+    "join_leave": true,
+    "keyword": true,
+    "kick": true,
+    "leave": true,
+    "mention": true,
+    "mic_off": true,
+    "mic_on": true,
+    "own_channel_join": true,
+    "own_channel_leave": true,
+    "own_channel_switch": true,
+    "poke": true,
+    "ptt_off": true,
+    "ptt_on": true,
+    "server_error": true,
+    "stream_watch_started": true,
+    "user_join": true,
+    "user_leave": true,
+    "user_move_in": true,
+    "user_move_out": true,
+    "whisper": true
+  },
+  "whisper_reply_hotkey": "WhisperReplyHotkey äß \u003c\u0026\u003e\u2028",
+  "voice_limiter": false,
+  "positional_audio": true,
+  "gain_normalize": true,
+  "camera_fps": 31,
+  "low_bandwidth": true,
+  "camera_device_id": "CameraDeviceID äß \u003c\u0026\u003e\u2028",
+  "camera_background": "CameraBackground äß \u003c\u0026\u003e\u2028",
+  "camera_background_scene": "CameraBackgroundScene äß \u003c\u0026\u003e\u2028",
+  "gaming_overlay": false,
+  "gaming_overlay_animate": false,
+  "gaming_overlay_style": "default",
+  "gaming_overlay_self_color": "#43c798",
+  "gaming_overlay_blue_start": 196,
+  "gaming_overlay_blue_end": 236,
+  "gaming_overlay_position": "GamingOverlayPosition äß \u003c\u0026\u003e\u2028",
+  "gaming_overlay_monitor": "GamingOverlayMonitor äß \u003c\u0026\u003e\u2028",
+  "gaming_overlay_scale": 81,
+  "gaming_overlay_opacity": 89,
+  "gaming_overlay_x": 1,
+  "gaming_overlay_y": 1,
+  "gaming_overlay_game_ui": "GamingOverlayGameUI äß \u003c\u0026\u003e\u2028",
+  "gaming_overlay_avoid_zones": false,
+  "gaming_overlay_only_speaking": false,
+  "gaming_overlay_chat_peek": true,
+  "gaming_overlay_auto_hide": true,
+  "camera_background_image": "CameraBackgroundImage äß \u003c\u0026\u003e\u2028",
+  "camera_blur_strength": 15,
+  "camera_mirror_preview": false,
+  "allow_plaintext": true,
+  "disable_quic": true,
+  "e2ee_verified": {
+    "example.com:12333#7": "E2EEVerified äß \u003c\u0026\u003e\u2028"
+  },
+  "link_previews": false,
+  "chat_timestamps": "ChatTimestamps äß \u003c\u0026\u003e\u2028",
+  "chat_density": "ChatDensity äß \u003c\u0026\u003e\u2028",
+  "chat_undo_seconds": 1,
+  "chat_font_size": 15,
+  "chat_layout": "ChatLayout äß \u003c\u0026\u003e\u2028",
+  "sys_join_leave": false,
+  "sys_kick": false,
+  "last_read_channels": {
+    "example.com:12333#7": 1
+  },
+  "dismissed_announcement": "DismissedAnnouncement äß \u003c\u0026\u003e\u2028",
+  "skip_own_delete_confirm": true,
+  "emoji_recents": [
+    "EmojiRecents0 äß \u003c\u0026\u003e\u2028",
+    "EmojiRecents1 äß \u003c\u0026\u003e\u2028"
+  ],
+  "emoji_favorites": [
+    "EmojiFavorites0 äß \u003c\u0026\u003e\u2028",
+    "EmojiFavorites1 äß \u003c\u0026\u003e\u2028"
+  ],
+  "contacts": [
+    {
+      "unique_id": "UniqueID äß \u003c\u0026\u003e\u2028",
+      "label": "Label äß \u003c\u0026\u003e\u2028",
+      "nick_history": [
+        "NickHistory0 äß \u003c\u0026\u003e\u2028",
+        "NickHistory1 äß \u003c\u0026\u003e\u2028"
+      ],
+      "notify_online": true
+    },
+    {
+      "unique_id": "UniqueID äß \u003c\u0026\u003e\u2028",
+      "label": "Label äß \u003c\u0026\u003e\u2028",
+      "nick_history": [
+        "NickHistory0 äß \u003c\u0026\u003e\u2028",
+        "NickHistory1 äß \u003c\u0026\u003e\u2028"
+      ],
+      "notify_online": true
+    }
+  ],
+  "blocked_users": [
+    "BlockedUsers0 äß \u003c\u0026\u003e\u2028",
+    "BlockedUsers1 äß \u003c\u0026\u003e\u2028"
+  ],
+  "muted_conversations": [
+    "MutedConversations0 äß \u003c\u0026\u003e\u2028",
+    "MutedConversations1 äß \u003c\u0026\u003e\u2028"
+  ],
+  "hide_chat_activity": true,
+  "hide_lobby_presence": true,
+  "user_notes": {
+    "example.com:12333#7": "UserNotes äß \u003c\u0026\u003e\u2028"
+  },
+  "recent_channels": {
+    "example.com:12333#7": [
+      1,
+      1
+    ],
+    "no-list": null
+  },
+  "auto_away_minutes": 16,
+  "auto_away_message": "AutoAwayMessage äß \u003c\u0026\u003e\u2028",
+  "onboarding_done": true,
+  "last_seen_version": "LastSeenVersion äß \u003c\u0026\u003e\u2028",
+  "active_identity": "ActiveIdentity äß \u003c\u0026\u003e\u2028",
+  "identity_key_protection": "IdentityKeyProtection äß \u003c\u0026\u003e\u2028",
+  "windows_notifications": false,
+  "native_notification_previews": false,
+  "notify_matrix": {
+    "example.com:12333#7": {
+      "toast": true,
+      "sound": true,
+      "flash": true,
+      "native": true
+    }
+  },
+  "channel_notify": {
+    "example.com:12333#7": {
+      "messages": "Messages äß \u003c\u0026\u003e\u2028",
+      "mentions": "Mentions äß \u003c\u0026\u003e\u2028",
+      "joins": "Joins äß \u003c\u0026\u003e\u2028",
+      "muted": true,
+      "watch_threshold": 1
+    }
+  },
+  "keywords": {
+    "example.com:12333#7": [
+      "Keywords0 äß \u003c\u0026\u003e\u2028",
+      "Keywords1 äß \u003c\u0026\u003e\u2028"
+    ],
+    "no-list": null
+  },
+  "alpha_dismissed": "AlphaDismissed äß \u003c\u0026\u003e\u2028",
+  "mobile_hint": "MobileHint äß \u003c\u0026\u003e\u2028",
+  "secure_notice_seen": true
+}

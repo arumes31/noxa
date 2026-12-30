@@ -175,6 +175,12 @@ the keys for that participant.
 
 **Upgrading to end-to-end encryption.**
 
+- **Upgrading from 0.7.50 or older imports the message store.** The first
+  connection converts the protected message store in `noxa/ratchet` and keeps
+  the original beside it as `*.db.go-backup`. The backup still contains old
+  messages, including ones cleared later; delete it once your messages are
+  there. Do not put it back: an old store could repeat message keys, so noXa
+  refuses it. Older clients cannot open the converted store.
 - **Update the server and the clients together.** A sign-in with an identity
   key signs the server's challenge together with the identity of the server
   the client itself sees: the desktop names the control-channel certificate

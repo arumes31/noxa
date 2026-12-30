@@ -512,6 +512,7 @@ fn test_lock_for_destroy() {
     )
     .expect("open");
     assert_eq!(lock_for_destroy(dir.path()).unwrap_err(), Error::InUse);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut file = s.path().to_path_buf();
     s.close().expect("close");
 
