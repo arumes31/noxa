@@ -3216,6 +3216,75 @@ fn test_cached_avatar_preserves_future_mtime_and_legacy_backup_and_symlink_prune
 }
 
 #[test]
+fn avatar_cleanup_deletes_only_expired_previous_avatars() {
+    let dir = TempDirGuard::new("prune-only-previous");
+    let storage = AssetStorage::new(dir.path());
+    let png = tiny_png();
+    let gif = tiny_gif();
+    for uid in ["old", "fresh"] {
+        storage.store_avatar(uid, ".png", &png, None).unwrap();
+        storage.store_avatar(uid, ".gif", &gif, None).unwrap();
+    }
+    let previous = dir.path().join(AVATAR_PREVIOUS_DIR);
+    fs::create_dir(previous.join("folder")).unwrap();
+    let age = |path: std::path::PathBuf, age: Duration| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    };
+    let day = Duration::from_secs(24 * 60 * 60);
+    let name = |uid: &str, ext: &str| format!("{}{ext}", avatar_asset_base(uid));
+    // Current avatars are far older than any limit.
+    for uid in ["old", "fresh"] {
+        let current = dir.path().join("avatars").join(name(uid, ".gif"));
+        age(current, AVATAR_PREVIOUS_TTL * 10);
+    }
+    age(
+        previous.join(name("old", ".png")),
+        AVATAR_PREVIOUS_TTL + day,
+    );
+    age(
+        previous.join(name("fresh", ".png")),
+        AVATAR_PREVIOUS_TTL - day,
+    );
+
+    assert_eq!(storage.prune_avatar_previous(SystemTime::now()).unwrap(), 1);
+    assert!(!previous.join(name("old", ".png")).exists());
+    assert!(previous.join(name("fresh", ".png")).exists());
+    assert!(previous.join("folder").is_dir());
+    for uid in ["old", "fresh"] {
+        assert_eq!(storage.read_avatar(uid).unwrap().0, gif);
+    }
+}
+
+#[test]
+fn avatar_cleanup_handles_missing_and_unusual_roots() {
+    let dir = TempDirGuard::new("prune-roots");
+    let now = SystemTime::now() + AVATAR_PREVIOUS_TTL * 2;
+    let missing = AssetStorage::new(dir.path().join("not").join("there"));
+    assert_eq!(missing.prune_avatar_previous(now).unwrap(), 0);
+    assert!(AssetStorage::new("").prune_avatar_previous(now).is_err());
+    let file = dir.path().join("file");
+    fs::write(&file, b"keep").unwrap();
+    assert!(AssetStorage::new(&file).prune_avatar_previous(now).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"keep");
+    #[cfg(unix)]
+    {
+        let real = dir.path().join("real");
+        fs::create_dir_all(real.join(AVATAR_PREVIOUS_DIR)).unwrap();
+        let old = real.join(AVATAR_PREVIOUS_DIR).join("a.png");
+        fs::write(&old, b"x").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(AssetStorage::new(&link).prune_avatar_previous(now).is_err());
+        assert!(old.exists());
+    }
+}
+
+#[test]
 fn test_root_lock_namespace_equivalence_and_lexical_identity() {
     let dir = TempDirGuard::new("lock-equiv");
     let uncreated = dir.path().join("nested").join("new-root");
