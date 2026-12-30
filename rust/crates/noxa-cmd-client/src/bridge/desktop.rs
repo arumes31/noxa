@@ -1,0 +1,283 @@
+//! Tray backend, desktop hooks, window actions, and clipboard.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use noxa_client::app::DesktopHooks;
+use noxa_client::desktop::{
+    HotkeyManager, TrayBackend, TrayController, TrayIconKey, TrayMenuState,
+};
+use noxa_client::settings::Settings;
+use noxa_ui::{ToastTone, UiAction};
+use tokio::sync::mpsc;
+
+use crate::host::DesktopWindowHost;
+
+use super::ClientUiBridge;
+use super::events::BridgeEvent;
+
+/// Snapshot of the last tray presentation pushed to [`BridgeTrayBackend`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TraySnapshot {
+    pub icon_key: Option<TrayIconKey>,
+    pub title: String,
+    pub tooltip: String,
+    pub menu: Option<TrayMenuState>,
+}
+
+/// Safe `TrayBackend` implementation bridging [`TrayController`] to
+/// [`DesktopWindowHost`], [`ClientUiBridge`], and an optional native OS tray
+/// delegate (such as `Win32TrayBackend` on Windows).
+pub struct BridgeTrayBackend {
+    host: Arc<dyn DesktopWindowHost>,
+    tx: mpsc::Sender<BridgeEvent>,
+    delegate: Option<Arc<dyn TrayBackend>>,
+    state: Mutex<TraySnapshot>,
+}
+
+impl BridgeTrayBackend {
+    #[must_use]
+    pub fn new(host: Arc<dyn DesktopWindowHost>, tx: mpsc::Sender<BridgeEvent>) -> Arc<Self> {
+        Self::with_delegate(host, tx, None)
+    }
+
+    #[must_use]
+    pub fn with_delegate(
+        host: Arc<dyn DesktopWindowHost>,
+        tx: mpsc::Sender<BridgeEvent>,
+        delegate: Option<Arc<dyn TrayBackend>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            tx,
+            delegate,
+            state: Mutex::new(TraySnapshot::default()),
+        })
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> TraySnapshot {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reports whether a live native OS tray backend delegate is attached.
+    #[must_use]
+    pub fn has_os_tray_delegate(&self) -> bool {
+        self.delegate.is_some()
+    }
+}
+
+impl TrayBackend for BridgeTrayBackend {
+    fn set_icon(&self, key: TrayIconKey, icon_bytes: &[u8]) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .icon_key = Some(key);
+        if let Some(ref delegate) = self.delegate {
+            delegate.set_icon(key, icon_bytes);
+        }
+    }
+
+    fn set_title(&self, title: &str) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).title = title.to_owned();
+        if let Some(ref delegate) = self.delegate {
+            delegate.set_title(title);
+        }
+    }
+
+    fn set_tooltip(&self, tooltip: &str) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tooltip = tooltip.to_owned();
+        if let Some(ref delegate) = self.delegate {
+            delegate.set_tooltip(tooltip);
+        }
+    }
+
+    fn update_menu(&self, menu: &TrayMenuState) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).menu = Some(menu.clone());
+        if let Some(ref delegate) = self.delegate {
+            delegate.update_menu(menu);
+        }
+    }
+
+    fn show_window(&self) {
+        self.host.show_from_tray();
+    }
+
+    fn hide_window(&self) {
+        self.host.hide_to_tray();
+    }
+
+    fn emit_event(&self, event: &str, payload: Option<&str>) {
+        let _ = self.tx.try_send(BridgeEvent::TrayCommand {
+            event: event.to_owned(),
+            payload: payload.map(str::to_owned),
+        });
+    }
+}
+
+/// `noxa_client::app::DesktopHooks` implementation wiring `App` callbacks into
+/// [`TrayController`], [`HotkeyManager`], and [`DesktopWindowHost`].
+pub struct BridgeDesktopHooks {
+    host: Arc<dyn DesktopWindowHost>,
+    tray: Arc<TrayController>,
+    hotkeys: Arc<HotkeyManager>,
+    settings_snapshot: Arc<Mutex<Settings>>,
+}
+
+impl BridgeDesktopHooks {
+    #[must_use]
+    pub fn new(
+        host: Arc<dyn DesktopWindowHost>,
+        tray: Arc<TrayController>,
+        hotkeys: Arc<HotkeyManager>,
+        settings_snapshot: Arc<Mutex<Settings>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            tray,
+            hotkeys,
+            settings_snapshot,
+        })
+    }
+}
+
+impl DesktopHooks for BridgeDesktopHooks {
+    fn set_tray_connected(&self, connected: bool) {
+        self.tray.set_connected(connected);
+    }
+
+    fn add_tray_mention(&self) {
+        self.tray.add_mention();
+    }
+
+    fn clear_tray_mentions(&self) {
+        self.tray.clear_mentions();
+    }
+
+    fn flash_window(&self) {
+        self.host.flash();
+    }
+
+    fn apply_hotkey_profile(&self, profile: &str) {
+        let settings = self
+            .settings_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _ = self.hotkeys.apply_hotkey_profile(profile, &settings);
+    }
+
+    fn hide_window_to_tray(&self) {
+        self.host.hide_to_tray();
+        self.tray.mark_hidden();
+    }
+
+    fn quit_application(&self) {
+        self.host.close();
+    }
+
+    fn set_window_opacity(&self, pct: i32) -> Result<(), String> {
+        self.host.set_opacity(pct)
+    }
+
+    fn set_always_on_top(&self, on: bool) {
+        self.host.set_always_on_top(on);
+    }
+
+    fn open_local_folder(&self, dir: &Path) -> Result<(), String> {
+        self.host.open_local_folder(dir)
+    }
+}
+
+/// Factory constructing a native OS [`TrayBackend`] wired to the bridge's
+/// tray callbacks (show/hide window + command emission).
+pub type OsTrayBackendFactory =
+    Box<dyn FnOnce(noxa_client_win32::Win32TrayCallbacks) -> Option<Arc<dyn TrayBackend>>>;
+
+impl ClientUiBridge {
+    pub(super) fn event_app_closing(&mut self) {
+        self.app.complete_close();
+        self.host.close();
+    }
+
+    pub(super) fn apply_tray_command(&mut self, event: &str, _payload: Option<&str>) {
+        match event {
+            "tray_disconnect" => {
+                if !self.ui_state.servers.is_empty() {
+                    let idx = self.ui_state.active_server_idx;
+                    self.dispatch_ui_action(UiAction::CloseServerTab(idx));
+                }
+            }
+            "tray_reconnect" => {
+                if self.ui_state.active_server().is_some() {
+                    self.dispatch_ui_action(UiAction::RetryTabConnection);
+                } else if !self.ui_state.login.connecting {
+                    let recent = self.app.get_settings().recents.first().cloned();
+                    if let Some(rec) = recent {
+                        self.dispatch_ui_action(UiAction::ConnectSubmit {
+                            addr: rec.addr,
+                            nickname: rec.nickname,
+                            display_name: rec.display_name,
+                            password: String::new(),
+                            server_password: String::new(),
+                            remember_password: true,
+                            guest_mode: false,
+                        });
+                    } else {
+                        self.ui_state.show_login = true;
+                        self.host.show_from_tray();
+                        self.host.focus();
+                    }
+                }
+            }
+            "tray_mute" => self.dispatch_ui_action(UiAction::ToggleMicMute),
+            "tray_deafen" => self.dispatch_ui_action(UiAction::ToggleDeafen),
+            "tray_show_window" => {
+                self.tray.mark_shown();
+                self.host.show_from_tray();
+                self.host.focus();
+            }
+            "tray_toggle_window" => self.tray.toggle_window(),
+            "tray_registration_lost" => {
+                self.host.set_os_tray(false);
+                if self.host.is_hidden() {
+                    self.tray.mark_shown();
+                    self.host.show_from_tray();
+                    self.host.focus();
+                }
+            }
+            "tray_registration_restored" => {
+                self.host.set_os_tray(true);
+            }
+            "tray_quit" => self.host.close(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn action_window_toggle_maximize(&mut self) {
+        let maximized = self.host.toggle_maximize();
+        self.ui_state.window_maximized = maximized;
+    }
+
+    pub(super) fn action_window_close(&mut self) {
+        let kept_open = self.app.request_close(false);
+        if !kept_open {
+            self.host.close();
+        }
+    }
+
+    pub(super) fn action_quit(&mut self) {
+        self.app.complete_close();
+        self.host.close();
+    }
+
+    pub(super) fn action_copy_text(&mut self, text: String) {
+        if let Ok(guard) = self.repaint_ctx.lock()
+            && let Some(ctx) = guard.as_ref()
+        {
+            ctx.copy_text(text.clone());
+        }
+        self.clipboard_last_copied = Some(text);
+        self.push_toast("Copied", "Copied to clipboard.", ToastTone::Info);
+    }
+}

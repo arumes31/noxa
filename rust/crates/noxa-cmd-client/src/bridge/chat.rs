@@ -1,0 +1,1418 @@
+//! Channel chat: messages, history, composer, reactions, pins, and scope keys.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use noxa_client::e2ee::{DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, open_scope, unseal_channel_key};
+use noxa_client::ratchet::new_client_msg_id;
+use noxa_client::security::external_url::external_url;
+use noxa_netproto::{
+    ChannelKey, ChatBroadcast, ChatHistoryEntry, ChatHistoryResponse, ChatKeyBundle, PollRequest,
+};
+use noxa_ui::{
+    CenterViewMode, ChatMessageItem, ComposerScope, ConfirmDialogState, DialogState,
+    DmConversationItem, E2eeBadgeState, ReactionChip, ReplyPreview, ServerTabState, ToastTone,
+    sanitize_display_text,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use crate::e2ee_hooks::DmDecryptOutcome;
+
+use super::channels::initials_of;
+use super::events::{BridgeAsyncOutcome, BridgeEvent, LOCAL_RATCHET_MSG_ID_BASE, wake_repaint};
+use super::files::extract_file_attachments;
+use super::helpers::{
+    current_unix_ms, format_unix_ms_timestamp, json_u64, normalize_unix_ms, parse_json_payload,
+    shorten_uid,
+};
+use super::{ChatScope, ClientUiBridge, PendingConfirmAction};
+
+pub(super) fn extract_message_text(payload: &Value) -> String {
+    match payload {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => map
+            .get("message")
+            .or_else(|| map.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error")
+            .to_owned(),
+        other => other.to_string(),
+    }
+}
+
+pub(super) fn current_view_scope(srv: &ServerTabState) -> Option<ChatScope> {
+    match srv.center_mode {
+        CenterViewMode::DirectMessages => srv
+            .active_dm_id
+            .as_ref()
+            .map(|id| ChatScope::Dm(id.clone())),
+        CenterViewMode::ChannelChat | CenterViewMode::ChannelFiles | CenterViewMode::Stage => {
+            if srv.composer_scope == ComposerScope::Server {
+                Some(ChatScope::Channel(0))
+            } else {
+                Some(ChatScope::Channel(srv.active_channel_id))
+            }
+        }
+    }
+}
+
+fn recompute_thread_counts(messages: &mut [ChatMessageItem]) {
+    let parent_map: HashMap<u64, u64> = messages
+        .iter()
+        .filter_map(|m| m.reply_to.as_ref().map(|r| (m.id, r.message_id)))
+        .collect();
+    let mut counts: HashMap<u64, u32> = HashMap::new();
+    for msg in messages.iter() {
+        let mut cur = msg.id;
+        let mut root = None;
+        for _ in 0..64 {
+            let Some(&parent) = parent_map.get(&cur) else {
+                break;
+            };
+            if parent == 0 || parent == cur {
+                break;
+            }
+            root = Some(parent);
+            cur = parent;
+        }
+        if let Some(r) = root {
+            *counts.entry(r).or_insert(0) += 1;
+        }
+    }
+    for msg in messages.iter_mut() {
+        msg.thread_count = counts.get(&msg.id).copied().unwrap_or(0);
+    }
+}
+
+impl ClientUiBridge {
+    pub(super) fn server_event_chat(&mut self, origin_tab_id: Option<&str>, data: &Value) {
+        let is_dm = data.get("direct").and_then(Value::as_bool).unwrap_or(false)
+            || data
+                .get("to_unique_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+        self.project_chat_message(origin_tab_id, data, is_dm);
+    }
+
+    pub(super) fn server_event_chat_edited(&mut self, origin_tab_id: Option<&str>, data: &Value) {
+        let msg_id = json_u64(data.get("message_id").or_else(|| data.get("id")));
+        if msg_id == 0 || msg_id >= LOCAL_RATCHET_MSG_ID_BASE {
+            return;
+        }
+        let Some(tab_id) = self.target_tab_id(origin_tab_id) else {
+            return;
+        };
+        // Reject unauthenticated server mutations against authenticated
+        // E2EE messages (especially legacy/multi-device DMs that retain
+        // lower-range server IDs). Authenticated ratchet edits flow
+        // through `project_local_ratchet_message`.
+        if self.message_is_encrypted_dm(&tab_id, msg_id) {
+            return;
+        }
+        let is_existing_encrypted = self.message_is_encrypted(&tab_id, msg_id);
+        let enc = data.get("enc").and_then(Value::as_bool).unwrap_or(false);
+        if is_existing_encrypted && !enc {
+            return;
+        }
+        // `App` writes decrypted edited text into `body` (removing `enc` & `key_id`).
+        let raw_body = data
+            .get("body")
+            .or_else(|| data.get("new_text"))
+            .or_else(|| data.get("text"))
+            .and_then(Value::as_str);
+        let (resolved_text, decrypted_ok): (Option<String>, bool) = if enc {
+            let channel_id = data.get("channel_id").and_then(Value::as_i64).unwrap_or(0);
+            let key_id_opt = data
+                .get("key_id")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            if let Some(raw) = raw_body
+                && let Some(key_id) = key_id_opt.filter(|&k| k > 0)
+                && let Some(cm) = self.cm_for_tab(&tab_id, origin_tab_id)
+                && let Some(key) = cm.scope_keys().get(channel_id, key_id)
+            {
+                match open_scope(raw, &key) {
+                    Ok(plain) => (Some(plain), true),
+                    Err(_) => (Some(DECRYPT_FAILED_TEXT.to_owned()), false),
+                }
+            } else {
+                (Some(MISSING_KEY_TEXT.to_owned()), false)
+            }
+        } else {
+            (raw_body.map(str::to_owned), false)
+        };
+        if is_existing_encrypted && !decrypted_ok {
+            return;
+        }
+        if msg_id > 0
+            && let Some(new_text) = resolved_text
+        {
+            let (clean_text, attachments) = extract_file_attachments(&new_text);
+            self.mutate_tab_message(&tab_id, msg_id, |m| {
+                m.text = clean_text.clone();
+                m.attachments = attachments.clone();
+                m.edited = true;
+            });
+        }
+    }
+
+    pub(super) fn server_event_chat_deleted(&mut self, origin_tab_id: Option<&str>, data: &Value) {
+        let msg_id = json_u64(data.get("message_id").or_else(|| data.get("id")));
+        if msg_id > 0
+            && msg_id < LOCAL_RATCHET_MSG_ID_BASE
+            && let Some(tab_id) = self.target_tab_id(origin_tab_id)
+        {
+            // Never allow untrusted server `chat_deleted` to delete an
+            // authenticated E2EE DM; ratchet deletes travel over the
+            // authenticated local ratchet channel. Encrypted channel
+            // and server-wide messages still delete via `chat_deleted`.
+            if self.message_is_encrypted_dm(&tab_id, msg_id) {
+                return;
+            }
+            self.delete_tab_message(&tab_id, msg_id);
+        }
+    }
+
+    pub(super) fn server_event_chat_pinned(
+        &mut self,
+        origin_tab_id: Option<&str>,
+        data: &Value,
+        kind: &str,
+    ) {
+        let msg_id = json_u64(data.get("message_id").or_else(|| data.get("id")));
+        let pinned = if kind == "chat_unpinned" {
+            false
+        } else {
+            data.get("pinned").and_then(Value::as_bool).unwrap_or(true)
+        };
+        if msg_id > 0
+            && msg_id < LOCAL_RATCHET_MSG_ID_BASE
+            && let Some(tab_id) = self.target_tab_id(origin_tab_id)
+        {
+            self.mutate_tab_message(&tab_id, msg_id, |m| {
+                m.pinned = pinned;
+            });
+        }
+    }
+
+    pub(super) fn server_event_chat_reaction(&mut self, origin_tab_id: Option<&str>, data: &Value) {
+        let msg_id = json_u64(data.get("message_id"));
+        if msg_id == 0 || msg_id >= LOCAL_RATCHET_MSG_ID_BASE {
+            return;
+        }
+        let Some(tab_id) = self.target_tab_id(origin_tab_id) else {
+            return;
+        };
+        let emoji = data.get("emoji").and_then(Value::as_str).unwrap_or("");
+        let added = data.get("added").and_then(Value::as_bool);
+        let by = data.get("by").and_then(Value::as_str).unwrap_or("");
+        let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
+        let by_self = !by.is_empty()
+            && ((!self_uid.is_empty() && by == self_uid)
+                || (!self_cid.is_empty() && by == self_cid));
+        let reactions_map = data.get("reactions").and_then(Value::as_object);
+
+        if reactions_map.is_none() && emoji.is_empty() {
+            return;
+        }
+
+        self.mutate_tab_message(&tab_id, msg_id, |m| {
+            if let Some(map) = reactions_map {
+                // Sync every reaction chip to the server's authoritative emoji->count map.
+                for chip in &mut m.reactions {
+                    chip.count = map
+                        .get(&chip.emoji)
+                        .and_then(Value::as_u64)
+                        .map(|c| u32::try_from(c).unwrap_or(u32::MAX))
+                        .unwrap_or(0);
+                }
+                for (em, val) in map {
+                    let cnt = val
+                        .as_u64()
+                        .map(|c| u32::try_from(c).unwrap_or(u32::MAX))
+                        .unwrap_or(0);
+                    if cnt > 0 && !m.reactions.iter().any(|r| r.emoji == *em) {
+                        m.reactions.push(ReactionChip {
+                            emoji: em.clone(),
+                            count: cnt,
+                            reacted_by_self: false,
+                        });
+                    }
+                }
+                if !emoji.is_empty()
+                    && by_self
+                    && let Some(is_added) = added
+                    && let Some(chip) = m.reactions.iter_mut().find(|r| r.emoji == emoji)
+                {
+                    chip.reacted_by_self = is_added;
+                }
+            } else if !emoji.is_empty() {
+                let is_added = added.unwrap_or(true);
+                if let Some(chip) = m.reactions.iter_mut().find(|r| r.emoji == emoji) {
+                    if is_added {
+                        chip.count = chip.count.saturating_add(1);
+                    } else {
+                        chip.count = chip.count.saturating_sub(1);
+                    }
+                    if by_self {
+                        chip.reacted_by_self = is_added;
+                    }
+                } else if is_added {
+                    m.reactions.push(ReactionChip {
+                        emoji: emoji.to_owned(),
+                        count: 1,
+                        reacted_by_self: by_self,
+                    });
+                }
+            }
+            m.reactions.retain(|r| r.count > 0);
+        });
+    }
+
+    pub(super) fn install_channel_key_event(&self, origin_tab_id: Option<&str>, payload: &Value) {
+        let obj = parse_json_payload(payload);
+        let Some(cm) = self.cm_for_origin(origin_tab_id) else {
+            return;
+        };
+        let Ok(id) = cm.identity() else {
+            return;
+        };
+        let Ok((own_pub, own_priv)) = id.x25519() else {
+            return;
+        };
+        let own_priv = Zeroizing::new(own_priv);
+        let Some(key_id) = obj
+            .get("key_id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return;
+        };
+        let ck = ChannelKey {
+            channel_id: obj.get("channel_id").and_then(Value::as_i64).unwrap_or(0),
+            key_id,
+            sealed_key: obj
+                .get("sealed_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        };
+        if !ck.sealed_key.is_empty()
+            && let Some(raw) = unseal_channel_key(&ck, &own_pub, &own_priv)
+        {
+            cm.scope_keys().put(ck.channel_id, ck.key_id, *raw);
+        }
+    }
+
+    pub(super) fn install_chat_key_bundle_event(
+        &self,
+        origin_tab_id: Option<&str>,
+        payload: &Value,
+    ) {
+        let obj = parse_json_payload(payload);
+        let Some(cm) = self.cm_for_origin(origin_tab_id) else {
+            return;
+        };
+        #[derive(Deserialize)]
+        struct RawBundle {
+            #[serde(default)]
+            channel_id: i64,
+            #[serde(default)]
+            keys: Vec<RawChannelKey>,
+            #[serde(default)]
+            refused: Vec<u32>,
+        }
+        #[derive(Deserialize)]
+        struct RawChannelKey {
+            #[serde(default)]
+            channel_id: i64,
+            #[serde(default)]
+            key_id: u32,
+            #[serde(default)]
+            sealed_key: String,
+        }
+        let Ok(raw) = serde_json::from_value::<RawBundle>(obj) else {
+            return;
+        };
+        let bundle = ChatKeyBundle {
+            channel_id: raw.channel_id,
+            keys: raw
+                .keys
+                .into_iter()
+                .map(|k| ChannelKey {
+                    channel_id: if k.channel_id != 0 {
+                        k.channel_id
+                    } else {
+                        raw.channel_id
+                    },
+                    key_id: k.key_id,
+                    sealed_key: k.sealed_key,
+                })
+                .collect(),
+            refused: raw.refused,
+            truncated: false,
+        };
+        cm.install_archival_keys(bundle.channel_id, &bundle.keys);
+        cm.scope_keys()
+            .mark_refused(bundle.channel_id, &bundle.refused);
+    }
+
+    pub(super) fn project_chat_message(
+        &mut self,
+        origin_tab_id: Option<&str>,
+        payload: &Value,
+        force_dm: bool,
+    ) {
+        let obj = parse_json_payload(payload);
+        let target_idx = if let Some(tid) = origin_tab_id.filter(|s| !s.is_empty()) {
+            let Some(pos) = self.ui_state.servers.iter().position(|s| s.tab_id == tid) else {
+                return;
+            };
+            pos
+        } else {
+            let _ = self.ensure_active_server_mut();
+            self.ui_state
+                .active_server_idx
+                .min(self.ui_state.servers.len() - 1)
+        };
+        let tab_id = self.ui_state.servers[target_idx].tab_id.clone();
+
+        let raw_text = obj
+            .get("text")
+            .or_else(|| obj.get("body"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_dm = force_dm
+            || obj.get("direct").and_then(Value::as_bool).unwrap_or(false)
+            || obj
+                .get("to_unique_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+
+        let channel_id: i64 = obj
+            .get("channel_id")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            })
+            .unwrap_or(0);
+        let enc = obj.get("enc").and_then(Value::as_bool).unwrap_or(false);
+        let key_id_opt = obj
+            .get("key_id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let claims_e2e = obj.get("e2e").and_then(Value::as_bool).unwrap_or(false);
+
+        let author_name = obj
+            .get("from")
+            .or_else(|| obj.get("author_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown");
+        let author_uid = obj
+            .get("from_unique_id")
+            .or_else(|| obj.get("author_uid"))
+            .or_else(|| obj.get("from_client_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let to_uid = obj
+            .get("to_unique_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sender_pub_key = obj
+            .get("sender_public_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let recipient_pub_key = obj
+            .get("recipient_public_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let recipient_device_id = obj
+            .get("recipient_device_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sender_device_id = obj
+            .get("sender_device_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sender_device_key = obj
+            .get("sender_device_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let dm_action = obj.get("dm_action").and_then(Value::as_str).unwrap_or("");
+        let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
+        let is_self = (!self_uid.is_empty() && author_uid == self_uid)
+            || (!self_cid.is_empty()
+                && obj.get("from_client_id").and_then(Value::as_str) == Some(self_cid.as_str()));
+
+        // Only mark E2eeBadgeState::Encrypted when local cryptographic decryption
+        // actually succeeds. Never trust a server-supplied `e2e: true` flag and
+        // never render undecrypted ciphertext as message text.
+        let (text, e2ee_state) = if enc {
+            if !is_dm
+                && let Some(key_id) = key_id_opt.filter(|&k| k > 0)
+                && let Some(cm) = self.cm_for_tab(&tab_id, origin_tab_id)
+                && let Some(key) = cm.scope_keys().get(channel_id, key_id)
+            {
+                match open_scope(raw_text, &key) {
+                    Ok(plain) => (plain, E2eeBadgeState::Encrypted),
+                    Err(_) => (DECRYPT_FAILED_TEXT.to_owned(), E2eeBadgeState::Warning),
+                }
+            } else if is_dm
+                && let Some(hooks) = self.e2ee_hooks.as_ref().cloned()
+                && let Some(cm) = self.cm_for_tab(&tab_id, origin_tab_id)
+            {
+                let chat = ChatBroadcast {
+                    from_unique_id: author_uid.to_owned(),
+                    to_unique_id: to_uid.to_owned(),
+                    sender_public_key: sender_pub_key.to_owned(),
+                    recipient_public_key: recipient_pub_key.to_owned(),
+                    recipient_device_id: recipient_device_id.to_owned(),
+                    sender_device_id: sender_device_id.to_owned(),
+                    sender_device_key: sender_device_key.to_owned(),
+                    dm_action: dm_action.to_owned(),
+                    text: raw_text.to_owned(),
+                    direct: true,
+                    enc: true,
+                    ..Default::default()
+                };
+                match hooks.decrypt_incoming_dm_broadcast(&cm, &chat) {
+                    Ok(DmDecryptOutcome::Plaintext(plain)) => (plain, E2eeBadgeState::Encrypted),
+                    Ok(DmDecryptOutcome::Replay) => {
+                        // Silently drop replayed legacy DM ciphertexts.
+                        return;
+                    }
+                    Ok(DmDecryptOutcome::NeedAsyncDeviceLookup) => {
+                        let tx = self.event_tx.clone();
+                        let repaint_ctx = Arc::clone(&self.repaint_ctx);
+                        let tab_for_task = tab_id.clone();
+                        let payload_for_task = obj.clone();
+                        if self.spawn_task(async move {
+                            let result = hooks.decrypt_incoming_dm_async(&cm, &chat).await;
+                            let _ = tx
+                                .send(BridgeEvent::AsyncOutcome(
+                                    BridgeAsyncOutcome::MultiDeviceDmDecrypted {
+                                        tab_id: tab_for_task,
+                                        payload: payload_for_task,
+                                        result,
+                                    },
+                                ))
+                                .await;
+                            wake_repaint(&repaint_ctx);
+                        }) {
+                            return;
+                        }
+                        (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
+                    }
+                    Err(err) if err.contains("unavailable") => {
+                        (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
+                    }
+                    Err(_) => (DECRYPT_FAILED_TEXT.to_owned(), E2eeBadgeState::Warning),
+                }
+            } else {
+                (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
+            }
+        } else if claims_e2e {
+            (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
+        } else {
+            (raw_text.to_owned(), E2eeBadgeState::None)
+        };
+
+        let id =
+            self.allocate_server_msg_id(json_u64(obj.get("id").or_else(|| obj.get("message_id"))));
+        let raw_sent_at = obj.get("sent_at").and_then(Value::as_i64).unwrap_or(0);
+        let sent_at_ms = normalize_unix_ms(raw_sent_at).unwrap_or_else(current_unix_ms);
+        let explicit_ts = obj
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let timestamp = explicit_ts
+            .map(str::to_owned)
+            .unwrap_or_else(|| format_unix_ms_timestamp(sent_at_ms));
+        let reply_to_id = json_u64(obj.get("reply_to_id"));
+
+        let peer_uid = if is_self {
+            obj.get("to_unique_id")
+                .and_then(Value::as_str)
+                .unwrap_or(author_uid)
+        } else {
+            author_uid
+        };
+        let dm_id_opt = is_dm.then(|| {
+            obj.get("dm_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if !peer_uid.is_empty() {
+                    peer_uid
+                } else {
+                    author_name
+                })
+                .to_owned()
+        });
+        let msg_scope = match &dm_id_opt {
+            Some(dm_id) => ChatScope::Dm(dm_id.clone()),
+            None => ChatScope::Channel(channel_id),
+        };
+
+        let reply_to = if reply_to_id > 0 {
+            let parent = self
+                .scoped_messages
+                .get(&(tab_id.clone(), msg_scope.clone()))
+                .and_then(|msgs| msgs.iter().find(|m| m.id == reply_to_id))
+                .or_else(|| {
+                    self.ui_state.servers[target_idx]
+                        .messages
+                        .iter()
+                        .find(|m| m.id == reply_to_id)
+                });
+            let (parent_author, parent_excerpt) = match parent {
+                Some(p) => (
+                    p.author_name.clone(),
+                    sanitize_display_text(&p.text).chars().take(80).collect(),
+                ),
+                None => ("Message".to_owned(), format!("Reply to #{reply_to_id}")),
+            };
+            Some(ReplyPreview {
+                message_id: reply_to_id,
+                author_name: parent_author,
+                excerpt: parent_excerpt,
+            })
+        } else {
+            None
+        };
+
+        let (clean_text, attachments) = extract_file_attachments(&text);
+        let item = ChatMessageItem {
+            id,
+            author_uid: author_uid.to_owned(),
+            author_name: sanitize_display_text(author_name),
+            author_initials: initials_of(author_name),
+            timestamp: timestamp.clone(),
+            sent_at_ms,
+            text: clean_text.clone(),
+            is_self,
+            e2ee_state,
+            reply_to,
+            attachments,
+            ..Default::default()
+        };
+
+        let already_seen = self
+            .scoped_messages
+            .get(&(tab_id.clone(), msg_scope.clone()))
+            .is_some_and(|msgs| msgs.iter().any(|m| m.id == item.id));
+
+        let is_active_tab = target_idx == self.ui_state.active_server_idx;
+        let view_matches = {
+            let srv = &mut self.ui_state.servers[target_idx];
+            let matches = current_view_scope(srv).as_ref() == Some(&msg_scope);
+            if matches && !srv.messages.iter().any(|m| m.id == item.id) {
+                srv.messages.push(item.clone());
+                if reply_to_id > 0 {
+                    recompute_thread_counts(&mut srv.messages);
+                }
+            }
+            matches && is_active_tab
+        };
+
+        // Replayed / duplicate messages (e.g. tab-switch journal replay) must not
+        // re-increment unread counters, show duplicate toasts, or replay sound cues.
+        if already_seen {
+            return;
+        }
+        let scoped = self
+            .scoped_messages
+            .entry((tab_id.clone(), msg_scope))
+            .or_default();
+        scoped.push(item);
+        if reply_to_id > 0 {
+            recompute_thread_counts(scoped);
+        }
+
+        if let Some(dm_id) = dm_id_opt {
+            let srv = &mut self.ui_state.servers[target_idx];
+            if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
+                dm.last_preview = text.clone();
+                dm.last_timestamp = timestamp;
+                if !is_self && !view_matches {
+                    dm.unread_count = dm.unread_count.saturating_add(1);
+                }
+            } else {
+                srv.dm_conversations.push(DmConversationItem {
+                    id: dm_id.clone(),
+                    peer_uid: peer_uid.to_owned(),
+                    title: sanitize_display_text(author_name),
+                    last_preview: text.clone(),
+                    last_timestamp: timestamp,
+                    unread_count: u32::from(!is_self && !view_matches),
+                    e2ee_state,
+                    ..Default::default()
+                });
+            }
+            if !is_self {
+                if !view_matches {
+                    srv.unread_count = srv.unread_count.saturating_add(1);
+                }
+                let title = sanitize_display_text(author_name);
+                let ts_label = srv
+                    .dm_conversations
+                    .iter()
+                    .find(|d| d.id == dm_id)
+                    .map(|d| d.last_timestamp.clone())
+                    .unwrap_or_default();
+                self.push_notification(&title, &text, &ts_label);
+                self.push_toast(&title, &text, ToastTone::Info);
+                self.maybe_show_native_toast(&tab_id, &dm_id, &title, &text, true);
+                self.play_sound_cue("dm");
+            }
+        } else if !is_self {
+            let srv = &mut self.ui_state.servers[target_idx];
+            if channel_id != 0 && !view_matches {
+                if let Some(ch) = srv.channels.iter_mut().find(|c| c.id == channel_id) {
+                    ch.unread_count = ch.unread_count.saturating_add(1);
+                }
+                srv.unread_count = srv.unread_count.saturating_add(1);
+            }
+            self.play_sound_cue("channel_message");
+        }
+        self.sync_unread_tray();
+    }
+
+    pub(super) fn outcome_send_message_failed(
+        &mut self,
+        tab_id: String,
+        send_seq: u64,
+        text: String,
+        reply_to: Option<ReplyPreview>,
+        error: String,
+    ) {
+        let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        srv.send_error = Some(error.clone());
+        if self.latest_send_seq_by_tab.get(&tab_id) == Some(&send_seq) {
+            srv.last_submitted_draft = None;
+        }
+        srv.restore_failed_send(text, reply_to);
+        self.push_toast("Message not sent", &error, ToastTone::Error);
+        self.play_sound_cue("server_error");
+    }
+
+    pub(super) fn outcome_send_message_succeeded(&mut self, tab_id: String, send_seq: u64) {
+        let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        if self.latest_send_seq_by_tab.get(&tab_id) == Some(&send_seq) {
+            srv.send_error = None;
+            srv.last_submitted_draft = None;
+        }
+    }
+
+    pub(super) fn outcome_channel_history_loaded(
+        &mut self,
+        tab_id: String,
+        channel_id: i64,
+        result: Result<ChatHistoryResponse, String>,
+    ) {
+        self.channel_history_in_flight
+            .remove(&(tab_id.clone(), channel_id));
+        if !self.ui_state.servers.iter().any(|s| s.tab_id == tab_id) {
+            return;
+        }
+        match result {
+            Ok(resp) => {
+                self.channel_history_loaded
+                    .insert((tab_id.clone(), channel_id));
+                self.merge_channel_history(&tab_id, channel_id, resp.messages);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    tab_id = %tab_id,
+                    channel_id,
+                    error = %err,
+                    "loading channel chat history failed"
+                );
+            }
+        }
+    }
+
+    pub(super) fn action_set_composer_scope(&mut self, scope: ComposerScope) {
+        let mut fetch_target: Option<(String, i64)> = None;
+        if let Some(srv) = self.ui_state.active_server_mut() {
+            srv.composer_scope = scope;
+            if !srv.tab_id.is_empty() {
+                match scope {
+                    ComposerScope::Server => {
+                        fetch_target = Some((srv.tab_id.clone(), 0));
+                    }
+                    ComposerScope::Channel if srv.active_channel_id > 0 => {
+                        fetch_target = Some((srv.tab_id.clone(), srv.active_channel_id));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.refresh_active_server_messages();
+        if let Some((tab_id, ch_id)) = fetch_target
+            && self.app.connected()
+        {
+            self.ensure_channel_history_loaded(&tab_id, ch_id);
+        }
+    }
+
+    pub(super) fn action_load_older_messages(&mut self, channel_id: i64, before_id: i64) {
+        if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+            && !tab_id.is_empty()
+            && self.app.connected()
+        {
+            self.fetch_channel_history_for_tab(&tab_id, channel_id, before_id);
+        }
+    }
+
+    pub(super) fn action_send_message(
+        &mut self,
+        channel_id: i64,
+        dm_id: Option<String>,
+        scope: ComposerScope,
+        text: String,
+        reply_to_id: Option<u64>,
+    ) {
+        let tab_id = self
+            .ui_state
+            .active_server()
+            .map(|s| s.tab_id.clone())
+            .unwrap_or_default();
+        self.send_message_for_tab(tab_id, channel_id, dm_id, scope, text, reply_to_id);
+    }
+
+    pub(super) fn action_copy_message_text(&mut self, msg_id: u64) {
+        if let Some(srv) = self.ui_state.active_server()
+            && let Some(msg) = srv.messages.iter().find(|m| m.id == msg_id)
+        {
+            self.clipboard_last_copied = Some(msg.text.clone());
+        }
+    }
+
+    pub(super) fn action_reply_to_message(&mut self, msg_id: u64) {
+        if let Some(srv) = self.ui_state.active_server_mut()
+            && let Some(msg) = srv.messages.iter().find(|m| m.id == msg_id).cloned()
+        {
+            srv.reply_to = Some(ReplyPreview {
+                message_id: msg.id,
+                author_name: msg.author_name,
+                excerpt: msg.text.chars().take(120).collect(),
+            });
+        }
+    }
+
+    pub(super) fn action_toggle_reaction(&mut self, message_id: u64, emoji: String) {
+        let tab_id = self
+            .ui_state
+            .active_server()
+            .map(|s| s.tab_id.clone())
+            .unwrap_or_default();
+        if !tab_id.is_empty() {
+            self.mutate_tab_message(&tab_id, message_id, |msg| {
+                if let Some(chip) = msg.reactions.iter_mut().find(|r| r.emoji == emoji) {
+                    if chip.reacted_by_self {
+                        chip.reacted_by_self = false;
+                        chip.count = chip.count.saturating_sub(1);
+                    } else {
+                        chip.reacted_by_self = true;
+                        chip.count = chip.count.saturating_add(1);
+                    }
+                } else {
+                    msg.reactions.push(ReactionChip {
+                        emoji: emoji.clone(),
+                        count: 1,
+                        reacted_by_self: true,
+                    });
+                }
+                msg.reactions.retain(|r| r.count > 0);
+            });
+        }
+        if self.app.connected()
+            && let Ok(id_i64) = i64::try_from(message_id)
+        {
+            let app = Arc::clone(&self.app);
+            let _ = self.spawn_task(async move {
+                if !tab_id.is_empty() {
+                    let _ = app.chat_react_for_tab(&tab_id, id_i64, &emoji).await;
+                } else {
+                    let _ = app.chat_react(id_i64, &emoji).await;
+                }
+            });
+        }
+    }
+
+    pub(super) fn action_open_thread(&mut self, msg_id: u64) {
+        if let Some(srv) = self.ui_state.active_server_mut() {
+            srv.active_thread_msg_id = Some(msg_id);
+        }
+        self.push_toast(
+            "Thread",
+            &format!("Opened discussion thread for message #{msg_id}"),
+            ToastTone::Info,
+        );
+    }
+
+    pub(super) fn action_toggle_pin_message(&mut self, msg_id: u64) {
+        let mut now_pinned = true;
+        let (tab_id, channel_id) = self
+            .ui_state
+            .active_server()
+            .map(|s| (s.tab_id.clone(), s.active_channel_id))
+            .unwrap_or_default();
+        if !tab_id.is_empty() {
+            self.mutate_tab_message(&tab_id, msg_id, |msg| {
+                msg.pinned = !msg.pinned;
+                now_pinned = msg.pinned;
+            });
+        }
+        if self.app.connected()
+            && let Ok(id_i64) = i64::try_from(msg_id)
+        {
+            let app = Arc::clone(&self.app);
+            let _ = self.spawn_task(async move {
+                if !tab_id.is_empty() {
+                    let _ = app
+                        .chat_pin_message_for_tab(&tab_id, channel_id, id_i64, now_pinned)
+                        .await;
+                } else {
+                    let _ = app.chat_pin_message(channel_id, id_i64, now_pinned).await;
+                }
+            });
+        }
+    }
+
+    pub(super) fn action_toggle_save_message(&mut self, msg_id: u64) {
+        if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) {
+            self.mutate_tab_message(&tab_id, msg_id, |msg| {
+                msg.saved = !msg.saved;
+            });
+        }
+    }
+
+    pub(super) fn action_edit_message(&mut self, message_id: u64, new_text: String) {
+        if let Some((tab_id, is_dm, ch_id)) = self.ui_state.active_server().map(|s| {
+            let is_dm = s.center_mode == CenterViewMode::DirectMessages;
+            let scope_ch = if s.composer_scope == ComposerScope::Server {
+                0
+            } else {
+                s.active_channel_id
+            };
+            (s.tab_id.clone(), is_dm, scope_ch)
+        }) {
+            if is_dm || message_id >= LOCAL_RATCHET_MSG_ID_BASE {
+                self.push_toast(
+                    "Edit message",
+                    "Editing direct or private group messages is not yet supported.",
+                    ToastTone::Info,
+                );
+            } else if let Ok(id_i64) = i64::try_from(message_id)
+                && self.app.connected()
+            {
+                let app = Arc::clone(&self.app);
+                let tx = self.event_tx.clone();
+                let repaint = Arc::clone(&self.repaint_ctx);
+                let _ = self.spawn_task(async move {
+                    let result = app
+                        .chat_edit_message_for_tab(&tab_id, ch_id, id_i64, &new_text, 0)
+                        .await
+                        .map(|_| "Message updated".to_owned());
+                    let _ = tx
+                        .send(BridgeEvent::AsyncOutcome(
+                            BridgeAsyncOutcome::MutationNotice {
+                                title: "Edit message".to_owned(),
+                                result,
+                            },
+                        ))
+                        .await;
+                    wake_repaint(&repaint);
+                });
+            }
+        }
+    }
+
+    pub(super) fn action_delete_message(&mut self, msg_id: u64) {
+        let is_dm = self
+            .ui_state
+            .active_server()
+            .is_some_and(|s| s.center_mode == CenterViewMode::DirectMessages);
+        if is_dm || msg_id >= LOCAL_RATCHET_MSG_ID_BASE {
+            self.push_toast(
+                "Delete message",
+                "Deleting direct or private group messages is not yet supported.",
+                ToastTone::Info,
+            );
+        } else if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+            && let Ok(id_i64) = i64::try_from(msg_id)
+            && self.app.connected()
+        {
+            let cid = format!("delete-msg-{id_i64}");
+            self.pending_confirm = Some((
+                cid.clone(),
+                PendingConfirmAction::DeleteMessage {
+                    tab_id,
+                    msg_id: id_i64,
+                },
+            ));
+            self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
+                id: cid,
+                title: "Delete message".to_owned(),
+                body: "Delete this message? This cannot be undone.".to_owned(),
+                confirm_label: "Delete".to_owned(),
+                danger: true,
+            });
+        }
+    }
+
+    pub(super) fn action_vote_poll(&mut self, poll_id: String, option_id: String) {
+        if let (Ok(msg_id), Ok(choice)) = (poll_id.parse::<i64>(), option_id.parse::<i64>())
+            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+            && self.app.connected()
+        {
+            let app = Arc::clone(&self.app);
+            let _ = self.spawn_task(async move {
+                let _ = app
+                    .poll_for_tab(
+                        &tab_id,
+                        PollRequest {
+                            message_id: msg_id,
+                            action: "vote".to_owned(),
+                            choices: vec![choice],
+                        },
+                    )
+                    .await;
+            });
+        }
+    }
+
+    pub(super) fn action_open_link_url(&mut self, raw_url: String) {
+        match external_url(&raw_url) {
+            Some(validated) => {
+                if let Err(err) = self.host.open_external_url(&validated) {
+                    self.push_toast("Open link failed", &err, ToastTone::Error);
+                }
+            }
+            None => {
+                self.push_toast(
+                    "Blocked unsafe URL",
+                    "Only http:// and https:// URLs may be opened externally.",
+                    ToastTone::Warn,
+                );
+            }
+        }
+    }
+
+    pub(super) fn allocate_server_msg_id(&self, wire_id: u64) -> u64 {
+        if wire_id > 0 && wire_id < LOCAL_RATCHET_MSG_ID_BASE {
+            return wire_id;
+        }
+        loop {
+            let raw = self.next_msg_id.fetch_add(1, Ordering::Relaxed);
+            let masked = raw & (LOCAL_RATCHET_MSG_ID_BASE - 1);
+            if masked > 0 {
+                return masked;
+            }
+        }
+    }
+
+    pub(super) fn send_message_for_tab(
+        &mut self,
+        tab_id: String,
+        channel_id: i64,
+        dm_id: Option<String>,
+        scope: ComposerScope,
+        text: String,
+        reply_to_id: Option<u64>,
+    ) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let target_idx = self
+            .ui_state
+            .servers
+            .iter()
+            .position(|s| s.tab_id == tab_id)
+            .or_else(|| {
+                (!self.ui_state.servers.is_empty()).then_some(
+                    self.ui_state
+                        .active_server_idx
+                        .min(self.ui_state.servers.len() - 1),
+                )
+            });
+        if scope == ComposerScope::Direct && !self.dm_e2ee_supported {
+            let err = "E2EE direct-message encryption hooks are not configured in this headless host build.";
+            if let Some(idx) = target_idx {
+                self.ui_state.servers[idx].send_error = Some(err.to_owned());
+            }
+            self.push_toast("Direct messages unavailable", err, ToastTone::Error);
+            return;
+        }
+        let mut scope_changed = false;
+        let reply_preview = if let Some(idx) = target_idx {
+            let srv = &mut self.ui_state.servers[idx];
+            if scope == ComposerScope::Server && srv.composer_scope != ComposerScope::Server {
+                srv.composer_scope = ComposerScope::Server;
+                scope_changed = true;
+            }
+            srv.last_submitted_draft
+                .take()
+                .and_then(|(_, r)| r)
+                .or_else(|| {
+                    reply_to_id.and_then(|rid| {
+                        srv.messages
+                            .iter()
+                            .find(|m| m.id == rid)
+                            .map(|m| ReplyPreview {
+                                message_id: m.id,
+                                author_name: m.author_name.clone(),
+                                excerpt: m.text.chars().take(120).collect(),
+                            })
+                    })
+                })
+        } else {
+            None
+        };
+        if scope_changed && target_idx == Some(self.ui_state.active_server_idx) {
+            self.refresh_active_server_messages();
+        }
+
+        let send_seq = self.next_send_seq.fetch_add(1, Ordering::Relaxed);
+        if !tab_id.is_empty() {
+            self.latest_send_seq_by_tab.insert(tab_id.clone(), send_seq);
+        }
+
+        let (wire_scope, target, is_group_conversation) = match scope {
+            ComposerScope::Server => ("global", String::new(), false),
+            ComposerScope::Direct => {
+                // Privacy guard: never silently fall back to the last opened DM
+                // when no explicit recipient was passed by the caller.
+                let Some(explicit_dm_id) = dm_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                else {
+                    let err = "Select a direct-message recipient first.";
+                    if let Some(idx) = target_idx {
+                        self.ui_state.servers[idx].send_error = Some(err.to_owned());
+                    }
+                    self.push_toast("Direct message recipient required", err, ToastTone::Warn);
+                    return;
+                };
+                let srv_opt = target_idx.and_then(|idx| self.ui_state.servers.get(idx));
+                let matched_conv = srv_opt.and_then(|s| {
+                    s.dm_conversations.iter().find(|d| {
+                        d.id == explicit_dm_id
+                            || (!d.peer_uid.is_empty() && d.peer_uid == explicit_dm_id)
+                    })
+                });
+                if let Some(conv) = matched_conv
+                    && conv.is_group
+                {
+                    ("group", conv.id.clone(), true)
+                } else {
+                    let peer = matched_conv
+                        .and_then(|d| (!d.peer_uid.is_empty()).then(|| d.peer_uid.clone()))
+                        .unwrap_or(explicit_dm_id);
+                    ("direct", peer, false)
+                }
+            }
+            ComposerScope::Channel => {
+                let ch = if channel_id > 0 {
+                    channel_id
+                } else {
+                    target_idx
+                        .and_then(|idx| self.ui_state.servers.get(idx))
+                        .map_or(0, |s| s.active_channel_id)
+                };
+                if ch > 0 {
+                    ("channel", ch.to_string(), false)
+                } else {
+                    ("global", String::new(), false)
+                }
+            }
+        };
+
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let body = text.clone();
+        let reply_i64 = reply_to_id.and_then(|v| i64::try_from(v).ok()).unwrap_or(0);
+        let scope_str = wire_scope.to_owned();
+        let tab_for_task = tab_id.clone();
+        let reply_for_task = reply_preview.clone();
+        if !self.spawn_task(async move {
+            let res = if is_group_conversation {
+                let effective_tab = if !tab_for_task.is_empty() {
+                    tab_for_task.clone()
+                } else {
+                    app.list_tabs()
+                        .into_iter()
+                        .find(|t| t.active)
+                        .map(|t| t.id)
+                        .unwrap_or_default()
+                };
+                let reference = new_client_msg_id();
+                app.send_conversation_for_tab(&effective_tab, &target, &body, &reference)
+                    .await
+                    .map(|_| ())
+            } else if !tab_for_task.is_empty() {
+                app.send_chat_reply_for_tab(&tab_for_task, &scope_str, &target, &body, reply_i64)
+                    .await
+            } else {
+                app.send_chat_reply(&scope_str, &target, &body, reply_i64)
+                    .await
+            };
+            match res {
+                Ok(()) => {
+                    let _ = tx
+                        .send(BridgeEvent::AsyncOutcome(
+                            BridgeAsyncOutcome::SendMessageSucceeded {
+                                tab_id: tab_for_task,
+                                send_seq,
+                            },
+                        ))
+                        .await;
+                }
+                Err(error) => {
+                    let _ = tx
+                        .send(BridgeEvent::AsyncOutcome(
+                            BridgeAsyncOutcome::SendMessageFailed {
+                                tab_id: tab_for_task,
+                                send_seq,
+                                text: body,
+                                reply_to: reply_for_task,
+                                error,
+                            },
+                        ))
+                        .await;
+                }
+            }
+        }) {
+            let err = "Cannot send message: async runtime is unavailable.".to_owned();
+            if let Some(srv) = self
+                .ui_state
+                .servers
+                .iter_mut()
+                .find(|s| s.tab_id == tab_id)
+            {
+                srv.send_error = Some(err.clone());
+                srv.restore_failed_send(text, reply_preview);
+            }
+            self.push_toast("Message not sent", &err, ToastTone::Error);
+        }
+    }
+
+    pub(super) fn refresh_active_server_messages(&mut self) {
+        let Some((tab_id, scope)) = self
+            .ui_state
+            .active_server()
+            .and_then(|srv| current_view_scope(srv).map(|sc| (srv.tab_id.clone(), sc)))
+        else {
+            if let Some(srv) = self.ui_state.active_server_mut() {
+                srv.messages.clear();
+            }
+            return;
+        };
+        let cached = self
+            .scoped_messages
+            .get(&(tab_id, scope))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(srv) = self.ui_state.active_server_mut() {
+            srv.messages = cached;
+        }
+    }
+
+    fn message_is_encrypted(&self, tab_id: &str, msg_id: u64) -> bool {
+        if self
+            .ui_state
+            .servers
+            .iter()
+            .find(|s| s.tab_id == tab_id)
+            .is_some_and(|srv| {
+                srv.messages
+                    .iter()
+                    .any(|m| m.id == msg_id && m.e2ee_state == E2eeBadgeState::Encrypted)
+            })
+        {
+            return true;
+        }
+        self.scoped_messages.iter().any(|((tid, _), msgs)| {
+            tid == tab_id
+                && msgs
+                    .iter()
+                    .any(|m| m.id == msg_id && m.e2ee_state == E2eeBadgeState::Encrypted)
+        })
+    }
+
+    fn mutate_tab_message<F>(&mut self, tab_id: &str, msg_id: u64, mut f: F)
+    where
+        F: FnMut(&mut ChatMessageItem),
+    {
+        if let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == tab_id)
+            && let Some(m) = srv.messages.iter_mut().find(|m| m.id == msg_id)
+        {
+            f(m);
+        }
+        for ((tid, _), msgs) in &mut self.scoped_messages {
+            if tid == tab_id
+                && let Some(m) = msgs.iter_mut().find(|m| m.id == msg_id)
+            {
+                f(m);
+            }
+        }
+    }
+
+    fn delete_tab_message(&mut self, tab_id: &str, msg_id: u64) {
+        if let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == tab_id)
+        {
+            srv.messages.retain(|m| m.id != msg_id);
+        }
+        for ((tid, _), msgs) in &mut self.scoped_messages {
+            if tid == tab_id {
+                msgs.retain(|m| m.id != msg_id);
+            }
+        }
+    }
+
+    pub(super) fn ensure_channel_history_loaded(&mut self, tab_id: &str, channel_id: i64) {
+        let key = (tab_id.to_owned(), channel_id);
+        if self.channel_history_loaded.contains(&key)
+            || self.channel_history_in_flight.contains(&key)
+        {
+            return;
+        }
+        self.fetch_channel_history_for_tab(tab_id, channel_id, 0);
+    }
+
+    fn fetch_channel_history_for_tab(&mut self, tab_id: &str, channel_id: i64, before_id: i64) {
+        let key = (tab_id.to_owned(), channel_id);
+        if !self.channel_history_in_flight.insert(key.clone()) {
+            return;
+        }
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let tid = tab_id.to_owned();
+        if !self.spawn_task(async move {
+            let result = app
+                .chat_history_for_tab(&tid, channel_id, before_id, 50)
+                .await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::ChannelHistoryLoaded {
+                        tab_id: tid,
+                        channel_id,
+                        before_id,
+                        result,
+                    },
+                ))
+                .await;
+            wake_repaint(&repaint);
+        }) {
+            self.channel_history_in_flight.remove(&key);
+        }
+    }
+
+    fn merge_channel_history(
+        &mut self,
+        tab_id: &str,
+        channel_id: i64,
+        entries: Vec<ChatHistoryEntry>,
+    ) {
+        let (_, self_uid) = self.self_ids_for_tab(tab_id, Some(tab_id));
+        let scope = ChatScope::Channel(channel_id);
+        let scoped = self
+            .scoped_messages
+            .entry((tab_id.to_owned(), scope.clone()))
+            .or_default();
+        for entry in entries {
+            let msg_id = u64::try_from(entry.id).unwrap_or(0);
+            if msg_id == 0 || scoped.iter().any(|m| m.id == msg_id) {
+                continue;
+            }
+            let sent_at_ms = normalize_unix_ms(entry.sent_at).unwrap_or(0);
+            let timestamp = if sent_at_ms > 0 {
+                format_unix_ms_timestamp(sent_at_ms)
+            } else {
+                String::new()
+            };
+            let raw_body = if entry.deleted {
+                "[Message deleted]".to_owned()
+            } else {
+                entry.body
+            };
+            let (clean_text, attachments) = extract_file_attachments(&raw_body);
+            let author_name = if !entry.from_nickname.is_empty() {
+                sanitize_display_text(&entry.from_nickname)
+            } else {
+                shorten_uid(&entry.from_unique_id)
+            };
+            let e2ee_state = if entry.deleted {
+                E2eeBadgeState::None
+            } else if entry.enc_verified {
+                E2eeBadgeState::Encrypted
+            } else {
+                E2eeBadgeState::Warning
+            };
+            let reactions: Vec<ReactionChip> = entry
+                .reactions
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(emoji, count)| ReactionChip {
+                    emoji,
+                    count: u32::try_from(count).unwrap_or(u32::MAX),
+                    reacted_by_self: false,
+                })
+                .collect();
+            let reply_to = (entry.reply_to_id > 0).then(|| ReplyPreview {
+                message_id: u64::try_from(entry.reply_to_id).unwrap_or(0),
+                author_name: "Message".to_owned(),
+                excerpt: format!("Reply to #{}", entry.reply_to_id),
+            });
+            scoped.push(ChatMessageItem {
+                id: msg_id,
+                author_uid: entry.from_unique_id.clone(),
+                author_name: author_name.clone(),
+                author_initials: initials_of(&author_name),
+                timestamp,
+                sent_at_ms,
+                text: clean_text,
+                edited: entry.edited_at > 0,
+                is_self: !self_uid.is_empty() && entry.from_unique_id == self_uid,
+                e2ee_state,
+                reply_to,
+                reactions,
+                attachments,
+                ..Default::default()
+            });
+        }
+        scoped.sort_by_key(|m| (m.sent_at_ms, m.id));
+        recompute_thread_counts(scoped);
+        self.refresh_active_server_messages();
+    }
+}

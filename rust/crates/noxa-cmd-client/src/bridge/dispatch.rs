@@ -1,0 +1,540 @@
+//! Exhaustive routing of events, async outcomes, and UI actions to area modules.
+//!
+//! Keep arms to a single call: behaviour belongs in the area module.
+
+use noxa_client::tofu::TrustStatus;
+use noxa_ui::{DialogState, ToastTone, UiAction};
+use serde_json::Value;
+
+use super::ClientUiBridge;
+use super::events::BridgeAsyncOutcome;
+use super::helpers::parse_json_payload;
+
+impl ClientUiBridge {
+    /// Projects a single `App` / `ConnManager` event into `UiState`,
+    /// `TrayController`, `GamingOverlayController`, `NativeToastManager`, and
+    /// audio cues using the active server tab.
+    pub fn apply_app_event(&mut self, name: &str, payload: &Value) {
+        self.apply_app_event_for_tab(None, name, payload);
+    }
+
+    /// Projects a single `App` / `ConnManager` event explicitly scoped to
+    /// `origin_tab_id` (when `Some`), preventing tab switches between emit and
+    /// drain from projecting one tab's event into another tab.
+    pub fn apply_app_event_for_tab(
+        &mut self,
+        origin_tab_id: Option<&str>,
+        name: &str,
+        payload: &Value,
+    ) {
+        match name {
+            "snapshot" => self.project_snapshot(origin_tab_id, payload),
+            "event" => self.project_wrapped_server_event(origin_tab_id, payload),
+            "local_ratchet_message" => self.event_local_ratchet_message(origin_tab_id, payload),
+            "channel_key" => self.install_channel_key_event(origin_tab_id, payload),
+            "chat_key_bundle" => self.install_chat_key_bundle_event(origin_tab_id, payload),
+            "role_state" | "roles" => self.project_role_state_event(origin_tab_id, payload),
+            "auth_ok" => self.event_auth_ok(origin_tab_id),
+            "auth_error" | "servererror" => self.event_auth_error(name, payload),
+            "tofu_mismatch" => self.project_tofu_prompt(payload, TrustStatus::Mismatch),
+            "tofu_first_use" => self.project_tofu_prompt(payload, TrustStatus::Unknown),
+            "server_rules" => self.project_server_rules(origin_tab_id, payload),
+            "chat_message" => self.project_chat_message(origin_tab_id, payload, false),
+            "dm_message" => self.project_chat_message(origin_tab_id, payload, true),
+            "channel_joined" => self.project_channel_joined(origin_tab_id, payload),
+            "user_joined" => self.project_user_joined(origin_tab_id, payload),
+            "user_left" => self.project_user_left(origin_tab_id, payload),
+            "user_moved" => self.project_user_moved(origin_tab_id, payload),
+            "speaking" | "speaking_changed" => {
+                self.project_speaking_changed(origin_tab_id, payload);
+            }
+            "audio_state" | "audio_state_changed" => {
+                self.project_audio_state_changed(origin_tab_id, payload);
+            }
+            "muted" => self.event_muted(origin_tab_id, payload),
+            "ptt" => self.event_ptt(origin_tab_id, payload),
+            "tab_update" => self.project_tab_update(payload),
+            "tab_activated" => self.event_tab_activated(payload),
+            "tab_closed" => self.event_tab_closed(payload),
+            "tab_reset" => self.event_tab_reset(origin_tab_id, payload),
+            "tab_identity" => self.event_tab_identity(payload),
+            "tab_replay_done" => self.event_tab_replay_done(origin_tab_id, payload),
+            "intentional_disconnect" => self.event_intentional_disconnect(origin_tab_id, payload),
+            "tab_reconnect_disabled" => self.event_tab_reconnect_disabled(origin_tab_id, payload),
+            "tab_shutdown_hint" => self.event_tab_shutdown_hint(origin_tab_id, payload),
+            "latency" => self.event_latency(origin_tab_id, payload),
+            "screenshare_changed" => self.event_screenshare_changed(origin_tab_id, payload),
+            "disconnected" | "tab_disconnected" => {
+                self.event_disconnected(origin_tab_id, name, payload)
+            }
+            "update_available" => self.project_update_available(payload),
+            "toast" => self.event_toast(origin_tab_id, payload),
+            "ft_progress" => self.project_ft_progress(origin_tab_id, payload),
+            "app_closing" => self.event_app_closing(),
+            "olm_pending" => self.event_olm_pending(origin_tab_id),
+            _ => {
+                // Other informational events (`tab_replay_done`, `subscriptions`,
+                // `ft_snapshot`, `offer`, `ice`, `avatar`, `debug_frame`, etc.)
+                // are intentionally ignored by the pure UI projection layer.
+            }
+        }
+    }
+
+    fn project_wrapped_server_event(&mut self, origin_tab_id: Option<&str>, payload: &Value) {
+        let obj = parse_json_payload(payload);
+        let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        let data = obj.get("data").unwrap_or(&Value::Null);
+        match kind {
+            "chat" => self.server_event_chat(origin_tab_id, data),
+            "ratchet_message" => {
+                // Reject server-forged `"ratchet_message"` events arriving on the
+                // untrusted `"event"` stream; only locally decrypted records
+                // emitted over `BridgeEvent::LocalRatchetMessage` / `"local_ratchet_message"`
+                // may render as `E2eeBadgeState::Encrypted`.
+            }
+            "chat_edited" => self.server_event_chat_edited(origin_tab_id, data),
+            "chat_deleted" => self.server_event_chat_deleted(origin_tab_id, data),
+            "chat_pinned" | "chat_unpinned" => {
+                self.server_event_chat_pinned(origin_tab_id, data, kind)
+            }
+            "chat_reaction" => self.server_event_chat_reaction(origin_tab_id, data),
+            "role_state" | "roles" => self.project_role_state_event(origin_tab_id, data),
+            "user_joined" => self.project_user_joined(origin_tab_id, data),
+            "user_left" => self.project_user_left(origin_tab_id, data),
+            "user_moved" => self.project_user_moved(origin_tab_id, data),
+            "speaking" | "speaking_changed" => self.project_speaking_changed(origin_tab_id, data),
+            "audio_state" | "audio_state_changed" => {
+                self.project_audio_state_changed(origin_tab_id, data);
+            }
+            "channel_created" | "channel_updated" => {
+                self.server_event_channel_created(origin_tab_id, data)
+            }
+            "channel_deleted" => self.server_event_channel_deleted(origin_tab_id, data),
+            "kicked" => self.server_event_kicked(origin_tab_id, data),
+            "screenshare_changed" => self.server_event_screenshare_changed(origin_tab_id, data),
+            "server_shutdown_scheduled" => {
+                self.server_event_server_shutdown_scheduled(origin_tab_id, data)
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn apply_async_outcome(&mut self, outcome: BridgeAsyncOutcome) {
+        match outcome {
+            BridgeAsyncOutcome::ConnectCompleted {
+                attempt_id,
+                reconnect_tab_id,
+                addr,
+                nickname,
+                result,
+            } => {
+                self.outcome_connect_completed(attempt_id, reconnect_tab_id, addr, nickname, result)
+            }
+            BridgeAsyncOutcome::SendMessageFailed {
+                tab_id,
+                send_seq,
+                text,
+                reply_to,
+                error,
+            } => self.outcome_send_message_failed(tab_id, send_seq, text, reply_to, error),
+            BridgeAsyncOutcome::SendMessageSucceeded { tab_id, send_seq } => {
+                self.outcome_send_message_succeeded(tab_id, send_seq)
+            }
+            BridgeAsyncOutcome::JoinVoiceSucceeded {
+                tab_id,
+                channel_id,
+                voice_seq,
+            } => self.outcome_join_voice_succeeded(tab_id, channel_id, voice_seq),
+            BridgeAsyncOutcome::JoinVoiceFailed {
+                tab_id,
+                channel_id,
+                prev_voice_channel_id,
+                prev_active_call,
+                voice_seq,
+                error,
+            } => self.outcome_join_voice_failed(
+                tab_id,
+                channel_id,
+                prev_voice_channel_id,
+                prev_active_call,
+                voice_seq,
+                error,
+            ),
+            BridgeAsyncOutcome::RulesAcceptResult {
+                tab_id,
+                version,
+                result,
+            } => self.outcome_rules_accept_result(tab_id, version, result),
+            BridgeAsyncOutcome::RoleStateLoaded { tab_id, result } => {
+                self.outcome_role_state_loaded(tab_id, result)
+            }
+            BridgeAsyncOutcome::RoleUpdateCompleted {
+                tab_id,
+                role_id,
+                updated_role,
+                previous_capabilities,
+                result,
+            } => self.outcome_role_update_completed(
+                tab_id,
+                role_id,
+                updated_role,
+                previous_capabilities,
+                result,
+            ),
+            BridgeAsyncOutcome::MutationNotice { title, result } => {
+                self.outcome_mutation_notice(title, result)
+            }
+            BridgeAsyncOutcome::UpdateCheckCompleted { seq, result, quiet } => {
+                self.outcome_update_check_completed(seq, result, quiet)
+            }
+            BridgeAsyncOutcome::UpdateDownloadProgress {
+                downloaded,
+                total,
+                speed_bps,
+                phase,
+            } => self.outcome_update_download_progress(downloaded, total, speed_bps, phase),
+            BridgeAsyncOutcome::UpdatePhaseChanged { phase } => {
+                self.outcome_update_phase_changed(phase)
+            }
+            BridgeAsyncOutcome::UpdateDownloadCompleted { result } => {
+                self.outcome_update_download_completed(result)
+            }
+            BridgeAsyncOutcome::UpdateApplyFailed { error } => {
+                self.outcome_update_apply_failed(error)
+            }
+            BridgeAsyncOutcome::BenchmarkCompleted { summary } => {
+                self.push_toast("Connection benchmark", &summary, ToastTone::Info);
+            }
+            BridgeAsyncOutcome::DevicesLoaded { tab_id, result } => {
+                self.outcome_devices_loaded(tab_id, result)
+            }
+            BridgeAsyncOutcome::DeviceRevokeCompleted {
+                tab_id,
+                device_id,
+                result,
+            } => self.outcome_device_revoke_completed(tab_id, device_id, result),
+            BridgeAsyncOutcome::IdentityExportCompleted { result } => {
+                self.outcome_identity_export_completed(result)
+            }
+            BridgeAsyncOutcome::MultiDeviceDmDecrypted {
+                tab_id,
+                payload,
+                result,
+            } => {
+                self.project_decrypted_multidevice_dm(&tab_id, &payload, result);
+            }
+            BridgeAsyncOutcome::ChannelHistoryLoaded {
+                tab_id,
+                channel_id,
+                before_id: _,
+                result,
+            } => self.outcome_channel_history_loaded(tab_id, channel_id, result),
+            BridgeAsyncOutcome::LocalDmHistoryLoaded { tab_id, result } => {
+                self.outcome_local_dm_history_loaded(tab_id, result)
+            }
+            BridgeAsyncOutcome::ConversationsLoaded { tab_id, result } => {
+                self.outcome_conversations_loaded(tab_id, result)
+            }
+            BridgeAsyncOutcome::ConversationHistoryLoaded {
+                tab_id,
+                conversation_id,
+                result,
+            } => self.outcome_conversation_history_loaded(tab_id, conversation_id, result),
+            BridgeAsyncOutcome::ScreenShareSourcesLoaded {
+                scan_gen,
+                sources,
+                error,
+            } => self.outcome_screen_share_sources_loaded(scan_gen, sources, error),
+            BridgeAsyncOutcome::ReconnectTimerFired { tab_id, attempt } => {
+                self.outcome_reconnect_timer_fired(tab_id, attempt)
+            }
+            BridgeAsyncOutcome::BansLoaded { tab_id, result } => {
+                self.outcome_bans_loaded(tab_id, result)
+            }
+            BridgeAsyncOutcome::AuditLogLoaded { tab_id, result } => {
+                self.outcome_audit_log_loaded(tab_id, result)
+            }
+            BridgeAsyncOutcome::WebhooksLoaded {
+                tab_id,
+                channel_id,
+                result,
+            } => self.outcome_webhooks_loaded(tab_id, channel_id, result),
+            BridgeAsyncOutcome::ChannelInviteLoaded {
+                tab_id,
+                channel_id,
+                notify_on_success,
+                result,
+            } => self.outcome_channel_invite_loaded(tab_id, channel_id, notify_on_success, result),
+            BridgeAsyncOutcome::WebhookRevoked {
+                tab_id,
+                hook_id,
+                result,
+            } => self.outcome_webhook_revoked(tab_id, hook_id, result),
+            BridgeAsyncOutcome::ChannelDeleted {
+                tab_id,
+                new_revision,
+                result,
+            } => self.outcome_channel_deleted(tab_id, new_revision, result),
+        }
+    }
+
+    /// Exhaustively dispatches every `noxa_ui::UiAction` variant from external
+    /// callers (hotkeys, tray menu, tests) where local UI toggle booleans have
+    /// not yet been flipped by `NoxaUiShell::render_ui`.
+    pub fn dispatch_ui_action(&mut self, action: UiAction) {
+        self.dispatch_action_inner(action, false);
+    }
+
+    /// Exhaustively dispatches a `noxa_ui::UiAction` emitted by
+    /// `NoxaUiShell::render_ui`, where optimistic toggle booleans on `UiState`
+    /// were already flipped during rendering.
+    pub fn dispatch_rendered_ui_action(&mut self, action: UiAction) {
+        self.dispatch_action_inner(action, true);
+    }
+
+    fn dispatch_action_inner(&mut self, action: UiAction, already_toggled: bool) {
+        self.sync_admin_panel_active_tab();
+        match action {
+            // Window chrome (ADR-001)
+            UiAction::WindowMinimize => {
+                self.host.minimize();
+            }
+            UiAction::WindowToggleMaximize => self.action_window_toggle_maximize(),
+            UiAction::WindowClose => self.action_window_close(),
+            UiAction::Quit => self.action_quit(),
+            UiAction::WindowStartDrag => {
+                self.host.start_drag();
+            }
+
+            // Server tabs & navigation
+            UiAction::SelectServerTab(idx) => self.action_select_server_tab(idx),
+            UiAction::CloseServerTab(idx) => self.action_close_server_tab(idx),
+            UiAction::OpenAddServer => self.action_open_add_server(),
+            UiAction::OpenNotifications => self.action_open_notifications(),
+            UiAction::ClearNotifications => self.action_clear_notifications(),
+            UiAction::OpenQuickSwitcher => self.action_open_quick_switcher(),
+            UiAction::OpenUnifiedSearch => {
+                self.ui_state.dialog = DialogState::UnifiedSearch;
+            }
+            UiAction::OpenSettings(tab) => self.action_open_settings(tab),
+            UiAction::OpenAdminPanel(tab) => self.action_open_admin_panel(tab),
+            UiAction::OpenUpdaterModal => {
+                self.ui_state.dialog = DialogState::Updater;
+            }
+            UiAction::OpenAbout => {
+                self.ui_state.dialog = DialogState::About;
+            }
+            UiAction::CloseDialog => self.action_close_dialog(),
+
+            // Login, TOFU & Rules
+            UiAction::ConnectSubmit {
+                addr,
+                nickname,
+                display_name,
+                password,
+                server_password,
+                remember_password,
+                guest_mode,
+            } => self.action_connect_submit(
+                addr,
+                nickname,
+                display_name,
+                password,
+                server_password,
+                remember_password,
+                guest_mode,
+            ),
+            UiAction::SelectBookmark(idx) => self.action_select_bookmark(idx),
+            UiAction::SelectRecentServer(idx) => self.action_select_recent_server(idx),
+            UiAction::ToggleBookmark { addr, nickname } => {
+                self.action_toggle_bookmark(addr, nickname)
+            }
+            UiAction::RefreshSavedPasswordHint { addr, nickname } => {
+                self.sync_saved_password_hint(&addr, &nickname);
+            }
+            UiAction::TriggerPasskeyAuth => self.action_trigger_passkey_auth(),
+            UiAction::TofuAccept {
+                server_addr,
+                fingerprint,
+            } => self.action_tofu_accept(server_addr, fingerprint),
+            UiAction::TofuReject { server_addr } => self.action_tofu_reject(server_addr),
+            UiAction::RetryTabConnection => self.action_retry_tab_connection(),
+            UiAction::StopTabReconnect => self.action_stop_tab_reconnect(),
+            UiAction::OpenTabConnectionSettings => self.action_open_tab_connection_settings(),
+            UiAction::AcceptServerRules { version } => self.action_accept_server_rules(version),
+            UiAction::DeclineServerRules => self.action_decline_server_rules(),
+
+            // Channels & DMs
+            UiAction::SelectChannel(channel_id) => self.action_select_channel(channel_id),
+            UiAction::JoinVoiceChannel(channel_id) => {
+                self.action_join_voice_channel(channel_id, already_toggled)
+            }
+            UiAction::ToggleChannelCollapse(channel_id) => {
+                self.action_toggle_channel_collapse(channel_id, already_toggled)
+            }
+            UiAction::CreateChannelPrompt => self.action_create_channel_prompt(),
+            UiAction::OpenDirectMessages => self.action_open_direct_messages(),
+            UiAction::SelectDmConversation(dm_id) => self.action_select_dm_conversation(dm_id),
+            UiAction::StartNewDm => self.action_start_new_dm(),
+            UiAction::ToggleDetailsPanel => self.action_toggle_details_panel(already_toggled),
+            UiAction::CollapseAllChannels(collapsed) => {
+                self.action_collapse_all_channels(collapsed)
+            }
+            UiAction::SelectMember(uid) => self.action_select_member(uid),
+            UiAction::OpenMemberDm(peer_uid) => self.action_open_member_dm(peer_uid),
+            UiAction::PokeMember {
+                client_id,
+                nickname,
+            } => self.action_poke_member(client_id, nickname),
+            UiAction::MoveMemberToMyChannel { client_id } => {
+                self.action_move_member_to_my_channel(client_id)
+            }
+            UiAction::KickMemberFromChannel { client_id } => {
+                self.action_kick_member_from_channel(client_id)
+            }
+            UiAction::KickMemberFromServer {
+                client_id,
+                nickname,
+            } => self.action_kick_member_from_server(client_id, nickname),
+            UiAction::ToggleServerMuteMember { client_id, muted } => {
+                self.action_toggle_server_mute_member(client_id, muted)
+            }
+            UiAction::DeleteChannelPrompt {
+                channel_id,
+                channel_name,
+            } => self.action_delete_channel_prompt(channel_id, channel_name),
+            UiAction::CopyText(text) => self.action_copy_text(text),
+            UiAction::ToggleCompactMode => self.action_toggle_compact_mode(already_toggled),
+            UiAction::ToggleDnd => self.action_toggle_dnd(),
+            UiAction::ToggleAlwaysOnTop => self.action_toggle_always_on_top(),
+            UiAction::DisconnectCurrentTab => self.action_disconnect_current_tab(),
+
+            // Voice & Stage controls
+            UiAction::ToggleMicMute => self.action_toggle_mic_mute(already_toggled),
+            UiAction::ToggleDeafen => self.action_toggle_deafen(already_toggled),
+            UiAction::SetPttActive(active) => self.action_set_ptt_active(active),
+            UiAction::ToggleCamera => self.action_toggle_camera(),
+            UiAction::ToggleScreenShare => self.action_toggle_screen_share(),
+            UiAction::RefreshScreenShareSources => self.action_refresh_screen_share_sources(),
+            UiAction::StartScreenShare {
+                source_id,
+                include_audio: _,
+                quality,
+            } => self.action_start_screen_share(source_id, quality),
+            UiAction::StopScreenShare => self.action_stop_screen_share(),
+            UiAction::ToggleLowBandwidth => self.action_toggle_low_bandwidth(already_toggled),
+            UiAction::DisconnectVoice => self.action_disconnect_voice(),
+            UiAction::OpenVoiceDiagnostics => self.action_open_voice_diagnostics(),
+            UiAction::AcceptPrivateCall(call_id) => self.action_accept_private_call(call_id),
+            UiAction::StartPrivateCall { peer_uid, video } => {
+                self.action_start_private_call(peer_uid, video)
+            }
+            UiAction::DeclinePrivateCall(call_id) => self.action_decline_private_call(call_id),
+            UiAction::SetStageLayout(layout) => self.action_set_stage_layout(layout),
+            UiAction::OpenStage => self.action_open_stage(),
+            UiAction::ToggleStageFullscreen => self.action_toggle_stage_fullscreen(already_toggled),
+            UiAction::FocusVideoTile(tile_id) => self.action_focus_video_tile(tile_id),
+            UiAction::SetVideoTileQuality { tile_id, quality } => {
+                self.action_set_video_tile_quality(tile_id, quality)
+            }
+            UiAction::SelectStageAudioSource(tile_id) => {
+                self.action_select_stage_audio_source(tile_id)
+            }
+            UiAction::VerifyCallSafetyNumber => self.action_verify_call_safety_number(),
+            UiAction::VerifyDeviceSafetyNumber {
+                device_id,
+                fingerprint,
+            } => self.action_verify_device_safety_number(device_id, fingerprint),
+
+            // Chat & messages
+            UiAction::SetComposerScope(scope) => self.action_set_composer_scope(scope),
+            UiAction::LoadOlderMessages {
+                channel_id,
+                before_id,
+            } => self.action_load_older_messages(channel_id, before_id),
+            UiAction::SendMessage {
+                channel_id,
+                dm_id,
+                scope,
+                text,
+                reply_to_id,
+            } => self.action_send_message(channel_id, dm_id, scope, text, reply_to_id),
+            UiAction::CopyMessageText(msg_id) => self.action_copy_message_text(msg_id),
+            UiAction::ReplyToMessage(msg_id) => self.action_reply_to_message(msg_id),
+            UiAction::ToggleReaction { message_id, emoji } => {
+                self.action_toggle_reaction(message_id, emoji)
+            }
+            UiAction::OpenThread(msg_id) => self.action_open_thread(msg_id),
+            UiAction::TogglePinMessage(msg_id) => self.action_toggle_pin_message(msg_id),
+            UiAction::ToggleSaveMessage(msg_id) => self.action_toggle_save_message(msg_id),
+            UiAction::EditMessage {
+                message_id,
+                new_text,
+            } => self.action_edit_message(message_id, new_text),
+            UiAction::DeleteMessage(msg_id) => self.action_delete_message(msg_id),
+            UiAction::VotePoll { poll_id, option_id } => self.action_vote_poll(poll_id, option_id),
+            UiAction::OpenAttachment(att_id) => self.action_open_attachment(att_id),
+            UiAction::TriggerAttachFiles => self.action_trigger_attach_files(),
+            UiAction::TriggerVoiceNote => self.action_trigger_voice_note(),
+            UiAction::OpenCreatePoll => {
+                self.push_toast("Create poll", "Poll composer opened.", ToastTone::Info);
+            }
+            UiAction::OpenEmojiPicker => {
+                self.push_toast("Emoji", "Emoji picker opened.", ToastTone::Info);
+            }
+            UiAction::OpenLinkUrl(raw_url) => self.action_open_link_url(raw_url),
+            UiAction::JumpToSearchHit {
+                channel_id,
+                message_id: _,
+            } => self.action_jump_to_search_hit(channel_id),
+
+            // Settings
+            UiAction::ApplyTheme(theme_id) => self.action_apply_theme(theme_id),
+            UiAction::SaveSettings(boxed) => {
+                self.save_settings_inner(*boxed, true);
+            }
+            UiAction::RunConnectionBenchmark => self.action_run_connection_benchmark(),
+            UiAction::ExportIdentity => self.action_export_identity(),
+            UiAction::RevokeDevice(device_id) => self.action_revoke_device(device_id),
+
+            // Admin
+            UiAction::LoadAdminTab(tab) => {
+                self.load_admin_tab_data(tab);
+            }
+            UiAction::SaveRolePermissions {
+                role_id,
+                capabilities,
+            } => self.action_save_role_permissions(role_id, capabilities),
+            UiAction::RevokeBan(ban_id) => self.action_revoke_ban(ban_id),
+            UiAction::CreateWebhook { name } => self.action_create_webhook(name),
+            UiAction::RevokeWebhook(hook_id) => self.action_revoke_webhook(hook_id),
+            UiAction::RegenerateChannelInvite {
+                channel_id,
+                access_kind,
+            } => self.action_regenerate_channel_invite(channel_id, access_kind),
+            UiAction::RevokeChannelInvite { channel_id } => {
+                self.action_revoke_channel_invite(channel_id)
+            }
+
+            // Updater
+            UiAction::CheckForUpdates => self.action_check_for_updates(),
+            UiAction::StartUpdateDownload => self.action_start_update_download(),
+            UiAction::RestartToApplyUpdate => self.action_restart_to_apply_update(),
+            UiAction::CancelUpdateDownload => self.action_cancel_update_download(),
+            UiAction::DismissUpdater => self.action_dismiss_updater(),
+            UiAction::DismissUpdateIntro => {
+                self.ui_state.update_intro = None;
+            }
+
+            // Dialogs & toasts
+            UiAction::ConfirmDialogResult { id, confirmed } => {
+                self.action_confirm_dialog_result(id, confirmed)
+            }
+            UiAction::DismissToast(id) => {
+                self.ui_state.toasts.retain(|t| t.id != id);
+            }
+        }
+    }
+}
