@@ -1362,6 +1362,7 @@ fn redact_action_for_report(action: &UiAction) -> UiAction {
             nickname,
             display_name,
             password: _,
+            server_password: _,
             remember_password,
             guest_mode,
         } => UiAction::ConnectSubmit {
@@ -1369,6 +1370,7 @@ fn redact_action_for_report(action: &UiAction) -> UiAction {
             nickname: nickname.clone(),
             display_name: display_name.clone(),
             password: String::new(),
+            server_password: String::new(),
             remember_password: *remember_password,
             guest_mode: *guest_mode,
         },

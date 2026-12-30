@@ -36,6 +36,9 @@ pub fn render(
         Role::Navigation,
         "Channels and Direct Messages",
         |ui| {
+            let conn_overlay = srv.connection_overlay.clone();
+            let top_before_channels = ui.cursor().top();
+            ui.add_enabled_ui(conn_overlay.is_none(), |ui| {
             // Server header
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(12, 10))
@@ -414,6 +417,24 @@ pub fn render(
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
+                                                    if member.key_pending {
+                                                        let (kr, _) = ui.allocate_exact_size(
+                                                            vec2(14.0, 14.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        let angle = crate::animations::member_key_spin_angle(
+                                                            anim.elapsed_secs(),
+                                                            anim.reduce_motion(),
+                                                        );
+                                                        crate::views::overlays::paint_spinning_ring(
+                                                            ui,
+                                                            kr.center(),
+                                                            5.0,
+                                                            1.4,
+                                                            c.accent,
+                                                            angle,
+                                                        );
+                                                    }
                                                     if member.streaming {
                                                         badge_pill(
                                                             ui,
@@ -536,6 +557,29 @@ pub fn render(
                             }
                         });
                 });
+            });
+
+            if let Some(ref overlay) = conn_overlay {
+                let channels_bottom = ui.cursor().top();
+                let overlay_rect = egui::Rect::from_min_max(
+                    egui::pos2(ui.max_rect().left(), top_before_channels),
+                    egui::pos2(ui.max_rect().right(), channels_bottom),
+                );
+                // Dim underlying disabled channels/DMs and render the interactive overlay
+                // strictly over the non-voice-dock area (zero click-through, zero dock overlap).
+                ui.painter().rect_filled(
+                    overlay_rect,
+                    CornerRadius::ZERO,
+                    c.bg_raised.gamma_multiply(0.68),
+                );
+                crate::views::overlays::render_connection_overlay(
+                    ui,
+                    theme,
+                    overlay,
+                    overlay_rect,
+                    actions,
+                );
+            }
 
             // Bottom voice-status dock (`midnight.css` `#sidebar > #voice-bar`)
             render_voice_dock(ui, theme, srv, actions, anim);
@@ -630,6 +674,21 @@ fn render_voice_dock(
             });
 
             ui.add_space(6.0);
+
+            // 3-step call connection status (`call-connection.css` #141):
+            // shown only while actively connected/connecting to a voice channel or private call.
+            if let Some(call) = &srv.active_call
+                && (srv.voice_channel_id > 0 || call.is_private_call)
+            {
+                crate::views::overlays::render_call_connection_status(
+                    ui,
+                    theme,
+                    call.connection_phase,
+                    &call.media_direction,
+                    anim,
+                );
+                ui.add_space(4.0);
+            }
 
             // Push-to-talk hold button (visible text -> NO hover tooltip).
             // Disabled when not connected to voice; tracks pointer-owned hold in egui temp

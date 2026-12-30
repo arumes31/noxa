@@ -8,13 +8,14 @@
 //!   zero glyphs depend on missing Unicode symbols in the bundled Latin fonts.
 
 use egui::{
-    Align2, Color32, CornerRadius, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextEdit,
-    Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role, epaint::Shadow, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, TextEdit, Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role, epaint::Shadow, pos2,
+    vec2,
 };
 
-use crate::animations::{AnimationClock, ToastSlideAnim};
+use crate::animations::{AnimationClock, MODAL_FADE_IN_SECS, ToastSlideAnim};
 use crate::model::{PresenceStatus, ToastItem, ToastTone, safe_clamp_f32};
-use crate::theme::Theme;
+use crate::theme::{Theme, rgb};
 
 /// Vector UI icon catalog painted directly via `egui::Painter` geometric paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +28,7 @@ pub enum Icon {
     Plus,
     ChevronRight,
     ChevronDown,
+    ChevronUp,
     Bell,
     Lock,
     Speaker,
@@ -37,8 +39,10 @@ pub enum Icon {
     Headphones,
     HeadphonesOff,
     Camera,
+    CameraOff,
     Screen,
     Disconnect,
+    Hangup,
     Users,
     Bookmark,
     Pin,
@@ -54,6 +58,23 @@ pub enum Icon {
     Poll,
     Emoji,
     ArrowRight,
+    Home,
+    Echo,
+    Key,
+    Settings,
+    Messages,
+    Hash,
+    Signal,
+    Refresh,
+    Info,
+    Download,
+    Upload,
+    More,
+    Hand,
+    Whisper,
+    Keyboard,
+    Crown,
+    NoxaLogo,
 }
 
 impl Icon {
@@ -67,6 +88,7 @@ impl Icon {
         Self::Plus,
         Self::ChevronRight,
         Self::ChevronDown,
+        Self::ChevronUp,
         Self::Bell,
         Self::Lock,
         Self::Speaker,
@@ -77,8 +99,10 @@ impl Icon {
         Self::Headphones,
         Self::HeadphonesOff,
         Self::Camera,
+        Self::CameraOff,
         Self::Screen,
         Self::Disconnect,
+        Self::Hangup,
         Self::Users,
         Self::Bookmark,
         Self::Pin,
@@ -94,6 +118,23 @@ impl Icon {
         Self::Poll,
         Self::Emoji,
         Self::ArrowRight,
+        Self::Home,
+        Self::Echo,
+        Self::Key,
+        Self::Settings,
+        Self::Messages,
+        Self::Hash,
+        Self::Signal,
+        Self::Refresh,
+        Self::Info,
+        Self::Download,
+        Self::Upload,
+        Self::More,
+        Self::Hand,
+        Self::Whisper,
+        Self::Keyboard,
+        Self::Crown,
+        Self::NoxaLogo,
     ];
 }
 
@@ -124,9 +165,33 @@ pub fn paint_icon(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
             p.line_segment([pt(0.84, 0.16), pt(0.84, 0.70)], stroke);
             p.line_segment([pt(0.84, 0.70), pt(0.70, 0.70)], stroke);
         }
-        Icon::WindowClose | Icon::Close | Icon::Disconnect => {
+        Icon::WindowClose | Icon::Close => {
             p.line_segment([pt(0.22, 0.22), pt(0.78, 0.78)], stroke);
             p.line_segment([pt(0.78, 0.22), pt(0.22, 0.78)], stroke);
+        }
+        Icon::Disconnect | Icon::Hangup => {
+            // Downward-curving hangup phone handset matching Go voice dock.
+            p.add(Shape::line(
+                vec![
+                    pt(0.14, 0.62),
+                    pt(0.22, 0.44),
+                    pt(0.38, 0.36),
+                    pt(0.62, 0.36),
+                    pt(0.78, 0.44),
+                    pt(0.86, 0.62),
+                ],
+                Stroke::new((sw * 1.15).clamp(1.5, 2.6), color),
+            ));
+            p.rect_filled(
+                Rect::from_min_max(pt(0.12, 0.56), pt(0.30, 0.70)),
+                CornerRadius::same(2),
+                color,
+            );
+            p.rect_filled(
+                Rect::from_min_max(pt(0.70, 0.56), pt(0.88, 0.70)),
+                CornerRadius::same(2),
+                color,
+            );
         }
         Icon::Plus => {
             p.line_segment([pt(0.50, 0.18), pt(0.50, 0.82)], stroke);
@@ -141,6 +206,12 @@ pub fn paint_icon(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
         Icon::ChevronDown => {
             p.add(egui::Shape::line(
                 vec![pt(0.22, 0.34), pt(0.50, 0.66), pt(0.78, 0.34)],
+                stroke,
+            ));
+        }
+        Icon::ChevronUp => {
+            p.add(egui::Shape::line(
+                vec![pt(0.22, 0.66), pt(0.50, 0.34), pt(0.78, 0.66)],
                 stroke,
             ));
         }
@@ -274,7 +345,7 @@ pub fn paint_icon(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
                 p.line_segment([pt(0.14, 0.16), pt(0.86, 0.86)], stroke);
             }
         }
-        Icon::Camera => {
+        Icon::Camera | Icon::CameraOff => {
             let body = Rect::from_min_max(pt(0.12, 0.26), pt(0.66, 0.74));
             p.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
             p.add(egui::Shape::closed_line(
@@ -286,6 +357,9 @@ pub fn paint_icon(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
                 ],
                 stroke,
             ));
+            if icon == Icon::CameraOff {
+                p.line_segment([pt(0.14, 0.16), pt(0.86, 0.84)], stroke);
+            }
         }
         Icon::Screen => {
             let frame = Rect::from_min_max(pt(0.12, 0.18), pt(0.88, 0.68));
@@ -454,7 +528,270 @@ pub fn paint_icon(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
                 stroke,
             ));
         }
+        Icon::Home => {
+            p.add(Shape::line(
+                vec![pt(0.14, 0.48), pt(0.50, 0.16), pt(0.86, 0.48)],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![
+                    pt(0.24, 0.44),
+                    pt(0.24, 0.84),
+                    pt(0.76, 0.84),
+                    pt(0.76, 0.44),
+                ],
+                stroke,
+            ));
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.42, 0.58), pt(0.58, 0.84)),
+                CornerRadius::same(1),
+                stroke,
+                StrokeKind::Inside,
+            );
+        }
+        Icon::Echo => {
+            p.circle_filled(pt(0.50, 0.50), (s * 0.09).max(1.4), color);
+            for r_frac in [0.22_f32, 0.36] {
+                let mut left_arc = Vec::with_capacity(9);
+                let mut right_arc = Vec::with_capacity(9);
+                for k in 0..=8 {
+                    let a = -0.85 + (k as f32 / 8.0) * 1.7;
+                    right_arc.push(pos2(c.x + a.cos() * s * r_frac, c.y + a.sin() * s * r_frac));
+                    left_arc.push(pos2(c.x - a.cos() * s * r_frac, c.y + a.sin() * s * r_frac));
+                }
+                p.add(Shape::line(right_arc, stroke));
+                p.add(Shape::line(left_arc, stroke));
+            }
+        }
+        Icon::Key => {
+            p.circle_stroke(pt(0.32, 0.50), s * 0.18, stroke);
+            p.line_segment([pt(0.50, 0.50), pt(0.86, 0.50)], stroke);
+            p.line_segment([pt(0.72, 0.50), pt(0.72, 0.68)], stroke);
+            p.line_segment([pt(0.84, 0.50), pt(0.84, 0.64)], stroke);
+        }
+        Icon::Settings => {
+            p.circle_stroke(c, s * 0.15, stroke);
+            p.circle_stroke(c, s * 0.30, stroke);
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                p.line_segment(
+                    [
+                        pos2(c.x + a.cos() * s * 0.30, c.y + a.sin() * s * 0.30),
+                        pos2(c.x + a.cos() * s * 0.42, c.y + a.sin() * s * 0.42),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Messages => {
+            p.add(Shape::closed_line(
+                vec![
+                    pt(0.14, 0.20),
+                    pt(0.86, 0.20),
+                    pt(0.86, 0.68),
+                    pt(0.44, 0.68),
+                    pt(0.24, 0.84),
+                    pt(0.24, 0.68),
+                    pt(0.14, 0.68),
+                ],
+                stroke,
+            ));
+            p.line_segment([pt(0.30, 0.38), pt(0.70, 0.38)], stroke);
+            p.line_segment([pt(0.30, 0.52), pt(0.58, 0.52)], stroke);
+        }
+        Icon::Hash => {
+            p.line_segment([pt(0.36, 0.18), pt(0.28, 0.82)], stroke);
+            p.line_segment([pt(0.72, 0.18), pt(0.64, 0.82)], stroke);
+            p.line_segment([pt(0.18, 0.38), pt(0.84, 0.38)], stroke);
+            p.line_segment([pt(0.16, 0.62), pt(0.82, 0.62)], stroke);
+        }
+        Icon::Signal => {
+            let bw = (s * 0.12).max(1.8);
+            for (nx, top) in [(0.16, 0.66), (0.37, 0.50), (0.58, 0.34), (0.79, 0.18)] {
+                p.rect_filled(
+                    Rect::from_min_max(pt(nx, top), pos2(x0 + nx * s + bw, y0 + 0.84 * s)),
+                    CornerRadius::same(1),
+                    color,
+                );
+            }
+        }
+        Icon::Refresh => {
+            let mut arc = Vec::with_capacity(18);
+            for k in 0..=16 {
+                let a = -std::f32::consts::FRAC_PI_2 + (k as f32 / 16.0) * 4.8;
+                arc.push(pos2(c.x + a.cos() * s * 0.32, c.y + a.sin() * s * 0.32));
+            }
+            p.add(Shape::line(arc, stroke));
+            p.add(Shape::line(
+                vec![pt(0.50, 0.10), pt(0.68, 0.20), pt(0.52, 0.32)],
+                stroke,
+            ));
+        }
+        Icon::Info => {
+            p.circle_stroke(c, s * 0.38, stroke);
+            p.circle_filled(pt(0.50, 0.32), (s * 0.06).max(1.1), color);
+            p.line_segment([pt(0.50, 0.45), pt(0.50, 0.72)], stroke);
+        }
+        Icon::Download => {
+            p.line_segment([pt(0.50, 0.16), pt(0.50, 0.66)], stroke);
+            p.add(Shape::line(
+                vec![pt(0.28, 0.46), pt(0.50, 0.68), pt(0.72, 0.46)],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![
+                    pt(0.18, 0.70),
+                    pt(0.18, 0.84),
+                    pt(0.82, 0.84),
+                    pt(0.82, 0.70),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Upload => {
+            p.line_segment([pt(0.50, 0.68), pt(0.50, 0.18)], stroke);
+            p.add(Shape::line(
+                vec![pt(0.28, 0.38), pt(0.50, 0.16), pt(0.72, 0.38)],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![
+                    pt(0.18, 0.70),
+                    pt(0.18, 0.84),
+                    pt(0.82, 0.84),
+                    pt(0.82, 0.70),
+                ],
+                stroke,
+            ));
+        }
+        Icon::More => {
+            let r = (s * 0.08).max(1.3);
+            p.circle_filled(pt(0.24, 0.50), r, color);
+            p.circle_filled(pt(0.50, 0.50), r, color);
+            p.circle_filled(pt(0.76, 0.50), r, color);
+        }
+        Icon::Hand => {
+            p.add(Shape::line(
+                vec![
+                    pt(0.26, 0.52),
+                    pt(0.26, 0.28),
+                    pt(0.38, 0.28),
+                    pt(0.38, 0.48),
+                    pt(0.38, 0.18),
+                    pt(0.50, 0.18),
+                    pt(0.50, 0.48),
+                    pt(0.50, 0.22),
+                    pt(0.62, 0.22),
+                    pt(0.62, 0.50),
+                    pt(0.74, 0.36),
+                    pt(0.80, 0.46),
+                    pt(0.70, 0.74),
+                    pt(0.56, 0.84),
+                    pt(0.34, 0.84),
+                    pt(0.26, 0.68),
+                    pt(0.26, 0.52),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Whisper => {
+            p.circle_stroke(pt(0.34, 0.40), s * 0.16, stroke);
+            p.add(Shape::line(
+                vec![pt(0.14, 0.80), pt(0.24, 0.62), pt(0.46, 0.62)],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![pt(0.62, 0.36), pt(0.70, 0.48), pt(0.62, 0.60)],
+                stroke,
+            ));
+            p.add(Shape::line(
+                vec![pt(0.74, 0.28), pt(0.86, 0.48), pt(0.74, 0.68)],
+                stroke,
+            ));
+        }
+        Icon::Keyboard => {
+            let body = Rect::from_min_max(pt(0.12, 0.28), pt(0.88, 0.74));
+            p.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            for kx in [0.24, 0.40, 0.56, 0.72] {
+                p.circle_filled(pt(kx, 0.44), (s * 0.04).max(1.0), color);
+            }
+            p.line_segment([pt(0.28, 0.60), pt(0.72, 0.60)], stroke);
+        }
+        Icon::Crown => {
+            p.add(Shape::closed_line(
+                vec![
+                    pt(0.14, 0.74),
+                    pt(0.18, 0.32),
+                    pt(0.36, 0.50),
+                    pt(0.50, 0.24),
+                    pt(0.64, 0.50),
+                    pt(0.82, 0.32),
+                    pt(0.86, 0.74),
+                ],
+                stroke,
+            ));
+        }
+        Icon::NoxaLogo => {
+            paint_noxa_logo_mark(p, rect, color);
+        }
     }
+}
+
+/// Paint the vector circular cyan `(X)` voice-bar logo mark matching
+/// `client/frontend/public/branding/logo.png` and `icon-192.png`.
+pub fn paint_noxa_logo_mark(painter: &egui::Painter, rect: Rect, accent: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.5;
+    let ring_color = accent.lerp_to_gamma(rgb(0x18a7c4), 0.25);
+
+    painter.circle_stroke(
+        c,
+        r - 1.5,
+        Stroke::new((r * 0.095).clamp(2.0, 3.2), ring_color),
+    );
+
+    let bar_w = (r * 0.075).clamp(1.8, 2.6);
+    let bars: &[(f32, f32)] = &[
+        (0.32, 0.06),
+        (0.42, 0.17),
+        (0.52, 0.25),
+        (0.62, 0.34),
+        (0.72, 0.19),
+        (0.81, 0.11),
+        (0.89, 0.045),
+    ];
+    for &(nx, nh) in bars {
+        let h = (nh * r).max(bar_w * 0.5);
+        let col = accent.lerp_to_gamma(rgb(0x1398bb), (nx - 0.3).clamp(0.0, 0.7) * 0.55);
+        for sign in [-1.0_f32, 1.0_f32] {
+            let bx = c.x + sign * nx * r;
+            let bar_rect = Rect::from_center_size(pos2(bx, c.y), vec2(bar_w, h * 2.0));
+            painter.rect_filled(
+                bar_rect,
+                CornerRadius::same((bar_w * 0.5).ceil() as u8),
+                col,
+            );
+        }
+    }
+
+    let x_half_w = r * 0.42;
+    let x_half_h = r * 0.46;
+    let arm_w = r * 0.17;
+    let arm1 = vec![
+        pos2(c.x - x_half_w, c.y - x_half_h),
+        pos2(c.x - x_half_w + arm_w, c.y - x_half_h),
+        pos2(c.x + x_half_w, c.y + x_half_h),
+        pos2(c.x + x_half_w - arm_w, c.y + x_half_h),
+    ];
+    let arm2 = vec![
+        pos2(c.x + x_half_w - arm_w, c.y - x_half_h),
+        pos2(c.x + x_half_w, c.y - x_half_h),
+        pos2(c.x - x_half_w + arm_w, c.y + x_half_h),
+        pos2(c.x - x_half_w, c.y + x_half_h),
+    ];
+    let x_fill = accent.lerp_to_gamma(rgb(0x28bfd4), 0.18);
+    painter.add(Shape::convex_polygon(arm1, x_fill, Stroke::NONE));
+    painter.add(Shape::convex_polygon(arm2, x_fill, Stroke::NONE));
 }
 
 /// Allocate and paint an inline non-interactive vector icon.
@@ -674,7 +1011,11 @@ fn button_internal(
     }
 
     // Intentionally NO `.on_hover_text(...)` on buttons with visible text.
-    resp
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// Icon-only button without visible text.
@@ -763,10 +1104,12 @@ pub(crate) fn icon_button_sized_visible(
         paint_icon(ui, icon, icon_rect, fg);
     }
 
-    resp.on_hover_text(tooltip)
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }
 
-/// Frameless top-bar window control button (Minimize / Maximize / Restore / Close).
+/// Frameless top-bar window control button (Minimize / Maximize / Restore / Close)
+/// sized to match the full bar height (`36px` on login caption, `44px` on workspace).
 ///
 /// Icon-only -> ALWAYS attaches a hover tooltip and AccessKit `Role::Button` label.
 pub fn window_control_button(
@@ -776,8 +1119,28 @@ pub fn window_control_button(
     tooltip: &str,
     is_close: bool,
 ) -> Response {
+    window_control_button_sized(
+        ui,
+        theme,
+        icon,
+        tooltip,
+        is_close,
+        theme.spacing.top_bar_height,
+    )
+}
+
+/// Frameless top-bar window control button with explicit bar height.
+pub fn window_control_button_sized(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: Icon,
+    tooltip: &str,
+    is_close: bool,
+    height: f32,
+) -> Response {
     let c = &theme.colors;
-    let (rect, resp) = ui.allocate_exact_size(vec2(42.0, 34.0), Sense::click());
+    let h = safe_clamp_f32(height, 28.0, 64.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(42.0, h), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tooltip));
 
     if ui.is_rect_visible(rect) {
@@ -809,7 +1172,8 @@ pub fn window_control_button(
         paint_icon(ui, icon, icon_rect, fg);
     }
 
-    resp.on_hover_text(tooltip)
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }
 
 /// Single-line themed text input with explicit AccessKit label.
@@ -908,7 +1272,22 @@ pub fn search_input(
     .inner
 }
 
-/// Arctic-style 42x24 pill toggle switch (`arctic-settings.css`).
+const REDUCE_MOTION_CTX_KEY: &str = "noxa-reduce-motion-flag";
+
+/// Sync the active `reduce_motion` preference into `egui::Context` temp memory
+/// so stateless widgets (`toggle_switch`, `modal_frame`) honor it automatically.
+pub fn set_context_reduce_motion(ctx: &egui::Context, reduce_motion: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(REDUCE_MOTION_CTX_KEY), reduce_motion));
+}
+
+fn context_reduce_motion(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(Id::unique(REDUCE_MOTION_CTX_KEY))
+            .unwrap_or(false)
+    })
+}
+
+/// Arctic-style 42x24 pill toggle switch with smooth 150ms knob slide (`arctic-settings.css`).
 pub fn toggle_switch(ui: &mut Ui, theme: &Theme, checked: &mut bool, label: &str) -> Response {
     let c = &theme.colors;
     let (rect, mut resp) = ui.allocate_exact_size(vec2(42.0, 24.0), Sense::click());
@@ -919,7 +1298,13 @@ pub fn toggle_switch(ui: &mut Ui, theme: &Theme, checked: &mut bool, label: &str
     resp.widget_info(|| WidgetInfo::selected(Role::Switch, true, *checked, label));
 
     if ui.is_rect_visible(rect) {
-        let bg = if *checked { c.accent } else { c.bg_hover };
+        let dur = if context_reduce_motion(ui.ctx()) {
+            0.0
+        } else {
+            0.15
+        };
+        let anim_t = ui.ctx().animate_bool_with_time(resp.id, *checked, dur);
+        let bg = crate::theme::blend(c.bg_hover, c.accent, anim_t);
         let stroke = if *checked {
             Stroke::NONE
         } else {
@@ -930,17 +1315,13 @@ pub fn toggle_switch(ui: &mut Ui, theme: &Theme, checked: &mut bool, label: &str
         if resp.has_focus() {
             paint_focus_ring(ui, theme, rect, 12);
         }
-        let knob_x = if *checked {
-            rect.right() - 12.0
-        } else {
-            rect.left() + 12.0
-        };
-        let knob_color = if *checked { c.on_accent } else { c.text_dim };
+        let knob_x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), anim_t);
+        let knob_color = crate::theme::blend(c.text_dim, c.on_accent, anim_t);
         ui.painter()
             .circle_filled(pos2(knob_x, rect.center().y), 8.5, knob_color);
     }
 
-    resp
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Themed select dropdown backed by `egui::ComboBox`.
@@ -1006,7 +1387,9 @@ pub fn badge_pill(ui: &mut Ui, theme: &Theme, text: &str, tone: BadgeTone) -> Re
     resp
 }
 
-/// Paint a presence status indicator dot (online green, away crescent, busy red, offline faint).
+/// Paint a 4-shape color-blind-safe presence status dot:
+/// Online (solid green circle), Away (amber crescent), Busy (red circle + minus bar),
+/// Offline (hollow faint ring).
 pub fn paint_status_dot(
     ui: &Ui,
     theme: &Theme,
@@ -1017,27 +1400,47 @@ pub fn paint_status_dot(
 ) {
     let radius = safe_clamp_f32(radius, 1.0, 64.0);
     let c = &theme.colors;
-    let fill = match status {
-        PresenceStatus::Online => c.online,
-        PresenceStatus::Away => c.warn,
-        PresenceStatus::Busy => c.danger,
-        PresenceStatus::Offline => c.text_faint,
-    };
     ui.painter().circle_filled(center, radius + 1.8, cutout_bg);
-    ui.painter().circle_filled(center, radius, fill);
-    if status == PresenceStatus::Away {
-        ui.painter().circle_filled(
-            center + vec2(radius * 0.45, -radius * 0.45),
-            radius * 0.65,
-            cutout_bg,
-        );
+    match status {
+        PresenceStatus::Online => {
+            ui.painter().circle_filled(center, radius, c.online);
+        }
+        PresenceStatus::Away => {
+            ui.painter().circle_filled(center, radius, c.warn);
+            ui.painter().circle_filled(
+                center + vec2(radius * 0.45, -radius * 0.45),
+                radius * 0.65,
+                cutout_bg,
+            );
+        }
+        PresenceStatus::Busy => {
+            ui.painter().circle_filled(center, radius, c.danger);
+            let bar_hw = (radius * 0.56).max(1.2);
+            let bar_sw = (radius * 0.34).clamp(1.2, 2.6);
+            ui.painter().line_segment(
+                [
+                    pos2(center.x - bar_hw, center.y),
+                    pos2(center.x + bar_hw, center.y),
+                ],
+                Stroke::new(bar_sw, cutout_bg),
+            );
+        }
+        PresenceStatus::Offline => {
+            let sw = (radius * 0.38).clamp(1.2, 2.4);
+            ui.painter().circle_stroke(
+                center,
+                (radius - sw * 0.5).max(0.8),
+                Stroke::new(sw, c.text_faint),
+            );
+        }
     }
 }
 
 /// Paint a circular initials avatar with optional animated speaking ring (`speaking-avatar.css/.js`).
 ///
-/// Renders the dual-pass primary plasma wave plus 4 swaying side echo arcs when
-/// speaking, and picks luminance-adaptive dark or light initials for contrast.
+/// Renders the dual-pass primary plasma wave plus 4 swaying side echo arcs and
+/// subtle `.speaking-avatar::after` specular sheen when speaking, and picks
+/// luminance-adaptive dark or light initials for contrast.
 pub fn paint_avatar(
     ui: &Ui,
     theme: &Theme,
@@ -1058,8 +1461,8 @@ pub fn paint_avatar(
             7,
             theme.colors.accent.gamma_multiply(ring.glow_alpha),
         );
-        // Dual-pass primary plasma wave (`speaking-avatar.js`: 2.3px @ 0.28 + 0.95px @ 0.95)
-        let pts = ring.sample_ring_points(center, radius, 64);
+        // Dual-pass primary plasma wave (`speaking-avatar.js`: 80 samples, 2.3px @ 0.28 + 0.95px @ 0.95)
+        let pts = ring.sample_ring_points(center, radius, 80);
         p.add(egui::Shape::line(
             pts.clone(),
             Stroke::new(2.3, theme.colors.accent.gamma_multiply(0.28)),
@@ -1068,10 +1471,10 @@ pub fn paint_avatar(
             pts,
             Stroke::new(0.95, theme.colors.accent.gamma_multiply(0.95)),
         ));
-        // 4 swaying side echo arcs (2 sides x 2 echoes)
+        // 4 swaying side echo arcs (2 sides x 2 echoes, 32 samples)
         for side in 0..2 {
             for echo in 0..2 {
-                let arc = ring.sample_echo_arc_points(center, radius, side, echo, 28);
+                let arc = ring.sample_echo_arc_points(center, radius, side, echo, 32);
                 let (width, alpha) = if echo == 0 { (1.3, 0.92) } else { (0.8, 0.32) };
                 p.add(egui::Shape::line(
                     arc,
@@ -1085,7 +1488,16 @@ pub fn paint_avatar(
     };
 
     p.circle_filled(center, radius, fill);
-    if speaking_anim.is_some() {
+    if let Some(anim) = speaking_anim {
+        let ring = anim.speaking_ring();
+        // Specular radial sheen matching `.speaking-avatar::after`
+        let sheen_alpha = 0.08 + 0.14 * ring.light_phase;
+        let sheen_center = center + vec2(-radius * 0.26, -radius * 0.28);
+        p.circle_filled(
+            sheen_center,
+            radius * 0.56,
+            Color32::WHITE.gamma_multiply(sheen_alpha),
+        );
         p.circle_stroke(
             center,
             radius,
@@ -1128,12 +1540,9 @@ pub fn context_menu_items(ui: &mut Ui, theme: &Theme, items: &[ContextMenuItem])
 
 /// Render a centered dimmed modal frame backed by `egui::Modal` (`arctic-settings.css`).
 ///
-/// Using `egui::Modal` guarantees:
-/// - Clicking the backdrop NEVER raises the scrim above the modal dialog.
-/// - Background pointer and keyboard input are blocked by egui's modal layer.
-/// - Keyboard focus stays trapped inside the modal until dismissed.
-///
-/// Returns `true` if the header close icon button was clicked.
+/// Includes a 150ms `w8c-fade-in` transition (disabled under reduced motion) and
+/// deep elevation shadow. Backdrop clicks keep the dialog above the scrim without
+/// dismissing it; returns `true` if the header close icon button was clicked.
 pub fn modal_frame(
     ctx: &egui::Context,
     theme: &Theme,
@@ -1143,62 +1552,121 @@ pub fn modal_frame(
     add_contents: impl FnOnce(&mut Ui),
 ) -> bool {
     let mut close_clicked = false;
+    let reduce = context_reduce_motion(ctx);
+    let _ = modal_frame_custom(
+        ctx,
+        theme,
+        id,
+        title,
+        max_size,
+        theme.colors.bg_raised,
+        theme.colors.border_stroke(),
+        CornerRadius::same(theme.radius.xl),
+        false,
+        reduce,
+        |ui| {
+            // Header strip
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .size(theme.typography.lg)
+                                .strong()
+                                .color(theme.colors.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, theme, Icon::Close, "Close dialog", false, false)
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+                });
+            ui.separator();
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(18, 14))
+                .show(ui, add_contents);
+        },
+    );
+    close_clicked
+}
+
+/// Custom-chrome modal frame (used by the L04 Updater modal, Spotlight switcher,
+/// and standard [`modal_frame`]).
+///
+/// Returns `true` if dismissed by clicking the dimmed backdrop while `dismissible == true`.
+#[allow(clippy::too_many_arguments)]
+pub fn modal_frame_custom(
+    ctx: &egui::Context,
+    theme: &Theme,
+    id: &str,
+    accessible_title: &str,
+    max_size: Vec2,
+    fill: Color32,
+    stroke: Stroke,
+    corner_radius: CornerRadius,
+    dismissible: bool,
+    reduce_motion: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
     let screen = ctx.content_rect();
     let dialog_w = max_size.x.min((screen.width() - 32.0).max(300.0));
     let dialog_h = max_size.y.min((screen.height() - 32.0).max(240.0));
 
+    let opacity = if reduce_motion || context_reduce_motion(ctx) {
+        1.0
+    } else {
+        let now = ctx.input(|i| i.time);
+        let pass = ctx.cumulative_pass_nr();
+        let state_id = Id::unique((id, "fade-in-state"));
+        let (opened_at, _) = ctx.data_mut(|d| {
+            let entry = d.get_temp_mut_or(state_id, (now, 0_u64));
+            if pass.saturating_sub(entry.1) > 2 {
+                entry.0 = now;
+            }
+            entry.1 = pass;
+            *entry
+        });
+        let elapsed = (now - opened_at).max(0.0) as f32;
+        if elapsed < MODAL_FADE_IN_SECS {
+            ctx.request_repaint();
+            (elapsed / MODAL_FADE_IN_SECS).clamp(0.18, 1.0)
+        } else {
+            1.0
+        }
+    };
+
     let frame = egui::Frame::window(&ctx.global_style())
-        .fill(theme.colors.bg_raised)
-        .stroke(theme.colors.border_stroke())
-        .corner_radius(CornerRadius::same(theme.radius.xl))
+        .fill(fill.gamma_multiply(opacity))
+        .stroke(Stroke::new(
+            stroke.width,
+            stroke.color.gamma_multiply(opacity),
+        ))
+        .corner_radius(corner_radius)
+        .shadow(Shadow {
+            offset: [0, 24],
+            blur: 70,
+            spread: 0,
+            color: Color32::from_black_alpha(if theme.id.is_dark() { 110 } else { 44 }),
+        })
         .inner_margin(egui::Margin::same(0));
 
-    egui::Modal::new(Id::unique(id))
-        .backdrop_color(theme.colors.overlay_scrim)
+    let modal_resp = egui::Modal::new(Id::unique(id))
+        .backdrop_color(theme.colors.overlay_scrim.gamma_multiply(opacity))
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_min_width(dialog_w);
             ui.set_max_width(dialog_w);
             ui.set_max_height(dialog_h);
-            named_region(ui, (id, "dialog"), Role::Dialog, title, |ui| {
-                // Header strip
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(18, 12))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(title)
-                                    .size(theme.typography.lg)
-                                    .strong()
-                                    .color(theme.colors.text),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if icon_button(
-                                        ui,
-                                        theme,
-                                        Icon::Close,
-                                        "Close dialog",
-                                        false,
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        close_clicked = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
-                ui.separator();
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(18, 14))
-                    .show(ui, add_contents);
+            named_region(ui, (id, "dialog"), Role::Dialog, accessible_title, |ui| {
+                add_contents(ui);
             });
         });
 
-    close_clicked
+    dismissible && modal_resp.should_close()
 }
 
 /// Render a standard confirmation modal returning `Some(true)` on confirm, `Some(false)` on cancel.

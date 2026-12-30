@@ -112,11 +112,26 @@ impl NoxaUiShell {
             self.applied_theme_sig = Some(sig);
         }
         self.clock.set_reduce_motion(s.reduce_motion);
+        crate::widgets::set_context_reduce_motion(&ctx, s.reduce_motion);
         self.clock.advance(dt_secs);
         state.tick_toasts(dt_secs);
+        if state.tick_overlays(dt_secs, self.clock.reduce_motion()) {
+            actions.push(UiAction::DismissUpdateIntro);
+        }
+
+        // Intercept full-screen splash/intro dismiss clicks/keys BEFORE underlying
+        // login/workspace widgets can process them.
+        views::overlays::handle_fullscreen_overlay_dismiss_input(
+            &ctx,
+            state,
+            &mut actions,
+            self.clock.reduce_motion(),
+        );
 
         // Global keyboard shortcuts (Escape dismisses modals; Ctrl+K / Ctrl+, / Ctrl+F).
-        handle_shortcuts(&ctx, state, &mut actions);
+        if !state.update_transition_blocking {
+            handle_shortcuts(&ctx, state, &mut actions);
+        }
 
         // If a dialog just opened (via shortcut or state mutation), immediately
         // surrender any background widget focus so underlying TextEdits cannot
@@ -136,9 +151,14 @@ impl NoxaUiShell {
         // or the pointer primary button was released while away.
         release_orphaned_ptt(&ctx, state, &mut actions);
 
-        // 1. Frameless top bar (ADR-001)
+        // 1. Frameless top bar (ADR-001): 36px minimal caption on standalone login, 44px in workspace
+        let top_bar_h = if state.servers.is_empty() {
+            views::top_bar::LOGIN_CAPTION_HEIGHT
+        } else {
+            self.theme.spacing.top_bar_height
+        };
         egui::Panel::top("noxa-top-bar")
-            .exact_size(self.theme.spacing.top_bar_height)
+            .exact_size(top_bar_h)
             .frame(egui::Frame::NONE.fill(self.theme.colors.bg_raised))
             .show(ui, |ui| {
                 views::top_bar::render(ui, &self.theme, state, &mut actions, &self.clock);
@@ -152,7 +172,12 @@ impl NoxaUiShell {
                     views::login::render(ui, &self.theme, state, &mut actions, &self.clock);
                 });
         } else {
-            // Left sidebar (channels, DMs, bottom voice dock)
+            let conn_overlay = state
+                .active_server()
+                .and_then(|srv| srv.connection_overlay.clone());
+
+            // Left sidebar (channels, DMs, bottom voice dock; renders connection overlay
+            // strictly over the disabled channel/DM region above the voice dock).
             egui::Panel::left("noxa-sidebar")
                 .default_size(self.theme.spacing.sidebar_width)
                 .size_range(210.0..=420.0)
@@ -177,7 +202,18 @@ impl NoxaUiShell {
                             .stroke(self.theme.colors.border_stroke()),
                     )
                     .show(ui, |ui| {
+                        let details_rect = ui.max_rect();
+                        if conn_overlay.is_some() {
+                            ui.disable();
+                        }
                         render_details_panel(ui, &self.theme, state, &mut actions, &self.clock);
+                        if conn_overlay.is_some() {
+                            ui.painter().rect_filled(
+                                details_rect,
+                                egui::CornerRadius::ZERO,
+                                self.theme.colors.bg_raised.gamma_multiply(0.68),
+                            );
+                        }
                     });
             }
 
@@ -208,10 +244,24 @@ impl NoxaUiShell {
             actions.push(UiAction::DismissToast(id));
         }
 
-        // Schedule paced ambient repaints (30 FPS) when animations are active,
-        // and ALWAYS schedule timer-driven wakeups for toasts / updater countdowns
-        // even under reduced motion.
-        if !self.clock.reduce_motion() && state.has_active_animations() {
+        // 5. Full-screen animated overlays: C04 Connect Splash, C20 Post-Update Intro,
+        //    and "Completing update…" startup transition blocker.
+        views::overlays::render_connect_splash(&ctx, &self.theme, state, &self.clock);
+        views::overlays::render_update_intro(&ctx, &self.theme, state, &mut actions, &self.clock);
+        views::overlays::render_update_transition_blocker(&ctx, &self.theme, state, &self.clock);
+
+        // Schedule paced ambient repaints (30 FPS) when animations are active
+        // (including explicit user Play override on login aurora even under reduce_motion),
+        // and ALWAYS schedule timer-driven wakeups for toasts / updater countdowns.
+        let manual_login_play = (state.show_login || state.servers.is_empty())
+            && !state.login.motion_paused
+            && matches!(
+                crate::theme::ThemeId::from_setting(&state.settings_draft.settings.theme),
+                crate::theme::ThemeId::Midnight
+                    | crate::theme::ThemeId::ArcticDark
+                    | crate::theme::ThemeId::ConsoleDark
+            );
+        if (!self.clock.reduce_motion() || manual_login_play) && state.has_active_animations() {
             ctx.request_repaint_after(Duration::from_secs_f64(PACED_FRAME_INTERVAL_SECS));
         } else if let Some(next_secs) = state.next_timer_repaint_secs() {
             ctx.request_repaint_after(Duration::from_secs_f32(next_secs.max(0.016)));
@@ -258,6 +308,10 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
     });
 
     if escape && state.dialog != DialogState::None {
+        // Updater modal cannot be dismissed while actively downloading/verifying/installing (`updater.js`).
+        if state.dialog == DialogState::Updater && state.updater.phase.locks_modal_close() {
+            return;
+        }
         let prev = std::mem::replace(&mut state.dialog, DialogState::None);
         match prev {
             DialogState::Confirm(cfg) => {

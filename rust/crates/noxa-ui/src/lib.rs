@@ -18,10 +18,21 @@ pub mod widgets;
 
 pub use animations::{
     ANIMATION_FPS, ANIMATION_FRAME_MS, ANIMATION_FRAME_SECS, ANIMATION_FRAME_SLACK_MS,
-    AnimationClock, PACED_FRAME_INTERVAL_SECS, SPEAKING_LIGHT_PERIOD_SECS,
-    SPEAKING_PLASMA_REDUCED_PHASE, SPEAKING_PLASMA_SPEED, SpeakingRingState, TOAST_ENTER_SECS,
-    TOAST_EXIT_SECS, ToastSlideAnim, UnreadPulse, UpdateCountdownAnim, alternate_ease_in_out,
-    css_filter_brightness_saturate, cubic_bezier, cubic_bezier_ease_in_out,
+    AnimationClock, CALL_LINK_SPIN_SECS, CONNECT_QUIP_COUNT, CONNECT_QUIP_SWAP_SECS,
+    CONNECT_QUIPS_DE, CONNECT_QUIPS_EN, CONNECT_SPLASH_IN_SECS, CONNECT_SPLASH_MIN_VISIBLE_SECS,
+    CONNECT_SPLASH_OUT_SECS, CONNECT_SPLASH_QUIP_SECS, LogoChoreography, LogoMotionPacket,
+    LogoPacketPart, LogoPacketPlacement, MEMBER_KEY_SPIN_SECS, MODAL_FADE_IN_SECS,
+    PACED_FRAME_INTERVAL_SECS, SPEAKING_LIGHT_PERIOD_SECS, SPEAKING_PLASMA_REDUCED_PHASE,
+    SPEAKING_PLASMA_SPEED, SpeakingRingState, TOAST_ENTER_SECS, TOAST_EXIT_SECS, ToastSlideAnim,
+    UPDATE_BLOOM_SECS, UPDATE_INTRO_DURATION_SECS, UPDATE_INTRO_LETTER_DELAYS_SECS,
+    UPDATE_INTRO_LETTER_DUR_SECS, UPDATE_INTRO_REDUCED_DURATION_SECS,
+    UPDATE_INTRO_SLIDE_DELAY_SECS, UPDATE_INTRO_SLIDE_DUR_SECS, UPDATE_LOGO_BAR_SHARE,
+    UPDATE_LOGO_PACKET_WINDOW, UPDATE_LOGO_TWEEN_SECS, UnreadPulse, UpdateCountdownAnim,
+    UpdateLogoPacket, UpdatePacketState, alternate_ease_in_out, call_link_spin_angle, connect_quip,
+    css_filter_brightness_saturate, cubic_bezier, cubic_bezier_ease_in_out, logo_bar_meter,
+    logo_comet_position, logo_geometry, logo_geometry_cached, member_key_spin_angle,
+    place_logo_packet, shuffled_quip_indices, update_logo_packets, update_logo_packets_cached,
+    update_packet_state,
 };
 pub use audio_catalog::{
     FRONTEND_ASSETS_REL_DIR, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SoundCategory,
@@ -30,25 +41,27 @@ pub use audio_catalog::{
 };
 pub use model::{
     ActiveCallState, AdminPanelState, AdminRoleEntry, AdminTab, AttachmentItem, AuditLogEntry,
-    BanEntry, CenterViewMode, ChannelKind, ChannelTreeItem, ChatMessageItem, ComposerScope,
-    ConfirmDialogState, ConnectionQuality, DeliveryReceipt, DialogState, DmConversationItem,
-    E2eeBadgeState, LinkPreviewCard, LinkPreviewKind, LinkedDeviceEntry, LoginFormState,
+    BanEntry, CallConnectionPhase, CenterViewMode, ChannelKind, ChannelTreeItem, ChatMessageItem,
+    ComposerScope, ConfirmDialogState, ConnectSplashState, ConnectionOverlayState,
+    ConnectionQuality, DeliveryReceipt, DialogState, DmConversationItem, E2eeBadgeState,
+    LinkPreviewCard, LinkPreviewKind, LinkedDeviceEntry, LoginErrorField, LoginFormState,
     MAX_TOASTS, MemberEntry, PollItem, PollOptionItem, PresenceStatus, ReactionChip, ReplyPreview,
     RulesPrompt, SearchHit, ServerTabState, SettingsDraft, SettingsTab, StageLayout, StreamQuality,
-    ToastItem, ToastTone, TofuPrompt, UiAction, UiState, UnifiedSearchState, UpdaterBannerState,
-    UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry,
-    format_stream_stats, is_safe_http_url, safe_clamp_f32, safe_unit_f32, sanitize_display_text,
-    server_initial,
+    ToastItem, ToastTone, TofuPrompt, UiAction, UiState, UnifiedSearchState, UpdateIntroState,
+    UpdaterBannerState, UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary,
+    WebhookEntry, format_stream_stats, is_safe_http_url, safe_clamp_f32, safe_unit_f32,
+    sanitize_display_text, sanitize_multiline_text, server_initial,
 };
 pub use shell::NoxaUiShell;
 pub use theme::{
-    ColorTokens, RadiusTokens, SpacingTokens, Theme, ThemeId, TypographyTokens, blend,
-    build_font_definitions, install_fonts, parse_hex_color, rgb,
+    AVATAR_PALETTE, ColorTokens, RadiusTokens, SpacingTokens, Theme, ThemeId, TypographyTokens,
+    avatar_color_for_key, blend, build_font_definitions, install_fonts, parse_hex_color, rgb,
 };
 pub use widgets::{
     BadgeTone, ButtonVariant, ContextMenuItem, Icon, badge_pill, button, button_enabled,
     confirm_dialog, context_menu_items, dropdown, hold_button_enabled, icon_button,
-    icon_button_sized, inline_icon, modal_frame, named_region, paint_avatar, paint_card,
-    paint_glow, paint_icon, paint_status_dot, search_input, text_input, text_input_with_width,
-    toast_overlay, toggle_switch, window_control_button,
+    icon_button_sized, inline_icon, modal_frame, modal_frame_custom, named_region, paint_avatar,
+    paint_card, paint_glow, paint_icon, paint_noxa_logo_mark, paint_status_dot, search_input,
+    set_context_reduce_motion, text_input, text_input_with_width, toast_overlay, toggle_switch,
+    window_control_button, window_control_button_sized,
 };
