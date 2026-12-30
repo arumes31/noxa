@@ -3,19 +3,15 @@
 //!   cargo test -p noxa-client-audio --test hardware -- --ignored --nocapture
 #![cfg(target_os = "windows")]
 
-use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use noxa_client_audio::*;
 use noxa_client_win32::opus_voice::{VoiceDecoder, VoiceEncoder, VoiceEncoderConfig};
-use noxa_client_win32::pinned_opus_sha256;
 use noxa_client_win32::wasapi::CaptureStream;
 
 fn opus() -> Arc<OpusLibrary> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../client/internal/nativecapture/libopus/opus.dll");
-    OpusLibrary::load_verified(&path, &pinned_opus_sha256().unwrap()).expect("build opus.dll first")
+    OpusLibrary::load_default().expect("build opus.dll first")
 }
 
 fn rms(samples: &[f32]) -> f32 {

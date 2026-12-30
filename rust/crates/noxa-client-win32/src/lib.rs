@@ -53,8 +53,8 @@ pub use native_capture::{
 };
 pub use opus_loader::{
     MAX_OPUS_DLL_BYTES, MAX_OPUS_PACKET_BYTES, OpusEncoder, OpusLibrary,
-    PINNED_OPUS_DLL_SHA256_RAW, default_opus_dll_path, parse_sha256_pin, pinned_opus_sha256,
-    verify_opus_file_sha256, verify_sha256_bytes,
+    PINNED_OPUS_DLL_SHA256_RAW, parse_sha256_pin, pinned_opus_sha256, verify_opus_file_sha256,
+    verify_sha256_bytes,
 };
 pub use rename::{Win32ExclusiveRename, recovery_windows_extended_path};
 pub use system::{

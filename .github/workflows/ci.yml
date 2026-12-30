@@ -265,27 +265,6 @@ jobs:
           SHARDS_RESULT: ${{ needs.frontend-e2e-shard.result }}
         run: test "$CHECKS_RESULT" = success && test "$SHARDS_RESULT" = success
 
-  libopus:
-    name: libopus DLL (reproducible)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Pinned release tarball (SHA-256), pinned image and toolchain; the DLL
-      # must reproduce the committed opus.dll.sha256 byte for byte.
-      - name: build libopus with mingw-w64
-        run: docker run --rm -v "$PWD:/src" -w /src debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc sh tools/libopus/build.sh
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: libopus
-          path: client/internal/nativecapture/libopus/opus.dll
-          if-no-files-found: error
-          retention-days: 7
-
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -504,7 +483,7 @@ jobs:
   # It waits for the published release, so no image is published for a
   # version that gets no release.
   docker-publish:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, rust-gate, security-gate, release-publish]
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, rust-gate, security-gate, release-publish]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -580,10 +559,7 @@ jobs:
           test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$NOXA_VERSION"
 
   release-build:
-    # The standalone libopus job keeps verifying reproducible opus.dll.sha256
-    # builds; bundling opus.dll resumes when native screen-share audio encode
-    # is wired into noxa-client.
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, rust-gate, security-gate]
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, rust-gate, security-gate]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
     timeout-minutes: 45
@@ -624,11 +600,24 @@ jobs:
             exit 1
           }
 
+      # Built by the rust-gate workflow of this run; the client embeds it.
+      - name: Download libopus
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: libopus
+          path: client/internal/nativecapture/libopus
+
+      - name: Verify libopus against its pin
+        shell: bash
+        working-directory: client/internal/nativecapture/libopus
+        run: sha256sum --check --strict opus.dll.sha256
+
       - name: build client (windows/amd64)
         shell: pwsh
         working-directory: rust
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
+          NOXA_REQUIRE_OPUS: "1"
         run: cargo build --release --locked -p noxa-cmd-client --bin noxa-client
 
       - name: stage and verify release binary
@@ -653,7 +642,7 @@ jobs:
           retention-days: 1
 
   release-build-server:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, rust-gate, security-gate]
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, rust-gate, security-gate]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     timeout-minutes: 45

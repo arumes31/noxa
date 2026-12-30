@@ -17,6 +17,10 @@ sha2 = "0.11.3"
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 zeroize = "1"
 
+[build-dependencies]
+hex = "0.4.3"
+sha2 = "0.11.3"
+
 [target.'cfg(windows)'.dependencies]
 # COM interfaces (WASAPI); windows-sys has none.
 windows = { version = "0.62.2", features = [

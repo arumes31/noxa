@@ -206,13 +206,39 @@ pub fn verify_opus_file_sha256(path: &Path, expected: &[u8; 32]) -> Result<(), S
     }
 }
 
-/// Resolves the default `opus.dll` path adjacent to `std::env::current_exe()`.
-pub fn default_opus_dll_path() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("locate current_exe: {e}"))?;
-    let parent = exe
-        .parent()
-        .ok_or_else(|| "current_exe has no parent directory".to_owned())?;
-    Ok(parent.join("opus.dll"))
+/// The DLL this build carries, checked against the pin by `build.rs`.
+#[cfg(target_os = "windows")]
+static BUNDLED_OPUS_DLL: Option<&[u8]> = include!(concat!(env!("OUT_DIR"), "/opus_bundle.rs"));
+
+/// Makes sure `dir` holds exactly the DLL `bytes` with digest `sha256` and
+/// returns its path. A missing or altered file is replaced. The caller checks
+/// the file again while loading it.
+#[cfg(target_os = "windows")]
+fn extract_opus_dll(dir: &Path, bytes: &[u8], sha256: &[u8; 32]) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+
+    verify_sha256_bytes(bytes, sha256)?;
+    let path = dir.join(format!("opus-{}.dll", &hex::encode(sha256)[..16]));
+    if verify_opus_file_sha256(&path, sha256).is_ok() {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    // A leftover, or a link somebody planted, is removed and never followed.
+    let _ = std::fs::remove_file(&temporary);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        // Another client may have put the same file there just now.
+        verify_opus_file_sha256(&path, sha256)
+            .map_err(|_| format!("write {}: {error}", path.display()))?;
+    }
+    Ok(path)
 }
 
 /// Dynamically loaded, SHA-256-verified `opus.dll` library handle with RAII
@@ -223,11 +249,39 @@ pub struct OpusLibrary {
 }
 
 impl OpusLibrary {
-    /// Loads and verifies `opus.dll` located next to the running executable
-    /// against [`pinned_opus_sha256`].
+    /// Loads the DLL embedded in this build. Like the original, it is written
+    /// to `%LocalAppData%\noxa\native`, which only the user can change, and its
+    /// bytes are verified again on every load. Loaded once per process.
     pub fn load_default() -> Result<Arc<Self>, String> {
-        let path = default_opus_dll_path()?;
+        #[cfg(target_os = "windows")]
+        {
+            static LOADED: std::sync::Mutex<Option<Arc<OpusLibrary>>> = std::sync::Mutex::new(None);
+            let mut loaded = LOADED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(library) = &*loaded {
+                return Ok(Arc::clone(library));
+            }
+            let library =
+                Self::load_bundled().map_err(|error| format!("voice unavailable: {error}"))?;
+            *loaded = Some(Arc::clone(&library));
+            Ok(library)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("voice unavailable: only supported on Windows".to_owned())
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn load_bundled() -> Result<Arc<Self>, String> {
+        let bytes = BUNDLED_OPUS_DLL.ok_or("this build does not contain opus.dll")?;
         let expected = pinned_opus_sha256()?;
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or("%LocalAppData% is not set")?;
+        let path = extract_opus_dll(&base.join("noxa").join("native"), bytes, &expected)?;
         Self::load_verified(&path, &expected)
     }
 
@@ -824,10 +878,39 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
-    fn default_opus_dll_path_points_next_to_exe() {
-        let path = default_opus_dll_path().expect("resolve default opus.dll path");
-        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("opus.dll"));
+    fn extraction_repairs_altered_files_and_refuses_wrong_bytes() {
+        let dir = std::env::temp_dir().join(format!("noxa-opus-extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytes = b"stand-in for opus.dll";
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let path = extract_opus_dll(&dir, bytes, &digest).expect("first extraction");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::write(&path, b"altered").unwrap();
+        assert_eq!(extract_opus_dll(&dir, bytes, &digest).unwrap(), path);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no leftovers");
+
+        assert!(extract_opus_dll(&dir, b"other bytes", &digest).is_err());
+        // Something that cannot be replaced is an error, never loaded.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("sub")).unwrap();
+        assert!(extract_opus_dll(&dir, bytes, &digest).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_library_loads_or_says_voice_is_unavailable() {
+        #[cfg(target_os = "windows")]
+        if BUNDLED_OPUS_DLL.is_some() {
+            let first = OpusLibrary::load_default().expect("bundled opus.dll");
+            assert!(Arc::ptr_eq(&first, &OpusLibrary::load_default().unwrap()));
+            OpusEncoder::new(first, 64_000).expect("encoder from the bundled DLL");
+            return;
+        }
+        let error = OpusLibrary::load_default().err().expect("no voice here");
+        assert!(error.starts_with("voice unavailable"), "{error}");
     }
 
     #[test]
