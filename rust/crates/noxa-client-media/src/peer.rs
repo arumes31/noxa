@@ -87,7 +87,8 @@ pub(crate) enum PeerEvent {
     Candidate(RTCIceCandidateInit),
     Frame(ReceivedFrame),
     KeyframeNeeded(Slot),
-    TargetBitrate(i64),
+    /// See [`Peer::target_bitrate`].
+    TargetBitrate,
     ChannelOpen,
     ChannelText(String),
 }
@@ -559,10 +560,6 @@ impl Peer {
         if let Some(send) = &mut self.sends[slot as usize] {
             send.active = false;
         }
-    }
-
-    pub(crate) fn sends(&self, slot: Slot) -> bool {
-        self.sends[slot as usize].as_ref().is_some_and(|s| s.active)
     }
 
     /// Track ID and slot of every sending section, for the offer. A stopped
@@ -1178,7 +1175,7 @@ impl Peer {
         // Encoders need not follow every small step.
         if (target - self.target).abs() * 20 > self.target {
             self.target = target;
-            out.push(PeerEvent::TargetBitrate(target));
+            out.push(PeerEvent::TargetBitrate);
         }
     }
 

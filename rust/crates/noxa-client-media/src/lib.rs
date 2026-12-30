@@ -5,6 +5,7 @@
 //! is encrypted end to end: without a key, with a bad tag or from an unbound
 //! publication it is dropped, there is no clear mode.
 
+pub mod call;
 pub mod crypto;
 mod gcc;
 pub mod keys;

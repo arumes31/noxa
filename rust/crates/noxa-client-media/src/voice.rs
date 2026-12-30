@@ -699,7 +699,7 @@ impl<L: VoiceLink> Voice<L> {
                     let _ = self.played.try_send(frame);
                 }
                 PeerEvent::KeyframeNeeded(slot) => self.emit(VoiceEvent::KeyframeNeeded(slot)),
-                PeerEvent::TargetBitrate(_) => self.report_bitrate(),
+                PeerEvent::TargetBitrate => self.report_bitrate(),
                 PeerEvent::ChannelOpen | PeerEvent::ChannelText(_) => {}
             }
         }
