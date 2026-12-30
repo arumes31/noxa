@@ -125,7 +125,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
 dependencies = [
  "base64ct",
- "blake2",
+ "blake2 0.10.6",
  "cpufeatures 0.2.17",
  "password-hash",
  "zeroize",
@@ -298,6 +298,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "blake2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -2534,7 +2543,7 @@ version = "0.7.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
- "blake2",
+ "blake2 0.11.0",
  "cap-std",
  "crypto_secretbox",
  "getrandom 0.4.4",
@@ -2696,7 +2705,7 @@ name = "noxa-cmd-e2e"
 version = "0.7.1"
 dependencies = [
  "base64 0.23.1",
- "blake2",
+ "blake2 0.11.0",
  "crypto_secretbox",
  "getrandom 0.4.4",
  "hex",
@@ -2732,7 +2741,7 @@ name = "noxa-cmd-loadtest"
 version = "0.7.1"
 dependencies = [
  "base64 0.23.1",
- "blake2",
+ "blake2 0.11.0",
  "crypto_secretbox",
  "getrandom 0.4.4",
  "hex",
@@ -3369,7 +3378,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "base64 0.23.1",
- "blake2",
+ "blake2 0.11.0",
  "cap-std",
  "crypto_secretbox",
  "ed25519-dalek",
