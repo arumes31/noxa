@@ -12,7 +12,7 @@ mod tcp_listener;
 mod turn;
 
 pub use error::Error;
-pub use listener::{TurnServerHandle, destination_policy, listen};
+pub use listener::{TurnServerHandle, destination_policy, listen, listen_with_destination_policy};
 pub use managed::{
     AUTHORIZATION_LEASE, CREDENTIAL_LIFETIME, DestinationCheck, Generator, Lease, Manager,
     PortRangeConfig, RelaySocket,

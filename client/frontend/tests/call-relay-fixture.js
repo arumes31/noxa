@@ -30,7 +30,7 @@ export const test = base.extend({
             child.stdin.end();
             if (child.exitCode === null) await new Promise(resolve => child.once("exit", resolve));
         }
-    }, { scope: "worker", timeout: 70000 }],
+    }, { scope: process.env.NOXA_TURN_FIXTURE_BIN ? "test" : "worker", timeout: 70000 }],
     page: async ({ page, callRelay }, use) => {
         await page.addInitScript(servers => { window.__callIceServers = servers; }, callRelay);
         await use(page);

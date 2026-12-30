@@ -4,12 +4,12 @@
 //! then relays traffic until stdin reaches EOF.
 
 use std::io::{self, Write as _};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use noxa_config::TurnConfig;
-use noxa_turn::{Manager, listen};
+use noxa_turn::{DestinationCheck, Manager, listen_with_destination_policy};
 
 const REALM: &str = "playwright";
 const SESSION_ID: &str = "fixture";
@@ -53,11 +53,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     mgr.authorize(SESSION_ID, true);
     let lease = mgr.issue(SESSION_ID)?;
 
+    let local_peer_policy = |allowed_host: Ipv4Addr| -> DestinationCheck {
+        Arc::new(move |addr: SocketAddr| {
+            addr.port() != 0
+                && matches!(
+                    addr.ip(),
+                    IpAddr::V4(v4) if v4 == allowed_host || v4.is_loopback()
+                )
+        })
+    };
+
     let host = detect_host_ipv4();
-    let handle = match listen(turn_config(host), Arc::clone(&mgr), None).await {
+    let handle = match listen_with_destination_policy(
+        turn_config(host),
+        Arc::clone(&mgr),
+        None,
+        local_peer_policy(host),
+    )
+    .await
+    {
         Ok(h) => h,
         Err(_) if host != Ipv4Addr::LOCALHOST => {
-            listen(turn_config(Ipv4Addr::LOCALHOST), Arc::clone(&mgr), None).await?
+            listen_with_destination_policy(
+                turn_config(Ipv4Addr::LOCALHOST),
+                Arc::clone(&mgr),
+                None,
+                local_peer_policy(Ipv4Addr::LOCALHOST),
+            )
+            .await?
         }
         Err(err) => return Err(err.into()),
     };
