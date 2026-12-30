@@ -57,7 +57,7 @@ use crate::runtime::media_control::media_control;
 use crate::runtime::session_control::{join_channel_acknowledged, move_client_acknowledged};
 use crate::runtime::{BoxFuture, ConnManager, EventSink, QuicDialer, connection_security};
 use crate::security::logrotate::DailyLogCache;
-use crate::security::srv::server_address;
+use crate::security::srv::{SrvLookupFn, server_address};
 use crate::settings::{Settings, default_settings, format_auto_away_message};
 use crate::tofu::{KnownServers, normalize_fingerprint};
 
@@ -253,6 +253,7 @@ pub struct AppConfig {
     pub ratchet_hook: Option<Arc<dyn RatchetAppHook>>,
     pub e2ee_hook: Option<Arc<dyn E2eeAppHook>>,
     pub quic_dialer: Option<Arc<dyn QuicDialer>>,
+    pub srv_lookup: Option<SrvLookupFn>,
     pub close_timeout: Duration,
 }
 
@@ -272,6 +273,7 @@ impl Default for AppConfig {
             ratchet_hook: None,
             e2ee_hook: None,
             quic_dialer: None,
+            srv_lookup: None,
             close_timeout: CLOSE_NOTIFICATION_TIMEOUT,
         }
     }
@@ -371,6 +373,7 @@ pub struct App {
     ratchet_hook: Option<Arc<dyn RatchetAppHook>>,
     e2ee_hook: Option<Arc<dyn E2eeAppHook>>,
     pub(crate) quic_dialer: Option<Arc<dyn QuicDialer>>,
+    pub(crate) srv_lookup: Option<SrvLookupFn>,
     close_timeout: Duration,
 
     active_cm: Mutex<Option<Arc<ConnManager>>>,
@@ -432,6 +435,7 @@ impl App {
             ratchet_hook: cfg.ratchet_hook,
             e2ee_hook: cfg.e2ee_hook,
             quic_dialer: cfg.quic_dialer,
+            srv_lookup: cfg.srv_lookup,
             close_timeout: cfg.close_timeout,
             active_cm: Mutex::new(None),
             tabs_mu: Mutex::new(TabsState::default()),

@@ -8,6 +8,7 @@
 //! and returns clean portable fallbacks.
 
 pub mod audio_playback;
+pub mod dns;
 pub mod gaming_overlay;
 pub mod hotkeys;
 pub mod keyprotect;
@@ -40,6 +41,7 @@ pub use audio_playback::{
     MAX_GAIN, MAX_PCM_OUT_BYTES, MAX_SAMPLE_RATE, MAX_WAV_BYTES, MIN_SAMPLE_RATE, ScaledPcm,
     Win32WaveOutPlayer, parse_and_scale_wav_pcm,
 };
+pub use dns::default_srv_lookup;
 pub use gaming_overlay::Win32GamingOverlayBackend;
 pub use hotkeys::Win32HotkeyBackend;
 pub use keyprotect::Win32KeyProtector;

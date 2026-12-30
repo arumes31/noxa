@@ -621,7 +621,11 @@ fn button_internal(
         ButtonVariant::Danger => (c.danger.gamma_multiply(0.16), c.danger, c.danger),
     };
 
-    let font = theme.typography.body_font(theme.typography.body);
+    let font = if matches!(variant, ButtonVariant::Primary) {
+        theme.typography.semibold_font(theme.typography.body)
+    } else {
+        theme.typography.body_font(theme.typography.body)
+    };
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         font,

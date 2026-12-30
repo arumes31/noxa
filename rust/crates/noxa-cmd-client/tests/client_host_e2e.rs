@@ -5879,3 +5879,224 @@ async fn native_notification_privacy_and_disable_settings_enforced() {
     bridge.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn bare_hostname_srv_failover_and_tofu_pinning_e2e() {
+    use noxa_client::security::srv::{SrvLookupError, SrvRecord};
+
+    let srv_dir = temp_test_dir("srv-e2e-server");
+    let cli_dir = temp_test_dir("srv-e2e-client");
+
+    let identity_manager = IdentityManager::new(&cli_dir, "default", "off", None);
+    let (client_id, _) = identity_manager
+        .active_identity()
+        .expect("create client identity");
+    let client_uid = client_id.unique_id().expect("client uid");
+    let auth = Arc::new(InMemoryAuth {
+        user: User {
+            id: 77,
+            unique_id: client_uid,
+            nickname: "SrvTester".to_owned(),
+            display_name: "SrvTester".to_owned(),
+            is_bot: false,
+        },
+        password: "srv-test-password".to_owned(),
+        public_key: client_id.public_key.clone(),
+    });
+
+    let cert_path = srv_dir.join("server.crt");
+    let key_path = srv_dir.join("server.key");
+    let (tls_cert, server_fp) = ensure_tls_cert(
+        &srv_dir,
+        Some(&cert_path),
+        Some(&key_path),
+        &["127.0.0.1", "localhost"],
+    )
+    .expect("ensure tls cert");
+
+    let kek = Arc::new(load_kek_ring(&srv_dir.join("chat-master.key"), "", true).unwrap());
+    let scope_keys = Arc::new(InMemoryScopeKeyStore::default());
+    let chat_keys = Arc::new(ChatKeyManager::new(
+        Some(Arc::clone(&scope_keys) as Arc<dyn ScopeKeyStore>),
+        Some(Arc::clone(&kek)),
+        None,
+    ));
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 1,
+        name: "Lobby".to_owned(),
+        ..Default::default()
+    });
+    let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+    let authority = Arc::new(StaticRoleAuthority::new(RolePolicy {
+        revision: 1,
+        owner_id: 77,
+        everyone_id: 1,
+        roles: vec![Role {
+            id: 1,
+            name: "@everyone".to_owned(),
+            permissions: vec![Capability::CONNECT, Capability::VIEW_CHANNEL],
+            ..Default::default()
+        }],
+        channels: vec![ChannelPolicy {
+            channel_id: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+
+    let mut srv_cfg = Config::default();
+    srv_cfg.tcp_addr = "127.0.0.1:0".to_owned();
+    srv_cfg.tls_enabled = true;
+    srv_cfg.quic_enabled = false;
+    srv_cfg.dev_mode = true;
+    srv_cfg.allow_anonymous = true;
+
+    let server = TcpServer::new(
+        srv_cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(bc),
+            scope_keys: Some(Arc::clone(&scope_keys) as Arc<dyn ScopeKeyStore>),
+            chat_kek: Some(kek),
+            chat_key_sealer: Some(Arc::clone(&chat_keys) as Arc<dyn ChatKeySealer>),
+            authority: Some(authority),
+            ..Deps::default()
+        },
+    );
+    server.use_tls_material(tls_cert, server_fp.clone());
+    let srv_run = Arc::clone(&server);
+    let server_task = tokio::spawn(async move { srv_run.start().await });
+    server.wait_started().await;
+    let live_port = server.local_addr().expect("bound server addr").port();
+
+    // Allocate an immediately closed port as the dead primary SRV target to verify failover.
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dead port");
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    // Seed a stale TOFU pin under the logical default-port address `wowcraft.pw:12333`.
+    let known_servers = Arc::new(KnownServers::load_at(cli_dir.join("known_servers.json")));
+    let stale_fp = "11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11";
+    known_servers
+        .trust("wowcraft.pw:12333", stale_fp)
+        .expect("seed stale pin for bare hostname");
+
+    let srv_calls = Arc::new(AtomicUsize::new(0));
+    let srv_calls_cb = Arc::clone(&srv_calls);
+    let srv_lookup: noxa_client::security::srv::SrvLookupFn =
+        Arc::new(move |service, proto, host| {
+            srv_calls_cb.fetch_add(1, Ordering::SeqCst);
+            if service == "noxa" && proto == "tcp" && host == "wowcraft.pw" {
+                Ok(vec![
+                    Some(SrvRecord {
+                        target: "127.0.0.1".to_owned(),
+                        port: dead_port,
+                        priority: 1,
+                        weight: 0,
+                    }),
+                    Some(SrvRecord {
+                        target: "127.0.0.1".to_owned(),
+                        port: live_port,
+                        priority: 5,
+                        weight: 0,
+                    }),
+                ])
+            } else {
+                Err(SrvLookupError::NotFound)
+            }
+        });
+
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut settings = default_settings();
+    settings.disable_quic = true;
+    let mut bcfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    bcfg.app_config = AppConfig {
+        settings,
+        settings_path: Some(cli_dir.join("settings.json")),
+        config_dir: Some(cli_dir.clone()),
+        known_servers: Some(Arc::clone(&known_servers)),
+        identity_manager: Some(identity_manager),
+        srv_lookup: Some(srv_lookup),
+        ..AppConfig::default()
+    };
+    let mut bridge = ClientUiBridge::new(bcfg);
+
+    // Connect using bare hostname "wowcraft.pw" (no port): must resolve SRV, fail over
+    // past dead_port to live_port, and trigger TOFU mismatch against "wowcraft.pw:12333".
+    bridge.dispatch_ui_action(UiAction::ConnectSubmit {
+        addr: "wowcraft.pw".to_owned(),
+        nickname: "SrvTester".to_owned(),
+        display_name: "SrvTester".to_owned(),
+        password: "srv-test-password".to_owned(),
+        remember_password: false,
+        guest_mode: false,
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        bridge.drain_events();
+        if bridge.ui_state().login.tofu_prompt.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for SRV TOFU mismatch prompt; login.error={:?}",
+            bridge.ui_state().login.error
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let prompt = bridge
+        .ui_state()
+        .login
+        .tofu_prompt
+        .clone()
+        .expect("tofu prompt");
+    assert_eq!(prompt.server_addr, "wowcraft.pw");
+    assert_eq!(
+        prompt.previous_fingerprint.as_deref(),
+        Some(stale_fp),
+        "lookup_previous_fingerprint must canonicalize bare hostname to :12333"
+    );
+    assert_eq!(prompt.fingerprint, server_fp);
+    assert!(srv_calls.load(Ordering::SeqCst) >= 1);
+
+    // Accept the new certificate for bare hostname "wowcraft.pw" -> must pin under
+    // "wowcraft.pw:12333" (NOT the SRV target 127.0.0.1:<live_port>) and connect cleanly.
+    bridge.dispatch_ui_action(UiAction::TofuAccept {
+        server_addr: "wowcraft.pw".to_owned(),
+        fingerprint: server_fp.clone(),
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        bridge.drain_events();
+        if !bridge.ui_state().show_login && bridge.ui_state().servers.len() == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for SRV login after TofuAccept; login.error={:?}",
+            bridge.ui_state().login.error
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let pinned = known_servers.servers();
+    assert_eq!(
+        pinned.get("wowcraft.pw:12333").map(String::as_str),
+        Some(server_fp.as_str()),
+        "TOFU pin must be keyed by logical destination wowcraft.pw:12333"
+    );
+    assert!(
+        !pinned.contains_key(&format!("127.0.0.1:{live_port}")),
+        "TOFU pin must never be keyed by the DNS SRV target host:port"
+    );
+
+    bridge.shutdown().await;
+    let _ = server.shutdown(Duration::from_secs(5)).await;
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(&srv_dir);
+    let _ = std::fs::remove_dir_all(&cli_dir);
+}

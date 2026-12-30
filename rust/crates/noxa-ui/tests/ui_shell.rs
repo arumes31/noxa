@@ -1321,7 +1321,7 @@ fn tofu_mismatch_puts_abort_first_suppresses_shortcuts_and_bookmark_clears_passw
         0.016,
     );
     let bm_rect =
-        find_ak_node_rect(&out, "Server B  -  server-b.example:9443").expect("bookmark button");
+        find_ak_node_rect(&out, "Alice @ server-b.example:9443").expect("bookmark button");
     click_at(
         &ctx,
         &mut shell,
@@ -1848,4 +1848,152 @@ fn misc_fixes_clock_filter_sanitize_toast_cap_and_search_clear() {
         changed_on_clear,
         "clearing search_input must call mark_changed()"
     );
+}
+
+#[test]
+fn variable_font_weights_and_aurora_login_screen_work() {
+    // 1. Variable font definitions must explicitly pin wght coordinates so text
+    // never renders at the hairline minimum axis (100).
+    let defs = noxa_ui::build_font_definitions();
+    let check_weight = |key: &str, expected: f32| {
+        let data = defs
+            .font_data
+            .get(key)
+            .unwrap_or_else(|| panic!("missing font_data entry {key}"));
+        let coords = data.tweak.coords.as_ref();
+        assert!(
+            coords
+                .iter()
+                .any(|(tag, val)| tag.into_bytes() == *b"wght" && (*val - expected).abs() < 0.01),
+            "font {key} must pin wght={expected}, got {coords:?}"
+        );
+    };
+    check_weight("outfit-latin", 400.0);
+    check_weight("outfit-latin-ext", 400.0);
+    check_weight("jetbrains-mono", 400.0);
+    check_weight("outfit-latin-500", 500.0);
+    check_weight("outfit-latin-600", 600.0);
+    check_weight("outfit-latin-700", 700.0);
+
+    // 2. Aurora login screen renders Pause toggle, Optional details accordion,
+    // unified Recent servers with Edit button, and triggers ConnectSubmit.
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = UiState {
+        show_login: true,
+        ..Default::default()
+    };
+    state.login.addr = "wowcraft.pw".to_owned();
+    state.login.nickname = "Daniel".to_owned();
+    state.login.identity_uid_short = "cm45L1ZaV2ZF...".to_owned();
+    state.login.client_version = "0.7.52".to_owned();
+    state.login.bookmarks.push(Bookmark {
+        name: "Daniel @ wowcraft.pw".to_owned(),
+        addr: "wowcraft.pw".to_owned(),
+        nickname: "Daniel".to_owned(),
+        ..Default::default()
+    });
+    state.login.recents.push(RecentServer {
+        addr: "wowcraft.pw".to_owned(),
+        nickname: "owner".to_owned(),
+        ..Default::default()
+    });
+
+    assert!(
+        state.has_active_animations(),
+        "login aurora rain should request paced animations while unpaused"
+    );
+
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.033,
+    );
+    let pause_rect = find_ak_node_rect(&out, "Pause").expect("Pause motion toggle");
+    click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        pause_rect.center(),
+        (1280.0, 960.0),
+    );
+    assert!(state.login.motion_paused);
+    assert!(
+        !state.has_active_animations(),
+        "pausing aurora rain should stop background animation repaints"
+    );
+
+    // Click Connect before expanding Optional details so it sits comfortably inside viewport.
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    let connect_rect = find_ak_node_rect(&out, "Connect").expect("Connect primary button");
+    let (_, acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        connect_rect.center(),
+        (1280.0, 960.0),
+    );
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        UiAction::ConnectSubmit { addr, nickname, .. }
+            if addr == "wowcraft.pw" && nickname == "Daniel"
+    )));
+
+    let opt_rect = find_ak_node_rect(&out, "Optional details").expect("Optional details accordion");
+    click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        opt_rect.center(),
+        (1280.0, 960.0),
+    );
+    assert!(state.login.options_expanded);
+
+    // 3. Switching accounts on the same server still zeroizes any typed password.
+    state.login.options_expanded = false;
+    state.login.password = "secret-for-daniel".to_owned();
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    let owner_rect =
+        find_ak_node_rect(&out, "owner @ wowcraft.pw").expect("same-server recent row");
+    click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        owner_rect.center(),
+        (1280.0, 960.0),
+    );
+    assert_eq!(state.login.nickname, "owner");
+    assert!(
+        state.login.password.is_empty(),
+        "switching accounts on the same server must clear password"
+    );
+
+    // 4. Light and HighContrast login screens must not request idle 30 FPS aurora repaints,
+    // and custom accent_color must propagate to colors.login_accent.
+    state.login.motion_paused = false;
+    state.settings_draft.settings.theme = "light".to_owned();
+    assert!(!state.has_active_animations());
+    state.settings_draft.settings.theme = "hc".to_owned();
+    assert!(!state.has_active_animations());
+    let custom_settings = Settings {
+        accent_color: "#ff5500".to_owned(),
+        ..Default::default()
+    };
+    let custom_theme = Theme::from_settings(&custom_settings);
+    assert_eq!(custom_theme.colors.login_accent, custom_theme.colors.accent);
 }

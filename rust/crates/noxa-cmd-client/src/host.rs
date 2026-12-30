@@ -888,6 +888,7 @@ where
     bridge_cfg.app_config.known_servers = Some(known_servers);
     bridge_cfg.app_config.identity_manager = Some(identity_manager);
     bridge_cfg.app_config.quic_dialer = Some(Arc::new(QuinnQuicDialer::new()));
+    bridge_cfg.app_config.srv_lookup = Some(noxa_client_win32::default_srv_lookup());
     bridge_cfg.audio_cues = audio_cues;
     bridge_cfg.audio_playback = audio_playback;
     bridge_cfg.updater = updater;
