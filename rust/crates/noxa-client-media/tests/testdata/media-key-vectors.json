@@ -1,0 +1,62 @@
+{
+ "keys": {
+  "mic": "00050a0f14191e23282d32373c41464b50555a5f64696e73787d82878c91969b",
+  "cam": "1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5ba",
+  "screen": "3e43484d52575c61666b70757a7f84898e93989da2a7acb1b6bbc0c5cacfd4d9",
+  "screenaudio": "5d62676c71767b80858a8f94999ea3a8adb2b7bcc1c6cbd0d5dadfe4e9eef3f8"
+ },
+ "ratcheted": {
+  "mic": "2817a1b19686f46b881b741aab60a18bfa5774c3defd2332163c86cc6276789e",
+  "cam": "aeed2661cd8a27f68a2206fadf75f3833a405325e3ce376e565cbcc69207e00f",
+  "screen": "e0e72b4e5898bca09d759fbaf26a8e4cac3fa87987220ddcb4ee5c079994f002",
+  "screenaudio": "4e3fc5e8c873a14dead5b25a495f6226cb776eea2faf9c1b5c409dc58da8d986"
+ },
+ "twice": {
+  "mic": "f84ddcc13f69091bbd99c56028be99fc3f4c0f99975901ea9a52702197f59f2c",
+  "cam": "ce36c2e3706b42e0e4cd71009e7823ccf2eeeab13d9499a5a9b3caa84bc429f8",
+  "screen": "c89e921dbbcbea28d69116390a10c6ebcb86340c2ca9a4569a6d44f9b0fac593",
+  "screenaudio": "93b16d536de2394c785a850e55c131ee97e8e79ca803d7481370ad310757d443"
+ },
+ "members": [
+  {
+   "principal": "zed",
+   "device": "d1"
+  },
+  {
+   "principal": "anna",
+   "device": "d2"
+  },
+  {
+   "principal": "anna",
+   "device": "d10"
+  },
+  {
+   "principal": "zed",
+   "device": "d1"
+  }
+ ],
+ "digest": "ZveErvtRzYmJRPf9lNcZxfeIt4Z1i6-68Z9loHBSj7w",
+ "body": {
+  "kind": "media-key",
+  "scope": {
+   "type": "channel-media",
+   "id": "5"
+  },
+  "epoch": 1700000000123,
+  "expires_at": 1700000120,
+  "data": {
+   "v": 1,
+   "client": "c7",
+   "session": "abc.r1",
+   "kid": 3,
+   "members": "ZveErvtRzYmJRPf9lNcZxfeIt4Z1i6-68Z9loHBSj7w",
+   "n": 3,
+   "keys": {
+    "mic": "AAUKDxQZHiMoLTI3PEFGS1BVWl9kaW5zeH2Ch4yRlps=",
+    "cam": "HyQpLjM4PUJHTFFWW2Blam90eX6DiI2Sl5yhpquwtbo=",
+    "screen": "PkNITVJXXGFma3B1en+EiY6TmJ2ip6yxtrvAxcrP1Nk=",
+    "screenaudio": "XWJnbHF2e4CFio+UmZ6jqK2yt7zBxsvQ1drf5Onu8/g="
+   }
+  }
+ }
+}

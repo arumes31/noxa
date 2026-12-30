@@ -1,0 +1,1508 @@
+//! The media of one private call: a connection to every other participant.
+//!
+//! Call partners never learn each other's address, so every path runs over
+//! TURN relays; without one there is no call. Descriptions and candidates
+//! travel sealed for the partner's device, and the frames are encrypted under
+//! keys of the call. That proves which device speaks, not which person: the
+//! contact counts as verified only when both people compared the safety
+//! number, and nothing here claims that.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use noxa_client::e2ee::MediaKeyEvent;
+use noxa_client::runtime::private_calls::{CALL_SUB_SCREEN, PrivateCallDescription};
+use noxa_netproto::{CallSession, CallSignal, IceServer, MEDIA_E2EE_VERSION};
+use rtc::peer_connection::transport::RTCIceCandidateInit;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+
+use crate::crypto::Slot;
+use crate::keys::{
+    Clock, Identity, KeyEngine, KeyInbox, KeyStatus, MediaScope, RosterMember, someone_joined,
+};
+use crate::peer::{ConnectionState, NetMsg, Peer, PeerConfig, PeerEvent, ice_identity, sections};
+use crate::recovery::{Care, RelayCare};
+use crate::session::{
+    Admission, Commands, FRAME_QUEUE, Inlet, KeyResult, LinkState, MediaLink, MediaReason,
+    OrderedFrame, deliver_keys, fetch_lease, video_targets,
+};
+use crate::{Codec, EncodedFrame, ReceivedFrame, TransportStats};
+
+const TICK: Duration = Duration::from_secs(1);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const CANDIDATE_DELAY: Duration = Duration::from_millis(150);
+const CANDIDATE_BATCH: usize = 16;
+const MAX_CANDIDATES: usize = 64;
+const MAX_SIGNALS: usize = 256;
+const NET_QUEUE: usize = 1024;
+const CHANNEL_LABEL: &str = "call-media";
+const AUDIO_SLOTS: [Slot; 2] = [Slot::Mic, Slot::ScreenAudio];
+const VIDEO_SLOTS: [Slot; 2] = [Slot::Cam, Slot::Screen];
+
+/// The sealed call signalling of a server connection.
+pub trait CallLink: MediaLink {
+    /// Seals and sends one description or candidate batch to `target`'s
+    /// answering device. `reply` marks our side of its screen connection.
+    fn describe(
+        &self,
+        target: String,
+        reply: bool,
+        kind: &'static str,
+        payload: String,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    /// Opens a received signal; fails unless its sender sealed it for us.
+    fn open(
+        &self,
+        signal: CallSignal,
+    ) -> impl Future<Output = Result<PrivateCallDescription, String>> + Send;
+}
+
+pub struct CallConfig {
+    /// The call as the server reported it, with us accepted. Starting this
+    /// session is the user's consent to send: start or accept was pressed.
+    pub call: CallSession,
+    /// Our account.
+    pub uid: String,
+    /// Names the server connection (the tab ID); key epochs count per name.
+    pub connection: String,
+    pub blocked: HashSet<String>,
+    pub publish: Vec<(Slot, Codec)>,
+}
+
+/// Why a call's media ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallEnd {
+    /// Closed here, or we are no longer part of the call.
+    Left,
+    /// The server offers no TURN relay.
+    NoRelay,
+    /// That participant's app cannot encrypt calls.
+    PeerOutdated(String),
+    ConnectFailed(String),
+    Signaling(String),
+    Media(MediaReason),
+}
+
+#[derive(Debug, Clone)]
+pub enum CallEvent {
+    State {
+        uid: String,
+        state: LinkState,
+    },
+    Keys(KeyStatus),
+    /// What a participant shares right now.
+    PeerMedia {
+        uid: String,
+        camera: bool,
+        screen: bool,
+    },
+    KeyframeNeeded(Slot),
+    TargetBitrate {
+        slot: Slot,
+        bits_per_second: i64,
+    },
+    /// The media is over. The call itself is not: unless the server ended it,
+    /// leave it there too. Nothing follows.
+    Closed(CallEnd),
+}
+
+enum Command {
+    Call(CallSession, HashSet<String>),
+    Signal(CallSignal),
+    MediaKey(MediaKeyEvent),
+    Publish(Slot, Codec),
+    Unpublish(Slot),
+    RequestKeyframe(String, Slot),
+    RelayChanged,
+    Close,
+}
+
+/// Controls a running call. Dropping every clone ends its media.
+#[derive(Clone)]
+pub struct CallHandle {
+    inlet: Inlet<Command>,
+    stats: watch::Receiver<BTreeMap<String, TransportStats>>,
+}
+
+pub struct CallOutputs {
+    pub events: mpsc::UnboundedReceiver<CallEvent>,
+    /// Frames name the participant's client ID. They are dropped while this
+    /// is full.
+    pub frames: mpsc::Receiver<ReceivedFrame>,
+}
+
+impl CallHandle {
+    fn send(&self, command: Command) {
+        self.inlet.send(command);
+    }
+
+    /// The call changed on the server, or the block list here.
+    pub fn set_call(&self, call: CallSession, blocked: HashSet<String>) {
+        self.send(Command::Call(call, blocked));
+    }
+
+    /// A sealed signal. One of a participant the call does not show as
+    /// accepted yet waits for the next [`Self::set_call`].
+    pub fn signal(&self, signal: CallSignal) {
+        self.send(Command::Signal(signal));
+    }
+
+    pub fn media_key(&self, event: MediaKeyEvent) {
+        self.send(Command::MediaKey(event));
+    }
+
+    pub fn publish(&self, slot: Slot, codec: Codec) {
+        self.send(Command::Publish(slot, codec));
+    }
+
+    pub fn unpublish(&self, slot: Slot) {
+        self.send(Command::Unpublish(slot));
+    }
+
+    /// Queues one encoded frame for everybody who is in the call now, see
+    /// [`crate::voice::VoiceHandle::send_frame`]. `false`: dropped.
+    pub fn send_frame(&self, slot: Slot, frame: EncodedFrame) -> bool {
+        self.inlet.send_frame(slot, frame)
+    }
+
+    pub fn request_keyframe(&self, client: &str, slot: Slot) {
+        self.send(Command::RequestKeyframe(client.to_owned(), slot));
+    }
+
+    pub fn relay_changed(&self) {
+        self.send(Command::RelayChanged);
+    }
+
+    /// By account.
+    pub fn stats(&self) -> watch::Receiver<BTreeMap<String, TransportStats>> {
+        self.stats.clone()
+    }
+
+    pub fn close(&self) {
+        self.send(Command::Close);
+    }
+}
+
+/// Starts the media of a call this user started or accepted. Must run in a
+/// tokio runtime.
+pub fn start<L: CallLink>(link: Arc<L>, config: CallConfig) -> (CallHandle, CallOutputs) {
+    let (inlet, commands, frames) = Inlet::new();
+    let (event_tx, events) = mpsc::unbounded_channel();
+    let (played, frames_out) = mpsc::channel(FRAME_QUEUE);
+    let (stats_tx, stats) = watch::channel(BTreeMap::new());
+    let call = Call::new(link, config, event_tx, played, stats_tx);
+    tokio::spawn(call.run(commands, frames));
+    let handle = CallHandle { inlet, stats };
+    let outputs = CallOutputs {
+        events,
+        frames: frames_out,
+    };
+    (handle, outputs)
+}
+
+/// The accepted participants, as members of the call's key scope.
+pub fn call_roster(call: &CallSession) -> Vec<RosterMember> {
+    if call.ended_at != 0 {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    call.participants
+        .iter()
+        .filter(|p| p.state == "accepted" && !p.unique_id.is_empty())
+        .filter(|p| !p.client_id.is_empty() && !p.device_id.is_empty())
+        .filter(|p| seen.insert(p.unique_id.clone()))
+        .map(|p| RosterMember {
+            client_id: p.client_id.clone(),
+            unique_id: p.unique_id.clone(),
+            media_device: p.device_id.clone(),
+            scope: MediaScope::Call(call.id.clone()),
+            invisible: false,
+            nickname: String::new(),
+        })
+        .collect()
+}
+
+/// What each side says about itself on the data channel. Apps that cannot
+/// encrypt calls omit `e2ee`.
+#[derive(Serialize, Deserialize)]
+struct MediaState {
+    #[serde(default)]
+    camera: bool,
+    #[serde(default)]
+    screen: bool,
+    #[serde(default)]
+    e2ee: String,
+}
+
+struct Boot {
+    identity: Identity,
+    generation: u64,
+    servers: Vec<IceServer>,
+}
+
+enum Note {
+    Boot(Result<Boot, MediaReason>),
+    Opened(String, Result<PrivateCallDescription, String>),
+    /// A description (`true`) or a candidate batch of this peer was sent.
+    Sent(u64, bool, Result<(), String>),
+    Lease(u64, Result<(u64, Vec<IceServer>), String>),
+}
+
+struct Outgoing {
+    peer: u64,
+    target: String,
+    reply: bool,
+    kind: &'static str,
+    payload: String,
+}
+
+/// The candidates of one connection, in both directions.
+#[derive(Default)]
+struct Trickle {
+    /// The description they belong to is on its way.
+    described: bool,
+    local: VecDeque<RTCIceCandidateInit>,
+    local_count: usize,
+    send_at: Option<Instant>,
+    sending: bool,
+    remote: VecDeque<RTCIceCandidateInit>,
+    remote_count: usize,
+}
+
+struct Connection {
+    uid: String,
+    client: String,
+    /// The participant's separate connection for a native screen share.
+    screen: bool,
+    peer: Peer,
+    offering: bool,
+    sends_added: bool,
+    trickle: Trickle,
+    care: RelayCare,
+    connect_by: Option<Instant>,
+    state: LinkState,
+    was_connected: bool,
+}
+
+struct Call<L> {
+    link: Arc<L>,
+    call: CallSession,
+    uid: String,
+    connection: String,
+    blocked: HashSet<String>,
+    published: [Option<Codec>; 4],
+    admission: Admission,
+
+    keys: Option<KeyEngine>,
+    early_keys: KeyInbox,
+    generation: u64,
+    servers: Vec<IceServer>,
+    connections: BTreeMap<u64, Connection>,
+    next_id: u64,
+    /// Signals that wait for keys or for the sender's acceptance.
+    held: VecDeque<(String, PrivateCallDescription)>,
+
+    tick_at: Instant,
+    net_tx: mpsc::Sender<NetMsg>,
+    net: mpsc::Receiver<NetMsg>,
+    note_tx: mpsc::UnboundedSender<Note>,
+    notes: mpsc::UnboundedReceiver<Note>,
+    key_tx: mpsc::UnboundedSender<KeyResult>,
+    key_results: mpsc::UnboundedReceiver<KeyResult>,
+    incoming: mpsc::Sender<CallSignal>,
+    outgoing: mpsc::Sender<Outgoing>,
+    tasks: JoinSet<()>,
+
+    events: mpsc::UnboundedSender<CallEvent>,
+    played: mpsc::Sender<ReceivedFrame>,
+    stats: watch::Sender<BTreeMap<String, TransportStats>>,
+    closed: Option<CallEnd>,
+}
+
+impl<L: CallLink> Call<L> {
+    fn new(
+        link: Arc<L>,
+        config: CallConfig,
+        events: mpsc::UnboundedSender<CallEvent>,
+        played: mpsc::Sender<ReceivedFrame>,
+        stats: watch::Sender<BTreeMap<String, TransportStats>>,
+    ) -> Self {
+        let (net_tx, net) = mpsc::channel(NET_QUEUE);
+        let (note_tx, notes) = mpsc::unbounded_channel();
+        let (key_tx, key_results) = mpsc::unbounded_channel();
+        let (incoming, mut signals) = mpsc::channel::<CallSignal>(MAX_SIGNALS);
+        let (outgoing, mut sends) = mpsc::channel::<Outgoing>(MAX_SIGNALS);
+        let mut tasks = JoinSet::new();
+        // One worker each way: an offer never overtakes its candidates, and
+        // the account's signal allowance is used one at a time.
+        let (opening, opened) = (Arc::clone(&link), note_tx.clone());
+        tasks.spawn(async move {
+            while let Some(signal) = signals.recv().await {
+                let from = signal.from.clone();
+                let _ = opened.send(Note::Opened(from, opening.open(signal).await));
+            }
+        });
+        let (sending, sent) = (Arc::clone(&link), note_tx.clone());
+        tasks.spawn(async move {
+            while let Some(m) = sends.recv().await {
+                let description = m.kind != "candidates";
+                let result = sending.describe(m.target, m.reply, m.kind, m.payload);
+                let _ = sent.send(Note::Sent(m.peer, description, result.await));
+            }
+        });
+        let mut published = [None; 4];
+        for (slot, codec) in config.publish {
+            published[slot as usize] = Some(codec);
+        }
+        Self {
+            link,
+            call: config.call,
+            uid: config.uid,
+            connection: config.connection,
+            blocked: config.blocked,
+            published,
+            admission: Admission::default(),
+            keys: None,
+            early_keys: KeyInbox::default(),
+            generation: 0,
+            servers: Vec::new(),
+            connections: BTreeMap::new(),
+            next_id: 0,
+            held: VecDeque::new(),
+            tick_at: Instant::now() + TICK,
+            net_tx,
+            net,
+            note_tx,
+            notes,
+            key_tx,
+            key_results,
+            incoming,
+            outgoing,
+            tasks,
+            events,
+            played,
+            stats,
+            closed: None,
+        }
+    }
+
+    async fn run(
+        mut self,
+        mut commands: Commands<Command>,
+        mut frames: mpsc::Receiver<OrderedFrame>,
+    ) {
+        let (link, notes) = (Arc::clone(&self.link), self.note_tx.clone());
+        self.tasks.spawn(async move {
+            let boot = async {
+                let identity = link.identity().await?;
+                let generation = link.relay_generation().await.unwrap_or(0);
+                Ok(Boot {
+                    identity,
+                    generation,
+                    servers: link.ice_servers().await,
+                })
+            };
+            let _ = notes.send(Note::Boot(boot.await));
+        });
+        loop {
+            self.step(Clock::now()).await;
+            if let Some(end) = self.closed.take() {
+                self.connections.clear();
+                self.emit(CallEvent::Closed(end));
+                return;
+            }
+            let wake = tokio::time::Instant::from_std(self.wake_at(Instant::now()));
+            tokio::select! {
+                // Commands first: they decide about the frames.
+                biased;
+                command = commands.recv() => {
+                    let (order, command) = command.unwrap_or((u64::MAX, Command::Close));
+                    self.admission.command(order);
+                    self.command(command, Clock::now());
+                }
+                Some(note) = self.notes.recv() => self.note(note, Clock::now()).await,
+                Some((id, result)) = self.key_results.recv() => {
+                    if let Some(keys) = &mut self.keys {
+                        keys.sent(id, result, Clock::now());
+                    }
+                }
+                Some((order, slot, frame)) = frames.recv() => {
+                    if self.admission.admits(order, slot) {
+                        self.send_frame(slot, &frame);
+                    }
+                }
+                Some(message) = self.net.recv() => self.network(message, Instant::now()),
+                () = tokio::time::sleep_until(wake) => {}
+            }
+        }
+    }
+
+    fn emit(&self, event: CallEvent) {
+        let _ = self.events.send(event);
+    }
+
+    fn close(&mut self, end: CallEnd) {
+        self.closed.get_or_insert(end);
+    }
+
+    /// An error on one connection: a lost screen share is only that, anything
+    /// else ends the call.
+    fn fail(&mut self, id: u64, end: CallEnd) {
+        if self.connections.get(&id).is_some_and(|c| c.screen) {
+            tracing::warn!("a participant's screen connection ended: {end:?}");
+            self.connections.remove(&id);
+        } else {
+            self.close(end);
+        }
+    }
+
+    // --- participants -------------------------------------------------------
+
+    fn accepted(&self, uid: &str) -> bool {
+        let accepted = |uid: &str| {
+            let p = self.call.participant(uid);
+            p.is_some_and(|p| p.state == "accepted")
+        };
+        self.call.ended_at == 0
+            && !self.blocked.contains(uid)
+            && accepted(&self.uid)
+            && accepted(uid)
+    }
+
+    fn client_of(&self, uid: &str) -> String {
+        let p = self.call.participant(uid);
+        p.map(|p| p.client_id.clone()).unwrap_or_default()
+    }
+
+    fn roster(&self) -> Vec<RosterMember> {
+        let mut roster = call_roster(&self.call);
+        roster.retain(|m| !self.blocked.contains(&m.unique_id));
+        roster
+    }
+
+    fn call_changed(&mut self, call: CallSession, blocked: HashSet<String>, clock: Clock) {
+        if call.id != self.call.id || call.revision < self.call.revision {
+            return;
+        }
+        let before = self.roster();
+        self.call = call;
+        self.blocked = blocked;
+        let me = self.call.participant(&self.uid);
+        if self.call.ended_at != 0 || me.is_none_or(|p| p.state != "accepted") {
+            return self.close(CallEnd::Left);
+        }
+        let roster = self.roster();
+        if someone_joined(&before, &roster, &MediaScope::Call(self.call.id.clone())) {
+            self.admission.new_audience();
+        }
+        if let Some(keys) = &mut self.keys {
+            keys.set_roster(roster, clock);
+        }
+        let gone: Vec<u64> = self
+            .connections
+            .iter()
+            .filter(|(_, c)| !self.accepted(&c.uid) || self.client_of(&c.uid) != c.client)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            self.connections.remove(&id);
+        }
+        // The slowest path may be gone.
+        self.report_bitrate();
+    }
+
+    /// Connects to everybody who accepted. Of two accounts the lower one
+    /// offers; the other waits for that offer.
+    async fn connect(&mut self, now: Instant) -> Result<(), CallEnd> {
+        if self.keys.is_none() {
+            return Ok(());
+        }
+        let others: Vec<String> = self
+            .call
+            .participants
+            .iter()
+            .map(|p| p.unique_id.clone())
+            .filter(|uid| *uid != self.uid && self.accepted(uid))
+            .filter(|uid| self.main(uid).is_none())
+            .collect();
+        for uid in others {
+            let failed = |e: String| CallEnd::Signaling(e);
+            let id = self
+                .add_connection(&uid, false, now)
+                .await
+                .map_err(failed)?;
+            if self.uid < uid {
+                let c = self.connections.get_mut(&id).expect("just added");
+                add_sends(&mut c.peer, &self.published).map_err(failed)?;
+                c.sends_added = true;
+                c.peer.create_channel(CHANNEL_LABEL).map_err(failed)?;
+                self.offer(id, false).map_err(failed)?;
+            }
+        }
+        let held = std::mem::take(&mut self.held);
+        for (from, description) in held {
+            self.description(from, description, now).await;
+        }
+        Ok(())
+    }
+
+    fn main(&self, uid: &str) -> Option<u64> {
+        self.connection_of(uid, false)
+    }
+
+    fn connection_of(&self, uid: &str, screen: bool) -> Option<u64> {
+        let mut all = self.connections.iter();
+        all.find(|(_, c)| c.uid == uid && c.screen == screen)
+            .map(|(id, _)| *id)
+    }
+
+    async fn add_connection(
+        &mut self,
+        uid: &str,
+        screen: bool,
+        now: Instant,
+    ) -> Result<u64, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let config = PeerConfig {
+            id,
+            ice_servers: self.servers.clone(),
+            relay_only: true,
+        };
+        let peer = Peer::new(config, self.net_tx.clone()).await?;
+        self.connections.insert(
+            id,
+            Connection {
+                uid: uid.to_owned(),
+                client: self.client_of(uid),
+                screen,
+                peer,
+                offering: false,
+                sends_added: false,
+                trickle: Trickle::default(),
+                care: RelayCare::new(self.generation, now),
+                connect_by: (!screen).then_some(now + CONNECT_TIMEOUT),
+                state: LinkState::Connecting,
+                was_connected: false,
+            },
+        );
+        if !screen {
+            self.emit(CallEvent::State {
+                uid: uid.to_owned(),
+                state: LinkState::Connecting,
+            });
+        }
+        Ok(id)
+    }
+
+    // --- signalling ---------------------------------------------------------
+
+    fn send(&mut self, id: u64, kind: &'static str, payload: String) {
+        let Some(c) = self.connections.get(&id) else {
+            return;
+        };
+        let message = Outgoing {
+            peer: id,
+            target: c.uid.clone(),
+            reply: c.screen,
+            kind,
+            payload,
+        };
+        if self.outgoing.try_send(message).is_err() {
+            self.close(CallEnd::Signaling("too many call signals".to_owned()));
+        }
+    }
+
+    fn offer(&mut self, id: u64, restart: bool) -> Result<(), String> {
+        let Some(c) = self.connections.get_mut(&id) else {
+            return Ok(());
+        };
+        c.trickle = Trickle::default();
+        match c.peer.offer(restart) {
+            Ok(sdp) => {
+                c.offering = true;
+                self.send(id, "offer", sdp);
+                Ok(())
+            }
+            Err(e) => {
+                c.peer.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    async fn description(&mut self, from: String, d: PrivateCallDescription, now: Instant) {
+        if self.keys.is_none() || !self.accepted(&from) {
+            // It can overtake the call state that accepts its sender.
+            if self.held.len() < MAX_SIGNALS && !self.blocked.contains(&from) {
+                self.held.push_back((from, d));
+            }
+            return;
+        }
+        let screen = d.sub == CALL_SUB_SCREEN;
+        if !screen && !d.sub.is_empty() {
+            return; // an answer to a screen connection we never offer
+        }
+        if screen && d.kind == "offer" {
+            // The sharer started over.
+            if let Some(old) = self.connection_of(&from, true) {
+                self.connections.remove(&old);
+            }
+        }
+        let id = match self.connection_of(&from, screen) {
+            Some(id) => id,
+            None if d.kind == "offer" => match self.add_connection(&from, screen, now).await {
+                Ok(id) => id,
+                Err(e) => {
+                    tracing::warn!("a call connection failed: {e}");
+                    if !screen {
+                        self.close(CallEnd::Signaling(e));
+                    }
+                    return;
+                }
+            },
+            None => return,
+        };
+        if let Err(e) = self.apply(id, &from, &d) {
+            self.fail(id, CallEnd::Signaling(e));
+        }
+    }
+
+    fn apply(&mut self, id: u64, from: &str, d: &PrivateCallDescription) -> Result<(), String> {
+        let Some(c) = self.connections.get_mut(&id) else {
+            return Ok(());
+        };
+        match d.kind.as_str() {
+            "candidates" => {
+                let batch: Vec<RTCIceCandidateInit> =
+                    serde_json::from_str(&d.sdp).map_err(|_| "invalid call candidates")?;
+                c.trickle.remote_count += batch.len();
+                if batch.is_empty()
+                    || batch.len() > CANDIDATE_BATCH
+                    || c.trickle.remote_count > MAX_CANDIDATES
+                {
+                    return Err("invalid call candidates".to_owned());
+                }
+                c.trickle.remote.extend(batch);
+            }
+            "offer" => {
+                if c.offering {
+                    // Both offered: the lower account's offer stands.
+                    if self.uid.as_str() < from {
+                        return Ok(());
+                    }
+                    c.peer.rollback();
+                    c.offering = false;
+                }
+                let known = c.peer.remote_sdp().map(ice_identity);
+                let restarted = known.is_some_and(|known| known != ice_identity(&d.sdp));
+                c.trickle = Trickle::default();
+                c.peer.accept_offer(&d.sdp)?;
+                if !c.screen && !c.sends_added {
+                    add_sends(&mut c.peer, &self.published)?;
+                    c.sends_added = true;
+                }
+                c.bind(&d.sdp);
+                let answer = c.peer.answer(restarted)?;
+                self.send(id, "answer", answer);
+            }
+            "answer" if c.offering => {
+                c.offering = false;
+                c.peer.accept_answer(&d.sdp)?;
+                c.bind(&d.sdp);
+            }
+            _ => {}
+        }
+        if let Some(c) = self.connections.get_mut(&id)
+            && c.peer.remote_sdp().is_some()
+            && !c.offering
+        {
+            for candidate in c.trickle.remote.drain(..) {
+                if let Err(e) = c.peer.add_remote_candidate(candidate) {
+                    tracing::debug!("a call candidate was not used: {e}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send_candidates(&mut self, now: Instant) {
+        let mut batches = Vec::new();
+        for (id, c) in &mut self.connections {
+            let t = &mut c.trickle;
+            if !t.described || t.sending || t.local.is_empty() {
+                continue;
+            }
+            // Collect the ones that come close together.
+            if *t.send_at.get_or_insert(now + CANDIDATE_DELAY) > now {
+                continue;
+            }
+            t.send_at = None;
+            t.sending = true;
+            let n = t.local.len().min(CANDIDATE_BATCH);
+            let batch: Vec<RTCIceCandidateInit> = t.local.drain(..n).collect();
+            batches.push((*id, serde_json::to_string(&batch).unwrap_or_default()));
+        }
+        for (id, batch) in batches {
+            self.send(id, "candidates", batch);
+        }
+    }
+
+    // --- events -------------------------------------------------------------
+
+    fn command(&mut self, command: Command, clock: Clock) {
+        match command {
+            Command::Close => self.close(CallEnd::Left),
+            Command::Call(call, blocked) => self.call_changed(call, blocked, clock),
+            Command::Signal(signal) => {
+                if signal.call_id == self.call.id
+                    && !self.blocked.contains(&signal.from)
+                    && self.incoming.try_send(signal).is_err()
+                {
+                    self.close(CallEnd::Signaling("too many call signals".to_owned()));
+                }
+            }
+            Command::MediaKey(event) => {
+                let result = match &mut self.keys {
+                    Some(keys) => keys.receive(event, clock).map(|_| ()),
+                    None => {
+                        let scope = MediaScope::Call(self.call.id.clone());
+                        self.early_keys.receive(event, &scope, clock)
+                    }
+                };
+                if let Err(reason) = result {
+                    tracing::debug!("call key not used: {reason}");
+                }
+            }
+            Command::Publish(slot, codec) => {
+                if self.published[slot as usize].replace(codec).is_none() {
+                    self.admission.restart(slot);
+                }
+                self.published_changed(clock);
+            }
+            Command::Unpublish(slot) => {
+                if self.published[slot as usize].take().is_some() {
+                    self.published_changed(clock);
+                }
+            }
+            Command::RequestKeyframe(client, slot) => {
+                let of = self.connections.values_mut();
+                for c in of.filter(|c| c.client == client) {
+                    c.peer.request_keyframe(&client, slot, clock.mono);
+                }
+            }
+            Command::RelayChanged => {
+                for c in self.connections.values_mut() {
+                    c.care.wake(clock.mono);
+                }
+            }
+        }
+    }
+
+    /// Every section exists since the first offer, so a share starts and
+    /// stops without negotiating across the whole call.
+    fn published_changed(&mut self, clock: Clock) {
+        let published = self.published;
+        for c in self.connections.values_mut().filter(|c| c.sends_added) {
+            if let Err(e) = add_sends(&mut c.peer, &published) {
+                tracing::warn!("a call track did not start: {e}");
+            }
+        }
+        if let Some(keys) = &mut self.keys {
+            keys.publications_changed(clock);
+        }
+        let ids: Vec<u64> = self.connections.keys().copied().collect();
+        for id in ids {
+            self.send_state(id);
+        }
+        self.report_bitrate();
+    }
+
+    fn send_state(&mut self, id: u64) {
+        let state = MediaState {
+            camera: self.published[Slot::Cam as usize].is_some(),
+            screen: self.published[Slot::Screen as usize].is_some(),
+            e2ee: MEDIA_E2EE_VERSION.to_owned(),
+        };
+        if let Some(c) = self.connections.get_mut(&id)
+            && let Ok(text) = serde_json::to_string(&state)
+        {
+            c.peer.send_text(text);
+        }
+    }
+
+    async fn note(&mut self, note: Note, clock: Clock) {
+        let now = clock.mono;
+        match note {
+            Note::Boot(Err(reason)) => self.close(CallEnd::Media(reason)),
+            Note::Boot(Ok(boot)) => {
+                if !Peer::has_relay_server(&boot.servers) {
+                    return self.close(CallEnd::NoRelay);
+                }
+                self.generation = boot.generation;
+                self.servers = boot.servers;
+                let scope = MediaScope::Call(self.call.id.clone());
+                let keys =
+                    KeyEngine::start(boot.identity, scope, &self.connection, self.roster(), clock);
+                match keys {
+                    Ok(mut keys) => {
+                        for event in self.early_keys.drain(clock) {
+                            let _ = keys.receive(event, clock);
+                        }
+                        self.keys = Some(keys);
+                    }
+                    Err(e) => {
+                        tracing::warn!("call keys: {e}");
+                        self.close(CallEnd::Media(MediaReason::Unavailable));
+                    }
+                }
+            }
+            Note::Opened(from, Ok(description)) => self.description(from, description, now).await,
+            // Someone's forgery or a key change must not end the call.
+            Note::Opened(_, Err(e)) => tracing::warn!("a call signal was refused: {e}"),
+            Note::Sent(id, _, Err(e)) => {
+                if self.connections.contains_key(&id) {
+                    self.fail(id, CallEnd::Signaling(e));
+                }
+            }
+            Note::Sent(id, description, Ok(())) => {
+                if let Some(c) = self.connections.get_mut(&id) {
+                    if description {
+                        c.trickle.described = true;
+                    } else {
+                        c.trickle.sending = false;
+                    }
+                }
+            }
+            Note::Lease(id, lease) => self.lease(id, lease, now),
+        }
+    }
+
+    fn lease(&mut self, id: u64, lease: Result<(u64, Vec<IceServer>), String>, now: Instant) {
+        let Some(c) = self.connections.get_mut(&id) else {
+            return;
+        };
+        let (generation, servers) = match lease {
+            Ok(lease) => lease,
+            Err(e) => {
+                tracing::debug!("relay lease check failed: {e}");
+                c.care.fetch_failed(now);
+                return;
+            }
+        };
+        let connected = c.peer.state() == ConnectionState::Connected;
+        let selected = c.peer.selected_relay(now);
+        let (install, care) = c.care.fetched(generation, selected, connected, now);
+        if install {
+            c.peer.replace_relays(servers.clone());
+            if generation > self.generation {
+                self.generation = generation;
+                self.servers = servers;
+            }
+        }
+        self.relay_care(id, care);
+    }
+
+    fn relay_care(&mut self, id: u64, care: Care) {
+        let Some(c) = self.connections.get(&id) else {
+            return;
+        };
+        match care {
+            Care::Fetch => {
+                let (link, notes) = (Arc::clone(&self.link), self.note_tx.clone());
+                let known = c.care.generation();
+                self.tasks.spawn(async move {
+                    let lease = fetch_lease(&*link, known).await;
+                    let _ = notes.send(Note::Lease(id, lease));
+                });
+            }
+            // Only the sharer restarts a screen connection.
+            Care::Restart if !c.offering && !c.screen && c.peer.remote_sdp().is_some() => {
+                if let Err(e) = self.offer(id, true) {
+                    tracing::warn!("moving a call to the new relay failed: {e}");
+                }
+            }
+            Care::Restart | Care::Nothing | Care::Failed => {}
+        }
+    }
+
+    fn send_frame(&mut self, slot: Slot, frame: &EncodedFrame) {
+        if self.published[slot as usize].is_none() {
+            return;
+        }
+        let Some(keys) = &mut self.keys else { return };
+        let now = Instant::now();
+        for c in self.connections.values_mut().filter(|c| !c.screen) {
+            if let Err(reason) = c.peer.send_frame(slot, frame, keys.crypto(), now) {
+                c.peer.count_unsent(reason);
+            }
+        }
+    }
+
+    fn network(&mut self, first: NetMsg, now: Instant) {
+        let mut next = Some(first);
+        for _ in 0..64 {
+            let Some(message) = next.take() else { return };
+            let id = message.peer;
+            let mut out = Vec::new();
+            if let Some(c) = self.connections.get_mut(&id) {
+                c.peer.receive(message, now, &mut out);
+            }
+            self.peer_events(id, out);
+            next = self.net.try_recv().ok();
+        }
+        if let Some(message) = next
+            && let Some(c) = self.connections.get_mut(&message.peer)
+        {
+            let (id, mut out) = (message.peer, Vec::new());
+            c.peer.receive(message, now, &mut out);
+            self.peer_events(id, out);
+        }
+    }
+
+    fn peer_events(&mut self, id: u64, events: Vec<PeerEvent>) {
+        for event in events {
+            let Some(c) = self.connections.get_mut(&id) else {
+                return;
+            };
+            match event {
+                PeerEvent::State(state) => self.transport_changed(id, state),
+                PeerEvent::Candidate(candidate) => {
+                    c.trickle.local_count += 1;
+                    if c.trickle.local_count <= MAX_CANDIDATES {
+                        c.trickle.local.push_back(candidate);
+                    }
+                }
+                PeerEvent::Frame(frame) => {
+                    let _ = self.played.try_send(frame);
+                }
+                PeerEvent::KeyframeNeeded(slot) => self.emit(CallEvent::KeyframeNeeded(slot)),
+                PeerEvent::TargetBitrate => self.report_bitrate(),
+                PeerEvent::ChannelOpen => self.send_state(id),
+                PeerEvent::ChannelText(text) => {
+                    // A malformed message says nothing about encryption.
+                    let Ok(state) = serde_json::from_str::<MediaState>(&text) else {
+                        continue;
+                    };
+                    let uid = c.uid.clone();
+                    if state.e2ee != MEDIA_E2EE_VERSION {
+                        return self.close(CallEnd::PeerOutdated(uid));
+                    }
+                    self.emit(CallEvent::PeerMedia {
+                        uid,
+                        camera: state.camera,
+                        screen: state.screen,
+                    });
+                }
+            }
+        }
+    }
+
+    fn transport_changed(&mut self, id: u64, state: ConnectionState) {
+        let Some(c) = self.connections.get_mut(&id) else {
+            return;
+        };
+        let link = match state {
+            ConnectionState::Connected => {
+                c.connect_by = None;
+                c.was_connected = true;
+                LinkState::Connected
+            }
+            ConnectionState::Failed => {
+                let uid = c.uid.clone();
+                return self.fail(id, CallEnd::ConnectFailed(uid));
+            }
+            _ if c.was_connected => LinkState::Reconnecting,
+            _ => LinkState::Connecting,
+        };
+        let changed = std::mem::replace(&mut c.state, link) != link;
+        if changed && !c.screen {
+            let uid = c.uid.clone();
+            self.emit(CallEvent::State { uid, state: link });
+            self.report_bitrate();
+        }
+    }
+
+    /// One encoder serves everybody, so the slowest path decides.
+    fn report_bitrate(&self) {
+        let connected = |c: &&Connection| !c.screen && c.state == LinkState::Connected;
+        let all = self.connections.values().filter(connected);
+        let Some(total) = all.map(|c| c.peer.target_bitrate()).min() else {
+            return;
+        };
+        let published = |slot| self.published[slot as usize].is_some();
+        for (slot, bits_per_second) in video_targets(total, 0, published) {
+            self.emit(CallEvent::TargetBitrate {
+                slot,
+                bits_per_second,
+            });
+        }
+    }
+
+    // --- time ---------------------------------------------------------------
+
+    async fn step(&mut self, clock: Clock) {
+        let now = clock.mono;
+        if let Some(keys) = &mut self.keys {
+            if keys.poll_timeout() <= now {
+                keys.handle_timeout(clock);
+            }
+            deliver_keys(keys, &self.link, &mut self.tasks, &self.key_tx);
+            if let Some(status) = keys.poll_status(now) {
+                let _ = self.events.send(CallEvent::Keys(status));
+            }
+        }
+        if let Err(end) = self.connect(now).await {
+            return self.close(end);
+        }
+        let ids: Vec<u64> = self.connections.keys().copied().collect();
+        for &id in &ids {
+            let mut out = Vec::new();
+            if let (Some(c), Some(keys)) = (self.connections.get_mut(&id), &mut self.keys) {
+                c.peer.poll(now, keys.crypto(), &mut out);
+            }
+            self.peer_events(id, out);
+            let Some(c) = self.connections.get_mut(&id) else {
+                continue;
+            };
+            if c.connect_by.is_some_and(|at| at <= now) {
+                let uid = c.uid.clone();
+                return self.close(CallEnd::ConnectFailed(uid));
+            }
+            let care = c.care.poll(c.peer.relay_ready(), now);
+            self.relay_care(id, care);
+        }
+        self.send_candidates(now);
+        for c in self.connections.values_mut() {
+            c.peer.flush();
+        }
+        if self.tick_at <= now {
+            self.tick_at = now + TICK;
+            while self.tasks.try_join_next().is_some() {}
+            if !self.link.current() {
+                return self.close(CallEnd::Media(MediaReason::Closed));
+            }
+            let main = self.connections.values_mut().filter(|c| !c.screen);
+            let stats = main.map(|c| (c.uid.clone(), c.peer.stats(now))).collect();
+            self.stats.send_replace(stats);
+        }
+    }
+
+    fn wake_at(&mut self, now: Instant) -> Instant {
+        let mut at = self.tick_at;
+        if let Some(keys) = &self.keys {
+            at = at.min(keys.poll_timeout());
+        }
+        for c in self.connections.values_mut() {
+            let more = [
+                Some(c.peer.poll_timeout(now)),
+                c.care.at(),
+                c.connect_by,
+                c.trickle.send_at,
+            ];
+            at = more.into_iter().flatten().fold(at, Instant::min);
+        }
+        at
+    }
+}
+
+impl Connection {
+    /// The sections of a call have a fixed order: microphone and screen audio,
+    /// camera and screen. A screen connection has at most one of each kind.
+    fn bind(&mut self, sdp: &str) {
+        let (mut audio, mut video) = if self.screen {
+            (AUDIO_SLOTS[1..].iter(), VIDEO_SLOTS[1..].iter())
+        } else {
+            (AUDIO_SLOTS.iter(), VIDEO_SLOTS.iter())
+        };
+        let mut bindings = HashMap::new();
+        for section in sections(sdp) {
+            let slot = match section.kind.as_str() {
+                "audio" => audio.next(),
+                "video" => video.next(),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                bindings.insert(section.mid, (self.client.clone(), *slot));
+            }
+        }
+        self.peer.bind(bindings);
+    }
+}
+
+/// Gives every slot a sending section, in the order both sides count, and
+/// sends on the published ones.
+fn add_sends(peer: &mut Peer, published: &[Option<Codec>; 4]) -> Result<(), String> {
+    for slot in [Slot::Mic, Slot::Cam, Slot::Screen, Slot::ScreenAudio] {
+        let fallback = if slot.is_video() {
+            Codec::Vp8
+        } else {
+            Codec::Opus
+        };
+        peer.add_send(slot, published[slot as usize].unwrap_or(fallback))?;
+        if published[slot as usize].is_none() {
+            peer.stop_send(slot);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+/// Partners that only other apps are: the raw transport plays them.
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use noxa_client::e2ee::MediaKeyRequest;
+    use noxa_netproto::CallParticipant;
+
+    use super::common::{Turn, delivered, until, vp8};
+    use super::*;
+    use crate::keys::Clock;
+
+    struct Link {
+        servers: Vec<IceServer>,
+        /// What the session under test ("b") sent.
+        said: Mutex<Vec<(bool, String, String)>>,
+        keys: Mutex<Vec<MediaKeyEvent>>,
+    }
+
+    fn who(name: &str) -> Identity {
+        Identity {
+            client_id: format!("client-{name}"),
+            principal: name.to_owned(),
+            device: format!("device-{name}"),
+        }
+    }
+
+    impl MediaLink for Link {
+        async fn identity(&self) -> Result<Identity, MediaReason> {
+            Ok(who("b"))
+        }
+        fn current(&self) -> bool {
+            true
+        }
+        async fn ice_servers(&self) -> Vec<IceServer> {
+            self.servers.clone()
+        }
+        async fn relay_generation(&self) -> Result<u64, String> {
+            Ok(1)
+        }
+        async fn send_key(&self, request: MediaKeyRequest) -> Result<(), String> {
+            let event = delivered(&request, "b", "device-b");
+            self.keys.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
+
+    impl CallLink for Link {
+        async fn describe(
+            &self,
+            _: String,
+            reply: bool,
+            kind: &'static str,
+            payload: String,
+        ) -> Result<(), String> {
+            let mut said = self.said.lock().unwrap();
+            said.push((reply, kind.to_owned(), payload));
+            Ok(())
+        }
+        async fn open(&self, signal: CallSignal) -> Result<PrivateCallDescription, String> {
+            serde_json::from_str(&signal.body).map_err(|e| e.to_string())
+        }
+    }
+
+    fn call(id: &str) -> CallSession {
+        let participant = |name: &str| CallParticipant {
+            unique_id: name.to_owned(),
+            client_id: who(name).client_id,
+            state: "accepted".to_owned(),
+            device_id: who(name).device,
+            ..CallParticipant::default()
+        };
+        CallSession {
+            id: id.to_owned(),
+            revision: 1,
+            participants: vec![participant("a"), participant("b")],
+            ..CallSession::default()
+        }
+    }
+
+    struct Partner {
+        _turn: Turn,
+        link: Arc<Link>,
+        handle: CallHandle,
+        outputs: CallOutputs,
+        id: String,
+        sub: &'static str,
+        peer: Peer,
+        net: mpsc::Receiver<NetMsg>,
+        keys: KeyEngine,
+        answered: usize,
+        events: Vec<PeerEvent>,
+    }
+
+    impl Partner {
+        /// "a", the lower account, offering to the session of "b".
+        async fn new(id: &str, sub: &'static str) -> Self {
+            let turn = Turn::start(Vec::new()).await;
+            let link = Arc::new(Link {
+                servers: turn.servers("b", false),
+                said: Mutex::default(),
+                keys: Mutex::default(),
+            });
+            let config = CallConfig {
+                call: call(id),
+                uid: "b".to_owned(),
+                connection: format!("{id}-b"),
+                blocked: HashSet::new(),
+                publish: Vec::new(),
+            };
+            let (handle, outputs) = start(Arc::clone(&link), config);
+            let (tx, net) = mpsc::channel(256);
+            let config = PeerConfig {
+                id: 1,
+                ice_servers: turn.servers("a", false),
+                relay_only: true,
+            };
+            let keys = KeyEngine::start(
+                who("a"),
+                MediaScope::Call(id.to_owned()),
+                &format!("{id}-a"),
+                call_roster(&call(id)),
+                Clock::now(),
+            );
+            Self {
+                _turn: turn,
+                link,
+                handle,
+                outputs,
+                id: id.to_owned(),
+                sub,
+                peer: Peer::new(config, tx).await.unwrap(),
+                net,
+                keys: keys.unwrap(),
+                answered: 0,
+                events: Vec::new(),
+            }
+        }
+
+        fn say(&self, kind: &str, payload: String) {
+            let description = PrivateCallDescription {
+                call_id: self.id.clone(),
+                from: "a".to_owned(),
+                to: "b".to_owned(),
+                kind: kind.to_owned(),
+                sdp: payload,
+                sub: self.sub.to_owned(),
+                features: Vec::new(),
+            };
+            self.handle.signal(CallSignal {
+                call_id: self.id.clone(),
+                from: "a".to_owned(),
+                to: "b".to_owned(),
+                body: serde_json::to_string(&description).unwrap(),
+            });
+        }
+
+        async fn turn_once(&mut self) {
+            let clock = Clock::now();
+            self.keys.handle_timeout(clock);
+            while let Some(send) = self.keys.poll_send() {
+                let event = delivered(&send.request, "a", "device-a");
+                self.handle.media_key(event);
+                self.keys.sent(send.id, Ok(()), clock);
+            }
+            for event in std::mem::take(&mut *self.link.keys.lock().unwrap()) {
+                let _ = self.keys.receive(event, clock);
+            }
+            let said = self.link.said.lock().unwrap().clone();
+            for (reply, kind, payload) in said.into_iter().skip(self.answered) {
+                self.answered += 1;
+                assert_eq!(reply, !self.sub.is_empty());
+                if kind == "answer" {
+                    self.peer.accept_answer(&payload).unwrap();
+                } else {
+                    let batch: Vec<RTCIceCandidateInit> = serde_json::from_str(&payload).unwrap();
+                    for candidate in batch {
+                        self.peer.add_remote_candidate(candidate).unwrap();
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            while let Ok(message) = self.net.try_recv() {
+                self.peer.receive(message, clock.mono, &mut out);
+            }
+            self.peer.poll(clock.mono, self.keys.crypto(), &mut out);
+            for event in out {
+                if let PeerEvent::Candidate(candidate) = &event {
+                    self.say("candidates", serde_json::to_string(&[candidate]).unwrap());
+                }
+                self.events.push(event);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_without_call_encryption_ends_the_call() {
+        let mut a = Partner::new("outdated", "").await;
+        add_sends(&mut a.peer, &[None; 4]).unwrap();
+        a.peer.create_channel(CHANNEL_LABEL).unwrap();
+        let offer = a.peer.offer(false).unwrap();
+        a.say("offer", offer);
+        let end = Instant::now() + Duration::from_secs(25);
+        loop {
+            assert!(Instant::now() < end, "timed out");
+            a.turn_once().await;
+            if a.events.iter().any(|e| matches!(e, PeerEvent::ChannelOpen)) {
+                a.peer
+                    .send_text(r#"{"camera":false,"screen":false}"#.to_owned());
+                a.events.clear();
+            }
+            if let Ok(CallEvent::Closed(why)) = a.outputs.events.try_recv() {
+                assert_eq!(why, CallEnd::PeerOutdated("a".to_owned()));
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_screen_share_arrives_on_its_own_connection() {
+        let mut a = Partner::new("screen", CALL_SUB_SCREEN).await;
+        a.peer.add_send(Slot::Screen, Codec::Vp8).unwrap();
+        a.peer.add_send(Slot::ScreenAudio, Codec::Opus).unwrap();
+        let offer = a.peer.offer(false).unwrap();
+        a.say("offer", offer);
+        let end = Instant::now() + Duration::from_secs(25);
+        let mut seen = HashSet::new();
+        for n in 0..u32::MAX {
+            assert!(Instant::now() < end, "timed out");
+            a.turn_once().await;
+            for (slot, codec, data, rate) in [
+                (Slot::Screen, Codec::Vp8, vp8(true, 7, 3_000), 90),
+                (Slot::ScreenAudio, Codec::Opus, vec![0xf8, 1, 2, 3], 48),
+            ] {
+                let frame = EncodedFrame {
+                    codec,
+                    rtp_timestamp: n * 10 * rate,
+                    data: data.into(),
+                    keyframe: true,
+                    audio_level: None,
+                };
+                let now = Instant::now();
+                let _ = a.peer.send_frame(slot, &frame, a.keys.crypto(), now);
+            }
+            while let Ok(frame) = a.outputs.frames.try_recv() {
+                assert_eq!(frame.client, "client-a");
+                let want = if frame.slot == Slot::Screen {
+                    vp8(true, 7, 3_000)
+                } else {
+                    vec![0xf8, 1, 2, 3]
+                };
+                assert_eq!(frame.data, want);
+                seen.insert(frame.slot as usize);
+            }
+            if seen.len() == 2 {
+                break;
+            }
+        }
+        assert!(seen.contains(&(Slot::Screen as usize)));
+        // Its end is not the end of the call.
+        let Partner {
+            peer, mut outputs, ..
+        } = a;
+        drop(peer);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        while let Ok(event) = outputs.events.try_recv() {
+            assert!(!matches!(event, CallEvent::Closed(_)), "{event:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_relay_there_is_no_call() {
+        let link = Arc::new(Link {
+            servers: Vec::new(),
+            said: Mutex::default(),
+            keys: Mutex::default(),
+        });
+        let config = CallConfig {
+            call: call("bare"),
+            uid: "b".to_owned(),
+            connection: "bare".to_owned(),
+            blocked: HashSet::new(),
+            publish: Vec::new(),
+        };
+        let (_handle, mut outputs) = start(link, config);
+        let mut end = None;
+        until("the end", 5, || {
+            if let Ok(CallEvent::Closed(why)) = outputs.events.try_recv() {
+                end = Some(why);
+            }
+            end.is_some()
+        })
+        .await;
+        assert_eq!(end, Some(CallEnd::NoRelay));
+    }
+
+    #[tokio::test]
+    async fn the_bitrate_rises_when_the_slowest_participant_leaves() {
+        let participant = |name: &str| CallParticipant {
+            unique_id: name.to_owned(),
+            client_id: who(name).client_id,
+            state: "accepted".to_owned(),
+            device_id: who(name).device,
+            ..CallParticipant::default()
+        };
+        let mut all = call("rate");
+        all.participants.push(participant("c"));
+        let turn = Turn::start(Vec::new()).await;
+        let link = Arc::new(Link {
+            servers: Vec::new(),
+            said: Mutex::default(),
+            keys: Mutex::default(),
+        });
+        let config = CallConfig {
+            call: all.clone(),
+            uid: "b".to_owned(),
+            connection: "rate".to_owned(),
+            blocked: HashSet::new(),
+            publish: vec![(Slot::Cam, Codec::Vp8)],
+        };
+        let (events, mut out) = mpsc::unbounded_channel();
+        let (played, _frames) = mpsc::channel(1);
+        let (stats, _) = watch::channel(BTreeMap::new());
+        let mut session = Call::new(link, config, events, played, stats);
+        session.servers = turn.servers("b", false);
+        for (uid, target) in [("a", 300_000), ("c", 3_000_000)] {
+            let now = Instant::now();
+            let id = session.add_connection(uid, false, now).await.unwrap();
+            let c = session.connections.get_mut(&id).unwrap();
+            c.state = LinkState::Connected;
+            c.peer.set_target_bitrate(target);
+        }
+        let mut reported = || {
+            let events = std::iter::from_fn(|| out.try_recv().ok());
+            let targets = events.filter_map(|event| match event {
+                CallEvent::TargetBitrate {
+                    bits_per_second, ..
+                } => Some(bits_per_second),
+                _ => None,
+            });
+            targets.last()
+        };
+        session.report_bitrate();
+        let slow = reported().unwrap();
+        all.participants[0].state = "left".to_owned();
+        all.revision = 2;
+        session.call_changed(all, HashSet::new(), Clock::now());
+        let fast = reported().expect("a new target");
+        assert!(fast > slow * 5, "{slow} {fast}");
+    }
+}

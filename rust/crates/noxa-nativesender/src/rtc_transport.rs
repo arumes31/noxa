@@ -249,7 +249,9 @@ fn generate_ephemeral_certificate() -> Result<RTCCertificate, Error> {
     .map_err(|e| Error::Transport(format!("generating DTLS certificate: {e}")))
 }
 
-fn convert_twcc(fb: &RtcTransportLayerCc) -> noxa_cc::TransportLayerCc {
+/// RTCP transport-wide feedback in the form the bandwidth estimator takes.
+#[must_use]
+pub fn convert_twcc(fb: &RtcTransportLayerCc) -> noxa_cc::TransportLayerCc {
     let packet_chunks = fb
         .packet_chunks
         .iter()
@@ -281,7 +283,9 @@ fn convert_twcc(fb: &RtcTransportLayerCc) -> noxa_cc::TransportLayerCc {
     }
 }
 
-fn to_cc_header(h: &rtc::rtp::header::Header) -> noxa_cc::Header {
+/// RTP header in the form the bandwidth estimator takes.
+#[must_use]
+pub fn to_cc_header(h: &rtc::rtp::header::Header) -> noxa_cc::Header {
     noxa_cc::Header {
         sequence_number: h.sequence_number,
         ssrc: h.ssrc,

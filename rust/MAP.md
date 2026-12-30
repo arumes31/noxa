@@ -584,6 +584,11 @@ feature `deterministic-for-parity` outside a dev-dependency.
   Signaling wire structs (`TrackSlot`, `WebRtcOffer`, `WebRtcAnswer`,
   `IceCandidate`, `PEER_NATIVE`) live in this crate until unified with
   `noxa-netproto`.
+- `noxa-client-media`: the media session of the native client, encoded frames
+  in and out. `voice` is one channel through the SFU, `call` one private call
+  over TURN relays, `keys` ports `shared/media-keys.js`, `link` binds both to
+  `ConnManager` and the tab's ratchet. It gathers TURN candidates itself
+  (`turn`), so relay-only works here.
 - `noxa-nativesender-sendertest`: ports `decrypt` (H.264 LiveKit AES-128-GCM
   with RBSP unescaping), `decrypt_opus`, RFC 6184 `H264Depacketizer`, the
   in-process `Receiver` (`Signaling` + `PeerTransport`), and the live `rtc`

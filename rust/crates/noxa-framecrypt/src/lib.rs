@@ -8,6 +8,7 @@
 //! encrypted tail. Port of `internal/framecrypt`; the error texts match Go.
 
 mod annexb;
+mod decrypt;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -18,11 +19,20 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 
 pub use annexb::{canonical_h264, split_annex_b};
+pub use decrypt::{Decryptor, DropReason, MAX_RECEIVE_EPOCH_AGE, OVERHEAD, ReplayWindow};
 
 const IV_LENGTH: usize = 12;
 const KEYRING: u8 = 16;
 const MAX_EPOCHS: usize = 4;
 const RATCHET_SALT: &[u8] = b"LKFrameEncryptionKey";
+
+/// The codecs admitted in encrypted channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Codec {
+    Opus,
+    Vp8,
+    H264,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -35,6 +45,7 @@ pub enum Error {
     UnknownEpoch,
     OlderEpoch,
     EmptyOpus,
+    EmptyVp8,
     LeadingData,
     NoSliceNal,
     NotAnnexB,
@@ -59,6 +70,7 @@ impl fmt::Display for Error {
             Self::UnknownEpoch => "unknown media epoch",
             Self::OlderEpoch => "media epoch is older than the active one",
             Self::EmptyOpus => "empty Opus packet",
+            Self::EmptyVp8 => "empty VP8 frame",
             Self::LeadingData => "byte stream contains leading data",
             Self::NoSliceNal => "no H.264 slice NAL",
             Self::NotAnnexB => "not an Annex-B access unit",
@@ -155,11 +167,7 @@ impl Encryptor {
         {
             return Err(Error::NewerEpochHoldsSlot);
         }
-        let mut key = [0; 16];
-        Hkdf::<Sha256>::new(Some(RATCHET_SALT), material)
-            .expand(&[0; 128], &mut key)
-            .expect("16 bytes are within the HKDF limit");
-        let aead = Aes128Gcm::new(&key.into());
+        let aead = derive(material);
         let same_slot: Vec<u64> = self
             .epochs
             .iter()
@@ -262,6 +270,39 @@ impl Encryptor {
         Ok(out)
     }
 
+    /// Encrypts one VP8 frame: the frame tag and, on a keyframe, start code
+    /// and size stay clear for the server. It fails closed with
+    /// [`Error::NoKey`] when no epoch is active.
+    pub fn encrypt_vp8(
+        &mut self,
+        frame: &[u8],
+        ssrc: u32,
+        rtp_timestamp: u32,
+    ) -> Result<Vec<u8>, Error> {
+        if frame.is_empty() {
+            return Err(Error::EmptyVp8);
+        }
+        let (clear, payload) = frame.split_at(vp8_clear_bytes(frame));
+        let mut out = clear.to_vec();
+        out.extend(self.seal(clear, payload, ssrc, rtp_timestamp)?);
+        Ok(out)
+    }
+
+    /// Encrypts one encoded frame of `codec`.
+    pub fn encrypt(
+        &mut self,
+        codec: Codec,
+        frame: &[u8],
+        ssrc: u32,
+        rtp_timestamp: u32,
+    ) -> Result<Vec<u8>, Error> {
+        match codec {
+            Codec::Opus => self.encrypt_opus(frame, ssrc, rtp_timestamp),
+            Codec::Vp8 => self.encrypt_vp8(frame, ssrc, rtp_timestamp),
+            Codec::H264 => self.encrypt_h264(frame, ssrc, rtp_timestamp),
+        }
+    }
+
     /// Returns AES-GCM(payload, AAD header) | IV | 12 | key index, with the
     /// IV = SSRC | RTP timestamp | timestamp - per-SSRC send count.
     fn seal(
@@ -302,6 +343,21 @@ impl Encryptor {
         sealed.extend([IV_LENGTH as u8, entry.kid]);
         Ok(sealed)
     }
+}
+
+/// LiveKit's key derivation: 32 bytes of material to the AES-128-GCM key.
+fn derive(material: &[u8]) -> Aes128Gcm {
+    let mut key = [0; 16];
+    Hkdf::<Sha256>::new(Some(RATCHET_SALT), material)
+        .expand(&[0; 128], &mut key)
+        .expect("16 bytes are within the HKDF limit");
+    Aes128Gcm::new(&key.into())
+}
+
+/// The first bit of a VP8 frame is 0 on a keyframe.
+fn vp8_clear_bytes(frame: &[u8]) -> usize {
+    let clear = if frame[0] & 1 == 0 { 10 } else { 3 };
+    clear.min(frame.len())
 }
 
 /// LiveKit's processNALUsForEncryption for H.264: the offset of the first
