@@ -19,7 +19,7 @@ use crate::model::{
 use crate::theme::{Theme, ThemeId, rgb};
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, button_enabled, named_region, paint_icon,
-    paint_noxa_logo_mark, toggle_switch,
+    paint_noxa_logo_image, toggle_switch,
 };
 
 const LOGIN_TEXT: Color32 = rgb(0xeaf6fa);
@@ -121,27 +121,24 @@ pub fn render(
                 });
 
                 // Exact `.login-shell`: width 26.286rem (368px outer -> 308px inner with 30px padding),
-                // ZERO drop shadow (`login.css`), vertically centered with `margin: auto 0`.
-                let estimated_card_h =
-                    if state.login.tofu_prompt.is_some() || state.login.rules_prompt.is_some() {
-                        410.0
-                    } else {
-                        let base = 470.0;
-                        let opts = if state.login.options_expanded {
-                            300.0
-                        } else {
-                            0.0
-                        };
-                        let recents_n = state
-                            .login
-                            .bookmarks
-                            .len()
-                            .saturating_add(state.login.recents.len())
-                            .clamp(1, 4) as f32;
-                        base + opts + 52.0 + recents_n * 45.0
-                    };
+                // ZERO drop shadow (`login.css`), vertically centered using last frame's measured height
+                // keyed per card mode so switching from TOFU/Rules to Connect never inherits a stale height,
+                // with identity/version footnote anchored cleanly to the bottom of the viewport.
+                let (card_mode, default_card_h): (u8, f32) = if state.login.tofu_prompt.is_some() {
+                    (1, 340.0)
+                } else if state.login.rules_prompt.is_some() {
+                    (2, 440.0)
+                } else {
+                    (0, 560.0)
+                };
+                let card_h_id = Id::unique(("login-card-measured-h", card_mode));
+                let measured_card_h = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<f32>(card_h_id))
+                    .unwrap_or(default_card_h);
+                let header_and_footer_h = 104.0;
                 let top_pad =
-                    ((viewport.height() - estimated_card_h - 104.0) * 0.44).clamp(12.0, 110.0);
+                    ((viewport.height() - measured_card_h - header_and_footer_h) * 0.48).max(12.0);
                 ui.add_space(top_pad);
 
                 ui.vertical_centered(|ui| {
@@ -155,7 +152,7 @@ pub fn render(
                         c.login_border
                     };
 
-                    egui::Frame::NONE
+                    let card_resp = egui::Frame::NONE
                         .fill(c.login_card)
                         .stroke(Stroke::new(1.0, card_border))
                         .corner_radius(CornerRadius::same(14))
@@ -175,11 +172,17 @@ pub fn render(
 
                             render_connect_form(ui, theme, state, actions, card_inner_w);
                         });
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(card_h_id, card_resp.response.rect.height());
+                    });
 
-                    // Centered identity & version footnote (`login.css` `.identity-footnote`)
-                    ui.add_space(18.0);
+                    // Anchor centered identity & version footnote to bottom of viewport (`login.css`)
+                    // using content-space coordinates so scrolling never expands the spacer.
+                    let used_h = (ui.cursor().top() - ui.min_rect().top()).max(0.0);
+                    let remaining_to_bottom = (viewport.height() - used_h - 34.0).max(20.0);
+                    ui.add_space(remaining_to_bottom);
                     render_identity_footer(ui, theme, state);
-                    ui.add_space(18.0);
+                    ui.add_space(10.0);
                 });
             });
     });
@@ -223,7 +226,7 @@ fn render_connect_form(
                 pos2(brand_rect.left(), brand_rect.center().y - logo_size * 0.5),
                 Vec2::splat(logo_size),
             );
-            paint_noxa_logo_mark(ui.painter(), logo_rect, c.login_accent);
+            paint_noxa_logo_image(ui, logo_rect, c.login_accent);
             let text_pos = pos2(
                 logo_rect.right() + gap,
                 brand_rect.center().y - wordmark_galley.size().y * 0.52,
@@ -273,6 +276,10 @@ fn render_connect_form(
             }
             state.login.password.zeroize();
             state.login.server_password.zeroize();
+            actions.push(UiAction::RefreshSavedPasswordHint {
+                addr: state.login.addr.trim().to_owned(),
+                nickname: state.login.nickname.trim().to_owned(),
+            });
         }
         if addr_invalid && let Some(err) = &state.login.error {
             ui.add_space(4.0);
@@ -314,6 +321,10 @@ fn render_connect_form(
             }
             state.login.password.zeroize();
             state.login.server_password.zeroize();
+            actions.push(UiAction::RefreshSavedPasswordHint {
+                addr: state.login.addr.trim().to_owned(),
+                nickname: state.login.nickname.trim().to_owned(),
+            });
         }
         if nick_invalid && let Some(err) = &state.login.error {
             ui.add_space(4.0);
@@ -323,7 +334,7 @@ fn render_connect_form(
                     .color(err_color),
             );
         }
-        ui.add_space(16.0);
+        ui.add_space(18.0);
 
         // Auto-expand optional details ONCE when a passkey prompt or password field error arrives
         // (never re-locking the accordion open on every frame if the user collapses it).
@@ -373,13 +384,13 @@ fn render_connect_form(
                 "Display name override",
                 card_w,
             );
-            ui.add_space(5.0);
+            ui.add_space(7.0);
             ui.label(
                 egui::RichText::new("Visible to everyone. Your account login stays unchanged.")
                     .size(hint_size)
                     .color(muted_color),
             );
-            ui.add_space(16.0);
+            ui.add_space(18.0);
 
             // Account password (optional)
             ui.label(
@@ -487,19 +498,6 @@ fn render_connect_form(
                         .color(label_color),
                 );
             });
-            ui.add_space(12.0);
-
-            if button_enabled(
-                ui,
-                theme,
-                "Sign in with Passkey",
-                ButtonVariant::Secondary,
-                !state.login.connecting,
-            )
-            .clicked()
-            {
-                actions.push(UiAction::TriggerPasskeyAuth);
-            }
         }
 
         if let Some(prompt) = &state.login.passkey_prompt {
@@ -518,7 +516,7 @@ fn render_connect_form(
                 });
         }
 
-        ui.add_space(20.0);
+        ui.add_space(23.0);
 
         let can_connect = !state.login.connecting && !state.login.addr.trim().is_empty();
         let connect_label = if state.login.connecting {
@@ -910,7 +908,7 @@ fn render_recent_servers_section(
                             toggle_bookmark = Some((row.addr.clone(), row.nickname.clone()));
                         }
 
-                        ui.add_space(4.0);
+                        ui.add_space(8.0);
 
                         // Clickable single-line truncated "<nick> @ <addr>" label
                         let edit_w = 50.0;
@@ -964,7 +962,7 @@ fn render_recent_servers_section(
 
                         // Right-aligned bordered "Edit" pill button (visible text -> NO hover tooltip)
                         let (edit_rect, edit_resp) =
-                            ui.allocate_exact_size(vec2(edit_w, 36.0), Sense::click());
+                            ui.allocate_exact_size(vec2(edit_w, 40.0), Sense::click());
                         let edit_a11y = format!("Edit {}", row.display_label);
                         edit_resp
                             .widget_info(|| WidgetInfo::labeled(Role::Button, true, &edit_a11y));

@@ -75,6 +75,11 @@ pub enum Icon {
     Whisper,
     Keyboard,
     Crown,
+    Send,
+    File,
+    Transfer,
+    Edit,
+    Trash,
     NoxaLogo,
 }
 
@@ -136,6 +141,11 @@ impl Icon {
         Self::Whisper,
         Self::Keyboard,
         Self::Crown,
+        Self::Send,
+        Self::File,
+        Self::Transfer,
+        Self::Edit,
+        Self::Trash,
         Self::NoxaLogo,
     ];
 }
@@ -739,9 +749,95 @@ pub fn paint_icon(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
                 stroke,
             ));
         }
+        Icon::Send => {
+            p.add(Shape::closed_line(
+                vec![
+                    pt(0.14, 0.20),
+                    pt(0.88, 0.50),
+                    pt(0.14, 0.80),
+                    pt(0.28, 0.50),
+                ],
+                stroke,
+            ));
+            p.line_segment([pt(0.28, 0.50), pt(0.56, 0.50)], stroke);
+        }
+        Icon::File => {
+            p.add(Shape::closed_line(
+                vec![
+                    pt(0.24, 0.14),
+                    pt(0.58, 0.14),
+                    pt(0.78, 0.34),
+                    pt(0.78, 0.86),
+                    pt(0.24, 0.86),
+                ],
+                stroke,
+            ));
+            p.line_segment([pt(0.58, 0.14), pt(0.58, 0.34)], stroke);
+            p.line_segment([pt(0.58, 0.34), pt(0.78, 0.34)], stroke);
+        }
+        Icon::Transfer => {
+            p.line_segment([pt(0.32, 0.20), pt(0.32, 0.80)], stroke);
+            p.line_segment([pt(0.18, 0.66), pt(0.32, 0.80)], stroke);
+            p.line_segment([pt(0.46, 0.66), pt(0.32, 0.80)], stroke);
+            p.line_segment([pt(0.68, 0.80), pt(0.68, 0.20)], stroke);
+            p.line_segment([pt(0.54, 0.34), pt(0.68, 0.20)], stroke);
+            p.line_segment([pt(0.82, 0.34), pt(0.68, 0.20)], stroke);
+        }
+        Icon::Edit => {
+            p.line_segment([pt(0.20, 0.80), pt(0.34, 0.76)], stroke);
+            p.line_segment([pt(0.34, 0.76), pt(0.80, 0.30)], stroke);
+            p.line_segment([pt(0.80, 0.30), pt(0.70, 0.20)], stroke);
+            p.line_segment([pt(0.70, 0.20), pt(0.24, 0.66)], stroke);
+            p.line_segment([pt(0.24, 0.66), pt(0.20, 0.80)], stroke);
+        }
+        Icon::Trash => {
+            p.line_segment([pt(0.18, 0.28), pt(0.82, 0.28)], stroke);
+            p.line_segment([pt(0.36, 0.16), pt(0.64, 0.16)], stroke);
+            p.add(Shape::closed_line(
+                vec![
+                    pt(0.26, 0.28),
+                    pt(0.74, 0.28),
+                    pt(0.68, 0.86),
+                    pt(0.32, 0.86),
+                ],
+                stroke,
+            ));
+        }
         Icon::NoxaLogo => {
             paint_noxa_logo_mark(p, rect, color);
         }
+    }
+}
+
+/// Paint the original embedded `icon-192.png` brand artwork into `rect` using a
+/// cached `egui::TextureHandle` (falling back to [`paint_noxa_logo_mark`] only if
+/// decoding fails).
+pub fn paint_noxa_logo_image(ui: &Ui, rect: Rect, fallback_accent: Color32) {
+    let cache_id = Id::unique("noxa-brand-logo-192-tex");
+    let cached: Option<egui::TextureHandle> = ui.ctx().data(|d| d.get_temp(cache_id));
+    let tex = if let Some(t) = cached {
+        Some(t)
+    } else if let Some((w, h, rgba)) = noxa_client::embedded_brand_logo_rgba() {
+        let img = egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
+        let handle =
+            ui.ctx()
+                .load_texture("noxa-brand-logo-192", img, egui::TextureOptions::LINEAR);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(cache_id, handle.clone()));
+        Some(handle)
+    } else {
+        None
+    };
+
+    if let Some(handle) = tex {
+        ui.painter().image(
+            handle.id(),
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        paint_noxa_logo_mark(ui.painter(), rect, fallback_accent);
     }
 }
 
@@ -1108,6 +1204,73 @@ pub(crate) fn icon_button_sized_visible(
             paint_focus_ring(ui, theme, rect, theme.radius.sm);
         }
         let icon_side = (size.x.min(size.y) * 0.56).clamp(11.0, 20.0);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_side));
+        paint_icon(ui, icon, icon_rect, fg);
+    }
+
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+/// Bordered voice-dock icon button matching Go `workspace.css`:
+/// - Idle: transparent fill, 1px `border`, crisp `text` icon
+/// - Active (on): `accent_dim` fill, `border_accent`, `accent` icon
+/// - Danger (muted / deafened): 12% danger fill (20% hover), `danger` border & icon
+///
+/// Icon-only -> ALWAYS attaches a hover tooltip and AccessKit `Role::Button` label.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_dock(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: Icon,
+    tooltip: &str,
+    size: Vec2,
+    active: bool,
+    danger: bool,
+) -> Response {
+    let c = &theme.colors;
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tooltip));
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if danger {
+            c.danger.gamma_multiply(if hovered { 0.20 } else { 0.12 })
+        } else if active {
+            c.accent_dim
+        } else if hovered {
+            c.bg_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let border = if danger {
+            c.danger
+        } else if active {
+            c.border_accent
+        } else if hovered {
+            c.text_faint
+        } else {
+            c.border
+        };
+        let fg = if danger {
+            c.danger
+        } else if active {
+            c.accent
+        } else {
+            c.text
+        };
+
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(theme.radius.sm),
+            fill,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        if resp.has_focus() {
+            paint_focus_ring(ui, theme, rect, theme.radius.sm);
+        }
+        let icon_side = (size.x.min(size.y) * 0.58).clamp(14.0, 20.0);
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_side));
         paint_icon(ui, icon, icon_rect, fg);
     }

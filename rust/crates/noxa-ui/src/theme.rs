@@ -5,12 +5,17 @@
 //! All fonts (`Sora`, `Outfit`, and `JetBrains Mono`) are embedded locally — zero
 //! external CDN requests.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::io::Read as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
     TextFormat, TextStyle, Visuals,
-    epaint::text::VariationCoords,
+    epaint::text::{
+        FallbackRequest, FontInsert, FontPriority, FontProvider, InsertFontFamily, VariationCoords,
+    },
     style::{ScrollStyle, Selection, WidgetVisuals, Widgets},
 };
 use serde::{Deserialize, Serialize};
@@ -22,21 +27,21 @@ const FONT_OUTFIT_LATIN: &[u8] = include_bytes!("../assets/fonts/Outfit-latin-wg
 const FONT_OUTFIT_LATIN_EXT: &[u8] = include_bytes!("../assets/fonts/Outfit-latin-ext-wght.ttf");
 const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-latin-wght.ttf");
 
-/// 5-color deterministic Arctic avatar palette (`workspace.css` / `midnight.css`).
+/// 5-color deterministic Arctic avatar palette matching Go `workspace-ui.js`.
 pub const AVATAR_PALETTE: [Color32; 5] = [
-    rgb(0x2ab3c7),
-    rgb(0x3a9c8e),
-    rgb(0x5a86b3),
-    rgb(0x4c749e),
-    rgb(0x3e6d8a),
+    rgb(0x70b7f5),
+    rgb(0xaa92e8),
+    rgb(0x73c590),
+    rgb(0xec91b3),
+    rgb(0xefb36f),
 ];
 
-/// Deterministically map a user/channel key to one of the 5 Arctic avatar colors.
+/// Deterministically map a user/channel key to one of the 5 Go avatar colors
+/// using Go's exact `h = h * 31 + codepoint` hash (`workspace-ui.js:22-27`).
 pub fn avatar_color_for_key(key: &str) -> Color32 {
-    let mut hash: u32 = 2166136261;
-    for b in key.as_bytes() {
-        hash ^= u32::from(*b);
-        hash = hash.wrapping_mul(16777619);
+    let mut hash: u32 = 0;
+    for ch in key.chars() {
+        hash = hash.wrapping_mul(31).wrapping_add(ch as u32);
     }
     AVATAR_PALETTE[(hash as usize) % AVATAR_PALETTE.len()]
 }
@@ -147,8 +152,10 @@ pub struct ColorTokens {
     pub warn: Color32,
     pub danger: Color32,
     pub online: Color32,
+    pub tab_online_dot: Color32,
     pub latency_good: Color32,
     pub live_badge: Color32,
+    pub recording: Color32,
     pub close_hover: Color32,
     pub overlay_scrim: Color32,
     pub login_bg: Color32,
@@ -180,8 +187,10 @@ impl ColorTokens {
                 warn: rgb(0xf2c078),
                 danger: rgb(0xff8294),
                 online: rgb(0x58d68d),
+                tab_online_dot: rgb(0x73c590),
                 latency_good: rgb(0x54dfac),
                 live_badge: rgb(0xff5577),
+                recording: rgb(0xff8f9c),
                 close_hover: rgb(0xc42b1c),
                 overlay_scrim: Color32::from_rgba_premultiplied(2, 8, 16, 170),
                 login_bg: rgb(0x06151e),
@@ -208,8 +217,10 @@ impl ColorTokens {
                 warn: rgb(0xf2c078),
                 danger: rgb(0xff919d),
                 online: rgb(0x5ee3a1),
+                tab_online_dot: rgb(0x73c590),
                 latency_good: rgb(0x5ee3a1),
                 live_badge: rgb(0xff5577),
+                recording: rgb(0xff8f9c),
                 close_hover: rgb(0xc42b1c),
                 overlay_scrim: Color32::from_rgba_premultiplied(2, 8, 16, 165),
                 login_bg: rgb(0x06151e),
@@ -236,8 +247,10 @@ impl ColorTokens {
                 warn: rgb(0xfeb700),
                 danger: rgb(0xffb4ab),
                 online: rgb(0x58d68d),
+                tab_online_dot: rgb(0x73c590),
                 latency_good: rgb(0x54dfac),
                 live_badge: rgb(0xff5577),
+                recording: rgb(0xff8f9c),
                 close_hover: rgb(0xc42b1c),
                 overlay_scrim: Color32::from_rgba_premultiplied(4, 7, 9, 195),
                 login_bg: rgb(0x0b0e11),
@@ -264,8 +277,10 @@ impl ColorTokens {
                 warn: rgb(0xa85f00),
                 danger: rgb(0xc42b3c),
                 online: rgb(0x1b8a5a),
+                tab_online_dot: rgb(0x1b8a5a),
                 latency_good: rgb(0x1b8a5a),
                 live_badge: rgb(0xd93055),
+                recording: rgb(0xd93055),
                 close_hover: rgb(0xc42b1c),
                 overlay_scrim: Color32::from_rgba_premultiplied(16, 32, 46, 110),
                 login_bg: rgb(0xeaf2f8),
@@ -292,8 +307,10 @@ impl ColorTokens {
                 warn: rgb(0xffd452),
                 danger: rgb(0xff7a8a),
                 online: rgb(0x6cffb0),
+                tab_online_dot: rgb(0x6cffb0),
                 latency_good: rgb(0x6cffb0),
                 live_badge: rgb(0xff4d6d),
+                recording: rgb(0xff7a8a),
                 close_hover: rgb(0xd92b2b),
                 overlay_scrim: Color32::from_rgba_premultiplied(0, 0, 0, 215),
                 login_bg: rgb(0x000000),
@@ -493,6 +510,11 @@ impl TypographyTokens {
         }
     }
 
+    /// Monospace Bold (700) `FontId` at the given pixel size.
+    pub fn mono_bold_font(&self, size: f32) -> FontId {
+        FontId::new(size, FontFamily::Name(Arc::from("mono-bold")))
+    }
+
     /// Sora display Regular (400) `FontId` (`--font-display`).
     pub fn display_font(&self, size: f32) -> FontId {
         FontId::new(size, FontFamily::Name(Arc::from("display")))
@@ -609,10 +631,10 @@ impl Theme {
         visuals.window_stroke = c.border_stroke();
         visuals.window_corner_radius = CornerRadius::same(self.radius.lg);
         visuals.window_shadow = Shadow {
-            offset: [0, 10],
-            blur: 28,
+            offset: [0, 12],
+            blur: 36,
             spread: 0,
-            color: Color32::from_black_alpha(if self.id.is_dark() { 130 } else { 45 }),
+            color: Color32::from_black_alpha(if self.id.is_dark() { 0x77 } else { 45 }),
         };
         visuals.popup_shadow = visuals.window_shadow;
         visuals.selection = Selection {
@@ -725,14 +747,260 @@ fn font_data_with_weight(bytes: &'static [u8], weight: f32) -> Arc<FontData> {
     Arc::new(data)
 }
 
+/// All named font families registered by noXa so discovered OS fallback fonts
+/// apply uniformly across Regular, Medium, SemiBold, Bold, Display, and Mono text.
+fn all_noxa_font_families() -> Vec<InsertFontFamily> {
+    let families = [
+        FontFamily::Proportional,
+        FontFamily::Monospace,
+        FontFamily::Name(Arc::from("medium")),
+        FontFamily::Name(Arc::from("semibold")),
+        FontFamily::Name(Arc::from("bold")),
+        FontFamily::Name(Arc::from("display")),
+        FontFamily::Name(Arc::from("display-medium")),
+        FontFamily::Name(Arc::from("display-semibold")),
+        FontFamily::Name(Arc::from("display-bold")),
+        FontFamily::Name(Arc::from("mono-medium")),
+        FontFamily::Name(Arc::from("mono-semibold")),
+        FontFamily::Name(Arc::from("mono-bold")),
+    ];
+    families
+        .into_iter()
+        .map(|family| InsertFontFamily {
+            family,
+            priority: FontPriority::Lowest,
+        })
+        .collect()
+}
+
+struct OsFallbackCandidate {
+    name: &'static str,
+    path: PathBuf,
+    matches: fn(char) -> bool,
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x2FFF
+            | 0x3000..=0x303F
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn is_kana_char(ch: char) -> bool {
+    matches!(ch as u32, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF65..=0xFF9F)
+}
+
+fn is_hangul_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF
+    )
+}
+
+fn is_arabic_or_hebrew_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
+    )
+}
+
+fn is_indic_char(ch: char) -> bool {
+    matches!(ch as u32, 0x0900..=0x0E7F)
+}
+
+fn is_emoji_or_symbol_char(ch: char) -> bool {
+    matches!(ch as u32, 0x2000..=0x2BFF | 0x1F000..=0x1FAFF)
+}
+
+fn is_general_fallback_char(_ch: char) -> bool {
+    true
+}
+
+/// Lazy on-demand OS fallback font provider registered via
+/// `egui::Context::add_font_provider`.
+///
+/// Only reads an OS font file when a glyph is missing from bundled `Outfit` /
+/// `Sora` / `JetBrains Mono` and `egui`'s built-in default/emoji fonts, uses a
+/// bounded `File::open` + `.take(...)` read (no TOCTOU), and relies on
+/// `epaint`'s provider discovery path so a corrupted OS font logs a warning
+/// rather than panicking at startup.
+struct OsFallbackFontProvider {
+    candidates: Vec<OsFallbackCandidate>,
+    attempted: Mutex<HashSet<usize>>,
+}
+
+impl OsFallbackFontProvider {
+    fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        let candidates = {
+            let windir = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let fonts = windir.join("Fonts");
+            vec![
+                OsFallbackCandidate {
+                    name: "sys-segoe-ui",
+                    path: fonts.join("segoeui.ttf"),
+                    matches: is_arabic_or_hebrew_char,
+                },
+                OsFallbackCandidate {
+                    name: "sys-segoe-sym",
+                    path: fonts.join("seguisym.ttf"),
+                    matches: is_emoji_or_symbol_char,
+                },
+                OsFallbackCandidate {
+                    name: "sys-segoe-emoji",
+                    path: fonts.join("seguiemj.ttf"),
+                    matches: is_emoji_or_symbol_char,
+                },
+                OsFallbackCandidate {
+                    name: "sys-yugothic",
+                    path: fonts.join("YuGothR.ttc"),
+                    matches: is_kana_char,
+                },
+                OsFallbackCandidate {
+                    name: "sys-malgun",
+                    path: fonts.join("malgun.ttf"),
+                    matches: is_hangul_char,
+                },
+                OsFallbackCandidate {
+                    name: "sys-msyh",
+                    path: fonts.join("msyh.ttc"),
+                    matches: is_cjk_char,
+                },
+                OsFallbackCandidate {
+                    name: "sys-nirmala",
+                    path: fonts.join("Nirmala.ttc"),
+                    matches: is_indic_char,
+                },
+                OsFallbackCandidate {
+                    name: "sys-segoe-ui-general",
+                    path: fonts.join("segoeui.ttf"),
+                    matches: is_general_fallback_char,
+                },
+            ]
+        };
+        #[cfg(target_os = "macos")]
+        let candidates = vec![
+            OsFallbackCandidate {
+                name: "sys-geeza-pro",
+                path: PathBuf::from("/System/Library/Fonts/GeezaPro.ttc"),
+                matches: is_arabic_or_hebrew_char,
+            },
+            OsFallbackCandidate {
+                name: "sys-pingfang",
+                path: PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+                matches: |ch| is_cjk_char(ch) || is_kana_char(ch) || is_hangul_char(ch),
+            },
+            OsFallbackCandidate {
+                name: "sys-apple-symbols",
+                path: PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf"),
+                matches: is_emoji_or_symbol_char,
+            },
+            OsFallbackCandidate {
+                name: "sys-arial-unicode",
+                path: PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+                matches: is_general_fallback_char,
+            },
+        ];
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let candidates = vec![
+            OsFallbackCandidate {
+                name: "sys-noto-arabic",
+                path: PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"),
+                matches: is_arabic_or_hebrew_char,
+            },
+            OsFallbackCandidate {
+                name: "sys-noto-cjk",
+                path: PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+                matches: |ch| is_cjk_char(ch) || is_kana_char(ch) || is_hangul_char(ch),
+            },
+            OsFallbackCandidate {
+                name: "sys-noto-symbols",
+                path: PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"),
+                matches: is_emoji_or_symbol_char,
+            },
+            OsFallbackCandidate {
+                name: "sys-dejavu-sans",
+                path: PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                matches: is_general_fallback_char,
+            },
+            OsFallbackCandidate {
+                name: "sys-noto-sans",
+                path: PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+                matches: is_general_fallback_char,
+            },
+        ];
+
+        Self {
+            candidates,
+            attempted: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+impl FontProvider for OsFallbackFontProvider {
+    fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
+        const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
+        let first_ch = request.cluster.chars().next()?;
+        for (idx, cand) in self.candidates.iter().enumerate() {
+            if !(cand.matches)(first_ch) {
+                continue;
+            }
+            {
+                let mut attempted = self.attempted.lock().unwrap_or_else(|e| e.into_inner());
+                if !attempted.insert(idx) {
+                    continue;
+                }
+            }
+            let Ok(file) = std::fs::File::open(&cand.path) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            let mut limited = file.take((MAX_FONT_BYTES as u64) + 1);
+            if limited.read_to_end(&mut bytes).is_err()
+                || bytes.is_empty()
+                || bytes.len() > MAX_FONT_BYTES
+            {
+                continue;
+            }
+            return Some(FontInsert::new(
+                cand.name,
+                FontData::from_owned(bytes),
+                all_noxa_font_families(),
+            ));
+        }
+        None
+    }
+}
+
 /// Build `egui::FontDefinitions` using the bundled local `Sora`, `Outfit`, and
-/// `JetBrains Mono` fonts.
+/// `JetBrains Mono` fonts, backed by `egui`'s built-in fallback fonts
+/// (`Ubuntu-Light`, `Hack`, `NotoEmoji-Regular`, `emoji-icon-font`) so arrows,
+/// Cyrillic, Greek, and monochrome Emoji never render as replacement boxes
+/// even in minimal environments without OS fonts.
 ///
 /// Explicitly pins the variable-font `wght` axis (Regular 400, Medium 500,
 /// SemiBold 600, Bold 700) so text renders crisply instead of falling back to
 /// the minimum hairline `100` weight axis value.
 pub fn build_font_definitions() -> FontDefinitions {
-    let mut defs = FontDefinitions::empty();
+    let mut defs = FontDefinitions::default();
+    let mut fallback_chain = Vec::new();
+    for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+        if let Some(list) = defs.families.get(&fam) {
+            for name in list {
+                if !fallback_chain.iter().any(|existing| existing == name) {
+                    fallback_chain.push(name.clone());
+                }
+            }
+        }
+    }
 
     // Sora Display Variable (400 / 500 / 600 / 700)
     defs.font_data.insert(
@@ -824,106 +1092,91 @@ pub fn build_font_definitions() -> FontDefinitions {
         font_data_with_weight(FONT_JETBRAINS_MONO, 700.0),
     );
 
+    let with_fallbacks = |primary: &[&str]| -> Vec<String> {
+        let mut chain: Vec<String> = primary.iter().map(|s| (*s).to_owned()).collect();
+        chain.extend(fallback_chain.iter().cloned());
+        chain
+    };
+
     defs.families.insert(
         FontFamily::Proportional,
-        vec![
-            "outfit-latin".to_owned(),
-            "outfit-latin-ext".to_owned(),
-            "jetbrains-mono".to_owned(),
-        ],
+        with_fallbacks(&["outfit-latin", "outfit-latin-ext", "jetbrains-mono"]),
     );
     defs.families.insert(
         FontFamily::Monospace,
-        vec![
-            "jetbrains-mono".to_owned(),
-            "outfit-latin".to_owned(),
-            "outfit-latin-ext".to_owned(),
-        ],
+        with_fallbacks(&["jetbrains-mono", "outfit-latin", "outfit-latin-ext"]),
     );
     defs.families.insert(
         FontFamily::Name(Arc::from("medium")),
-        vec![
-            "outfit-latin-500".to_owned(),
-            "outfit-latin-ext-500".to_owned(),
-            "jetbrains-mono-500".to_owned(),
-        ],
+        with_fallbacks(&[
+            "outfit-latin-500",
+            "outfit-latin-ext-500",
+            "jetbrains-mono-500",
+        ]),
     );
     defs.families.insert(
         FontFamily::Name(Arc::from("semibold")),
-        vec![
-            "outfit-latin-600".to_owned(),
-            "outfit-latin-ext-600".to_owned(),
-            "jetbrains-mono-600".to_owned(),
-        ],
+        with_fallbacks(&[
+            "outfit-latin-600",
+            "outfit-latin-ext-600",
+            "jetbrains-mono-600",
+        ]),
     );
     defs.families.insert(
         FontFamily::Name(Arc::from("bold")),
-        vec![
-            "outfit-latin-700".to_owned(),
-            "outfit-latin-ext-700".to_owned(),
-            "jetbrains-mono-700".to_owned(),
-        ],
+        with_fallbacks(&[
+            "outfit-latin-700",
+            "outfit-latin-ext-700",
+            "jetbrains-mono-700",
+        ]),
     );
     defs.families.insert(
         FontFamily::Name(Arc::from("display")),
-        vec![
-            "sora-latin".to_owned(),
-            "sora-latin-ext".to_owned(),
-            "outfit-latin".to_owned(),
-        ],
+        with_fallbacks(&["sora-latin", "sora-latin-ext", "outfit-latin"]),
     );
     defs.families.insert(
         FontFamily::Name(Arc::from("display-medium")),
-        vec![
-            "sora-latin-500".to_owned(),
-            "sora-latin-ext-500".to_owned(),
-            "outfit-latin-500".to_owned(),
-        ],
+        with_fallbacks(&["sora-latin-500", "sora-latin-ext-500", "outfit-latin-500"]),
     );
     defs.families.insert(
         FontFamily::Name(Arc::from("display-semibold")),
-        vec![
-            "sora-latin-600".to_owned(),
-            "sora-latin-ext-600".to_owned(),
-            "outfit-latin-600".to_owned(),
-        ],
+        with_fallbacks(&["sora-latin-600", "sora-latin-ext-600", "outfit-latin-600"]),
     );
     defs.families.insert(
         FontFamily::Name(Arc::from("display-bold")),
-        vec![
-            "sora-latin-700".to_owned(),
-            "sora-latin-ext-700".to_owned(),
-            "outfit-latin-700".to_owned(),
-        ],
+        with_fallbacks(&["sora-latin-700", "sora-latin-ext-700", "outfit-latin-700"]),
     );
     defs.families.insert(
         FontFamily::Name(Arc::from("mono-medium")),
-        vec![
-            "jetbrains-mono-500".to_owned(),
-            "outfit-latin-500".to_owned(),
-            "outfit-latin-ext-500".to_owned(),
-        ],
+        with_fallbacks(&[
+            "jetbrains-mono-500",
+            "outfit-latin-500",
+            "outfit-latin-ext-500",
+        ]),
     );
     defs.families.insert(
         FontFamily::Name(Arc::from("mono-semibold")),
-        vec![
-            "jetbrains-mono-600".to_owned(),
-            "outfit-latin-600".to_owned(),
-            "outfit-latin-ext-600".to_owned(),
-        ],
+        with_fallbacks(&[
+            "jetbrains-mono-600",
+            "outfit-latin-600",
+            "outfit-latin-ext-600",
+        ]),
     );
     defs.families.insert(
         FontFamily::Name(Arc::from("mono-bold")),
-        vec![
-            "jetbrains-mono-700".to_owned(),
-            "outfit-latin-700".to_owned(),
-            "outfit-latin-ext-700".to_owned(),
-        ],
+        with_fallbacks(&[
+            "jetbrains-mono-700",
+            "outfit-latin-700",
+            "outfit-latin-ext-700",
+        ]),
     );
     defs
 }
 
-/// Install noXa's bundled local fonts (`Sora` + `Outfit` + `JetBrains Mono`) into an `egui::Context`.
+/// Install noXa's bundled local fonts (`Sora` + `Outfit` + `JetBrains Mono`),
+/// built-in Unicode/Emoji fallbacks, and a lazy OS fallback font provider for
+/// on-demand Arabic/CJK/Indic/Symbol glyph discovery.
 pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(build_font_definitions());
+    ctx.add_font_provider(Arc::new(OsFallbackFontProvider::new()));
 }

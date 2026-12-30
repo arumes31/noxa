@@ -123,4 +123,5 @@ pub use desktop::{
     TrayController, TrayIconCache, TrayIconKey, TrayIconState, TrayMenuState, TrayPresentation,
     TrayStatus, WinToast, WinToastAppData, WinToastError, WinToastRegistrationPlan,
     WinToastUserData, WindowCandidate, WindowControlBackend, WindowLaunchOptions,
+    embedded_brand_logo_rgba,
 };

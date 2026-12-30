@@ -24,6 +24,20 @@ pub const EMBEDDED_TRAY_ICON_32_PNG: &[u8] =
 pub const EMBEDDED_TRAY_ICON_192_PNG: &[u8] =
     include_bytes!("../../../../../client/frontend/public/branding/icon-192.png");
 
+/// Returns the cached decoded RGBA bytes (`(width, height, rgba)`) of the
+/// original `icon-192.png` brand mark for crisp native UI rendering.
+#[must_use]
+pub fn embedded_brand_logo_rgba() -> Option<&'static (u32, u32, Vec<u8>)> {
+    static CACHE: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let img = decode_png_rgba(EMBEDDED_TRAY_ICON_192_PNG)?;
+            let (w, h) = img.dimensions();
+            Some((w, h, img.into_raw()))
+        })
+        .as_ref()
+}
+
 // ---------------------------------------------------------------------------
 // Tray states, keys, labels & presentation (`tray_state.go`, `tray_icons.go`)
 // ---------------------------------------------------------------------------

@@ -230,6 +230,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
             media_direction: String::new(),
             duration_secs: 420,
             mic_muted: false,
+            mic_level: 0.0,
             deafened: false,
             ptt_mode: true,
             ptt_active: false,
@@ -1108,7 +1109,7 @@ fn ptt_hold_disabled_without_voice_and_releases_when_pointer_drifts_outside() {
         raw_input_sized(1280.0, 800.0),
         0.016,
     );
-    let ptt_rect = find_ak_node_rect(&out, "Hold to Talk").expect("PTT button");
+    let ptt_rect = find_ak_node_rect(&out, "Hold to talk").expect("PTT button");
     let (_, acts) = click_at(
         &ctx,
         &mut shell,
@@ -1127,7 +1128,7 @@ fn ptt_hold_disabled_without_voice_and_releases_when_pointer_drifts_outside() {
         raw_input_sized(1280.0, 800.0),
         0.016,
     );
-    let ptt_rect = find_ak_node_rect(&out, "Hold to Talk").expect("PTT button");
+    let ptt_rect = find_ak_node_rect(&out, "Hold to talk").expect("PTT button");
     let mut press = raw_input_sized(1280.0, 800.0);
     press.events.push(Event::PointerMoved(ptt_rect.center()));
     press.events.push(Event::PointerButton {
@@ -2269,14 +2270,22 @@ fn wave2_five_ts3_menus_midnight_sidebar_voice_dock_room_hero_and_member_inspect
     }
     assert!(find_ak_node_rect(&out, "Search or jump to").is_some());
 
-    // 2. Sidebar Collapse/Expand all, Messages row, incoming call banner, and crimson Leave voice bar.
+    // 2. Sidebar collapsible filter tools, Messages row, incoming call banner, and crimson Leave voice bar.
+    state.servers[0].tree_tools_open = true;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
     assert!(find_ak_node_rect(&out, "Collapse all channels").is_some());
     assert!(find_ak_node_rect(&out, "Expand all channels").is_some());
     assert!(find_ak_node_rect(&out, "Messages").is_some());
     assert!(find_ak_node_rect(&out, "Accept").is_some());
     assert!(find_ak_node_rect(&out, "Decline").is_some());
-    let leave_rect = find_ak_node_rect(&out, "Disconnect voice")
-        .expect("Leave voice button must render in voice dock");
+    let leave_rect = find_ak_node_rect(&out, "Leave voice channel")
+        .expect("Leave voice channel button must render in voice dock");
     assert!(
         leave_rect.bottom() <= 900.0,
         "Leave voice bar must stay inside viewport even with incoming call banner, got bottom={}",
@@ -2984,4 +2993,245 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         cancel_rect.max.y <= 480.0,
         "Cancel button clipped below 480px viewport: {cancel_rect:?}"
     );
+}
+
+#[test]
+fn wave2_compact_dropdowns_leaf_chevrons_latency_pill_and_original_logo() {
+    // 1. Original embedded `icon-192.png` brand logo decodes cleanly.
+    let (w, h, rgba) =
+        noxa_client::embedded_brand_logo_rgba().expect("embedded icon-192.png must decode");
+    assert_eq!((*w, *h), (192, 192));
+    assert_eq!(rgba.len(), 192 * 192 * 4);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+
+    // 2. Connected server with latency_ms == None still renders `#voice-latency` as "— ms".
+    state.servers[0].connected = true;
+    state.servers[0].latency_ms = None;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&out, "Latency — ms (unknown)").is_some(),
+        "latency pill must show '— ms' while awaiting first pong"
+    );
+
+    // Updating latency_ms displays numeric RTT in the top bar.
+    state.servers[0].latency_ms = Some(24);
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&out, "Latency 24 ms (good)").is_some(),
+        "latency pill must show numeric RTT once measured"
+    );
+
+    // 3. Opening the View dropdown menu stays compact (~210px, never ~600px).
+    let view_btn = find_ak_node_rect(&out, "View").expect("View menu button");
+    let (_, _) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        view_btn.center(),
+        (1400.0, 900.0),
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let compact_row =
+        find_ak_node_rect(&out, "Compact mode").expect("Compact mode menu item in View dropdown");
+    assert!(
+        compact_row.width() < 260.0,
+        "View dropdown row must stay compact (~210px), got width={}",
+        compact_row.width()
+    );
+
+    // 4. Leaf voice channel with no members and no children has NO expand/collapse chevron.
+    state.servers[0].channels = vec![
+        ChannelTreeItem {
+            id: 1,
+            parent_id: 0,
+            name: "Parent".to_owned(),
+            kind: ChannelKind::Voice,
+            depth: 0,
+            ..Default::default()
+        },
+        ChannelTreeItem {
+            id: 2,
+            parent_id: 1,
+            name: "EmptyLeaf".to_owned(),
+            kind: ChannelKind::Voice,
+            depth: 1,
+            ..Default::default()
+        },
+    ];
+    state.servers[0].members.clear();
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let collapse_buttons = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .map(|u| {
+            u.nodes
+                .iter()
+                .filter(|(_, n)| matches!(n.label(), Some("Collapse channel" | "Expand channel")))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        collapse_buttons, 1,
+        "only parent channel should render a chevron; leaf channel must hide it"
+    );
+}
+
+#[test]
+fn wave2_privacy_direct_recipient_reset_defaults_and_fallback_fonts() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+
+    // 1. Privacy guard: channel view with ComposerScope::Direct and no active DM
+    // must NOT silently emit SendMessage, and must display a visible recipient prompt.
+    state.servers[0].center_mode = CenterViewMode::ChannelChat;
+    state.servers[0].composer_scope = ComposerScope::Direct;
+    state.servers[0].active_dm_id = None;
+    state.servers[0].composer_text = "private secret".to_owned();
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let send_rect = find_ak_node_rect(&out, "Send").expect("Send button");
+    let (_, acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        send_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, UiAction::SendMessage { .. })),
+        "must not send Direct message without a visible explicit recipient: {acts:?}"
+    );
+
+    // 2. Data-loss guard: Reset Defaults on AudioVoice resets only AudioVoice fields
+    // and preserves muted_users, user_volumes, hotkey_profiles, whisper_clients, and other tabs.
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::AudioVoice;
+    state.settings_draft.settings.volume = 175;
+    state.settings_draft.settings.display_name = "KeepMyDisplayName".to_owned();
+    state.settings_draft.settings.muted_users = vec!["u-troll".to_owned()];
+    state
+        .settings_draft
+        .settings
+        .user_volumes
+        .insert("u-bob".to_owned(), 140);
+    state
+        .settings_draft
+        .settings
+        .hotkey_profiles
+        .insert("gaming".to_owned(), Default::default());
+    state.settings_draft.settings.whisper_clients = vec!["u-lead".to_owned()];
+    // Run 2 frames so egui::Modal completes its initial centering sizing pass.
+    run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let reset_rect = find_ak_node_rect(&out, "Reset Defaults").expect("Reset Defaults button");
+    let (_, _) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        reset_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert_eq!(
+        state.settings_draft.settings.volume,
+        noxa_client::Settings::default().volume,
+        "AudioVoice volume must reset to default"
+    );
+    assert_eq!(
+        state.settings_draft.settings.display_name, "KeepMyDisplayName",
+        "AccountIdentity display_name must be preserved when resetting AudioVoice"
+    );
+    assert_eq!(
+        state.settings_draft.settings.muted_users,
+        vec!["u-troll".to_owned()],
+        "muted_users must never be wiped by Reset Defaults"
+    );
+    assert_eq!(
+        state.settings_draft.settings.user_volumes.get("u-bob"),
+        Some(&140),
+        "user_volumes must never be wiped by Reset Defaults"
+    );
+    assert!(
+        state
+            .settings_draft
+            .settings
+            .hotkey_profiles
+            .contains_key("gaming"),
+        "hotkey_profiles must never be wiped by Reset Defaults"
+    );
+    assert_eq!(
+        state.settings_draft.settings.whisper_clients,
+        vec!["u-lead".to_owned()],
+        "whisper_clients must never be wiped by Reset Defaults"
+    );
+
+    // 3. Fallback fonts: build_font_definitions keeps egui's built-in Unicode/Emoji
+    // fallbacks in every family and install_fonts wires the lazy OS fallback provider.
+    let defs = noxa_ui::build_font_definitions();
+    for fam in defs.families.values() {
+        assert!(
+            fam.len() > 3,
+            "font family should include built-in fallback fonts beyond primary Latin set: {fam:?}"
+        );
+    }
+    noxa_ui::install_fonts(&ctx);
+    let sample = "v0.7.57 → v0.7.58 | Привет | Ελληνικά | مرحبا | 中文 | 日本語 | 한국어 | 😀👍";
+    let mut font_out = ctx.run_ui(raw_input_sized(800.0, 200.0), |ui| {
+        let galley = ui.painter().layout_no_wrap(
+            sample.to_owned(),
+            egui::FontId::proportional(14.0),
+            egui::Color32::WHITE,
+        );
+        assert!(galley.size().x > 100.0);
+    });
+    font_out.textures_delta.clear();
 }

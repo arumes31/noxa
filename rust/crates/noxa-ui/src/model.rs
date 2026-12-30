@@ -255,18 +255,28 @@ pub struct ChannelTreeItem {
     pub mention_count: u32,
     pub user_limit: u32,
     pub is_current_voice: bool,
+    #[serde(default)]
+    pub access_denied: bool,
+    #[serde(default)]
+    pub slow_mode_secs: u32,
+    #[serde(default)]
+    pub system_kind: String,
 }
 
 /// One member in the server roster.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberEntry {
     pub unique_id: String,
+    #[serde(default)]
+    pub client_id: String,
     pub nickname: String,
     pub avatar_initials: String,
     pub avatar_color_hex: String,
     pub presence: PresenceStatus,
     pub voice_channel_id: i64,
     pub muted: bool,
+    #[serde(default)]
+    pub server_muted: bool,
     pub deafened: bool,
     pub speaking: bool,
     pub streaming: bool,
@@ -450,6 +460,8 @@ pub struct ActiveCallState {
     pub deafened: bool,
     pub ptt_mode: bool,
     pub ptt_active: bool,
+    #[serde(default)]
+    pub mic_level: f32,
     pub camera_on: bool,
     pub screen_sharing: bool,
     pub low_bandwidth: bool,
@@ -851,9 +863,9 @@ pub enum ComposerScope {
 impl ComposerScope {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Channel => "Channel",
-            Self::Server => "Server",
-            Self::Direct => "Direct",
+            Self::Channel => "This channel",
+            Self::Server => "Entire server",
+            Self::Direct => "Direct message",
         }
     }
 }
@@ -897,6 +909,8 @@ pub struct ServerTabState {
     pub active_dm_id: Option<String>,
     pub selected_member_uid: Option<String>,
     pub channel_filter: String,
+    #[serde(default)]
+    pub tree_tools_open: bool,
     pub dm_filter: String,
     pub file_search_query: String,
     pub file_sort_col: FileSortColumn,
@@ -910,6 +924,14 @@ pub struct ServerTabState {
     pub composer_text: String,
     pub composer_scope: ComposerScope,
     pub reply_to: Option<ReplyPreview>,
+    #[serde(default)]
+    pub editing_msg_id: Option<u64>,
+    #[serde(default)]
+    pub editing_msg_text: String,
+    #[serde(default)]
+    pub highlighted_msg_id: Option<u64>,
+    #[serde(default)]
+    pub channel_typing_peers: Vec<String>,
     pub send_error: Option<String>,
     #[serde(skip)]
     pub last_submitted_draft: Option<(String, Option<ReplyPreview>)>,
@@ -1895,6 +1917,10 @@ pub enum UiAction {
         addr: String,
         nickname: String,
     },
+    RefreshSavedPasswordHint {
+        addr: String,
+        nickname: String,
+    },
     TriggerPasskeyAuth,
     TofuAccept {
         server_addr: String,
@@ -1923,6 +1949,28 @@ pub enum UiAction {
     ToggleDetailsPanel,
     SelectMember(Option<String>),
     OpenMemberDm(String),
+    PokeMember {
+        client_id: String,
+        nickname: String,
+    },
+    MoveMemberToMyChannel {
+        client_id: String,
+    },
+    KickMemberFromChannel {
+        client_id: String,
+    },
+    KickMemberFromServer {
+        client_id: String,
+        nickname: String,
+    },
+    ToggleServerMuteMember {
+        client_id: String,
+        muted: bool,
+    },
+    DeleteChannelPrompt {
+        channel_id: i64,
+        channel_name: String,
+    },
     CopyText(String),
     ToggleCompactMode,
     ToggleDnd,
@@ -1988,6 +2036,11 @@ pub enum UiAction {
     OpenThread(u64),
     TogglePinMessage(u64),
     ToggleSaveMessage(u64),
+    EditMessage {
+        message_id: u64,
+        new_text: String,
+    },
+    DeleteMessage(u64),
     VotePoll {
         poll_id: String,
         option_id: String,
@@ -2012,6 +2065,7 @@ pub enum UiAction {
     RevokeDevice(String),
 
     // Admin
+    LoadAdminTab(AdminTab),
     SaveRolePermissions {
         role_id: String,
         capabilities: Vec<(String, bool)>,
@@ -2020,6 +2074,7 @@ pub enum UiAction {
     CreateWebhook {
         name: String,
     },
+    RevokeWebhook(String),
     RegenerateChannelInvite {
         channel_id: i64,
         access_kind: String,
@@ -2089,6 +2144,11 @@ impl fmt::Debug for UiAction {
                 .field("addr", addr)
                 .field("nickname", nickname)
                 .finish(),
+            Self::RefreshSavedPasswordHint { addr, nickname } => f
+                .debug_struct("RefreshSavedPasswordHint")
+                .field("addr", addr)
+                .field("nickname", nickname)
+                .finish(),
             Self::TriggerPasskeyAuth => f.write_str("TriggerPasskeyAuth"),
             Self::TofuAccept {
                 server_addr,
@@ -2125,6 +2185,43 @@ impl fmt::Debug for UiAction {
             Self::ToggleDetailsPanel => f.write_str("ToggleDetailsPanel"),
             Self::SelectMember(v) => f.debug_tuple("SelectMember").field(v).finish(),
             Self::OpenMemberDm(v) => f.debug_tuple("OpenMemberDm").field(v).finish(),
+            Self::PokeMember {
+                client_id,
+                nickname,
+            } => f
+                .debug_struct("PokeMember")
+                .field("client_id", client_id)
+                .field("nickname", nickname)
+                .finish(),
+            Self::MoveMemberToMyChannel { client_id } => f
+                .debug_struct("MoveMemberToMyChannel")
+                .field("client_id", client_id)
+                .finish(),
+            Self::KickMemberFromChannel { client_id } => f
+                .debug_struct("KickMemberFromChannel")
+                .field("client_id", client_id)
+                .finish(),
+            Self::KickMemberFromServer {
+                client_id,
+                nickname,
+            } => f
+                .debug_struct("KickMemberFromServer")
+                .field("client_id", client_id)
+                .field("nickname", nickname)
+                .finish(),
+            Self::ToggleServerMuteMember { client_id, muted } => f
+                .debug_struct("ToggleServerMuteMember")
+                .field("client_id", client_id)
+                .field("muted", muted)
+                .finish(),
+            Self::DeleteChannelPrompt {
+                channel_id,
+                channel_name,
+            } => f
+                .debug_struct("DeleteChannelPrompt")
+                .field("channel_id", channel_id)
+                .field("channel_name", channel_name)
+                .finish(),
             Self::CopyText(_) => f.write_str("CopyText([REDACTED])"),
             Self::ToggleCompactMode => f.write_str("ToggleCompactMode"),
             Self::ToggleDnd => f.write_str("ToggleDnd"),
@@ -2211,6 +2308,15 @@ impl fmt::Debug for UiAction {
             Self::OpenThread(v) => f.debug_tuple("OpenThread").field(v).finish(),
             Self::TogglePinMessage(v) => f.debug_tuple("TogglePinMessage").field(v).finish(),
             Self::ToggleSaveMessage(v) => f.debug_tuple("ToggleSaveMessage").field(v).finish(),
+            Self::EditMessage {
+                message_id,
+                new_text,
+            } => f
+                .debug_struct("EditMessage")
+                .field("message_id", message_id)
+                .field("new_text", new_text)
+                .finish(),
+            Self::DeleteMessage(v) => f.debug_tuple("DeleteMessage").field(v).finish(),
             Self::VotePoll { poll_id, option_id } => f
                 .debug_struct("VotePoll")
                 .field("poll_id", poll_id)
@@ -2236,6 +2342,7 @@ impl fmt::Debug for UiAction {
             Self::RunConnectionBenchmark => f.write_str("RunConnectionBenchmark"),
             Self::ExportIdentity => f.write_str("ExportIdentity"),
             Self::RevokeDevice(v) => f.debug_tuple("RevokeDevice").field(v).finish(),
+            Self::LoadAdminTab(v) => f.debug_tuple("LoadAdminTab").field(v).finish(),
             Self::SaveRolePermissions {
                 role_id,
                 capabilities,
@@ -2248,6 +2355,7 @@ impl fmt::Debug for UiAction {
             Self::CreateWebhook { name } => {
                 f.debug_struct("CreateWebhook").field("name", name).finish()
             }
+            Self::RevokeWebhook(v) => f.debug_tuple("RevokeWebhook").field(v).finish(),
             Self::RegenerateChannelInvite {
                 channel_id,
                 access_kind,
