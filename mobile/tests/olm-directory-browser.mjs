@@ -19,8 +19,17 @@ test(
             path.join(root, "web/app/olm-directory-licenses.txt"),
             "utf8",
         );
-        assert.match(notices, /@noble\/curves 2\.5\.0/);
-        assert.match(notices, /@noble\/hashes 2\.5\.0/);
+        const mobilePkg = JSON.parse(
+            await readFile(path.join(root, "mobile/package.json"), "utf8"),
+        );
+        assert.ok(
+            notices.includes(`@noble/curves ${mobilePkg.dependencies["@noble/curves"]}`),
+            "notices must include pinned @noble/curves version",
+        );
+        assert.ok(
+            notices.includes(`@noble/hashes ${mobilePkg.dependencies["@noble/hashes"]}`),
+            "notices must include pinned @noble/hashes version",
+        );
         assert.equal(
             (notices.match(/Permission is hereby granted/g) || []).length,
             2,
