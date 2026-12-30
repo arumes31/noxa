@@ -4594,6 +4594,7 @@ impl ClientUiBridge {
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     srv.active_channel_id = channel_id;
                     srv.selected_member_uid = None;
+                    srv.active_thread_msg_id = None;
                     srv.center_mode = CenterViewMode::ChannelChat;
                     srv.composer_scope = ComposerScope::Channel;
                     if let Some(ch) = srv.channels.iter_mut().find(|c| c.id == channel_id) {
@@ -4748,6 +4749,7 @@ impl ClientUiBridge {
                 let dm_supported = self.dm_e2ee_supported;
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     srv.center_mode = CenterViewMode::DirectMessages;
+                    srv.active_thread_msg_id = None;
                     if dm_supported {
                         srv.composer_scope = ComposerScope::Direct;
                     } else {
@@ -5134,24 +5136,16 @@ impl ClientUiBridge {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| peer_uid.clone());
                 let safe_label = noxa_ui::sanitize_display_text(&peer_label);
-                if let Some(srv) = self.ui_state.active_server_mut() {
-                    let call_id = format!("dm-call:{peer_uid}");
-                    srv.active_call = Some(ActiveCallState {
-                        call_id,
-                        label: safe_label.clone(),
-                        is_private_call: true,
-                        incoming_ringing: false,
-                        camera_on: video,
-                        connection_phase: noxa_ui::CallConnectionPhase::Connecting,
-                        ..Default::default()
-                    });
-                    srv.center_mode = CenterViewMode::Stage;
-                }
-                self.sync_voice_controllers();
                 self.push_toast(
-                    if video { "Video call" } else { "Voice call" },
-                    &format!("Calling {safe_label}…"),
-                    ToastTone::Info,
+                    if video {
+                        "Video call unavailable"
+                    } else {
+                        "Voice call unavailable"
+                    },
+                    &format!(
+                        "Direct private calls to {safe_label} are not yet supported by the native voice backend; join a voice channel to call."
+                    ),
+                    ToastTone::Warn,
                 );
             }
             UiAction::DeclinePrivateCall(call_id) => {

@@ -897,7 +897,7 @@ pub struct ServerTabState {
     pub dm_filter: String,
     pub file_search_query: String,
     pub file_sort_col: FileSortColumn,
-    pub file_sort_asc: bool,
+    pub file_sort_desc: bool,
     pub chat_search_query: String,
     pub chat_search_open: bool,
     pub pinned_only: bool,

@@ -9,8 +9,9 @@ use egui::{
 
 use crate::animations::AnimationClock;
 use crate::model::{
-    CenterViewMode, ServerTabState, StageLayout, StageSideTab, StreamQuality, UiAction, UiState,
-    VideoTileKind, VideoTileState, sanitize_display_text, server_initial,
+    CenterViewMode, ComposerScope, DialogState, ServerTabState, StageLayout, StageSideTab,
+    StreamQuality, UiAction, UiState, VideoTileKind, VideoTileState, sanitize_display_text,
+    server_initial,
 };
 use crate::theme::{Theme, avatar_color_for_key, rgb};
 use crate::widgets::{
@@ -30,12 +31,19 @@ pub fn render(
     actions: &mut Vec<UiAction>,
     anim: &AnimationClock,
 ) {
+    let modal_or_overlay_open = state.dialog != DialogState::None
+        || state.update_transition_blocking
+        || state.connect_splash.is_some()
+        || state.update_intro.is_some();
     let Some(srv) = state.active_server_mut() else {
         return;
     };
 
-    // Keyboard shortcuts 1–5 to quick-focus stream tiles when no text input has focus
-    if !ui.ctx().egui_wants_keyboard_input() && !srv.video_tiles.is_empty() {
+    // Keyboard shortcuts 1–5 to quick-focus stream tiles when no modal/overlay/input is active
+    if !modal_or_overlay_open
+        && !ui.ctx().egui_wants_keyboard_input()
+        && !srv.video_tiles.is_empty()
+    {
         for (idx, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
             .into_iter()
             .enumerate()
@@ -97,14 +105,16 @@ pub fn render(
 
             // Non-Theater layouts: Split Stage over compact live Chat with draggable horizontal splitter
             let total_h = ui.available_height().max(240.0);
-            let show_split_chat = total_h >= 420.0;
+            let show_split_chat = total_h >= 460.0;
             if show_split_chat {
+                let min_ratio = (180.0 / total_h).clamp(0.25, 0.65);
+                let max_ratio = ((total_h - 200.0) / total_h).clamp(min_ratio, 0.82);
                 let ratio = if srv.stage_split_ratio > 0.05 {
-                    srv.stage_split_ratio.clamp(0.32, 0.82)
+                    srv.stage_split_ratio.clamp(min_ratio, max_ratio)
                 } else {
-                    0.66
+                    0.62_f32.clamp(min_ratio, max_ratio)
                 };
-                let stage_h = (total_h * ratio).clamp(180.0, (total_h - 140.0).max(180.0));
+                let stage_h = (total_h * ratio).clamp(180.0, (total_h - 200.0).max(180.0));
 
                 ui.allocate_ui(vec2(ui.available_width(), stage_h), |ui| {
                     render_stage_video_and_controls(ui, theme, srv, actions, anim);
@@ -118,11 +128,11 @@ pub fn render(
                 });
                 if split_resp.dragged() {
                     let dy = split_resp.drag_delta().y;
-                    let next = (ratio + dy / total_h).clamp(0.32, 0.82);
+                    let next = ((stage_h + dy) / total_h).clamp(min_ratio, max_ratio);
                     srv.stage_split_ratio = next;
                 }
                 if split_resp.double_clicked() {
-                    srv.stage_split_ratio = 0.66;
+                    srv.stage_split_ratio = 0.62_f32.clamp(min_ratio, max_ratio);
                 }
                 if ui.is_rect_visible(split_r) {
                     let c = &theme.colors;
@@ -196,13 +206,15 @@ pub fn render_floating_call_panel(
 
     let c = &theme.colors;
     let safe_caller = sanitize_display_text(&call.label);
+    // Anchor top-right below top bar so it never overlaps the bottom composer Send button,
+    // and use theme-aware surface colors so light themes keep full contrast.
     egui::Area::new(Id::unique("noxa-floating-private-call"))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
+        .anchor(egui::Align2::RIGHT_TOP, vec2(-16.0, 56.0))
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(GLASS_BG)
-                .stroke(Stroke::new(1.0, c.border_accent))
+                .fill(c.bg_raised)
+                .stroke(Stroke::new(1.5, c.border_accent))
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
@@ -244,7 +256,11 @@ pub fn render_floating_call_panel(
                             }
                         } else {
                             if button(ui, theme, "Open Stage", ButtonVariant::Primary).clicked() {
+                                if srv.active_channel_id > 0 {
+                                    actions.push(UiAction::SelectChannel(srv.active_channel_id));
+                                }
                                 srv.center_mode = CenterViewMode::Stage;
+                                srv.composer_scope = ComposerScope::Channel;
                             }
                             if button(ui, theme, "Hang Up", ButtonVariant::Danger).clicked() {
                                 actions.push(UiAction::DisconnectVoice);
@@ -311,6 +327,10 @@ fn render_stage_header(
             ui.horizontal_wrapped(|ui| {
                 if button(ui, theme, "Back to Chat", ButtonVariant::Secondary).clicked() {
                     srv.center_mode = CenterViewMode::ChannelChat;
+                    srv.composer_scope = ComposerScope::Channel;
+                    if srv.active_channel_id > 0 {
+                        actions.push(UiAction::SelectChannel(srv.active_channel_id));
+                    }
                 }
 
                 let heading = srv
@@ -376,10 +396,10 @@ fn render_stage_header(
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 for (layout, name) in [
-                                    (StageLayout::Theater, "Theater"),
-                                    (StageLayout::Stack, "Stack"),
-                                    (StageLayout::Focus, "Focus"),
                                     (StageLayout::Grid, "Grid"),
+                                    (StageLayout::Focus, "Focus"),
+                                    (StageLayout::Stack, "Stack"),
+                                    (StageLayout::Theater, "Theater"),
                                 ] {
                                     let selected = srv.stage_layout == layout;
                                     if button(
@@ -613,6 +633,40 @@ fn render_fullscreen_stage_hud(
     ui.painter()
         .rect_filled(canvas_rect, CornerRadius::ZERO, STAGE_CANVAS_BG);
 
+    // Bottom theme-aware control dock laid out FIRST via Panel::bottom so wrapped rows never clip
+    egui::Panel::bottom("noxa-fullscreen-stage-dock")
+        .default_size(64.0)
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            egui::Frame::NONE
+                .fill(c.bg_raised)
+                .stroke(Stroke::new(1.0, c.border))
+                .corner_radius(CornerRadius::same(12))
+                .outer_margin(egui::Margin::symmetric(16, 8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    render_stage_controls_inner(ui, theme, srv, actions, c);
+                });
+        });
+
+    // Preserve incoming private call and recording notices inside Fullscreen HUD
+    render_incoming_call_banner(ui, theme, srv, actions, anim);
+    if srv.active_call.as_ref().is_some_and(|c| c.recording_active) {
+        egui::Frame::NONE
+            .fill(c.danger.gamma_multiply(0.22))
+            .inner_margin(egui::Margin::symmetric(16, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    badge_pill(ui, theme, "RECORDING ACTIVE", BadgeTone::Danger);
+                    ui.label(
+                        egui::RichText::new("Audio/video in this room is being recorded.")
+                            .size(theme.typography.sm)
+                            .color(c.danger),
+                    );
+                });
+            });
+    }
+
     // Top HUD strip: telemetry pill on left, speaking roster on right
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(16, 12))
@@ -668,23 +722,8 @@ fn render_fullscreen_stage_hud(
             });
         });
 
-    // Video grid occupies the middle of the fullscreen canvas
-    let dock_h = 64.0;
-    let body_h = (ui.available_height() - dock_h).max(120.0);
-    ui.allocate_ui(vec2(ui.available_width(), body_h), |ui| {
-        render_video_grid_area(ui, theme, srv, actions, anim);
-    });
-
-    // Bottom glass control dock
-    egui::Frame::NONE
-        .fill(GLASS_BG)
-        .stroke(Stroke::new(1.0, GLASS_BORDER))
-        .corner_radius(CornerRadius::same(12))
-        .outer_margin(egui::Margin::symmetric(16, 6))
-        .inner_margin(egui::Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            render_stage_controls_inner(ui, theme, srv, actions, c);
-        });
+    // Video grid fills exact remaining area above bottom dock
+    render_video_grid_area(ui, theme, srv, actions, anim);
 }
 
 fn render_stage_video_and_controls(
@@ -815,8 +854,8 @@ fn render_video_grid_area(
                                         ui,
                                         theme,
                                         tile,
-                                        200.0_f32.min(available_w),
-                                        124.0,
+                                        248.0_f32.min(available_w),
+                                        138.0,
                                         speaking,
                                         &mut focus_tile_id,
                                         &mut quality_change,
@@ -923,18 +962,20 @@ fn render_video_tile(
                     };
                     badge_pill(ui, theme, kind_txt, BadgeTone::Neutral);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut q = tile.quality;
-                        egui::ComboBox::from_id_salt(("tile-quality", &tile.id))
-                            .selected_text(q.label())
-                            .width(92.0)
-                            .show_ui(ui, |ui| {
-                                for &opt in StreamQuality::ALL {
-                                    if ui.selectable_label(q == opt, opt.label()).clicked() {
-                                        q = opt;
-                                        *quality_change = Some((tile.id.clone(), opt));
+                        if inner_w >= 210.0 {
+                            let mut q = tile.quality;
+                            egui::ComboBox::from_id_salt(("tile-quality", &tile.id))
+                                .selected_text(q.label())
+                                .width(92.0)
+                                .show_ui(ui, |ui| {
+                                    for &opt in StreamQuality::ALL {
+                                        if ui.selectable_label(q == opt, opt.label()).clicked() {
+                                            q = opt;
+                                            *quality_change = Some((tile.id.clone(), opt));
+                                        }
                                     }
-                                }
-                            });
+                                });
+                        }
                         if icon_button_sized(
                             ui,
                             theme,

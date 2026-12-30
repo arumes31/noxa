@@ -21,7 +21,7 @@ use crate::model::{
     AdminTab, AttachmentItem, CenterViewMode, ChatMessageItem, ComposerScope, DeliveryReceipt,
     DmConversationItem, E2eeBadgeState, FileSortColumn, LinkPreviewKind, PresenceStatus,
     ServerTabState, UiAction, UiState, is_safe_http_url, safe_unit_f32, sanitize_display_text,
-    server_initial,
+    sanitize_multiline_text, server_initial,
 };
 use crate::theme::{Theme, avatar_color_for_key, parse_hex_color, rgb};
 use crate::widgets::{
@@ -154,9 +154,9 @@ pub fn render(
             return;
         }
 
-        let thread_open = srv.active_thread_msg_id.is_some() && ui.available_width() >= 640.0;
+        let thread_open = srv.active_thread_msg_id.is_some() && ui.available_width() >= 480.0;
         if thread_open {
-            let drawer_w = 300.0_f32.min(ui.available_width() * 0.42);
+            let drawer_w = 290.0_f32.min(ui.available_width() * 0.42);
             egui::Panel::right("noxa-thread-drawer")
                 .exact_size(drawer_w)
                 .frame(
@@ -393,15 +393,18 @@ fn render_arctic_dm_row(
             16.0
         };
         let max_name_w = (text_right - text_left - time_w - enc_w - 6.0).max(40.0);
-        let name_galley = ui.painter().layout(
-            safe_title,
+        let top_y = rect.top() + 10.0;
+        let name_clip = Rect::from_min_max(
+            pos2(text_left, rect.top() + 4.0),
+            pos2(text_left + max_name_w, rect.top() + 28.0),
+        );
+        ui.painter().with_clip_rect(name_clip).text(
+            pos2(text_left, top_y + 8.0),
+            Align2::LEFT_CENTER,
+            &safe_title,
             theme.typography.bold_font(theme.typography.body),
             c.text,
-            max_name_w,
         );
-        let top_y = rect.top() + 10.0;
-        ui.painter()
-            .galley(pos2(text_left, top_y), name_galley, c.text);
 
         if dm.e2ee_state != E2eeBadgeState::None {
             let (icon, col) = match dm.e2ee_state {
@@ -520,31 +523,42 @@ fn render_dm_thread_header(
                         c.bg,
                     );
 
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(&safe_title)
-                                .font(theme.typography.display_semibold_font(15.0))
-                                .color(c.text),
-                        );
-                        let status = if !dm.typing_peers.is_empty() {
-                            "typing…"
-                        } else if dm.is_group {
-                            "Encrypted private group"
-                        } else {
-                            match dm.presence {
-                                PresenceStatus::Online => "Online",
-                                PresenceStatus::Away => "Away",
-                                PresenceStatus::Busy => "Busy",
-                                PresenceStatus::Offline => "Offline",
-                            }
-                        };
-                        ui.label(egui::RichText::new(status).size(theme.typography.xs).color(
-                            if !dm.typing_peers.is_empty() {
-                                c.accent
+                    let title_budget = (ui.available_width() - 230.0).clamp(80.0, 260.0);
+                    ui.allocate_ui(vec2(title_budget, 34.0), |ui| {
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&safe_title)
+                                        .font(theme.typography.display_semibold_font(15.0))
+                                        .color(c.text),
+                                )
+                                .truncate(),
+                            );
+                            let status = if !dm.typing_peers.is_empty() {
+                                "typing…"
+                            } else if dm.is_group {
+                                "Encrypted private group"
                             } else {
-                                c.text_faint
-                            },
-                        ));
+                                match dm.presence {
+                                    PresenceStatus::Online => "Online",
+                                    PresenceStatus::Away => "Away",
+                                    PresenceStatus::Busy => "Busy",
+                                    PresenceStatus::Offline => "Offline",
+                                }
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(status).size(theme.typography.xs).color(
+                                        if !dm.typing_peers.is_empty() {
+                                            c.accent
+                                        } else {
+                                            c.text_faint
+                                        },
+                                    ),
+                                )
+                                .truncate(),
+                            );
+                        });
                     });
 
                     render_e2ee_pill(ui, theme, dm.e2ee_state);
@@ -597,7 +611,9 @@ fn render_dm_thread_header(
                         }
                     }
 
-                    if let Some(dm) = &active_dm {
+                    if let Some(dm) = &active_dm
+                        && !dm.is_group
+                    {
                         let target_uid = if !dm.peer_uid.is_empty() {
                             dm.peer_uid.clone()
                         } else {
@@ -668,18 +684,27 @@ fn render_channel_header(
                     None => ("# lobby".to_owned(), "lobby".to_owned(), String::new()),
                 };
 
-                let right_reserve = 176.0;
+                let right_reserve = 196.0;
                 let left_w = (ui.available_width() - right_reserve).max(100.0);
                 ui.allocate_ui(vec2(left_w, 36.0), |ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&title)
-                                        .font(theme.typography.display_semibold_font(16.0))
-                                        .color(c.text),
-                                )
-                                .truncate(),
+                            let badge_reserve = if ch_member_count > 0 { 92.0 } else { 0.0 };
+                            let title_w = (left_w - badge_reserve).max(56.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(title_w, 20.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_max_width(title_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&title)
+                                                .font(theme.typography.display_semibold_font(16.0))
+                                                .color(c.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
                             );
                             if ch_member_count > 0 {
                                 badge_pill(
@@ -946,21 +971,17 @@ fn render_chat_body_and_composer(
 ) {
     let c = &theme.colors;
 
-    // Reserve composer at the bottom cleanly via Panel::bottom so multi-line drafts,
-    // reply bars, and send errors never clip off the viewport.
-    let composer_default_h = if srv.reply_to.is_some() {
-        118.0
-    } else if srv.send_error.is_some() {
-        112.0
-    } else {
-        76.0
-    };
-    let composer_panel_id = Id::unique((
-        "noxa-chat-composer-panel",
-        embedded,
-        srv.reply_to.is_some(),
-        srv.send_error.is_some(),
-    ));
+    // Reserve composer at the bottom via stable Panel::bottom ID so toggling Reply
+    // or send errors never drops TextEdit focus, cursor, or undo state.
+    let typing_active = bubble_mode
+        && srv
+            .active_dm()
+            .is_some_and(|dm| !dm.typing_peers.is_empty());
+    let composer_default_h = 76.0
+        + if srv.reply_to.is_some() { 34.0 } else { 0.0 }
+        + if srv.send_error.is_some() { 32.0 } else { 0.0 }
+        + if typing_active { 30.0 } else { 0.0 };
+    let composer_panel_id = Id::unique(("noxa-chat-composer-panel", embedded));
     egui::Panel::bottom(composer_panel_id)
         .default_size(composer_default_h)
         .frame(egui::Frame::NONE)
@@ -975,12 +996,13 @@ fn render_chat_body_and_composer(
 
             // Send-error banner with non-destructive Restore Draft
             if let Some(err) = srv.send_error.clone() {
+                let safe_err = sanitize_display_text(&err);
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(16, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(&err)
+                                egui::RichText::new(&safe_err)
                                     .size(theme.typography.sm)
                                     .color(c.danger),
                             );
@@ -1002,13 +1024,16 @@ fn render_chat_body_and_composer(
 
     let log_height = ui.available_height().max(80.0);
 
-    // Apply inline search query ONLY while the search bar is open.
+    // Apply inline search query ONLY while the search bar is open, and scope channel
+    // pinned/saved filters strictly to channel chat (never silently hiding DM messages).
     let active_query = if srv.chat_search_open && !embedded {
         srv.chat_search_query.trim().to_ascii_lowercase()
     } else {
         String::new()
     };
-    let needs_filter = !embedded && (srv.pinned_only || srv.saved_only || !active_query.is_empty());
+    let apply_pin_save_filters = !embedded && !bubble_mode;
+    let needs_filter =
+        (apply_pin_save_filters && (srv.pinned_only || srv.saved_only)) || !active_query.is_empty();
 
     let filtered_indices: Option<Vec<usize>> = if needs_filter {
         Some(
@@ -1016,10 +1041,10 @@ fn render_chat_body_and_composer(
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| {
-                    if srv.pinned_only && !m.pinned {
+                    if apply_pin_save_filters && srv.pinned_only && !m.pinned {
                         return false;
                     }
-                    if srv.saved_only && !m.saved {
+                    if apply_pin_save_filters && srv.saved_only && !m.saved {
                         return false;
                     }
                     if !active_query.is_empty()
@@ -1158,13 +1183,14 @@ fn render_chat_body_and_composer(
                             let est = offsets[pos + 1] - offsets[pos];
                             let y0 = ui.cursor().min.y;
                             if bubble_mode {
+                                let is_group_dm = srv.active_dm().is_some_and(|dm| dm.is_group);
                                 render_dm_bubble_row(
                                     ui,
                                     theme,
                                     msg,
                                     row_width,
+                                    is_group_dm,
                                     actions,
-                                    &mut open_thread_local,
                                 );
                                 ui.add_space(8.0);
                             } else {
@@ -1173,6 +1199,7 @@ fn render_chat_body_and_composer(
                                     theme,
                                     msg,
                                     grouped,
+                                    !embedded,
                                     actions,
                                     anim,
                                     &mut open_thread_local,
@@ -1333,7 +1360,7 @@ fn render_thread_drawer(
                                 ui.add_space(4.0);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&root.text)
+                                        egui::RichText::new(sanitize_multiline_text(&root.text))
                                             .size(theme.typography.sm)
                                             .color(c.text),
                                     )
@@ -1386,7 +1413,7 @@ fn render_thread_drawer(
                                     });
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(&rep.text)
+                                            egui::RichText::new(sanitize_multiline_text(&rep.text))
                                                 .size(theme.typography.sm)
                                                 .color(c.text),
                                         )
@@ -1434,14 +1461,15 @@ fn render_dm_bubble_row(
     theme: &Theme,
     msg: &ChatMessageItem,
     row_width: f32,
+    is_group_dm: bool,
     actions: &mut Vec<UiAction>,
-    open_thread_local: &mut Option<u64>,
 ) {
     let c = &theme.colors;
+    let safe_body = sanitize_multiline_text(&msg.text);
     if msg.is_system {
         ui.vertical_centered(|ui| {
             ui.label(
-                egui::RichText::new(&msg.text)
+                egui::RichText::new(sanitize_display_text(&msg.text))
                     .size(theme.typography.xs)
                     .italics()
                     .color(c.text_faint),
@@ -1457,7 +1485,10 @@ fn render_dm_bubble_row(
     let row_builder = egui::UiBuilder::new()
         .id_salt(("dm-msg", msg.id))
         .accessibility_role(Role::ListItem)
-        .accessibility_label(format!("{safe_author}, {safe_ts}: {}", msg.text));
+        .accessibility_label(format!(
+            "{safe_author}, {safe_ts}: {}",
+            sanitize_display_text(&msg.text)
+        ));
 
     ui.scope_builder(row_builder, |ui| {
         let align_layout = if msg.is_self {
@@ -1467,7 +1498,7 @@ fn render_dm_bubble_row(
         };
         ui.with_layout(align_layout, |ui| {
             let fill = if msg.is_self {
-                c.accent.gamma_multiply(0.11).blend(c.bg_panel)
+                c.bg_panel.blend(c.accent.gamma_multiply(0.11))
             } else {
                 c.bg_panel
             };
@@ -1487,6 +1518,17 @@ fn render_dm_bubble_row(
                 .show(ui, |ui| {
                     ui.set_max_width(bubble_max_w);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        // Sender identity header inside incoming group DM bubbles
+                        if is_group_dm && !msg.is_self && !safe_author.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&safe_author)
+                                    .size(theme.typography.xs)
+                                    .strong()
+                                    .color(c.accent),
+                            );
+                            ui.add_space(2.0);
+                        }
+
                         // Reply chip if replying
                         if let Some(reply) = &msg.reply_to {
                             render_reply_chip(ui, theme, reply);
@@ -1494,7 +1536,7 @@ fn render_dm_bubble_row(
                         }
 
                         // Markdown / code / mentions body
-                        render_rich_message_body(ui, theme, &msg.text, actions);
+                        render_rich_message_body(ui, theme, &safe_body, actions);
 
                         // Attachments (Arctic `.file-chip` or Voice Note waveform)
                         for att in &msg.attachments {
@@ -1506,16 +1548,22 @@ fn render_dm_bubble_row(
                             }
                         }
 
+                        // Inline poll inside DM bubble
+                        if let Some(poll) = &msg.poll {
+                            ui.add_space(4.0);
+                            render_poll_card(ui, theme, poll, actions);
+                        }
+
                         // Link previews
                         if let Some(preview) = &msg.link_preview {
                             ui.add_space(4.0);
                             render_link_preview(ui, theme, preview, actions);
                         }
 
-                        // Reactions + bottom-right metadata (edited + timestamp + E2EE lock + receipt)
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if !msg.reactions.is_empty() {
+                        // Reactions row (wrapped cleanly above metadata so narrow bubbles never crowd)
+                        if !msg.reactions.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
                                 for rx in &msg.reactions {
                                     let label = format!(
                                         "{} {}",
@@ -1540,47 +1588,48 @@ fn render_dm_bubble_row(
                                         });
                                     }
                                 }
+                            });
+                        }
+
+                        // Bottom-right metadata (edited + timestamp + E2EE lock + receipt)
+                        ui.add_space(3.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(receipt) = msg.receipt {
+                                render_receipt_icon(ui, theme, receipt);
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if let Some(receipt) = msg.receipt {
-                                        render_receipt_icon(ui, theme, receipt);
-                                    }
-                                    match msg.e2ee_state {
-                                        E2eeBadgeState::None => {}
-                                        E2eeBadgeState::Encrypted => {
-                                            inline_icon(ui, Icon::Lock, 11.5, c.online);
-                                        }
-                                        E2eeBadgeState::Verified => {
-                                            inline_icon(ui, Icon::Shield, 11.5, c.accent);
-                                        }
-                                        E2eeBadgeState::Warning => {
-                                            inline_icon(ui, Icon::Warning, 11.5, c.warn);
-                                        }
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(&safe_ts)
-                                            .font(theme.typography.mono_font(10.5))
-                                            .color(c.text_faint),
-                                    );
-                                    if msg.edited {
-                                        ui.label(
-                                            egui::RichText::new("(edited)")
-                                                .size(10.5)
-                                                .color(c.text_faint),
-                                        );
-                                    }
-                                },
+                            match msg.e2ee_state {
+                                E2eeBadgeState::None => {}
+                                E2eeBadgeState::Encrypted => {
+                                    inline_icon(ui, Icon::Lock, 11.5, c.online);
+                                }
+                                E2eeBadgeState::Verified => {
+                                    inline_icon(ui, Icon::Shield, 11.5, c.accent);
+                                }
+                                E2eeBadgeState::Warning => {
+                                    inline_icon(ui, Icon::Warning, 11.5, c.warn);
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new(&safe_ts)
+                                    .font(theme.typography.mono_font(10.5))
+                                    .color(c.text_faint),
                             );
+                            if msg.edited {
+                                ui.label(
+                                    egui::RichText::new("(edited)")
+                                        .size(10.5)
+                                        .color(c.text_faint),
+                                );
+                            }
                         });
                     });
                 })
                 .response;
 
-            // Right-click context menu on DM bubbles
+            // Right-click context menu on DM bubbles (no Open Thread in DM view)
             frame_resp.context_menu(|ui| {
-                render_message_context_menu(ui, msg, actions, open_thread_local);
+                let mut ignored_thread = None;
+                render_message_context_menu(ui, msg, false, actions, &mut ignored_thread);
             });
         });
     });
@@ -1589,20 +1638,23 @@ fn render_dm_bubble_row(
 /// Midnight Channel message row (`midnight.css .msg.rich`): transparent resting surface,
 /// subtle hover wash, consecutive message grouping, floating hover action bar, and
 /// right-click context menu.
+#[allow(clippy::too_many_arguments)]
 fn render_channel_message_row(
     ui: &mut Ui,
     theme: &Theme,
     msg: &ChatMessageItem,
     grouped: bool,
+    allow_thread_drawer: bool,
     actions: &mut Vec<UiAction>,
     _anim: &AnimationClock,
     open_thread_local: &mut Option<u64>,
 ) {
     let c = &theme.colors;
+    let safe_body = sanitize_multiline_text(&msg.text);
     if msg.is_system {
         ui.vertical_centered(|ui| {
             ui.label(
-                egui::RichText::new(&msg.text)
+                egui::RichText::new(sanitize_display_text(&msg.text))
                     .size(theme.typography.sm)
                     .italics()
                     .color(c.text_faint),
@@ -1616,7 +1668,10 @@ fn render_channel_message_row(
     let row_builder = egui::UiBuilder::new()
         .id_salt(("msg", msg.id))
         .accessibility_role(Role::ListItem)
-        .accessibility_label(format!("{safe_author}, {safe_ts}: {}", msg.text));
+        .accessibility_label(format!(
+            "{safe_author}, {safe_ts}: {}",
+            sanitize_display_text(&msg.text)
+        ));
 
     let state_id = Id::unique(("msg-row-hover-state", msg.id));
     let prev_state = ui.ctx().data(|d| {
@@ -1670,109 +1725,110 @@ fn render_channel_message_row(
                     }
 
                     ui.vertical(|ui| {
-                        // Header row (or compact hover toolbar row when grouped)
-                        if !grouped || show_toolbar {
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(24.0);
-                                if !grouped {
-                                    ui.label(
-                                        egui::RichText::new(&safe_author)
-                                            .size(theme.typography.body)
-                                            .strong()
-                                            .color(if msg.is_self { c.accent } else { c.text }),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(&safe_ts)
-                                            .font(theme.typography.mono_font(theme.typography.xs))
-                                            .color(c.text_faint),
-                                    );
-                                    match msg.e2ee_state {
-                                        E2eeBadgeState::None => {}
-                                        E2eeBadgeState::Encrypted => {
-                                            inline_icon(ui, Icon::Lock, 12.0, c.online);
-                                        }
-                                        E2eeBadgeState::Verified => {
-                                            inline_icon(ui, Icon::Shield, 12.0, c.accent);
-                                        }
-                                        E2eeBadgeState::Warning => {
-                                            inline_icon(ui, Icon::Warning, 12.0, c.warn);
-                                        }
+                        // Header + always-mounted hover/focus action bar (zero height jitter &
+                        // preserves Tab accessibility for grouped and non-grouped rows alike)
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(24.0);
+                            if !grouped {
+                                ui.label(
+                                    egui::RichText::new(&safe_author)
+                                        .size(theme.typography.body)
+                                        .strong()
+                                        .color(if msg.is_self { c.accent } else { c.text }),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&safe_ts)
+                                        .font(theme.typography.mono_font(theme.typography.xs))
+                                        .color(c.text_faint),
+                                );
+                                match msg.e2ee_state {
+                                    E2eeBadgeState::None => {}
+                                    E2eeBadgeState::Encrypted => {
+                                        inline_icon(ui, Icon::Lock, 12.0, c.online);
                                     }
-                                    if msg.edited {
-                                        ui.label(
-                                            egui::RichText::new("(edited)")
-                                                .size(theme.typography.xs)
-                                                .color(c.text_faint),
-                                        );
+                                    E2eeBadgeState::Verified => {
+                                        inline_icon(ui, Icon::Shield, 12.0, c.accent);
                                     }
-                                    if msg.pinned {
-                                        badge_pill(ui, theme, "Pinned", BadgeTone::Warn);
-                                    }
-                                    if let Some(receipt) = msg.receipt {
-                                        render_receipt_icon(ui, theme, receipt);
+                                    E2eeBadgeState::Warning => {
+                                        inline_icon(ui, Icon::Warning, 12.0, c.warn);
                                     }
                                 }
+                                if msg.edited {
+                                    ui.label(
+                                        egui::RichText::new("(edited)")
+                                            .size(theme.typography.xs)
+                                            .color(c.text_faint),
+                                    );
+                                }
+                                if msg.pinned {
+                                    badge_pill(ui, theme, "Pinned", BadgeTone::Warn);
+                                }
+                                if let Some(receipt) = msg.receipt {
+                                    render_receipt_icon(ui, theme, receipt);
+                                }
+                            }
 
-                                // Hover/focus action pill (`midnight.css .msg-actions`)
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let save_r = icon_button_sized_visible(
-                                            ui,
-                                            theme,
-                                            Icon::Bookmark,
-                                            if msg.saved {
-                                                "Remove from saved"
-                                            } else {
-                                                "Save message"
-                                            },
-                                            vec2(24.0, 24.0),
-                                            msg.saved,
-                                            false,
-                                            show_toolbar,
-                                        );
-                                        any_action_focused |= save_r.has_focus();
-                                        if save_r.clicked() {
-                                            actions.push(UiAction::ToggleSaveMessage(msg.id));
-                                        }
+                            // Hover/focus action pill (`midnight.css .msg-actions`)
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let save_r = icon_button_sized_visible(
+                                        ui,
+                                        theme,
+                                        Icon::Bookmark,
+                                        if msg.saved {
+                                            "Remove from saved"
+                                        } else {
+                                            "Save message"
+                                        },
+                                        vec2(24.0, 24.0),
+                                        msg.saved,
+                                        false,
+                                        show_toolbar,
+                                    );
+                                    any_action_focused |= save_r.has_focus();
+                                    if save_r.clicked() {
+                                        actions.push(UiAction::ToggleSaveMessage(msg.id));
+                                    }
 
-                                        let pin_r = icon_button_sized_visible(
-                                            ui,
-                                            theme,
-                                            Icon::Pin,
-                                            if msg.pinned {
-                                                "Unpin message"
-                                            } else {
-                                                "Pin message"
-                                            },
-                                            vec2(24.0, 24.0),
-                                            msg.pinned,
-                                            false,
-                                            show_toolbar,
-                                        );
-                                        any_action_focused |= pin_r.has_focus();
-                                        if pin_r.clicked() {
-                                            actions.push(UiAction::TogglePinMessage(msg.id));
-                                        }
+                                    let pin_r = icon_button_sized_visible(
+                                        ui,
+                                        theme,
+                                        Icon::Pin,
+                                        if msg.pinned {
+                                            "Unpin message"
+                                        } else {
+                                            "Pin message"
+                                        },
+                                        vec2(24.0, 24.0),
+                                        msg.pinned,
+                                        false,
+                                        show_toolbar,
+                                    );
+                                    any_action_focused |= pin_r.has_focus();
+                                    if pin_r.clicked() {
+                                        actions.push(UiAction::TogglePinMessage(msg.id));
+                                    }
 
-                                        let react_r = icon_button_sized_visible(
-                                            ui,
-                                            theme,
-                                            Icon::Emoji,
-                                            "Quick react",
-                                            vec2(24.0, 24.0),
-                                            false,
-                                            false,
-                                            show_toolbar,
-                                        );
-                                        any_action_focused |= react_r.has_focus();
-                                        if react_r.clicked() {
-                                            actions.push(UiAction::ToggleReaction {
-                                                message_id: msg.id,
-                                                emoji: "👍".to_owned(),
-                                            });
-                                        }
+                                    let react_r = icon_button_sized_visible(
+                                        ui,
+                                        theme,
+                                        Icon::Emoji,
+                                        "Quick react",
+                                        vec2(24.0, 24.0),
+                                        false,
+                                        false,
+                                        show_toolbar,
+                                    );
+                                    any_action_focused |= react_r.has_focus();
+                                    if react_r.clicked() {
+                                        actions.push(UiAction::ToggleReaction {
+                                            message_id: msg.id,
+                                            emoji: "+1".to_owned(),
+                                        });
+                                    }
 
+                                    if allow_thread_drawer {
                                         let thread_r = icon_button_sized_visible(
                                             ui,
                                             theme,
@@ -1787,41 +1843,41 @@ fn render_channel_message_row(
                                         if thread_r.clicked() {
                                             *open_thread_local = Some(msg.id);
                                         }
+                                    }
 
-                                        let reply_r = icon_button_sized_visible(
-                                            ui,
-                                            theme,
-                                            Icon::Reply,
-                                            "Reply to message",
-                                            vec2(24.0, 24.0),
-                                            false,
-                                            false,
-                                            show_toolbar,
-                                        );
-                                        any_action_focused |= reply_r.has_focus();
-                                        if reply_r.clicked() {
-                                            actions.push(UiAction::ReplyToMessage(msg.id));
-                                        }
+                                    let reply_r = icon_button_sized_visible(
+                                        ui,
+                                        theme,
+                                        Icon::Reply,
+                                        "Reply to message",
+                                        vec2(24.0, 24.0),
+                                        false,
+                                        false,
+                                        show_toolbar,
+                                    );
+                                    any_action_focused |= reply_r.has_focus();
+                                    if reply_r.clicked() {
+                                        actions.push(UiAction::ReplyToMessage(msg.id));
+                                    }
 
-                                        let copy_r = icon_button_sized_visible(
-                                            ui,
-                                            theme,
-                                            Icon::Copy,
-                                            "Copy message text",
-                                            vec2(24.0, 24.0),
-                                            false,
-                                            false,
-                                            show_toolbar,
-                                        );
-                                        any_action_focused |= copy_r.has_focus();
-                                        if copy_r.clicked() {
-                                            ui.ctx().copy_text(msg.text.clone());
-                                            actions.push(UiAction::CopyMessageText(msg.id));
-                                        }
-                                    },
-                                );
-                            });
-                        }
+                                    let copy_r = icon_button_sized_visible(
+                                        ui,
+                                        theme,
+                                        Icon::Copy,
+                                        "Copy message text",
+                                        vec2(24.0, 24.0),
+                                        false,
+                                        false,
+                                        show_toolbar,
+                                    );
+                                    any_action_focused |= copy_r.has_focus();
+                                    if copy_r.clicked() {
+                                        ui.ctx().copy_text(safe_body.clone());
+                                        actions.push(UiAction::CopyMessageText(msg.id));
+                                    }
+                                },
+                            );
+                        });
 
                         // Reply chip
                         if let Some(reply) = &msg.reply_to {
@@ -1829,7 +1885,7 @@ fn render_channel_message_row(
                         }
 
                         // Selectable body with markdown code blocks & @mention pills
-                        render_rich_message_body(ui, theme, &msg.text, actions);
+                        render_rich_message_body(ui, theme, &safe_body, actions);
 
                         // Attachments & voice notes
                         for att in &msg.attachments {
@@ -1891,7 +1947,7 @@ fn render_channel_message_row(
             .response;
 
         frame_resp.context_menu(|ui| {
-            render_message_context_menu(ui, msg, actions, open_thread_local);
+            render_message_context_menu(ui, msg, allow_thread_drawer, actions, open_thread_local);
         });
 
         let now_hovered = ui.rect_contains_pointer(frame_resp.rect);
@@ -1909,6 +1965,7 @@ fn render_channel_message_row(
 fn render_message_context_menu(
     ui: &mut Ui,
     msg: &ChatMessageItem,
+    allow_thread_drawer: bool,
     actions: &mut Vec<UiAction>,
     open_thread_local: &mut Option<u64>,
 ) {
@@ -1917,12 +1974,12 @@ fn render_message_context_menu(
         actions.push(UiAction::ReplyToMessage(msg.id));
         ui.close();
     }
-    if ui.button("Open Thread").clicked() {
+    if allow_thread_drawer && ui.button("Open Thread").clicked() {
         *open_thread_local = Some(msg.id);
         ui.close();
     }
     if ui.button("Copy Text").clicked() {
-        ui.ctx().copy_text(msg.text.clone());
+        ui.ctx().copy_text(sanitize_multiline_text(&msg.text));
         actions.push(UiAction::CopyMessageText(msg.id));
         ui.close();
     }
@@ -2036,7 +2093,7 @@ fn render_rich_message_body(ui: &mut Ui, theme: &Theme, text: &str, actions: &mu
                     rest = stripped;
                 }
             } else {
-                render_inline_formatted_text(ui, theme, rest);
+                render_inline_formatted_text(ui, theme, &rest[start..]);
                 break;
             }
         } else {
@@ -2720,10 +2777,21 @@ fn render_files_pane(
         .inner_margin(egui::Margin::symmetric(16, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("# {ch_name}  /  Files"))
-                        .font(theme.typography.semibold_font(theme.typography.sm))
-                        .color(c.text),
+                let crumb_w = (ui.available_width() - 360.0).clamp(90.0, 240.0);
+                ui.allocate_ui_with_layout(
+                    vec2(crumb_w, 24.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(crumb_w);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("# {ch_name}  /  Files"))
+                                    .font(theme.typography.semibold_font(theme.typography.sm))
+                                    .color(c.text),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
                 ui.add_space(10.0);
                 let search_w = (ui.available_width() - 120.0).clamp(110.0, 260.0);
@@ -2750,7 +2818,9 @@ fn render_files_pane(
         .iter()
         .flat_map(|m| m.attachments.iter().cloned())
         .collect();
-    let total_bytes: u64 = all_files.iter().map(|a| a.size_bytes).sum();
+    let total_bytes: u64 = all_files
+        .iter()
+        .fold(0_u64, |acc, a| acc.saturating_add(a.size_bytes));
 
     // Storage Quota summary bar
     egui::Frame::NONE
@@ -2800,7 +2870,7 @@ fn render_files_pane(
         .collect();
 
     let sort_col = srv.file_sort_col;
-    let sort_asc = srv.file_sort_asc;
+    let sort_desc = srv.file_sort_desc;
     files.sort_by(|a, b| {
         let ord = match sort_col {
             FileSortColumn::Name => a
@@ -2811,7 +2881,7 @@ fn render_files_pane(
             FileSortColumn::Size => a.size_bytes.cmp(&b.size_bytes),
             FileSortColumn::Encrypted => a.encrypted.cmp(&b.encrypted),
         };
-        if sort_asc { ord } else { ord.reverse() }
+        if sort_desc { ord.reverse() } else { ord }
     });
 
     if files.is_empty() {
@@ -2837,7 +2907,7 @@ fn render_files_pane(
     let col_enc = 88.0;
     let col_size = 84.0;
     let col_kind = 68.0;
-    let col_name = (total_w - col_action - col_enc - col_size - col_kind - 24.0).max(100.0);
+    let col_name = (total_w - col_action - col_enc - col_size - col_kind - 40.0).max(100.0);
 
     egui::Frame::NONE
         .fill(c.bg_raised)
@@ -2985,10 +3055,10 @@ fn render_file_sort_header(
         ui.painter()
             .galley(pos2(rect.left(), rect.center().y - g.size().y * 0.5), g, fg);
         if active {
-            let icon = if srv.file_sort_asc {
-                Icon::ChevronUp
-            } else {
+            let icon = if srv.file_sort_desc {
                 Icon::ChevronDown
+            } else {
+                Icon::ChevronUp
             };
             paint_icon(
                 ui,
@@ -3003,10 +3073,10 @@ fn render_file_sort_header(
     }
     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
         if srv.file_sort_col == col {
-            srv.file_sort_asc = !srv.file_sort_asc;
+            srv.file_sort_desc = !srv.file_sort_desc;
         } else {
             srv.file_sort_col = col;
-            srv.file_sort_asc = true;
+            srv.file_sort_desc = false;
         }
     }
 }
@@ -3176,24 +3246,36 @@ fn render_composer(
                     "chat-composer-input"
                 });
                 let is_focused = ui.memory(|m| m.has_focus(composer_id));
-                let enter_submit = can_compose
+                // Always consume plain Enter when focused so empty/whitespace drafts
+                // never insert blank newlines, and evaluate non-empty AFTER TextEdit
+                // processes same-frame text input.
+                let plain_enter_pressed = can_compose
                     && is_focused
-                    && !srv.composer_text.trim().is_empty()
                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
 
                 let char_count = srv.composer_text.chars().count();
                 let show_counter = char_count > 1200;
                 let right_reserve = if show_counter { 132.0 } else { 78.0 };
                 let input_w = (ui.available_width() - right_reserve).max(96.0);
-                let resp = ui.add_enabled(
-                    can_compose,
-                    TextEdit::multiline(&mut srv.composer_text)
-                        .id(composer_id)
-                        .desired_rows(1)
-                        .hint_text(placeholder)
-                        .desired_width(input_w)
-                        .font(theme.typography.body_font(theme.typography.body)),
-                );
+                let resp = ScrollArea::vertical()
+                    .id_salt(if embedded {
+                        "stage-chat-composer-scroll"
+                    } else {
+                        "chat-composer-scroll"
+                    })
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        ui.add_enabled(
+                            can_compose,
+                            TextEdit::multiline(&mut srv.composer_text)
+                                .id(composer_id)
+                                .desired_rows(1)
+                                .hint_text(placeholder)
+                                .desired_width(input_w)
+                                .font(theme.typography.body_font(theme.typography.body)),
+                        )
+                    })
+                    .inner;
                 resp.widget_info(|| {
                     let mut info = WidgetInfo::text_edit(
                         can_compose,
@@ -3218,6 +3300,7 @@ fn render_composer(
                 }
 
                 let can_send = can_compose && !srv.composer_text.trim().is_empty();
+                let enter_submit = plain_enter_pressed && can_send;
                 let send_clicked =
                     button_enabled(ui, theme, "Send", ButtonVariant::Primary, can_send).clicked();
 
@@ -3238,10 +3321,15 @@ fn render_composer(
                             });
                         }
                     } else {
+                        let scope = if embedded {
+                            ComposerScope::Channel
+                        } else {
+                            srv.composer_scope
+                        };
                         actions.push(UiAction::SendMessage {
                             channel_id: srv.active_channel_id,
                             dm_id: None,
-                            scope: srv.composer_scope,
+                            scope,
                             text,
                             reply_to_id,
                         });

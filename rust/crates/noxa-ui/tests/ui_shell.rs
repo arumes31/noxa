@@ -2488,6 +2488,9 @@ fn wave3_arctic_dm_5col_files_thread_drawer_split_stage_theater_and_floating_cal
     assert!(find_ak_node_rect(&out, "Collapse theater side panel").is_some());
 
     state.servers[0].stage_fullscreen = true;
+    if let Some(call) = state.servers[0].active_call.as_mut() {
+        call.recording_active = true;
+    }
     let (out, _) = run_shell_frame(
         &ctx,
         &mut shell,
@@ -2496,4 +2499,22 @@ fn wave3_arctic_dm_5col_files_thread_drawer_split_stage_theater_and_floating_cal
         0.016,
     );
     assert!(find_ak_node_rect(&out, "Exit Fullscreen").is_some());
+    assert!(find_ak_node_rect(&out, "RECORDING ACTIVE").is_some());
+
+    // Pressing Escape exits Stage fullscreen when no modal is open
+    let mut esc_in = raw_input_sized(1400.0, 900.0);
+    esc_in.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, esc_acts) = run_shell_frame(&ctx, &mut shell, &mut state, esc_in, 0.016);
+    assert!(!state.servers[0].stage_fullscreen);
+    assert!(
+        esc_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::ToggleStageFullscreen))
+    );
 }
