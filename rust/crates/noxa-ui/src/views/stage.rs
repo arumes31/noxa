@@ -256,11 +256,9 @@ pub fn render_floating_call_panel(
                             }
                         } else {
                             if button(ui, theme, "Open Stage", ButtonVariant::Primary).clicked() {
-                                if srv.active_channel_id > 0 {
-                                    actions.push(UiAction::SelectChannel(srv.active_channel_id));
-                                }
                                 srv.center_mode = CenterViewMode::Stage;
                                 srv.composer_scope = ComposerScope::Channel;
+                                actions.push(UiAction::OpenStage);
                             }
                             if button(ui, theme, "Hang Up", ButtonVariant::Danger).clicked() {
                                 actions.push(UiAction::DisconnectVoice);
@@ -520,7 +518,15 @@ fn render_theater_split(
                     {
                         srv.stage_side_tab = StageSideTab::Chat;
                     }
-                    let viewers_label = format!("Viewers ({})", srv.members.len());
+                    let viewers_count = if srv.voice_channel_id > 0 {
+                        srv.members
+                            .iter()
+                            .filter(|m| m.voice_channel_id == srv.voice_channel_id)
+                            .count()
+                    } else {
+                        0
+                    };
+                    let viewers_label = format!("Viewers ({viewers_count})");
                     if button(
                         ui,
                         theme,
@@ -566,7 +572,14 @@ fn render_theater_split(
                         egui::Frame::NONE
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
-                                for m in &srv.members {
+                                let voice_ch = srv.voice_channel_id;
+                                let mut any = false;
+                                for m in srv
+                                    .members
+                                    .iter()
+                                    .filter(|m| voice_ch > 0 && m.voice_channel_id == voice_ch)
+                                {
+                                    any = true;
                                     let nick = sanitize_display_text(&m.nickname);
                                     ui.horizontal(|ui| {
                                         let (av_r, _) = ui
@@ -609,6 +622,13 @@ fn render_theater_split(
                                     });
                                     ui.add_space(6.0);
                                 }
+                                if !any {
+                                    ui.label(
+                                        egui::RichText::new("No viewers in this voice channel.")
+                                            .size(theme.typography.xs)
+                                            .color(c.text_faint),
+                                    );
+                                }
                             });
                     });
             }
@@ -619,8 +639,10 @@ fn render_theater_split(
     render_stage_video_and_controls(ui, theme, srv, actions, anim);
 }
 
-/// Auto-hiding Fullscreen HUD (`arctic-stage.css`): full `#060b10` canvas, top-left telemetry pill,
-/// top-right speaking roster, and bottom-center glass control dock.
+/// Auto-hiding Fullscreen HUD (`arctic-stage.css` / `fullscreen-hud-state.js`):
+/// full `#060b10` canvas, top-left telemetry pill, top-right speaking roster,
+/// and bottom-center glass control dock that hides after 2.5s of pointer/keyboard
+/// inactivity unless controls hold focus or an open menu is active.
 fn render_fullscreen_stage_hud(
     ui: &mut Ui,
     theme: &Theme,
@@ -628,28 +650,64 @@ fn render_fullscreen_stage_hud(
     actions: &mut Vec<UiAction>,
     anim: &AnimationClock,
 ) {
+    const FULLSCREEN_HUD_HIDE_SECS: f64 = 2.5;
     let c = &theme.colors;
     let canvas_rect = ui.available_rect_before_wrap();
     ui.painter()
         .rect_filled(canvas_rect, CornerRadius::ZERO, STAGE_CANVAS_BG);
 
-    // Bottom theme-aware control dock laid out FIRST via Panel::bottom so wrapped rows never clip
-    egui::Panel::bottom("noxa-fullscreen-stage-dock")
-        .default_size(64.0)
-        .frame(egui::Frame::NONE)
-        .show(ui, |ui| {
-            egui::Frame::NONE
-                .fill(c.bg_raised)
-                .stroke(Stroke::new(1.0, c.border))
-                .corner_radius(CornerRadius::same(12))
-                .outer_margin(egui::Margin::symmetric(16, 8))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    render_stage_controls_inner(ui, theme, srv, actions, c);
-                });
-        });
+    let now = ui.ctx().input(|i| i.time);
+    let hud_ts_id = Id::unique(("noxa-fullscreen-hud-last-active", &srv.tab_id));
+    let had_input = ui.ctx().input(|i| {
+        i.pointer.delta() != egui::Vec2::ZERO
+            || i.pointer.any_pressed()
+            || i.pointer.any_down()
+            || i.smooth_scroll_delta != egui::Vec2::ZERO
+            || i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key { pressed: true, .. }
+                        | egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { .. }
+                )
+            })
+    });
+    let keep_pinned =
+        ui.ctx().memory(|m| m.focused().is_some()) || ui.ctx().egui_is_using_pointer();
+    let last_active = ui.ctx().data_mut(|d| {
+        let ts = d.get_temp_mut_or(hud_ts_id, now);
+        if had_input || keep_pinned || *ts > now {
+            *ts = now;
+        }
+        *ts
+    });
+    let elapsed = (now - last_active).max(0.0);
+    let hud_visible = keep_pinned || elapsed < FULLSCREEN_HUD_HIDE_SECS;
+    if hud_visible && !keep_pinned {
+        let remaining = (FULLSCREEN_HUD_HIDE_SECS - elapsed).max(0.05);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+    }
 
-    // Preserve incoming private call and recording notices inside Fullscreen HUD
+    // Bottom theme-aware control dock laid out FIRST via Panel::bottom so wrapped rows never clip
+    if hud_visible {
+        egui::Panel::bottom("noxa-fullscreen-stage-dock")
+            .default_size(64.0)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .fill(c.bg_raised)
+                    .stroke(Stroke::new(1.0, c.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .outer_margin(egui::Margin::symmetric(16, 8))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        render_stage_controls_inner(ui, theme, srv, actions, c);
+                    });
+            });
+    }
+
+    // Always preserve incoming private call and recording notices inside Fullscreen HUD
     render_incoming_call_banner(ui, theme, srv, actions, anim);
     if srv.active_call.as_ref().is_some_and(|c| c.recording_active) {
         egui::Frame::NONE
@@ -667,60 +725,65 @@ fn render_fullscreen_stage_hud(
             });
     }
 
-    // Top HUD strip: telemetry pill on left, speaking roster on right
-    egui::Frame::NONE
-        .inner_margin(egui::Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(tile) = srv
-                    .video_tiles
-                    .iter()
-                    .find(|t| t.focused)
-                    .or_else(|| srv.video_tiles.first())
-                {
-                    let owner = sanitize_display_text(&tile.owner_name);
-                    let stats = tile.stats_summary();
-                    egui::Frame::NONE
-                        .fill(GLASS_BG)
-                        .stroke(Stroke::new(1.0, GLASS_BORDER))
-                        .corner_radius(CornerRadius::same(99))
-                        .inner_margin(egui::Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if tile.is_live {
-                                    badge_pill(ui, theme, "LIVE", BadgeTone::Live);
-                                }
-                                ui.label(
-                                    egui::RichText::new(&owner).strong().color(Color32::WHITE),
-                                );
-                                if !stats.is_empty() {
+    // Top HUD strip: telemetry pill on left, speaking roster on right (auto-hides after 2.5s)
+    if hud_visible {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tile) = srv
+                        .video_tiles
+                        .iter()
+                        .find(|t| t.focused)
+                        .or_else(|| srv.video_tiles.first())
+                    {
+                        let owner = sanitize_display_text(&tile.owner_name);
+                        let stats = tile.stats_summary();
+                        egui::Frame::NONE
+                            .fill(GLASS_BG)
+                            .stroke(Stroke::new(1.0, GLASS_BORDER))
+                            .corner_radius(CornerRadius::same(99))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if tile.is_live {
+                                        badge_pill(ui, theme, "LIVE", BadgeTone::Live);
+                                    }
                                     ui.label(
-                                        egui::RichText::new(stats)
-                                            .font(theme.typography.mono_font(theme.typography.xs))
-                                            .color(Color32::from_gray(210)),
+                                        egui::RichText::new(&owner).strong().color(Color32::WHITE),
                                     );
-                                }
+                                    if !stats.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(stats)
+                                                .font(
+                                                    theme.typography.mono_font(theme.typography.xs),
+                                                )
+                                                .color(Color32::from_gray(210)),
+                                        );
+                                    }
+                                });
                             });
-                        });
-                }
+                    }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if button(ui, theme, "Exit Fullscreen", ButtonVariant::Secondary).clicked() {
-                        srv.stage_fullscreen = false;
-                        actions.push(UiAction::ToggleStageFullscreen);
-                    }
-                    // Speaking roster pills
-                    for m in srv.members.iter().filter(|m| m.speaking).take(4) {
-                        badge_pill(
-                            ui,
-                            theme,
-                            &sanitize_display_text(&m.nickname),
-                            BadgeTone::Accent,
-                        );
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, theme, "Exit Fullscreen", ButtonVariant::Secondary).clicked()
+                        {
+                            srv.stage_fullscreen = false;
+                            actions.push(UiAction::ToggleStageFullscreen);
+                        }
+                        // Speaking roster pills
+                        for m in srv.members.iter().filter(|m| m.speaking).take(4) {
+                            badge_pill(
+                                ui,
+                                theme,
+                                &sanitize_display_text(&m.nickname),
+                                BadgeTone::Accent,
+                            );
+                        }
+                    });
                 });
             });
-        });
+    }
 
     // Video grid fills exact remaining area above bottom dock
     render_video_grid_area(ui, theme, srv, actions, anim);

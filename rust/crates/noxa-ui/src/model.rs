@@ -1829,6 +1829,7 @@ pub enum UiAction {
         video: bool,
     },
     SetStageLayout(StageLayout),
+    OpenStage,
     ToggleStageFullscreen,
     FocusVideoTile(String),
     SetVideoTileQuality {
@@ -2011,6 +2012,7 @@ impl fmt::Debug for UiAction {
                 .field("video", video)
                 .finish(),
             Self::SetStageLayout(v) => f.debug_tuple("SetStageLayout").field(v).finish(),
+            Self::OpenStage => f.write_str("OpenStage"),
             Self::ToggleStageFullscreen => f.write_str("ToggleStageFullscreen"),
             Self::FocusVideoTile(v) => f.debug_tuple("FocusVideoTile").field(v).finish(),
             Self::SetVideoTileQuality { tile_id, quality } => f

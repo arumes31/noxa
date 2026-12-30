@@ -154,7 +154,8 @@ pub fn render(
             return;
         }
 
-        let thread_open = srv.active_thread_msg_id.is_some() && ui.available_width() >= 480.0;
+        let can_open_thread_drawer = ui.available_width() >= 480.0;
+        let thread_open = srv.active_thread_msg_id.is_some() && can_open_thread_drawer;
         if thread_open {
             let drawer_w = 290.0_f32.min(ui.available_width() * 0.42);
             egui::Panel::right("noxa-thread-drawer")
@@ -169,7 +170,16 @@ pub fn render(
                 });
         }
 
-        render_chat_body_and_composer(ui, theme, srv, actions, anim, false, false);
+        render_chat_body_and_composer(
+            ui,
+            theme,
+            srv,
+            actions,
+            anim,
+            false,
+            false,
+            can_open_thread_drawer,
+        );
     });
 }
 
@@ -181,7 +191,7 @@ pub(crate) fn render_embedded_chat_pane(
     actions: &mut Vec<UiAction>,
     anim: &AnimationClock,
 ) {
-    render_chat_body_and_composer(ui, theme, srv, actions, anim, false, true);
+    render_chat_body_and_composer(ui, theme, srv, actions, anim, false, true, false);
 }
 
 /// 2-Column Arctic DM View (`arctic-dm.css`: 250-300px conversation list + right bubble thread).
@@ -217,7 +227,7 @@ fn render_arctic_dm_workspace(
     }
 
     render_recording_banner(ui, theme, srv);
-    render_chat_body_and_composer(ui, theme, srv, actions, anim, true, false);
+    render_chat_body_and_composer(ui, theme, srv, actions, anim, true, false, false);
 }
 
 /// Left column of the 2-Column Arctic DM view (`arctic-dm.css .dm-list`).
@@ -960,6 +970,7 @@ fn render_recording_banner(ui: &mut Ui, theme: &Theme, srv: &ServerTabState) {
 }
 
 /// Shared virtualized message list + typing indicator + send-error banner + composer.
+#[allow(clippy::too_many_arguments)]
 fn render_chat_body_and_composer(
     ui: &mut Ui,
     theme: &Theme,
@@ -968,6 +979,7 @@ fn render_chat_body_and_composer(
     anim: &AnimationClock,
     bubble_mode: bool,
     embedded: bool,
+    allow_thread_drawer: bool,
 ) {
     let c = &theme.colors;
 
@@ -1199,7 +1211,7 @@ fn render_chat_body_and_composer(
                                     theme,
                                     msg,
                                     grouped,
-                                    !embedded,
+                                    allow_thread_drawer,
                                     actions,
                                     anim,
                                     &mut open_thread_local,
@@ -1281,6 +1293,28 @@ fn render_arctic_typing_bubble(ui: &mut Ui, theme: &Theme, typing_peers: &[Strin
         });
 }
 
+/// Resolve the root message ID of `msg_id` by walking `reply_to` links with a cycle guard.
+fn resolve_thread_root(messages: &[ChatMessageItem], msg_id: u64) -> Option<u64> {
+    let mut cur = msg_id;
+    let mut hops = 0usize;
+    let mut root = None;
+    while hops < 64 {
+        let Some(m) = messages.iter().find(|m| m.id == cur) else {
+            break;
+        };
+        let Some(parent) = m.reply_to.as_ref().map(|r| r.message_id) else {
+            break;
+        };
+        if parent == 0 || parent == cur {
+            break;
+        }
+        root = Some(parent);
+        cur = parent;
+        hops += 1;
+    }
+    root
+}
+
 /// Slide-over Thread Drawer showing the root message and thread replies (`midnight.css`).
 fn render_thread_drawer(
     ui: &mut Ui,
@@ -1296,7 +1330,7 @@ fn render_thread_drawer(
     let replies: Vec<ChatMessageItem> = srv
         .messages
         .iter()
-        .filter(|m| m.reply_to.as_ref().is_some_and(|r| r.message_id == root_id))
+        .filter(|m| m.id != root_id && resolve_thread_root(&srv.messages, m.id) == Some(root_id))
         .cloned()
         .collect();
 
@@ -1933,8 +1967,14 @@ fn render_channel_message_row(
                                 }
                                 if msg.thread_count > 0 {
                                     let thread_label = format!("{} replies", msg.thread_count);
-                                    if button(ui, theme, &thread_label, ButtonVariant::Ghost)
-                                        .clicked()
+                                    if button_enabled(
+                                        ui,
+                                        theme,
+                                        &thread_label,
+                                        ButtonVariant::Ghost,
+                                        allow_thread_drawer,
+                                    )
+                                    .clicked()
                                     {
                                         *open_thread_local = Some(msg.id);
                                     }
@@ -3321,11 +3361,7 @@ fn render_composer(
                             });
                         }
                     } else {
-                        let scope = if embedded {
-                            ComposerScope::Channel
-                        } else {
-                            srv.composer_scope
-                        };
+                        let scope = srv.composer_scope;
                         actions.push(UiAction::SendMessage {
                             channel_id: srv.active_channel_id,
                             dm_id: None,
