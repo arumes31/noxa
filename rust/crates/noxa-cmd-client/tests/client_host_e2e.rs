@@ -1379,17 +1379,10 @@ async fn rendered_ui_toggles_do_not_double_toggle() {
     );
     assert!(bridge.tray().status().deafened);
 
-    bridge
-        .ui_state_mut()
-        .active_server_mut()
-        .unwrap()
-        .active_call
-        .as_mut()
-        .unwrap()
-        .camera_on = true;
+    // Camera does not optimistically flip on when Wave 3 camera media is not connected.
     bridge.dispatch_rendered_ui_action(UiAction::ToggleCamera);
     assert!(
-        bridge
+        !bridge
             .ui_state()
             .active_server()
             .unwrap()
@@ -1399,6 +1392,21 @@ async fn rendered_ui_toggles_do_not_double_toggle() {
             .camera_on
     );
 
+    // Screen share opens the Screen Share Picker modal instead of toggling live immediately.
+    bridge.dispatch_rendered_ui_action(UiAction::ToggleScreenShare);
+    assert_eq!(bridge.ui_state().dialog, DialogState::ScreenSharePicker);
+    assert!(
+        !bridge
+            .ui_state()
+            .active_server()
+            .unwrap()
+            .active_call
+            .as_ref()
+            .unwrap()
+            .screen_sharing
+    );
+    bridge.dispatch_ui_action(UiAction::CloseDialog);
+    // Stopping an active screen share turns it off.
     bridge
         .ui_state_mut()
         .active_server_mut()
@@ -1409,7 +1417,7 @@ async fn rendered_ui_toggles_do_not_double_toggle() {
         .screen_sharing = true;
     bridge.dispatch_rendered_ui_action(UiAction::ToggleScreenShare);
     assert!(
-        bridge
+        !bridge
             .ui_state()
             .active_server()
             .unwrap()
@@ -2508,6 +2516,7 @@ async fn origin_tab_routing_overflow_resync_toast_origin_stale_connect_and_rules
         .try_send(BridgeEvent::AsyncOutcome(
             BridgeAsyncOutcome::ConnectCompleted {
                 attempt_id: 0,
+                reconnect_tab_id: None,
                 addr: "old.example:9987".to_owned(),
                 nickname: "Ghost".to_owned(),
                 result: ConnectTabResult {
@@ -2605,6 +2614,7 @@ async fn recent_servers_preserved_across_save_settings_and_role_policy_update() 
         .try_send(BridgeEvent::AsyncOutcome(
             BridgeAsyncOutcome::ConnectCompleted {
                 attempt_id: 0,
+                reconnect_tab_id: None,
                 addr: "guild.example:9987".to_owned(),
                 nickname: "Alice".to_owned(),
                 result: ConnectTabResult {
@@ -5714,6 +5724,7 @@ async fn login_password_store_saves_post_auth_and_respects_remember_flag() {
         .try_send(BridgeEvent::AsyncOutcome(
             BridgeAsyncOutcome::ConnectCompleted {
                 attempt_id: 999,
+                reconnect_tab_id: None,
                 addr: "127.0.0.1:1".to_owned(),
                 nickname: "alice".to_owned(),
                 result: ConnectTabResult {
@@ -5736,6 +5747,7 @@ async fn login_password_store_saves_post_auth_and_respects_remember_flag() {
         .try_send(BridgeEvent::AsyncOutcome(
             BridgeAsyncOutcome::ConnectCompleted {
                 attempt_id: 1,
+                reconnect_tab_id: None,
                 addr: "127.0.0.1:1".to_owned(),
                 nickname: "alice".to_owned(),
                 result: ConnectTabResult {

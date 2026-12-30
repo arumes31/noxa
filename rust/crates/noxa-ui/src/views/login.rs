@@ -1553,10 +1553,10 @@ fn paint_aurora_rain(ui: &Ui, viewport: Rect, time: f32) {
     // `radial-gradient(ellipse at center, rgb(6 21 30 / 50%), transparent 65%)`
     let center = viewport.center();
     let max_r = width.max(height) * 0.42;
-    const VIGNETTE_STEPS: usize = 8;
+    const VIGNETTE_STEPS: usize = 20;
     for step in (0..VIGNETTE_STEPS).rev() {
         let frac = (step as f32 + 1.0) / (VIGNETTE_STEPS as f32);
-        let a = (1.0 - frac) * 0.14;
+        let a = (1.0 - frac) * 0.06;
         painter.circle_filled(
             center,
             max_r * frac,

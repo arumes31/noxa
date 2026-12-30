@@ -9,8 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{CursorIcon, ResizeDirection, UserAttentionType, ViewportCommand, WindowLevel};
-use noxa_client::desktop::{WINDOW_TITLE, WindowControlBackend, normalize_window_opacity};
+use egui::{
+    CursorIcon, IconData, ResizeDirection, UserAttentionType, ViewportCommand, WindowLevel,
+};
+use noxa_client::desktop::{
+    EMBEDDED_TRAY_ICON_192_PNG, WINDOW_TITLE, WindowControlBackend, normalize_window_opacity,
+};
 use noxa_client::security::external_url::external_url;
 use noxa_ui::UiAction;
 use tracing::{info, warn};
@@ -56,8 +60,17 @@ pub fn build_native_options_with_tray(
         .with_decorations(false)
         .with_inner_size(DEFAULT_WINDOW_SIZE)
         .with_min_inner_size(MIN_WINDOW_SIZE);
+    if let Some((width, height, rgba)) =
+        noxa_client_win32::decode_png_rgba(EMBEDDED_TRAY_ICON_192_PNG)
+    {
+        viewport = viewport.with_icon(Arc::new(IconData {
+            rgba,
+            width,
+            height,
+        }));
+    }
     if start_hidden && has_os_tray {
-        viewport = viewport.with_visible(false);
+        viewport = viewport.with_visible(false).with_active(false);
     }
     eframe::NativeOptions {
         viewport,
@@ -257,6 +270,10 @@ impl DesktopWindowHost for EframeWindowHost {
         self.enqueue(ViewportCommand::Focus);
     }
 
+    fn set_os_tray(&self, active: bool) {
+        EframeWindowHost::set_os_tray(self, active);
+    }
+
     fn set_opacity(&self, pct: i32) -> Result<(), String> {
         let Some(ref wc) = self.window_control else {
             return Err("native window opacity is not supported by eframe/winit".to_owned());
@@ -394,6 +411,8 @@ pub struct NoxaEframeApp {
     summary: Arc<Mutex<HeadlessRunSummary>>,
     ctx_attached: bool,
     initial_opacity_applied: bool,
+    window_icon_refreshed_on_focus: bool,
+    prev_viewport_minimized: bool,
     on_first_frame: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -413,6 +432,8 @@ impl NoxaEframeApp {
             summary,
             ctx_attached: false,
             initial_opacity_applied: false,
+            window_icon_refreshed_on_focus: false,
+            prev_viewport_minimized: false,
             on_first_frame: None,
         }
     }
@@ -526,6 +547,27 @@ impl eframe::App for NoxaEframeApp {
             bridge.ui_state_mut().window_maximized = maximized;
         }
 
+        if let Some(minimized) = ctx.input(|i| i.viewport().minimized) {
+            let became_minimized = minimized && !self.prev_viewport_minimized;
+            self.prev_viewport_minimized = minimized;
+            if became_minimized
+                && self.host.has_os_tray()
+                && bridge.app().get_settings().minimize_to_tray
+            {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                self.host.hide_to_tray();
+                bridge.tray().mark_hidden();
+            } else {
+                self.host.minimized.store(minimized, Ordering::Release);
+            }
+        }
+
+        if !self.window_icon_refreshed_on_focus && ctx.input(|i| i.viewport().focused == Some(true))
+        {
+            self.window_icon_refreshed_on_focus = true;
+            bridge.tray().refresh_window_icon();
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) && !self.host.is_close_requested() {
             bridge.dispatch_ui_action(UiAction::WindowClose);
             if !self.host.is_close_requested() {
@@ -544,7 +586,9 @@ impl eframe::App for NoxaEframeApp {
 
         if drained > 0 {
             ctx.request_repaint();
-        } else if !self.host.is_hidden() {
+        } else {
+            // Keep background poll running even while hidden in the system tray
+            // so reconnect timers, periodic updates, and hotkey events never stall.
             ctx.request_repaint_after(BACKGROUND_POLL_INTERVAL);
         }
     }

@@ -1104,12 +1104,21 @@ fn render_chat_body_and_composer(
         let prev_idx = filtered_indices.as_ref().map_or(pos - 1, |v| v[pos - 1]);
         let cur = &srv.messages[cur_idx];
         let prev = &srv.messages[prev_idx];
+        let same_window = if cur.sent_at_ms > 0 && prev.sent_at_ms > 0 {
+            let delta = (cur.sent_at_ms - prev.sent_at_ms).abs();
+            let same_day =
+                cur.sent_at_ms.div_euclid(86_400_000) == prev.sent_at_ms.div_euclid(86_400_000);
+            same_day && delta <= 300_000
+        } else {
+            !cur.timestamp.is_empty() && cur.timestamp == prev.timestamp
+        };
         !cur.is_system
             && !prev.is_system
             && cur.reply_to.is_none()
             && !cur.author_uid.is_empty()
             && cur.author_uid == prev.author_uid
-            && cur.timestamp == prev.timestamp
+            && cur.e2ee_state == prev.e2ee_state
+            && same_window
     };
 
     let mut offsets = Vec::with_capacity(visible_count + 1);
@@ -3191,6 +3200,7 @@ fn render_composer(
             ui.horizontal(|ui| {
                 // Scope selector (Channel / Server / Direct) — hidden in DM mode & compact embedded stage chat
                 if !in_dm_mode && !embedded {
+                    let prev_scope = srv.composer_scope;
                     egui::ComboBox::from_id_salt("composer-scope")
                         .selected_text(srv.composer_scope.label())
                         .width(86.0)
@@ -3203,6 +3213,9 @@ fn render_composer(
                                 ui.selectable_value(&mut srv.composer_scope, scope, scope.label());
                             }
                         });
+                    if srv.composer_scope != prev_scope {
+                        actions.push(UiAction::SetComposerScope(srv.composer_scope));
+                    }
                 }
 
                 // Attach (`+` in Arctic DM mode, paperclip in channel mode)
@@ -3286,12 +3299,33 @@ fn render_composer(
                     "chat-composer-input"
                 });
                 let is_focused = ui.memory(|m| m.has_focus(composer_id));
-                // Always consume plain Enter when focused so empty/whitespace drafts
-                // never insert blank newlines, and evaluate non-empty AFTER TextEdit
-                // processes same-frame text input.
+                // Consume plain Enter (never Shift+Enter!) using the modifiers
+                // recorded on the Enter key event itself so a Shift change before
+                // the frame runs never misclassifies plain Enter vs Shift+Enter.
                 let plain_enter_pressed = can_compose
                     && is_focused
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                    && ui.input_mut(|i| {
+                        if let Some(pos) = i.events.iter().position(|ev| {
+                            matches!(
+                                ev,
+                                egui::Event::Key {
+                                    key: Key::Enter,
+                                    pressed: true,
+                                    modifiers,
+                                    ..
+                                } if !modifiers.shift
+                                    && !modifiers.ctrl
+                                    && !modifiers.alt
+                                    && !modifiers.command
+                                    && !modifiers.mac_cmd
+                            )
+                        }) {
+                            i.events.remove(pos);
+                            true
+                        } else {
+                            false
+                        }
+                    });
 
                 let char_count = srv.composer_text.chars().count();
                 let show_counter = char_count > 1200;

@@ -671,6 +671,14 @@ impl App {
         self.dm_guard.context_for_tab(self, tab_id)
     }
 
+    /// Lists stored DM conversations strictly under `owner` (`DMHistoryPeersForContext`).
+    pub fn dm_history_peers_for_context(
+        &self,
+        owner: &DmHistoryContext,
+    ) -> Result<Vec<DmPeer>, String> {
+        self.dm_guard.peers_for_context(self, owner)
+    }
+
     /// Loads `peer`'s DM history strictly under `owner` (`DMHistoryLoadForContext`).
     pub fn dm_history_load_for_context(
         &self,

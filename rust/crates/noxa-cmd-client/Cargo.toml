@@ -16,6 +16,7 @@ base64 = "0.23.1"
 cap-std = "4"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11"] }
 egui = { version = "0.38.1", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 noxa-auth = { path = "../noxa-auth" }
 noxa-authorization = { path = "../noxa-authorization" }
 noxa-client = { path = "../noxa-client" }
@@ -37,6 +38,9 @@ zeroize = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Load libwayland dynamically so headless Linux CI builds without libwayland-dev.
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen"] }
+
+[build-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 async-trait = "0.1.95"

@@ -314,20 +314,37 @@ mod win32_impl {
     #[allow(unsafe_code)]
     fn init_tray_icon(state: &TrayStateHandle) -> bool {
         let new_icon = create_hicon_from_bytes(EMBEDDED_TRAY_ICON_ICO);
+        if new_icon.is_null() {
+            tracing::warn!("win32 tray: create_hicon_from_bytes returned null for embedded icon");
+        }
         let nid = {
             let mut st = state.borrow_mut();
             st.hicon = new_icon;
             st.build_nid(NIF_MESSAGE | NIF_TIP | NIF_ICON)
         };
-        // SAFETY: `nid` is initialized and no `RefCell` borrow is held across
-        // `Shell_NotifyIconW`, preventing re-entrant aliasing if Win32 dispatches
-        // synchronous cross-thread messages (e.g. `TaskbarCreated`).
-        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-        let added = ok != 0;
+        // Retry briefly in case Explorer's notification area is still coming up at logon.
+        let mut added = false;
+        for delay_ms in [0u64, 150, 350, 750] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            // SAFETY: `nid` is initialized and no `RefCell` borrow is held across
+            // `Shell_NotifyIconW`, preventing re-entrant aliasing if Win32 dispatches
+            // synchronous cross-thread messages (e.g. `TaskbarCreated`).
+            let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+            if ok != 0 {
+                added = true;
+                break;
+            }
+            tracing::warn!(delay_ms, "win32 tray: Shell_NotifyIconW(NIM_ADD) failed");
+        }
         if let Ok(mut st) = state.try_borrow_mut()
             && st.alive.load(Ordering::Acquire)
         {
             st.icon_added = added;
+        }
+        if added {
+            tracing::info!("win32 tray: notification icon added");
         }
         added
     }
@@ -384,13 +401,24 @@ mod win32_impl {
                         (old_icon, msg, nid)
                     };
                     let (old_icon, msg, nid) = prepared;
+                    let was_added = state.try_borrow().is_ok_and(|st| st.icon_added);
                     // SAFETY: No `RefCell` borrow is held across `Shell_NotifyIconW`.
                     let ok = unsafe { Shell_NotifyIconW(msg, &nid) };
-                    if ok != 0
-                        && let Ok(mut st) = state.try_borrow_mut()
-                        && st.alive.load(Ordering::Acquire)
-                    {
-                        st.icon_added = true;
+                    let restored_cb = if ok != 0 {
+                        state.try_borrow_mut().ok().and_then(|mut st| {
+                            if st.alive.load(Ordering::Acquire) {
+                                st.icon_added = true;
+                                (!was_added).then(|| Arc::clone(&st.callbacks.emit_event))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        tracing::warn!(msg, "win32 tray: Shell_NotifyIconW icon update failed");
+                        None
+                    };
+                    if let Some(emit) = restored_cb {
+                        emit("tray_registration_restored", None);
                     }
                     if !old_icon.is_null() {
                         // SAFETY: `old_icon` was replaced by `new_icon`.
@@ -439,7 +467,7 @@ mod win32_impl {
                     }
                 }
                 TrayCommand::ReaddIcon => {
-                    let nid = {
+                    let (nid, emit_event, alive) = {
                         let Ok(mut st) = state.try_borrow_mut() else {
                             continue;
                         };
@@ -450,14 +478,49 @@ mod win32_impl {
                         if st.hicon.is_null() {
                             st.hicon = create_hicon_from_bytes(EMBEDDED_TRAY_ICON_ICO);
                         }
-                        st.build_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
+                        (
+                            st.build_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP),
+                            Arc::clone(&st.callbacks.emit_event),
+                            Arc::clone(&st.alive),
+                        )
                     };
-                    // SAFETY: No `RefCell` borrow is held across `Shell_NotifyIconW`.
-                    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+                    // Retry with the same startup delays in case Explorer's
+                    // notification area is still coming up after a crash/restart.
+                    let mut added = false;
+                    for delay_ms in [0u64, 150, 350, 750] {
+                        if !alive.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if delay_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                            if !alive.load(Ordering::Acquire) {
+                                return;
+                            }
+                        }
+                        // SAFETY: No `RefCell` borrow is held across `Shell_NotifyIconW`.
+                        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+                        if ok != 0 {
+                            added = true;
+                            break;
+                        }
+                        tracing::warn!(
+                            delay_ms,
+                            "win32 tray: Shell_NotifyIconW(NIM_ADD) re-add failed"
+                        );
+                    }
                     if let Ok(mut st) = state.try_borrow_mut()
                         && st.alive.load(Ordering::Acquire)
                     {
-                        st.icon_added = ok != 0;
+                        st.icon_added = added;
+                    }
+                    if added {
+                        tracing::info!("win32 tray: notification icon re-added");
+                        emit_event("tray_registration_restored", None);
+                    } else {
+                        tracing::warn!(
+                            "win32 tray: notification icon re-add exhausted retries; reporting loss"
+                        );
+                        emit_event("tray_registration_lost", None);
                     }
                 }
             }

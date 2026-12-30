@@ -360,7 +360,12 @@ impl HostE2eeHooks {
                 keyless: snap.keyless,
                 supports_olm: true,
             });
-            let _ = mgr.start_ratchet_recorded(conn_id);
+            if let Err(err) = mgr.start_ratchet_recorded(conn_id) {
+                warn!(
+                    error = %err,
+                    "failed to start Olm ratchet archive (existing Go bbolt ratchet .db files are left untouched)"
+                );
+            }
         }
         Ok(mgr)
     }

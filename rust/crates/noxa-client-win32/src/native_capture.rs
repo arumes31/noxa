@@ -107,6 +107,32 @@ pub fn encode_bgra_thumbnail_jpeg(
     Ok(out)
 }
 
+/// Decodes a picker JPEG thumbnail into `(width, height, rgba8_pixels)` for
+/// direct `egui::ColorImage` upload without pulling `image` into `noxa-ui`.
+#[must_use]
+pub fn decode_thumbnail_jpeg_rgba(jpeg: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h, rgba.into_raw()))
+}
+
+/// Decodes an embedded PNG image into `(width, height, rgba8_pixels)` for
+/// window icon setup (`egui::IconData`) without pulling `image` into `noxa-cmd-client`.
+#[must_use]
+pub fn decode_png_rgba(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h, rgba.into_raw()))
+}
+
 /// Native Windows [`NativeCaptureBackend`] providing real monitor/window
 /// discovery, foreground/window state queries, and GDI JPEG picker thumbnails.
 #[derive(Debug, Default, Clone, Copy)]
