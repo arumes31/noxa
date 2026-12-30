@@ -33,6 +33,7 @@ use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::state::{RTCIceConnectionState, RTCPeerConnectionState};
 use rtc::peer_connection::transport::{
     CandidateConfig, CandidateHostConfig, RTCIceCandidate, RTCIceCandidateInit,
+    RTCIceCandidateType, RTCIceServer,
 };
 use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
@@ -46,6 +47,7 @@ use rtc::rtp_transceiver::{RTCRtpReceiverId, RTCRtpSenderId, RTCRtpTransceiverId
 use rtc::sansio::Protocol;
 use rtc::sdp::extmap::AUDIO_LEVEL_URI;
 use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+use rtc::statistics::report::RTCStatsReportEntry;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -73,7 +75,8 @@ pub(crate) struct NetMsg {
 }
 
 enum Source {
-    Host(SocketAddr, SocketAddr, BytesMut),
+    /// Index in `Peer::hosts`, sender, datagram.
+    Host(usize, SocketAddr, BytesMut),
     Relay(u64, RelayEvent),
 }
 
@@ -99,6 +102,7 @@ pub(crate) enum ConnectionState {
 }
 
 struct Host {
+    v4: bool,
     /// The address of our candidate; datagrams of any interface count as it.
     local: SocketAddr,
     socket: Arc<UdpSocket>,
@@ -141,6 +145,9 @@ pub(crate) struct Peer {
     servers: Vec<IceServer>,
     hosts: Vec<Host>,
     relays: BTreeMap<u64, Relay>,
+    /// Allocations of replaced credentials: they carry the media until the
+    /// ICE restart.
+    old_relays: BTreeMap<u64, Relay>,
     next_relay: u64,
     net: mpsc::Sender<NetMsg>,
     sends: [Option<Send>; 4],
@@ -259,11 +266,21 @@ impl Peer {
         } else {
             RTCIceTransportPolicy::All
         };
+        // The relay-only policy insists on knowing a relay; allocations are ours.
+        let ice_servers = turn::turn_urls(&cfg.ice_servers)
+            .into_iter()
+            .map(|(url, username, credential)| RTCIceServer {
+                urls: vec![url.to_string()],
+                username,
+                credential,
+            })
+            .collect();
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(
                 RTCConfigurationBuilder::new()
                     .with_bundle_policy(RTCBundlePolicy::MaxBundle)
                     .with_ice_transport_policy(policy)
+                    .with_ice_servers(ice_servers)
                     .build(),
             )
             .with_setting_engine(
@@ -283,6 +300,7 @@ impl Peer {
             servers: cfg.ice_servers,
             hosts: Vec::new(),
             relays: BTreeMap::new(),
+            old_relays: BTreeMap::new(),
             next_relay: 0,
             net,
             sends: [None, None, None, None],
@@ -328,12 +346,13 @@ impl Peer {
             let port = socket.local_addr().map_err(|e| e.to_string())?.port();
             let local = SocketAddr::new(ip, port);
             let (peer, net, reading) = (self.id, self.net.clone(), Arc::clone(&socket));
+            let index = self.hosts.len();
             let reader = tokio::spawn(async move {
                 let mut buf = vec![0; 65_536];
                 loop {
                     match reading.recv_from(&mut buf).await {
                         Ok((n, from)) => {
-                            let source = Source::Host(local, from, BytesMut::from(&buf[..n]));
+                            let source = Source::Host(index, from, BytesMut::from(&buf[..n]));
                             if net.send(NetMsg { peer, source }).await.is_err() {
                                 return;
                             }
@@ -345,6 +364,7 @@ impl Peer {
             })
             .abort_handle();
             self.hosts.push(Host {
+                v4,
                 local,
                 socket,
                 reader,
@@ -386,7 +406,7 @@ impl Peer {
     /// New relay credentials: new allocations, used from the next ICE restart.
     pub(crate) fn replace_relays(&mut self, servers: Vec<IceServer>) {
         self.servers = servers;
-        self.relays.clear();
+        self.old_relays.append(&mut self.relays);
         self.start_relays();
     }
 
@@ -545,12 +565,13 @@ impl Peer {
         self.sends[slot as usize].as_ref().is_some_and(|s| s.active)
     }
 
-    /// Track ID and slot of everything we publish, for the offer.
+    /// Track ID and slot of every sending section, for the offer. A stopped
+    /// one keeps its section, so it keeps its declaration.
     pub(crate) fn track_slots(&self) -> Vec<(String, Slot)> {
         Slot::ALL
             .into_iter()
             .filter_map(|slot| {
-                let send = self.sends[slot as usize].as_ref().filter(|s| s.active)?;
+                let send = self.sends[slot as usize].as_ref()?;
                 Some((send.track_id.clone(), slot))
             })
             .collect()
@@ -589,6 +610,13 @@ impl Peer {
             .set_local_description(Instant::now(), sdp)
             .map_err(|e| e.to_string())?;
         if first || gather {
+            self.old_relays.clear();
+            for host in &mut self.hosts {
+                // The computer may have moved to another network.
+                if let Some(ip) = route_address(host.v4) {
+                    host.local.set_ip(ip);
+                }
+            }
             self.add_local_candidates();
         }
         self.pc
@@ -602,6 +630,15 @@ impl Peer {
         if let Err(e) = rollback.and_then(|sdp| self.pc.set_local_description(Instant::now(), sdp))
         {
             tracing::warn!("rolling back a voice offer failed: {e}");
+        }
+    }
+
+    /// Forgets an offer of the far side that could not be answered.
+    pub(crate) fn rollback_remote(&mut self) {
+        let rollback = RTCSessionDescription::rollback(None);
+        if let Err(e) = rollback.and_then(|sdp| self.pc.set_remote_description(Instant::now(), sdp))
+        {
+            tracing::warn!("rolling back a remote voice offer failed: {e}");
         }
     }
 
@@ -800,10 +837,14 @@ impl Peer {
 
     pub(crate) fn receive(&mut self, msg: NetMsg, now: Instant, out: &mut Vec<PeerEvent>) {
         let (local, from, data) = match msg.source {
-            Source::Host(local, from, data) => (local, from, data),
+            Source::Host(index, from, data) => match self.hosts.get(index) {
+                Some(host) => (host.local, from, data),
+                None => return,
+            },
             Source::Relay(id, event) => match event {
                 RelayEvent::Data(from, data) => {
-                    let Some(addr) = self.relays.get(&id).and_then(|r| r.addr) else {
+                    let relay = self.relays.get(&id).or_else(|| self.old_relays.get(&id));
+                    let Some(addr) = relay.and_then(|r| r.addr) else {
                         return;
                     };
                     (addr, from, data)
@@ -825,6 +866,7 @@ impl Peer {
                     return;
                 }
                 RelayEvent::Failed(reason) => {
+                    self.old_relays.remove(&id);
                     if let Some(relay) = self.relays.remove(&id) {
                         tracing::warn!("relay {}: {reason}", relay.url);
                     }
@@ -942,6 +984,17 @@ impl Peer {
             self.state = state;
             out.push(PeerEvent::State(state));
         }
+    }
+
+    /// Counts a frame that was not sent; before the first connection that is
+    /// normal.
+    pub(crate) fn count_unsent(&mut self, reason: SendDrop) {
+        let name = match reason {
+            SendDrop::NotConnected | SendDrop::NotPublished => return,
+            SendDrop::NoKey => "send-no-key",
+            SendDrop::Codec => "send-codec",
+        };
+        self.drop_frame(name);
     }
 
     fn drop_frame(&mut self, reason: &'static str) {
@@ -1136,13 +1189,34 @@ impl Peer {
     pub(crate) fn flush(&mut self) {
         while let Some(message) = self.pc.poll_write() {
             let (local, to) = (message.transport.local_addr, message.transport.peer_addr);
-            if let Some(relay) = self.relays.values().find(|r| r.addr == Some(local)) {
+            if let Some(relay) = self
+                .relays
+                .values()
+                .chain(self.old_relays.values())
+                .find(|r| r.addr == Some(local))
+            {
                 relay.send(to, message.message);
             } else if let Some(host) = self.hosts.iter().find(|h| h.local == local) {
                 // A full socket drops the datagram like the network would.
                 let _ = host.socket.try_send_to(&message.message, to);
             }
         }
+    }
+
+    /// The local relay address that carries the media. `None` without a
+    /// path, `Some(None)` on a direct one.
+    pub(crate) fn selected_relay(&mut self, now: Instant) -> Option<Option<String>> {
+        let report = self.pc.get_stats(now, rtc::statistics::StatsSelector::None);
+        let id = &report.transport()?.selected_candidate_pair_id;
+        let Some(RTCStatsReportEntry::IceCandidatePair(pair)) = report.get(id) else {
+            return None;
+        };
+        let Some(RTCStatsReportEntry::LocalCandidate(c)) = report.get(&pair.local_candidate_id)
+        else {
+            return None;
+        };
+        let relayed = c.candidate_type == RTCIceCandidateType::Relay;
+        Some(relayed.then(|| format!("{}:{}", c.address.as_deref().unwrap_or(""), c.port)))
     }
 
     pub(crate) fn stats(&mut self, now: Instant) -> TransportStats {
@@ -1153,6 +1227,9 @@ impl Peer {
             if let Some(track) = stats.tracks.iter_mut().find(|t| t.ssrc == kind) {
                 track.client.clone_from(&receive.client);
                 track.slot = Some(receive.slot);
+                // The library reports RTP timestamp units.
+                track.jitter_ms /= if receive.slot.is_video() { 90.0 } else { 48.0 };
+                stats.jitter_ms = stats.jitter_ms.max(track.jitter_ms);
             }
         }
         stats.tracks.retain(|t| t.slot.is_some());
@@ -1231,6 +1308,13 @@ pub(crate) fn channel_bindings(sdp: &str) -> HashMap<String, (String, Slot)> {
                 .then(|| (s.mid, (client.to_owned(), slot)))
         })
         .collect()
+}
+
+/// Names one peer connection of the far side; it stays through every offer
+/// and answer of that connection (RFC 8829 section 5.2.1).
+pub(crate) fn far_session(sdp: &str) -> Option<&str> {
+    let origin = sdp.lines().find_map(|l| l.strip_prefix("o="))?;
+    origin.split_ascii_whitespace().nth(1)
 }
 
 /// The ICE credentials of a description: a different set is another transport.

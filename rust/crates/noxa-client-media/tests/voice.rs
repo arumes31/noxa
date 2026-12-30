@@ -1,0 +1,525 @@
+//! Voice sessions against the real SFU of the server and a real TURN server.
+
+mod common;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{Turn, delivered, until, vp8};
+use noxa_client::e2ee::MediaKeyRequest;
+use noxa_client_media::keys::{Identity, KeyState, KeyStatus, MediaScope, RosterMember};
+use noxa_client_media::voice::{self, VoiceConfig, VoiceEvent, VoiceHandle, VoiceLink};
+use noxa_client_media::{
+    AudioLevel, Codec, EncodedFrame, LinkState, MediaLink, MediaReason, ReceivedFrame, Slot,
+};
+use noxa_netproto::{IceCandidate, IceServer, MediaLimits, WebRTCOffer};
+use noxa_webrtc::{
+    Engine, MediaPolicy, MediaWriteError, NetworkConfig, Router, RtpPacket, TrackWriter,
+    VideoBounds, Voice,
+};
+
+const CHANNEL: i64 = 5;
+
+/// The server: the real SFU, and what the control connection would carry.
+struct Server {
+    /// Tests share one process, and with it the replay lines of the devices.
+    name: String,
+    voice: Arc<Voice>,
+    udp: String,
+    clients: Mutex<HashMap<String, VoiceHandle>>,
+    roster: Mutex<Vec<RosterMember>>,
+}
+
+impl Server {
+    fn start() -> Arc<Self> {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let network = NetworkConfig {
+            udp_addr: udp.clone(),
+            ..NetworkConfig::default()
+        };
+        let policy = MediaPolicy { e2ee: true };
+        let engine =
+            Engine::new_with_media_policy(&[], false, network, VideoBounds::default(), policy);
+        let voice = Voice::new(engine.unwrap(), Router::new());
+        let server = Arc::new(Self {
+            name: udp.clone(),
+            voice: Arc::clone(&voice),
+            udp,
+            clients: Mutex::default(),
+            roster: Mutex::default(),
+        });
+        let weak = Arc::downgrade(&server);
+        voice.set_offer_sender(Some(Arc::new(move |id: &str, sdp: &str| {
+            let server = weak.upgrade().ok_or("server gone")?;
+            let handle = server.client(id).ok_or("client gone")?;
+            handle.server_offer(sdp.to_owned());
+            Ok(())
+        })));
+        server
+    }
+
+    fn user(&self, id: &str) -> String {
+        format!("user-{}-{id}", self.name.replace(':', "-"))
+    }
+
+    fn client(&self, id: &str) -> Option<VoiceHandle> {
+        self.clients.lock().unwrap().get(id).cloned()
+    }
+
+    fn announce(&self) {
+        let roster = self.roster.lock().unwrap().clone();
+        for handle in self.clients.lock().unwrap().values() {
+            handle.set_roster(roster.clone());
+        }
+    }
+
+    /// `id` leaves the channel; its session is told nothing.
+    fn remove(&self, id: &str) -> VoiceHandle {
+        self.roster.lock().unwrap().retain(|m| m.client_id != id);
+        let handle = self.clients.lock().unwrap().remove(id).unwrap();
+        self.voice.leave_channel(id, CHANNEL);
+        self.announce();
+        handle
+    }
+}
+
+struct Link {
+    server: Arc<Server>,
+    id: String,
+    ice: Mutex<Vec<IceServer>>,
+    generation: AtomicU64,
+    alive: AtomicBool,
+}
+
+impl MediaLink for Link {
+    async fn identity(&self) -> Result<Identity, MediaReason> {
+        Ok(Identity {
+            client_id: self.id.clone(),
+            principal: self.server.user(&self.id),
+            device: format!("device-{}", self.id),
+        })
+    }
+
+    fn current(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    async fn ice_servers(&self) -> Vec<IceServer> {
+        self.ice.lock().unwrap().clone()
+    }
+
+    async fn relay_generation(&self) -> Result<u64, String> {
+        Ok(self.generation.load(Ordering::Relaxed))
+    }
+
+    async fn send_key(&self, request: MediaKeyRequest) -> Result<(), String> {
+        let target = request.device.strip_prefix("device-").unwrap();
+        let handle = self.server.client(target).ok_or("device_unavailable")?;
+        let (user, device) = (self.server.user(&self.id), format!("device-{}", self.id));
+        handle.media_key(delivered(&request, &user, &device));
+        Ok(())
+    }
+}
+
+impl VoiceLink for Link {
+    async fn offer(&self, offer: WebRTCOffer) -> Result<String, String> {
+        assert_eq!(offer.media_e2ee, noxa_netproto::MEDIA_E2EE_VERSION);
+        let (server, id) = (Arc::clone(&self.server), self.id.clone());
+        let work = move || {
+            let slots = offer.tracks.into_iter().map(|t| (t.track_id, t.slot));
+            server.voice.declare_track_slots(&id, &slots.collect());
+            let handle = server.client(&id).ok_or("client gone")?;
+            let trickle = move |candidate: &str, mid: &str, index: u16| {
+                handle.server_candidate(IceCandidate {
+                    candidate: candidate.to_owned(),
+                    sdp_mid: mid.to_owned(),
+                    sdp_mline_index: index,
+                    peer: String::new(),
+                });
+            };
+            let answer = server
+                .voice
+                .handle_offer(&id, &offer.sdp, Some(Arc::new(trickle)));
+            answer.map_err(|e| e.to_string())
+        };
+        tokio::task::spawn_blocking(work).await.unwrap()
+    }
+
+    async fn answer(&self, sdp: String) -> Result<(), String> {
+        let (server, id) = (Arc::clone(&self.server), self.id.clone());
+        let work = move || {
+            server
+                .voice
+                .handle_answer(&id, &sdp)
+                .map_err(|e| e.to_string())
+        };
+        tokio::task::spawn_blocking(work).await.unwrap()
+    }
+
+    async fn candidate(&self, c: IceCandidate) -> Result<(), String> {
+        let voice = &self.server.voice;
+        voice
+            .add_ice_candidate(&self.id, &c.candidate, &c.sdp_mid, c.sdp_mline_index)
+            .map_err(|e| e.to_string())
+    }
+
+    fn limits(&self) -> MediaLimits {
+        MediaLimits::default()
+    }
+}
+
+#[derive(Default)]
+struct Seen {
+    frames: Vec<ReceivedFrame>,
+    states: Vec<LinkState>,
+    keys: Option<KeyStatus>,
+    keyframes: usize,
+    closed: Option<MediaReason>,
+    failed: Vec<String>,
+}
+
+struct Client {
+    id: String,
+    handle: VoiceHandle,
+    link: Arc<Link>,
+    seen: Arc<Mutex<Seen>>,
+}
+
+impl Client {
+    /// Joins the channel. With `ice` it may use that relay and nothing else.
+    fn join(server: &Arc<Server>, id: &str, ice: Option<Vec<IceServer>>) -> Self {
+        let link = Arc::new(Link {
+            server: Arc::clone(server),
+            id: id.to_owned(),
+            generation: AtomicU64::new(u64::from(ice.is_some())),
+            ice: Mutex::new(ice.clone().unwrap_or_default()),
+            alive: AtomicBool::new(true),
+        });
+        server.roster.lock().unwrap().push(RosterMember {
+            client_id: id.to_owned(),
+            unique_id: server.user(id),
+            media_device: format!("device-{id}"),
+            scope: MediaScope::Channel(CHANNEL),
+            invisible: false,
+            nickname: String::new(),
+        });
+        server.voice.join_channel(id, CHANNEL);
+        let config = VoiceConfig {
+            channel: CHANNEL,
+            connection: format!("{}-{id}", server.name),
+            roster: server.roster.lock().unwrap().clone(),
+            publish: vec![(Slot::Mic, Codec::Opus)],
+            relay_only: ice.is_some(),
+        };
+        let (handle, mut outputs) = voice::start(Arc::clone(&link), config);
+        server
+            .clients
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), handle.clone());
+        server.announce();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let to = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(frame) = outputs.frames.recv() => to.lock().unwrap().frames.push(frame),
+                    event = outputs.events.recv() => {
+                        let mut seen = to.lock().unwrap();
+                        match event {
+                            Some(VoiceEvent::State(state)) => seen.states.push(state),
+                            Some(VoiceEvent::Keys(status)) => seen.keys = Some(status),
+                            Some(VoiceEvent::KeyframeNeeded(_)) => seen.keyframes += 1,
+                            Some(VoiceEvent::Closed(reason)) => seen.closed = Some(reason),
+                            Some(VoiceEvent::NegotiationFailed(e)) => seen.failed.push(e),
+                            Some(_) => {}
+                            None => return,
+                        }
+                    }
+                }
+            }
+        });
+        let talking = handle.clone();
+        let who = id.as_bytes()[0];
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_millis(20));
+            for n in 0u32.. {
+                timer.tick().await;
+                let frame = EncodedFrame {
+                    codec: Codec::Opus,
+                    rtp_timestamp: n * 960,
+                    data: speech(who, n).into(),
+                    keyframe: true,
+                    audio_level: Some(AudioLevel {
+                        level: 20,
+                        voice: true,
+                    }),
+                };
+                if !talking.send_frame(Slot::Mic, frame) && n > 100_000 {
+                    return;
+                }
+            }
+        });
+        Self {
+            id: id.to_owned(),
+            handle,
+            link,
+            seen,
+        }
+    }
+
+    fn heard(&self, from: &Client, slot: Slot) -> usize {
+        let seen = self.seen.lock().unwrap();
+        let of = |f: &&ReceivedFrame| f.client == from.id && f.slot == slot;
+        seen.frames.iter().filter(of).count()
+    }
+
+    fn forget(&self) {
+        self.seen.lock().unwrap().frames.clear();
+    }
+
+    fn report(&self) -> String {
+        let seen = self.seen.lock().unwrap();
+        let stats = self.handle.stats().borrow().clone();
+        let failed = &seen.failed;
+        format!(
+            "{}: {:?} {:?} {failed:?} {stats:?}",
+            self.id, seen.states, seen.keys
+        )
+    }
+
+    fn epoch(&self) -> u64 {
+        self.seen
+            .lock()
+            .unwrap()
+            .keys
+            .as_ref()
+            .map_or(0, |k| k.epoch)
+    }
+}
+
+/// The counter comes from the timestamp, so a receiver can check the content.
+fn speech(who: u8, n: u32) -> Vec<u8> {
+    let mut data = vec![0xf8, who];
+    data.extend_from_slice(&n.to_be_bytes());
+    data.extend_from_slice(b"what I say in private");
+    data
+}
+
+fn check_speech(client: &Client) {
+    for f in &client.seen.lock().unwrap().frames {
+        if f.slot == Slot::Mic {
+            assert_eq!(
+                f.data,
+                speech(f.client.as_bytes()[0], f.rtp_timestamp / 960)
+            );
+        }
+    }
+}
+
+async fn all_hear(clients: &[&Client], frames: usize) {
+    clients.iter().for_each(|c| c.forget());
+    for a in clients {
+        for b in clients.iter().filter(|b| b.id != a.id) {
+            let what = format!("{} hears {}", a.id, b.id);
+            let end = Instant::now() + Duration::from_secs(40);
+            while a.heard(b, Slot::Mic) < frames {
+                assert!(
+                    Instant::now() < end,
+                    "timed out: {what}\n{}\n{}",
+                    a.report(),
+                    b.report()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        check_speech(a);
+    }
+}
+
+/// What the server can record of a channel.
+#[derive(Default)]
+struct Tap(Mutex<Vec<Vec<u8>>>);
+
+impl TrackWriter for Tap {
+    fn write_rtp(&self, packet: &RtpPacket) -> Result<(), MediaWriteError> {
+        self.0.lock().unwrap().push(packet.payload.to_vec());
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_members_talk_and_share_video_and_one_leaves() {
+    let server = Server::start();
+    let turn = Turn::start(vec![server.udp.clone()]).await;
+    let one = Client::join(&server, "1", None);
+    let two = Client::join(&server, "2", None);
+    let three = Client::join(&server, "3", Some(turn.servers("s3", false)));
+    all_hear(&[&one, &two, &three], 50).await;
+    let state = one.seen.lock().unwrap().keys.clone().unwrap();
+    assert_eq!((state.state, state.devices), (KeyState::Encrypted, 2));
+
+    // The third member has no direct path.
+    let relayed = three.handle.stats();
+    until("statistics", 5, || relayed.borrow().rtt_ms.is_some()).await;
+    assert_eq!(relayed.borrow().local_candidate, "relay");
+    until("rates", 5, || relayed.borrow().bitrate_in > 1_000).await;
+    assert_eq!(relayed.borrow().tracks.len(), 2);
+    assert!(!one.handle.stats().borrow().relayed());
+
+    // One shares a camera, the others watch it.
+    one.handle.publish(Slot::Cam, Codec::Vp8);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let publication = server.voice.publish_video("1", "cam", 0, true).unwrap();
+    for id in ["2", "3"] {
+        let session = server.voice.video_watch_session(id);
+        let watching = server
+            .voice
+            .watch_video(id, "1", "cam", publication, 1, session, true);
+        assert!(watching.unwrap());
+    }
+    let camera = one.handle.clone();
+    let filming = tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_millis(33));
+        for n in 0u32.. {
+            timer.tick().await;
+            let keyframe = n.is_multiple_of(30);
+            camera.send_frame(
+                Slot::Cam,
+                EncodedFrame {
+                    codec: Codec::Vp8,
+                    rtp_timestamp: n * 3000,
+                    data: vp8(keyframe, (n % 251) as u8, 6_000).into(),
+                    keyframe,
+                    audio_level: None,
+                },
+            );
+        }
+    });
+    for watcher in [&two, &three] {
+        let what = format!("{} sees the camera", watcher.id);
+        until(&what, 30, || watcher.heard(&one, Slot::Cam) >= 40).await;
+        let seen = watcher.seen.lock().unwrap();
+        let video: Vec<_> = seen.frames.iter().filter(|f| f.slot == Slot::Cam).collect();
+        assert!(video[0].keyframe && video[0].codec == Codec::Vp8);
+        for f in video {
+            let n = f.rtp_timestamp / 3000;
+            assert_eq!(f.data, vp8(n.is_multiple_of(30), (n % 251) as u8, 6_000));
+        }
+    }
+    filming.abort();
+
+    // The third leaves: new keys, and the others go on without a gap.
+    let before = (one.epoch(), two.epoch());
+    let gone = server.remove("3");
+    until("new keys", 10, || {
+        one.epoch() > before.0 + 1 && two.epoch() > before.1 + 1
+    })
+    .await;
+    assert_eq!(one.seen.lock().unwrap().keys.as_ref().unwrap().devices, 1);
+    all_hear(&[&one, &two], 50).await;
+
+    gone.close();
+    until("the end", 5, || three.seen.lock().unwrap().closed.is_some()).await;
+    // A lost control connection ends the session by itself.
+    two.link.alive.store(false, Ordering::Relaxed);
+    until("the end", 5, || {
+        two.seen.lock().unwrap().closed == Some(MediaReason::Closed)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_server_sees_only_ciphertext() {
+    let server = Server::start();
+    let one = Client::join(&server, "1", None);
+    let two = Client::join(&server, "2", None);
+    let tap = Arc::new(Tap::default());
+    let writer: Arc<dyn TrackWriter> = Arc::clone(&tap) as _;
+    server.voice.add_tap(CHANNEL, "tap", Some(writer), None);
+    all_hear(&[&one, &two], 50).await;
+    let taken = tap.0.lock().unwrap();
+    let private = b"in private";
+    assert!(!taken.is_empty());
+    assert!(
+        taken
+            .iter()
+            .all(|p| !p.windows(private.len()).any(|w| w == private))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewed_relay_lease_moves_the_media_over_tcp() {
+    let server = Server::start();
+    let turn = Turn::start(vec![server.udp.clone()]).await;
+    let one = Client::join(&server, "1", None);
+    let two = Client::join(&server, "2", Some(turn.servers("old", true)));
+    all_hear(&[&one, &two], 50).await;
+    *two.link.ice.lock().unwrap() = turn.servers("new", true);
+    two.link.generation.store(2, Ordering::Relaxed);
+    two.handle.relay_changed();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    // The old allocation is not needed any more.
+    turn.manager.revoke("old");
+    all_hear(&[&one, &two], 100).await;
+    assert_eq!(two.handle.stats().borrow().local_candidate, "relay");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voice_comes_back_after_the_server_lost_the_peer() {
+    let server = Server::start();
+    let one = Client::join(&server, "1", None);
+    let two = Client::join(&server, "2", None);
+    all_hear(&[&one, &two], 50).await;
+    let keys = two.epoch();
+    server.voice.close_peer("2");
+    server.voice.join_channel("2", CHANNEL);
+    let lost = || {
+        let seen = two.seen.lock().unwrap();
+        seen.states
+            .iter()
+            .filter(|s| **s != LinkState::Connected)
+            .count()
+            >= 2
+    };
+    until("the loss is reported", 40, lost).await;
+    until("the connection is back", 60, || {
+        two.seen.lock().unwrap().states.last() == Some(&LinkState::Connected)
+    })
+    .await;
+    all_hear(&[&one, &two], 50).await;
+    // Same channel, same keys.
+    assert_eq!(two.epoch(), keys);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_moved_to_another_channel_gets_new_keys_there() {
+    let server = Server::start();
+    let one = Client::join(&server, "1", None);
+    let two = Client::join(&server, "2", None);
+    let three = Client::join(&server, "3", None);
+    all_hear(&[&one, &two, &three], 20).await;
+    {
+        let mut roster = server.roster.lock().unwrap();
+        for m in roster.iter_mut().filter(|m| m.client_id != "1") {
+            m.scope = MediaScope::Channel(6);
+        }
+        let roster = roster.clone();
+        for c in [&two, &three] {
+            server.voice.leave_channel(&c.id, CHANNEL);
+            server.voice.join_channel(&c.id, 6);
+            c.handle.move_channel(6, roster.clone());
+        }
+        one.handle.set_roster(roster);
+    }
+    all_hear(&[&two, &three], 50).await;
+    one.forget();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(one.heard(&two, Slot::Mic), 0);
+    let speaking: HashSet<String> = HashSet::from(["3".to_owned()]);
+    two.handle.set_speakers(speaking);
+}

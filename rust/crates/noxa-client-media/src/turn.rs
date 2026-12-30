@@ -383,4 +383,74 @@ mod tests {
         let ranks: Vec<u32> = turn_urls(&servers).iter().map(|(u, ..)| rank(u)).collect();
         assert_eq!(ranks, [2, 0, 1]);
     }
+
+    /// A datagram goes out of the relay and the reply comes back.
+    async fn round_trip(tcp: bool) {
+        let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let far_addr = far.local_addr().unwrap();
+        let manager = noxa_turn::Manager::new("test", 4, 1 << 20);
+        let cfg = noxa_config::TurnConfig {
+            managed: true,
+            listen_addr: "127.0.0.1:0".to_owned(),
+            public_ip: "127.0.0.1".to_owned(),
+            relay_min_port: 30000,
+            relay_max_port: 39999,
+            allowed_peers: vec![far_addr.to_string()],
+            max_allocations: 4,
+            bytes_per_second: 1 << 20,
+            realm: "test".to_owned(),
+            ..noxa_config::TurnConfig::default()
+        };
+        let server = noxa_turn::listen(cfg, Arc::clone(&manager), None).await;
+        let server = server.unwrap();
+        manager.register("s", "a");
+        manager.authorize("s", true);
+        let lease = manager.issue("s").unwrap();
+        let (addr, transport) = if tcp {
+            (server.tcp_addr(), "tcp")
+        } else {
+            (server.udp_addr(), "udp")
+        };
+        let ice = [noxa_netproto::IceServer {
+            urls: vec![format!("turn:{addr}?transport={transport}")],
+            username: lease.username,
+            credential: lease.password,
+        }];
+        let (url, user, pass) = turn_urls(&ice).pop().unwrap();
+        let (tx, mut events) = mpsc::channel(8);
+        let relay = spawn(url, user, pass, tx, |e| e);
+        let next = timeout(Duration::from_secs(5), events.recv()).await;
+        let addr = match next.unwrap().unwrap() {
+            RelayEvent::Ready(addr) => addr,
+            RelayEvent::Failed(e) => panic!("{e}"),
+            RelayEvent::Data(..) => panic!("data first"),
+        };
+        let mut buf = [0; 64];
+        // The first datagram may precede the permission.
+        let (n, from) = loop {
+            relay.send(far_addr, BytesMut::from(&b"ping"[..]));
+            let wait = Duration::from_millis(300);
+            if let Ok(got) = timeout(wait, far.recv_from(&mut buf)).await {
+                break got.unwrap();
+            }
+        };
+        assert_eq!((&buf[..n], from), (&b"ping"[..], addr));
+        far.send_to(b"pong", from).await.unwrap();
+        let next = timeout(Duration::from_secs(5), events.recv()).await;
+        let RelayEvent::Data(from, data) = next.unwrap().unwrap() else {
+            panic!("no data");
+        };
+        assert_eq!((from, &data[..]), (far_addr, &b"pong"[..]));
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn relays_over_udp() {
+        round_trip(false).await;
+    }
+
+    #[tokio::test]
+    async fn relays_over_tcp() {
+        round_trip(true).await;
+    }
 }

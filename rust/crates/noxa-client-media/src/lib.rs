@@ -9,14 +9,18 @@ pub mod crypto;
 mod gcc;
 pub mod keys;
 mod peer;
+mod recovery;
+mod session;
 pub mod stats;
 mod turn;
 mod video;
+pub mod voice;
 
 use std::time::Instant;
 
 pub use crypto::Slot;
 pub use noxa_framecrypt::Codec;
+pub use session::{LinkState, MediaLink, MediaReason};
 pub use stats::{TrackStats, TransportStats};
 
 /// Loudness of an audio frame, sent along for the server's speech detection.

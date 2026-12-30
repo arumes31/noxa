@@ -114,8 +114,6 @@ impl Meter {
                 RTCStatsReportEntry::InboundRtp(s) => {
                     let received = &s.received_rtp_stream_stats;
                     let ssrc = received.rtp_stream_stats.ssrc;
-                    let jitter = milliseconds(received.jitter).unwrap_or(0.0);
-                    out.jitter_ms = out.jitter_ms.max(jitter);
                     lost += received.packets_lost.max(0);
                     packets += received.packets_received;
                     bytes.insert(ssrc, s.bytes_received);
@@ -124,7 +122,7 @@ impl Meter {
                         ssrc,
                         packets_received: received.packets_received,
                         packets_lost: received.packets_lost,
-                        jitter_ms: jitter,
+                        jitter_ms: received.jitter,
                         bitrate: rate(s.bytes_received.saturating_sub(before)),
                         ..TrackStats::default()
                     });

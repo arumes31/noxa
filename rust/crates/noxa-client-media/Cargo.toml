@@ -33,6 +33,9 @@ webpki-roots = "1.0"
 zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
+noxa-config = { path = "../noxa-config" }
+noxa-turn = { path = "../noxa-turn" }
+noxa-webrtc = { path = "../noxa-webrtc" }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "test-util"] }
 
 [lints]
