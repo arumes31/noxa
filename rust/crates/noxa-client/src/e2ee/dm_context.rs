@@ -121,6 +121,15 @@ pub struct DmPeer {
     pub last: Option<DmEntry>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 /// Plaintext payload stored inside one encrypted `.vcxdm` file (`dmLog`).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DmLog {
@@ -128,7 +137,7 @@ pub struct DmLog {
     pub peer: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nickname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub messages: Vec<DmEntry>,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub disappearing: i64,

@@ -406,25 +406,26 @@ mod sha256_serde {
 }
 
 /// Bounded JSON handoff plan read by `--noxa-update-supervisor` from stdin.
+/// Accepts both snake_case (Rust) and camelCase (legacy Go client) field names
+/// so existing Go desktop clients can auto-update cleanly into Rust releases.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UpdateSupervisorPlan {
     pub version: u32,
     pub target: PathBuf,
     pub previous: PathBuf,
-    #[serde(with = "sha256_serde")]
+    #[serde(alias = "oldHash", with = "sha256_serde")]
     pub old_hash: [u8; 32],
-    #[serde(with = "sha256_serde")]
+    #[serde(alias = "newHash", with = "sha256_serde")]
     pub new_hash: [u8; 32],
-    #[serde(default)]
+    #[serde(default, alias = "armedAddress")]
     pub armed_address: String,
-    #[serde(default)]
+    #[serde(default, alias = "armedNonce")]
     pub armed_nonce: String,
-    #[serde(default)]
+    #[serde(default, alias = "startupTimeoutMs")]
     pub startup_timeout_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "startupStabilityMs")]
     pub startup_stability_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "stopTimeoutMs")]
     pub stop_timeout_ms: Option<u64>,
 }
 
@@ -877,7 +878,10 @@ where
     let login_password_store =
         LoginPasswordStore::new(data_dir.join("login-passwords"), Arc::clone(&key_protector));
 
-    let updater = Some(Arc::new(UpdaterEngine::new(UpdaterConfig::default())));
+    let updater = Some(Arc::new(
+        UpdaterEngine::new(UpdaterConfig::default())
+            .with_exclusive_rename(noxa_client_win32::default_exclusive_rename()),
+    ));
 
     let audio_cues = AudioCueResolver::discover(cfg.assets_dir.as_deref());
 

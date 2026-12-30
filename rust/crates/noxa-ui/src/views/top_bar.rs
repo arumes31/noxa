@@ -622,7 +622,7 @@ fn render_application_menubar(
             }
             ui.separator();
             if ui.button("Quit noXa").clicked() {
-                actions.push(UiAction::WindowClose);
+                actions.push(UiAction::Quit);
             }
         });
 
@@ -687,9 +687,6 @@ fn render_application_menubar(
                         .and_then(|s| s.active_call.as_mut())
                     {
                         call.deafened = !call.deafened;
-                        if call.deafened {
-                            call.mic_muted = true;
-                        }
                     }
                     actions.push(UiAction::ToggleDeafen);
                 }

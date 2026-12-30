@@ -314,20 +314,37 @@ mod win32_impl {
     #[allow(unsafe_code)]
     fn init_tray_icon(state: &TrayStateHandle) -> bool {
         let new_icon = create_hicon_from_bytes(EMBEDDED_TRAY_ICON_ICO);
+        if new_icon.is_null() {
+            tracing::warn!("win32 tray: create_hicon_from_bytes returned null for embedded icon");
+        }
         let nid = {
             let mut st = state.borrow_mut();
             st.hicon = new_icon;
             st.build_nid(NIF_MESSAGE | NIF_TIP | NIF_ICON)
         };
-        // SAFETY: `nid` is initialized and no `RefCell` borrow is held across
-        // `Shell_NotifyIconW`, preventing re-entrant aliasing if Win32 dispatches
-        // synchronous cross-thread messages (e.g. `TaskbarCreated`).
-        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-        let added = ok != 0;
+        // Retry briefly in case Explorer's notification area is still coming up at logon.
+        let mut added = false;
+        for delay_ms in [0u64, 150, 350, 750] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            // SAFETY: `nid` is initialized and no `RefCell` borrow is held across
+            // `Shell_NotifyIconW`, preventing re-entrant aliasing if Win32 dispatches
+            // synchronous cross-thread messages (e.g. `TaskbarCreated`).
+            let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+            if ok != 0 {
+                added = true;
+                break;
+            }
+            tracing::warn!(delay_ms, "win32 tray: Shell_NotifyIconW(NIM_ADD) failed");
+        }
         if let Ok(mut st) = state.try_borrow_mut()
             && st.alive.load(Ordering::Acquire)
         {
             st.icon_added = added;
+        }
+        if added {
+            tracing::info!("win32 tray: notification icon added");
         }
         added
     }
@@ -391,6 +408,8 @@ mod win32_impl {
                         && st.alive.load(Ordering::Acquire)
                     {
                         st.icon_added = true;
+                    } else if ok == 0 {
+                        tracing::warn!(msg, "win32 tray: Shell_NotifyIconW icon update failed");
                     }
                     if !old_icon.is_null() {
                         // SAFETY: `old_icon` was replaced by `new_icon`.
@@ -458,6 +477,11 @@ mod win32_impl {
                         && st.alive.load(Ordering::Acquire)
                     {
                         st.icon_added = ok != 0;
+                    }
+                    if ok != 0 {
+                        tracing::info!("win32 tray: notification icon re-added");
+                    } else {
+                        tracing::warn!("win32 tray: Shell_NotifyIconW(NIM_ADD) re-add failed");
                     }
                 }
             }

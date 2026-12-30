@@ -2,16 +2,100 @@
 //! `noxa_ui::audio_catalog` sound and localized EN/DE speech cue keys to
 //! confined `client/frontend/src/assets/{sounds,speech}` paths.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
+use flate2::read::DeflateDecoder;
 use noxa_ui::{
     FRONTEND_ASSETS_REL_DIR, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SoundCue,
     SpeechCue, SpeechLocale, find_sound_cue, find_speech_cue,
 };
+
+static EMBEDDED_AUDIO_ARCHIVE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_audio_cues.bin"));
+
+type EmbeddedIndex = HashMap<&'static str, (u32, &'static [u8])>;
+
+fn embedded_audio_index() -> &'static EmbeddedIndex {
+    static INDEX: OnceLock<EmbeddedIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = HashMap::new();
+        let data = EMBEDDED_AUDIO_ARCHIVE;
+        if data.len() < 4 {
+            return map;
+        }
+        let count = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        let mut pos = 4usize;
+        for _ in 0..count {
+            if pos + 2 > data.len() {
+                break;
+            }
+            let rel_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+            pos += 2;
+            if pos + rel_len + 8 > data.len() {
+                break;
+            }
+            let Ok(rel) = std::str::from_utf8(&data[pos..pos + rel_len]) else {
+                break;
+            };
+            pos += rel_len;
+            let raw_len =
+                u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+            pos += 4;
+            let comp_len =
+                u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                    as usize;
+            pos += 4;
+            if pos + comp_len > data.len() {
+                break;
+            }
+            map.insert(rel, (raw_len, &data[pos..pos + comp_len]));
+            pos += comp_len;
+        }
+        map
+    })
+}
+
+fn load_embedded_wav_bytes(relative_asset_path: &str) -> Result<Vec<u8>, String> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(relative_asset_path)
+    {
+        return Ok(hit.clone());
+    }
+    let &(raw_len, comp) = embedded_audio_index()
+        .get(relative_asset_path)
+        .ok_or_else(|| format!("embedded audio asset not found: {relative_asset_path:?}"))?;
+    let expected = raw_len as usize;
+    if expected > MAX_AUDIO_CUE_BYTES {
+        return Err(format!(
+            "embedded audio asset {relative_asset_path:?} exceeds {MAX_AUDIO_CUE_BYTES} bytes"
+        ));
+    }
+    let decoder = DeflateDecoder::new(comp);
+    let mut bytes = Vec::with_capacity(expected);
+    decoder
+        .take((MAX_AUDIO_CUE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("decompress embedded audio asset {relative_asset_path:?}: {e}"))?;
+    if bytes.len() > MAX_AUDIO_CUE_BYTES || !is_valid_wav_header(&bytes) {
+        return Err(format!(
+            "embedded audio asset {relative_asset_path:?} is not a valid RIFF/WAVE file"
+        ));
+    }
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(relative_asset_path.to_owned(), bytes.clone());
+    Ok(bytes)
+}
 
 /// Maximum WAV cue size loaded into memory (8 MiB).
 pub const MAX_AUDIO_CUE_BYTES: usize = 8 * 1024 * 1024;
@@ -209,6 +293,19 @@ impl AudioCueResolver {
         self.assets_root.as_deref()
     }
 
+    /// Returns the number of WAV sound and speech cues embedded into this binary.
+    #[must_use]
+    pub fn embedded_asset_count() -> usize {
+        embedded_audio_index().len()
+    }
+
+    /// Returns `true` when `relative_asset_path` is available in the embedded
+    /// audio archive.
+    #[must_use]
+    pub fn has_embedded_asset(relative_asset_path: &str) -> bool {
+        embedded_audio_index().contains_key(relative_asset_path)
+    }
+
     /// Returns `(sound_cues, speech_en_cues, speech_de_cues)` catalog totals.
     #[must_use]
     pub const fn catalog_counts() -> (usize, usize, usize) {
@@ -267,7 +364,9 @@ impl AudioCueResolver {
         })
     }
 
-    /// Safely loads and validates a WAV file confined inside `assets_root`.
+    /// Safely loads and validates a WAV file confined inside `assets_root`, or
+    /// falls back to the compile-time embedded WAV archive when no external
+    /// `assets_root` is configured (standalone desktop release binaries).
     /// Rejects path traversal, symlinks, oversized files, and non-RIFF/WAVE payloads.
     pub fn load_wav_bytes(&self, relative_asset_path: &str) -> Result<Vec<u8>, String> {
         if !is_safe_wav_relpath(relative_asset_path) {
@@ -275,10 +374,9 @@ impl AudioCueResolver {
                 "rejected unsafe audio asset path: {relative_asset_path:?}"
             ));
         }
-        let root_path = self
-            .assets_root
-            .as_ref()
-            .ok_or_else(|| "local audio assets directory is not configured".to_owned())?;
+        let Some(root_path) = self.assets_root.as_ref() else {
+            return load_embedded_wav_bytes(relative_asset_path);
+        };
         let dir = Dir::open_ambient_dir(root_path, ambient_authority())
             .map_err(|e| format!("open audio assets dir: {e}"))?;
         let pre_meta = dir
@@ -460,5 +558,46 @@ mod tests {
         default_backend.stop_all();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_audio_archive_loads_sound_and_speech_cues_without_assets_dir() {
+        let resolver = AudioCueResolver { assets_root: None };
+        assert!(
+            AudioCueResolver::embedded_asset_count() >= SOUND_CATALOG.len(),
+            "embedded archive must contain all catalog sound cues"
+        );
+        for cue in SOUND_CATALOG {
+            let resolved = resolver
+                .resolve_sound(cue.id)
+                .unwrap_or_else(|| panic!("missing catalog sound {}", cue.id));
+            let wav = resolver
+                .load_wav_bytes(&resolved.relative_asset_path)
+                .unwrap_or_else(|e| panic!("load embedded {}: {e}", resolved.relative_asset_path));
+            assert!(is_valid_wav_header(&wav), "invalid wav for {}", cue.id);
+        }
+        let en_sample = SPEECH_CATALOG_EN
+            .first()
+            .expect("non-empty EN speech catalog");
+        let en = resolver
+            .resolve_speech(SpeechLocale::En, en_sample.id)
+            .expect("resolve EN speech cue");
+        assert!(is_valid_wav_header(
+            &resolver
+                .load_wav_bytes(&en.relative_asset_path)
+                .expect("load embedded EN speech")
+        ));
+        let de_sample = SPEECH_CATALOG_DE
+            .first()
+            .expect("non-empty DE speech catalog");
+        let de = resolver
+            .resolve_speech(SpeechLocale::De, de_sample.id)
+            .expect("resolve DE speech cue");
+        assert!(is_valid_wav_header(
+            &resolver
+                .load_wav_bytes(&de.relative_asset_path)
+                .expect("load embedded DE speech")
+        ));
+        assert!(resolver.load_wav_bytes("../escape.wav").is_err());
     }
 }

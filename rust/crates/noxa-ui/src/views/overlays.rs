@@ -85,7 +85,7 @@ fn paint_radial_backdrop(
     }
     let center = pos2(rect.center().x, rect.top() + rect.height() * 0.42);
     let max_r = rect.width().hypot(rect.height()) * 0.55;
-    const RINGS: usize = 16;
+    const RINGS: usize = 48;
     for step in (0..RINGS).rev() {
         let frac = (step as f32 + 1.0) / (RINGS as f32);
         let col = blend(inner, outer, frac).gamma_multiply(alpha);
@@ -302,11 +302,10 @@ pub fn render_connect_splash(
                     title_job.wrap.break_anywhere = true;
                     let title_galley = ui.painter().layout_job(title_job);
                     let title_y = logo_rect.bottom() + 14.0;
-                    ui.painter().galley(
-                        pos2(center.x - title_galley.size().x * 0.5, title_y),
-                        title_galley.clone(),
-                        title_col,
-                    );
+                    // `LayoutJob` with `halign = Align::Center` already centers lines around
+                    // galley-local x = 0, so anchor directly at `center.x`.
+                    ui.painter()
+                        .galley(pos2(center.x, title_y), title_galley.clone(), title_col);
 
                     // Wrapped rotating playful quip (14px, 68% alpha, 320ms translateY(6px -> 0))
                     let quip = splash.current_quip();
@@ -328,10 +327,7 @@ pub fn render_connect_splash(
                     quip_job.wrap.max_rows = 2;
                     let quip_galley = ui.painter().layout_job(quip_job);
                     ui.painter().galley(
-                        pos2(
-                            center.x - quip_galley.size().x * 0.5,
-                            title_y + title_galley.size().y + 10.0 + quip_dy,
-                        ),
+                        pos2(center.x, title_y + title_galley.size().y + 10.0 + quip_dy),
                         quip_galley,
                         quip_col,
                     );
@@ -429,7 +425,7 @@ pub fn render_update_intro(
                 let letters = ["n", "o", "X", "a"];
                 let font = theme.typography.display_bold_font(64.0 * stage_scale);
                 let mut cursor_x = stage_min.x + 190.0 * stage_scale;
-                let word_y = stage_min.y + 58.0 * stage_scale;
+                let word_center_y = stage_min.y + 100.0 * stage_scale;
                 for (idx, glyph) in letters.into_iter().enumerate() {
                     let delay = UPDATE_INTRO_LETTER_DELAYS_SECS[idx];
                     let lp = if reduce {
@@ -448,6 +444,7 @@ pub fn render_update_intro(
                     let advance = galley.size().x + 1.0 * stage_scale;
                     if lp > 0.005 {
                         let dx = -14.0 * (1.0 - lp) * stage_scale;
+                        let word_y = word_center_y - galley.size().y * 0.52;
                         ui.painter().galley(
                             pos2(cursor_x + dx, word_y),
                             galley,

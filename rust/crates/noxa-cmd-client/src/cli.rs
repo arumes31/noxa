@@ -368,7 +368,7 @@ impl fmt::Display for ClientDiagnostics {
         writeln!(
             f,
             "  assets_dir:         {}",
-            self.assets_dir.as_deref().unwrap_or("<not found>")
+            self.assets_dir.as_deref().unwrap_or("<embedded>")
         )?;
         writeln!(f, "  sound_cues:         {}", self.sound_cues_total)?;
         writeln!(f, "  speech_cues_en:     {}", self.speech_cues_en_total)?;

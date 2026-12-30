@@ -62,6 +62,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
             author_initials: if i % 2 == 0 { "A" } else { "B" }.to_owned(),
             author_color_hex: if i % 2 == 0 { "#34d9ef" } else { "#f2c078" }.to_owned(),
             timestamp: "14:22".to_owned(),
+            sent_at_ms: 0,
             text: format!("Message #{i}: testing virtualized cross-message text selection."),
             edited: i == 0,
             is_self: i % 2 == 0,

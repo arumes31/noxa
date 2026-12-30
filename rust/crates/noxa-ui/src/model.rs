@@ -370,6 +370,9 @@ pub struct ChatMessageItem {
     pub author_initials: String,
     pub author_color_hex: String,
     pub timestamp: String,
+    /// Unix epoch milliseconds for accurate 5-minute message grouping and formatting.
+    #[serde(default)]
+    pub sent_at_ms: i64,
     pub text: String,
     pub edited: bool,
     pub is_self: bool,
@@ -1498,6 +1501,50 @@ pub enum SafetyNumberTarget {
     },
 }
 
+/// One selectable display or application window in the screen-share picker modal.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenShareSourceItem {
+    pub id: String,
+    pub title: String,
+    pub app_name: String,
+    pub is_display: bool,
+    pub primary: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Optional decoded RGBA8 thumbnail `(width, height, pixels)` for preview cards.
+    #[serde(skip)]
+    pub thumbnail_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// State for the Screen Share source picker modal (`DialogState::ScreenSharePicker`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSharePickerState {
+    pub loading: bool,
+    pub sources: Vec<ScreenShareSourceItem>,
+    pub selected_source_id: Option<String>,
+    pub include_audio: bool,
+    pub quality: String,
+    pub error: Option<String>,
+    /// Generation counter incremented whenever the picker opens, refreshes, or closes
+    /// so cached GPU thumbnail textures are invalidated cleanly.
+    #[serde(skip)]
+    pub scan_gen: u64,
+}
+
+impl Default for ScreenSharePickerState {
+    fn default() -> Self {
+        Self {
+            loading: false,
+            sources: Vec::new(),
+            selected_source_id: None,
+            include_audio: true,
+            quality: "auto".to_owned(),
+            error: None,
+            scan_gen: 0,
+        }
+    }
+}
+
 /// Active modal dialog overlay (`Escape` closes).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DialogState {
@@ -1511,6 +1558,7 @@ pub enum DialogState {
     },
     Updater,
     Notifications,
+    ScreenSharePicker,
     SafetyNumber {
         peer_name: String,
         fingerprint: String,
@@ -1559,6 +1607,7 @@ pub struct UiState {
     pub admin_panel: AdminPanelState,
     pub unified_search: UnifiedSearchState,
     pub updater: UpdaterBannerState,
+    pub screen_share_picker: ScreenSharePickerState,
     pub connect_splash: Option<ConnectSplashState>,
     pub update_intro: Option<UpdateIntroState>,
     pub update_transition_blocking: bool,
@@ -1582,6 +1631,7 @@ impl Default for UiState {
             admin_panel: AdminPanelState::default(),
             unified_search: UnifiedSearchState::default(),
             updater: UpdaterBannerState::default(),
+            screen_share_picker: ScreenSharePickerState::default(),
             connect_splash: None,
             update_intro: None,
             update_transition_blocking: false,
@@ -1812,6 +1862,7 @@ pub enum UiAction {
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
+    Quit,
     WindowStartDrag,
 
     // Server tabs & navigation
@@ -1884,6 +1935,13 @@ pub enum UiAction {
     SetPttActive(bool),
     ToggleCamera,
     ToggleScreenShare,
+    RefreshScreenShareSources,
+    StartScreenShare {
+        source_id: String,
+        include_audio: bool,
+        quality: String,
+    },
+    StopScreenShare,
     ToggleLowBandwidth,
     DisconnectVoice,
     OpenVoiceDiagnostics,
@@ -1909,6 +1967,11 @@ pub enum UiAction {
     },
 
     // Chat & messages
+    SetComposerScope(ComposerScope),
+    LoadOlderMessages {
+        channel_id: i64,
+        before_id: i64,
+    },
     SendMessage {
         channel_id: i64,
         dm_id: Option<String>,
@@ -1987,6 +2050,7 @@ impl fmt::Debug for UiAction {
             Self::WindowMinimize => f.write_str("WindowMinimize"),
             Self::WindowToggleMaximize => f.write_str("WindowToggleMaximize"),
             Self::WindowClose => f.write_str("WindowClose"),
+            Self::Quit => f.write_str("Quit"),
             Self::WindowStartDrag => f.write_str("WindowStartDrag"),
             Self::SelectServerTab(v) => f.debug_tuple("SelectServerTab").field(v).finish(),
             Self::CloseServerTab(v) => f.debug_tuple("CloseServerTab").field(v).finish(),
@@ -2071,6 +2135,18 @@ impl fmt::Debug for UiAction {
             Self::SetPttActive(v) => f.debug_tuple("SetPttActive").field(v).finish(),
             Self::ToggleCamera => f.write_str("ToggleCamera"),
             Self::ToggleScreenShare => f.write_str("ToggleScreenShare"),
+            Self::RefreshScreenShareSources => f.write_str("RefreshScreenShareSources"),
+            Self::StartScreenShare {
+                source_id,
+                include_audio,
+                quality,
+            } => f
+                .debug_struct("StartScreenShare")
+                .field("source_id", source_id)
+                .field("include_audio", include_audio)
+                .field("quality", quality)
+                .finish(),
+            Self::StopScreenShare => f.write_str("StopScreenShare"),
             Self::ToggleLowBandwidth => f.write_str("ToggleLowBandwidth"),
             Self::DisconnectVoice => f.write_str("DisconnectVoice"),
             Self::OpenVoiceDiagnostics => f.write_str("OpenVoiceDiagnostics"),
@@ -2101,6 +2177,15 @@ impl fmt::Debug for UiAction {
                 .debug_struct("VerifyDeviceSafetyNumber")
                 .field("device_id", device_id)
                 .field("fingerprint", fingerprint)
+                .finish(),
+            Self::SetComposerScope(v) => f.debug_tuple("SetComposerScope").field(v).finish(),
+            Self::LoadOlderMessages {
+                channel_id,
+                before_id,
+            } => f
+                .debug_struct("LoadOlderMessages")
+                .field("channel_id", channel_id)
+                .field("before_id", before_id)
                 .finish(),
             Self::SendMessage {
                 channel_id,

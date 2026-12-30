@@ -1203,9 +1203,6 @@ fn render_stage_controls_inner(
         )
         .clicked()
         {
-            if let Some(call) = srv.active_call.as_mut() {
-                call.camera_on = !call.camera_on;
-            }
             actions.push(UiAction::ToggleCamera);
         }
 
@@ -1225,9 +1222,6 @@ fn render_stage_controls_inner(
         )
         .clicked()
         {
-            if let Some(call) = srv.active_call.as_mut() {
-                call.screen_sharing = !call.screen_sharing;
-            }
             actions.push(UiAction::ToggleScreenShare);
         }
 

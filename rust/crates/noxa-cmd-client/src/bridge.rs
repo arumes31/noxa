@@ -9,18 +9,20 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use noxa_authorization::{Capability, Role, RoleChange, RoleChangeKind};
+use noxa_client::app::chat_attachments::split_file_ref;
 use noxa_client::app::{App, AppConfig, ConnectTabResult, DesktopHooks, TabInfo};
 use noxa_client::desktop::{
     BalloonNotifier, CaptureBoost, CpuSampler, DesktopIntegrationBackend, DisplayCapturePower,
     GamingOverlayController, GamingOverlaySnapshot, GamingOverlaySpeaker, HotkeyEvent,
     HotkeyManager, NativeCaptureBackend, NativeToastActivation, NativeToastManager,
-    NativeToastRequest, NoopDesktopIntegrationBackend, NoopTaskbarBackend, TaskbarBackend,
+    NativeToastRequest, NoopDesktopIntegrationBackend, NoopTaskbarBackend, Source, TaskbarBackend,
     TrayBackend, TrayController, TrayIconKey, TrayMenuState, UnsupportedDisplayCapturePower,
     UnsupportedGamingOverlayBackend, UnsupportedHotkeyBackend, UnsupportedNativeCaptureBackend,
     UnsupportedToastBackend,
 };
 use noxa_client::e2ee::{
-    DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, open_scope, signed_e2e_key_record, unseal_channel_key,
+    DECRYPT_FAILED_TEXT, DmEntry, DmPeer, MISSING_KEY_TEXT, open_scope, signed_e2e_key_record,
+    unseal_channel_key,
 };
 use noxa_client::login_passwords::{LoginPasswordStore, LoginPasswords};
 use noxa_client::ratchet::{
@@ -35,16 +37,18 @@ use noxa_client_updater::{
     CancelToken, ReconnectCoordinator, RestartHooks, UpdateInfo, UpdatePhase, UpdaterEngine,
 };
 use noxa_netproto::{
-    ChannelInviteRequest, ChannelKey, ChatBroadcast, ChatKeyBundle, DeviceInfo, KeyPublish,
-    MSG_KEY_PUBLISH, PollRequest, RoleState, WebhookRequest,
+    ChannelInviteRequest, ChannelKey, ChatBroadcast, ChatHistoryEntry, ChatHistoryResponse,
+    ChatKeyBundle, ConversationMessage, ConversationRequest, ConversationResult, DeviceInfo,
+    KeyPublish, MSG_KEY_PUBLISH, PollRequest, RoleState, WebhookRequest,
 };
 use noxa_ui::{
-    ActiveCallState, AdminRoleEntry, CallConnectionPhase, CenterViewMode, ChannelKind,
-    ChannelTreeItem, ChatMessageItem, ComposerScope, ConnectSplashState, ConnectionOverlayState,
-    DialogState, DmConversationItem, E2eeBadgeState, LinkedDeviceEntry, MemberEntry,
-    NotificationEntry, NoxaUiShell, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt,
-    ServerTabState, SettingsDraft, SettingsTab, SpeechLocale, StreamQuality, Theme, ToastTone,
-    TofuPrompt, UiAction, UiState, UpdaterPhase, sanitize_display_text,
+    ActiveCallState, AdminRoleEntry, AttachmentItem, CallConnectionPhase, CenterViewMode,
+    ChannelKind, ChannelTreeItem, ChatMessageItem, ComposerScope, ConnectSplashState,
+    ConnectionOverlayState, DialogState, DmConversationItem, E2eeBadgeState, LinkedDeviceEntry,
+    MemberEntry, NotificationEntry, NoxaUiShell, PresenceStatus, ReactionChip, ReplyPreview,
+    RulesPrompt, ScreenShareSourceItem, ServerTabState, SettingsDraft, SettingsTab, SpeechLocale,
+    StreamQuality, Theme, ToastTone, TofuPrompt, UiAction, UiState, UpdaterPhase,
+    sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -59,6 +63,14 @@ use crate::host::DesktopWindowHost;
 /// High-bit namespace base for locally decrypted Olm ratchet messages so their
 /// UI IDs never collide with positive 63-bit server channel message IDs.
 pub const LOCAL_RATCHET_MSG_ID_BASE: u64 = 1u64 << 63;
+
+/// Disjoint high-bit namespace base for persisted `.vcxdm` DM history messages
+/// so their UI IDs never collide with server IDs or live Olm ratchet IDs.
+const LOCAL_DM_HISTORY_MSG_ID_BASE: u64 = LOCAL_RATCHET_MSG_ID_BASE | (1u64 << 62);
+
+/// 62-bit sequence mask shared by `LOCAL_RATCHET_MSG_ID_BASE` and
+/// `LOCAL_DM_HISTORY_MSG_ID_BASE`.
+const LOCAL_MSG_ID_SEQ_MASK: u64 = (1u64 << 62) - 1;
 
 /// Bounded capacity of the bridge event queue (`App`, desktop controllers, and
 /// async worker completions) and maximum events drained per frame.
@@ -143,6 +155,7 @@ impl fmt::Debug for BridgeEvent {
 pub enum BridgeAsyncOutcome {
     ConnectCompleted {
         attempt_id: u64,
+        reconnect_tab_id: Option<String>,
         addr: String,
         nickname: String,
         result: ConnectTabResult,
@@ -230,6 +243,33 @@ pub enum BridgeAsyncOutcome {
         tab_id: String,
         payload: Value,
         result: Result<String, String>,
+    },
+    ChannelHistoryLoaded {
+        tab_id: String,
+        channel_id: i64,
+        before_id: i64,
+        result: Result<ChatHistoryResponse, String>,
+    },
+    LocalDmHistoryLoaded {
+        tab_id: String,
+        result: Result<Vec<(DmPeer, Vec<DmEntry>)>, String>,
+    },
+    ConversationsLoaded {
+        tab_id: String,
+        result: Result<ConversationResult, String>,
+    },
+    ConversationHistoryLoaded {
+        tab_id: String,
+        conversation_id: String,
+        result: Result<ConversationResult, String>,
+    },
+    ScreenShareSourcesLoaded {
+        sources: Vec<ScreenShareSourceItem>,
+        error: Option<String>,
+    },
+    ReconnectTimerFired {
+        tab_id: String,
+        attempt: u32,
     },
 }
 
@@ -659,7 +699,15 @@ pub struct ClientUiBridge {
     latest_send_seq_by_tab: HashMap<String, u64>,
     voice_seq_by_tab: HashMap<String, u64>,
     committed_voice: HashMap<String, (i64, Option<ActiveCallState>)>,
+    pre_deafen_muted: HashMap<String, bool>,
+    tab_muted_fallback: HashMap<String, (bool, bool)>,
     scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
+    channel_history_loaded: HashSet<(String, i64)>,
+    channel_history_in_flight: HashSet<(String, i64)>,
+    dm_history_loaded_tabs: HashSet<String>,
+    conversations_loaded_tabs: HashSet<String>,
+    conversation_history_loaded: HashSet<(String, String)>,
+    replaying_tabs: HashSet<String>,
     seen_ratchet_keys: HashMap<String, HashSet<String>>,
     ratchet_msg_lookup: HashMap<(String, String), (ChatScope, u64)>,
     pending_ratchet_changes: HashMap<(String, String), Vec<RatchetRecord>>,
@@ -671,6 +719,10 @@ pub struct ClientUiBridge {
     rules_prompt_tab_id: Option<String>,
     role_policy_revision: HashMap<String, i64>,
     server_roles_by_tab: HashMap<String, HashMap<i64, Role>>,
+    admin_roles_tab_id: Option<String>,
+    reconnect_attempt_by_tab: HashMap<String, u32>,
+    reconnect_tasks_by_tab: HashMap<String, tokio::task::JoinHandle<()>>,
+    shutdown_jitter_by_tab: HashMap<String, u64>,
     pending_connect: Option<PendingConnectContext>,
     active_capture_lease: Option<(String, String)>,
     clipboard_last_copied: Option<String>,
@@ -680,6 +732,9 @@ pub struct ClientUiBridge {
 impl Drop for ClientUiBridge {
     fn drop(&mut self) {
         for handle in self.in_flight_tasks.drain(..) {
+            handle.abort();
+        }
+        for (_, handle) in self.reconnect_tasks_by_tab.drain() {
             handle.abort();
         }
         if let Some((_, lease)) = self.active_capture_lease.take() {
@@ -764,8 +819,10 @@ impl ClientUiBridge {
             cfg!(target_os = "windows"),
         ));
         tray.set_window_ready(true);
+        tray.set_connected(false);
 
         let hk_tx = event_tx.clone();
+        let hk_repaint = Arc::clone(&repaint_ctx);
         let hk_backend = cfg
             .hotkeys_backend
             .take()
@@ -774,11 +831,15 @@ impl ClientUiBridge {
             hk_backend,
             Arc::new(move |ev| {
                 let _ = hk_tx.try_send(BridgeEvent::Hotkey(ev));
+                wake_repaint(&hk_repaint);
             }),
         );
 
         let toast_tx = event_tx.clone();
+        let toast_show_tx = event_tx.clone();
         let toast_host = Arc::clone(&cfg.host);
+        let toast_repaint = Arc::clone(&repaint_ctx);
+        let toast_show_repaint = Arc::clone(&repaint_ctx);
         let toast_backend = cfg
             .toast_backend
             .take()
@@ -787,10 +848,16 @@ impl ClientUiBridge {
             toast_backend,
             Arc::new(move |act| {
                 let _ = toast_tx.try_send(BridgeEvent::ToastActivation(act));
+                wake_repaint(&toast_repaint);
             }),
             Arc::new(move || {
                 toast_host.show_from_tray();
                 toast_host.focus();
+                let _ = toast_show_tx.try_send(BridgeEvent::TrayCommand {
+                    event: "tray_show_window".to_owned(),
+                    payload: None,
+                });
+                wake_repaint(&toast_show_repaint);
             }),
         );
 
@@ -869,9 +936,10 @@ impl ClientUiBridge {
             hooks.bind_app(&app);
             hooks.attach_local_bridge_sink(local_ratchet_tx.clone(), Arc::clone(&repaint_ctx));
         }
-        hotkeys.apply_settings_hotkeys(&initial_settings);
+        hotkeys.apply_settings_hotkeys(&supported_hotkey_settings(&initial_settings));
 
         let mut ui_state = UiState {
+            compact_mode: initial_settings.compact_mode,
             settings_draft: SettingsDraft::from_settings(initial_settings.clone()),
             ..UiState::default()
         };
@@ -891,6 +959,9 @@ impl ClientUiBridge {
         if let Some(recent) = initial_settings.recents.first() {
             if !recent.nickname.is_empty() {
                 ui_state.login.nickname = recent.nickname.clone();
+            }
+            if !recent.display_name.is_empty() {
+                ui_state.login.display_name = recent.display_name.clone();
             }
             if !recent.addr.is_empty() && ui_state.login.addr.is_empty() {
                 ui_state.login.addr = recent.addr.clone();
@@ -958,7 +1029,15 @@ impl ClientUiBridge {
             latest_send_seq_by_tab: HashMap::new(),
             voice_seq_by_tab: HashMap::new(),
             committed_voice: HashMap::new(),
+            pre_deafen_muted: HashMap::new(),
+            tab_muted_fallback: HashMap::new(),
             scoped_messages: HashMap::new(),
+            channel_history_loaded: HashSet::new(),
+            channel_history_in_flight: HashSet::new(),
+            dm_history_loaded_tabs: HashSet::new(),
+            conversations_loaded_tabs: HashSet::new(),
+            conversation_history_loaded: HashSet::new(),
+            replaying_tabs: HashSet::new(),
             seen_ratchet_keys: HashMap::new(),
             ratchet_msg_lookup: HashMap::new(),
             pending_ratchet_changes: HashMap::new(),
@@ -970,6 +1049,10 @@ impl ClientUiBridge {
             rules_prompt_tab_id: None,
             role_policy_revision: HashMap::new(),
             server_roles_by_tab: HashMap::new(),
+            admin_roles_tab_id: None,
+            reconnect_attempt_by_tab: HashMap::new(),
+            reconnect_tasks_by_tab: HashMap::new(),
+            shutdown_jitter_by_tab: HashMap::new(),
             pending_connect: None,
             active_capture_lease: None,
             clipboard_last_copied: None,
@@ -1492,7 +1575,6 @@ impl ClientUiBridge {
                     call.mic_muted = muted;
                 }
                 self.sync_voice_controllers();
-                self.play_sound_cue(if muted { "mute_on" } else { "mute_off" });
             }
             "ptt" => {
                 let active = payload.as_bool().unwrap_or(false);
@@ -1502,7 +1584,6 @@ impl ClientUiBridge {
                 {
                     call.ptt_active = active;
                 }
-                self.play_sound_cue(if active { "ptt_start" } else { "ptt_stop" });
             }
             "tab_update" => self.project_tab_update(payload),
             "tab_activated" => {
@@ -1559,6 +1640,9 @@ impl ClientUiBridge {
             "tab_reset" => {
                 self.ui_state.login.rules_prompt = None;
                 self.rules_prompt_tab_id = None;
+                if let Some(tid) = payload.as_str().filter(|s| !s.is_empty()).or(origin_tab_id) {
+                    self.replaying_tabs.insert(tid.to_owned());
+                }
                 if let Some(tab_id) = payload.as_str()
                     && !tab_id.is_empty()
                     && !self.closed_tab_ids.contains(tab_id)
@@ -1594,6 +1678,36 @@ impl ClientUiBridge {
                     self.ui_state.login.identity_uid_short = shorten_uid(uid);
                 }
             }
+            "tab_replay_done" => {
+                if let Some(tid) = payload.as_str().filter(|s| !s.is_empty()).or(origin_tab_id) {
+                    self.replaying_tabs.remove(tid);
+                } else {
+                    self.replaying_tabs.clear();
+                }
+            }
+            "intentional_disconnect" => {
+                if let Some(tid) = payload.as_str().filter(|s| !s.is_empty()).or(origin_tab_id) {
+                    self.cancel_tab_reconnect(tid);
+                }
+                self.play_sound_cue("connection_disconnected");
+            }
+            "tab_shutdown_hint" => {
+                let obj = parse_json_payload(payload);
+                let tid = obj
+                    .get("tab_id")
+                    .and_then(Value::as_str)
+                    .or(origin_tab_id)
+                    .unwrap_or("")
+                    .to_owned();
+                let jitter = obj
+                    .get("reconnect_jitter")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, 60) as u64;
+                if !tid.is_empty() && jitter > 0 {
+                    self.shutdown_jitter_by_tab.insert(tid, jitter);
+                }
+            }
             "disconnected" | "tab_disconnected" => {
                 let target_tab = payload.as_str().filter(|s| !s.is_empty()).or(origin_tab_id);
                 let reason = payload
@@ -1601,6 +1715,8 @@ impl ClientUiBridge {
                     .or_else(|| payload.get("error"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let auto_reconnect =
+                    name == "tab_disconnected" && self.app.get_settings().reconnect_on_loss;
                 let disconnected_tab_id = if let Some(idx) = self.resolve_target_tab_idx(target_tab)
                 {
                     let srv = &mut self.ui_state.servers[idx];
@@ -1608,28 +1724,42 @@ impl ClientUiBridge {
                     srv.connected = false;
                     srv.active_call = None;
                     srv.voice_channel_id = 0;
-                    srv.connection_overlay = Some(if srv.reconnecting {
-                        ConnectionOverlayState::Reconnecting {
+                    if auto_reconnect {
+                        srv.reconnecting = true;
+                        srv.connection_overlay = Some(ConnectionOverlayState::Reconnecting {
                             attempt: 1,
-                            next_retry_secs: Some(3.0),
-                        }
+                            next_retry_secs: Some(5.0),
+                        });
                     } else {
-                        ConnectionOverlayState::Disconnected { reason }
-                    });
+                        srv.connection_overlay = Some(if srv.reconnecting {
+                            ConnectionOverlayState::Reconnecting {
+                                attempt: 1,
+                                next_retry_secs: Some(5.0),
+                            }
+                        } else {
+                            ConnectionOverlayState::Disconnected { reason }
+                        });
+                    }
                     Some(tid)
                 } else {
                     None
                 };
-                if let Some(tid) = disconnected_tab_id {
-                    self.release_capture_lease_for_tab(&tid);
-                    self.record_committed_voice(&tid, 0, None);
+                if let Some(ref tid) = disconnected_tab_id {
+                    self.release_capture_lease_for_tab(tid);
+                    self.record_committed_voice(tid, 0, None);
+                    self.channel_history_loaded.retain(|(t, _)| t != tid);
+                    self.conversation_history_loaded.retain(|(t, _)| t != tid);
+                    self.conversations_loaded_tabs.remove(tid);
+                    if auto_reconnect {
+                        self.schedule_tab_reconnect(tid.clone(), 1);
+                    }
                 }
                 self.sync_voice_controllers();
-                self.play_sound_cue(if name == "tab_disconnected" {
-                    "connection_lost"
-                } else {
-                    "connection_disconnected"
-                });
+                // `tabs.rs` emits both `tab_disconnected` and `disconnected` for the active
+                // tab; play `connection_lost` once on `tab_disconnected` to avoid double audio.
+                if name == "tab_disconnected" {
+                    self.play_sound_cue("connection_lost");
+                }
             }
             "update_available" => self.project_update_available(payload),
             "toast" => {
@@ -1935,13 +2065,55 @@ impl ClientUiBridge {
                     self.play_sound_cue("ban");
                 }
             }
+            "screenshare_changed" => {
+                let Some(idx) = self.resolve_target_tab_idx(origin_tab_id) else {
+                    return;
+                };
+                let tab_id = self.ui_state.servers[idx].tab_id.clone();
+                let sharing = data
+                    .get("sharing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let cid = data.get("client_id").and_then(Value::as_str).unwrap_or("");
+                let uid = data
+                    .get("unique_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.client_id_to_uid
+                            .get(&tab_id)
+                            .and_then(|m| m.get(cid))
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| cid.to_owned());
+                if !uid.is_empty()
+                    && let Some(m) = self.ui_state.servers[idx]
+                        .members
+                        .iter_mut()
+                        .find(|m| m.unique_id == uid)
+                {
+                    m.streaming = sharing;
+                }
+            }
             "server_shutdown_scheduled" => {
                 let secs = data.get("seconds").and_then(Value::as_i64).unwrap_or(0);
+                let jitter = data
+                    .get("reconnect_jitter")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, 60) as u64;
+                if jitter > 0
+                    && let Some(tid) = self.target_tab_id(origin_tab_id)
+                {
+                    self.shutdown_jitter_by_tab.insert(tid, jitter);
+                }
                 self.push_toast(
                     "Server maintenance",
                     &format!("Server restarting in {secs}s"),
                     ToastTone::Warn,
                 );
+                self.play_speech_cue("server_shutdown");
             }
             _ => {}
         }
@@ -2081,6 +2253,7 @@ impl ClientUiBridge {
             .active_server()
             .is_some_and(|s| s.tab_id == tab_id)
         {
+            self.admin_roles_tab_id = Some(tab_id.to_owned());
             self.ui_state.admin_panel.roles = entries;
         }
     }
@@ -2376,6 +2549,14 @@ impl ClientUiBridge {
             };
         }
         let active_channel_changed = srv.active_channel_id != prev_active_channel;
+        let active_channel_id = srv.active_channel_id;
+        for ch in &mut flat_channels {
+            if let Some(old) = srv.channels.iter().find(|o| o.id == ch.id) {
+                ch.collapsed = old.collapsed;
+                ch.unread_count = old.unread_count;
+                ch.mention_count = old.mention_count;
+            }
+        }
         srv.channels = flat_channels;
         srv.members = flat_members;
         srv.voice_channel_id = self_voice_channel;
@@ -2391,7 +2572,7 @@ impl ClientUiBridge {
             call.label = ch_label;
             call.mic_muted = self_muted;
             call.deafened = self_deafened;
-            call.connection_phase = CallConnectionPhase::Media;
+            call.connection_phase = CallConnectionPhase::Connected;
         } else if srv.active_call.as_ref().is_some_and(|c| !c.is_private_call) {
             srv.active_call = None;
             cleared_channel_call = true;
@@ -2411,6 +2592,12 @@ impl ClientUiBridge {
             self.ui_state.show_login = false;
         }
         self.sync_voice_controllers();
+        if !tab_id.is_empty() && self.app.connected() {
+            if active_channel_id > 0 {
+                self.ensure_channel_history_loaded(&tab_id, active_channel_id);
+            }
+            self.ensure_dm_and_conversations_loaded(&tab_id);
+        }
     }
 
     fn project_tofu_prompt(&mut self, payload: &Value, trust_status: TrustStatus) {
@@ -2661,11 +2848,15 @@ impl ClientUiBridge {
 
         let id =
             self.allocate_server_msg_id(json_u64(obj.get("id").or_else(|| obj.get("message_id"))));
-        let timestamp = obj
+        let raw_sent_at = obj.get("sent_at").and_then(Value::as_i64).unwrap_or(0);
+        let sent_at_ms = normalize_unix_ms(raw_sent_at).unwrap_or_else(current_unix_ms);
+        let explicit_ts = obj
             .get("timestamp")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+            .filter(|s| !s.is_empty());
+        let timestamp = explicit_ts
+            .map(str::to_owned)
+            .unwrap_or_else(|| format_unix_ms_timestamp(sent_at_ms));
         let reply_to_id = json_u64(obj.get("reply_to_id"));
 
         let peer_uid = if is_self {
@@ -2718,16 +2909,19 @@ impl ClientUiBridge {
             None
         };
 
+        let (clean_text, attachments) = extract_file_attachments(&text);
         let item = ChatMessageItem {
             id,
             author_uid: author_uid.to_owned(),
             author_name: sanitize_display_text(author_name),
             author_initials: initials_of(author_name),
             timestamp: timestamp.clone(),
-            text: text.clone(),
+            sent_at_ms,
+            text: clean_text.clone(),
             is_self,
             e2ee_state,
             reply_to,
+            attachments,
             ..Default::default()
         };
 
@@ -2930,16 +3124,22 @@ impl ClientUiBridge {
         let local_seq = self
             .next_local_ratchet_msg_id
             .fetch_add(1, Ordering::Relaxed);
-        let id = LOCAL_RATCHET_MSG_ID_BASE | (local_seq & !LOCAL_RATCHET_MSG_ID_BASE);
+        let id = LOCAL_RATCHET_MSG_ID_BASE | (local_seq & LOCAL_MSG_ID_SEQ_MASK);
+        let sent_at_ms =
+            normalize_unix_ms(rec.sent_at.round() as i64).unwrap_or_else(current_unix_ms);
+        let timestamp = format_unix_ms_timestamp(sent_at_ms);
+        let (clean_text, attachments) = extract_file_attachments(&plain);
         let item = ChatMessageItem {
             id,
             author_uid: rec.sender.clone(),
             author_name: sanitize_display_text(&author_name),
             author_initials: initials_of(&author_name),
-            timestamp: String::new(),
-            text: plain.clone(),
+            timestamp,
+            sent_at_ms,
+            text: clean_text,
             is_self: rec.is_self,
             e2ee_state: E2eeBadgeState::Encrypted,
+            attachments,
             ..Default::default()
         };
         let msg_scope = ChatScope::Dm(dm_id.clone());
@@ -3302,6 +3502,9 @@ impl ClientUiBridge {
         if active_changed && is_active_tab {
             self.refresh_active_server_messages();
         }
+        if channel_id > 0 && !tab_id.is_empty() && self.app.connected() {
+            self.ensure_channel_history_loaded(&tab_id, channel_id);
+        }
         self.play_sound_cue(if channel_id > 0 {
             "own_channel_join"
         } else {
@@ -3461,11 +3664,14 @@ impl ClientUiBridge {
             }
             self.record_committed_voice(&tid, channel_id, committed_call);
         }
-        self.play_sound_cue(if is_self {
-            "own_channel_switch"
-        } else {
-            "user_move"
-        });
+        let my_voice_ch = self.ui_state.servers[idx].voice_channel_id;
+        if is_self {
+            self.play_sound_cue("own_channel_switch");
+        } else if my_voice_ch > 0 && channel_id == my_voice_ch {
+            self.play_sound_cue("user_move_in");
+        } else if my_voice_ch > 0 {
+            self.play_sound_cue("user_move_out");
+        }
         self.sync_voice_controllers();
     }
 
@@ -3769,7 +3975,26 @@ impl ClientUiBridge {
                 }
             }
             "tray_reconnect" => {
-                self.dispatch_ui_action(UiAction::RetryTabConnection);
+                if self.ui_state.active_server().is_some() {
+                    self.dispatch_ui_action(UiAction::RetryTabConnection);
+                } else if !self.ui_state.login.connecting {
+                    let recent = self.app.get_settings().recents.first().cloned();
+                    if let Some(rec) = recent {
+                        self.dispatch_ui_action(UiAction::ConnectSubmit {
+                            addr: rec.addr,
+                            nickname: rec.nickname,
+                            display_name: rec.display_name,
+                            password: String::new(),
+                            server_password: String::new(),
+                            remember_password: true,
+                            guest_mode: false,
+                        });
+                    } else {
+                        self.ui_state.show_login = true;
+                        self.host.show_from_tray();
+                        self.host.focus();
+                    }
+                }
             }
             "tray_mute" => self.dispatch_ui_action(UiAction::ToggleMicMute),
             "tray_deafen" => self.dispatch_ui_action(UiAction::ToggleDeafen),
@@ -3788,6 +4013,7 @@ impl ClientUiBridge {
         match outcome {
             BridgeAsyncOutcome::ConnectCompleted {
                 attempt_id,
+                reconnect_tab_id,
                 addr,
                 nickname,
                 result,
@@ -3796,7 +4022,8 @@ impl ClientUiBridge {
                     .pending_connect
                     .as_ref()
                     .is_some_and(|p| p.attempt_id == attempt_id);
-                if matches_pending || self.pending_connect.is_none() {
+                if matches_pending || (reconnect_tab_id.is_none() && self.pending_connect.is_none())
+                {
                     self.ui_state.login.connecting = false;
                 }
                 if result.error.is_empty() {
@@ -3820,9 +4047,11 @@ impl ClientUiBridge {
                         }
                         return;
                     }
-                    let reconnected_tab_id = completed_pending
-                        .as_ref()
-                        .and_then(|p| p.reconnect_tab_id.clone());
+                    let reconnected_tab_id = reconnect_tab_id.or_else(|| {
+                        completed_pending
+                            .as_ref()
+                            .and_then(|p| p.reconnect_tab_id.clone())
+                    });
                     if let Some(pending) = completed_pending
                         && !pending.guest_mode
                         && pending.remember_password
@@ -3893,7 +4122,12 @@ impl ClientUiBridge {
                         self.ui_state.active_server_idx = self.ui_state.servers.len() - 1;
                     }
                     self.tray.set_connected(true);
-                    self.play_sound_cue("connection_connected");
+                    self.cancel_tab_reconnect(&result.tab_id);
+                    self.play_sound_cue(if was_reconnecting {
+                        "connection_reconnected"
+                    } else {
+                        "connection_connected"
+                    });
                     // Ensure the Olm ratchet session initializes on authenticated
                     // Olm-capable tabs (even before any inbox doorbell arrives)
                     // and that the global chat scope key (0) is published.
@@ -3932,14 +4166,38 @@ impl ClientUiBridge {
                     {
                         let _ = self.trigger_quiet_update_check();
                     }
+                    if !result.tab_id.is_empty() {
+                        if was_reconnecting {
+                            self.channel_history_loaded
+                                .retain(|(t, _)| t != &result.tab_id);
+                            self.conversation_history_loaded
+                                .retain(|(t, _)| t != &result.tab_id);
+                            self.conversations_loaded_tabs.remove(&result.tab_id);
+                        }
+                        if let Some(ch_id) = self
+                            .ui_state
+                            .servers
+                            .iter()
+                            .find(|s| s.tab_id == result.tab_id)
+                            .map(|s| s.active_channel_id)
+                            && ch_id > 0
+                        {
+                            self.ensure_channel_history_loaded(&result.tab_id, ch_id);
+                        }
+                        self.ensure_dm_and_conversations_loaded(&result.tab_id);
+                    }
+                    let recent_display_name = self.ui_state.login.display_name.clone();
+                    let now_sec = current_unix_ms().div_euclid(1000);
                     if let Ok(updated) = self.app.update_settings(|s| {
-                        s.recents.retain(|r| r.addr != addr);
+                        s.recents
+                            .retain(|r| !(r.addr == addr && r.nickname == nickname));
                         s.recents.insert(
                             0,
                             RecentServer {
-                                addr,
-                                nickname,
-                                ..Default::default()
+                                addr: addr.clone(),
+                                nickname: nickname.clone(),
+                                display_name: recent_display_name.clone(),
+                                last_used: now_sec,
                             },
                         );
                         s.recents.truncate(10);
@@ -3971,23 +4229,41 @@ impl ClientUiBridge {
                     self.ui_state.show_login = true;
                     self.play_sound_cue("connection_failed");
                 } else {
-                    let failed_reconnect_tab = if matches_pending {
+                    let pending_reconnect = if matches_pending {
                         self.ui_state.connect_splash = None;
                         self.pending_connect.take().and_then(|p| p.reconnect_tab_id)
                     } else {
                         None
                     };
-                    if let Some(rtab) = failed_reconnect_tab
-                        && let Some(srv) =
+                    let failed_reconnect_tab = reconnect_tab_id.or(pending_reconnect);
+                    if let Some(rtab) = failed_reconnect_tab {
+                        let should_retry = !result.terminal
+                            && self.app.get_settings().reconnect_on_loss
+                            && self
+                                .ui_state
+                                .servers
+                                .iter()
+                                .any(|s| s.tab_id == rtab && !s.connected && s.reconnecting);
+                        if should_retry {
+                            let next_attempt = self
+                                .reconnect_attempt_by_tab
+                                .get(&rtab)
+                                .copied()
+                                .unwrap_or(1)
+                                .saturating_add(1);
+                            self.schedule_tab_reconnect(rtab, next_attempt);
+                        } else if let Some(srv) =
                             self.ui_state.servers.iter_mut().find(|s| s.tab_id == rtab)
-                    {
-                        srv.connected = false;
-                        srv.reconnecting = false;
-                        srv.connection_overlay = Some(ConnectionOverlayState::Disconnected {
-                            reason: Some(result.error.clone()),
-                        });
+                        {
+                            srv.connected = false;
+                            srv.reconnecting = false;
+                            srv.connection_overlay = Some(ConnectionOverlayState::Disconnected {
+                                reason: Some(result.error.clone()),
+                            });
+                        }
+                    } else {
+                        self.ui_state.login.error = Some(result.error.clone());
                     }
-                    self.ui_state.login.error = Some(result.error.clone());
                     self.push_toast("Connection failed", &result.error, ToastTone::Error);
                     self.play_sound_cue("connection_failed");
                 }
@@ -4397,6 +4673,130 @@ impl ClientUiBridge {
             } => {
                 self.project_decrypted_multidevice_dm(&tab_id, &payload, result);
             }
+            BridgeAsyncOutcome::ChannelHistoryLoaded {
+                tab_id,
+                channel_id,
+                before_id: _,
+                result,
+            } => {
+                self.channel_history_in_flight
+                    .remove(&(tab_id.clone(), channel_id));
+                match result {
+                    Ok(resp) => {
+                        self.channel_history_loaded
+                            .insert((tab_id.clone(), channel_id));
+                        self.merge_channel_history(&tab_id, channel_id, resp.messages);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            tab_id = %tab_id,
+                            channel_id,
+                            error = %err,
+                            "loading channel chat history failed"
+                        );
+                    }
+                }
+            }
+            BridgeAsyncOutcome::LocalDmHistoryLoaded { tab_id, result } => match result {
+                Ok(peers) => {
+                    self.merge_local_dm_history(&tab_id, peers);
+                }
+                Err(err) => {
+                    self.dm_history_loaded_tabs.remove(&tab_id);
+                    tracing::debug!(
+                        tab_id = %tab_id,
+                        error = %err,
+                        "local DM history context changed before load finished"
+                    );
+                }
+            },
+            BridgeAsyncOutcome::ConversationsLoaded { tab_id, result } => match result {
+                Ok(res) => {
+                    self.merge_conversations_list(&tab_id, res.conversations);
+                }
+                Err(err) => {
+                    self.conversations_loaded_tabs.remove(&tab_id);
+                    tracing::debug!(
+                        tab_id = %tab_id,
+                        error = %err,
+                        "loading private conversations failed"
+                    );
+                }
+            },
+            BridgeAsyncOutcome::ConversationHistoryLoaded {
+                tab_id,
+                conversation_id,
+                result,
+            } => match result {
+                Ok(res) => {
+                    self.conversation_history_loaded
+                        .insert((tab_id.clone(), conversation_id.clone()));
+                    self.merge_conversation_history(&tab_id, &conversation_id, res.messages);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        tab_id = %tab_id,
+                        conversation_id = %conversation_id,
+                        error = %err,
+                        "loading private group history failed"
+                    );
+                }
+            },
+            BridgeAsyncOutcome::ScreenShareSourcesLoaded { sources, error } => {
+                let picker = &mut self.ui_state.screen_share_picker;
+                picker.loading = false;
+                picker.error = error;
+                picker.sources = sources;
+                picker.scan_gen = picker.scan_gen.wrapping_add(1);
+                if picker
+                    .selected_source_id
+                    .as_ref()
+                    .is_none_or(|sel| !picker.sources.iter().any(|s| &s.id == sel))
+                {
+                    picker.selected_source_id = picker
+                        .sources
+                        .iter()
+                        .find(|s| s.is_display && s.primary)
+                        .or_else(|| picker.sources.first())
+                        .map(|s| s.id.clone());
+                }
+            }
+            BridgeAsyncOutcome::ReconnectTimerFired { tab_id, attempt } => {
+                self.reconnect_tasks_by_tab.remove(&tab_id);
+                if !self.app.get_settings().reconnect_on_loss {
+                    return;
+                }
+                let target = self
+                    .ui_state
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.tab_id == tab_id && !s.connected && s.reconnecting)
+                    .map(|srv| {
+                        srv.connection_overlay = Some(ConnectionOverlayState::Reconnecting {
+                            attempt,
+                            next_retry_secs: None,
+                        });
+                        (srv.addr.clone(), srv.nickname.clone())
+                    });
+                if let Some((addr, nick)) = target {
+                    self.play_sound_cue("connection_reconnecting");
+                    let (pwd, server_pwd) = self
+                        .login_password_store
+                        .as_ref()
+                        .filter(|s| s.is_available())
+                        .and_then(|s| s.load(&addr, &nick).ok())
+                        .map(|p| {
+                            (
+                                Zeroizing::new(p.password.clone()),
+                                Zeroizing::new(p.server_password.clone()),
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            (Zeroizing::new(String::new()), Zeroizing::new(String::new()))
+                        });
+                    self.start_reconnect_tab(tab_id, addr, nick, pwd, server_pwd);
+                }
+            }
         }
     }
 
@@ -4432,6 +4832,10 @@ impl ClientUiBridge {
                     self.host.close();
                 }
             }
+            UiAction::Quit => {
+                self.app.complete_close();
+                self.host.close();
+            }
             UiAction::WindowStartDrag => {
                 self.host.start_drag();
             }
@@ -4440,10 +4844,13 @@ impl ClientUiBridge {
             UiAction::SelectServerTab(idx) => {
                 if let Some(srv) = self.ui_state.servers.get_mut(idx) {
                     let tab_id = srv.tab_id.clone();
+                    let active_ch = srv.active_channel_id;
                     srv.unread_count = 0;
                     srv.has_mention = false;
                     self.ui_state.active_server_idx = idx;
                     self.ui_state.settings_draft.linked_devices.clear();
+                    self.ui_state.admin_panel.roles.clear();
+                    self.admin_roles_tab_id = None;
                     self.pending_connect = None;
                     self.ui_state.login.password.zeroize();
                     self.ui_state.login.tofu_prompt = None;
@@ -4453,6 +4860,12 @@ impl ClientUiBridge {
                     self.app.set_active_tab(&tab_id);
                     self.sync_unread_tray();
                     self.sync_voice_controllers();
+                    if self.app.connected() && !tab_id.is_empty() {
+                        if active_ch > 0 {
+                            self.ensure_channel_history_loaded(&tab_id, active_ch);
+                        }
+                        self.ensure_dm_and_conversations_loaded(&tab_id);
+                    }
                 }
             }
             UiAction::CloseServerTab(idx) => {
@@ -4568,6 +4981,10 @@ impl ClientUiBridge {
                     for n in &mut self.ui_state.notifications {
                         n.unread = false;
                     }
+                } else if self.ui_state.dialog == DialogState::ScreenSharePicker {
+                    self.ui_state.screen_share_picker.sources.clear();
+                    self.ui_state.screen_share_picker.scan_gen =
+                        self.ui_state.screen_share_picker.scan_gen.wrapping_add(1);
                 }
                 // `noxa-ui` may clear `dialog` before emitting `CloseDialog` (Escape/backdrop),
                 // so always disarm any pending auto-install countdown here.
@@ -4643,6 +5060,7 @@ impl ClientUiBridge {
                     if !bm.nickname.is_empty() {
                         self.ui_state.login.nickname = bm.nickname.clone();
                     }
+                    self.ui_state.login.display_name = bm.nickname_override.clone();
                     self.sync_saved_password_hint(&bm.addr, &self.ui_state.login.nickname.clone());
                     self.ui_state.login.error = None;
                     self.ui_state.login.error_field = None;
@@ -4659,6 +5077,7 @@ impl ClientUiBridge {
                     if !rec.nickname.is_empty() {
                         self.ui_state.login.nickname = rec.nickname.clone();
                     }
+                    self.ui_state.login.display_name = rec.display_name.clone();
                     self.sync_saved_password_hint(&rec.addr, &self.ui_state.login.nickname.clone());
                     self.ui_state.login.error = None;
                     self.ui_state.login.error_field = None;
@@ -4777,6 +5196,10 @@ impl ClientUiBridge {
                 }
             }
             UiAction::StopTabReconnect => {
+                let tab_id = self.ui_state.active_server().map(|s| s.tab_id.clone());
+                if let Some(tid) = tab_id {
+                    self.cancel_tab_reconnect(&tid);
+                }
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     srv.reconnecting = false;
                     srv.connection_overlay = Some(ConnectionOverlayState::Disconnected {
@@ -4868,7 +5291,9 @@ impl ClientUiBridge {
 
             // Channels & DMs
             UiAction::SelectChannel(channel_id) => {
+                let mut selected_tab = String::new();
                 if let Some(srv) = self.ui_state.active_server_mut() {
+                    selected_tab = srv.tab_id.clone();
                     srv.active_channel_id = channel_id;
                     srv.selected_member_uid = None;
                     srv.active_thread_msg_id = None;
@@ -4882,6 +5307,9 @@ impl ClientUiBridge {
                 }
                 self.refresh_active_server_messages();
                 self.sync_unread_tray();
+                if !selected_tab.is_empty() && channel_id > 0 && self.app.connected() {
+                    self.ensure_channel_history_loaded(&selected_tab, channel_id);
+                }
             }
             UiAction::JoinVoiceChannel(channel_id) => {
                 let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) else {
@@ -5011,7 +5439,10 @@ impl ClientUiBridge {
                     self.push_toast("Direct messages unavailable", msg, ToastTone::Error);
                     return;
                 }
+                let mut opened_tab = String::new();
+                let mut selected_group_id: Option<String> = None;
                 if let Some(srv) = self.ui_state.active_server_mut() {
+                    opened_tab = srv.tab_id.clone();
                     srv.center_mode = CenterViewMode::DirectMessages;
                     srv.composer_scope = ComposerScope::Direct;
                     if srv.active_dm_id.is_none()
@@ -5019,12 +5450,29 @@ impl ClientUiBridge {
                     {
                         srv.active_dm_id = Some(first.id.clone());
                     }
+                    if let Some(ref active_id) = srv.active_dm_id
+                        && srv
+                            .dm_conversations
+                            .iter()
+                            .any(|d| &d.id == active_id && d.is_group)
+                    {
+                        selected_group_id = Some(active_id.clone());
+                    }
                 }
                 self.refresh_active_server_messages();
+                if !opened_tab.is_empty() {
+                    self.ensure_dm_and_conversations_loaded(&opened_tab);
+                    if let Some(gid) = selected_group_id {
+                        self.ensure_conversation_history_loaded(&opened_tab, &gid);
+                    }
+                }
             }
             UiAction::SelectDmConversation(dm_id) => {
                 let dm_supported = self.dm_e2ee_supported;
+                let mut selected_tab = String::new();
+                let mut is_group = false;
                 if let Some(srv) = self.ui_state.active_server_mut() {
+                    selected_tab = srv.tab_id.clone();
                     srv.center_mode = CenterViewMode::DirectMessages;
                     srv.active_thread_msg_id = None;
                     if dm_supported {
@@ -5039,11 +5487,15 @@ impl ClientUiBridge {
                     if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
                         srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
                         dm.unread_count = 0;
+                        is_group = dm.is_group;
                     }
                 }
                 self.refresh_active_server_messages();
                 self.toasts.clear(&dm_id);
                 self.sync_unread_tray();
+                if !selected_tab.is_empty() && is_group && self.app.connected() {
+                    self.ensure_conversation_history_loaded(&selected_tab, &dm_id);
+                }
                 if !dm_supported {
                     self.push_toast(
                         "Direct messages read-only",
@@ -5211,13 +5663,21 @@ impl ClientUiBridge {
                 let mut tab_id = String::new();
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     tab_id = srv.tab_id.clone();
-                    let existed = srv.active_call.is_some();
-                    let call = srv.active_call.get_or_insert_with(ActiveCallState::default);
-                    if !already_toggled || !existed {
-                        call.mic_muted = !call.mic_muted;
+                    if let Some(call) = srv.active_call.as_mut() {
+                        if !already_toggled {
+                            call.mic_muted = !call.mic_muted;
+                        }
+                        now_muted = call.mic_muted;
+                        now_deafened = call.deafened;
+                    } else {
+                        let entry = self
+                            .tab_muted_fallback
+                            .entry(tab_id.clone())
+                            .or_insert((false, false));
+                        entry.0 = !entry.0;
+                        now_muted = entry.0;
+                        now_deafened = entry.1;
                     }
-                    now_muted = call.mic_muted;
-                    now_deafened = call.deafened;
                     if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
                         me.muted = now_muted;
                     }
@@ -5229,7 +5689,7 @@ impl ClientUiBridge {
                     });
                 }
                 self.sync_voice_controllers();
-                self.play_sound_cue(if now_muted { "mute_on" } else { "mute_off" });
+                self.play_sound_cue(if now_muted { "mic_off" } else { "mic_on" });
             }
             UiAction::ToggleDeafen => {
                 let mut now_deafened = false;
@@ -5237,27 +5697,47 @@ impl ClientUiBridge {
                 let mut tab_id = String::new();
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     tab_id = srv.tab_id.clone();
-                    let existed = srv.active_call.is_some();
-                    let call = srv.active_call.get_or_insert_with(ActiveCallState::default);
-                    if !already_toggled || !existed {
-                        call.deafened = !call.deafened;
+                    if let Some(call) = srv.active_call.as_mut() {
+                        let prev_deafened = if already_toggled {
+                            !call.deafened
+                        } else {
+                            call.deafened
+                        };
+                        if !already_toggled {
+                            call.deafened = !call.deafened;
+                        }
+                        now_deafened = call.deafened;
+                        if now_deafened && !prev_deafened {
+                            self.pre_deafen_muted.insert(tab_id.clone(), call.mic_muted);
+                            call.mic_muted = true;
+                        } else if !now_deafened && prev_deafened {
+                            call.mic_muted = self.pre_deafen_muted.remove(&tab_id).unwrap_or(false);
+                        }
+                        now_muted = call.mic_muted;
+                    } else {
+                        let entry = self
+                            .tab_muted_fallback
+                            .entry(tab_id.clone())
+                            .or_insert((false, false));
+                        let prev_deafened = entry.1;
+                        entry.1 = !entry.1;
+                        now_deafened = entry.1;
+                        if now_deafened && !prev_deafened {
+                            self.pre_deafen_muted.insert(tab_id.clone(), entry.0);
+                            entry.0 = true;
+                        } else if !now_deafened && prev_deafened {
+                            entry.0 = self.pre_deafen_muted.remove(&tab_id).unwrap_or(false);
+                        }
+                        now_muted = entry.0;
                     }
-                    now_deafened = call.deafened;
-                    if now_deafened {
-                        call.mic_muted = true;
-                    }
-                    now_muted = call.mic_muted;
                     if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
                         me.deafened = now_deafened;
-                        if now_deafened {
-                            me.muted = true;
-                        }
+                        me.muted = now_muted;
                     }
                 }
+                self.app.set_muted(now_muted);
                 if now_deafened {
-                    self.app.set_muted(true);
                     // Stop any in-progress local audio cues immediately when deafened.
-                    // shortcut: headless host has no native WebRTC audio output device, wire receive-track playback mute when native audio output backend is attached
                     self.audio_playback.stop_all();
                 }
                 if let Some(cm) = self.tab_or_active_cm(&tab_id) {
@@ -5283,41 +5763,92 @@ impl ClientUiBridge {
                 }
                 self.app.set_ptt(active);
                 self.sync_voice_controllers();
-                self.play_sound_cue(if active { "ptt_start" } else { "ptt_stop" });
+                self.play_sound_cue(if active { "ptt_on" } else { "ptt_off" });
             }
             UiAction::ToggleCamera => {
-                if !already_toggled
-                    && let Some(srv) = self.ui_state.active_server_mut()
+                if let Some(srv) = self.ui_state.active_server_mut()
                     && let Some(call) = srv.active_call.as_mut()
                 {
-                    call.camera_on = !call.camera_on;
+                    if call.camera_on {
+                        call.camera_on = false;
+                    } else {
+                        self.push_toast(
+                            "Camera",
+                            "Native camera capture is not connected yet (Wave 3 media engine).",
+                            ToastTone::Info,
+                        );
+                    }
                 }
             }
             UiAction::ToggleScreenShare => {
-                let mut now_sharing = false;
+                let already_sharing = self
+                    .ui_state
+                    .active_server()
+                    .and_then(|s| s.active_call.as_ref())
+                    .is_some_and(|c| c.screen_sharing);
+                if already_sharing {
+                    self.dispatch_ui_action(UiAction::StopScreenShare);
+                } else {
+                    self.ui_state.screen_share_picker.loading = true;
+                    self.ui_state.screen_share_picker.error = None;
+                    self.ui_state.screen_share_picker.sources.clear();
+                    self.ui_state.screen_share_picker.scan_gen =
+                        self.ui_state.screen_share_picker.scan_gen.wrapping_add(1);
+                    self.ui_state.dialog = DialogState::ScreenSharePicker;
+                    self.spawn_screen_share_source_scan();
+                }
+            }
+            UiAction::RefreshScreenShareSources => {
+                self.ui_state.screen_share_picker.loading = true;
+                self.ui_state.screen_share_picker.error = None;
+                self.ui_state.screen_share_picker.sources.clear();
+                self.ui_state.screen_share_picker.scan_gen =
+                    self.ui_state.screen_share_picker.scan_gen.wrapping_add(1);
+                self.spawn_screen_share_source_scan();
+            }
+            UiAction::StartScreenShare {
+                source_id,
+                include_audio: _,
+                quality,
+            } => {
+                let label = self
+                    .ui_state
+                    .screen_share_picker
+                    .sources
+                    .iter()
+                    .find(|s| s.id == source_id)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| source_id.clone());
+                if !self.native_capture.supported() {
+                    self.push_toast(
+                        "Screen sharing",
+                        "Native screen capture is not available on this platform.",
+                        ToastTone::Warn,
+                    );
+                    return;
+                }
+                // Do not broadcast a misleading LIVE badge (`set_screen_share(true)`)
+                // until Wave 3 wires the native WebRTC video encoder/publisher.
+                self.push_toast(
+                    "Screen share source selected",
+                    &format!(
+                        "Selected \"{label}\" ({quality}). Live video streaming will activate once the Wave 3 WebRTC media engine is wired."
+                    ),
+                    ToastTone::Info,
+                );
+            }
+            UiAction::StopScreenShare => {
                 let mut tab_id = String::new();
                 if let Some(srv) = self.ui_state.active_server_mut()
                     && let Some(call) = srv.active_call.as_mut()
                 {
                     tab_id = srv.tab_id.clone();
-                    if !already_toggled {
-                        call.screen_sharing = !call.screen_sharing;
-                    }
-                    now_sharing = call.screen_sharing;
+                    call.screen_sharing = false;
                 }
-                if now_sharing {
-                    if self.active_capture_lease.is_none()
-                        && let Ok(lease) = self.display_power.acquire()
-                    {
-                        self.active_capture_lease = Some((tab_id.clone(), lease));
-                        self.priority_boost.set("capture", true);
-                    }
-                } else {
-                    self.release_capture_lease_for_tab(&tab_id);
-                }
+                self.release_capture_lease_for_tab(&tab_id);
                 if let Some(cm) = self.tab_or_active_cm(&tab_id) {
                     let _ = self.spawn_task(async move {
-                        let _ = set_screen_share(&cm, now_sharing).await;
+                        let _ = set_screen_share(&cm, false).await;
                     });
                 }
             }
@@ -5532,6 +6063,40 @@ impl ClientUiBridge {
             }
 
             // Chat & messages
+            UiAction::SetComposerScope(scope) => {
+                let mut fetch_target: Option<(String, i64)> = None;
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    srv.composer_scope = scope;
+                    if !srv.tab_id.is_empty() {
+                        match scope {
+                            ComposerScope::Server => {
+                                fetch_target = Some((srv.tab_id.clone(), 0));
+                            }
+                            ComposerScope::Channel if srv.active_channel_id > 0 => {
+                                fetch_target = Some((srv.tab_id.clone(), srv.active_channel_id));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.refresh_active_server_messages();
+                if let Some((tab_id, ch_id)) = fetch_target
+                    && self.app.connected()
+                {
+                    self.ensure_channel_history_loaded(&tab_id, ch_id);
+                }
+            }
+            UiAction::LoadOlderMessages {
+                channel_id,
+                before_id,
+            } => {
+                if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+                    && !tab_id.is_empty()
+                    && self.app.connected()
+                {
+                    self.fetch_channel_history_for_tab(&tab_id, channel_id, before_id);
+                }
+            }
             UiAction::SendMessage {
                 channel_id,
                 dm_id,
@@ -5851,6 +6416,17 @@ impl ClientUiBridge {
                     return;
                 };
 
+                if self.admin_roles_tab_id.is_some()
+                    && self.admin_roles_tab_id.as_deref() != Some(tab_id.as_str())
+                {
+                    let err = "Role list belongs to a different server tab; refreshing roles before saving.".to_owned();
+                    self.ui_state.admin_panel.status_message = Some(err.clone());
+                    self.push_toast("Roles", &err, ToastTone::Warn);
+                    if self.app.connected() && !tab_id.is_empty() {
+                        self.fetch_role_state_for_tab(&tab_id);
+                    }
+                    return;
+                }
                 let Some(expected_revision) = self.role_policy_revision.get(&tab_id).copied()
                 else {
                     let err = "Role policy has not been loaded for this server yet; refresh the Roles tab before saving.".to_owned();
@@ -6003,7 +6579,16 @@ impl ClientUiBridge {
                                 },
                             )
                             .await
-                            .map(|_| format!("Created webhook {name}"));
+                            .map(|res| {
+                                if res.token.is_empty() {
+                                    format!("Created webhook {name}")
+                                } else {
+                                    format!(
+                                        "Created webhook {name} — copy token now (shown once): /hooks/{} token={}",
+                                        res.id, res.token
+                                    )
+                                }
+                            });
                         let _ = tx
                             .send(BridgeEvent::AsyncOutcome(
                                 BridgeAsyncOutcome::MutationNotice {
@@ -6022,6 +6607,10 @@ impl ClientUiBridge {
                 if self.app.connected()
                     && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
                 {
+                    let normalized_access = match access_kind.as_str() {
+                        "guest" => "guest".to_owned(),
+                        _ => "member".to_owned(),
+                    };
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
                     let _ = self.spawn_task(async move {
@@ -6029,9 +6618,9 @@ impl ClientUiBridge {
                             .channel_invite_for_tab(
                                 &tab_id,
                                 ChannelInviteRequest {
-                                    action: "create".to_owned(),
+                                    action: "regenerate".to_owned(),
                                     channel_id,
-                                    access: access_kind,
+                                    access: normalized_access,
                                     token: String::new(),
                                 },
                             )
@@ -6327,28 +6916,22 @@ impl ClientUiBridge {
         server_password: Zeroizing<String>,
     ) {
         let attempt_id = self.next_connect_attempt_id.fetch_add(1, Ordering::Relaxed);
-        self.pending_connect = Some(PendingConnectContext {
-            attempt_id,
-            reconnect_tab_id: Some(tab_id.clone()),
-            addr: addr.clone(),
-            nickname: nickname.clone(),
-            display_name: String::new(),
-            password: password.clone(),
-            server_password: server_password.clone(),
-            remember_password: true,
-            guest_mode: false,
-        });
-
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
+        let reconnect_tid = tab_id.clone();
         if !self.spawn_task(async move {
             let result = app
-                .reconnect_tab(&tab_id, (*password).clone(), (*server_password).clone())
+                .reconnect_tab(
+                    &reconnect_tid,
+                    (*password).clone(),
+                    (*server_password).clone(),
+                )
                 .await;
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(
                     BridgeAsyncOutcome::ConnectCompleted {
                         attempt_id,
+                        reconnect_tab_id: Some(reconnect_tid),
                         addr,
                         nickname,
                         result,
@@ -6356,9 +6939,13 @@ impl ClientUiBridge {
                 ))
                 .await;
         }) {
-            self.pending_connect = None;
             let err = "Cannot reconnect: async runtime is unavailable.".to_owned();
-            if let Some(srv) = self.ui_state.active_server_mut() {
+            if let Some(srv) = self
+                .ui_state
+                .servers
+                .iter_mut()
+                .find(|s| s.tab_id == tab_id)
+            {
                 srv.reconnecting = false;
                 srv.connection_overlay = Some(ConnectionOverlayState::Disconnected {
                     reason: Some(err.clone()),
@@ -6436,6 +7023,7 @@ impl ClientUiBridge {
                 .send(BridgeEvent::AsyncOutcome(
                     BridgeAsyncOutcome::ConnectCompleted {
                         attempt_id,
+                        reconnect_tab_id: None,
                         addr,
                         nickname,
                         result,
@@ -6514,6 +7102,22 @@ impl ClientUiBridge {
             .and_then(|hooks| hooks.detach_tab(&removed.tab_id));
         self.scoped_messages
             .retain(|(tid, _), _| tid != &removed.tab_id);
+        self.channel_history_loaded
+            .retain(|(tid, _)| tid != &removed.tab_id);
+        self.channel_history_in_flight
+            .retain(|(tid, _)| tid != &removed.tab_id);
+        self.dm_history_loaded_tabs.remove(&removed.tab_id);
+        self.conversation_history_loaded
+            .retain(|(tid, _)| tid != &removed.tab_id);
+        self.replaying_tabs.remove(&removed.tab_id);
+        self.pre_deafen_muted.remove(&removed.tab_id);
+        self.tab_muted_fallback.remove(&removed.tab_id);
+        self.cancel_tab_reconnect(&removed.tab_id);
+        self.shutdown_jitter_by_tab.remove(&removed.tab_id);
+        if self.admin_roles_tab_id.as_deref() == Some(removed.tab_id.as_str()) {
+            self.admin_roles_tab_id = None;
+            self.ui_state.admin_panel.roles.clear();
+        }
         self.seen_ratchet_keys.remove(&removed.tab_id);
         self.ratchet_msg_lookup
             .retain(|(tid, _), _| tid != &removed.tab_id);
@@ -6686,7 +7290,9 @@ impl ClientUiBridge {
                     .settings_snapshot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = saved.clone();
-                self.hotkeys.apply_settings_hotkeys(&saved);
+                self.hotkeys
+                    .apply_settings_hotkeys(&supported_hotkey_settings(&saved));
+                self.ui_state.compact_mode = saved.compact_mode;
                 let _ = self.app.set_window_opacity(saved.window_opacity);
                 let _ = self.app.set_always_on_top(saved.always_on_top);
                 self.ui_state.login.recents = saved.recents.clone();
@@ -7132,13 +7738,30 @@ impl ClientUiBridge {
         }
     }
 
+    fn is_active_server_deafened(&self) -> bool {
+        let Some(srv) = self.ui_state.active_server() else {
+            return false;
+        };
+        if let Some(call) = srv.active_call.as_ref() {
+            call.deafened
+        } else {
+            self.tab_muted_fallback
+                .get(&srv.tab_id)
+                .is_some_and(|(_, deafened)| *deafened)
+        }
+    }
+
     fn play_sound_cue(&self, key: &str) {
-        if self
-            .ui_state
-            .active_server()
-            .and_then(|s| s.active_call.as_ref())
-            .is_some_and(|c| c.deafened)
+        if let Some(srv) = self.ui_state.active_server()
+            && self.replaying_tabs.contains(&srv.tab_id)
         {
+            return;
+        }
+        if self.is_active_server_deafened() {
+            return;
+        }
+        let settings = self.app.get_settings();
+        if settings.dnd_enabled {
             return;
         }
         self.play_sound_cue_force(key);
@@ -7146,13 +7769,634 @@ impl ClientUiBridge {
 
     fn play_sound_cue_force(&self, key: &str) {
         let settings = self.app.get_settings();
-        if !settings.play_sounds {
+        if !settings.effects_enabled || !settings.play_sounds {
             return;
         }
         if let Some(cue) = self.audio_cues.resolve_sound(key) {
             let vol = (settings.sound_volume.clamp(0, 200) as f32) / 100.0;
-            let _ = self.audio_playback.play_cue(&cue, cue.gain * vol);
+            if let Err(err) = self.audio_playback.play_cue(&cue, cue.gain * vol) {
+                tracing::warn!(cue = key, error = %err, "sound cue playback failed");
+            }
+        } else {
+            tracing::warn!(cue = key, "unknown sound cue key");
         }
+    }
+
+    fn play_speech_cue(&self, key: &str) {
+        let settings = self.app.get_settings();
+        if !settings.spoken_messages || settings.dnd_enabled || self.is_active_server_deafened() {
+            return;
+        }
+        let locale = SpeechLocale::from_code(&settings.speech_language);
+        if let Some(cue) = self.audio_cues.resolve_speech(locale, key) {
+            let vol = (settings.speech_volume.clamp(0, 200) as f32) / 100.0;
+            if let Err(err) = self.audio_playback.play_cue(&cue, cue.gain * vol) {
+                tracing::warn!(cue = key, error = %err, "speech cue playback failed");
+            }
+        }
+    }
+
+    fn cancel_tab_reconnect(&mut self, tab_id: &str) {
+        self.reconnect_attempt_by_tab.remove(tab_id);
+        if let Some(handle) = self.reconnect_tasks_by_tab.remove(tab_id) {
+            handle.abort();
+        }
+    }
+
+    fn schedule_tab_reconnect(&mut self, tab_id: String, attempt: u32) {
+        if let Some(old) = self.reconnect_tasks_by_tab.remove(&tab_id) {
+            old.abort();
+        }
+        self.reconnect_attempt_by_tab
+            .insert(tab_id.clone(), attempt);
+        // Go's reconnect schedule: 5s first, then min(30s, 10s * 2^min(2, n-2)),
+        // plus optional server shutdown jitter on attempt 1.
+        let base_secs: u64 = if attempt <= 1 {
+            5 + self.shutdown_jitter_by_tab.remove(&tab_id).unwrap_or(0)
+        } else {
+            let exp = (attempt - 2).min(2);
+            (10u64 << exp).min(30)
+        };
+        if let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == tab_id)
+        {
+            srv.reconnecting = true;
+            srv.connection_overlay = Some(ConnectionOverlayState::Reconnecting {
+                attempt,
+                next_retry_secs: Some(base_secs as f32),
+            });
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let tid = tab_id.clone();
+        let handle = rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(base_secs)).await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::ReconnectTimerFired {
+                        tab_id: tid,
+                        attempt,
+                    },
+                ))
+                .await;
+            wake_repaint(&repaint);
+        });
+        self.reconnect_tasks_by_tab.insert(tab_id, handle);
+    }
+
+    fn ensure_channel_history_loaded(&mut self, tab_id: &str, channel_id: i64) {
+        let key = (tab_id.to_owned(), channel_id);
+        if self.channel_history_loaded.contains(&key)
+            || self.channel_history_in_flight.contains(&key)
+        {
+            return;
+        }
+        self.fetch_channel_history_for_tab(tab_id, channel_id, 0);
+    }
+
+    fn fetch_channel_history_for_tab(&mut self, tab_id: &str, channel_id: i64, before_id: i64) {
+        let key = (tab_id.to_owned(), channel_id);
+        if !self.channel_history_in_flight.insert(key.clone()) {
+            return;
+        }
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let tid = tab_id.to_owned();
+        if !self.spawn_task(async move {
+            let result = app
+                .chat_history_for_tab(&tid, channel_id, before_id, 50)
+                .await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::ChannelHistoryLoaded {
+                        tab_id: tid,
+                        channel_id,
+                        before_id,
+                        result,
+                    },
+                ))
+                .await;
+            wake_repaint(&repaint);
+        }) {
+            self.channel_history_in_flight.remove(&key);
+        }
+    }
+
+    fn ensure_dm_and_conversations_loaded(&mut self, tab_id: &str) {
+        // 1. Load persisted local encrypted `.vcxdm` 1:1 DM peers & history strictly
+        //    under this tab's captured identity context so multi-tab identities never cross-contaminate.
+        if !self.dm_history_loaded_tabs.contains(tab_id)
+            && let Ok(dm_ctx) = self.app.dm_history_context_for_tab(tab_id)
+            && self.dm_history_loaded_tabs.insert(tab_id.to_owned())
+        {
+            let app_local = Arc::clone(&self.app);
+            let tx_local = self.event_tx.clone();
+            let repaint_local = Arc::clone(&self.repaint_ctx);
+            let tid_local = tab_id.to_owned();
+            if !self.spawn_task(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let peers = app_local.dm_history_peers_for_context(&dm_ctx)?;
+                    let mut loaded = Vec::with_capacity(peers.len());
+                    for peer in peers {
+                        let entries = app_local
+                            .dm_history_load_for_context(&dm_ctx, &peer.unique_id)
+                            .unwrap_or_default();
+                        loaded.push((peer, entries));
+                    }
+                    Ok::<_, String>(loaded)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                let _ = tx_local
+                    .send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::LocalDmHistoryLoaded {
+                            tab_id: tid_local,
+                            result,
+                        },
+                    ))
+                    .await;
+                wake_repaint(&repaint_local);
+            }) {
+                self.dm_history_loaded_tabs.remove(tab_id);
+            }
+        }
+
+        // 2. Fetch server-side private group conversations list when this specific tab is connected.
+        if self
+            .app
+            .tab_cm_by_id(tab_id)
+            .is_some_and(|cm| cm.connected())
+            && self.conversations_loaded_tabs.insert(tab_id.to_owned())
+        {
+            let app_srv = Arc::clone(&self.app);
+            let tx_srv = self.event_tx.clone();
+            let repaint_srv = Arc::clone(&self.repaint_ctx);
+            let tid_srv = tab_id.to_owned();
+            if !self.spawn_task(async move {
+                let result = app_srv
+                    .conversation_for_tab(
+                        &tid_srv,
+                        ConversationRequest {
+                            action: "list".to_owned(),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                let _ = tx_srv
+                    .send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::ConversationsLoaded {
+                            tab_id: tid_srv,
+                            result,
+                        },
+                    ))
+                    .await;
+                wake_repaint(&repaint_srv);
+            }) {
+                self.conversations_loaded_tabs.remove(tab_id);
+            }
+        }
+    }
+
+    fn ensure_conversation_history_loaded(&mut self, tab_id: &str, conversation_id: &str) {
+        let key = (tab_id.to_owned(), conversation_id.to_owned());
+        if self.conversation_history_loaded.contains(&key) {
+            return;
+        }
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let tid = tab_id.to_owned();
+        let cid = conversation_id.to_owned();
+        let _ = self.spawn_task(async move {
+            let result = app
+                .conversation_for_tab(
+                    &tid,
+                    ConversationRequest {
+                        action: "history".to_owned(),
+                        id: cid.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::ConversationHistoryLoaded {
+                        tab_id: tid,
+                        conversation_id: cid,
+                        result,
+                    },
+                ))
+                .await;
+            wake_repaint(&repaint);
+        });
+    }
+
+    fn merge_channel_history(
+        &mut self,
+        tab_id: &str,
+        channel_id: i64,
+        entries: Vec<ChatHistoryEntry>,
+    ) {
+        let (_, self_uid) = self.self_ids_for_tab(tab_id, Some(tab_id));
+        let scope = ChatScope::Channel(channel_id);
+        let scoped = self
+            .scoped_messages
+            .entry((tab_id.to_owned(), scope.clone()))
+            .or_default();
+        for entry in entries {
+            let msg_id = u64::try_from(entry.id).unwrap_or(0);
+            if msg_id == 0 || scoped.iter().any(|m| m.id == msg_id) {
+                continue;
+            }
+            let sent_at_ms = normalize_unix_ms(entry.sent_at).unwrap_or(0);
+            let timestamp = if sent_at_ms > 0 {
+                format_unix_ms_timestamp(sent_at_ms)
+            } else {
+                String::new()
+            };
+            let raw_body = if entry.deleted {
+                "[Message deleted]".to_owned()
+            } else {
+                entry.body
+            };
+            let (clean_text, attachments) = extract_file_attachments(&raw_body);
+            let author_name = if !entry.from_nickname.is_empty() {
+                sanitize_display_text(&entry.from_nickname)
+            } else {
+                shorten_uid(&entry.from_unique_id)
+            };
+            let e2ee_state = if entry.enc_verified {
+                E2eeBadgeState::Encrypted
+            } else if entry.key_id > 0 {
+                E2eeBadgeState::Warning
+            } else {
+                E2eeBadgeState::None
+            };
+            let reactions: Vec<ReactionChip> = entry
+                .reactions
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(emoji, count)| ReactionChip {
+                    emoji,
+                    count: u32::try_from(count).unwrap_or(u32::MAX),
+                    reacted_by_self: false,
+                })
+                .collect();
+            let reply_to = (entry.reply_to_id > 0).then(|| ReplyPreview {
+                message_id: u64::try_from(entry.reply_to_id).unwrap_or(0),
+                author_name: "Message".to_owned(),
+                excerpt: format!("Reply to #{}", entry.reply_to_id),
+            });
+            scoped.push(ChatMessageItem {
+                id: msg_id,
+                author_uid: entry.from_unique_id.clone(),
+                author_name: author_name.clone(),
+                author_initials: initials_of(&author_name),
+                timestamp,
+                sent_at_ms,
+                text: clean_text,
+                edited: entry.edited_at > 0,
+                is_self: !self_uid.is_empty() && entry.from_unique_id == self_uid,
+                e2ee_state,
+                reply_to,
+                reactions,
+                attachments,
+                ..Default::default()
+            });
+        }
+        scoped.sort_by_key(|m| (m.sent_at_ms, m.id));
+        recompute_thread_counts(scoped);
+        self.refresh_active_server_messages();
+    }
+
+    fn merge_local_dm_history(&mut self, tab_id: &str, peers: Vec<(DmPeer, Vec<DmEntry>)>) {
+        let Some(target_idx) = self
+            .ui_state
+            .servers
+            .iter()
+            .position(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        for (peer, entries) in peers {
+            if peer.unique_id.is_empty() {
+                continue;
+            }
+            let dm_id = peer.unique_id.clone();
+            let title = if !peer.nickname.is_empty() {
+                sanitize_display_text(&peer.nickname)
+            } else {
+                self.ui_state.servers[target_idx]
+                    .members
+                    .iter()
+                    .find(|m| m.unique_id == dm_id)
+                    .map(|m| m.nickname.clone())
+                    .unwrap_or_else(|| shorten_uid(&dm_id))
+            };
+            let last_preview = peer
+                .last
+                .as_ref()
+                .map(|l| extract_file_attachments(&l.body).0)
+                .unwrap_or_default();
+            let last_ts = normalize_unix_ms(peer.last_at)
+                .map(format_unix_ms_timestamp)
+                .unwrap_or_default();
+            {
+                let srv = &mut self.ui_state.servers[target_idx];
+                if let Some(existing) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
+                    if existing.last_preview.is_empty() && !last_preview.is_empty() {
+                        existing.last_preview = last_preview;
+                        existing.last_timestamp = last_ts;
+                    }
+                    if existing.title.is_empty() || existing.title == dm_id {
+                        existing.title = title.clone();
+                    }
+                } else {
+                    srv.dm_conversations.push(DmConversationItem {
+                        id: dm_id.clone(),
+                        peer_uid: dm_id.clone(),
+                        title: title.clone(),
+                        is_group: false,
+                        last_preview,
+                        last_timestamp: last_ts,
+                        e2ee_state: E2eeBadgeState::Encrypted,
+                        ..Default::default()
+                    });
+                }
+            }
+            let scoped = self
+                .scoped_messages
+                .entry((tab_id.to_owned(), ChatScope::Dm(dm_id.clone())))
+                .or_default();
+            for entry in entries {
+                let sent_at_ms = normalize_unix_ms(entry.sent_at).unwrap_or(0);
+                let timestamp = if sent_at_ms > 0 {
+                    format_unix_ms_timestamp(sent_at_ms)
+                } else {
+                    String::new()
+                };
+                let raw_body = if entry.deleted || entry.redacted {
+                    "[Message deleted]".to_owned()
+                } else {
+                    entry.body
+                };
+                let (clean_text, attachments) = extract_file_attachments(&raw_body);
+                let author_name = if !entry.from_nickname.is_empty() {
+                    sanitize_display_text(&entry.from_nickname)
+                } else if entry.is_self {
+                    self.ui_state.servers[target_idx].nickname.clone()
+                } else {
+                    title.clone()
+                };
+                let msg_id = if entry.seq > 0 {
+                    LOCAL_DM_HISTORY_MSG_ID_BASE
+                        | (u64::try_from(entry.seq).unwrap_or(1) & LOCAL_MSG_ID_SEQ_MASK)
+                } else {
+                    let seq = self
+                        .next_local_ratchet_msg_id
+                        .fetch_add(1, Ordering::Relaxed);
+                    LOCAL_DM_HISTORY_MSG_ID_BASE | (seq & LOCAL_MSG_ID_SEQ_MASK)
+                };
+                if scoped.iter().any(|m| {
+                    m.id == msg_id
+                        || (sent_at_ms > 0
+                            && m.sent_at_ms == sent_at_ms
+                            && m.author_uid == entry.from_unique_id
+                            && m.text == clean_text)
+                }) {
+                    continue;
+                }
+                scoped.push(ChatMessageItem {
+                    id: msg_id,
+                    author_uid: entry.from_unique_id,
+                    author_name: author_name.clone(),
+                    author_initials: initials_of(&author_name),
+                    timestamp,
+                    sent_at_ms,
+                    text: clean_text,
+                    edited: entry.edited || entry.edited_at > 0,
+                    is_self: entry.is_self,
+                    e2ee_state: if entry.enc_verified {
+                        E2eeBadgeState::Encrypted
+                    } else {
+                        E2eeBadgeState::None
+                    },
+                    attachments,
+                    ..Default::default()
+                });
+            }
+            scoped.sort_by_key(|m| (m.sent_at_ms, m.id));
+        }
+        self.refresh_active_server_messages();
+    }
+
+    fn merge_conversations_list(
+        &mut self,
+        tab_id: &str,
+        conversations: Vec<noxa_netproto::Conversation>,
+    ) {
+        let Some(target_idx) = self
+            .ui_state
+            .servers
+            .iter()
+            .position(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        let srv = &mut self.ui_state.servers[target_idx];
+        for conv in conversations {
+            if conv.id.is_empty() {
+                continue;
+            }
+            let title = if !conv.name.is_empty() {
+                sanitize_display_text(&conv.name)
+            } else {
+                format!("Group {}", shorten_uid(&conv.id))
+            };
+            let member_count = u32::try_from(conv.members.len()).unwrap_or(u32::MAX);
+            let unread = u32::try_from(conv.unread_count.max(0)).unwrap_or(0);
+            if let Some(existing) = srv.dm_conversations.iter_mut().find(|d| d.id == conv.id) {
+                existing.title = title;
+                existing.is_group = true;
+                existing.member_count = member_count;
+                existing.unread_count = unread;
+                existing.e2ee_state = E2eeBadgeState::Encrypted;
+            } else {
+                srv.dm_conversations.push(DmConversationItem {
+                    id: conv.id,
+                    peer_uid: String::new(),
+                    title,
+                    is_group: true,
+                    member_count,
+                    unread_count: unread,
+                    e2ee_state: E2eeBadgeState::Encrypted,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    fn merge_conversation_history(
+        &mut self,
+        tab_id: &str,
+        conversation_id: &str,
+        messages: Vec<ConversationMessage>,
+    ) {
+        let (_, self_uid) = self.self_ids_for_tab(tab_id, Some(tab_id));
+        let Some(target_idx) = self
+            .ui_state
+            .servers
+            .iter()
+            .position(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        let member_names: HashMap<String, String> = self.ui_state.servers[target_idx]
+            .members
+            .iter()
+            .map(|m| (m.unique_id.clone(), m.nickname.clone()))
+            .collect();
+        let scoped = self
+            .scoped_messages
+            .entry((tab_id.to_owned(), ChatScope::Dm(conversation_id.to_owned())))
+            .or_default();
+        for msg in messages {
+            let msg_id = u64::try_from(msg.id).unwrap_or(0);
+            if msg_id == 0 || scoped.iter().any(|m| m.id == msg_id) {
+                continue;
+            }
+            let sent_at_ms = normalize_unix_ms(msg.created_at).unwrap_or(0);
+            let timestamp = if sent_at_ms > 0 {
+                format_unix_ms_timestamp(sent_at_ms)
+            } else {
+                String::new()
+            };
+            let (clean_text, attachments) = extract_file_attachments(&msg.body);
+            let author_name = member_names
+                .get(&msg.from_unique_id)
+                .cloned()
+                .unwrap_or_else(|| shorten_uid(&msg.from_unique_id));
+            scoped.push(ChatMessageItem {
+                id: msg_id,
+                author_uid: msg.from_unique_id.clone(),
+                author_name: author_name.clone(),
+                author_initials: initials_of(&author_name),
+                timestamp,
+                sent_at_ms,
+                text: clean_text,
+                is_self: !self_uid.is_empty() && msg.from_unique_id == self_uid,
+                e2ee_state: if msg.enc_verified {
+                    E2eeBadgeState::Encrypted
+                } else {
+                    E2eeBadgeState::Warning
+                },
+                attachments,
+                ..Default::default()
+            });
+        }
+        scoped.sort_by_key(|m| (m.sent_at_ms, m.id));
+        self.refresh_active_server_messages();
+    }
+
+    fn spawn_screen_share_source_scan(&mut self) {
+        let capture = Arc::clone(&self.native_capture);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let (sources, error) = tokio::task::spawn_blocking(move || {
+                if !capture.supported() {
+                    return (
+                        Vec::new(),
+                        Some("Screen capture is not supported on this platform.".to_owned()),
+                    );
+                }
+                let monitors = capture.monitors();
+                let windows = capture.windows();
+                let mut req_sources = Vec::with_capacity(monitors.len() + windows.len());
+                for m in &monitors {
+                    req_sources.push(Source {
+                        monitor: m.index,
+                        ..Default::default()
+                    });
+                }
+                for w in &windows {
+                    req_sources.push(Source {
+                        window: w.handle,
+                        ..Default::default()
+                    });
+                }
+                let thumbs =
+                    capture.thumbnails(&req_sources, 320, 180, std::time::Duration::from_secs(2));
+                let mut items = Vec::with_capacity(monitors.len() + windows.len());
+                for m in monitors {
+                    let key = Source {
+                        monitor: m.index,
+                        ..Default::default()
+                    };
+                    let rgba = thumbs
+                        .get(&key)
+                        .and_then(|jpg| noxa_client_win32::decode_thumbnail_jpeg_rgba(jpg));
+                    items.push(ScreenShareSourceItem {
+                        id: format!("monitor:{}", m.index),
+                        title: if m.primary {
+                            format!("Display {} (Primary)", m.index + 1)
+                        } else {
+                            format!("Display {}", m.index + 1)
+                        },
+                        app_name: String::new(),
+                        is_display: true,
+                        primary: m.primary,
+                        width: u32::try_from(m.width.max(0)).unwrap_or(0),
+                        height: u32::try_from(m.height.max(0)).unwrap_or(0),
+                        thumbnail_rgba: rgba,
+                    });
+                }
+                for w in windows {
+                    let key = Source {
+                        window: w.handle,
+                        ..Default::default()
+                    };
+                    let rgba = thumbs
+                        .get(&key)
+                        .and_then(|jpg| noxa_client_win32::decode_thumbnail_jpeg_rgba(jpg));
+                    items.push(ScreenShareSourceItem {
+                        id: format!("window:{}", w.handle),
+                        title: if w.title.is_empty() {
+                            w.exe.clone()
+                        } else {
+                            w.title
+                        },
+                        app_name: w.exe,
+                        is_display: false,
+                        primary: false,
+                        width: 0,
+                        height: 0,
+                        thumbnail_rgba: rgba,
+                    });
+                }
+                (items, None)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    Vec::new(),
+                    Some(format!("Failed to list capture sources: {e}")),
+                )
+            });
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::ScreenShareSourcesLoaded { sources, error },
+                ))
+                .await;
+            wake_repaint(&repaint);
+        });
     }
 
     fn sync_unread_tray(&self) {
@@ -7170,8 +8414,14 @@ impl ClientUiBridge {
         let (connected, in_channel, speaking, muted, deafened, speakers, channel_name) =
             if let Some(srv) = self.ui_state.active_server() {
                 let in_ch = srv.voice_channel_id > 0 || srv.active_call.is_some();
-                let muted = srv.active_call.as_ref().is_some_and(|c| c.mic_muted);
-                let deafened = srv.active_call.as_ref().is_some_and(|c| c.deafened);
+                let (muted, deafened) = if let Some(call) = srv.active_call.as_ref() {
+                    (call.mic_muted, call.deafened)
+                } else {
+                    self.tab_muted_fallback
+                        .get(&srv.tab_id)
+                        .copied()
+                        .unwrap_or((false, false))
+                };
                 let self_speaking = srv.members.iter().any(|m| m.is_self && m.speaking)
                     || srv.active_call.as_ref().is_some_and(|c| c.ptt_active);
                 let channel_name = srv
@@ -7388,4 +8638,99 @@ fn shorten_uid(uid: &str) -> String {
     } else {
         prefix
     }
+}
+
+/// Filters out unhandled global hotkeys (`whisper_reply_hotkey`, `hotkey_zen`,
+/// `hotkey_compact`) before registering Win32 system-wide hotkeys so noXa never
+/// hijacks `Ctrl+R` or `Ctrl+Shift+Z` from other applications.
+fn supported_hotkey_settings(settings: &Settings) -> Settings {
+    let mut filtered = settings.clone();
+    filtered.whisper_reply_hotkey.clear();
+    filtered.hotkey_zen.clear();
+    filtered.hotkey_compact.clear();
+    filtered
+}
+
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+/// Normalizes Unix timestamps given in either seconds or milliseconds to
+/// milliseconds, returning `None` for non-positive timestamps.
+fn normalize_unix_ms(raw: i64) -> Option<i64> {
+    if raw <= 0 {
+        None
+    } else if raw >= 1_000_000_000_000 {
+        Some(raw)
+    } else {
+        raw.checked_mul(1000)
+    }
+}
+
+/// Formats a Unix millisecond timestamp as `HH:MM` (today UTC) or
+/// `YYYY-MM-DD HH:MM` (older days) using Hinnant's civil-from-days algorithm.
+fn format_unix_ms_timestamp(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3600;
+    let minute = (sod % 3600) / 60;
+    let today_days = current_unix_ms().div_euclid(1000).div_euclid(86_400);
+    if days == today_days {
+        format!("{hour:02}:{minute:02}")
+    } else {
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+    }
+}
+
+/// Parses `[file:storage#keyB64#meta#name]` tokens out of chat text into
+/// [`AttachmentItem`] entries so raw file encryption keys never render in chat.
+fn extract_file_attachments(body: &str) -> (String, Vec<AttachmentItem>) {
+    if !body.contains("[file:") {
+        return (body.to_owned(), Vec::new());
+    }
+    let mut clean = String::with_capacity(body.len());
+    let mut attachments = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("[file:") {
+        clean.push_str(&rest[..start]);
+        let after = &rest[start + 6..];
+        let Some(end) = after.find(']') else {
+            clean.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let capture = &after[..end];
+        let (storage, key_b64, name, meta) = split_file_ref(capture);
+        if !storage.is_empty() && !name.is_empty() {
+            let is_voice = meta.duration_ms > 0;
+            attachments.push(AttachmentItem {
+                id: storage.to_owned(),
+                file_name: sanitize_display_text(name),
+                size_bytes: u64::try_from(meta.size.max(0)).unwrap_or(0),
+                is_voice_note: is_voice,
+                duration_secs: is_voice.then(|| (meta.duration_ms as f32) / 1000.0),
+                encrypted: !key_b64.is_empty(),
+                ..Default::default()
+            });
+        } else {
+            clean.push_str(&rest[start..start + 6 + end + 1]);
+        }
+        rest = &after[end + 1..];
+    }
+    clean.push_str(rest);
+    (clean.trim().to_owned(), attachments)
 }
