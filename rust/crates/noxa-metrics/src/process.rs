@@ -1,5 +1,8 @@
 //! `process_*` metrics of the server process, with the names and meaning of
 //! Prometheus' process collector. Read from `/proc`; empty elsewhere.
+//!
+//! Its `process_network_*` is left out: `/proc/self/net` counts the whole
+//! network namespace, not this process.
 
 use std::fs;
 
@@ -15,7 +18,6 @@ pub(crate) fn families() -> Vec<MetricFamily> {
         &read("/proc/self/status"),
         &read("/proc/stat"),
         &read("/proc/self/limits"),
-        &read("/proc/self/net/netstat"),
         // The directory being listed is itself an open descriptor.
         fs::read_dir("/proc/self/fd")
             .ok()
@@ -28,7 +30,6 @@ fn parse(
     status: &str,
     system_stat: &str,
     limits: &str,
-    netstat: &str,
     open_fds: Option<usize>,
 ) -> Vec<MetricFamily> {
     // The command name may hold spaces and parentheses; fields count from its end.
@@ -61,17 +62,6 @@ fn parse(
             soft.parse().ok()
         }
     };
-    let octets = |name: &str| -> Option<f64> {
-        let mut rows = netstat.lines().filter_map(|l| l.strip_prefix("IpExt:"));
-        let (names, values) = (rows.next()?, rows.next()?);
-        names
-            .split_whitespace()
-            .zip(values.split_whitespace())
-            .find(|(n, _)| *n == name)?
-            .1
-            .parse()
-            .ok()
-    };
     let counter = MetricValue::Counter as fn(f64) -> MetricValue;
     let gauge = MetricValue::Gauge as fn(f64) -> MetricValue;
 
@@ -89,18 +79,6 @@ fn parse(
             "Maximum number of open file descriptors.",
             gauge,
             limit("Max open files"),
-        ),
-        (
-            "process_network_receive_bytes_total",
-            "Number of bytes received by the process over the network.",
-            counter,
-            octets("InOctets"),
-        ),
-        (
-            "process_network_transmit_bytes_total",
-            "Number of bytes sent by the process over the network.",
-            counter,
-            octets("OutOctets"),
         ),
         (
             "process_open_fds",
@@ -166,7 +144,6 @@ mod tests {
             "cpu  1 2 3\nbtime 1700000000\n",
             "Max open files            1024                 524288               files\n\
              Max address space         unlimited            unlimited            bytes\n",
-            "TcpExt: A B\nTcpExt: 1 2\nIpExt: InNoRoutes InOctets OutOctets\nIpExt: 0 111 222\n",
             Some(12),
         );
         let got: Vec<(&str, f64)> = families
@@ -181,8 +158,6 @@ mod tests {
             [
                 ("process_cpu_seconds_total", 3.0),
                 ("process_max_fds", 1024.0),
-                ("process_network_receive_bytes_total", 111.0),
-                ("process_network_transmit_bytes_total", 222.0),
                 ("process_open_fds", 12.0),
                 ("process_resident_memory_bytes", 2_097_152.0),
                 ("process_start_time_seconds", 1_700_000_010.0),
@@ -190,12 +165,12 @@ mod tests {
                 ("process_virtual_memory_max_bytes", u64::MAX as f64),
             ]
         );
-        assert!(parse("", "", "", "", "", None).is_empty());
+        assert!(parse("", "", "", "", None).is_empty());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn this_process_reports_everything() {
-        assert_eq!(families().len(), 9);
+        assert_eq!(families().len(), 7);
     }
 }

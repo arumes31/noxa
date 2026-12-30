@@ -557,7 +557,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
   scrape handler (`handle_scrape(accept)` in place of `http.Handler`;
   `METRICS_HANDLER_TIMEOUT` is exported for HTTP server wiring rather than
   enforced inside the synchronous renderer). Go's
-  process collector is ported (`process_*`, Linux only, added by
+  process collector is ported (`process_*` without `process_network_*`, Linux only, added by
   `handle_scrape`); its runtime collector (`go_*`) has no counterpart;
   `Metrics::new()` populates `noxa_build_info` from `noxa_version::Metadata::default()`
   and an empty commit string until build metadata is wired via `with_build_info`.
