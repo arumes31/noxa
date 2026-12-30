@@ -814,7 +814,7 @@ impl RecordingNoticeManager {
                 Err(crate::deps::BackendError::NotFound) => true,
                 Err(err) => {
                     let lower = err.to_string().to_ascii_lowercase();
-                    lower.contains("not recording")
+                    lower.contains("not recording") || lower.contains("not being recorded")
                 }
             };
             if stopped {

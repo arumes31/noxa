@@ -1922,7 +1922,14 @@ impl RolesAdminExtension {
                 });
             match stop_res {
                 Ok(()) => self.recordings.clear_channel(channel_id),
-                Err(msg) if msg.contains("not recording") => {
+                Err(msg)
+                    if {
+                        let lower = msg.to_ascii_lowercase();
+                        lower.contains("not recording")
+                            || lower.contains("not being recorded")
+                            || lower.contains("not found")
+                    } =>
+                {
                     self.recordings.clear_channel(channel_id);
                 }
                 Err(err) => {

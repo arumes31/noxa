@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// Hide the Windows console window for the desktop GUI binary; redirected
+// stdout/stderr pipes for CLI subcommands (`--version`, `--help`) still work.
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 use std::io::Write as _;
 use std::process::ExitCode;

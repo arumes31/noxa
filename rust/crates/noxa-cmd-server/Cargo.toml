@@ -59,8 +59,14 @@ base64 = "0.23.1"
 ed25519-dalek = { version = "3.0.0-pre.6", features = ["rand_core"] }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+noxa-client = { path = "../noxa-client" }
+noxa-e2ee = { path = "../noxa-e2ee" }
+noxa-framecrypt = { path = "../noxa-framecrypt" }
+noxa-olmdir = { path = "../noxa-olmdir" }
+noxa-quicconn = { path = "../noxa-quicconn" }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-pki-types = "1.16.0"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.55.0", features = ["test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }

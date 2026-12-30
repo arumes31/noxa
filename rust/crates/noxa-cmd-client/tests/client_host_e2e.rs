@@ -6107,3 +6107,72 @@ async fn bare_hostname_srv_failover_and_tofu_pinning_e2e() {
     let _ = std::fs::remove_dir_all(&srv_dir);
     let _ = std::fs::remove_dir_all(&cli_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_update_check_respects_settings_and_stays_quiet_on_error() {
+    use noxa_client_updater::{UpdaterConfig, UpdaterEngine};
+
+    // 1. Disabled in settings -> does not spawn a startup check.
+    let host1 = Arc::new(HeadlessWindowHost::new("StartupUpdateOff"));
+    let mut cfg1 = BridgeConfig::with_host(host1);
+    cfg1.app_config.settings.updates_auto_check = false;
+    cfg1.app_config.settings.updates_auto_install = false;
+    cfg1.updater = Some(Arc::new(UpdaterEngine::new(UpdaterConfig {
+        repo: "invalid-repo-without-slash".to_owned(),
+        ..UpdaterConfig::default()
+    })));
+    let mut bridge1 = ClientUiBridge::new(cfg1);
+    assert!(
+        !bridge1.trigger_startup_update_check(),
+        "must not check when both updates_auto_check and updates_auto_install are false"
+    );
+    bridge1.shutdown().await;
+
+    // 2. Enabled in settings, immediate validation error -> spawns once, MUST deliver
+    //    the quiet outcome cleanly without popping an error toast or modal.
+    let host2 = Arc::new(HeadlessWindowHost::new("StartupUpdateQuietErr"));
+    let mut cfg2 = BridgeConfig::with_host(host2);
+    cfg2.app_config.settings.updates_auto_check = true;
+    cfg2.updater = Some(Arc::new(UpdaterEngine::new(UpdaterConfig {
+        repo: "invalid-repo-without-slash".to_owned(),
+        ..UpdaterConfig::default()
+    })));
+    let mut bridge2 = ClientUiBridge::new(cfg2);
+    assert!(bridge2.trigger_startup_update_check());
+    assert!(
+        !bridge2.trigger_startup_update_check(),
+        "second call must be idempotent no-op"
+    );
+    let mut drained = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if bridge2.drain_events() > 0 {
+            drained = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        drained,
+        "quiet startup update check must deliver its UpdateCheckCompleted outcome"
+    );
+    assert_eq!(bridge2.ui_state().updater.phase, UpdaterPhase::Idle);
+    assert_eq!(bridge2.ui_state().dialog, DialogState::None);
+    assert!(
+        bridge2.ui_state().toasts.is_empty(),
+        "quiet startup update check failure must not pop an error toast: {:?}",
+        bridge2.ui_state().toasts
+    );
+
+    // 3. Closing the Updater modal via Escape/backdrop (`CloseDialog` after dialog
+    //    was already cleared by `noxa-ui`) must still disarm `auto_install_secs`.
+    bridge2.ui_state_mut().updater.phase = UpdaterPhase::Available;
+    bridge2.ui_state_mut().updater.auto_install_secs = Some(5.0);
+    bridge2.ui_state_mut().dialog = DialogState::None; // simulates `noxa-ui` pre-clearing dialog
+    bridge2.dispatch_ui_action(UiAction::CloseDialog);
+    assert!(
+        bridge2.ui_state().updater.auto_install_secs.is_none(),
+        "CloseDialog must clear auto_install_secs even when dialog was already cleared"
+    );
+    bridge2.shutdown().await;
+}

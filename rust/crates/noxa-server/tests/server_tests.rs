@@ -2810,3 +2810,77 @@ async fn screen_share_routes_through_extension_dispatcher_before_builtin_fallbac
     let ack_frame2 = recv_frame(&mut cli_rd2).await;
     assert_eq!(ack_frame2.msg_type, MSG_MEDIA_CONTROL_SAVED.raw());
 }
+
+#[tokio::test]
+async fn finish_auth_rejects_cleanly_when_authority_unavailable() {
+    use noxa_authorization::Error as AuthzError;
+    use noxa_server::RoleAuthorityBackend;
+
+    struct UnavailableAuthority;
+
+    #[async_trait]
+    impl RoleAuthorityBackend for UnavailableAuthority {
+        fn evaluator(&self) -> Result<noxa_authorization::RoleEvaluator, AuthzError> {
+            Err(AuthzError::Unavailable(Some("policy poisoned".to_owned())))
+        }
+        async fn refresh_if_changed(
+            &self,
+            _user_id: i64,
+            _no_live_session: bool,
+        ) -> Result<(), AuthzError> {
+            Ok(())
+        }
+    }
+
+    let sm = Arc::new(StateManager::new());
+    let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+    let mut cfg = Config::default();
+    cfg.allow_anonymous = true;
+    let srv = TcpServer::new(
+        cfg,
+        Deps {
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(bc),
+            auth: Some(Arc::new(InMemoryAuth::new())),
+            authority: Some(Arc::new(UnavailableAuthority)),
+            ..Deps::default()
+        },
+    );
+
+    let (mut cli_rd, srv_wr) = duplex(65536);
+    let client = Client::new(
+        "c-authz-down".to_owned(),
+        "127.0.0.1:4101".to_owned(),
+        false,
+        String::new(),
+        "tcp",
+        Some(Box::new(srv_wr)),
+    );
+    let auth_frame = encode(
+        MSG_AUTHENTICATE,
+        &Authenticate {
+            nickname: "Daniel".to_owned(),
+            anonymous: true,
+            authorization_models: vec![AUTHORIZATION_MODEL_ROLES_V1.to_owned()],
+            client_version: "0.7.1".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    srv.dispatch(&client, &auth_frame)
+        .await
+        .expect("dispatch returns clean AuthResponse rejection");
+
+    let resp_frame = recv_frame(&mut cli_rd).await;
+    assert_eq!(resp_frame.msg_type, MSG_AUTH_RESPONSE.raw());
+    let resp: AuthResponse = decode(Some(&resp_frame)).unwrap();
+    assert!(
+        !resp.ok,
+        "must NOT send AuthResponse ok=true when authority is unavailable"
+    );
+    assert_eq!(resp.reason, "authorization unavailable");
+    assert!(
+        sm.get_client("c-authz-down").is_none(),
+        "must NOT publish a zombie session into StateManager when authority is unavailable"
+    );
+}

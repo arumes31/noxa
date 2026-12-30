@@ -4673,6 +4673,7 @@ fn render_updater_modal(
     );
 
     if !locked && (close_requested || backdrop_dismissed) {
+        state.updater.auto_install_secs = None;
         state.dialog = DialogState::None;
         actions.push(UiAction::CloseDialog);
     }
