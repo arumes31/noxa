@@ -125,14 +125,16 @@ enum Route {
     Fail(&'static str),
 }
 
+/// Arrival, sender, receiver, send number and what arrives.
+type Travelling = (Instant, usize, usize, u64, Result<MediaKeyRequest, String>);
+
 /// Engines in one channel with virtual time and a scripted key transport.
 struct World {
     tag: String,
     clock: Clock,
     engines: BTreeMap<usize, KeyEngine>,
     roster: Vec<usize>,
-    /// (deliver at, from, to, send id, outcome)
-    wire: Vec<(Instant, usize, usize, u64, Result<MediaKeyRequest, String>)>,
+    wire: Vec<Travelling>,
     route: Box<dyn Fn(usize, usize) -> Route>,
     /// Every control that left an engine: (time, from, to, epoch).
     sends: Vec<(Instant, usize, usize, u64)>,

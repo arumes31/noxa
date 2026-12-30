@@ -247,7 +247,7 @@ impl Client {
         let who = id.as_bytes()[0];
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(Duration::from_millis(20));
-            for n in 0u32.. {
+            for n in 0..u32::MAX {
                 timer.tick().await;
                 let frame = EncodedFrame {
                     codec: Codec::Opus,
@@ -385,7 +385,7 @@ async fn three_members_talk_and_share_video_and_one_leaves() {
     let camera = one.handle.clone();
     let filming = tokio::spawn(async move {
         let mut timer = tokio::time::interval(Duration::from_millis(33));
-        for n in 0u32.. {
+        for n in 0..u32::MAX {
             timer.tick().await;
             let keyframe = n.is_multiple_of(30);
             camera.send_frame(

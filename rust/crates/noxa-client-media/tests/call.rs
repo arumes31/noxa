@@ -180,7 +180,7 @@ impl Client {
         let talking = handle.clone();
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(Duration::from_millis(20));
-            for n in 0u32.. {
+            for n in 0..u32::MAX {
                 timer.tick().await;
                 talking.send_frame(
                     Slot::Mic,
@@ -252,7 +252,7 @@ async fn three_people_call_over_relays_and_one_hangs_up() {
     all[1].handle.publish(Slot::Cam, Codec::Vp8);
     let camera = all[1].handle.clone();
     let filming = tokio::spawn(async move {
-        for n in 0u32.. {
+        for n in 0..u32::MAX {
             camera.send_frame(
                 Slot::Cam,
                 EncodedFrame {

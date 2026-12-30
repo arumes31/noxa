@@ -9,6 +9,7 @@ pub mod call;
 pub mod crypto;
 mod gcc;
 pub mod keys;
+pub mod link;
 mod peer;
 mod recovery;
 mod session;

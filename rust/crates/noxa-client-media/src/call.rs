@@ -1220,7 +1220,7 @@ mod tests {
     }
 
     struct Partner {
-        turn: Turn,
+        _turn: Turn,
         link: Arc<Link>,
         handle: CallHandle,
         outputs: CallOutputs,
@@ -1264,7 +1264,7 @@ mod tests {
                 Clock::now(),
             );
             Self {
-                turn,
+                _turn: turn,
                 link,
                 handle,
                 outputs,
@@ -1367,7 +1367,7 @@ mod tests {
         a.say("offer", offer);
         let end = Instant::now() + Duration::from_secs(25);
         let mut seen = HashSet::new();
-        for n in 0u32.. {
+        for n in 0..u32::MAX {
             assert!(Instant::now() < end, "timed out");
             a.turn_once().await;
             for (slot, codec, data, rate) in [
