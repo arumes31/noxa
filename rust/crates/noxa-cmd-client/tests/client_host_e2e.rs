@@ -6107,3 +6107,166 @@ async fn bare_hostname_srv_failover_and_tofu_pinning_e2e() {
     let _ = std::fs::remove_dir_all(&srv_dir);
     let _ = std::fs::remove_dir_all(&cli_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_update_check_respects_settings_and_stays_quiet_on_error() {
+    use noxa_client_updater::{UpdaterConfig, UpdaterEngine};
+
+    // 1. Disabled in settings -> does not spawn a startup check.
+    let host1 = Arc::new(HeadlessWindowHost::new("StartupUpdateOff"));
+    let mut cfg1 = BridgeConfig::with_host(host1);
+    cfg1.app_config.settings.updates_auto_check = false;
+    cfg1.app_config.settings.updates_auto_install = false;
+    cfg1.updater = Some(Arc::new(UpdaterEngine::new(UpdaterConfig {
+        repo: "invalid-repo-without-slash".to_owned(),
+        ..UpdaterConfig::default()
+    })));
+    let mut bridge1 = ClientUiBridge::new(cfg1);
+    assert!(
+        !bridge1.trigger_startup_update_check(),
+        "must not check when both updates_auto_check and updates_auto_install are false"
+    );
+    bridge1.shutdown().await;
+
+    // 2. Enabled in settings, immediate validation error -> spawns once, MUST deliver
+    //    the quiet outcome cleanly without popping an error toast or modal.
+    let host2 = Arc::new(HeadlessWindowHost::new("StartupUpdateQuietErr"));
+    let mut cfg2 = BridgeConfig::with_host(host2);
+    cfg2.app_config.settings.updates_auto_check = true;
+    cfg2.updater = Some(Arc::new(UpdaterEngine::new(UpdaterConfig {
+        repo: "invalid-repo-without-slash".to_owned(),
+        ..UpdaterConfig::default()
+    })));
+    let mut bridge2 = ClientUiBridge::new(cfg2);
+    assert!(bridge2.trigger_startup_update_check());
+    assert!(
+        !bridge2.trigger_startup_update_check(),
+        "second call must be idempotent no-op"
+    );
+    let mut drained = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if bridge2.drain_events() > 0 {
+            drained = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        drained,
+        "quiet startup update check must deliver its UpdateCheckCompleted outcome"
+    );
+    assert_eq!(bridge2.ui_state().updater.phase, UpdaterPhase::Idle);
+    assert_eq!(bridge2.ui_state().dialog, DialogState::None);
+    assert!(
+        bridge2.ui_state().toasts.is_empty(),
+        "quiet startup update check failure must not pop an error toast: {:?}",
+        bridge2.ui_state().toasts
+    );
+
+    // 3. Closing the Updater modal via Escape/backdrop (`CloseDialog` after dialog
+    //    was already cleared by `noxa-ui`) must still disarm `auto_install_secs`.
+    bridge2.ui_state_mut().updater.phase = UpdaterPhase::Available;
+    bridge2.ui_state_mut().updater.auto_install_secs = Some(5.0);
+    bridge2.ui_state_mut().dialog = DialogState::None; // simulates `noxa-ui` pre-clearing dialog
+    bridge2.dispatch_ui_action(UiAction::CloseDialog);
+    assert!(
+        bridge2.ui_state().updater.auto_install_secs.is_none(),
+        "CloseDialog must clear auto_install_secs even when dialog was already cleared"
+    );
+    bridge2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_auth_ok_triggers_quiet_update_check_when_enabled() {
+    use noxa_client_updater::{UpdaterConfig, UpdaterEngine};
+
+    // 1. Enabled (`updates_check_on_reconnect = true`): reconnecting tab receiving
+    //    `auth_ok` triggers a quiet background update check without error toasts.
+    let host_on = Arc::new(HeadlessWindowHost::new("ReconnectUpdateOn"));
+    let mut cfg_on = BridgeConfig::with_host(host_on);
+    cfg_on.app_config.settings.updates_check_on_reconnect = true;
+    cfg_on.app_config.settings.updates_auto_check = false;
+    cfg_on.app_config.settings.updates_auto_install = false;
+    cfg_on.updater = Some(Arc::new(UpdaterEngine::new(UpdaterConfig {
+        repo: "invalid-repo-without-slash".to_owned(),
+        ..UpdaterConfig::default()
+    })));
+    let mut bridge_on = ClientUiBridge::new(cfg_on);
+    bridge_on.ui_state_mut().servers.push(ServerTabState {
+        tab_id: "tab-1".to_owned(),
+        addr: "wowcraft.pw:12333".to_owned(),
+        nickname: "Daniel".to_owned(),
+        connected: false,
+        reconnecting: true,
+        ..Default::default()
+    });
+    bridge_on.ui_state_mut().active_server_idx = 0;
+
+    bridge_on.apply_app_event("auth_ok", &json!({"tab_id": "tab-1"}));
+    assert!(!bridge_on.ui_state().servers[0].reconnecting);
+    assert!(bridge_on.ui_state().servers[0].connected);
+    assert_eq!(
+        bridge_on.update_check_seq(),
+        1,
+        "reconnect auth_ok with updates_check_on_reconnect=true must spawn a quiet update check"
+    );
+
+    let mut drained = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if bridge_on.drain_events() > 0 {
+            drained = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        drained,
+        "quiet reconnect update check must deliver its UpdateCheckCompleted outcome"
+    );
+    assert_eq!(bridge_on.ui_state().updater.phase, UpdaterPhase::Idle);
+    assert!(
+        bridge_on.ui_state().toasts.is_empty(),
+        "quiet reconnect update check failure must not pop an error toast: {:?}",
+        bridge_on.ui_state().toasts
+    );
+
+    // Quiet check must NOT run while the Updater modal is already open.
+    bridge_on.ui_state_mut().dialog = DialogState::Updater;
+    assert!(
+        !bridge_on.trigger_quiet_update_check(),
+        "quiet background check must skip when Updater modal is open"
+    );
+    bridge_on.shutdown().await;
+
+    // 2. Disabled (`updates_check_on_reconnect = false`): reconnecting tab receiving
+    //    `auth_ok` must NOT trigger a background update check.
+    let host_off = Arc::new(HeadlessWindowHost::new("ReconnectUpdateOff"));
+    let mut cfg_off = BridgeConfig::with_host(host_off);
+    cfg_off.app_config.settings.updates_check_on_reconnect = false;
+    cfg_off.app_config.settings.updates_auto_check = false;
+    cfg_off.app_config.settings.updates_auto_install = false;
+    cfg_off.updater = Some(Arc::new(UpdaterEngine::new(UpdaterConfig {
+        repo: "invalid-repo-without-slash".to_owned(),
+        ..UpdaterConfig::default()
+    })));
+    let mut bridge_off = ClientUiBridge::new(cfg_off);
+    bridge_off.ui_state_mut().servers.push(ServerTabState {
+        tab_id: "tab-2".to_owned(),
+        addr: "wowcraft.pw:12333".to_owned(),
+        nickname: "Daniel".to_owned(),
+        connected: false,
+        reconnecting: true,
+        ..Default::default()
+    });
+    bridge_off.ui_state_mut().active_server_idx = 0;
+
+    bridge_off.apply_app_event("auth_ok", &json!({"tab_id": "tab-2"}));
+    assert_eq!(
+        bridge_off.update_check_seq(),
+        0,
+        "reconnect auth_ok with updates_check_on_reconnect=false must not spawn an update check"
+    );
+    bridge_off.shutdown().await;
+}

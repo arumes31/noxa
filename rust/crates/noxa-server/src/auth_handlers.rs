@@ -1140,6 +1140,17 @@ impl TcpServer {
         let mut kept_token = String::new();
 
         let admission_result: Result<(), AuthzError> = async {
+            // Acquire the shared policy lease BEFORE locking `role_metadata_mu`
+            // (global lock order: policy_gate (shared) -> role_metadata_mu).
+            // Holding the lease through policy evaluation, session publication,
+            // and resume restoration ensures concurrent policy mutations wait
+            // and unavailable authorization fails cleanly with a retryable
+            // `"internal error"` AuthResponse instead of aborting mid-handshake.
+            let policy_lease = if let Some(authority) = self.deps.authority.as_ref() {
+                Some(authority.acquire_shared_policy_lease().await?)
+            } else {
+                None
+            };
             let _meta = self.role_metadata_mu.lock().await;
             if client.session_revoked() {
                 return Err(AuthzError::RoleForbidden);
@@ -1239,15 +1250,13 @@ impl TcpServer {
                 );
             }
             if let Some(ref p) = parked {
-                // Evaluate resumed channel access against a fresh policy snapshot
-                // after all ban/device/store awaits under role_metadata_mu.
-                let evaluator = if self.deps.authority.is_some() {
-                    Some(self.role_evaluator()?)
-                } else {
-                    None
-                };
-                self.restore_resumed_session(client, p, id.guest, evaluator.as_ref())
-                    .await;
+                self.restore_resumed_session(
+                    client,
+                    p,
+                    id.guest,
+                    policy_lease.as_ref().map(|l| &l.evaluator),
+                )
+                .await;
                 let (key, _) = client.presence_session_key();
                 self.presence.drop_kept(&key, &client.id());
             }

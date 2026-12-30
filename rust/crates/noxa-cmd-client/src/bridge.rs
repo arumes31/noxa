@@ -192,7 +192,9 @@ pub enum BridgeAsyncOutcome {
         result: Result<String, String>,
     },
     UpdateCheckCompleted {
+        seq: u64,
         result: Result<UpdateInfo, String>,
+        quiet: bool,
     },
     UpdateDownloadProgress {
         downloaded: u64,
@@ -512,6 +514,7 @@ pub struct BridgeConfig {
     pub audio_cues: AudioCueResolver,
     pub audio_playback: Arc<dyn AudioPlaybackBackend>,
     pub updater: Option<Arc<UpdaterEngine>>,
+    pub update_restored: bool,
     pub launch_hidden: bool,
     pub initial_server_addr: Option<String>,
     pub deep_link_url: Option<String>,
@@ -539,6 +542,7 @@ impl BridgeConfig {
             audio_cues: AudioCueResolver::discover(None),
             audio_playback: Arc::new(NullAudioPlayback),
             updater: None,
+            update_restored: false,
             launch_hidden: false,
             initial_server_addr: None,
             deep_link_url: None,
@@ -627,8 +631,15 @@ pub struct ClientUiBridge {
     audio_cues: AudioCueResolver,
     audio_playback: Arc<dyn AudioPlaybackBackend>,
     updater: Option<Arc<UpdaterEngine>>,
+    update_restored: bool,
     reconnect_coordinator: Arc<ReconnectCoordinator>,
     last_update_info: Option<UpdateInfo>,
+    startup_update_checked: bool,
+    quiet_update_check_in_flight: bool,
+    update_check_seq: u64,
+    auto_install_download_active: bool,
+    periodic_update_hours: Option<i32>,
+    next_periodic_update_check: Option<std::time::Instant>,
     settings_snapshot: Arc<Mutex<Settings>>,
     e2ee_hooks: Option<Arc<HostE2eeHooks>>,
     dm_e2ee_supported: bool,
@@ -919,8 +930,15 @@ impl ClientUiBridge {
             audio_cues: cfg.audio_cues,
             audio_playback: cfg.audio_playback,
             updater: cfg.updater,
+            update_restored: cfg.update_restored,
             reconnect_coordinator: Arc::new(ReconnectCoordinator::new(None, false)),
             last_update_info: None,
+            startup_update_checked: false,
+            quiet_update_check_in_flight: false,
+            update_check_seq: 0,
+            auto_install_download_active: false,
+            periodic_update_hours: None,
+            next_periodic_update_check: None,
             settings_snapshot,
             e2ee_hooks,
             dm_e2ee_supported,
@@ -1117,10 +1135,141 @@ impl ClientUiBridge {
         Arc::clone(&self.event_overflowed)
     }
 
+    /// Triggers a one-time quiet background update check on desktop startup
+    /// when `updates_auto_check` or `updates_auto_install` is enabled.
+    ///
+    /// Returns `true` when the background check task was spawned.
+    pub fn trigger_startup_update_check(&mut self) -> bool {
+        if self.startup_update_checked {
+            return false;
+        }
+        let settings = self.app.get_settings();
+        if !settings.updates_auto_check && !settings.updates_auto_install {
+            self.startup_update_checked = true;
+            return false;
+        }
+        let spawned = self.trigger_quiet_update_check();
+        if spawned || self.updater.is_none() {
+            self.startup_update_checked = true;
+        }
+        spawned
+    }
+
+    /// Monotonic sequence number of spawned update checks (manual or quiet).
+    #[must_use]
+    pub fn update_check_seq(&self) -> u64 {
+        self.update_check_seq
+    }
+
+    /// Triggers a quiet background update check (used on startup, reconnect
+    /// after server restart, server-recommended update notice, and periodic
+    /// polling). Skips silently when no updater is configured, the Updater
+    /// modal is already open, or a check/download/install is already active.
+    pub fn trigger_quiet_update_check(&mut self) -> bool {
+        if self.quiet_update_check_in_flight
+            || self.ui_state.dialog == DialogState::Updater
+            || matches!(
+                self.ui_state.updater.phase,
+                UpdaterPhase::Checking
+                    | UpdaterPhase::Downloading
+                    | UpdaterPhase::Verifying
+                    | UpdaterPhase::Installing
+                    | UpdaterPhase::ReadyToRestart
+            )
+        {
+            return false;
+        }
+        let Some(updater) = self.updater.clone() else {
+            return false;
+        };
+        let next_seq = self.update_check_seq.wrapping_add(1);
+        let tx = self.event_tx.clone();
+        let spawned = self.spawn_task(async move {
+            let cancel = CancelToken::new();
+            let result = updater
+                .check_for_update(&cancel)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::UpdateCheckCompleted {
+                        seq: next_seq,
+                        result,
+                        quiet: true,
+                    },
+                ))
+                .await;
+        });
+        if spawned {
+            self.update_check_seq = next_seq;
+            self.quiet_update_check_in_flight = true;
+        }
+        spawned
+    }
+
+    fn poll_periodic_update_check(&mut self) {
+        if self.updater.is_none() {
+            return;
+        }
+        let settings = self.app.get_settings();
+        let configured = if settings.updates_check_periodically {
+            let hours = settings.updates_check_interval_hours;
+            Some(if matches!(hours, 1 | 2 | 4 | 8 | 24) {
+                hours
+            } else {
+                2
+            })
+        } else {
+            None
+        };
+        let now = std::time::Instant::now();
+        if self.periodic_update_hours != configured {
+            self.periodic_update_hours = configured;
+            self.next_periodic_update_check = configured.map(|h| {
+                now + std::time::Duration::from_secs(u64::try_from(h).unwrap_or(2) * 3600)
+            });
+            return;
+        }
+        let (Some(hours), Some(deadline)) = (configured, self.next_periodic_update_check) else {
+            return;
+        };
+        if now >= deadline {
+            // Single check per missed interval (never a burst after sleep).
+            self.next_periodic_update_check = Some(
+                now + std::time::Duration::from_secs(u64::try_from(hours).unwrap_or(2) * 3600),
+            );
+            let _ = self.trigger_quiet_update_check();
+        }
+    }
+
     /// Renders one UI frame via `NoxaUiShell::render_ui` and returns all emitted
     /// `UiAction`s.
     pub fn render_ui(&mut self, ui: &mut egui::Ui, dt_secs: f32) -> Vec<UiAction> {
-        self.shell.render_ui(ui, &mut self.ui_state, dt_secs)
+        let auto_install_armed = self.ui_state.dialog == DialogState::Updater
+            && self.ui_state.updater.phase == UpdaterPhase::Available
+            && self
+                .ui_state
+                .updater
+                .auto_install_secs
+                .is_some_and(|s| s.is_finite() && s > 0.0);
+        let mut actions = self.shell.render_ui(ui, &mut self.ui_state, dt_secs);
+        if auto_install_armed
+            && self.ui_state.dialog == DialogState::Updater
+            && self.ui_state.updater.phase == UpdaterPhase::Available
+            && self.ui_state.updater.auto_install_secs.is_none()
+            && !actions.iter().any(|a| {
+                matches!(
+                    a,
+                    UiAction::StartUpdateDownload
+                        | UiAction::DismissUpdater
+                        | UiAction::CloseDialog
+                )
+            })
+        {
+            self.auto_install_download_active = true;
+            actions.push(UiAction::StartUpdateDownload);
+        }
+        actions
     }
 
     /// Drains all pending lossless local ratchet records and up to
@@ -1129,6 +1278,7 @@ impl ClientUiBridge {
     /// Returns the number of processed events.
     pub fn drain_events(&mut self) -> usize {
         self.in_flight_tasks.retain(|h| !h.is_finished());
+        self.poll_periodic_update_check();
         let mut count = 0usize;
         let mut bounded_drained = 0usize;
         // Drain bounded server/UI events (and resync on overflow) BEFORE local
@@ -1268,8 +1418,11 @@ impl ClientUiBridge {
                 if let Some(splash) = self.ui_state.connect_splash.as_mut() {
                     splash.settle();
                 }
+                let mut was_reconnecting = false;
                 if let Some(idx) = self.resolve_target_tab_idx(origin_tab_id) {
                     let srv = &mut self.ui_state.servers[idx];
+                    was_reconnecting =
+                        srv.reconnecting || (!srv.connected && srv.connection_overlay.is_some());
                     srv.connected = true;
                     srv.reconnecting = false;
                     srv.connection_overlay = None;
@@ -1280,11 +1433,26 @@ impl ClientUiBridge {
                     self.ui_state.show_login = false;
                 }
                 self.pending_connect = None;
+                let mut server_recommends_update = false;
                 if let Some(cm) = self.cm_for_origin(origin_tab_id) {
                     self.app.notify_authenticated(&cm);
+                    let snap = cm.session_snapshot();
+                    server_recommends_update = !noxa_client::runtime::recommended_update(
+                        &snap.recommended_version,
+                        &noxa_version::string(),
+                    )
+                    .is_empty();
                 }
                 self.tray.set_connected(true);
                 self.play_sound_cue("connection_connected");
+                let settings = self.app.get_settings();
+                if (was_reconnecting && settings.updates_check_on_reconnect)
+                    || (server_recommends_update
+                        && settings.updates_auto_install
+                        && !self.update_restored)
+                {
+                    let _ = self.trigger_quiet_update_check();
+                }
             }
             "auth_error" | "servererror" => {
                 let msg = extract_message_text(payload);
@@ -3601,36 +3769,7 @@ impl ClientUiBridge {
                 }
             }
             "tray_reconnect" => {
-                if let Some(srv) = self.ui_state.active_server() {
-                    let tab_id = srv.tab_id.clone();
-                    let app = Arc::clone(&self.app);
-                    let tx = self.event_tx.clone();
-                    if !self.spawn_task(async move {
-                        let res = app
-                            .reconnect_tab(&tab_id, String::new(), String::new())
-                            .await;
-                        if res.error.is_empty() {
-                            if let Some(cm) = app.tab_cm_by_id(&tab_id) {
-                                app.notify_authenticated(&cm);
-                            }
-                        } else {
-                            let _ = tx
-                                .send(BridgeEvent::AsyncOutcome(
-                                    BridgeAsyncOutcome::MutationNotice {
-                                        title: "Reconnect failed".to_owned(),
-                                        result: Err(res.error),
-                                    },
-                                ))
-                                .await;
-                        }
-                    }) {
-                        self.push_toast(
-                            "Reconnect failed",
-                            "Async runtime is unavailable.",
-                            ToastTone::Error,
-                        );
-                    }
-                }
+                self.dispatch_ui_action(UiAction::RetryTabConnection);
             }
             "tray_mute" => self.dispatch_ui_action(UiAction::ToggleMicMute),
             "tray_deafen" => self.dispatch_ui_action(UiAction::ToggleDeafen),
@@ -3729,7 +3868,13 @@ impl ClientUiBridge {
                                 .as_deref()
                                 .is_some_and(|rt| s.tab_id == rt)
                     });
+                    // `App::reconnect_tab` emits `snapshot` (which clears `srv.reconnecting`)
+                    // before returning `ConnectCompleted`, so include `reconnected_tab_id`.
+                    let mut was_reconnecting = reconnected_tab_id.is_some();
                     if let Some(existing) = existing_tab {
+                        was_reconnecting = was_reconnecting
+                            || existing.reconnecting
+                            || (!existing.connected && existing.connection_overlay.is_some());
                         if !result.tab_id.is_empty() {
                             existing.tab_id = result.tab_id.clone();
                         }
@@ -3752,12 +3897,19 @@ impl ClientUiBridge {
                     // Ensure the Olm ratchet session initializes on authenticated
                     // Olm-capable tabs (even before any inbox doorbell arrives)
                     // and that the global chat scope key (0) is published.
+                    let mut server_recommends_update = false;
                     if let Some(cm) = self
                         .app
                         .tab_cm_by_id(&result.tab_id)
                         .or_else(|| self.app.cm_load())
                     {
                         self.app.notify_authenticated(&cm);
+                        let snap = cm.session_snapshot();
+                        server_recommends_update = !noxa_client::runtime::recommended_update(
+                            &snap.recommended_version,
+                            &noxa_version::string(),
+                        )
+                        .is_empty();
                         if cm.scope_keys().current(0).is_none() {
                             let _ = self.spawn_task(async move {
                                 let snap = cm.session_snapshot();
@@ -3771,6 +3923,14 @@ impl ClientUiBridge {
                                 }
                             });
                         }
+                    }
+                    let update_settings = self.app.get_settings();
+                    if (was_reconnecting && update_settings.updates_check_on_reconnect)
+                        || (server_recommends_update
+                            && update_settings.updates_auto_install
+                            && !self.update_restored)
+                    {
+                        let _ = self.trigger_quiet_update_check();
                     }
                     if let Ok(updated) = self.app.update_settings(|s| {
                         s.recents.retain(|r| r.addr != addr);
@@ -4017,34 +4177,82 @@ impl ClientUiBridge {
                     self.push_toast(&title, &err, ToastTone::Error);
                 }
             },
-            BridgeAsyncOutcome::UpdateCheckCompleted { result } => match result {
-                Ok(info) if info.available => {
-                    self.ui_state.updater.visible = true;
-                    self.ui_state.updater.phase = UpdaterPhase::Available;
-                    self.ui_state.updater.cancelling = false;
-                    self.ui_state.updater.shown_progress_ratio = None;
-                    self.ui_state.updater.tween_target_ratio = None;
-                    self.ui_state.updater.target_version = info.version.clone();
-                    self.ui_state.updater.total_bytes =
-                        u64::try_from(info.size.max(0)).unwrap_or(0);
-                    self.ui_state.updater.error_message = None;
-                    self.last_update_info = Some(info);
+            BridgeAsyncOutcome::UpdateCheckCompleted { seq, result, quiet } => {
+                if seq == self.update_check_seq {
+                    self.quiet_update_check_in_flight = false;
                 }
-                Ok(_) => {
-                    self.last_update_info = None;
-                    self.ui_state.updater.phase = UpdaterPhase::Idle;
-                    self.ui_state.updater.cancelling = false;
-                    self.ui_state.updater.error_message = None;
-                    self.push_toast("Updates", "noXa is up to date.", ToastTone::Info);
+                if seq != self.update_check_seq
+                    || (quiet && self.ui_state.dialog == DialogState::Updater)
+                    || matches!(
+                        self.ui_state.updater.phase,
+                        UpdaterPhase::Downloading
+                            | UpdaterPhase::Verifying
+                            | UpdaterPhase::Installing
+                            | UpdaterPhase::ReadyToRestart
+                    )
+                {
+                    return;
                 }
-                Err(err) => {
-                    self.last_update_info = None;
-                    self.ui_state.updater.phase = UpdaterPhase::Error;
-                    self.ui_state.updater.cancelling = false;
-                    self.ui_state.updater.error_message = Some(err.clone());
-                    self.push_toast("Update check failed", &err, ToastTone::Error);
+                match result {
+                    Ok(info) if info.available => {
+                        self.ui_state.updater.visible = true;
+                        self.ui_state.updater.phase = UpdaterPhase::Available;
+                        self.ui_state.updater.cancelling = false;
+                        self.ui_state.updater.shown_progress_ratio = None;
+                        self.ui_state.updater.tween_target_ratio = None;
+                        self.ui_state.updater.current_version = noxa_version::string();
+                        self.ui_state.updater.target_version = info.version.clone();
+                        self.ui_state.updater.is_patch = !info.patch_url.is_empty();
+                        self.ui_state.updater.total_bytes =
+                            u64::try_from(info.size.max(0)).unwrap_or(0);
+                        self.ui_state.updater.error_message = None;
+                        let clear_for_auto_popup = self.ui_state.dialog == DialogState::None
+                            && self.ui_state.login.tofu_prompt.is_none()
+                            && self.ui_state.login.rules_prompt.is_none()
+                            && self
+                                .ui_state
+                                .connect_splash
+                                .as_ref()
+                                .is_none_or(|s| s.settled)
+                            && self.ui_state.update_intro.is_none()
+                            && !self.ui_state.update_transition_blocking;
+                        if quiet && clear_for_auto_popup {
+                            self.ui_state.dialog = DialogState::Updater;
+                            if self.app.get_settings().updates_auto_install && !self.update_restored
+                            {
+                                self.ui_state.updater.auto_install_secs = Some(5.0);
+                            }
+                        } else if !quiet {
+                            self.ui_state.updater.auto_install_secs = None;
+                        }
+                        self.last_update_info = Some(info);
+                    }
+                    Ok(_) => {
+                        self.last_update_info = None;
+                        self.ui_state.updater.phase = UpdaterPhase::Idle;
+                        self.ui_state.updater.cancelling = false;
+                        self.ui_state.updater.auto_install_secs = None;
+                        self.ui_state.updater.error_message = None;
+                        if !quiet {
+                            self.push_toast("Updates", "noXa is up to date.", ToastTone::Info);
+                        }
+                    }
+                    Err(err) => {
+                        self.last_update_info = None;
+                        self.ui_state.updater.cancelling = false;
+                        self.ui_state.updater.auto_install_secs = None;
+                        if quiet {
+                            self.ui_state.updater.phase = UpdaterPhase::Idle;
+                            self.ui_state.updater.error_message = None;
+                            tracing::debug!(error = %err, "startup quiet update check failed");
+                        } else {
+                            self.ui_state.updater.phase = UpdaterPhase::Error;
+                            self.ui_state.updater.error_message = Some(err.clone());
+                            self.push_toast("Update check failed", &err, ToastTone::Error);
+                        }
+                    }
                 }
-            },
+            }
             BridgeAsyncOutcome::UpdateDownloadProgress {
                 downloaded,
                 total,
@@ -4083,13 +4291,22 @@ impl ClientUiBridge {
                         self.ui_state.updater.downloaded_bytes = self.ui_state.updater.total_bytes;
                     }
                     self.ui_state.updater.error_message = None;
-                    self.push_toast(
-                        "Update ready",
-                        "Verified update staged; restart to apply.",
-                        ToastTone::Success,
-                    );
+                    let should_auto_restart =
+                        std::mem::take(&mut self.auto_install_download_active)
+                            && self.app.get_settings().updates_auto_install
+                            && !self.update_restored;
+                    if should_auto_restart {
+                        self.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+                    } else {
+                        self.push_toast(
+                            "Update ready",
+                            "Verified update staged; restart to apply.",
+                            ToastTone::Success,
+                        );
+                    }
                 }
                 Err(err) => {
+                    self.auto_install_download_active = false;
                     self.ui_state.updater.phase = UpdaterPhase::Error;
                     self.ui_state.updater.cancelling = false;
                     self.ui_state.updater.error_message = Some(err.clone());
@@ -4352,6 +4569,10 @@ impl ClientUiBridge {
                         n.unread = false;
                     }
                 }
+                // `noxa-ui` may clear `dialog` before emitting `CloseDialog` (Escape/backdrop),
+                // so always disarm any pending auto-install countdown here.
+                self.ui_state.updater.auto_install_secs = None;
+                self.auto_install_download_active = false;
                 self.ui_state.dialog = DialogState::None;
             }
 
@@ -5861,11 +6082,24 @@ impl ClientUiBridge {
 
             // Updater
             UiAction::CheckForUpdates => {
+                if matches!(
+                    self.ui_state.updater.phase,
+                    UpdaterPhase::Checking
+                        | UpdaterPhase::Downloading
+                        | UpdaterPhase::Verifying
+                        | UpdaterPhase::Installing
+                        | UpdaterPhase::ReadyToRestart
+                ) {
+                    return;
+                }
                 if let Some(updater) = self.updater.clone() {
+                    let next_seq = self.update_check_seq.wrapping_add(1);
                     self.ui_state.updater.phase = UpdaterPhase::Checking;
+                    self.ui_state.updater.auto_install_secs = None;
+                    self.auto_install_download_active = false;
                     self.ui_state.updater.error_message = None;
                     let tx = self.event_tx.clone();
-                    if !self.spawn_task(async move {
+                    if self.spawn_task(async move {
                         let cancel = CancelToken::new();
                         let result = updater
                             .check_for_update(&cancel)
@@ -5873,10 +6107,17 @@ impl ClientUiBridge {
                             .map_err(|e| e.to_string());
                         let _ = tx
                             .send(BridgeEvent::AsyncOutcome(
-                                BridgeAsyncOutcome::UpdateCheckCompleted { result },
+                                BridgeAsyncOutcome::UpdateCheckCompleted {
+                                    seq: next_seq,
+                                    result,
+                                    quiet: false,
+                                },
                             ))
                             .await;
                     }) {
+                        self.update_check_seq = next_seq;
+                        self.quiet_update_check_in_flight = false;
+                    } else {
                         self.ui_state.updater.phase = UpdaterPhase::Error;
                         let err = "Cannot check for updates: async runtime is unavailable.";
                         self.ui_state.updater.error_message = Some(err.to_owned());
@@ -5893,6 +6134,7 @@ impl ClientUiBridge {
             }
             UiAction::StartUpdateDownload => {
                 let Some(updater) = self.updater.clone() else {
+                    self.auto_install_download_active = false;
                     let err = "Auto-updater is not configured for this build.";
                     self.ui_state.updater.phase = UpdaterPhase::Error;
                     self.ui_state.updater.error_message = Some(err.to_owned());
@@ -5904,6 +6146,7 @@ impl ClientUiBridge {
                     .clone()
                     .filter(|i| i.available && !i.url.is_empty())
                 else {
+                    self.auto_install_download_active = false;
                     let err = "No verified update metadata is loaded; run Check for Updates first.";
                     self.ui_state.updater.phase = UpdaterPhase::Error;
                     self.ui_state.updater.error_message = Some(err.to_owned());
@@ -5912,6 +6155,7 @@ impl ClientUiBridge {
                 };
                 self.ui_state.updater.phase = UpdaterPhase::Downloading;
                 self.ui_state.updater.cancelling = false;
+                self.ui_state.updater.auto_install_secs = None;
                 self.ui_state.updater.error_message = None;
                 self.ui_state.updater.downloaded_bytes = 0;
                 self.ui_state.updater.progress_pct = 0.0;
@@ -5981,6 +6225,7 @@ impl ClientUiBridge {
                         ))
                         .await;
                 }) {
+                    self.auto_install_download_active = false;
                     let err = "Cannot download update: async runtime is unavailable.";
                     self.ui_state.updater.phase = UpdaterPhase::Error;
                     self.ui_state.updater.error_message = Some(err.to_owned());
@@ -6027,9 +6272,13 @@ impl ClientUiBridge {
             UiAction::CancelUpdateDownload => {
                 let accepted = self.updater.as_ref().is_some_and(|u| u.cancel_update());
                 self.ui_state.updater.cancelling = accepted;
+                self.ui_state.updater.auto_install_secs = None;
+                self.auto_install_download_active = false;
             }
             UiAction::DismissUpdater => {
                 self.ui_state.updater.visible = false;
+                self.ui_state.updater.auto_install_secs = None;
+                self.auto_install_download_active = false;
                 if self.ui_state.dialog == DialogState::Updater {
                     self.ui_state.dialog = DialogState::None;
                 }

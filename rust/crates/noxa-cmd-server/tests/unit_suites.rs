@@ -1490,3 +1490,96 @@ async fn test_full_authority_channels_adapter_uses_policy_authority() {
         .unwrap();
     assert_eq!(rev, 7);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_reconcile_media_hooks_remove_channel_icon_handles_missing_and_present_icons() {
+    use noxa_cmd_server::adapters::ServerReconcileMediaHooks;
+    use noxa_recorder::{ChannelRecorder, Config as RecorderConfig};
+    use noxa_server::{AssetStorage, MediaExtension, ReconcileMediaHooks};
+    use noxa_webrtc::{
+        Engine as WebRtcEngine, MediaPolicy, NetworkConfig, Router as WebRtcRouter, VideoBounds,
+        Voice as WebRtcVoice,
+    };
+
+    let tmp = unique_temp_dir("reconcile-icon");
+    let engine = WebRtcEngine::new_with_media_policy(
+        &[],
+        false,
+        NetworkConfig::default(),
+        VideoBounds {
+            width: 1280,
+            height: 720,
+        },
+        MediaPolicy { e2ee: true },
+    )
+    .expect("webrtc engine");
+    let router = WebRtcRouter::new();
+    let voice = WebRtcVoice::new(Arc::clone(&engine), Arc::clone(&router));
+    let media_ext = MediaExtension::builder().build();
+    let recorder = Arc::new(ChannelRecorder::new(RecorderConfig::default(), None));
+    let hooks = ServerReconcileMediaHooks::new(media_ext, voice, recorder, None, None, tmp.clone());
+
+    // 1. Deleting an iconless channel when `icons/` does not exist yet must succeed
+    //    (must NOT fail with "asset not found" and poison noxa-authorization).
+    hooks
+        .remove_channel_icon(118)
+        .expect("missing icons dir must not fail channel reconciliation");
+
+    // 2. Write two valid PNG icons (`99.png` and `118.png`).
+    // Minimal valid 1x1 transparent PNG.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let storage = AssetStorage::new(&tmp);
+    storage
+        .write_image("icons", "99", ".png", PNG_1X1)
+        .expect("write channel 99 icon");
+    storage
+        .write_image("icons", "118", ".png", PNG_1X1)
+        .expect("write channel 118 icon");
+
+    // 3. Removing a missing icon when `icons/` exists must succeed and leave other icons intact.
+    hooks
+        .remove_channel_icon(200)
+        .expect("missing icon in existing icons dir must succeed");
+    assert!(storage.read_image("icons", "99").is_ok());
+
+    // 4. Removing an existing icon deletes it and re-removing it is idempotent.
+    hooks
+        .remove_channel_icon(118)
+        .expect("remove existing channel 118 icon");
+    assert!(storage.read_image("icons", "118").is_err());
+    assert!(storage.read_image("icons", "99").is_ok());
+    hooks
+        .remove_channel_icon(118)
+        .expect("idempotent second removal must succeed");
+
+    // 5. Stopping a recording on a channel that is not being recorded must also
+    //    succeed rather than failing reconciliation with `NotRecording`.
+    assert_eq!(hooks.stop_recording(118), Some(Ok(())));
+
+    // 6. Real filesystem/safety errors (e.g., `icons` replaced by a regular file)
+    //    must still return Err rather than being swallowed.
+    let bad_root = unique_temp_dir("reconcile-icon-unsafe");
+    std::fs::write(bad_root.join("icons"), b"not-a-directory").unwrap();
+    let bad_hooks = ServerReconcileMediaHooks::new(
+        MediaExtension::builder().build(),
+        WebRtcVoice::new(Arc::clone(&engine), Arc::clone(&router)),
+        Arc::new(ChannelRecorder::new(RecorderConfig::default(), None)),
+        None,
+        None,
+        bad_root.clone(),
+    );
+    assert!(
+        bad_hooks.remove_channel_icon(118).is_err(),
+        "unsafe/non-directory icons path must still return Err"
+    );
+
+    engine.close();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&bad_root);
+}

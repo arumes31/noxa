@@ -892,6 +892,7 @@ where
     bridge_cfg.audio_cues = audio_cues;
     bridge_cfg.audio_playback = audio_playback;
     bridge_cfg.updater = updater;
+    bridge_cfg.update_restored = confirmation.update_restored();
     bridge_cfg.launch_hidden = start_hidden;
     bridge_cfg.initial_server_addr = cfg.initial_server_addr().map(str::to_owned);
     bridge_cfg.deep_link_url = cfg.protocol_url.as_ref().map(|u| u.server_addr.clone());
@@ -1050,7 +1051,7 @@ where
         _log_guard,
     } = session;
 
-    let Some(bridge) = bridge else {
+    let Some(mut bridge) = bridge else {
         return Ok(ClientRunOutcome {
             data_dir,
             single_instance_acquired,
@@ -1062,6 +1063,11 @@ where
             },
         });
     };
+
+    if pending_startup_confirmation.is_none() {
+        let _guard = runtime.enter();
+        bridge.trigger_startup_update_check();
+    }
 
     let os_tray_active = bridge.has_os_tray();
     host.set_os_tray(os_tray_active);

@@ -40,16 +40,16 @@ use noxa_netproto::{
 use noxa_recorder::{CancelToken, ChannelRecorder, TapRouter};
 use noxa_rules::{Acceptance, Pending as RulesPending, Service as RulesService, Settings};
 use noxa_server::{
-    AssetStorage, AvatarReadHook, BackendError, CallPushNotice, ChannelLifecycleBackend,
-    ChannelLifecycleStartFn, ChatContentExtension, ChatKeyManager, ChatKeySealer, Client,
-    ContentServerHooks, ContentStoreError, ConversationMembersBackend, DeviceProofHook,
-    DiagnosticHttpResponse, DispatchError, EventBusHook, FileTransferServerAdapter,
-    FileTransferService, FileTransferTicket, FilesAssetsExtension, IncomingWebhookProcessor,
-    IncomingWebhookRequest, MediaExtension, MediaLimitsBackend, MediaLimitsCommitter,
-    MediaRecorderBackend, PgContentStore, PrivateCallStore, PushNotice, PushNotifyHook,
-    ReconcileMediaHooks, RecordingBackend, RoleFileTransferOps, RolePolicyAuthority, RulesBackend,
-    RulesInspectBackend, StartedRecording, TcpServer, VoiceDiagnosticsHook,
-    WebRtcMediaLimitsCommitter, handle_stream_operator_diagnostics_http,
+    AssetError, AssetStorage, AvatarReadHook, BackendError, CallPushNotice,
+    ChannelLifecycleBackend, ChannelLifecycleStartFn, ChatContentExtension, ChatKeyManager,
+    ChatKeySealer, Client, ContentServerHooks, ContentStoreError, ConversationMembersBackend,
+    DeviceProofHook, DiagnosticHttpResponse, DispatchError, EventBusHook,
+    FileTransferServerAdapter, FileTransferService, FileTransferTicket, FilesAssetsExtension,
+    IncomingWebhookProcessor, IncomingWebhookRequest, MediaExtension, MediaLimitsBackend,
+    MediaLimitsCommitter, MediaRecorderBackend, PgContentStore, PrivateCallStore, PushNotice,
+    PushNotifyHook, ReconcileMediaHooks, RecordingBackend, RoleFileTransferOps,
+    RolePolicyAuthority, RulesBackend, RulesInspectBackend, StartedRecording, TcpServer,
+    VoiceDiagnosticsHook, WebRtcMediaLimitsCommitter, handle_stream_operator_diagnostics_http,
     handle_stream_route_diagnostics_http, handle_stream_timing_diagnostics_http,
     handle_voice_diagnostics_http, refresh_role_publishers,
 };
@@ -752,14 +752,18 @@ impl ReconcileMediaHooks for ServerReconcileMediaHooks {
 
     fn remove_channel_icon(&self, channel_id: i64) -> Result<(), String> {
         let storage = AssetStorage::new(&self.file_root);
-        storage
-            .remove_image("icons", &channel_id.to_string())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        match storage.remove_image("icons", &channel_id.to_string()) {
+            Ok(_) | Err(AssetError::NotFound) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn stop_recording(&self, channel_id: i64) -> Option<Result<(), String>> {
-        Some(self.recorder.stop(channel_id).map_err(|e| e.to_string()))
+        match self.recorder.stop(channel_id) {
+            Ok(()) => Some(Ok(())),
+            Err(e) if e.is(noxa_recorder::ErrorKind::NotRecording) => Some(Ok(())),
+            Err(e) => Some(Err(e.to_string())),
+        }
     }
 }
 
@@ -1150,9 +1154,13 @@ impl ChannelRecorderBackend {
 
 impl RecordingBackend for ChannelRecorderBackend {
     fn stop(&self, channel_id: i64) -> Result<(), BackendError> {
-        self.recorder
-            .stop(channel_id)
-            .map_err(|e| BackendError::Internal(e.to_string()))
+        self.recorder.stop(channel_id).map_err(|e| {
+            if e.is(noxa_recorder::ErrorKind::NotRecording) {
+                BackendError::NotFound
+            } else {
+                BackendError::Internal(e.to_string())
+            }
+        })
     }
 
     fn close(&self) -> Result<(), BackendError> {
@@ -1190,9 +1198,13 @@ impl MediaRecorderBackend for ChannelRecorderBackend {
     }
 
     fn stop(&self, channel_id: i64) -> Result<(), BackendError> {
-        self.recorder
-            .stop(channel_id)
-            .map_err(|e| BackendError::Internal(e.to_string()))
+        self.recorder.stop(channel_id).map_err(|e| {
+            if e.is(noxa_recorder::ErrorKind::NotRecording) {
+                BackendError::NotFound
+            } else {
+                BackendError::Internal(e.to_string())
+            }
+        })
     }
 }
 

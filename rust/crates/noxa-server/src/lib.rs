@@ -96,10 +96,11 @@ pub use deps::{
     ConversationMembersBackend, Deps, DeviceMessageStore, DeviceProofHook, DeviceStore,
     EventBusHook, ExtensionDispatcher, FileTransferBackend, IceServersFn, ObserveSnapshotFn,
     OlmAdmissionStore, OlmDirectoryStore, PasskeyStore, PgStoreBackend, PreKeyStore, PushSender,
-    PushStore, RecorderServiceBackend, RecordingBackend, RoleAuthorityBackend, RulesBackend,
-    ScopeKeyStore, ServerSettingsStore, SpeechNamesBackend, SpeechNamesServiceBackend,
-    SpoolBackend, StaticRoleAuthority, TrafficHistoryBackend, TrafficRecorderBackend,
-    VerifyServerPasswordFn, VoiceBackend, WebPushSender, WebRtcVoiceBackend,
+    PushStore, RecorderServiceBackend, RecordingBackend, RoleAuthorityBackend, RolePolicyLease,
+    RulesBackend, ScopeKeyStore, ServerSettingsStore, SpeechNamesBackend,
+    SpeechNamesServiceBackend, SpoolBackend, StaticRoleAuthority, TrafficHistoryBackend,
+    TrafficRecorderBackend, VerifyServerPasswordFn, VoiceBackend, WebPushSender,
+    WebRtcVoiceBackend,
 };
 pub use devices::{
     DEVICE_EXPIRY_INTERVAL, DEVICE_IDLE_REVOKE, DEVICE_IDLE_WARN, DEVICE_LINK_MAX_PROOF_FAILURES,

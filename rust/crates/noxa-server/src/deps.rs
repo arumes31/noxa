@@ -1939,6 +1939,27 @@ pub trait ChatKeySealer: Send + Sync {
     async fn rotate_scope_key(&self, scope: i64);
 }
 
+/// Shared policy lease returned by [`RoleAuthorityBackend::acquire_shared_policy_lease`].
+/// Keeps any backing shared policy gate permit alive until dropped so concurrent
+/// exclusive policy mutations wait while admission evaluates and publishes the session.
+pub struct RolePolicyLease {
+    pub evaluator: RoleEvaluator,
+    _permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl RolePolicyLease {
+    #[must_use]
+    pub fn new(
+        evaluator: RoleEvaluator,
+        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    ) -> Self {
+        Self {
+            evaluator,
+            _permit: permit,
+        }
+    }
+}
+
 /// Object-safe handle to `noxa_authorization::Authority` that never holds a
 /// synchronous `RwLock` across `.await` points.
 #[async_trait]
@@ -1950,6 +1971,15 @@ pub trait RoleAuthorityBackend: Send + Sync {
     /// `Err(AuthzError::Busy)` when a policy reload currently holds the lock.
     fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
         self.evaluator()
+    }
+
+    /// Acquires a shared policy lease guarding policy evaluation and session
+    /// admission against concurrent exclusive policy mutations/reloads.
+    ///
+    /// Gate-backed authorities override this to hold their shared policy gate
+    /// permit until the returned [`RolePolicyLease`] is dropped.
+    async fn acquire_shared_policy_lease(&self) -> Result<RolePolicyLease, AuthzError> {
+        Ok(RolePolicyLease::new(self.evaluator()?, None))
     }
 
     /// Refreshes policy if `user_id` changed externally and has no live sessions.

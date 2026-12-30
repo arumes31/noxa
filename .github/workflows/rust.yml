@@ -82,7 +82,8 @@ jobs:
         run: cargo build --release --locked -p noxa-cmd-client --bin noxa-client
       - name: Smoke-check release binary
         run: |
-          $ver = & target\release\noxa-client.exe --version
+          # Pipe through Out-String so PowerShell waits for the WINDOWS_GUI subsystem binary to exit.
+          $ver = (& target\release\noxa-client.exe --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($ver)) {
             throw "noxa-client.exe --version failed (exit=$LASTEXITCODE)"
           }

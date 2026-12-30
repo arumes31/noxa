@@ -13,6 +13,7 @@
     "check:release": "node scripts/check-release.mjs"
   },
   "devDependencies": {
-    "@playwright/test": "1.66.1"
+    "@playwright/test": "1.66.1",
+    "esbuild": "0.28.2"
   }
 }

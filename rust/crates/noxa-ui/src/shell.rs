@@ -376,6 +376,10 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
                 state.settings_draft.cancel_edit();
                 actions.push(UiAction::CloseDialog);
             }
+            DialogState::Updater => {
+                state.updater.auto_install_secs = None;
+                actions.push(UiAction::CloseDialog);
+            }
             _ => {
                 actions.push(UiAction::CloseDialog);
             }

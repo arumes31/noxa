@@ -13,7 +13,8 @@ use zeroize::Zeroize as _;
 
 use crate::animations::AnimationClock;
 use crate::model::{
-    LoginErrorField, UiAction, UiState, sanitize_display_text, sanitize_multiline_text,
+    LoginErrorField, UiAction, UiState, UpdaterPhase, sanitize_display_text,
+    sanitize_multiline_text,
 };
 use crate::theme::{Theme, ThemeId, rgb};
 use crate::widgets::{
@@ -90,18 +91,34 @@ pub fn render(
             .id_salt("login-screen-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Top-right Pause / Play motion toggle (`#login-motion`, always shown on aurora themes)
-                if show_aurora {
-                    ui.add_space(18.0);
-                    ui.horizontal(|ui| {
+                // Top action strip: Check for Updates (top-left) + Pause / Play motion toggle (top-right)
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    if login_update_button(ui, theme, state.updater.phase == UpdaterPhase::Checking)
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenUpdaterModal);
+                        if !matches!(
+                            state.updater.phase,
+                            UpdaterPhase::Checking
+                                | UpdaterPhase::Downloading
+                                | UpdaterPhase::Verifying
+                                | UpdaterPhase::Installing
+                                | UpdaterPhase::ReadyToRestart
+                        ) {
+                            actions.push(UiAction::CheckForUpdates);
+                        }
+                    }
+                    if show_aurora {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(24.0);
                             if login_motion_toggle(ui, theme, state.login.motion_paused).clicked() {
                                 state.login.motion_paused = !state.login.motion_paused;
                             }
                         });
-                    });
-                }
+                    }
+                });
 
                 // Exact `.login-shell`: width 26.286rem (368px outer -> 308px inner with 30px padding),
                 // ZERO drop shadow (`login.css`), vertically centered with `margin: auto 0`.
@@ -1056,19 +1073,33 @@ fn render_identity_footer(ui: &mut Ui, theme: &Theme, state: &UiState) {
 
     let font_body = theme.typography.body_font(12.0);
     let font_mono = theme.typography.mono_font(12.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(12.0, 5.0);
-        for (text, is_mono) in parts {
-            ui.label(
-                egui::RichText::new(text)
-                    .font(if is_mono {
-                        font_mono.clone()
-                    } else {
-                        font_body.clone()
-                    })
-                    .color(muted),
+    let mut job = LayoutJob {
+        halign: egui::Align::Center,
+        ..Default::default()
+    };
+    for (idx, (text, is_mono)) in parts.into_iter().enumerate() {
+        if idx > 0 {
+            job.append(
+                "   ",
+                0.0,
+                egui::TextFormat::simple(font_body.clone(), muted),
             );
         }
+        job.append(
+            &text,
+            0.0,
+            egui::TextFormat::simple(
+                if is_mono {
+                    font_mono.clone()
+                } else {
+                    font_body.clone()
+                },
+                muted,
+            ),
+        );
+    }
+    ui.vertical_centered(|ui| {
+        ui.add(egui::Label::new(job).wrap());
     });
 }
 
@@ -1254,6 +1285,60 @@ fn login_primary_connect_button(
     } else {
         resp
     }
+}
+
+/// Top-left "Check for Updates" button styled identically to `#login-motion`.
+fn login_update_button(ui: &mut Ui, theme: &Theme, checking: bool) -> Response {
+    let label = if checking {
+        "Checking..."
+    } else {
+        "Check for Updates"
+    };
+    let font = theme.typography.medium_font(12.5);
+    let text_color = if is_aurora_theme(theme.id) {
+        LOGIN_TEXT
+    } else {
+        theme.colors.text
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let w = (galley.size().x + 28.0).max(126.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    if ui.is_rect_visible(rect) {
+        let border = if resp.hovered() || resp.has_focus() {
+            theme.colors.login_accent
+        } else if is_aurora_theme(theme.id) {
+            LOGIN_BORDER
+        } else {
+            theme.colors.login_border
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            theme.colors.login_card,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(2.0),
+                CornerRadius::same(7),
+                Stroke::new(2.0, theme.colors.login_accent),
+                StrokeKind::Outside,
+            );
+        }
+        ui.painter().galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_color,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Top-right stroked `|| Pause` / `Play` motion toggle button matching `#login-motion`.
