@@ -2593,6 +2593,35 @@ name = "noxa-client-internal-wintoast"
 version = "0.7.1"
 
 [[package]]
+name = "noxa-client-media"
+version = "0.7.1"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "getrandom 0.4.4",
+ "hkdf",
+ "noxa-client",
+ "noxa-framecrypt",
+ "noxa-mediacc-gcc",
+ "noxa-nativesender",
+ "noxa-netproto",
+ "noxa-tlscert",
+ "rtc",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "noxa-client-updater"
 version = "0.7.1"
 dependencies = [
@@ -6674,6 +6703,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 
