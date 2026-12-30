@@ -26,6 +26,7 @@ pub enum Icon {
     WindowClose,
     Close,
     Plus,
+    ChevronLeft,
     ChevronRight,
     ChevronDown,
     ChevronUp,
@@ -86,6 +87,7 @@ impl Icon {
         Self::WindowClose,
         Self::Close,
         Self::Plus,
+        Self::ChevronLeft,
         Self::ChevronRight,
         Self::ChevronDown,
         Self::ChevronUp,
@@ -196,6 +198,12 @@ pub fn paint_icon(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
         Icon::Plus => {
             p.line_segment([pt(0.50, 0.18), pt(0.50, 0.82)], stroke);
             p.line_segment([pt(0.18, 0.50), pt(0.82, 0.50)], stroke);
+        }
+        Icon::ChevronLeft => {
+            p.add(egui::Shape::line(
+                vec![pt(0.66, 0.22), pt(0.34, 0.50), pt(0.66, 0.78)],
+                stroke,
+            ));
         }
         Icon::ChevronRight => {
             p.add(egui::Shape::line(
@@ -1514,8 +1522,9 @@ pub fn paint_avatar(
         Color32::from_rgb(0xf2, 0xf7, 0xfa)
     };
 
+    let clean_initials = crate::model::sanitize_display_text(initials);
     let font = theme.typography.body_font((radius * 0.78).clamp(9.0, 18.0));
-    let galley = p.layout_no_wrap(initials.to_owned(), font, initials_color);
+    let galley = p.layout_no_wrap(clean_initials, font, initials_color);
     let pos = Align2::CENTER_CENTER
         .align_size_within_rect(galley.size(), Rect::from_center_size(center, Vec2::ZERO))
         .min;

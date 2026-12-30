@@ -3,17 +3,13 @@
 
 use std::time::Duration;
 
-use egui::{Id, Key, Modifiers, ScrollArea, Sense, Ui, accesskit::Role, vec2};
+use egui::{Id, Key, Modifiers, Ui};
 
 use crate::animations::{AnimationClock, PACED_FRAME_INTERVAL_SECS};
-use crate::model::{
-    CenterViewMode, DialogState, SettingsTab, UiAction, UiState, sanitize_display_text,
-};
-use crate::theme::{Theme, install_fonts, parse_hex_color};
+use crate::model::{CenterViewMode, DialogState, SettingsTab, UiAction, UiState};
+use crate::theme::{Theme, install_fonts};
 use crate::views;
-use crate::widgets::{
-    BadgeTone, Icon, badge_pill, icon_button_sized, named_region, paint_avatar, toast_overlay,
-};
+use crate::widgets::{ButtonVariant, button, toast_overlay};
 
 type ThemeCacheSignature = (String, String, i32, String, i32, i32);
 
@@ -151,18 +147,52 @@ impl NoxaUiShell {
         // or the pointer primary button was released while away.
         release_orphaned_ptt(&ctx, state, &mut actions);
 
-        // 1. Frameless top bar (ADR-001): 36px minimal caption on standalone login, 44px in workspace
-        let top_bar_h = if state.servers.is_empty() {
-            views::top_bar::LOGIN_CAPTION_HEIGHT
-        } else {
-            self.theme.spacing.top_bar_height
-        };
-        egui::Panel::top("noxa-top-bar")
-            .exact_size(top_bar_h)
-            .frame(egui::Frame::NONE.fill(self.theme.colors.bg_raised))
-            .show(ui, |ui| {
-                views::top_bar::render(ui, &self.theme, state, &mut actions, &self.clock);
-            });
+        // 1. Frameless top bar (ADR-001): hidden in compact mode (`midnight.css body.compact #topbar`),
+        //    36px minimal caption on standalone login, 44px in workspace.
+        let show_top_bar = !state.compact_mode || state.show_login || state.servers.is_empty();
+        if show_top_bar {
+            let top_bar_h = if state.servers.is_empty() {
+                views::top_bar::LOGIN_CAPTION_HEIGHT
+            } else {
+                self.theme.spacing.top_bar_height
+            };
+            egui::Panel::top("noxa-top-bar")
+                .exact_size(top_bar_h)
+                .frame(egui::Frame::NONE.fill(self.theme.colors.bg_raised))
+                .show(ui, |ui| {
+                    views::top_bar::render(ui, &self.theme, state, &mut actions, &self.clock);
+                });
+        } else if !dialog_open
+            && !state.update_transition_blocking
+            && state.connect_splash.is_none()
+            && state.update_intro.is_none()
+        {
+            // Non-overlapping flow bar for "Exit compact mode" (`index.html #compact-exit`)
+            // suppressed whenever a modal or startup/update overlay is active.
+            egui::Panel::top("noxa-compact-exit-bar")
+                .exact_size(36.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(self.theme.colors.bg_raised)
+                        .stroke(egui::Stroke::new(1.0, self.theme.colors.border)),
+                )
+                .show(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        if button(
+                            ui,
+                            &self.theme,
+                            "Exit compact mode",
+                            ButtonVariant::Secondary,
+                        )
+                        .clicked()
+                        {
+                            state.compact_mode = false;
+                            actions.push(UiAction::ToggleCompactMode);
+                        }
+                    });
+                });
+        }
 
         // 2. Main workspace vs Login screen
         if state.show_login || state.servers.is_empty() {
@@ -206,7 +236,7 @@ impl NoxaUiShell {
                         if conn_overlay.is_some() {
                             ui.disable();
                         }
-                        render_details_panel(ui, &self.theme, state, &mut actions, &self.clock);
+                        views::details::render(ui, &self.theme, state, &mut actions, &self.clock);
                         if conn_overlay.is_some() {
                             ui.painter().rect_filled(
                                 details_rect,
@@ -386,150 +416,4 @@ fn apply_local_navigation_actions(state: &mut UiState, actions: &[UiAction]) {
             _ => {}
         }
     }
-}
-
-fn render_details_panel(
-    ui: &mut Ui,
-    theme: &Theme,
-    state: &mut UiState,
-    actions: &mut Vec<UiAction>,
-    anim: &AnimationClock,
-) {
-    let c = &theme.colors;
-    let Some(srv) = state.active_server_mut() else {
-        return;
-    };
-
-    named_region(
-        ui,
-        "room-details",
-        Role::Complementary,
-        "Room details",
-        |ui| {
-            egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Room Details")
-                                .size(theme.typography.md)
-                                .strong()
-                                .color(c.text),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button_sized(
-                                ui,
-                                theme,
-                                Icon::Close,
-                                "Close room details",
-                                vec2(26.0, 26.0),
-                                false,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                srv.details_open = false;
-                                actions.push(UiAction::ToggleDetailsPanel);
-                            }
-                        });
-                    });
-                });
-
-            ui.separator();
-
-            egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    if let Some(ch) = srv.active_channel() {
-                        let ch_name = sanitize_display_text(&ch.name);
-                        ui.label(
-                            egui::RichText::new(ch_name)
-                                .size(theme.typography.lg)
-                                .strong()
-                                .color(c.text),
-                        );
-                        if !ch.topic.is_empty() {
-                            ui.label(
-                                egui::RichText::new(&ch.topic)
-                                    .size(theme.typography.sm)
-                                    .color(c.text_dim),
-                            );
-                        }
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                    }
-
-                    ui.label(
-                        egui::RichText::new(format!("Members ({})", srv.members.len()))
-                            .size(theme.typography.sm)
-                            .strong()
-                            .color(c.text_dim),
-                    );
-                });
-
-            // Virtualized member list for large servers.
-            ScrollArea::vertical()
-                .id_salt("details-members-scroll")
-                .auto_shrink([false, false])
-                .show_rows(ui, 42.0, srv.members.len(), |ui, row_range| {
-                    egui::Frame::NONE
-                        .inner_margin(egui::Margin::symmetric(14, 4))
-                        .show(ui, |ui| {
-                            for idx in row_range {
-                                let member = &srv.members[idx];
-                                let nick = sanitize_display_text(&member.nickname);
-                                ui.horizontal(|ui| {
-                                    let (av_rect, _) =
-                                        ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                                    let fill = parse_hex_color(&member.avatar_color_hex)
-                                        .unwrap_or(c.text_faint);
-                                    paint_avatar(
-                                        ui,
-                                        theme,
-                                        av_rect.center(),
-                                        14.0,
-                                        fill,
-                                        &member.avatar_initials,
-                                        member.speaking.then_some(anim),
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(nick)
-                                                    .size(theme.typography.body)
-                                                    .strong()
-                                                    .color(c.text),
-                                            );
-                                            if !member.role_name.is_empty() {
-                                                let role = sanitize_display_text(&member.role_name);
-                                                badge_pill(ui, theme, &role, BadgeTone::Neutral);
-                                            }
-                                        });
-                                        let status = if member.deafened {
-                                            "Deafened"
-                                        } else if member.muted {
-                                            "Microphone muted"
-                                        } else if member.voice_channel_id > 0 {
-                                            "In voice"
-                                        } else {
-                                            "Online"
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(status)
-                                                .size(theme.typography.xs)
-                                                .color(if member.speaking {
-                                                    c.accent
-                                                } else {
-                                                    c.text_faint
-                                                }),
-                                        );
-                                    });
-                                });
-                                ui.add_space(4.0);
-                            }
-                        });
-                });
-        },
-    );
 }

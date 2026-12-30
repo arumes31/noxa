@@ -4215,9 +4215,12 @@ impl ClientUiBridge {
             UiAction::OpenAddServer => {
                 self.pending_connect = None;
                 self.ui_state.login.password.zeroize();
+                self.ui_state.login.server_password.zeroize();
                 self.ui_state.show_login = true;
                 self.ui_state.login.error = None;
+                self.ui_state.login.error_field = None;
                 self.ui_state.login.tofu_prompt = None;
+                self.ui_state.login.rules_prompt = None;
             }
             UiAction::OpenNotifications => {
                 self.ui_state.unread_notifications = 0;
@@ -4265,6 +4268,15 @@ impl ClientUiBridge {
                 }
             }
             UiAction::OpenAdminPanel(tab) => {
+                if tab == noxa_ui::AdminTab::ChannelInvites
+                    && let Some(ch_id) = self
+                        .ui_state
+                        .active_server()
+                        .map(|s| s.active_channel_id)
+                        .filter(|&id| id > 0)
+                {
+                    self.ui_state.admin_panel.invite_channel_id = ch_id;
+                }
                 self.ui_state.admin_panel.active_tab = tab;
                 self.ui_state.dialog = DialogState::Admin;
                 if self.app.connected()
@@ -4357,6 +4369,8 @@ impl ClientUiBridge {
                     self.sync_saved_password_hint(&bm.addr, &self.ui_state.login.nickname.clone());
                     self.ui_state.login.error = None;
                     self.ui_state.login.error_field = None;
+                    self.ui_state.login.tofu_prompt = None;
+                    self.ui_state.login.rules_prompt = None;
                 }
             }
             UiAction::SelectRecentServer(idx) => {
@@ -4579,6 +4593,7 @@ impl ClientUiBridge {
             UiAction::SelectChannel(channel_id) => {
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     srv.active_channel_id = channel_id;
+                    srv.selected_member_uid = None;
                     srv.center_mode = CenterViewMode::ChannelChat;
                     srv.composer_scope = ComposerScope::Channel;
                     if let Some(ch) = srv.channels.iter_mut().find(|c| c.id == channel_id) {
@@ -4766,6 +4781,147 @@ impl ClientUiBridge {
             UiAction::ToggleDetailsPanel => {
                 if !already_toggled && let Some(srv) = self.ui_state.active_server_mut() {
                     srv.details_open = !srv.details_open;
+                }
+            }
+            UiAction::CollapseAllChannels(collapsed) => {
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    for ch in &mut srv.channels {
+                        ch.collapsed = collapsed;
+                    }
+                }
+            }
+            UiAction::SelectMember(uid) => {
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    srv.selected_member_uid = uid;
+                    if srv.selected_member_uid.is_some() {
+                        srv.details_open = true;
+                    }
+                }
+            }
+            UiAction::OpenMemberDm(peer_uid) => {
+                let raw_title = self
+                    .ui_state
+                    .active_server()
+                    .and_then(|s| s.members.iter().find(|m| m.unique_id == peer_uid))
+                    .map(|m| m.nickname.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| peer_uid.clone());
+                let title = noxa_ui::sanitize_display_text(&raw_title);
+                let mut dm_id = None;
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    if let Some(existing) = srv
+                        .dm_conversations
+                        .iter()
+                        .find(|d| !d.is_group && (d.peer_uid == peer_uid || d.id == peer_uid))
+                    {
+                        dm_id = Some(existing.id.clone());
+                    } else {
+                        srv.dm_conversations.insert(
+                            0,
+                            DmConversationItem {
+                                id: peer_uid.clone(),
+                                peer_uid: peer_uid.clone(),
+                                title,
+                                ..Default::default()
+                            },
+                        );
+                        dm_id = Some(peer_uid);
+                    }
+                }
+                if let Some(id) = dm_id {
+                    self.dispatch_ui_action(UiAction::SelectDmConversation(id));
+                }
+            }
+            UiAction::CopyText(text) => {
+                if let Ok(guard) = self.repaint_ctx.lock()
+                    && let Some(ctx) = guard.as_ref()
+                {
+                    ctx.copy_text(text.clone());
+                }
+                self.clipboard_last_copied = Some(text);
+                self.push_toast("Copied", "Copied to clipboard.", ToastTone::Info);
+            }
+            UiAction::ToggleCompactMode => {
+                if !already_toggled {
+                    self.ui_state.compact_mode = !self.ui_state.compact_mode;
+                }
+            }
+            UiAction::ToggleDnd => {
+                let next = !self.ui_state.settings_draft.settings.dnd_enabled;
+                match self.app.update_settings(|s| {
+                    s.dnd_enabled = next;
+                }) {
+                    Ok(updated) => {
+                        *self
+                            .settings_snapshot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = updated.clone();
+                        self.ui_state.settings_draft.settings.dnd_enabled = updated.dnd_enabled;
+                        if let Some(ref mut committed) =
+                            self.ui_state.settings_draft.committed_snapshot
+                        {
+                            committed.dnd_enabled = updated.dnd_enabled;
+                        }
+                        self.push_toast(
+                            "Do Not Disturb",
+                            if updated.dnd_enabled {
+                                "Do Not Disturb enabled."
+                            } else {
+                                "Do Not Disturb disabled."
+                            },
+                            ToastTone::Info,
+                        );
+                    }
+                    Err(err) => {
+                        self.push_toast(
+                            "Do Not Disturb",
+                            &format!("Failed to save setting: {err}"),
+                            ToastTone::Warn,
+                        );
+                    }
+                }
+            }
+            UiAction::ToggleAlwaysOnTop => {
+                let next = !self.ui_state.settings_draft.settings.always_on_top;
+                match self.app.update_settings(|s| {
+                    s.always_on_top = next;
+                }) {
+                    Ok(updated) => {
+                        self.host.set_always_on_top(updated.always_on_top);
+                        let _ = self.app.set_always_on_top(updated.always_on_top);
+                        *self
+                            .settings_snapshot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = updated.clone();
+                        self.ui_state.settings_draft.settings.always_on_top = updated.always_on_top;
+                        if let Some(ref mut committed) =
+                            self.ui_state.settings_draft.committed_snapshot
+                        {
+                            committed.always_on_top = updated.always_on_top;
+                        }
+                        self.push_toast(
+                            "Window",
+                            if updated.always_on_top {
+                                "Always on top enabled."
+                            } else {
+                                "Always on top disabled."
+                            },
+                            ToastTone::Info,
+                        );
+                    }
+                    Err(err) => {
+                        self.push_toast(
+                            "Window",
+                            &format!("Failed to save Always on Top: {err}"),
+                            ToastTone::Warn,
+                        );
+                    }
+                }
+            }
+            UiAction::DisconnectCurrentTab => {
+                if !self.ui_state.servers.is_empty() {
+                    let idx = self.ui_state.active_server_idx;
+                    self.dispatch_ui_action(UiAction::CloseServerTab(idx));
                 }
             }
 
@@ -6252,16 +6408,10 @@ impl ClientUiBridge {
                 {
                     ("group", conv.id.clone(), true)
                 } else {
-                    let peer = dm_id
-                        .or_else(|| {
-                            matched_conv.map(|d| {
-                                if !d.peer_uid.is_empty() {
-                                    d.peer_uid.clone()
-                                } else {
-                                    d.id.clone()
-                                }
-                            })
-                        })
+                    let peer = matched_conv
+                        .and_then(|d| (!d.peer_uid.is_empty()).then(|| d.peer_uid.clone()))
+                        .or(dm_id)
+                        .or_else(|| matched_conv.map(|d| d.id.clone()))
                         .unwrap_or_default();
                     ("direct", peer, false)
                 }
@@ -6517,7 +6667,7 @@ impl ClientUiBridge {
         replyable: bool,
     ) {
         let settings = self.app.get_settings();
-        if settings.windows_notifications == Some(false) {
+        if settings.dnd_enabled || settings.windows_notifications == Some(false) {
             return;
         }
         let show_previews = settings.native_notification_previews != Some(false);
@@ -6770,8 +6920,9 @@ fn presence_from_str(status: &str) -> PresenceStatus {
 }
 
 fn initials_of(name: &str) -> String {
+    let clean = noxa_ui::sanitize_display_text(name);
     let mut out = String::new();
-    for word in name.split_whitespace().take(2) {
+    for word in clean.split_whitespace().take(2) {
         if let Some(ch) = word.chars().next() {
             for upper in ch.to_uppercase() {
                 out.push(upper);

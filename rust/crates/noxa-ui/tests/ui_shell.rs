@@ -2237,3 +2237,141 @@ fn wave1_sora_font_scrollbars_login_parity_splash_intro_l04_updater_and_overlays
     assert!(find_ak_node_rect(&out, "Stop retrying").is_some());
     assert!(find_ak_node_rect(&out, "Connection settings").is_some());
 }
+
+#[test]
+fn wave2_five_ts3_menus_midnight_sidebar_voice_dock_room_hero_and_member_inspector() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.servers[0].details_open = true;
+    state.servers[0]
+        .active_call
+        .as_mut()
+        .unwrap()
+        .incoming_ringing = true;
+
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.033,
+    );
+
+    // 1. All 5 TS3 top-level menus + Search pill render in connected workspace.
+    for menu_label in ["Connections", "Settings", "View", "Tools", "Help"] {
+        assert!(
+            find_ak_node_rect(&out, menu_label).is_some(),
+            "top bar must render '{menu_label}' dropdown menu"
+        );
+    }
+    assert!(find_ak_node_rect(&out, "Search or jump to").is_some());
+
+    // 2. Sidebar Collapse/Expand all, Messages row, incoming call banner, and crimson Leave voice bar.
+    assert!(find_ak_node_rect(&out, "Collapse all channels").is_some());
+    assert!(find_ak_node_rect(&out, "Expand all channels").is_some());
+    assert!(find_ak_node_rect(&out, "Messages").is_some());
+    assert!(find_ak_node_rect(&out, "Accept").is_some());
+    assert!(find_ak_node_rect(&out, "Decline").is_some());
+    let leave_rect = find_ak_node_rect(&out, "Disconnect voice")
+        .expect("Leave voice button must render in voice dock");
+    assert!(
+        leave_rect.bottom() <= 900.0,
+        "Leave voice bar must stay inside viewport even with incoming call banner, got bottom={}",
+        leave_rect.bottom()
+    );
+
+    // 3. Room Overview mode shows all 4 room action buttons and clickable member rows.
+    assert!(find_ak_node_rect(&out, "Open channel chat").is_some());
+    assert!(find_ak_node_rect(&out, "Open channel files").is_some());
+    assert!(find_ak_node_rect(&out, "Toggle pinned messages").is_some());
+    assert!(find_ak_node_rect(&out, "Channel access & roles").is_some());
+
+    // 4. Clicking a member switches Right Details into Member Inspector mode with Back button.
+    let inspect_rect =
+        find_ak_node_rect(&out, "Inspect member Alice").expect("Alice member row in room overview");
+    let (_, acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        inspect_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert!(
+        acts.iter()
+            .any(|a| matches!(a, UiAction::SelectMember(Some(u)) if u == "u-alice"))
+    );
+    assert_eq!(
+        state.servers[0].selected_member_uid.as_deref(),
+        Some("u-alice")
+    );
+
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Back to room overview").is_some());
+    assert!(find_ak_node_rect(&out, "Copy User ID").is_some());
+
+    // 5. Compact mode hides top bar and shows Exit compact mode pill.
+    state.compact_mode = true;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Connections").is_none());
+    let exit_rect = find_ak_node_rect(&out, "Exit compact mode")
+        .expect("Exit compact mode pill must render when compact_mode is active");
+    if let Some(close_details_rect) = find_ak_node_rect(&out, "Close room details") {
+        assert!(
+            !exit_rect.intersects(close_details_rect),
+            "Exit compact mode bar must not overlap Close room details button"
+        );
+    }
+    // Suppresses compact exit bar while a modal dialog is open
+    state.dialog = DialogState::About;
+    let (modal_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&modal_out, "Exit compact mode").is_none());
+    state.dialog = DialogState::None;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let exit_rect = find_ak_node_rect(&out, "Exit compact mode")
+        .expect("Exit compact mode pill must return after modal closes");
+    let (_, acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        exit_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert!(
+        acts.iter()
+            .any(|a| matches!(a, UiAction::ToggleCompactMode))
+    );
+    assert!(!state.compact_mode);
+}
