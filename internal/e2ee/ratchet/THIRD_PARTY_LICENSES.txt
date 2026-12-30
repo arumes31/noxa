@@ -6053,7 +6053,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-getrandom 0.4.3
+getrandom 0.4.4
 License: MIT OR Apache-2.0
 Source: registry+https://github.com/rust-lang/crates.io-index
 
@@ -9748,7 +9748,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-r-efi 6.0.0
+r-efi 7.2.0
 License: MIT OR Apache-2.0 OR LGPL-2.1-or-later
 Source: registry+https://github.com/rust-lang/crates.io-index
 
@@ -10840,7 +10840,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-serde_core 1.0.229
+serde_core 1.0.230
 License: MIT OR Apache-2.0
 Source: registry+https://github.com/rust-lang/crates.io-index
 
@@ -11049,7 +11049,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-serde_derive 1.0.229
+serde_derive 1.0.230
 License: MIT OR Apache-2.0
 Source: registry+https://github.com/rust-lang/crates.io-index
 
@@ -11467,7 +11467,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-serde 1.0.229
+serde 1.0.230
 License: MIT OR Apache-2.0
 Source: registry+https://github.com/rust-lang/crates.io-index
 
@@ -15152,7 +15152,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-zeroize 1.9.1
+zeroize 1.9.2
 License: Apache-2.0 OR MIT
 Source: registry+https://github.com/rust-lang/crates.io-index
 

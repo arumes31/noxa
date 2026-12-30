@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 # MIT OR Apache-2.0.
 serde_json = { version = "1", features = ["raw_value"] }
 # Apache-2.0; pinned identically to internal/e2ee/ratchet/rust/Cargo.toml.
-vodozemac = { version = "=0.11.2", features = ["low-level-api"] }
+vodozemac = { version = "=0.12.0", features = ["low-level-api"] }
 # Apache-2.0 OR MIT.
 zeroize = "1.9"
 
