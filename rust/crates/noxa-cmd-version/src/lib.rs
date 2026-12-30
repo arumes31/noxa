@@ -1,4 +1,4 @@
-//! Build metadata CLI for noXa (port of `cmd/version`).
+//! Build metadata CLI for noXa.
 //!
 //! Calculates noXa build metadata without modifying source files. Shared by
 //! local builds, release CI, and container publishing.
@@ -41,7 +41,7 @@ struct Options {
     check: bool,
 }
 
-fn parse_go_bool(value: &str) -> Option<bool> {
+fn parse_bool(value: &str) -> Option<bool> {
     match value {
         "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
         "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
@@ -87,13 +87,13 @@ fn parse_flags(args: &[String], stderr: &mut dyn Write) -> Result<Options, Error
             "h" | "help" => {
                 let _ = writeln!(
                     stderr,
-                    "Usage of version:\n  -check\n    \tverify all tracked version declarations\n  -format string\n    \toutput: version, runtime, json, ldflags, github, docker, base, or next-release (default \"version\")\n  -root string\n    \trepository root (auto-detected by default)"
+                    "Usage of version:\n  -check\n    \tverify all tracked version declarations\n  -format string\n    \toutput: version, runtime, json, github, docker, base, or next-release (default \"version\")\n  -root string\n    \trepository root (auto-detected by default)"
                 );
                 return Err(Error::new("flag: help requested"));
             }
             "check" => {
                 if let Some(val) = inline_val {
-                    check = parse_go_bool(val).ok_or_else(|| {
+                    check = parse_bool(val).ok_or_else(|| {
                         let msg =
                             format!("invalid boolean value {} for -check: parse error", q(val));
                         let _ = writeln!(stderr, "{msg}");
@@ -171,10 +171,6 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> R
         "json" => {
             write_json(stdout, &metadata)?;
         }
-        "ldflags" => {
-            writeln!(stdout, "{}", linker_flags(&metadata))
-                .map_err(|e| Error::new(e.to_string()))?;
-        }
         "runtime" => {
             writeln!(stdout, "{}", noxa_version::string())
                 .map_err(|e| Error::new(e.to_string()))?;
@@ -218,7 +214,7 @@ fn write_json(stdout: &mut dyn Write, metadata: &Metadata) -> Result<(), Error> 
     Ok(())
 }
 
-/// Resolves the repository root containing both `VERSION` and `go.mod`,
+/// Resolves the repository root containing both `VERSION` and `rust/Cargo.toml`,
 /// walking up from `value` (or the current working directory when empty).
 pub fn resolve_root(value: &str) -> Result<PathBuf, Error> {
     let start = if !value.is_empty() {
@@ -230,17 +226,19 @@ pub fn resolve_root(value: &str) -> Result<PathBuf, Error> {
 
     let mut directory = start;
     loop {
-        if file_exists(&directory.join("VERSION")) && file_exists(&directory.join("go.mod")) {
+        if file_exists(&directory.join("VERSION"))
+            && file_exists(&directory.join("rust").join("Cargo.toml"))
+        {
             return Ok(directory);
         }
         let Some(parent) = directory.parent() else {
             return Err(Error::new(
-                "could not find repository root containing VERSION and go.mod",
+                "could not find repository root containing VERSION and rust/Cargo.toml",
             ));
         };
         if parent == directory {
             return Err(Error::new(
-                "could not find repository root containing VERSION and go.mod",
+                "could not find repository root containing VERSION and rust/Cargo.toml",
             ));
         }
         directory = parent.to_path_buf();
@@ -289,22 +287,7 @@ fn file_exists(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| !meta.is_dir())
 }
 
-/// Formats Go `-ldflags` `-X` flags for `metadata`.
-pub fn linker_flags(metadata: &Metadata) -> String {
-    let dirty = if metadata.dirty { "true" } else { "false" };
-    [
-        ("Version", metadata.version.as_str()),
-        ("Commit", metadata.commit.as_str()),
-        ("BuildDate", metadata.build_date.as_str()),
-        ("Dirty", dirty),
-    ]
-    .into_iter()
-    .map(|(name, value)| format!("-X=noxa/internal/version.{name}={value}"))
-    .collect::<Vec<_>>()
-    .join(" ")
-}
-
-/// Writes GitHub Actions `GITHUB_ENV`-formatted lines for `metadata`.
+/// Writes GitHub Actions `GITHUB_ENV` / `GITHUB_OUTPUT`-formatted lines for `metadata`.
 pub fn write_github_environment(writer: &mut dyn Write, metadata: &Metadata) -> Result<(), Error> {
     let dirty = if metadata.dirty { "true" } else { "false" };
     let prerelease = if noxa_version::is_prerelease(&metadata.version) {
@@ -312,14 +295,12 @@ pub fn write_github_environment(writer: &mut dyn Write, metadata: &Metadata) -> 
     } else {
         "false"
     };
-    let ldflags = linker_flags(metadata);
     let values = [
         ("NOXA_VERSION", metadata.version.as_str()),
         ("NOXA_COMMIT", metadata.commit.as_str()),
         ("NOXA_BUILD_DATE", metadata.build_date.as_str()),
         ("NOXA_DIRTY", dirty),
         ("NOXA_PRERELEASE", prerelease),
-        ("NOXA_LDFLAGS", ldflags.as_str()),
     ];
     for (name, value) in values {
         if value.contains(['\r', '\n']) {
@@ -361,10 +342,8 @@ pub fn check_declarations(root: &Path) -> Result<(), Error> {
             .join("frontend")
             .join("package-lock.json"),
     )?;
-    let wails_version = read_wails_version(&root.join("client").join("wails.json"))?;
-    let module_version = read_local_module_version(&root.join("client").join("go.mod"))?;
+    let cargo_version = read_rust_workspace_version(&root.join("rust").join("Cargo.toml"))?;
 
-    let expected_mod = format!("v{base}");
     let checks = [
         (
             "client/frontend/package.json",
@@ -376,14 +355,13 @@ pub fn check_declarations(root: &Path) -> Result<(), Error> {
             lock_version.as_str(),
             base,
         ),
-        ("client/wails.json", wails_version.as_str(), base),
         (
-            "client/go.mod local noxa requirement",
-            module_version.as_str(),
-            expected_mod.as_str(),
+            "rust/Cargo.toml [workspace.package].version",
+            cargo_version.as_str(),
+            base,
         ),
         (
-            "internal/version default",
+            "noxa-version DECLARED_RELEASE",
             noxa_version::DECLARED_RELEASE,
             base,
         ),
@@ -445,24 +423,6 @@ fn read_lock_version(path: &Path) -> Result<String, Error> {
     Ok(version)
 }
 
-fn read_wails_version(path: &Path) -> Result<String, Error> {
-    #[derive(Deserialize, Default)]
-    struct Info {
-        #[serde(default, rename = "productVersion")]
-        product_version: Option<String>,
-    }
-    #[derive(Deserialize, Default)]
-    struct Doc {
-        #[serde(default)]
-        info: Option<Info>,
-    }
-    let doc: Doc = decode_json::<Option<Doc>>(path)?.unwrap_or_default();
-    Ok(doc
-        .info
-        .and_then(|info| info.product_version)
-        .unwrap_or_default())
-}
-
 fn decode_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
     let raw = fs::read_to_string(path)
         .map_err(|e| Error::new(format!("opening {}: {e}", path.display())))?;
@@ -492,178 +452,155 @@ fn decode_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> 
     Ok(value)
 }
 
-/// Parses `go.mod` `require` directives and returns the single `noxa` requirement version.
-fn read_local_module_version(path: &Path) -> Result<String, Error> {
+/// Reads `[workspace.package].version` from a Cargo workspace manifest.
+fn read_rust_workspace_version(path: &Path) -> Result<String, Error> {
     let raw = fs::read_to_string(path)
         .map_err(|e| Error::new(format!("reading {}: {e}", path.display())))?;
-    let requires = parse_go_mod_requires(&raw)
-        .map_err(|e| Error::new(format!("parsing {}: {e}", path.display())))?;
-    let versions: Vec<String> = requires
-        .into_iter()
-        .filter_map(|(mod_path, ver)| (mod_path == "noxa").then_some(ver))
-        .collect();
-    if versions.len() != 1 {
-        return Err(Error::new(format!(
-            "{} must have exactly one noxa requirement, found {}",
-            path.display(),
-            versions.len()
-        )));
-    }
-    Ok(versions.into_iter().next().expect("checked length"))
+    parse_workspace_package_version(&raw)
+        .map_err(|e| Error::new(format!("parsing {}: {e}", path.display())))
 }
 
-fn parse_go_mod_requires(src: &str) -> Result<Vec<(String, String)>, String> {
-    let mut requires = Vec::new();
-    let mut in_block: Option<String> = None;
+fn parse_workspace_package_version(src: &str) -> Result<String, String> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let mut in_workspace_package = false;
+    let mut array_depth: usize = 0;
+    let mut found: Option<String> = None;
 
-    for (idx, line) in src.lines().enumerate() {
+    for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
-        let tokens = tokenize_go_mod_line(line).map_err(|e| format!("line {line_no}: {e}"))?;
-        if tokens.is_empty() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
             continue;
         }
-        if let Some(ref block_kind) = in_block {
-            if tokens.iter().any(|t| t == "(") {
-                return Err(format!("line {line_no}: unexpected '('"));
-            }
-            if let Some(close_pos) = tokens.iter().position(|t| t == ")") {
-                if close_pos + 1 != tokens.len() {
-                    return Err(format!("line {line_no}: unexpected token after ')'"));
-                }
-                let entry = &tokens[..close_pos];
-                if !entry.is_empty() && block_kind == "require" {
-                    if entry.len() != 2 {
-                        return Err(format!("line {line_no}: usage: module/path v1.2.3"));
-                    }
-                    requires.push((entry[0].clone(), entry[1].clone()));
-                }
-                in_block = None;
-                continue;
-            }
-            if block_kind == "require" {
-                if tokens.len() != 2 {
-                    return Err(format!("line {line_no}: usage: module/path v1.2.3"));
-                }
-                requires.push((tokens[0].clone(), tokens[1].clone()));
-            }
+        if array_depth > 0 {
+            update_toml_array_depth(line, &mut array_depth);
             continue;
         }
-        let directive = tokens[0].as_str();
-        if directive == ")" {
-            return Err(format!("line {line_no}: unexpected ')'"));
-        }
-        if let Some(open_pos) = tokens.iter().position(|t| t == "(") {
-            if open_pos == 0 || (directive == "require" && open_pos != 1) {
-                return Err(format!("line {line_no}: unexpected '('"));
-            }
-            let after_open = &tokens[open_pos + 1..];
-            if after_open.iter().any(|t| t == "(") {
-                return Err(format!("line {line_no}: unexpected '('"));
-            }
-            if let Some(close_rel) = after_open.iter().position(|t| t == ")") {
-                if close_rel + 1 != after_open.len() {
-                    return Err(format!("line {line_no}: unexpected token after ')'"));
-                }
-                let inner = &after_open[..close_rel];
-                if directive == "require" && !inner.is_empty() {
-                    if inner.len() != 2 {
-                        return Err(format!("line {line_no}: usage: require module/path v1.2.3"));
-                    }
-                    requires.push((inner[0].clone(), inner[1].clone()));
-                }
-                continue;
-            }
-            if !after_open.is_empty() && directive == "require" {
-                if after_open.len() != 2 {
-                    return Err(format!("line {line_no}: usage: require module/path v1.2.3"));
-                }
-                requires.push((after_open[0].clone(), after_open[1].clone()));
-            }
-            in_block = Some(directive.to_string());
+        if line.starts_with('[') {
+            let Some(header) = line
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+            else {
+                return Err(format!("line {line_no}: malformed table header"));
+            };
+            // Normalize `[ workspace . package ]` spacing.
+            let normalized: String = header.chars().filter(|c| !c.is_whitespace()).collect();
+            in_workspace_package = normalized == "workspace.package";
             continue;
         }
-        if directive == "require" {
-            if tokens.len() != 3 {
-                return Err(format!("line {line_no}: usage: require module/path v1.2.3"));
-            }
-            requires.push((tokens[1].clone(), tokens[2].clone()));
+        let Some((key, value)) = line.split_once('=') else {
+            update_toml_array_depth(line, &mut array_depth);
+            continue;
+        };
+        let value = value.trim();
+        update_toml_array_depth(value, &mut array_depth);
+        if !in_workspace_package || key.trim() != "version" {
+            continue;
         }
+        if found.is_some() {
+            return Err(format!(
+                "line {line_no}: duplicate version in [workspace.package]"
+            ));
+        }
+        let parsed = parse_toml_string(value)
+            .map_err(|e| format!("line {line_no}: invalid [workspace.package].version: {e}"))?;
+        found = Some(parsed);
     }
-    if in_block.is_some() {
-        return Err("unclosed '(' block".to_string());
-    }
-    Ok(requires)
+
+    found.ok_or_else(|| "missing [workspace.package].version".to_string())
 }
 
-fn tokenize_go_mod_line(line: &str) -> Result<Vec<String>, String> {
-    let mut tokens = Vec::new();
-    let mut chars = line.char_indices().peekable();
-    while let Some(&(i, ch)) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        if ch == '/' && line[i..].starts_with("//") {
-            break;
-        }
-        if ch == '(' || ch == ')' {
-            tokens.push(ch.to_string());
-            chars.next();
-            continue;
-        }
-        if ch == '"' {
-            chars.next();
-            let mut s = String::new();
-            let mut closed = false;
-            while let Some((_, c)) = chars.next() {
-                if c == '\\' {
-                    let Some((_, escaped)) = chars.next() else {
-                        return Err("unterminated string".to_string());
-                    };
-                    s.push(escaped);
-                } else if c == '"' {
-                    closed = true;
-                    break;
-                } else {
-                    s.push(c);
-                }
+fn update_toml_array_depth(line: &str, depth: &mut usize) {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
             }
-            if !closed {
-                return Err("unterminated string".to_string());
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
             }
-            tokens.push(s);
-            continue;
-        }
-        if ch == '`' {
-            chars.next();
-            let start = i + ch.len_utf8();
-            let mut end = None;
-            for (idx, c) in chars.by_ref() {
-                if c == '`' {
-                    end = Some(idx);
-                    break;
-                }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '[' => *depth = depth.saturating_add(1),
+                ']' => *depth = depth.saturating_sub(1),
+                _ => {}
             }
-            let Some(end) = end else {
-                return Err("unterminated raw string".to_string());
-            };
-            tokens.push(line[start..end].to_string());
-            continue;
         }
-        let start = i;
-        let mut end = line.len();
-        while let Some(&(idx, c)) = chars.peek() {
-            if c.is_whitespace()
-                || c == '('
-                || c == ')'
-                || (c == '/' && line[idx..].starts_with("//"))
-            {
-                end = idx;
-                break;
-            }
-            chars.next();
-        }
-        tokens.push(line[start..end].to_string());
     }
-    Ok(tokens)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn parse_toml_string(value: &str) -> Result<String, &'static str> {
+    if let Some(rest) = value.strip_prefix('\'') {
+        let Some(inner) = rest.strip_suffix('\'') else {
+            return Err("unterminated literal string");
+        };
+        if inner.contains('\'') {
+            return Err("unexpected single quote");
+        }
+        return Ok(inner.to_string());
+    }
+    if let Some(rest) = value.strip_prefix('"') {
+        let Some(inner) = rest.strip_suffix('"') else {
+            return Err("unterminated basic string");
+        };
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    _ => return Err("unsupported escape sequence"),
+                }
+            } else if c == '"' {
+                return Err("unexpected quote inside string");
+            } else {
+                out.push(c);
+            }
+        }
+        return Ok(out);
+    }
+    Err("expected quoted string")
 }

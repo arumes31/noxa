@@ -19,14 +19,13 @@ jobs:
   build-metadata:
     name: Shared build version
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.NOXA_VERSION }}
       commit: ${{ steps.version.outputs.NOXA_COMMIT }}
       build-date: ${{ steps.version.outputs.NOXA_BUILD_DATE }}
       dirty: ${{ steps.version.outputs.NOXA_DIRTY }}
       prerelease: ${{ steps.version.outputs.NOXA_PRERELEASE }}
-      ldflags: ${{ steps.version.outputs.NOXA_LDFLAGS }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,9 +33,18 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+      - name: Build version CLI
+        shell: bash
+        working-directory: rust
+        run: |
+          CARGO_TARGET_DIR="$RUNNER_TEMP/version-target" cargo build --release --locked -p noxa-cmd-version
+          echo "NOXA_VERSION_BIN=$RUNNER_TEMP/version-target/release/noxa-cmd-version" >> "$GITHUB_ENV"
       - name: Select one version for every artifact
         id: version
         shell: bash
@@ -44,7 +52,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == push && ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ) ]]; then
             bash scripts/prepare-release.sh
           fi
-          go run ./cmd/version -check -format github >> "$GITHUB_OUTPUT"
+          "$NOXA_VERSION_BIN" -check -format github >> "$GITHUB_OUTPUT"
 
   proto-contract:
     name: Proto contract
@@ -59,9 +67,12 @@ jobs:
           filter: blob:none
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
 
       # Pinned official Buf action, used only to install the exact CLI. The
       # individual checks below remain visible in the CI log.
@@ -77,19 +88,9 @@ jobs:
       - name: lint protobuf contracts
         run: buf lint
 
-      - name: regenerate committed Go protobuf stubs
-        run: |
-          buf generate
-          if [[ -n "$(git status --porcelain --untracked-files=all -- v1)" ]]; then
-            echo "generated protobuf stubs under v1 are not clean"
-            git status --porcelain --untracked-files=all -- v1
-            exit 1
-          fi
-
-      - name: test generated protobuf contracts
-        run: >-
-          go test ./internal/grpcserver -run
-          '^(TestGeneratedServiceContracts|TestGeneratedAuthenticationCompatibilityContracts|TestUserBannedEventChannelFieldContract|TestChannelDeletedEventIncludesDeleteReason)$'
+      - name: test Rust protobuf contracts
+        working-directory: rust
+        run: cargo test --locked -p noxa-grpcserver -p noxa-integrationevents
 
       - name: check protobuf breaking changes
         if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'buf skip breaking')
@@ -137,7 +138,7 @@ jobs:
 
   frontend-checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: client/frontend
@@ -152,9 +153,6 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: client/frontend/package-lock.json
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
       - run: npm ci
       - run: npm run lint
       - run: bash "$GITHUB_WORKSPACE/scripts/ci-apt-setup.sh"
@@ -171,23 +169,39 @@ jobs:
       - run: npm run test:unit
       - name: Check offline speech publication approvals
         run: python ../../tools/test_supertonic_publish.py
-      - name: Verify TURN renewal and media continuity over UDP and TCP
-        working-directory: .
-        env:
-          NOXA_TURN_BROWSER: "1"
-        run: go test -count=1 -timeout=2m -run '^TestBrowserRelayContinuity$' -v ./internal/turn
       - name: Validate deterministic video workload and measurement counters
         working-directory: .
         run: node --test internal/webrtc/testdata/browser_desktop_workload.test.mjs internal/webrtc/testdata/browser_fanout_metrics.test.mjs internal/webrtc/testdata/browser_source_timing.test.mjs
-      - name: Verify single-quality streams and codec switching through the SFU
-        working-directory: .
-        run: go test -tags integration -count=1 -timeout=4m -run '^TestBrowserSingleCodecSwitch$' -v ./internal/webrtc
-      - name: Verify end-to-end encrypted channel media through the SFU
-        working-directory: .
-        run: go test -tags integration -count=1 -timeout=12m -run '^TestBrowser(E2EE(H264)?ChannelMediaThroughSFU|FirstVideoOfferCollisionPreservesExtensions)$' -v ./internal/webrtc
+
+  turn-fixture:
+    name: Build TURN browser test fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+      - name: Build TURN browser fixture binary
+        working-directory: rust
+        run: |
+          CARGO_TARGET_DIR="$RUNNER_TEMP/turn-fixture-target" cargo build --locked -p noxa-turn --example browser_fixture
+          cp "$RUNNER_TEMP/turn-fixture-target/debug/examples/browser_fixture" "$RUNNER_TEMP/browser_fixture"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: turn-browser-fixture
+          path: ${{ runner.temp }}/browser_fixture
+          if-no-files-found: error
+          retention-days: 1
 
   frontend-e2e-shard:
     name: Browser tests (${{ matrix.shard }}/4)
+    needs: [turn-fixture]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -201,14 +215,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Download TURN browser test fixture
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: turn-browser-fixture
+          path: ${{ runner.temp }}/turn-fixture
+      - name: Export TURN browser test fixture path
+        run: |
+          chmod +x "$RUNNER_TEMP/turn-fixture/browser_fixture"
+          echo "NOXA_TURN_FIXTURE_BIN=$RUNNER_TEMP/turn-fixture/browser_fixture" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: client/frontend/package-lock.json
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
       - run: npm ci
       - run: bash "$GITHUB_WORKSPACE/scripts/ci-apt-setup.sh"
       - name: Cache Playwright Chromium
@@ -245,30 +265,6 @@ jobs:
           SHARDS_RESULT: ${{ needs.frontend-e2e-shard.result }}
         run: test "$CHECKS_RESULT" = success && test "$SHARDS_RESULT" = success
 
-  webview2:
-    name: Standalone WebView2 fork
-    runs-on: windows-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: client/third_party/go-webview2
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: client/third_party/go-webview2/go.mod
-          cache-dependency-path: client/third_party/go-webview2/go.sum
-      - name: Verify module checksums
-        run: go mod verify
-      - name: Check module consistency
-        run: go mod tidy -diff
-      - name: Test standalone module
-        run: go test -mod=readonly -v -timeout=2m ./...
-      - name: Build standalone module
-        run: go build -mod=readonly ./...
-
   libopus:
     name: libopus DLL (reproducible)
     runs-on: ubuntu-latest
@@ -289,58 +285,6 @@ jobs:
           path: client/internal/nativecapture/libopus/opus.dll
           if-no-files-found: error
           retention-days: 7
-
-  client-windows:
-    name: Client Windows validation
-    needs: libopus
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: bundle libopus (native share audio)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: libopus
-          path: client/internal/nativecapture/libopus
-
-      - name: verify bundled libopus
-        shell: bash
-        working-directory: client/internal/nativecapture/libopus
-        run: sha256sum -c opus.dll.sha256
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: client/go.mod
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: client/frontend/package-lock.json
-
-      - name: build frontend assets
-        working-directory: client/frontend
-        run: |
-          npm ci
-          npm run build
-
-      # nativecapture reads memory owned by COM, WASAPI and GDI through uintptr
-      # values, which vet's unsafeptr check cannot tell from misuse.
-      - name: vet client
-        shell: bash
-        working-directory: client
-        run: |
-          go list ./... | grep -v '/internal/nativecapture$' | xargs go vet -tags=integration
-          go vet -tags=integration -unsafeptr=false ./internal/nativecapture
-
-      - name: test client
-        working-directory: client
-        env:
-          NOXA_REQUIRE_OPUS: "1"
-        run: go test -tags=integration -count=1 ./...
 
   test:
     runs-on: ubuntu-latest
@@ -366,136 +310,48 @@ jobs:
           filter: blob:none
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: client/frontend/package-lock.json
-
-      - name: Cache apt packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/apt/archives
-          key: ${{ runner.os }}-apt-test-${{ hashFiles('scripts/ci-apt-setup.sh') }}
-          restore-keys: |
-            ${{ runner.os }}-apt-test-
-
-      - name: install linux client dependencies
+      - name: Install PostgreSQL client utilities
         run: |
           bash "$GITHUB_WORKSPACE/scripts/ci-apt-setup.sh"
-          if [ -d "$HOME/.cache/apt/archives" ]; then
-            sudo cp -n "$HOME"/.cache/apt/archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-          fi
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxtst-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev postgresql-client xvfb
-          mkdir -p "$HOME/.cache/apt/archives"
-          cp -n /var/cache/apt/archives/*.deb "$HOME/.cache/apt/archives/" 2>/dev/null || true
+          sudo apt-get install -y postgresql-client
 
-      - name: build frontend assets
-        working-directory: client/frontend
-        run: |
-          npm ci
-          npm run build
+      - name: Verify version metadata
+        working-directory: rust
+        run: cargo run --locked -p noxa-cmd-version -- -check
 
-      - name: verify version metadata
-        run: go run ./cmd/version -check
+      - name: Build migrate binary
+        working-directory: rust
+        run: cargo build --locked -p noxa-cmd-migrate --bin noxa-migrate
 
-      - name: verify module checksums
-        run: |
-          go mod verify
-          # Treat the locally replaced noxa module as workspace source.
-          # Otherwise Go tries to verify a nonexistent published noxa module zip.
-          export GOWORK="$RUNNER_TEMP/verify.work"
-          go work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/client"
-          (cd client && go mod verify)
-
-      - name: gofmt check
-        run: |
-          fmt=$(gofmt -l .)
-          if [ -n "$fmt" ]; then
-            echo "gofmt issues in:"; echo "$fmt"; exit 1
-          fi
-
-      - name: vet
-        run: |
-          go vet -tags integration ./...
-          (cd client && go vet ./...)
-
-      - name: build
-        run: |
-          go build ./...
-          (cd client && go build ./...)
-
-      - name: benchmark smoke
-        run: go test -count=1 -run '^$' -bench=. -benchtime=1x ./internal/netproto ./internal/chatcrypto ./internal/authorization ./internal/filetransfer
-
-      - name: test and enforce coverage
-        run: |
-          root_coverage="$RUNNER_TEMP/root-unit.out"
-          go test -race -count=1 -covermode=atomic -coverprofile="$root_coverage" ./internal/...
-          go test -race -count=1 ./cmd/... ./v1
-          root_pct="$(go tool cover -func="$root_coverage" | awk '/^total:/ {gsub("%", "", $3); print $3}')"
-          awk -v got="$root_pct" 'BEGIN {
-            minimum = 70
-            if (got + 0 < minimum) {
-              printf "root internal coverage %.1f%% is below %.1f%%\n", got, minimum
-              exit 1
-            }
-          }'
-
-          client_coverage="$RUNNER_TEMP/client-unit.out"
-          (cd client && xvfb-run -a go test -race -count=1 -covermode=atomic -coverprofile="$client_coverage" ./...)
-          client_pct="$(cd client && go tool cover -func="$client_coverage" | awk '/^total:/ {gsub("%", "", $3); print $3}')"
-          awk -v got="$client_pct" 'BEGIN {
-            minimum = 50
-            if (got + 0 < minimum) {
-              printf "client coverage %.1f%% is below %.1f%%\n", got, minimum
-              exit 1
-            }
-          }'
-
-          printf "root internal coverage: %s%%\nclient coverage: %s%%\n" "$root_pct" "$client_pct"
-        env:
-          NOXA_TEST_DATABASE_URL: postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable
-
-      - name: signed Olm directory PostgreSQL authority integration
-        run: go test -tags integration -count=1 ./internal/server -run '^TestIntegrationOlm(Directory|Admission)'
-        env:
-          NOXA_TEST_DATABASE_URL: postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable
-
-      # Tests behind the integration build tag in the database-backed packages.
-      # internal/recorder's tagged tests need ffmpeg and are not run here.
-      - name: database integration tests
+      - name: Rust PostgreSQL integration tests
+        working-directory: rust
         env:
           PGHOST: localhost
           PGUSER: noxa
           PGPASSWORD: noxa
+          NOXA_DEV_MODE: "true"
           NOXA_TEST_DATABASE_URL: postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable
         run: |
-          # cmd/adduser claims its database as a fresh install, and the steps
-          # above have already migrated the shared one.
-          createdb noxa_adduser
-          NOXA_TEST_DATABASE_URL="postgres://noxa:noxa@localhost:5432/noxa_adduser?sslmode=disable" go test -tags integration -count=1 ./cmd/adduser
-          # cmd/role-setup allows five seconds to drop its scratch database, so
-          # it runs alone, before the other suites load the server.
-          go test -tags integration -count=1 ./cmd/role-setup
-          go test -tags integration -count=1 -timeout 30m ./internal/store ./internal/grpcserver ./internal/channels ./internal/auth ./cmd/e2e
+          set -euo pipefail
+          # Operator CLI and store suites create and drop isolated scratch databases.
+          cargo test --locked -p noxa-cmd-adduser --test postgres_integration
+          cargo test --locked -p noxa-cmd-role-setup --test postgres_integration
+          cargo test --locked -p noxa-cmd-migrate --test postgres_integration
+          cargo test --locked -p noxa-store --test postgres_integration
+          # Migrate the shared test database before running service suites.
+          NOXA_DATABASE_URL="$NOXA_TEST_DATABASE_URL" ./target/debug/noxa-migrate -timeout 2m
+          cargo test --locked -p noxa-auth -p noxa-channels -p noxa-filetransfer -p noxa-server
 
       - name: verify container entrypoint scripts
         run: sh scripts/test-container-entrypoints.sh
-
-      - name: upload coverage profiles
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: go-coverage
-          path: |
-            ${{ runner.temp }}/root-unit.out
-            ${{ runner.temp }}/client-unit.out
 
       - name: verify encrypted backup image and restore
         shell: bash
@@ -526,7 +382,7 @@ jobs:
           cleanup
           createdb "$source_db"
           NOXA_DATABASE_URL="postgres://noxa:noxa@localhost:5432/$source_db?sslmode=disable" \
-            go run ./cmd/migrate -timeout 2m
+            ./rust/target/debug/noxa-migrate -timeout 2m
           # Exercise relational user/channel/role data, not only an
           # empty migration ledger. These identities are disposable fixtures.
           psql --dbname="$source_db" --set=ON_ERROR_STOP=1 <<'SQL'
@@ -560,7 +416,7 @@ jobs:
           docker exec -i -e PGPASSWORD "$POSTGRES_SERVICE_ID" pg_restore --host=127.0.0.1 --username="$PGUSER" \
             --exit-on-error --no-owner --dbname="$restore_db" < "$backup"
           NOXA_DATABASE_URL="postgres://noxa:noxa@localhost:5432/$restore_db?sslmode=disable" \
-            go run ./cmd/migrate -timeout 2m
+            ./rust/target/debug/noxa-migrate -timeout 2m
           source_ledger="$(psql --dbname="$source_db" --tuples-only --no-align \
             --command="SELECT filename || ':' || checksum FROM public.schema_migrations ORDER BY filename")"
           restore_ledger="$(psql --dbname="$restore_db" --tuples-only --no-align \
@@ -569,6 +425,12 @@ jobs:
           test "$source_ledger" = "$restore_ledger"
           restore_fixture="$(psql --dbname="$restore_db" --tuples-only --no-align --command="$fixture_query")"
           test "$source_fixture" = "$restore_fixture"
+
+  rust-gate:
+    name: Rust workspace & desktop client
+    uses: ./.github/workflows/rust.yml
+    permissions:
+      contents: read
 
   security-gate:
     name: Security analysis
@@ -642,7 +504,7 @@ jobs:
   # It waits for the published release, so no image is published for a
   # version that gets no release.
   docker-publish:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, client-windows, webview2, security-gate, release-lint, release-publish]
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, rust-gate, security-gate, release-publish]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -717,12 +579,11 @@ jobs:
           test "$(docker run --rm --network none --platform linux/amd64 --entrypoint /out/noxa "$image" --version)" = "$NOXA_VERSION"
           test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$NOXA_VERSION"
 
-  release-lint:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    uses: ./.github/workflows/golangci-lint.yml
-
   release-build:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, client-windows, webview2, security-gate, release-lint]
+    # The standalone libopus job keeps verifying reproducible opus.dll.sha256
+    # builds; bundling opus.dll resumes when native screen-share audio encode
+    # is wired into noxa-client.
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, rust-gate, security-gate]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
     timeout-minutes: 45
@@ -731,7 +592,9 @@ jobs:
       prerelease: ${{ needs.build-metadata.outputs.prerelease }}
     env:
       NOXA_VERSION: ${{ needs.build-metadata.outputs.version }}
-      NOXA_LDFLAGS: ${{ needs.build-metadata.outputs.ldflags }}
+      NOXA_COMMIT: ${{ needs.build-metadata.outputs.commit }}
+      NOXA_BUILD_DATE: ${{ needs.build-metadata.outputs.build-date }}
+      NOXA_DIRTY: ${{ needs.build-metadata.outputs.dirty }}
       NOXA_UPDATE_PUBLIC_KEYS: ${{ vars.NOXA_UPDATE_PUBLIC_KEYS || vars.VOICX_UPDATE_PUBLIC_KEYS }}
       NOXA_UPDATE_REPO: ${{ github.repository }}
     permissions:
@@ -745,24 +608,13 @@ jobs:
           filter: blob:none
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-
-      - name: bundle libopus (native share audio)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: libopus
-          path: client/internal/nativecapture/libopus
-
-      - name: verify bundled libopus
-        shell: bash
-        working-directory: client/internal/nativecapture/libopus
-        run: sha256sum -c opus.dll.sha256
+      - name: Install the pinned Rust toolchain
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal
+          "RUSTUP_TOOLCHAIN=$channel" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: validate update public-key configuration
         shell: bash
@@ -772,27 +624,18 @@ jobs:
             exit 1
           }
 
-      - name: install wails CLI
-        shell: bash
-        working-directory: client
-        run: |
-          wails_version="$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2)"
-          go install "github.com/wailsapp/wails/v2/cmd/wails@$wails_version"
-
       - name: build client (windows/amd64)
-        shell: bash
-        working-directory: client
-        run: |
-          # Package resources use the same numeric patch as the signed release.
-          node --input-type=module -e 'import fs from "node:fs"; const path = "wails.json"; const config = JSON.parse(fs.readFileSync(path, "utf8")); config.info.productVersion = process.env.NOXA_VERSION.split(/[+-]/)[0]; fs.writeFileSync(path, JSON.stringify(config, null, 2) + "\n");'
-          wails build -trimpath -ldflags "-s -w $NOXA_LDFLAGS \
-            -X=noxa/internal/version.UpdateRepo=$NOXA_UPDATE_REPO \
-            -X=noxa/internal/version.UpdatePublicKeys=$NOXA_UPDATE_PUBLIC_KEYS"
+        shell: pwsh
+        working-directory: rust
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo build --release --locked -p noxa-cmd-client --bin noxa-client
 
-      - name: stage release binaries
+      - name: stage and verify release binary
         shell: bash
         run: |
-          cp client/build/bin/noxa.exe noxa-client-windows-amd64.exe
+          cp rust/target/release/noxa-client.exe noxa-client-windows-amd64.exe
+          test "$(./noxa-client-windows-amd64.exe --version | tr -d '\r')" = "$NOXA_VERSION"
 
       - name: attest release binary build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -810,7 +653,7 @@ jobs:
           retention-days: 1
 
   release-build-server:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, client-windows, webview2, security-gate, release-lint]
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, rust-gate, security-gate]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     timeout-minutes: 45

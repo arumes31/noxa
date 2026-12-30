@@ -156,6 +156,25 @@ pub async fn listen(
     manager: Arc<Manager>,
     counter: Option<Arc<Counter>>,
 ) -> Result<TurnServerHandle, Error> {
+    let public_ip: IpAddr = cfg
+        .public_ip
+        .parse()
+        .map_err(|e| Error::invalid(format!("invalid public_ip: {e}")))?;
+    let allowed_peer = destination_policy(&cfg.allowed_peers, cfg.allow_public_peers, &[public_ip]);
+    listen_with_destination_policy(cfg, manager, counter, allowed_peer).await
+}
+
+/// Starts a managed TURN server using an explicit peer [`DestinationCheck`].
+///
+/// Production callers should use [`listen`], which enforces the SSRF-hardened
+/// [`destination_policy`]. Local test fixtures may supply a narrower policy
+/// (such as allowing only the local host IP) to relay loopback/host peers.
+pub async fn listen_with_destination_policy(
+    cfg: TurnConfig,
+    manager: Arc<Manager>,
+    counter: Option<Arc<Counter>>,
+    allowed_peer: DestinationCheck,
+) -> Result<TurnServerHandle, Error> {
     let listen_addr = parse_listen_addr(&cfg.listen_addr)?;
     let public_ip: IpAddr = cfg
         .public_ip
@@ -176,7 +195,7 @@ pub async fn listen(
             min_port: cfg.relay_min_port,
             max_port: cfg.relay_max_port,
         },
-        allowed_peer: destination_policy(&cfg.allowed_peers, cfg.allow_public_peers, &[public_ip]),
+        allowed_peer,
     });
     generator.validate()?;
 

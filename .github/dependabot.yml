@@ -8,34 +8,28 @@ updates:
       codeql:
         patterns:
           - "github/codeql-action/*"
-      # Remaining action bumps share one PR (see the note on the gomod entry).
+      # Remaining action bumps share one PR (see the note on the cargo entry).
       github-actions-minor-patch:
         update-types: ["minor", "patch"]
 
-  - package-ecosystem: "gomod"
-    directory: "/"
+  - package-ecosystem: "cargo"
+    directory: "/rust"
     schedule:
       interval: "weekly"
-    ignore:
-      # Upstream confirms 1.84.0 is patched, but GO-2026-6443 still flags it.
-      # Retain patched 1.83.2 until the database or a later stable release fixes
-      # the mismatch; never suppress the CI vulnerability check.
-      - dependency-name: "google.golang.org/grpc"
-        versions: ["1.84.0"]
     # One PR per ecosystem/directory for minor+patch bumps: every merge used to
     # rebase ~10 open Dependabot PRs and re-run the full CI fan-out on each.
     groups:
-      gomod-minor-patch:
+      cargo-rust-minor-patch:
         update-types: ["minor", "patch"]
 
-  - package-ecosystem: "gomod"
-    directory: "/client"
+  - package-ecosystem: "cargo"
+    directory: "/internal/e2ee/ratchet/rust"
     schedule:
       interval: "weekly"
     # One PR per ecosystem/directory for minor+patch bumps: every merge used to
     # rebase ~10 open Dependabot PRs and re-run the full CI fan-out on each.
     groups:
-      gomod-client-minor-patch:
+      cargo-ratchet-minor-patch:
         update-types: ["minor", "patch"]
 
   - package-ecosystem: "npm"
@@ -46,16 +40,6 @@ updates:
     # rebase ~10 open Dependabot PRs and re-run the full CI fan-out on each.
     groups:
       npm-client-frontend-minor-patch:
-        update-types: ["minor", "patch"]
-
-  - package-ecosystem: "gomod"
-    directory: "/client/third_party/go-webview2"
-    schedule:
-      interval: "weekly"
-    # One PR per ecosystem/directory for minor+patch bumps: every merge used to
-    # rebase ~10 open Dependabot PRs and re-run the full CI fan-out on each.
-    groups:
-      gomod-client-third_party-go-webview2-minor-patch:
         update-types: ["minor", "patch"]
 
   - package-ecosystem: "npm"

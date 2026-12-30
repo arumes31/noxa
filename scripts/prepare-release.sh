@@ -12,13 +12,36 @@ if [[ -n "$(git status --porcelain=v1 --untracked-files=all)" ]]; then
   exit 1
 fi
 
+tmp_target=""
+cleanup() {
+  if [[ -n "$tmp_target" ]]; then
+    rm -rf "$tmp_target"
+  fi
+}
+trap cleanup EXIT
+
+version_bin="${NOXA_VERSION_BIN:-}"
+if [[ -z "$version_bin" ]]; then
+  tmp_target="$(mktemp -d)"
+  (
+    cd rust
+    CARGO_TARGET_DIR="$tmp_target" cargo build --release --locked -p noxa-cmd-version >&2
+  )
+  version_bin="$tmp_target/release/noxa-cmd-version"
+fi
+
+if [[ ! -x "$version_bin" ]]; then
+  echo "Version binary is not executable: $version_bin" >&2
+  exit 1
+fi
+
 if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-  current="$(go run ./cmd/version -check)"
+  current="$("$version_bin" -check)"
   if [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     # A rerun of a published commit keeps the same stable release identity.
     tag="v$current"
   else
-    tag="v$(go run ./cmd/version -check -format next-release)"
+    tag="v$("$version_bin" -check -format next-release)"
     if git show-ref --verify --quiet "refs/tags/$tag"; then
       test "$(git rev-parse "$tag^{commit}")" = "$(git rev-parse HEAD)"
     else
@@ -33,7 +56,7 @@ else
   exit 1
 fi
 
-metadata="$(go run ./cmd/version -check -format github)"
+metadata="$("$version_bin" -check -format github)"
 grep -Fxq "NOXA_VERSION=${tag#v}" <<< "$metadata"
 grep -Fxq "NOXA_DIRTY=false" <<< "$metadata"
 if [[ "$GITHUB_REF" == refs/heads/main ]]; then

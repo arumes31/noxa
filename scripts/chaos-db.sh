@@ -26,14 +26,14 @@ for var in E2E_ALICE_UID E2E_ALICE_PASS E2E_BOB_UID E2E_BOB_PASS E2E_ADMIN_UID E
 done
 if [ ${#missing[@]} -ne 0 ]; then
 	echo "chaos-db: missing required environment: ${missing[*]}" >&2
-	echo "chaos-db: create the accounts with 'go run ./cmd/adduser' and export the printed unique IDs" >&2
+	echo "chaos-db: create the accounts with 'cargo run --manifest-path rust/Cargo.toml --locked -p noxa-cmd-adduser --bin noxa-adduser' and export the printed unique IDs" >&2
 	exit 2
 fi
 
-# Passwords stay in the environment (E2E_*_PASS, read by cmd/e2e) so they
+# Passwords stay in the environment (E2E_*_PASS, read by noxa-e2e) so they
 # never appear in the process argument vector visible to other local users.
 export E2E_ALICE_PASS E2E_BOB_PASS E2E_ADMIN_PASS
-exec go run ./cmd/e2e -tls-insecure -chaos \
+exec cargo run --manifest-path rust/Cargo.toml --locked -p noxa-cmd-e2e --bin noxa-e2e -- -tls-insecure -chaos \
 	-alice-uid "$E2E_ALICE_UID" \
 	-bob-uid "$E2E_BOB_UID" \
 	-admin-uid "$E2E_ADMIN_UID" \

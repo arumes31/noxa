@@ -13,12 +13,21 @@ const root = fileURLToPath(new URL("../../", import.meta.url));
 const storageKey = Buffer.alloc(32, 42).toString("base64"); // synthetic test material
 const binding = (from, to, id) => ({ server: "test-server-certificate", conversation: "alice:bob", sender: from, sender_device: `${from}-device`, recipient: to, recipient_device: `${to}-device`, message_id: id, purpose: "message" });
 
-test("packaged Chromium worker and native Go exchange authenticated ratchet messages", { timeout: 120000 }, async () => {
+test("packaged Chromium worker and native Rust exchange authenticated ratchet messages", { timeout: 120000 }, async () => {
     const temp = await mkdtemp(path.join(os.tmpdir(), "noxa-ratchet-test-"));
     let child, browser, server;
     try {
-        const binary = path.join(temp, process.platform === "win32" ? "host.exe" : "host");
-        execFileSync(process.env.GO_EXE || "go", ["build", "-o", binary, "./internal/e2ee/ratchet/testdata/host"], { cwd: root, stdio: "pipe" });
+        let binary = process.env.NOXA_RATCHET_HOST_BIN;
+        if (!binary) {
+            const rustDir = path.join(root, "rust");
+            const targetDir = process.env.CARGO_TARGET_DIR
+                ? path.resolve(rustDir, process.env.CARGO_TARGET_DIR)
+                : path.join(rustDir, "target");
+            execFileSync(process.env.CARGO || "cargo", [
+                "build", "--locked", "-p", "noxa-e2ee-ratchet", "--example", "interop_host",
+            ], { cwd: rustDir, stdio: "pipe" });
+            binary = path.join(targetDir, "debug", "examples", process.platform === "win32" ? "interop_host.exe" : "interop_host");
+        }
         child = spawn(binary, [], { stdio: ["pipe", "pipe", "pipe"] });
         const waiting = [];
         const lines = readline.createInterface({ input: child.stdout });
@@ -61,10 +70,10 @@ test("packaged Chromium worker and native Go exchange authenticated ratchet mess
         const alice = ok(await native({ op: "new_account", count: 1 }));
         const bob = ok(await web({ op: "new_account", count: 1 }));
         const firstBinding = binding("alice", "bob", "initial");
-        let a = ok(await native({ op: "outbound", account: alice.account, peer_identity: bob.bundle.identity, one_time_key: bob.bundle.one_time_keys[0].key, binding: firstBinding, plaintext: "Go to Chromium" }));
+        let a = ok(await native({ op: "outbound", account: alice.account, peer_identity: bob.bundle.identity, one_time_key: bob.bundle.one_time_keys[0].key, binding: firstBinding, plaintext: "Rust to Chromium" }));
         const first = a.envelope;
         let b = ok(await web({ op: "inbound", account: bob.account, peer_identity: alice.bundle.identity, binding: firstBinding, envelope: first }));
-        assert.equal(b.plaintext, "Go to Chromium"); assert.equal(a.session_id, b.session_id);
+        assert.equal(b.plaintext, "Rust to Chromium"); assert.equal(a.session_id, b.session_id);
         assert.ok((await web({ op: "inbound", account: b.account, peer_identity: alice.bundle.identity, binding: firstBinding, envelope: first })).error, "prekey is consumed");
         assert.ok((await web({ op: "inbound", account: bob.account, peer_identity: bob.bundle.identity, binding: firstBinding, envelope: first })).error, "sender identity substitution is rejected");
         // Change every outer routing field and the expected binding together:

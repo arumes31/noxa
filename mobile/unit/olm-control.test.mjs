@@ -109,9 +109,9 @@ test("review b8 P3-2: a control is parsed once from its raw bytes; handlers and 
     assert.ok(!src.includes("parseControlBody("), "the consumer never re-parses a received control");
 });
 
-test("the frame rate-limit text matches netproto.RequestRateLimitMessage", async () => {
+test("the frame rate-limit text matches noxa-netproto REQUEST_RATE_LIMIT_MESSAGE", async () => {
     const { readFile } = await import("node:fs/promises");
     const { REQUEST_RATE_LIMIT } = await import("../src/core/ratchet-consumer.js");
-    const go = await readFile(new URL("../../internal/netproto/olm_directory.go", import.meta.url), "utf8");
-    assert.ok(go.includes(`RequestRateLimitMessage = ${JSON.stringify(REQUEST_RATE_LIMIT)}`));
+    const rs = await readFile(new URL("../../rust/crates/noxa-netproto/src/olm.rs", import.meta.url), "utf8");
+    assert.ok(rs.includes(`pub const REQUEST_RATE_LIMIT_MESSAGE: &str = ${JSON.stringify(REQUEST_RATE_LIMIT)};`));
 });

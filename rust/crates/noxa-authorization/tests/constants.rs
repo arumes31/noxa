@@ -1,10 +1,5 @@
-//! The constants of this crate are those of `internal/authorization/`.
-//!
-//! `rust/authorization-rs/proof/constants.txt` is printed by a Go
-//! program from the Go package, and `rust/tools/parity.sh` checks that it
-//! still is what that program prints. Here the same text is built from this
-//! crate and compared whole: a constant that Go does not have, one that is
-//! missing here and one with another value all fail.
+//! The constants and JSON wire shapes of this crate match the recorded
+//! baseline in `tests/constants.txt`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -110,10 +105,7 @@ fn constants_are_those_of_the_go_package() {
     reasons.sort_unstable();
     lines.extend(reasons.iter().map(|reason| format!("reason\t{reason}")));
 
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../authorization-rs/proof/constants.txt"
-    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/constants.txt");
     let go = std::fs::read_to_string(path).unwrap();
     let mut go_const = Vec::new();
     let mut json_catalog = None;

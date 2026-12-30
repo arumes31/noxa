@@ -1,45 +1,44 @@
 # Makefile for noxa
 # Common developer tasks. Targets are phony unless they produce a file.
 
-GO          ?= go
+CARGO       ?= cargo
 DOCKER      ?= docker
 NOXA_IMAGE ?= noxa:dev
 NOXA_BACKUP_IMAGE ?= noxa-backup:dev
 export NOXA_IMAGE NOXA_BACKUP_IMAGE
 BINARY       = bin/noxa
-PKG          = ./cmd/server
 
 # One cross-platform calculator supplies an exact tag version or a deterministic
 # commit/dirty-tree development version without rewriting tracked files.
-VERSION_TOOL = $(GO) run ./cmd/version
+VERSION_TOOL = $(CARGO) run --manifest-path rust/Cargo.toml --locked -p noxa-cmd-version --
 NOXA_UPDATE_REPO ?= arumes31/noxa
 NOXA_UPDATE_PUBLIC_KEYS ?=
 
-UPDATE_LDFLAGS = \
-	-X noxa/internal/version.UpdateRepo=$(NOXA_UPDATE_REPO) \
-	-X noxa/internal/version.UpdatePublicKeys=$(NOXA_UPDATE_PUBLIC_KEYS)
-
-.PHONY: all build client-build run version version-check pre-push migrate proto tidy test cover fmt vet docker-build compose-up compose-down compose-logs chaos chaos-webrtc profile-db webrtc-load canary clean help
+.PHONY: all build client-build run version version-check pre-push migrate test fmt clippy docker-build compose-up compose-down compose-logs chaos chaos-webrtc profile-db webrtc-load clean help
 
 all: build
 
-## build: compile the server binary into ./bin
+## build: compile the Rust server binary into ./bin
 build:
 	@set -e; \
-	version_ldflags="$$($(VERSION_TOOL) -format ldflags)"; \
-	$(GO) build -trimpath -ldflags="-s -w $$version_ldflags $(UPDATE_LDFLAGS)" -o $(BINARY) $(PKG)
+	eval "$$($(VERSION_TOOL) -format github | sed 's/^/export /')"; \
+	export NOXA_UPDATE_REPO="$(NOXA_UPDATE_REPO)" NOXA_UPDATE_PUBLIC_KEYS="$(NOXA_UPDATE_PUBLIC_KEYS)" CARGO_PROFILE_RELEASE_STRIP=symbols; \
+	$(CARGO) build --manifest-path rust/Cargo.toml --release --locked -p noxa-cmd-server --bin noxa-server; \
+	mkdir -p bin; \
+	cp rust/target/release/noxa-server $(BINARY)
 
-## client-build: build the Wails client with embedded version metadata
+## client-build: build the Rust desktop client with embedded version metadata
 client-build:
 	@set -e; \
-	version_ldflags="$$($(VERSION_TOOL) -format ldflags)"; \
-	cd client && wails build -trimpath -ldflags="-s -w $$version_ldflags $(UPDATE_LDFLAGS)"
+	eval "$$($(VERSION_TOOL) -format github | sed 's/^/export /')"; \
+	export NOXA_UPDATE_REPO="$(NOXA_UPDATE_REPO)" NOXA_UPDATE_PUBLIC_KEYS="$(NOXA_UPDATE_PUBLIC_KEYS)" CARGO_PROFILE_RELEASE_STRIP=symbols; \
+	$(CARGO) build --manifest-path rust/Cargo.toml --release --locked -p noxa-cmd-client --bin noxa-client; \
+	mkdir -p bin; \
+	cp rust/target/release/noxa-client bin/noxa-client
 
-## run: run the server locally (go run)
+## run: run the server locally
 run:
-	@set -e; \
-	version_ldflags="$$($(VERSION_TOOL) -format ldflags)"; \
-	$(GO) run -trimpath -ldflags="-s -w $$version_ldflags $(UPDATE_LDFLAGS)" $(PKG)
+	$(CARGO) run --manifest-path rust/Cargo.toml --locked -p noxa-cmd-server --bin noxa-server
 
 ## version: print the exact version for the current source state
 version:
@@ -52,54 +51,31 @@ version-check:
 ## pre-push: run fast local checks before pushing to CI
 pre-push: version-check
 	@set -e; \
-	echo "Checking gofmt..."; \
-	fmt="$$($(GO)fmt -l . 2>/dev/null || gofmt -l .)"; \
-	if [ -n "$$fmt" ]; then \
-		echo "gofmt issues in:"; echo "$$fmt"; exit 1; \
-	fi; \
+	echo "Checking rustfmt..."; \
+	$(CARGO) fmt --manifest-path rust/Cargo.toml --all --check; \
+	echo "Running clippy..."; \
+	$(CARGO) clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings; \
 	echo "Running frontend lint..."; \
 	(cd client/frontend && node scripts/lint.mjs); \
-	echo "Running fast unit tests..."; \
-	$(GO) test -short -count=1 ./cmd/... ./internal/version; \
+	echo "Running Rust workspace tests..."; \
+	$(CARGO) test --manifest-path rust/Cargo.toml --workspace --locked; \
 	echo "Pre-push verification passed successfully!"
 
-## migrate: run database migrations (go run ./cmd/migrate)
+## migrate: run database migrations
 migrate:
-	$(GO) run ./cmd/migrate
+	$(CARGO) run --manifest-path rust/Cargo.toml --locked -p noxa-cmd-migrate --bin noxa-migrate
 
-## proto: regenerate the gRPC stubs in ./v1 from proto/ (needs buf, 232)
-proto:
-	buf generate
-
-## tidy: run go mod tidy
-tidy:
-	@set -e; \
-	$(GO) mod tidy; \
-	cd client && $(GO) mod tidy
-
-## test: run the full test suite
+## test: run the full Rust workspace test suite
 test:
-	@set -e; \
-	mkdir -p client/frontend/dist; \
-	touch client/frontend/dist/.test-placeholder; \
-	$(GO) test ./...; \
-	cd client && $(GO) test ./...
+	$(CARGO) test --manifest-path rust/Cargo.toml --workspace --locked
 
-## cover: run the full test suite with coverage report
-cover:
-	@set -e; \
-	mkdir -p client/frontend/dist; \
-	touch client/frontend/dist/.test-placeholder; \
-	$(GO) test -cover ./...; \
-	cd client && $(GO) test -cover ./...
-
-## fmt: format all Go sources
+## fmt: format all Rust sources
 fmt:
-	$(GO) fmt ./...
+	$(CARGO) fmt --manifest-path rust/Cargo.toml --all
 
-## vet: run go vet across the module
-vet:
-	$(GO) vet ./...
+## clippy: run clippy across the Rust workspace
+clippy:
+	$(CARGO) clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
 
 ## docker-build: build the $(NOXA_IMAGE) image from the Dockerfile
 docker-build:
@@ -138,16 +114,11 @@ profile-db:
 
 ## webrtc-load: simulate 100 authenticated Opus publishers against the SFU (916)
 webrtc-load:
-	$(GO) run ./cmd/loadtest -clients 100 -webrtc $(LOADTEST_ARGS)
-
-## canary: run encryption rotation and plaintext-leakage canaries (920)
-canary:
-	$(GO) test ./internal/server ./internal/e2ee -run 'Canary|Plaintext|Ratchet|X3DH|SkippedKey|SignedPreKey' -count=1
+	$(CARGO) run --manifest-path rust/Cargo.toml --locked -p noxa-cmd-loadtest --bin noxa-loadtest -- -clients 100 -webrtc $(LOADTEST_ARGS)
 
 ## clean: remove local build artifacts
 clean:
 	rm -rf bin out dist
-	rm -f adduser.exe e2e.exe
 
 ## help: print this help
 help:

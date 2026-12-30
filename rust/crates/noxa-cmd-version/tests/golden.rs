@@ -1,5 +1,5 @@
-//! Repeats every line of rust/golden/cmd-version/golden.txt, which the Go
-//! cmd/version binary printed (see gen.go there for the format).
+//! Repeats every line of `rust/golden/cmd-version/golden.txt` for the Rust-only
+//! repository layout (`VERSION` + `rust/Cargo.toml` + `client/frontend/package*.json`).
 
 use std::collections::HashMap;
 use std::fs;
@@ -102,7 +102,11 @@ fn run_git(root: &Path, args: &[&str]) {
 
 fn write_declarations(root: &Path, ver: &str) {
     write_file(&root.join("VERSION"), &format!("{ver}\n"), 0o644);
-    write_file(&root.join("go.mod"), "module noxa\n\ngo 1.27.5\n", 0o644);
+    write_file(
+        &root.join("rust/Cargo.toml"),
+        &format!("[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"{ver}\"\n"),
+        0o644,
+    );
     write_file(
         &root.join("client/frontend/package.json"),
         &format!("{{\"name\":\"noxa\",\"version\":\"{ver}\"}}\n"),
@@ -113,16 +117,6 @@ fn write_declarations(root: &Path, ver: &str) {
         &format!(
             "{{\"name\":\"noxa\",\"version\":\"{ver}\",\"packages\":{{\"\":{{\"version\":\"{ver}\"}}}}}}\n"
         ),
-        0o644,
-    );
-    write_file(
-        &root.join("client/wails.json"),
-        &format!("{{\"info\":{{\"productVersion\":\"{ver}\"}}}}\n"),
-        0o644,
-    );
-    write_file(
-        &root.join("client/go.mod"),
-        &format!("module noxa/client\n\nrequire (\n\tnoxa v{ver}\n)\n"),
         0o644,
     );
 }
@@ -173,8 +167,8 @@ fn build_scenario(base: &Path, name: &str) -> (PathBuf, PathBuf) {
                 0o644,
             );
             write_file(
-                &root.join("client/wails.json"),
-                "{\"info\":{\"productVersion\":\"0.0.2\"}}\n",
+                &root.join("rust/Cargo.toml"),
+                "[workspace.package]\nversion = \"0.0.2\"\n",
                 0o644,
             );
         }
@@ -188,15 +182,15 @@ fn build_scenario(base: &Path, name: &str) -> (PathBuf, PathBuf) {
                 0o644,
             );
         }
-        "repo-check-gomod-zero" => {
+        "repo-check-cargo-missing" => {
             write_declarations(&root, rel);
-            write_file(&root.join("client/go.mod"), "module noxa/client\n", 0o644);
+            write_file(&root.join("rust/Cargo.toml"), "[workspace]\n", 0o644);
         }
-        "repo-check-gomod-dup" => {
+        "repo-check-cargo-dup" => {
             write_declarations(&root, rel);
             write_file(
-                &root.join("client/go.mod"),
-                &format!("module noxa/client\nrequire noxa v{rel}\nrequire noxa v{rel}\n"),
+                &root.join("rust/Cargo.toml"),
+                &format!("[workspace.package]\nversion = \"{rel}\"\nversion = \"{rel}\"\n"),
                 0o644,
             );
         }
@@ -208,7 +202,7 @@ fn build_scenario(base: &Path, name: &str) -> (PathBuf, PathBuf) {
                 0o644,
             );
         }
-        "repo-no-gomod" => {
+        "repo-no-cargo-toml" => {
             write_file(&root.join("VERSION"), &format!("{rel}\n"), 0o644);
         }
         _ => panic!("unknown scenario: {name}"),
@@ -246,7 +240,9 @@ fn every_line_of_the_golden_file() {
                     format!("ok\t{}", h(&stdout))
                 } else {
                     let stderr = String::from_utf8(out.stderr).expect("utf8");
-                    let normalized = stderr.replace(&root.display().to_string(), "<root>");
+                    let normalized = stderr
+                        .replace(&root.display().to_string(), "<root>")
+                        .replace('\\', "/");
                     format!("error\t{}", h(&normalized))
                 }
             }

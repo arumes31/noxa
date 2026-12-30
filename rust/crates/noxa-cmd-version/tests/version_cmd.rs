@@ -1,4 +1,4 @@
-//! Tests of cmd/version (`cmd/version/main_test.go` and full CLI coverage).
+//! Tests of `noxa-cmd-version` CLI and declaration checks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noxa_cmd_version::{
-    check_declarations, docker_arguments, linker_flags, resolve_root, run, write_github_environment,
+    check_declarations, docker_arguments, resolve_root, run, write_github_environment,
 };
 use noxa_version::{DECLARED_RELEASE, Metadata};
 
@@ -38,7 +38,12 @@ fn write_file(path: &Path, content: &str) {
 
 fn write_valid_declarations(root: &Path, ver: &str) {
     write_file(&root.join("VERSION"), &format!("{ver}\n"));
-    write_file(&root.join("go.mod"), "module noxa\n\ngo 1.27.5\n");
+    write_file(
+        &root.join("rust/Cargo.toml"),
+        &format!(
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"{ver}\"\nedition = \"2024\"\n"
+        ),
+    );
     write_file(
         &root.join("client/frontend/package.json"),
         &format!("{{\"name\":\"noxa\",\"version\":\"{ver}\"}}\n"),
@@ -49,37 +54,6 @@ fn write_valid_declarations(root: &Path, ver: &str) {
             "{{\"name\":\"noxa\",\"version\":\"{ver}\",\"packages\":{{\"\":{{\"version\":\"{ver}\"}}}}}}\n"
         ),
     );
-    write_file(
-        &root.join("client/wails.json"),
-        &format!("{{\"info\":{{\"productVersion\":\"{ver}\"}}}}\n"),
-    );
-    write_file(
-        &root.join("client/go.mod"),
-        &format!("module noxa/client\n\nrequire (\n\tnoxa v{ver}\n)\n"),
-    );
-}
-
-#[test]
-fn test_linker_flags() {
-    let metadata = Metadata {
-        version: "0.4.0-dev+gabc1234.dirty.hdef5678".into(),
-        commit: "abc1234".into(),
-        build_date: "2026-08-08T10:00:00Z".into(),
-        dirty: true,
-        ..Metadata::default()
-    };
-    let got = linker_flags(&metadata);
-    for expected in [
-        "-X=noxa/internal/version.Version=0.4.0-dev+gabc1234.dirty.hdef5678",
-        "-X=noxa/internal/version.Commit=abc1234",
-        "-X=noxa/internal/version.BuildDate=2026-08-08T10:00:00Z",
-        "-X=noxa/internal/version.Dirty=true",
-    ] {
-        assert!(
-            got.contains(expected),
-            "linker_flags() = {got:?}, missing {expected:?}"
-        );
-    }
 }
 
 #[test]
@@ -97,13 +71,16 @@ fn test_write_github_environment() {
         "NOXA_COMMIT=abc\n",
         "NOXA_DIRTY=false\n",
         "NOXA_PRERELEASE=true\n",
-        "NOXA_LDFLAGS=",
     ] {
         assert!(
             text.contains(expected),
             "env = {text:?}, missing {expected:?}"
         );
     }
+    assert!(
+        !text.contains("NOXA_LDFLAGS"),
+        "Rust-only github output must not emit Go NOXA_LDFLAGS: {text:?}"
+    );
 
     let bad = Metadata {
         version: "0.4.0\ninjected".into(),
@@ -142,7 +119,10 @@ fn test_docker_arguments() {
 fn test_resolve_root() {
     let root = TempDir::new("noxa-cmd-version-root");
     write_file(&root.0.join("VERSION"), "1.2.3\n");
-    write_file(&root.0.join("go.mod"), "module example\n");
+    write_file(
+        &root.0.join("rust/Cargo.toml"),
+        "[workspace.package]\nversion = \"1.2.3\"\n",
+    );
     let nested = root.0.join("one/two");
     fs::create_dir_all(&nested).expect("mkdir");
     let got = resolve_root(nested.to_str().unwrap()).expect("resolve");
@@ -271,53 +251,63 @@ fn test_parse_flags_edge_cases() {
 }
 
 #[test]
-fn test_go_mod_and_json_edge_cases() {
+fn test_cargo_toml_and_json_edge_cases() {
     let ver = DECLARED_RELEASE;
-
-    // Single-line require block: `require ( noxa vX.Y.Z )`.
-    let root = TempDir::new("noxa-cmd-version-gomod-single");
+    let root = TempDir::new("noxa-cmd-version-cargo-toml");
     write_valid_declarations(&root.0, ver);
+
+    // Literal single-quoted string and inline comment in [workspace.package].
     write_file(
-        &root.0.join("client").join("go.mod"),
-        &format!("module noxa/client\n\nrequire ( noxa v{ver} )\n"),
+        &root.0.join("rust/Cargo.toml"),
+        &format!(
+            "[workspace]\n[workspace.package] # section comment\nversion = '{ver}' # release\n[workspace.lints.rust]\nversion = \"9.9.9\"\n"
+        ),
     );
-    check_declarations(&root.0).expect("single-line require block");
+    check_declarations(&root.0).expect("literal string and unrelated table version");
 
-    // Empty require block `require ()` followed by valid require.
+    // Leading UTF-8 BOM and nested multiline arrays before/inside [workspace.package].
     write_file(
-        &root.0.join("client").join("go.mod"),
-        &format!("module noxa/client\n\nrequire ()\nrequire noxa v{ver}\n"),
+        &root.0.join("rust/Cargo.toml"),
+        &format!(
+            "\u{feff}[workspace]\nmembers = [\n  [\"nested\", \"[brackets]\"],\n  \"crates/*\",\n]\n\n[workspace.package]\nkeywords = [\n  [\"nested\"],\n]\nversion = \"{ver}\"\n"
+        ),
     );
-    check_declarations(&root.0).expect("empty require block");
+    check_declarations(&root.0).expect("UTF-8 BOM and nested multiline arrays");
 
-    // Closing `)` on same line as entry inside block.
+    // Duplicate version key in [workspace.package] is rejected.
     write_file(
-        &root.0.join("client").join("go.mod"),
-        &format!("module noxa/client\n\nrequire (\n\tnoxa v{ver})\n"),
+        &root.0.join("rust/Cargo.toml"),
+        &format!("[workspace.package]\nversion = \"{ver}\"\nversion = \"{ver}\"\n"),
     );
-    check_declarations(&root.0).expect("inline closing paren");
+    let err = check_declarations(&root.0).unwrap_err().to_string();
+    assert!(
+        err.contains("duplicate version in [workspace.package]"),
+        "unexpected error: {err}"
+    );
 
-    // UTF-8 escape in quoted string and UTF-8 comment do not panic.
+    // Missing version in [workspace.package] is rejected.
     write_file(
-        &root.0.join("client").join("go.mod"),
-        &format!("module \"noxa/\\é\" // café\n\nrequire \"noxa\" \"v{ver}\"\n"),
+        &root.0.join("rust/Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
     );
-    check_declarations(&root.0).expect("utf-8 escape in go.mod");
+    let err = check_declarations(&root.0).unwrap_err().to_string();
+    assert!(
+        err.contains("missing [workspace.package].version"),
+        "unexpected error: {err}"
+    );
 
-    // Extra tokens on require line or block must be rejected.
-    for bad in [
-        format!("module noxa/client\nrequire noxa v{ver} extra\n"),
-        format!("module noxa/client\nrequire (\n\tnoxa v{ver} extra\n)\n"),
-        format!("module noxa/client\nrequire ( noxa v{ver} ) extra\n"),
-    ] {
-        write_file(&root.0.join("client").join("go.mod"), &bad);
-        assert!(
-            check_declarations(&root.0).is_err(),
-            "accepted malformed go.mod: {bad:?}"
-        );
-    }
+    // Mismatched workspace version is reported clearly.
+    write_file(
+        &root.0.join("rust/Cargo.toml"),
+        "[workspace.package]\nversion = \"0.0.1\"\n",
+    );
+    let err = check_declarations(&root.0).unwrap_err().to_string();
+    assert!(
+        err.contains("rust/Cargo.toml [workspace.package].version is \"0.0.1\""),
+        "unexpected error: {err}"
+    );
 
-    // Restore valid go.mod and check JSON null handling in package-lock.json.
+    // Restore valid Cargo.toml and check JSON null handling in package-lock.json.
     write_valid_declarations(&root.0, ver);
     write_file(
         &root

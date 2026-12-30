@@ -406,12 +406,11 @@ fn json_layout_matches_go() {
     );
 }
 
-/// The constants are the Go package's own: `rust/olmdir-rs/proof/constants.txt`
-/// is what `constants.go` there prints from `internal/e2ee/olmdir`
-/// (ADR-011), and `rust/tools/parity.sh` keeps it current.
+/// The constants and JSON wire shapes of this crate match the recorded
+/// baseline in `tests/constants.txt` (ADR-011).
 #[test]
 fn constants_are_what_the_go_package_defines() {
-    let proof = include_str!("../../../olmdir-rs/proof/constants.txt");
+    let proof = include_str!("constants.txt");
     let (mut seen, mut different, mut unequal) = (0, 0, Vec::new());
     for line in proof.lines() {
         let (name, value) = line.split_once('=').expect("name=value");

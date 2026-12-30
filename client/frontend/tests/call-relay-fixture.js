@@ -5,9 +5,14 @@ import { test as base } from "./fixtures.js";
 
 export const test = base.extend({
     callRelay: [async ({}, use) => {
-        const child = spawn("go", ["run", "./internal/turn/testdata/browser_fixture"], {
-            cwd: fileURLToPath(new URL("../../../", import.meta.url)), stdio: ["pipe", "pipe", "pipe"],
-        });
+        const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
+        const rustDir = fileURLToPath(new URL("../../../rust", import.meta.url));
+        const fixtureBin = process.env.NOXA_TURN_FIXTURE_BIN;
+        const child = fixtureBin
+            ? spawn(fixtureBin, [], { cwd: repoRoot, stdio: ["pipe", "pipe", "pipe"] })
+            : spawn(process.env.CARGO || "cargo", [
+                "run", "--quiet", "--locked", "-p", "noxa-turn", "--example", "browser_fixture",
+            ], { cwd: rustDir, stdio: ["pipe", "pipe", "pipe"] });
         let errors = "";
         child.stderr.on("data", data => { errors += data; });
         const lines = createInterface({ input: child.stdout });
@@ -21,11 +26,11 @@ export const test = base.extend({
             await use(servers);
         } finally {
             lines.close();
-            // EOF closes the relay even when go run owns a separate child process.
+            // EOF closes the relay even when cargo run owns a separate child process.
             child.stdin.end();
             if (child.exitCode === null) await new Promise(resolve => child.once("exit", resolve));
         }
-    }, { scope: "worker", timeout: 70000 }],
+    }, { scope: process.env.NOXA_TURN_FIXTURE_BIN ? "test" : "worker", timeout: 70000 }],
     page: async ({ page, callRelay }, use) => {
         await page.addInitScript(servers => { window.__callIceServers = servers; }, callRelay);
         await use(page);

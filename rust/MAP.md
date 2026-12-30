@@ -1,8 +1,14 @@
-# Map of the rewrite
+# Map of the Rust workspace
 
-Every Go unit rust-anything 6.4.0 found (`analyze . --whole-app`), in import
-order. Update the state in the same pull request that changes it. The
-JavaScript units are added when phase 5 starts.
+> **Cutover complete (Wave C3):** The Go server, Go operator CLIs, Go/Wails
+> desktop client, and the 12 temporary Go-cgo parity harnesses (`rust/*-rs`)
+> have been removed. `rust/` is now the sole implementation of the noXa server,
+> operator tools, release tools, and native Windows desktop client
+> (`noxa-client` via `egui`/`eframe` + `noxa-client-win32`). Committed golden
+> fixtures under `rust/golden/*/golden.txt` and crate-local `constants.txt`
+> proofs remain in place as regression tests.
+
+Historical rewrite map (every Go unit originally analyzed before the Rust cutover):
 
 States: `todo`, `matches` (diff passes), `gated` (gate passes), `skip`, and
 for lane C `golden (<n> lines)`: the Rust tests repeat the n lines Go printed

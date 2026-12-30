@@ -1,6 +1,5 @@
-# The Rust line of noXa. It shares the 0.7.x release line with Go (ADR-002).
-# Crates named `<unit>-rs` next to this file are rust-anything verification
-# crates with their own workspace; they are not members.
+# The Rust workspace for noXa (server, operator CLIs, release tools, and
+# Windows desktop client).
 [workspace]
 resolver = "3"
 members = ["crates/*"]

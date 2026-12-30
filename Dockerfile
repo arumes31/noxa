@@ -68,10 +68,10 @@ COPY --from=rust-sysroot /lib /sysroot/lib
 
 WORKDIR /src
 
-# Copy only what the Rust server/operator workspace needs: VERSION + go.mod
-# (repo root markers for noxa-cmd-version fallback), SQL migrations embedded by
-# noxa-store/build.rs, and the rust/ workspace itself.
-COPY VERSION go.mod ./
+# Copy only what the Rust server/operator workspace needs: VERSION (repo root
+# marker alongside rust/Cargo.toml for noxa-cmd-version fallback), SQL
+# migrations embedded by noxa-store/build.rs, and the rust/ workspace itself.
+COPY VERSION ./
 COPY internal/store/migrations ./internal/store/migrations
 COPY rust ./rust
 

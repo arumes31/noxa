@@ -9,7 +9,7 @@
 .github/
 
 # Separate frontend projects and development-only content
-# Server and backup images only use the root Go module and runtime scripts.
+# Server and backup images only use the Rust workspace, migrations, and runtime scripts.
 client/
 website/
 mobile/node_modules/
@@ -64,7 +64,7 @@ graphify-out/
 coverage.out
 coverage.txt
 
-# Go module vendoring (we use `go mod download` in the builder)
+# Local vendored dependencies (builds fetch locked dependencies in the builder)
 vendor/
 
 # Docker metadata (avoid recursive context)
@@ -88,9 +88,8 @@ config.yaml
 output/
 .jules/
 
-# Local Rust rebuild caches and verification-only fixtures; the committed
+# Local Rust rebuild caches and test-only golden fixtures; the committed
 # core.wasm is the shipped asset, and the server build only uses rust/crates/.
 internal/e2ee/ratchet/rust/target/
 rust/target/
-rust/*-rs/
 rust/golden/
