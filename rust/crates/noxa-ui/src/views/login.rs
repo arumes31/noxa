@@ -254,10 +254,8 @@ fn render_connect_form(
                 state.login.error_category = None;
                 state.login.error_technical_details = None;
             }
-            if !state.login.options_expanded {
-                state.login.password.zeroize();
-                state.login.server_password.zeroize();
-            }
+            state.login.password.zeroize();
+            state.login.server_password.zeroize();
         }
         if addr_invalid && let Some(err) = &state.login.error {
             ui.add_space(4.0);
@@ -297,10 +295,8 @@ fn render_connect_form(
                 state.login.error_category = None;
                 state.login.error_technical_details = None;
             }
-            if !state.login.options_expanded {
-                state.login.password.zeroize();
-                state.login.server_password.zeroize();
-            }
+            state.login.password.zeroize();
+            state.login.server_password.zeroize();
         }
         if nick_invalid && let Some(err) = &state.login.error {
             ui.add_space(4.0);

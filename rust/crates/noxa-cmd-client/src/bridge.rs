@@ -5732,10 +5732,8 @@ impl ClientUiBridge {
                 }
             }
             UiAction::CancelUpdateDownload => {
-                self.ui_state.updater.cancelling = true;
-                if let Some(updater) = self.updater.as_ref() {
-                    let _ = updater.cancel_update();
-                }
+                let accepted = self.updater.as_ref().is_some_and(|u| u.cancel_update());
+                self.ui_state.updater.cancelling = accepted;
             }
             UiAction::DismissUpdater => {
                 self.ui_state.updater.visible = false;

@@ -2311,7 +2311,11 @@ fn render_updater_modal(
                                     .map(sanitize_display_text)
                                     .unwrap_or_else(|| "Update failed.".to_owned()),
                             };
-                            let status_col = if is_error { rgb(0xffbc83) } else { pal.muted };
+                            let status_col = if is_error {
+                                theme.colors.warn
+                            } else {
+                                pal.muted
+                            };
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     egui::RichText::new(status_text)
@@ -2570,7 +2574,6 @@ fn render_updater_modal(
                                     )
                                     .clicked()
                                     {
-                                        state.updater.cancelling = true;
                                         actions.push(UiAction::CancelUpdateDownload);
                                     }
                                 }
