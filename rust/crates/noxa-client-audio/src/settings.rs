@@ -18,10 +18,11 @@ const DEFAULT_BITRATE: i64 = 32_000;
 /// `{0.0.1.00000000}.{guid}`; one that is unplugged stays what it is.
 pub fn current_device_id(saved: &str) -> (&str, bool) {
     let endpoint = saved.starts_with('{') && saved.contains("}.{") && saved.ends_with('}');
-    if endpoint || ["", DEFAULT_DEVICE, COMMUNICATIONS_DEVICE].contains(&saved) {
+    if endpoint || saved == COMMUNICATIONS_DEVICE {
         (saved, false)
     } else {
-        ("", true)
+        // One spelling, so that saving the other is not a new choice.
+        ("", !["", DEFAULT_DEVICE].contains(&saved))
     }
 }
 
@@ -213,9 +214,9 @@ mod tests {
     fn only_ids_of_the_old_client_are_replaced() {
         let browser = "0f".repeat(32);
         assert_eq!(current_device_id(&browser), ("", true));
+        assert_eq!(current_device_id("default"), ("", false));
         for kept in [
             "",
-            "default",
             "communications",
             "{0.0.0.00000000}.{6c26ba7d-f0b2-4225-b422-8168c5261e45}",
             "{3.0.1.00000002}.{A3ED9185-1E02-411C-B11B-05D92F25CEF4}",

@@ -154,6 +154,11 @@ impl Mixer {
         self.settings = settings;
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_deafened(&self) -> bool {
+        self.deafened
+    }
+
     pub(crate) fn set_deafened(&mut self, deafened: bool) {
         self.deafened = deafened;
     }

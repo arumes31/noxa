@@ -159,6 +159,7 @@ impl Controls {
 }
 
 struct Shared {
+    /// Taken before `mixer` where both are needed, never after it.
     controls: Mutex<Controls>,
     changed: Condvar,
     mixer: Mutex<Mixer>,
@@ -167,7 +168,7 @@ struct Shared {
     on_event: Box<dyn Fn(AudioEvent) + Send + Sync>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -289,8 +290,8 @@ impl AudioEngine {
         self.control(|c| {
             c.playback_replaced.update(settings.device_replaced);
             c.playback_device.clone_from(&settings.device_id);
+            lock(&self.shared.mixer).set_settings(settings);
         });
-        lock(&self.shared.mixer).set_settings(settings);
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -299,22 +300,21 @@ impl AudioEngine {
 
     /// Silences the output and the microphone.
     pub fn set_deafened(&self, deafened: bool) {
-        self.control(|c| c.deafened = deafened);
-        self.apply_output_mute();
+        self.change_output_mute(|c| c.deafened = deafened);
     }
 
     /// Silences both directions while another device takes over the session.
     pub fn set_silenced(&self, silenced: bool) {
-        self.control(|c| c.silenced = silenced);
-        self.apply_output_mute();
+        self.change_output_mute(|c| c.silenced = silenced);
     }
 
-    fn apply_output_mute(&self) {
-        let muted = {
-            let controls = lock(&self.shared.controls);
-            controls.deafened || controls.silenced
-        };
-        lock(&self.shared.mixer).set_deafened(muted);
+    /// The mixer is updated before `controls` is released, so two callers
+    /// cannot overwrite each other with an older value.
+    fn change_output_mute(&self, change: impl FnOnce(&mut Controls)) {
+        self.control(|c| {
+            change(c);
+            lock(&self.shared.mixer).set_deafened(c.deafened || c.silenced);
+        });
     }
 
     /// Push-to-talk key down or up. The release delay is applied here.
@@ -574,10 +574,12 @@ impl<D: Devices> Microphone<D> {
                 (self.shared.on_event)(AudioEvent::SavedDeviceReplaced(AudioFlow::Capture));
             }
             if wanted != requested {
+                let chosen = wanted.device_id != requested.device_id;
                 requested = wanted.clone();
-                stream = self.apply(wanted, stream);
+                stream = self.apply(wanted.clone(), chosen, stream);
                 pending.clear();
-            } else if retry && stream.is_none() {
+            }
+            if retry && stream.is_none() {
                 self.active = wanted;
                 self.pipeline.reconfigure(&self.active);
                 stream = self.open_first();
@@ -656,17 +658,36 @@ impl<D: Devices> Microphone<D> {
     }
 
     /// Switches to new settings. If their device cannot be opened, the
-    /// running one is kept.
+    /// running one is kept. Only a device the user has `chosen` just now may
+    /// be another one than before; a new format never changes the microphone.
     fn apply(
         &mut self,
         mut wanted: CaptureSettings,
+        chosen: bool,
         stream: Option<D::Capture>,
     ) -> Option<D::Capture> {
+        if !chosen {
+            wanted.device_id.clone_from(&self.active.device_id);
+        }
         let reopen = wanted.device_id != self.active.device_id
             || wanted.channels() != self.active.channels();
         let mut stream = stream;
-        if stream.is_some() && reopen {
-            match self.open(&wanted) {
+        let mut lost = None;
+        if let Some(open) = &stream
+            && reopen
+        {
+            let next = if !chosen && open.replaced() {
+                Err(AudioError::Disconnected)
+            } else {
+                self.open(&wanted)
+            };
+            match next {
+                Err(AudioError::Disconnected) if !chosen => {
+                    lost = Some(open.device().name.clone());
+                }
+                Ok(next) if !chosen && next.device().id != open.device().id => {
+                    lost = Some(open.device().name.clone());
+                }
                 Ok(next) => {
                     self.set_state(MicState::Ready {
                         device: next.device().name.clone(),
@@ -694,8 +715,11 @@ impl<D: Devices> Microphone<D> {
         if !same_processing {
             self.pipeline.reconfigure(&self.active);
         }
-        if stream.is_none() && reopen {
-            // The user chose another microphone after losing the old one.
+        if let Some(name) = lost {
+            self.disconnected(name);
+            return None;
+        }
+        if stream.is_none() && chosen {
             stream = self.open_first();
         }
         stream
@@ -726,12 +750,21 @@ impl<D: Devices> Microphone<D> {
         {
             return Some(stream);
         }
-        let name = lost.device().name.clone();
-        lock(&self.shared.controls).ptt.reset();
+        self.disconnected(lost.device().name.clone());
+        None
+    }
+
+    /// Stays closed from here until the user asks for a microphone.
+    fn disconnected(&mut self, name: String) {
+        {
+            let mut controls = lock(&self.shared.controls);
+            controls.ptt.reset();
+            // A retry from before the loss does not allow another microphone.
+            controls.retry = false;
+        }
         self.pipeline.reconfigure(&self.active);
         self.publish(MicStatus::default());
         self.set_state(MicState::Disconnected { device: name });
-        None
     }
 
     fn set_state(&self, state: MicState) {
@@ -864,6 +897,7 @@ fn playback_loop<D: Devices>(devices: &D, shared: &Shared, reference: &SyncSende
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices::fake::{FakeDevices, World, world};
 
     fn pipeline(mode: ActivationMode) -> MicPipeline {
         MicPipeline::new(&CaptureSettings {
@@ -948,128 +982,6 @@ mod tests {
         controls.ptt.reset();
         controls.capture.mode = ActivationMode::VoiceActivation;
         assert!(!controls.blocked(now));
-    }
-
-    /// Pretend devices: a list of plugged-in microphones and speakers each,
-    /// the first being the default. The ID doubles as the name.
-    #[derive(Clone, Default)]
-    struct FakeDevices(Arc<Mutex<World>>);
-
-    #[derive(Default)]
-    struct World {
-        microphones: Vec<&'static str>,
-        speakers: Vec<&'static str>,
-        /// Every microphone ever opened, in order.
-        opened: Vec<String>,
-        /// The next read or write fails although the device is still there.
-        glitch: bool,
-        /// The speaker that played last.
-        playing: String,
-    }
-
-    struct FakeStream {
-        world: FakeDevices,
-        flow: AudioFlow,
-        follows_default: bool,
-        channels: usize,
-        device: noxa_client_win32::wasapi::AudioDevice,
-    }
-
-    impl World {
-        fn list(&self, flow: AudioFlow) -> &[&'static str] {
-            match flow {
-                AudioFlow::Capture => &self.microphones,
-                AudioFlow::Render => &self.speakers,
-            }
-        }
-    }
-
-    impl FakeDevices {
-        fn open(&self, flow: AudioFlow, id: &str, channels: u16) -> Result<FakeStream, AudioError> {
-            let mut world = lock(&self.0);
-            let list = world.list(flow);
-            let found = if id.is_empty() {
-                list.first()
-            } else {
-                list.iter().find(|d| **d == id)
-            };
-            let name = found.ok_or(AudioError::NotFound)?.to_string();
-            if flow == AudioFlow::Capture {
-                world.opened.push(name.clone());
-            }
-            Ok(FakeStream {
-                world: self.clone(),
-                flow,
-                follows_default: id.is_empty(),
-                channels: usize::from(channels),
-                device: noxa_client_win32::wasapi::AudioDevice {
-                    id: name.clone(),
-                    name,
-                    is_default: false,
-                },
-            })
-        }
-    }
-
-    impl FakeStream {
-        /// One 10 ms device period.
-        fn period(&self) -> Result<(), AudioError> {
-            std::thread::sleep(Duration::from_millis(10));
-            let mut world = lock(&self.world.0);
-            let here = world.list(self.flow).contains(&self.device.id.as_str());
-            if !here || (self.flow == AudioFlow::Capture && std::mem::take(&mut world.glitch)) {
-                return Err(AudioError::Disconnected);
-            }
-            Ok(())
-        }
-
-        fn is_replaced(&self) -> bool {
-            self.follows_default
-                && lock(&self.world.0)
-                    .list(self.flow)
-                    .first()
-                    .is_some_and(|d| *d != self.device.id)
-        }
-    }
-
-    impl Devices for FakeDevices {
-        type Capture = FakeStream;
-        type Render = FakeStream;
-        fn capture(&self, id: &str, channels: u16) -> Result<FakeStream, AudioError> {
-            self.open(AudioFlow::Capture, id, channels)
-        }
-        fn render(&self, id: &str) -> Result<FakeStream, AudioError> {
-            self.open(AudioFlow::Render, id, 2)
-        }
-    }
-
-    impl Capture for FakeStream {
-        fn device(&self) -> &noxa_client_win32::wasapi::AudioDevice {
-            &self.device
-        }
-        fn replaced(&self) -> bool {
-            self.is_replaced()
-        }
-        fn read(&mut self, _: u32, out: &mut Vec<f32>) -> Result<bool, AudioError> {
-            self.period()?;
-            out.resize(out.len() + BLOCK * self.channels, 0.5);
-            Ok(false)
-        }
-    }
-
-    impl Render for FakeStream {
-        fn device(&self) -> &noxa_client_win32::wasapi::AudioDevice {
-            &self.device
-        }
-        fn replaced(&self) -> bool {
-            self.is_replaced()
-        }
-        fn write(&mut self, _: u32, mut fill: impl FnMut(&mut [f32])) -> Result<(), AudioError> {
-            self.period()?;
-            fill(&mut [0.0; BLOCK * 2]);
-            lock(&self.world.0).playing.clone_from(&self.device.id);
-            Ok(())
-        }
     }
 
     struct Bench {
@@ -1178,14 +1090,6 @@ mod tests {
         }
     }
 
-    fn world(microphones: &[&'static str], speakers: &[&'static str]) -> World {
-        World {
-            microphones: microphones.to_vec(),
-            speakers: speakers.to_vec(),
-            ..World::default()
-        }
-    }
-
     #[test]
     fn unplugged_microphone_waits_for_a_retry_and_never_switches() {
         let bench = Bench::start(world(&["laptop", "headset"], &["s"]), "headset", "");
@@ -1237,6 +1141,129 @@ mod tests {
         while bench.packets.try_recv().is_ok() {}
         bench.packets.recv_timeout(WAIT).expect("still capturing");
         assert_eq!(lock(&bench.world.0).opened, ["headset", "headset"]);
+    }
+
+    fn music(on: bool) -> CaptureSettings {
+        CaptureSettings {
+            channel: ChannelAudio {
+                music: on,
+                ..ChannelAudio::default()
+            },
+            ..plain_capture()
+        }
+    }
+
+    #[test]
+    fn a_channel_switch_after_a_loss_keeps_the_microphone_closed() {
+        let bench = Bench::start(world(&["laptop", "headset"], &["s"]), "", "");
+        bench.ready("laptop");
+        bench.change(|w| w.microphones = vec!["headset"]);
+        bench.lost("laptop");
+        // Everything that is not a choice of a microphone.
+        bench.engine.set_capture(music(true));
+        bench.assert_quiet();
+        bench.engine.set_capture(music(false));
+        bench.engine.set_muted(true);
+        bench.engine.set_muted(false);
+        bench.engine.set_deafened(true);
+        bench.engine.set_deafened(false);
+        bench.engine.set_silenced(true);
+        bench.engine.set_silenced(false);
+        bench.engine.set_ptt(true);
+        bench.assert_quiet();
+        assert_eq!(lock(&bench.world.0).opened, ["laptop"]);
+        // A retry counts even when settings change at the same moment.
+        bench.engine.control(|c| {
+            c.capture = music(true);
+            c.retry = true;
+        });
+        bench.ready("headset");
+    }
+
+    #[test]
+    fn a_channel_switch_never_moves_to_a_new_default_microphone() {
+        let bench = Bench::start(world(&["laptop", "headset"], &["s"]), "", "");
+        bench.ready("laptop");
+        // Both at once, before the engine notices the new default.
+        {
+            let mut world = lock(&bench.world.0);
+            world.microphones = vec!["headset", "laptop"];
+            bench.engine.set_capture(music(true));
+        }
+        bench.lost("laptop");
+        bench.assert_quiet();
+        assert_eq!(lock(&bench.world.0).opened, ["laptop"]);
+    }
+
+    #[test]
+    fn a_channel_switch_reopens_the_same_microphone() {
+        let bench = Bench::start(world(&["laptop"], &["s"]), "", "");
+        bench.ready("laptop");
+        bench.engine.set_capture(music(true));
+        bench.ready("laptop");
+        assert_eq!(lock(&bench.world.0).opened, ["laptop", "laptop"]);
+    }
+
+    #[test]
+    fn a_failed_choice_is_not_made_up_for_later() {
+        let bench = Bench::start(world(&["laptop"], &["s"]), "laptop", "");
+        bench.ready("laptop");
+        let chosen = CaptureSettings {
+            device_id: "headset".into(),
+            ..plain_capture()
+        };
+        bench.engine.set_capture(chosen.clone());
+        let failed = AudioEvent::MicrophoneSwitchFailed(AudioError::NotFound);
+        assert_eq!(bench.event(), failed);
+        // Plugged in later, an unrelated change does not switch to it.
+        bench.change(|w| w.microphones.push("headset"));
+        bench.engine.set_capture(CaptureSettings {
+            vad_threshold: 20.0,
+            ..chosen.clone()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(lock(&bench.world.0).opened, ["laptop"]);
+        bench.change(|w| w.microphones = vec!["headset"]);
+        bench.lost("laptop");
+        bench.engine.set_capture(CaptureSettings {
+            vad_threshold: 10.0,
+            ..chosen
+        });
+        bench.assert_quiet();
+        bench.engine.retry_microphone();
+        bench.ready("headset");
+    }
+
+    #[test]
+    fn a_new_mute_is_never_visible_before_the_mixer_has_it() {
+        // Otherwise a second caller could act in between and be overwritten.
+        let bench = Bench::start(world(&["m"], &["s"]), "", "");
+        let shared = &bench.engine.shared;
+        for silence in [false, true] {
+            std::thread::scope(|scope| {
+                let mixer = lock(&shared.mixer);
+                let call = scope.spawn(|| match silence {
+                    true => bench.engine.set_silenced(true),
+                    false => bench.engine.set_deafened(true),
+                });
+                let mut early = false;
+                for _ in 0..50 {
+                    std::thread::sleep(Duration::from_millis(2));
+                    early |= shared.controls.try_lock().is_ok_and(|c| match silence {
+                        true => c.silenced,
+                        false => c.deafened,
+                    });
+                }
+                drop(mixer);
+                call.join().unwrap();
+                assert!(!early);
+            });
+            assert!(lock(&shared.mixer).is_deafened());
+        }
+        bench.engine.set_deafened(false);
+        assert!(lock(&shared.mixer).is_deafened(), "still silenced");
+        bench.engine.set_silenced(false);
+        assert!(!lock(&shared.mixer).is_deafened());
     }
 
     #[test]
