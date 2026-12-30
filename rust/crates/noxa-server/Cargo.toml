@@ -54,7 +54,7 @@ noxa-webpush = { path = "../noxa-webpush" }
 noxa-webrtc = { path = "../noxa-webrtc" }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-pki-types = "1.16.0"
-salsa20 = "0.10.2"
+salsa20 = "0.11.0"
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
