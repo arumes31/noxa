@@ -248,13 +248,16 @@ fn a_running_go_client_blocks_the_import() {
 /// A Go client that already waits for its lock must not get the old file.
 #[cfg(unix)]
 #[test]
-fn replaced_file_stays_locked_while_the_store_is_open() {
+fn replaced_file_is_unusable_for_a_waiting_go_client() {
+    use std::io::Read as _;
     let p = Profile::new("alice", ALICE);
-    let waiting = fs::File::open(p.db()).unwrap();
-    let store = p.open().unwrap();
-    assert!(waiting.try_lock().is_err());
-    store.close().unwrap();
+    let mut waiting = fs::File::open(p.db()).unwrap();
+    p.open().unwrap().close().unwrap();
     waiting.try_lock().unwrap();
+    let mut old = Vec::new();
+    waiting.read_to_end(&mut old).unwrap();
+    assert_eq!(old.len(), ALICE.len());
+    assert!(crate::bbolt::read(&old).is_err());
 }
 
 #[test]
@@ -289,6 +292,21 @@ fn damaged_files_are_reported_and_kept() {
     bad[4096 + 32..4096 + 80].fill(0xff);
     fs::write(p.db(), &bad).unwrap();
     p.assert_refused_unchanged(&bad, "no valid header");
+}
+
+#[test]
+fn used_store_that_looks_empty_is_refused() {
+    // Element count of the newest root page set to zero: both headers stay valid.
+    let mut bad = ALICE.to_vec();
+    bad[28 * 4096 + 10..28 * 4096 + 12].fill(0);
+    let p = Profile::new("alice", &bad);
+    p.assert_refused_unchanged(&bad, "contents are missing");
+
+    // One header lost: the other may predate the first commit.
+    let mut bad = EMPTY.to_vec();
+    bad[4096 + 32..4096 + 80].fill(0xff);
+    fs::write(p.db(), &bad).unwrap();
+    p.assert_refused_unchanged(&bad, "contents are missing");
 }
 
 /// Page count and newest meta page of a fixture.

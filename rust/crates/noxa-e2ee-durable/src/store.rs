@@ -233,8 +233,6 @@ struct ClaimRecord {
 struct StoreState {
     db: Database,
     aead: Aes256Gcm,
-    /// Lock on the replaced Go file, see [`import_go_store`].
-    _go_source: Option<fs::File>,
 }
 
 /// Borrowed transaction environment holding the store metadata and active AEAD
@@ -424,7 +422,7 @@ impl Store {
         create_dir_private(dir)?;
         let file_path = dir.join(format!("{}.db", hex_lower(&hash)));
         let mut dir_lock = lock_store_dir(dir, false, timeout)?;
-        let go_source = import_go_store(&file_path, &namespace, &protection, timeout)?;
+        import_go_store(&file_path, &namespace, &protection, timeout)?;
         let max_db_size = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
         let store_max_db_size = Arc::clone(&max_db_size);
@@ -537,11 +535,7 @@ impl Store {
         match init_result {
             Ok((key, aead)) => Ok(Self {
                 dir_lock: Mutex::new(Some(dir_lock)),
-                state: RwLock::new(Some(StoreState {
-                    db,
-                    aead,
-                    _go_source: go_source,
-                })),
+                state: RwLock::new(Some(StoreState { db, aead })),
                 path: file_path,
                 ns: namespace,
                 key: RwLock::new(Some(key)),
@@ -563,7 +557,7 @@ impl Store {
         let db_res = {
             let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
             match guard.take() {
-                Some(StoreState { db, aead, .. }) => {
+                Some(StoreState { db, aead }) => {
                     drop(aead);
                     db.close().map_err(|e| Error::Backend(e.to_string()))
                 }

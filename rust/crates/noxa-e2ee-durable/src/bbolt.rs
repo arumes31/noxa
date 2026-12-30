@@ -202,6 +202,12 @@ pub(crate) fn read(data: &[u8]) -> Result<Vec<(&[u8], Pairs<'_>)>, String> {
     };
     let mut roots = Vec::new();
     reader.walk(meta.root, 0, &mut roots)?;
+    // Only a file that never had a commit may be empty. Otherwise the root page
+    // is damaged, or the newest header is and the older one predates the data.
+    let never_used = meta.txid <= 1 && parse_meta(data, 0).is_some() && second.is_some();
+    if roots.is_empty() && !never_used {
+        return Err("its contents are missing".to_owned());
+    }
     let mut buckets = Vec::with_capacity(roots.len());
     for (flags, name, header) in roots {
         if flags != LEAF_IS_BUCKET {

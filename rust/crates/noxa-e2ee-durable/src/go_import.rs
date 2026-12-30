@@ -137,7 +137,7 @@ fn lock_source(path: &Path, timeout: Duration) -> Result<File, Error> {
 /// Takes the flock that bbolt itself uses.
 #[cfg(not(windows))]
 fn lock_source(path: &Path, timeout: Duration) -> Result<File, Error> {
-    let file = File::open(path)?;
+    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
     retry(timeout, || try_lock(&file))?;
     Ok(file)
 }
@@ -262,20 +262,17 @@ fn build(
 
 /// Replaces a bbolt file at `path` with an equivalent redb file. Does nothing
 /// for a missing file, a redb file or anything else that is not bbolt.
-///
-/// The returned lock must be held as long as the store is open: on Unix a Go
-/// client may already wait for the replaced file and would continue from it.
 pub(crate) fn import_go_store(
     path: &Path,
     ns: &str,
     protection: &Protection,
     timeout: Duration,
-) -> Result<Option<File>, Error> {
+) -> Result<(), Error> {
     let is_redb = |head: &[u8]| head.starts_with(REDB_MAGIC);
     let state_file = state_path(path);
     let head = read_head(path)?;
     if !bbolt::is_bbolt(&head) && !(is_redb(&head) && state_file.exists()) {
-        return Ok(None);
+        return Ok(());
     }
 
     let mut state = open_db_file(&state_file)?;
@@ -288,7 +285,7 @@ pub(crate) fn import_go_store(
         if is_redb(&head) && done != DONE {
             mark_done(&mut state, path)?;
         }
-        return Ok(None);
+        return Ok(());
     }
     if done == DONE {
         return Err(Error::Backend(
@@ -319,9 +316,14 @@ pub(crate) fn import_go_store(
     drop(source);
     fs::rename(&temp, path).map_err(failed)?;
     sync_dir(path)?;
-    mark_done(&mut state, path)?;
-    #[cfg(windows)]
-    return Ok(None);
+    // On Unix a Go client may already wait for the lock of the replaced file.
+    // Without its headers that client reports an invalid database instead of
+    // continuing from the old state.
     #[cfg(not(windows))]
-    Ok(Some(source))
+    {
+        use std::os::unix::fs::FileExt as _;
+        source.write_all_at(&vec![0; data.len().min(bbolt::PROBE_LEN)], 0)?;
+        source.sync_all()?;
+    }
+    mark_done(&mut state, path)
 }
