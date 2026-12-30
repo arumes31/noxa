@@ -22,3 +22,4 @@ rust/**/*.webp binary
 rust/**/*.jpg binary
 rust/**/*.ttf binary
 rust/**/*.bbolt binary
+rust/crates/noxa-client/tests/fixtures/go-v0.7.50/profile/** -text

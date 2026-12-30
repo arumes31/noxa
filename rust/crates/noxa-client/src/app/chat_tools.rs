@@ -1402,8 +1402,10 @@ impl App {
                     if raw.len() > MAX_SAVED_MESSAGES_BYTES {
                         return Err("invalid saved messages file".to_owned());
                     }
-                    serde_json::from_slice(&raw)
+                    // The Go client wrote an empty list as `null`.
+                    serde_json::from_slice::<Option<_>>(&raw)
                         .map_err(|_| "invalid saved messages file".to_owned())?
+                        .unwrap_or_default()
                 }
                 None => Vec::new(),
             };

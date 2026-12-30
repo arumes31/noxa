@@ -35,12 +35,26 @@ pub const AUTO_AWAY_SENTINEL: &str = "auto-away";
 /// Server status-message byte cap (`maxAutoAwayMessageBytes`).
 pub const MAX_AUTO_AWAY_MESSAGE_BYTES: usize = 200;
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+/// Reads JSON `null` as the default: Go writes nil slices and maps that way.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
     D: Deserializer<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Same for the values of a map.
+fn deserialize_null_values<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let map: BTreeMap<String, Option<T>> = deserialize_null_default(deserializer)?;
+    Ok(map
+        .into_iter()
+        .map(|(key, value)| (key, value.unwrap_or_default()))
+        .collect())
 }
 
 fn is_false(b: &bool) -> bool {
@@ -380,7 +394,7 @@ pub struct Settings {
     pub user_notes: BTreeMap<String, String>,
     #[serde(
         default,
-        deserialize_with = "deserialize_null_default",
+        deserialize_with = "deserialize_null_values",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub recent_channels: BTreeMap<String, Vec<i64>>,
@@ -416,7 +430,7 @@ pub struct Settings {
     pub channel_notify: BTreeMap<String, ChannelOverride>,
     #[serde(
         default,
-        deserialize_with = "deserialize_null_default",
+        deserialize_with = "deserialize_null_values",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub keywords: BTreeMap<String, Vec<String>>,

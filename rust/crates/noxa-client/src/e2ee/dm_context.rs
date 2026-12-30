@@ -20,6 +20,7 @@ use crate::fs_util::{open_parent_root, write_private_file_atomic};
 use crate::identity::Identity;
 use crate::identity_local_data::{DeletionFence, ERR_IDENTITY_DELETED};
 use crate::ratchet::{RATCHET_PROTOCOL, ratchet_semantic_key};
+use crate::settings::deserialize_null_default;
 
 use super::chat_e2ee::{
     DM_HISTORY_KEY_LABEL, DM_MODE_DOWNGRADED, dm_history_key, open_file, seal_file,
@@ -119,15 +120,6 @@ pub struct DmPeer {
     pub last_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<DmEntry>,
-}
-
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + serde::Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::deserialize(deserializer)?;
-    Ok(opt.unwrap_or_default())
 }
 
 /// Plaintext payload stored inside one encrypted `.vcxdm` file (`dmLog`).

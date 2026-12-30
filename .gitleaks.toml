@@ -60,3 +60,16 @@ description = "Workspace crate names in rust/Cargo.lock"
 condition = "AND"
 paths = ['''^rust/Cargo\.lock$''']
 regexes = ['''^noxa-[a-z0-9-]+$''']
+
+# Synthetic data directory and message store written by the removed Go client
+# (the generators are next to them); the generated keys protect nothing.
+[[rules.allowlists]]
+description = "Data written by the Go client for the import tests"
+paths = ['''^rust/crates/noxa-(client|e2ee-durable)/tests/fixtures/go-v0\.7\.50/''']
+
+[[rules]]
+id = "private-key"
+
+[[rules.allowlists]]
+description = "Identity of the synthetic Go client profile"
+paths = ['''^rust/crates/noxa-client/tests/fixtures/go-v0\.7\.50/profile/identities/default\.json$''']
