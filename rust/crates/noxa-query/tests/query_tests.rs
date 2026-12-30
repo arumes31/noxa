@@ -2539,6 +2539,47 @@ async fn ssh_limits_channels_handshakes_and_idle_connections() {
     .expect("idle login kept its query slot");
 }
 
+#[tokio::test]
+async fn ssh_peer_that_never_confirms_a_close_loses_its_connection() {
+    let (addr, base, _handle) =
+        start_ssh(ServerConfigOptions::default(), Duration::from_millis(500)).await;
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let (mut from_client, mut to_client) = tokio::io::split(far);
+    let (mut from_server, mut to_server) = TcpStream::connect(addr).await.unwrap().into_split();
+    let (mute_tx, mute) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+    });
+    // Swallows what the client sends once muted, its close confirmations too.
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+            if !*mute.borrow() {
+                to_server.write_all(&buf[..n]).await.unwrap();
+            }
+        }
+    });
+    let mut client = russh::client::connect_stream(
+        Arc::new(russh::client::Config::default()),
+        near,
+        TestSshClient,
+    )
+    .await
+    .unwrap();
+    let auth = client.authenticate_password("integration", "pw").await;
+    assert!(auth.unwrap().success());
+    let _channel = client.channel_open_session().await.unwrap();
+    assert_eq!(base.active_connections(), 1);
+    mute_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while base.active_connections() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an unconfirmed channel close was held forever");
+}
+
 #[test]
 fn host_key_accepts_the_openssh_format() {
     use russh::keys::ssh_key::{LineEnding, private::Ed25519Keypair};

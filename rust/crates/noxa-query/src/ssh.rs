@@ -23,7 +23,10 @@ use noxa_traffic::listen::canonical;
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::{PrivateKey, decode_secret_key};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Session as SshSession};
-use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure, MethodKind, MethodSet, SshId};
+use russh::{
+    Channel, ChannelId, ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf,
+    MethodKind, MethodSet, SshId,
+};
 use sha2::{Digest, Sha256};
 use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpStream};
@@ -418,7 +421,8 @@ impl SshServer {
         }
     }
 
-    /// Changes how long a channel may stay without a shell or command.
+    /// Changes how long a channel may stay without a shell or command, and how
+    /// long the peer may take to confirm its close.
     #[must_use]
     pub fn with_setup_timeout(mut self, setup_timeout: Duration) -> Self {
         self.setup_timeout = setup_timeout;
@@ -555,12 +559,21 @@ impl SshServer {
                 }
             }
         }
-        // A peer that does not confirm the close loses its connection, so
-        // finished channels cannot pile up.
-        let confirmed = timeout(CHANNEL_SETUP_TIMEOUT, async {
-            let _ = write.exit_status(0).await;
+        let _ = timeout(self.setup_timeout, write.exit_status(0)).await;
+        drop(slot);
+        self.close_channel(read, write, &transport).await;
+    }
+
+    /// Closes a channel. A peer that does not confirm the close loses its
+    /// connection, so finished channels cannot pile up.
+    async fn close_channel(
+        &self,
+        mut read: ChannelReadHalf,
+        write: ChannelWriteHalf<Msg>,
+        transport: &SshTransport,
+    ) {
+        let confirmed = timeout(self.setup_timeout, async {
             let _ = write.close().await;
-            drop(slot);
             while !matches!(read.wait().await, None | Some(ChannelMsg::Close)) {}
         })
         .await;
@@ -762,16 +775,18 @@ impl russh::server::Handler for Connection {
         })));
         // A channel that never starts a shell or command is closed, not held.
         let expiring = Arc::downgrade(&waiting);
-        let setup_timeout = self.srv.setup_timeout;
+        let srv = Arc::clone(&self.srv);
+        let transport = Arc::clone(&self.transport);
         tokio::spawn(async move {
-            sleep(setup_timeout).await;
+            sleep(srv.setup_timeout).await;
             let expired = expiring
                 .upgrade()
                 .and_then(|slot| slot.lock().expect("ssh channel lock").take());
             if let Some(expired) = expired {
+                // The quota stays taken until the peer confirms, as in Go.
+                let _slot = expired.slot;
                 let (read, write) = expired.channel.split();
-                drop(read);
-                let _ = write.close().await;
+                srv.close_channel(read, write, &transport).await;
             }
         });
         self.waiting.insert(id, waiting);
