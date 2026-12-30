@@ -1,0 +1,20 @@
+[package]
+name = "noxa-client-video"
+description = "Safe video engine of the native client: camera and screen encode pipeline, VP8 codec, pixel conversion, receive queue with frame dropping, quality presets and camera backgrounds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+noxa-client = { path = "../noxa-client" }
+noxa-netproto = { path = "../noxa-netproto" }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+vp8-decoder = "=0.1.3"
+vp8-encoder = "=0.1.3"
+
+[lints]
+workspace = true
