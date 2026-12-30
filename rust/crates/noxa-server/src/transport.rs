@@ -508,6 +508,17 @@ impl TcpServer {
             tracing::info!(addr = %bound_addr, "TCP control listener started (plaintext!)");
         }
 
+        let file_root = self
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .file_root
+            .clone();
+        crate::avatar_cache::spawn_avatar_pruner(
+            crate::asset_handlers::AssetStorage::new(file_root),
+            self.stop_tx.subscribe(),
+        );
+
         let mut stop_rx = self.stop_tx.subscribe();
         loop {
             if *stop_rx.borrow() {
