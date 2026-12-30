@@ -17,7 +17,9 @@ use std::fs::File;
 #[cfg(not(target_os = "windows"))]
 use std::io::Read as _;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use noxa_client::desktop::{AUDIO_CHANNELS, AUDIO_FRAME};
