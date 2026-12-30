@@ -70,22 +70,24 @@ pub(crate) fn temp_path(path: &Path) -> PathBuf {
     sibling(path, ".go-import-tmp")
 }
 
-fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut head = Vec::new();
-    match File::open(path) {
-        Ok(f) => match f.take(bbolt::PROBE_LEN as u64).read_to_end(&mut head) {
-            // A redb file that another client has open; opening it reports that.
+fn read_head(path: &Path, timeout: Duration) -> Result<Vec<u8>, Error> {
+    retry(timeout, || {
+        let mut head = Vec::new();
+        let file = match File::open(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Some(head)),
+            file => file?,
+        };
+        match file.take(bbolt::PROBE_LEN as u64).read_to_end(&mut head) {
+            // Another client has the redb file open.
             Err(err) if cfg!(windows) && err.raw_os_error() == Some(ERROR_LOCK_VIOLATION) => {
-                head.clear();
+                Ok(None)
             }
             result => {
                 result?;
+                Ok(Some(head))
             }
-        },
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    Ok(head)
+        }
+    })
 }
 
 fn retry<T>(
@@ -118,13 +120,15 @@ fn try_lock(file: &File) -> Result<Option<()>, Error> {
 fn lock_source(path: &Path, timeout: Duration) -> Result<File, Error> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ: u32 = 1;
+    // Lets this process replace the file while it still holds the lock.
+    const FILE_SHARE_DELETE: u32 = 4;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     // bbolt locks a byte std cannot address, but it needs write access, which
     // this share mode excludes.
     retry(timeout, || {
         match fs::OpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .open(path)
         {
             Ok(f) => Ok(Some(f)),
@@ -269,9 +273,11 @@ pub(crate) fn import_go_store(
     timeout: Duration,
 ) -> Result<(), Error> {
     let is_redb = |head: &[u8]| head.starts_with(REDB_MAGIC);
+    // Encrypted redb pages may contain the bbolt magic by chance.
+    let is_bbolt = |head: &[u8]| !is_redb(head) && bbolt::is_bbolt(head);
     let state_file = state_path(path);
-    let head = read_head(path)?;
-    if !bbolt::is_bbolt(&head) && !(is_redb(&head) && state_file.exists()) {
+    let head = read_head(path, timeout)?;
+    if !is_bbolt(&head) && !(is_redb(&head) && state_file.exists()) {
         return Ok(());
     }
 
@@ -280,8 +286,8 @@ pub(crate) fn import_go_store(
     let mut done = Vec::new();
     state.read_to_end(&mut done)?;
     // Another process may have finished the import while this one waited.
-    let head = read_head(path)?;
-    if !bbolt::is_bbolt(&head) {
+    let head = read_head(path, timeout)?;
+    if !is_bbolt(&head) {
         if is_redb(&head) && done != DONE {
             mark_done(&mut state, path)?;
         }
@@ -311,11 +317,7 @@ pub(crate) fn import_go_store(
     build(&temp, content, timeout).map_err(failed)?;
     write_synced(&backup_path(path), &data).map_err(failed)?;
     sync_dir(path).map_err(failed)?;
-    // Windows cannot replace a file that this process still has open.
-    #[cfg(windows)]
-    drop(source);
     fs::rename(&temp, path).map_err(failed)?;
-    sync_dir(path)?;
     // On Unix a Go client may already wait for the lock of the replaced file.
     // Without its headers that client reports an invalid database instead of
     // continuing from the old state.
@@ -325,5 +327,7 @@ pub(crate) fn import_go_store(
         source.write_all_at(&vec![0; data.len().min(bbolt::PROBE_LEN)], 0)?;
         source.sync_all()?;
     }
+    drop(source);
+    sync_dir(path)?;
     mark_done(&mut state, path)
 }

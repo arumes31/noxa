@@ -309,6 +309,21 @@ fn used_store_that_looks_empty_is_refused() {
     p.assert_refused_unchanged(&bad, "contents are missing");
 }
 
+#[test]
+fn redb_store_containing_the_bbolt_magic_is_not_imported() {
+    let p = Profile::new("alice", ALICE);
+    p.open().unwrap().close().unwrap();
+    // Free space of the new store, at an offset where bbolt keeps a header.
+    let mut data = fs::read(p.db()).unwrap();
+    data[4096 + 16..4096 + 20].copy_from_slice(&0xED0C_DAED_u32.to_le_bytes());
+    assert!(crate::bbolt::is_bbolt(&data));
+    fs::write(p.db(), &data).unwrap();
+    if let Err(err) = p.open() {
+        assert!(!err.to_string().contains("previous noXa version"), "{err}");
+        assert!(!err.to_string().contains("out of date"), "{err}");
+    }
+}
+
 /// Page count and newest meta page of a fixture.
 fn meta(data: &[u8]) -> (usize, usize) {
     let u64_at = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
