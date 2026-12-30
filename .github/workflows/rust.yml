@@ -1,9 +1,8 @@
 name: Rust
 
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,6 +28,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Verify crypto-provider policy and golden suites
+        run: bash tools/golden.sh
 
   deny:
     name: Supply chain policy (cargo-deny)

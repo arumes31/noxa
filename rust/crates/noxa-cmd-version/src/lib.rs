@@ -461,13 +461,19 @@ fn read_rust_workspace_version(path: &Path) -> Result<String, Error> {
 }
 
 fn parse_workspace_package_version(src: &str) -> Result<String, String> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut in_workspace_package = false;
+    let mut array_depth: usize = 0;
     let mut found: Option<String> = None;
 
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
         let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
+            continue;
+        }
+        if array_depth > 0 {
+            update_toml_array_depth(line, &mut array_depth);
             continue;
         }
         if line.starts_with('[') {
@@ -482,13 +488,13 @@ fn parse_workspace_package_version(src: &str) -> Result<String, String> {
             in_workspace_package = normalized == "workspace.package";
             continue;
         }
-        if !in_workspace_package {
-            continue;
-        }
         let Some((key, value)) = line.split_once('=') else {
+            update_toml_array_depth(line, &mut array_depth);
             continue;
         };
-        if key.trim() != "version" {
+        let value = value.trim();
+        update_toml_array_depth(value, &mut array_depth);
+        if !in_workspace_package || key.trim() != "version" {
             continue;
         }
         if found.is_some() {
@@ -496,12 +502,41 @@ fn parse_workspace_package_version(src: &str) -> Result<String, String> {
                 "line {line_no}: duplicate version in [workspace.package]"
             ));
         }
-        let parsed = parse_toml_string(value.trim())
+        let parsed = parse_toml_string(value)
             .map_err(|e| format!("line {line_no}: invalid [workspace.package].version: {e}"))?;
         found = Some(parsed);
     }
 
     found.ok_or_else(|| "missing [workspace.package].version".to_string())
+}
+
+fn update_toml_array_depth(line: &str, depth: &mut usize) {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '[' => *depth = depth.saturating_add(1),
+                ']' => *depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn strip_toml_comment(line: &str) -> &str {

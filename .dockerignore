@@ -64,7 +64,7 @@ graphify-out/
 coverage.out
 coverage.txt
 
-# Go module vendoring (we use `go mod download` in the builder)
+# Local vendored dependencies (builds fetch locked dependencies in the builder)
 vendor/
 
 # Docker metadata (avoid recursive context)

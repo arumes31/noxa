@@ -192,7 +192,8 @@ the source but no builds are published; use the web app there. More in the
 ## Building from source (Rust workspace)
 
 `rust/` contains the complete noXa Rust workspace (Rust 2024 edition,
-`#![forbid(unsafe_code)]`, `aws-lc-rs`, zero `ring`) powering the server,
+`#![forbid(unsafe_code)]` on all portable crates with scoped `#[allow(unsafe_code)]`
+for Win32 FFI in `noxa-client-win32`, `aws-lc-rs`, zero `ring`) powering the server,
 operator tools, release tooling, and native Windows desktop client:
 
 - **Server & operator CLIs:** `noxa-server` (`noxa-cmd-server`), `noxa-migrate`

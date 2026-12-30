@@ -18,9 +18,9 @@ describe("overlay anchors", () => {
     });
 
     it("stores anchors as positions the native overlay already understands", () => {
-        const go = readFileSync(new URL("../../gaming_overlay.go", import.meta.url), "utf8");
-        const valid = go.match(/case "center-left", "top-left", "top-right", "bottom-left", "bottom-right", "custom":/);
-        assert.ok(valid, "Go still accepts the six positions");
+        const rs = readFileSync(new URL("../../../rust/crates/noxa-client/src/desktop/gaming_overlay.rs", import.meta.url), "utf8");
+        const valid = rs.match(/"center-left"\s*\|\s*"top-left"\s*\|\s*"top-right"\s*\|\s*"bottom-left"\s*\|\s*"bottom-right"\s*\|\s*"custom"\s*=>/);
+        assert.ok(valid, "Rust still accepts the six positions");
         for (const anchor of OVERLAY_ANCHORS) {
             const placement = anchorPlacement(anchor.id);
             assert.ok(["center-left", "top-left", "top-right", "bottom-left", "bottom-right", "custom"].includes(placement.position));
@@ -86,9 +86,9 @@ describe("game UI presets", () => {
         for (const anchor of OVERLAY_ANCHORS) assert.ok(settingsShellEnglish[`overlay.anchor.${anchor.id}`] && settingsShellGerman[`overlay.anchor.${anchor.id}`]);
     });
 
-    it("accepts exactly the presets Go validates", () => {
-        const go = readFileSync(new URL("../../settings.go", import.meta.url), "utf8");
-        const accepted = go.match(/switch s\.GamingOverlayGameUI \{\s*case ([^:]+):/)[1].match(/"([a-z]*)"/g).map(v => v.slice(1, -1)).filter(Boolean);
+    it("accepts exactly the presets Rust validates", () => {
+        const rs = readFileSync(new URL("../../../rust/crates/noxa-client/src/settings.rs", import.meta.url), "utf8");
+        const accepted = rs.match(/matches!\(\s*s\.gaming_overlay_game_ui\.as_str\(\),\s*([^)]+)\)/)[1].match(/"([a-z]*)"/g).map(v => v.slice(1, -1)).filter(Boolean);
         assert.deepEqual(accepted.sort(), [...GAME_UI_PRESET_IDS].sort());
         assert.equal(gameUIPreset("rts"), "none");
         assert.equal(gameUIPreset(undefined), "none");

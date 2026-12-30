@@ -265,6 +265,15 @@ fn test_cargo_toml_and_json_edge_cases() {
     );
     check_declarations(&root.0).expect("literal string and unrelated table version");
 
+    // Leading UTF-8 BOM and nested multiline arrays before/inside [workspace.package].
+    write_file(
+        &root.0.join("rust/Cargo.toml"),
+        &format!(
+            "\u{feff}[workspace]\nmembers = [\n  [\"nested\", \"[brackets]\"],\n  \"crates/*\",\n]\n\n[workspace.package]\nkeywords = [\n  [\"nested\"],\n]\nversion = \"{ver}\"\n"
+        ),
+    );
+    check_declarations(&root.0).expect("UTF-8 BOM and nested multiline arrays");
+
     // Duplicate version key in [workspace.package] is rejected.
     write_file(
         &root.0.join("rust/Cargo.toml"),

@@ -196,7 +196,7 @@ docker compose -f docker-compose.yml -f compose.media.yml --profile mobile logs 
     sources: [
       { label: 'Configuration reference', href: `${repository}/blob/main/docs/guide/configuration.md#configuration` },
       { label: 'Environment sample', href: `${repository}/blob/main/.env.example` },
-      { label: 'Configuration schema and validation', href: `${repository}/blob/main/internal/config/config.go` },
+      { label: 'Configuration schema and validation', href: `${repository}/blob/main/rust/crates/noxa-config/src/config.rs` },
     ],
   },
   {
@@ -306,7 +306,7 @@ quit</code></pre>
     related: ['roles-permissions', 'configuration', 'operations'],
     sources: [
       { label: 'ServerQuery reference', href: `${repository}/blob/main/docs/guide/serverquery.md#serverquery` },
-      { label: 'Account provisioning tool', href: `${repository}/tree/main/cmd/adduser` },
+      { label: 'Account provisioning tool', href: `${repository}/tree/main/rust/crates/noxa-cmd-adduser` },
       { label: 'Server configuration', href: `${repository}/blob/main/config.yaml` },
     ],
   },

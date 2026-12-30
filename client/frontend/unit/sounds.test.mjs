@@ -225,7 +225,7 @@ test("production triggers only use registered events and obsolete sound paths ar
     }
     assert.doesNotMatch(text, /createOscillator|channel_join\.mp3|playChannelJoin|custom_sounds|function beep|const CUES|const PACKS/);
     assert.ok(!readdirSync(new URL("../src/assets/", import.meta.url)).includes("channel_join.mp3"));
-    const defaults = readFileSync(new URL("../../settings.go", import.meta.url), "utf8");
+    const defaults = readFileSync(new URL("../../../rust/crates/noxa-client/src/settings.rs", import.meta.url), "utf8");
     for (const id of SOUND_EVENTS) assert.ok(defaults.includes('"' + id + '"'), id);
 });
 

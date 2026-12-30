@@ -9,12 +9,12 @@ import { settingsShellEnglish, settingsShellGerman } from "../src/settings-shell
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 
-// JSON names of every field of the Go Settings struct.
-function goSettingsFields() {
-    const source = read("../../settings.go");
-    const body = source.slice(source.indexOf("type Settings struct {"));
-    const struct = body.slice(0, body.indexOf("\n}\n"));
-    return [...struct.matchAll(/json:"([a-z0-9_]+)/g)].map(match => match[1]);
+// JSON names of every field of the Rust Settings struct.
+function rustSettingsFields() {
+    const source = read("../../../rust/crates/noxa-client/src/settings.rs");
+    const match = source.match(/pub struct Settings \{([\s\S]*?)\r?\n\}/);
+    assert.ok(match, "found pub struct Settings in settings.rs");
+    return [...match[1].matchAll(/^\s+pub\s+([a-z0-9_]+):/gm)].map(m => m[1]);
 }
 
 // Dialog sources that read or write saved preferences.
@@ -23,8 +23,8 @@ const UI_SOURCES = ["settings-ui.js", "gaming-overlay-settings.js", "security-se
 
 describe("settings catalogue", () => {
     it("puts every saved preference on exactly one page or names its owner outside the dialog", () => {
-        const fields = goSettingsFields();
-        assert.ok(fields.length > 100, "parsed the Go Settings struct");
+        const fields = rustSettingsFields();
+        assert.ok(fields.length > 100, "parsed the Rust Settings struct");
         const owners = new Map();
         for (const category of SETTINGS_CATEGORIES) {
             for (const key of category.keys) {
@@ -38,7 +38,7 @@ describe("settings catalogue", () => {
         const missing = fields.filter(key => !owners.has(key) && !Object.hasOwn(SETTINGS_OUTSIDE_DIALOG, key));
         assert.deepEqual(missing, [], "saved preferences without a settings page");
         const unknown = [...owners.keys(), ...Object.keys(SETTINGS_OUTSIDE_DIALOG)].filter(key => !fields.includes(key));
-        assert.deepEqual(unknown, [], "catalogue keys the Go settings do not have");
+        assert.deepEqual(unknown, [], "catalogue keys the Rust settings do not have");
     });
 
     it("keeps every page key reachable from a control in the dialog sources", () => {

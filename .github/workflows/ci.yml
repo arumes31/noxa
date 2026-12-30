@@ -173,8 +173,35 @@ jobs:
         working-directory: .
         run: node --test internal/webrtc/testdata/browser_desktop_workload.test.mjs internal/webrtc/testdata/browser_fanout_metrics.test.mjs internal/webrtc/testdata/browser_source_timing.test.mjs
 
+  turn-fixture:
+    name: Build TURN browser test fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+      - name: Build TURN browser fixture binary
+        working-directory: rust
+        run: |
+          CARGO_TARGET_DIR="$RUNNER_TEMP/turn-fixture-target" cargo build --locked -p noxa-turn --example browser_fixture
+          cp "$RUNNER_TEMP/turn-fixture-target/debug/examples/browser_fixture" "$RUNNER_TEMP/browser_fixture"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: turn-browser-fixture
+          path: ${{ runner.temp }}/browser_fixture
+          if-no-files-found: error
+          retention-days: 1
+
   frontend-e2e-shard:
     name: Browser tests (${{ matrix.shard }}/4)
+    needs: [turn-fixture]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -188,6 +215,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Download TURN browser test fixture
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: turn-browser-fixture
+          path: ${{ runner.temp }}/turn-fixture
+      - name: Export TURN browser test fixture path
+        run: |
+          chmod +x "$RUNNER_TEMP/turn-fixture/browser_fixture"
+          echo "NOXA_TURN_FIXTURE_BIN=$RUNNER_TEMP/turn-fixture/browser_fixture" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -278,7 +314,7 @@ jobs:
         working-directory: rust
         run: |
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+          rustup toolchain install "$channel" --profile minimal
           echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
 
       - name: Install PostgreSQL client utilities
@@ -390,6 +426,12 @@ jobs:
           restore_fixture="$(psql --dbname="$restore_db" --tuples-only --no-align --command="$fixture_query")"
           test "$source_fixture" = "$restore_fixture"
 
+  rust-gate:
+    name: Rust workspace & desktop client
+    uses: ./.github/workflows/rust.yml
+    permissions:
+      contents: read
+
   security-gate:
     name: Security analysis
     uses: ./.github/workflows/security.yml
@@ -462,7 +504,7 @@ jobs:
   # It waits for the published release, so no image is published for a
   # version that gets no release.
   docker-publish:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, security-gate, release-publish]
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, rust-gate, security-gate, release-publish]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -538,7 +580,10 @@ jobs:
           test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$NOXA_VERSION"
 
   release-build:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, security-gate]
+    # The standalone libopus job keeps verifying reproducible opus.dll.sha256
+    # builds; bundling opus.dll resumes when native screen-share audio encode
+    # is wired into noxa-client.
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, rust-gate, security-gate]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
     timeout-minutes: 45
@@ -570,17 +615,6 @@ jobs:
           $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
           rustup toolchain install $channel --profile minimal
           "RUSTUP_TOOLCHAIN=$channel" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: bundle libopus (native share audio)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: libopus
-          path: client/internal/nativecapture/libopus
-
-      - name: verify bundled libopus
-        shell: bash
-        working-directory: client/internal/nativecapture/libopus
-        run: sha256sum -c opus.dll.sha256
 
       - name: validate update public-key configuration
         shell: bash
@@ -619,7 +653,7 @@ jobs:
           retention-days: 1
 
   release-build-server:
-    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, security-gate]
+    needs: [build-metadata, proto-contract, mobile-checks, test, frontend-e2e, libopus, rust-gate, security-gate]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
