@@ -260,6 +260,10 @@ impl JitterBuffer {
             }
             return self.play(sequence);
         };
+        // Lost packets whose time was already filled while starving are over:
+        // what is left before this packet's timestamp is all that is missing.
+        let left = (timestamp - time).max(0) + samples as i64 - 1;
+        let next = next.max(sequence - left / samples as i64);
         if sequence == next {
             // In order. The sender may have paused (DTX): wait for its time.
             if timestamp > time && self.millis(now) < due {
@@ -458,6 +462,65 @@ mod tests {
         assert_eq!(stats.concealed, 1);
         let expected: Vec<u8> = (0..100).filter(|n| ![20, 50, 51].contains(n)).collect();
         assert_eq!(run.markers(), expected);
+    }
+
+    #[test]
+    fn a_loss_that_ran_the_buffer_dry_is_concealed_once() {
+        for lost in 1..=3u32 {
+            let mut run = Run::new();
+            for n in 0..50 {
+                run.push(n, f64::from(n) * 20.0);
+            }
+            let next = 50 + lost;
+            // The packet after the gap is late too, so all is filled by then.
+            let arrival = f64::from(next) * 20.0 + 75.0;
+            run.play_until(arrival);
+            let before = run.played.len();
+            run.push(next, arrival);
+            run.play_until(arrival + 20.0);
+            assert_eq!(
+                run.played[before..].first(),
+                Some(&Playout::Decode(packet(next as u8))),
+                "{lost} lost"
+            );
+            let filled = run
+                .played
+                .iter()
+                .filter(|p| matches!(p, Playout::Conceal(_)));
+            assert!(filled.count() as u32 >= lost);
+            assert_eq!(run.jitter.stats().recovered, 0);
+        }
+    }
+
+    #[test]
+    fn a_partly_filled_gap_is_completed_from_the_next_packet() {
+        let mut run = Run::new();
+        for n in 0..50 {
+            run.push(n, f64::from(n) * 20.0);
+        }
+        // Lose 50 and 51. Packet 52 comes when only 50 has been filled.
+        while run.jitter.starved == 0 {
+            run.play_until(run.clock + 1.0);
+        }
+        run.push(52, run.clock);
+        run.play_until(run.clock + 60.0);
+        let end: Vec<_> = run
+            .played
+            .iter()
+            .skip_while(|p| !matches!(p, Playout::Conceal(_)))
+            .take(3)
+            .collect();
+        assert!(
+            matches!(
+                end[..],
+                [
+                    Playout::Conceal(960),
+                    Playout::Recover { .. },
+                    Playout::Decode(_)
+                ]
+            ),
+            "{end:?}"
+        );
     }
 
     #[test]
