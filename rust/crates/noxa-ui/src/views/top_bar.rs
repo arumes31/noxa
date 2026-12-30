@@ -1,9 +1,13 @@
-//! Frameless window top bar (ADR-001): brand, menus, server tabs, quality pill,
-//! updater badge, notifications bell, and custom window controls.
+//! Frameless window top bar (ADR-001):
+//! - Standalone login: minimal 36px native caption bar (`noXa` + drag area + `42x36` controls)
+//! - Connected workspace: 44px Midnight top bar (`menu.js` 5 TS3 dropdown menus,
+//!   scrollable server tabs, `Search or jump to…  Ctrl K` pill, latency quality dot,
+//!   updater pill, notifications bell with unread badge, ALPHA pill, and `42x44` controls).
 
 use egui::{
-    CornerRadius, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, accesskit::Role,
-    scroll_area::ScrollBarVisibility, vec2,
+    Align2, CornerRadius, CursorIcon, PopupCloseBehavior, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2, WidgetInfo, accesskit::Role, pos2, scroll_area::ScrollBarVisibility,
+    vec2,
 };
 
 use crate::animations::AnimationClock;
@@ -14,7 +18,7 @@ use crate::model::{
 use crate::theme::Theme;
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button_sized, named_region,
-    paint_glow, window_control_button, window_control_button_sized,
+    paint_glow, paint_icon, paint_noxa_logo_mark, window_control_button_sized,
 };
 
 /// Height of the minimal standalone login caption bar (`36px`, matching Go/Wails screenshot).
@@ -82,41 +86,7 @@ pub fn render(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let h = bar_rect.height();
-                    if window_control_button_sized(
-                        ui,
-                        theme,
-                        Icon::WindowClose,
-                        "Close window",
-                        true,
-                        h,
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::WindowClose);
-                    }
-                    let (max_icon, max_tip) = if state.window_maximized {
-                        (Icon::WindowRestore, "Restore window")
-                    } else {
-                        (Icon::WindowMaximize, "Maximize window")
-                    };
-                    if window_control_button_sized(ui, theme, max_icon, max_tip, false, h).clicked()
-                    {
-                        state.window_maximized = !state.window_maximized;
-                        actions.push(UiAction::WindowToggleMaximize);
-                    }
-                    if window_control_button_sized(
-                        ui,
-                        theme,
-                        Icon::WindowMinimize,
-                        "Minimize window",
-                        false,
-                        h,
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::WindowMinimize);
-                    }
+                    render_window_controls(ui, theme, state, actions, bar_rect.height());
                 });
             });
         });
@@ -129,17 +99,10 @@ pub fn render(
         ui.horizontal_centered(|ui| {
             ui.add_space(10.0);
 
-            // Brand wordmark (also acts as double-click/drag area for frameless window)
-            let brand_resp = ui.add(
-                egui::Label::new(
-                    egui::RichText::new("noXa")
-                        .size(theme.typography.md)
-                        .strong()
-                        .color(c.accent),
-                )
-                .sense(Sense::click_and_drag()),
-            );
+            // Brand logo mark (22x22) + "noXa" wordmark (with accented 'X', matching `index.html`)
+            let brand_resp = render_topbar_brand(ui, theme);
             if brand_resp.double_clicked() {
+                state.window_maximized = !state.window_maximized;
                 actions.push(UiAction::WindowToggleMaximize);
             } else if brand_resp.drag_started() {
                 actions.push(UiAction::WindowStartDrag);
@@ -147,23 +110,17 @@ pub fn render(
 
             ui.add_space(6.0);
 
-            // Compact top-level menus (Admin suppressed while auth/TOFU/rules gate is active)
-            if button(ui, theme, "Settings", ButtonVariant::Ghost).clicked() {
-                actions.push(UiAction::OpenSettings(SettingsTab::AccountIdentity));
-            }
-            if !auth_gate && button(ui, theme, "Admin", ButtonVariant::Ghost).clicked() {
-                actions.push(UiAction::OpenAdminPanel(AdminTab::Roles));
-            }
-            if button(ui, theme, "About", ButtonVariant::Ghost).clicked() {
-                actions.push(UiAction::OpenAbout);
-            }
+            // 5 TS3-style dropdown menus matching `client/frontend/src/menu.js`:
+            // Connections, Settings, View, Tools, Help
+            render_application_menubar(ui, theme, state, actions, auth_gate);
 
             ui.separator();
 
             // Reserve deterministic right-side budget so unbounded server tabs can NEVER
             // push window controls (minimize/maximize/close) outside the viewport.
-            let mut right_budget = 148.0; // 3x42px window controls + spacing
-            right_budget += 38.0; // Notifications bell
+            let narrow = bar_rect.width() < 1100.0;
+            let mut right_budget = 134.0; // 3x42px edge-to-edge window controls + padding
+            right_budget += 36.0; // Notifications bell
             if state
                 .active_server()
                 .and_then(|srv| srv.latency_ms)
@@ -175,10 +132,10 @@ pub fn render(
                 right_budget += 144.0;
             }
             if !auth_gate {
-                right_budget += 136.0; // "Search  Ctrl+K"
+                right_budget += if narrow { 46.0 } else { 196.0 };
             }
-            if state.alpha_badge.is_some() {
-                right_budget += 64.0;
+            if state.alpha_badge.is_some() && !narrow {
+                right_budget += 62.0;
             }
 
             let add_btn_reserve = 36.0;
@@ -204,7 +161,7 @@ pub fn render(
                                     egui::Frame::NONE
                                         .fill(frame_fill)
                                         .stroke(Stroke::new(1.0, frame_border))
-                                        .corner_radius(CornerRadius::same(theme.radius.md))
+                                        .corner_radius(CornerRadius::same(7))
                                         .inner_margin(egui::Margin::symmetric(8, 4))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
@@ -253,7 +210,10 @@ pub fn render(
                                                         &clean_label,
                                                     )
                                                 });
-                                                if tab_resp.clicked() {
+                                                if tab_resp
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
                                                     select_tab = Some(idx);
                                                 }
 
@@ -302,34 +262,19 @@ pub fn render(
                 actions.push(UiAction::OpenAddServer);
             }
 
-            // Right-aligned tools & frameless window buttons
+            // Right-aligned tools & full-height 44px frameless window buttons
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Close / Maximize-or-Restore / Minimize (right-to-left order!)
-                if window_control_button(ui, theme, Icon::WindowClose, "Close window", true)
-                    .clicked()
-                {
-                    actions.push(UiAction::WindowClose);
-                }
-                let (max_icon, max_tip) = if state.window_maximized {
-                    (Icon::WindowRestore, "Restore window")
-                } else {
-                    (Icon::WindowMaximize, "Maximize window")
-                };
-                if window_control_button(ui, theme, max_icon, max_tip, false).clicked() {
-                    state.window_maximized = !state.window_maximized;
-                    actions.push(UiAction::WindowToggleMaximize);
-                }
-                if window_control_button(ui, theme, Icon::WindowMinimize, "Minimize window", false)
-                    .clicked()
-                {
-                    actions.push(UiAction::WindowMinimize);
-                }
+                // Edge-to-edge 42x44 window controls
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    render_window_controls(ui, theme, state, actions, bar_rect.height());
+                });
 
                 ui.add_space(6.0);
 
-                // Notifications bell (icon-only -> tooltip)
+                // Notifications bell (icon-only -> tooltip) with unread badge counter
                 let bell_tip = format!("Notifications ({} unread)", state.unread_notifications);
-                if icon_button_sized(
+                let bell_resp = icon_button_sized(
                     ui,
                     theme,
                     Icon::Bell,
@@ -337,13 +282,16 @@ pub fn render(
                     vec2(28.0, 28.0),
                     state.unread_notifications > 0,
                     false,
-                )
-                .clicked()
-                {
+                );
+                if state.unread_notifications > 0 {
+                    let dot_c = pos2(bell_resp.rect.right() - 5.0, bell_resp.rect.top() + 6.0);
+                    ui.painter().circle_filled(dot_c, 4.0, c.live_badge);
+                }
+                if bell_resp.clicked() {
                     actions.push(UiAction::OpenNotifications);
                 }
 
-                // Connection latency / quality pill
+                // Connection latency / quality pill (`#voice-latency`)
                 if let Some(srv) = state.active_server()
                     && let Some(ms) = srv.latency_ms
                 {
@@ -354,7 +302,7 @@ pub fn render(
                         ConnectionQuality::Poor => c.danger,
                         ConnectionQuality::Unknown => c.text_faint,
                     };
-                    let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 24.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 26.0), Sense::click());
                     resp.widget_info(|| {
                         WidgetInfo::labeled(
                             Role::Button,
@@ -364,37 +312,34 @@ pub fn render(
                     });
                     if ui.is_rect_visible(rect) {
                         if resp.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(theme.radius.sm),
-                                c.bg_hover,
-                            );
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(6), c.bg_hover);
                         }
                         if resp.has_focus() {
                             ui.painter().rect_stroke(
                                 rect.expand(1.0),
-                                CornerRadius::same(theme.radius.sm.saturating_add(1)),
+                                CornerRadius::same(7),
                                 Stroke::new(2.0, c.border_accent),
                                 StrokeKind::Outside,
                             );
                         }
-                        let center = egui::pos2(rect.left() + 10.0, rect.center().y);
-                        if quality == ConnectionQuality::Good {
-                            paint_glow(ui, center, 3.5, 6, dot.gamma_multiply(0.4));
+                        let center = pos2(rect.left() + 10.0, rect.center().y);
+                        if quality != ConnectionQuality::Unknown {
+                            paint_glow(ui, center, 3.5, 6, dot.gamma_multiply(0.45));
                         }
                         ui.painter().circle_filled(center, 3.5, dot);
                         let g = ui.painter().layout_no_wrap(
                             format!("{ms} ms"),
                             theme.typography.mono_font(theme.typography.sm),
-                            c.text_dim,
+                            if resp.hovered() { c.text } else { c.text_dim },
                         );
                         ui.painter().galley(
-                            egui::pos2(rect.left() + 20.0, rect.center().y - g.size().y * 0.5),
+                            pos2(rect.left() + 20.0, rect.center().y - g.size().y * 0.5),
                             g,
                             c.text_dim,
                         );
                     }
-                    if resp.clicked() {
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         actions.push(UiAction::OpenVoiceDiagnostics);
                     }
                 }
@@ -426,18 +371,374 @@ pub fn render(
                     }
                 }
 
-                // Quick search button (visible text -> NO hover tooltip!; suppressed during auth gate)
-                if !auth_gate
-                    && button(ui, theme, "Search  Ctrl+K", ButtonVariant::Secondary).clicked()
-                {
-                    actions.push(UiAction::OpenQuickSwitcher);
+                // Search or jump to… [Ctrl K] pill (`#quick-switch-open`, suppressed during auth gate)
+                if !auth_gate {
+                    if narrow {
+                        if icon_button_sized(
+                            ui,
+                            theme,
+                            Icon::Search,
+                            "Search or jump to (Ctrl+K)",
+                            vec2(30.0, 30.0),
+                            false,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::OpenQuickSwitcher);
+                        }
+                    } else if render_quick_switch_pill(ui, theme).clicked() {
+                        actions.push(UiAction::OpenQuickSwitcher);
+                    }
                 }
 
-                // Optional ALPHA badge
-                if let Some(badge) = &state.alpha_badge {
+                // Optional ALPHA pill (`#alpha-badge`)
+                if !narrow && let Some(badge) = &state.alpha_badge {
                     badge_pill(ui, theme, &sanitize_display_text(badge), BadgeTone::Warn);
                 }
             });
         });
     });
+}
+
+fn render_window_controls(
+    ui: &mut Ui,
+    theme: &Theme,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    height: f32,
+) {
+    if window_control_button_sized(ui, theme, Icon::WindowClose, "Close window", true, height)
+        .clicked()
+    {
+        actions.push(UiAction::WindowClose);
+    }
+    let (max_icon, max_tip) = if state.window_maximized {
+        (Icon::WindowRestore, "Restore window")
+    } else {
+        (Icon::WindowMaximize, "Maximize window")
+    };
+    if window_control_button_sized(ui, theme, max_icon, max_tip, false, height).clicked() {
+        state.window_maximized = !state.window_maximized;
+        actions.push(UiAction::WindowToggleMaximize);
+    }
+    if window_control_button_sized(
+        ui,
+        theme,
+        Icon::WindowMinimize,
+        "Minimize window",
+        false,
+        height,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::WindowMinimize);
+    }
+}
+
+/// Render the `22x22` circular logo + `noXa` wordmark (with accented `X`) matching `.topbar-brand`.
+fn render_topbar_brand(ui: &mut Ui, theme: &Theme) -> egui::Response {
+    let c = &theme.colors;
+    let font = theme.typography.display_semibold_font(theme.typography.md);
+    let g_no = ui
+        .painter()
+        .layout_no_wrap("no".to_owned(), font.clone(), c.text);
+    let g_x = ui
+        .painter()
+        .layout_no_wrap("X".to_owned(), font.clone(), c.accent);
+    let g_a = ui.painter().layout_no_wrap("a".to_owned(), font, c.text);
+    let logo_sz = 22.0;
+    let gap = 7.0;
+    let w = logo_sz + gap + g_no.size().x + g_x.size().x + g_a.size().x;
+    let h = logo_sz.max(g_no.size().y);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
+    if ui.is_rect_visible(rect) {
+        let logo_rect = Rect::from_min_size(
+            pos2(rect.left(), rect.center().y - logo_sz * 0.5),
+            Vec2::splat(logo_sz),
+        );
+        paint_noxa_logo_mark(ui.painter(), logo_rect, c.accent);
+        let mut x = logo_rect.right() + gap;
+        let y = rect.center().y - g_no.size().y * 0.5;
+        let w_no = g_no.size().x;
+        let w_x = g_x.size().x;
+        ui.painter().galley(pos2(x, y), g_no, c.text);
+        x += w_no;
+        ui.painter().galley(pos2(x, y), g_x, c.accent);
+        x += w_x;
+        ui.painter().galley(pos2(x, y), g_a, c.text);
+    }
+    resp
+}
+
+/// Render the `#quick-switch-open` pill (`[🔍 Search or jump to…  Ctrl K]`) with NO tooltip (visible text).
+fn render_quick_switch_pill(ui: &mut Ui, theme: &Theme) -> egui::Response {
+    let c = &theme.colors;
+    let desired = vec2(186.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Search or jump to"));
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered() || resp.has_focus();
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(8),
+            c.bg_panel,
+            Stroke::new(1.0, if hovered { c.border_accent } else { c.border }),
+            StrokeKind::Inside,
+        );
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(1.0),
+                CornerRadius::same(9),
+                Stroke::new(2.0, c.border_accent),
+                StrokeKind::Outside,
+            );
+        }
+        let fg = if hovered { c.text } else { c.text_dim };
+        let icon_r =
+            Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), Vec2::splat(13.0));
+        paint_icon(ui, Icon::Search, icon_r, fg);
+        ui.painter().text(
+            pos2(rect.left() + 28.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            "Search…",
+            theme.typography.body_font(theme.typography.sm),
+            fg,
+        );
+        let kbd_r = Rect::from_min_max(
+            pos2(rect.right() - 52.0, rect.top() + 5.0),
+            pos2(rect.right() - 7.0, rect.bottom() - 5.0),
+        );
+        ui.painter().rect(
+            kbd_r,
+            CornerRadius::same(4),
+            c.bg_hover,
+            Stroke::new(1.0, c.border),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            kbd_r.center(),
+            Align2::CENTER_CENTER,
+            "Ctrl K",
+            theme.typography.mono_font(10.5),
+            c.text_faint,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// 5 TS3-style dropdown menus matching `client/frontend/src/menu.js`:
+/// `Connections`, `Settings`, `View`, `Tools`, `Help`.
+fn render_application_menubar(
+    ui: &mut Ui,
+    theme: &Theme,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    auth_gate: bool,
+) {
+    let menu_btn = |ui: &mut Ui, label: &str| button(ui, theme, label, ButtonVariant::Ghost);
+
+    // 1. Connections
+    let conn_resp = menu_btn(ui, "Connections");
+    egui::Popup::menu(&conn_resp)
+        .close_behavior(PopupCloseBehavior::CloseOnClick)
+        .show(|ui| {
+            ui.set_min_width(196.0);
+            if ui.button("Connect to server…").clicked() {
+                state.show_login = true;
+                actions.push(UiAction::OpenAddServer);
+            }
+            if !auth_gate && ui.button("Disconnect").clicked() {
+                actions.push(UiAction::DisconnectCurrentTab);
+            }
+            if !state.login.bookmarks.is_empty() {
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("BOOKMARKS")
+                        .size(theme.typography.xs)
+                        .color(theme.colors.text_faint),
+                );
+                let bookmarks: Vec<(usize, String)> = state
+                    .login
+                    .bookmarks
+                    .iter()
+                    .enumerate()
+                    .take(8)
+                    .map(|(i, b)| {
+                        let label = if !b.name.is_empty() {
+                            sanitize_display_text(&b.name)
+                        } else {
+                            sanitize_display_text(&b.addr)
+                        };
+                        (i, label)
+                    })
+                    .collect();
+                for (idx, label) in bookmarks {
+                    if ui.button(label).clicked() {
+                        state.show_login = true;
+                        actions.push(UiAction::SelectBookmark(idx));
+                    }
+                }
+            }
+            ui.separator();
+            if ui.button("Quit noXa").clicked() {
+                actions.push(UiAction::WindowClose);
+            }
+        });
+
+    // 2. Settings
+    let set_resp = menu_btn(ui, "Settings");
+    egui::Popup::menu(&set_resp)
+        .close_behavior(PopupCloseBehavior::CloseOnClick)
+        .show(|ui| {
+            ui.set_min_width(196.0);
+            if ui.button("Application Settings   Ctrl+,").clicked() {
+                actions.push(UiAction::OpenSettings(SettingsTab::AccountIdentity));
+            }
+            if ui.button("Audio & Voice").clicked() {
+                actions.push(UiAction::OpenSettings(SettingsTab::AudioVoice));
+            }
+            if ui.button("Hotkeys & Push-to-Talk").clicked() {
+                actions.push(UiAction::OpenSettings(SettingsTab::HotkeysPtt));
+            }
+            if ui.button("Appearance & Themes").clicked() {
+                actions.push(UiAction::OpenSettings(SettingsTab::AppearanceThemes));
+            }
+            if !auth_gate {
+                ui.separator();
+                let muted = state
+                    .active_server()
+                    .and_then(|s| s.active_call.as_ref())
+                    .is_some_and(|c| c.mic_muted);
+                let deaf = state
+                    .active_server()
+                    .and_then(|s| s.active_call.as_ref())
+                    .is_some_and(|c| c.deafened);
+                if ui
+                    .button(if muted {
+                        "✓ Microphone Muted"
+                    } else {
+                        "Mute Microphone"
+                    })
+                    .clicked()
+                {
+                    actions.push(UiAction::ToggleMicMute);
+                }
+                if ui
+                    .button(if deaf { "✓ Deafened" } else { "Deafen Audio" })
+                    .clicked()
+                {
+                    actions.push(UiAction::ToggleDeafen);
+                }
+            }
+        });
+
+    // 3. View
+    let view_resp = menu_btn(ui, "View");
+    egui::Popup::menu(&view_resp)
+        .close_behavior(PopupCloseBehavior::CloseOnClick)
+        .show(|ui| {
+            ui.set_min_width(196.0);
+            if !auth_gate {
+                let details_open = state.active_server().is_some_and(|s| s.details_open);
+                if ui
+                    .button(if details_open {
+                        "✓ Room Details Panel"
+                    } else {
+                        "Room Details Panel"
+                    })
+                    .clicked()
+                {
+                    if let Some(srv) = state.active_server_mut() {
+                        srv.details_open = !srv.details_open;
+                    }
+                    actions.push(UiAction::ToggleDetailsPanel);
+                }
+                ui.separator();
+            }
+            if ui
+                .button(if state.compact_mode {
+                    "✓ Compact Mode"
+                } else {
+                    "Compact Mode"
+                })
+                .clicked()
+            {
+                state.compact_mode = !state.compact_mode;
+                actions.push(UiAction::ToggleCompactMode);
+            }
+            let dnd = state.settings_draft.settings.dnd_enabled;
+            if ui
+                .button(if dnd {
+                    "✓ Do Not Disturb"
+                } else {
+                    "Do Not Disturb"
+                })
+                .clicked()
+            {
+                actions.push(UiAction::ToggleDnd);
+            }
+            let aot = state.settings_draft.settings.always_on_top;
+            if ui
+                .button(if aot {
+                    "✓ Always on Top"
+                } else {
+                    "Always on Top"
+                })
+                .clicked()
+            {
+                actions.push(UiAction::ToggleAlwaysOnTop);
+            }
+        });
+
+    // 4. Tools (suppressed while auth/TOFU/rules gate is active)
+    if !auth_gate {
+        let tools_resp = menu_btn(ui, "Tools");
+        egui::Popup::menu(&tools_resp)
+            .close_behavior(PopupCloseBehavior::CloseOnClick)
+            .show(|ui| {
+                ui.set_min_width(196.0);
+                if ui.button("Roles Manager").clicked() {
+                    actions.push(UiAction::OpenAdminPanel(AdminTab::Roles));
+                }
+                if ui.button("Ban List & Moderation").clicked() {
+                    actions.push(UiAction::OpenAdminPanel(AdminTab::Moderation));
+                }
+                if ui.button("Audit Log").clicked() {
+                    actions.push(UiAction::OpenAdminPanel(AdminTab::AuditLog));
+                }
+                if ui.button("Webhooks").clicked() {
+                    actions.push(UiAction::OpenAdminPanel(AdminTab::Webhooks));
+                }
+                if ui.button("Channel Invites").clicked() {
+                    actions.push(UiAction::OpenAdminPanel(AdminTab::ChannelInvites));
+                }
+                ui.separator();
+                if ui.button("Unified Search").clicked() {
+                    actions.push(UiAction::OpenUnifiedSearch);
+                }
+                if ui.button("Connection Diagnostics").clicked() {
+                    actions.push(UiAction::OpenVoiceDiagnostics);
+                }
+            });
+    }
+
+    // 5. Help
+    let help_resp = menu_btn(ui, "Help");
+    egui::Popup::menu(&help_resp)
+        .close_behavior(PopupCloseBehavior::CloseOnClick)
+        .show(|ui| {
+            ui.set_min_width(196.0);
+            if ui.button("Check for Updates…").clicked() {
+                actions.push(UiAction::OpenUpdaterModal);
+                actions.push(UiAction::CheckForUpdates);
+            }
+            if ui.button("Devices & Mobile Setup").clicked() {
+                actions.push(UiAction::OpenSettings(SettingsTab::DevicesE2eeTrust));
+            }
+            ui.separator();
+            if ui.button("About noXa").clicked() {
+                actions.push(UiAction::OpenAbout);
+            }
+        });
 }

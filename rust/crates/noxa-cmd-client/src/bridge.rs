@@ -4768,6 +4768,114 @@ impl ClientUiBridge {
                     srv.details_open = !srv.details_open;
                 }
             }
+            UiAction::CollapseAllChannels(collapsed) => {
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    for ch in &mut srv.channels {
+                        ch.collapsed = collapsed;
+                    }
+                }
+            }
+            UiAction::SelectMember(uid) => {
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    srv.selected_member_uid = uid;
+                    if srv.selected_member_uid.is_some() {
+                        srv.details_open = true;
+                    }
+                }
+            }
+            UiAction::OpenMemberDm(peer_uid) => {
+                let title = self
+                    .ui_state
+                    .active_server()
+                    .and_then(|s| s.members.iter().find(|m| m.unique_id == peer_uid))
+                    .map(|m| m.nickname.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| peer_uid.clone());
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    let dm_id = format!("dm:{peer_uid}");
+                    if !srv.dm_conversations.iter().any(|d| d.id == dm_id) {
+                        srv.dm_conversations.insert(
+                            0,
+                            DmConversationItem {
+                                id: dm_id.clone(),
+                                peer_uid,
+                                title,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    srv.active_dm_id = Some(dm_id);
+                    srv.center_mode = CenterViewMode::DirectMessages;
+                    srv.composer_scope = ComposerScope::Direct;
+                }
+                self.refresh_active_server_messages();
+            }
+            UiAction::CopyText(text) => {
+                self.clipboard_last_copied = Some(text);
+                self.push_toast("Copied", "Copied to clipboard.", ToastTone::Info);
+            }
+            UiAction::ToggleCompactMode => {
+                if !already_toggled {
+                    self.ui_state.compact_mode = !self.ui_state.compact_mode;
+                }
+            }
+            UiAction::ToggleDnd => {
+                let next = !self.ui_state.settings_draft.settings.dnd_enabled;
+                if let Ok(updated) = self.app.update_settings(|s| {
+                    s.dnd_enabled = next;
+                }) {
+                    *self
+                        .settings_snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = updated.clone();
+                    self.ui_state.settings_draft.settings.dnd_enabled = updated.dnd_enabled;
+                    if let Some(ref mut committed) = self.ui_state.settings_draft.committed_snapshot
+                    {
+                        committed.dnd_enabled = updated.dnd_enabled;
+                    }
+                }
+                self.push_toast(
+                    "Do Not Disturb",
+                    if next {
+                        "Do Not Disturb enabled."
+                    } else {
+                        "Do Not Disturb disabled."
+                    },
+                    ToastTone::Info,
+                );
+            }
+            UiAction::ToggleAlwaysOnTop => {
+                let next = !self.ui_state.settings_draft.settings.always_on_top;
+                self.host.set_always_on_top(next);
+                if let Ok(updated) = self.app.update_settings(|s| {
+                    s.always_on_top = next;
+                }) {
+                    *self
+                        .settings_snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = updated.clone();
+                    self.ui_state.settings_draft.settings.always_on_top = updated.always_on_top;
+                    if let Some(ref mut committed) = self.ui_state.settings_draft.committed_snapshot
+                    {
+                        committed.always_on_top = updated.always_on_top;
+                    }
+                }
+                self.push_toast(
+                    "Window",
+                    if next {
+                        "Always on top enabled."
+                    } else {
+                        "Always on top disabled."
+                    },
+                    ToastTone::Info,
+                );
+            }
+            UiAction::DisconnectCurrentTab => {
+                if !self.ui_state.servers.is_empty() {
+                    let idx = self.ui_state.active_server_idx;
+                    self.dispatch_ui_action(UiAction::CloseServerTab(idx));
+                }
+            }
 
             // Voice & Stage controls
             UiAction::ToggleMicMute => {

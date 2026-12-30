@@ -874,6 +874,7 @@ pub struct ServerTabState {
     pub active_channel_id: i64,
     pub voice_channel_id: i64,
     pub active_dm_id: Option<String>,
+    pub selected_member_uid: Option<String>,
     pub channel_filter: String,
     pub dm_filter: String,
     pub chat_search_query: String,
@@ -1459,6 +1460,7 @@ pub struct ToastItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
     pub window_maximized: bool,
+    pub compact_mode: bool,
     pub show_login: bool,
     pub alpha_badge: Option<String>,
     pub unread_notifications: u32,
@@ -1480,6 +1482,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             window_maximized: false,
+            compact_mode: false,
             show_login: true,
             alpha_badge: Some("ALPHA".to_owned()),
             unread_notifications: 0,
@@ -1771,11 +1774,19 @@ pub enum UiAction {
     SelectChannel(i64),
     JoinVoiceChannel(i64),
     ToggleChannelCollapse(i64),
+    CollapseAllChannels(bool),
     CreateChannelPrompt,
     OpenDirectMessages,
     SelectDmConversation(String),
     StartNewDm,
     ToggleDetailsPanel,
+    SelectMember(Option<String>),
+    OpenMemberDm(String),
+    CopyText(String),
+    ToggleCompactMode,
+    ToggleDnd,
+    ToggleAlwaysOnTop,
+    DisconnectCurrentTab,
 
     // Voice & Stage controls
     ToggleMicMute,
@@ -1940,6 +1951,7 @@ impl fmt::Debug for UiAction {
             Self::ToggleChannelCollapse(v) => {
                 f.debug_tuple("ToggleChannelCollapse").field(v).finish()
             }
+            Self::CollapseAllChannels(v) => f.debug_tuple("CollapseAllChannels").field(v).finish(),
             Self::CreateChannelPrompt => f.write_str("CreateChannelPrompt"),
             Self::OpenDirectMessages => f.write_str("OpenDirectMessages"),
             Self::SelectDmConversation(v) => {
@@ -1947,6 +1959,13 @@ impl fmt::Debug for UiAction {
             }
             Self::StartNewDm => f.write_str("StartNewDm"),
             Self::ToggleDetailsPanel => f.write_str("ToggleDetailsPanel"),
+            Self::SelectMember(v) => f.debug_tuple("SelectMember").field(v).finish(),
+            Self::OpenMemberDm(v) => f.debug_tuple("OpenMemberDm").field(v).finish(),
+            Self::CopyText(_) => f.write_str("CopyText([REDACTED])"),
+            Self::ToggleCompactMode => f.write_str("ToggleCompactMode"),
+            Self::ToggleDnd => f.write_str("ToggleDnd"),
+            Self::ToggleAlwaysOnTop => f.write_str("ToggleAlwaysOnTop"),
+            Self::DisconnectCurrentTab => f.write_str("DisconnectCurrentTab"),
             Self::ToggleMicMute => f.write_str("ToggleMicMute"),
             Self::ToggleDeafen => f.write_str("ToggleDeafen"),
             Self::SetPttActive(v) => f.debug_tuple("SetPttActive").field(v).finish(),
