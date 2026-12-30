@@ -1,1 +1,0 @@
-internal/defaultavatars/portraits rust/crates/noxa-defaultavatars/portraits

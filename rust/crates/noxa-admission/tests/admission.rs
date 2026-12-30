@@ -436,13 +436,11 @@ fn max_control_envelope_fits_cap() {
     );
 }
 
-/// The constants and the words of the port are the Go package's own:
-/// `rust/admission-rs/proof/constants.txt` is what `constants.go` there
-/// prints from `internal/e2ee/admission`, and `rust/tools/parity.sh` keeps
-/// it current.
+/// The constants and wire strings of this crate match the recorded baseline in
+/// `tests/constants.txt`.
 #[test]
 fn constants_are_what_the_go_package_defines() {
-    let proof = include_str!("../../../admission-rs/proof/constants.txt");
+    let proof = include_str!("constants.txt");
     let m = control_manifest();
     let to = target("b", "b1", 2, false);
     let answer = |r: Result<(), Error>| if r.is_ok() { "accepted" } else { "refused" };

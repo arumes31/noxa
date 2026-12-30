@@ -15,7 +15,7 @@
     <text x="60" y="218" font-size="104" font-weight="800" letter-spacing="-3" fill="#e1e2e7">noXa</text>
     <text x="64" y="272" font-size="29" font-weight="600" fill="#e1e2e7">Voice, video, screen sharing and chat</text>
     <text x="64" y="310" font-size="29" font-weight="600" fill="#b9cacb">on a server you run yourself.</text>
-    <text x="64" y="356" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#849495">Go server · Windows desktop · web app · PostgreSQL</text>
+    <text x="64" y="356" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#849495">Rust server · Windows desktop · web app · PostgreSQL</text>
   </g>
 
   <g id="voice-channel" transform="translate(716 48)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">

@@ -49,4 +49,4 @@ trap cleanup EXIT
 
 # Intentional word splitting: LOADTEST_ARGS is an operator-owned list of flags.
 # shellcheck disable=SC2086
-go run ./cmd/loadtest -clients 100 -duration 45s -webrtc -ice-relay-only $LOADTEST_ARGS
+cargo run --manifest-path rust/Cargo.toml --locked -p noxa-cmd-loadtest --bin noxa-loadtest -- -clients 100 -duration 45s -webrtc -ice-relay-only $LOADTEST_ARGS

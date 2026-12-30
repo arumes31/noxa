@@ -6,8 +6,8 @@ root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
 if [[ "${1:-}" == "--self-test" ]]; then
-  if NOXA_VERIFY_PROTO_CONTRACT_NEGATIVE_UNTRACKED=1 bash "$0"; then
-    echo "proto-contract verifier accepted a missing untracked-stub guard" >&2
+  if NOXA_VERIFY_PROTO_CONTRACT_NEGATIVE_RUST_TESTS=1 bash "$0"; then
+    echo "proto-contract verifier accepted a missing Rust protobuf contract test guard" >&2
     exit 1
   fi
   echo "proto-contract verifier negative check passed"
@@ -53,18 +53,11 @@ for line in buf.splitlines():
 if actual_ignores != expected_ignores:
     raise SystemExit(f"buf.yaml ignore_only scope drifted: {actual_ignores!r}")
 
-generated = Path("buf.gen.yaml").read_text(encoding="utf-8")
-for plugin in ("buf.build/protocolbuffers/go:v1.36.11", "buf.build/grpc/go:v1.5.1"):
-    if f"remote: {plugin}" not in generated:
-        raise SystemExit(f"missing pinned remote plugin {plugin}")
-if "local: protoc-gen-" in generated:
-    raise SystemExit("buf.gen.yaml must not fall back to local protoc-gen plugins")
-
 ci = os.environ.get("NOXA_VERIFY_PROTO_CONTRACT_CI")
 if ci is None:
     ci = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
-if os.getenv("NOXA_VERIFY_PROTO_CONTRACT_NEGATIVE_UNTRACKED"):
-    ci = ci.replace("git status --porcelain --untracked-files=all -- v1", "")
+if os.getenv("NOXA_VERIFY_PROTO_CONTRACT_NEGATIVE_RUST_TESTS"):
+    ci = ci.replace("cargo test --locked -p noxa-grpcserver -p noxa-integrationevents", "")
 
 if "types: [opened, synchronize, reopened, labeled, unlabeled]" not in ci:
     raise SystemExit("ci.yml must rerun pull-request checks when the skip label changes")
@@ -83,15 +76,14 @@ require_job(
     "full-history SHA-pinned checkout",
 )
 require_job(
-    r"actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5.*?go-version-file: go\.mod",
-    "SHA-pinned setup-go using go.mod",
-)
-require_job(
     r"bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6.*?setup_only: true.*?version: 1\.72\.0",
     "SHA-pinned Buf 1.72.0 setup-only action",
 )
 require_job(r"name: lint protobuf contracts\n\s+run: buf lint", "visible buf lint")
-require_job(r"buf generate.*?git status --porcelain --untracked-files=all -- v1", "untracked-aware generated-stub check")
+require_job(
+    r"name: test Rust protobuf contracts\n\s+working-directory: rust\n\s+run: cargo test --locked -p noxa-grpcserver -p noxa-integrationevents",
+    "Rust protobuf contract test suite",
+)
 require_job(
     r"if: github\.event_name == 'pull_request' && !contains\(github\.event\.pull_request\.labels\.\*\.name, 'buf skip breaking'\).*?buf breaking --against.*?\$\{\{ github\.event\.repository\.clone_url \}\}#format=git,commit=\$\{\{ github\.event\.pull_request\.base\.sha \}\}",
     "PR-only exact-base breaking check",
@@ -108,14 +100,8 @@ if re.search(r"(?m)^  (push|pull_request):", security):
     raise SystemExit("security.yml must run only by workflow_call or schedule")
 if "uses: ./.github/workflows/security.yml" not in ci:
     raise SystemExit("ci.yml must call the reusable security workflow")
-if any("gosec" in line for line in ci.splitlines()):
-    raise SystemExit("ci.yml must delegate gosec to security.yml")
-if "matrix.packages" in security or "./v1/..." in security:
-    raise SystemExit("security.yml must use whole-module gosec targets without generated stubs")
-if security.count("gosec -quiet -exclude-generated ./...") != 1:
-    raise SystemExit("security.yml must use the exact whole-module gosec command once")
-for module, directory in (("root", "."), ("client", "client")):
-    target = f"- module: {module}\n            directory: {directory}"
-    if target not in security:
-        raise SystemExit(f"security.yml must scan the {module} module")
+if "setup-go" in ci or "setup-go" in security:
+    raise SystemExit("workflows must not depend on Go toolchains after Rust cutover")
+if "--lockfile=rust/Cargo.lock" not in security or "--lockfile=internal/e2ee/ratchet/rust/Cargo.lock" not in security:
+    raise SystemExit("security.yml must scan both rust/Cargo.lock and internal/e2ee/ratchet/rust/Cargo.lock")
 PY

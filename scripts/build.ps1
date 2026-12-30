@@ -9,45 +9,54 @@ param(
 
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
-Push-Location $projectRoot
+$rustRoot = Join-Path $projectRoot "rust"
+Push-Location $rustRoot
 
 try {
     if ($Target -eq "version") {
-        & go run ./cmd/version
+        & cargo run --locked -p noxa-cmd-version -- -root $projectRoot
         if ($LASTEXITCODE -ne 0) { throw "version calculation failed" }
         exit 0
     }
     if ($Target -eq "check") {
-        & go run ./cmd/version -check
+        & cargo run --locked -p noxa-cmd-version -- -root $projectRoot -check
         if ($LASTEXITCODE -ne 0) { throw "version check failed" }
         exit 0
     }
-    if ($Target -eq "client" -and -not (Get-Command wails -ErrorAction SilentlyContinue)) {
-        throw "Wails CLI is required for a client build. Install it with: go install github.com/wailsapp/wails/v2/cmd/wails@v2.16.0"
+
+    $metaLines = & cargo run --locked -p noxa-cmd-version -- -root $projectRoot -format github
+    if ($LASTEXITCODE -ne 0) { throw "version calculation failed" }
+
+    $meta = @{}
+    foreach ($line in $metaLines) {
+        if ($line -match '^([A-Z0-9_]+)=(.*)$') {
+            $meta[$Matches[1]] = $Matches[2]
+        }
     }
 
-    $versionFlags = (& go run ./cmd/version -format ldflags)
-    if ($LASTEXITCODE -ne 0) { throw "version calculation failed" }
-    $linkerFlags = "-s -w $versionFlags -X=noxa/internal/version.UpdateRepo=$UpdateRepo"
+    $env:NOXA_VERSION = $meta["NOXA_VERSION"]
+    $env:NOXA_COMMIT = $meta["NOXA_COMMIT"]
+    $env:NOXA_BUILD_DATE = $meta["NOXA_BUILD_DATE"]
+    $env:NOXA_DIRTY = $meta["NOXA_DIRTY"]
+    $env:NOXA_UPDATE_REPO = $UpdateRepo
     if ($UpdatePublicKeys) {
-        $linkerFlags += " -X=noxa/internal/version.UpdatePublicKeys=$UpdatePublicKeys"
+        $env:NOXA_UPDATE_PUBLIC_KEYS = $UpdatePublicKeys
     }
+    $env:CARGO_PROFILE_RELEASE_STRIP = "symbols"
+
+    $binDir = Join-Path $projectRoot "bin"
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
     if ($Target -eq "server") {
-        New-Item -ItemType Directory -Force -Path "bin" | Out-Null
-        & go build -trimpath -ldflags $linkerFlags -o bin/noxa-server.exe ./cmd/server
+        & cargo build --release --locked -p noxa-cmd-server --bin noxa-server
         if ($LASTEXITCODE -ne 0) { throw "server build failed" }
+        Copy-Item -Force (Join-Path $rustRoot "target/release/noxa-server.exe") (Join-Path $binDir "noxa-server.exe")
         exit 0
     }
 
-    Push-Location "client"
-    try {
-        & wails build -trimpath -ldflags $linkerFlags
-        if ($LASTEXITCODE -ne 0) { throw "client build failed" }
-    }
-    finally {
-        Pop-Location
-    }
+    & cargo build --release --locked -p noxa-cmd-client --bin noxa-client
+    if ($LASTEXITCODE -ne 0) { throw "client build failed" }
+    Copy-Item -Force (Join-Path $rustRoot "target/release/noxa-client.exe") (Join-Path $binDir "noxa-client.exe")
 }
 finally {
     Pop-Location

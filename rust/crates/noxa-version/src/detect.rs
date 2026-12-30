@@ -635,6 +635,8 @@ fn excluded_source_directory(name: &str) -> bool {
             | "graphify-out"
             | "out"
             | "temp"
+            | "rust/target"
+            | "internal/e2ee/ratchet/rust/target"
             | "client/build/bin"
             | "client/frontend/dist"
             | "client/frontend/playwright-report"

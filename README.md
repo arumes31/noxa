@@ -1,12 +1,13 @@
 <div align="center">
 
-<img src="assets/readme/hero.svg" width="100%" alt="noXa: self-hosted voice, video, screen sharing and chat on a server you run yourself. Go server, Windows desktop client, installable web app, PostgreSQL." />
+<img src="assets/readme/hero.svg" width="100%" alt="noXa: self-hosted voice, video, screen sharing and chat on a server you run yourself. Rust server, Windows desktop client, installable web app, PostgreSQL." />
 
 [![Release](https://img.shields.io/github/v/release/arumes31/noxa?style=flat-square&labelColor=black&logo=github)](https://github.com/arumes31/noxa/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/arumes31/noxa/ci.yml?branch=main&style=flat-square&labelColor=black&logo=githubactions&label=CI)](https://github.com/arumes31/noxa/actions/workflows/ci.yml)
+[![Rust CI](https://img.shields.io/github/actions/workflow/status/arumes31/noxa/rust.yml?branch=main&style=flat-square&labelColor=black&logo=githubactions&label=Rust)](https://github.com/arumes31/noxa/actions/workflows/rust.yml)
 [![Security](https://img.shields.io/github/actions/workflow/status/arumes31/noxa/security.yml?branch=main&style=flat-square&labelColor=black&logo=githubactions&label=security)](https://github.com/arumes31/noxa/actions/workflows/security.yml)
 [![GHCR](https://img.shields.io/badge/ghcr.io-arumes31%2Fnoxa-2496ED?style=flat-square&labelColor=black&logo=docker)](https://github.com/arumes31/noxa/pkgs/container/noxa)
-[![Go](https://img.shields.io/github/go-mod/go-version/arumes31/noxa?style=flat-square&labelColor=black&logo=go)](https://go.dev/)
+[![Rust](https://img.shields.io/badge/Rust-1.100-DEA584?style=flat-square&labelColor=black&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/github/license/arumes31/noxa?style=flat-square&labelColor=black)](LICENSE)
 
 [Try it](#try-it) • [What you can do](#what-you-can-do) • [What is encrypted](#what-is-encrypted) • [Set up a server](#set-up-a-server) • [Use the client](#use-the-client) • [Documentation](#documentation)
@@ -32,7 +33,7 @@ Shared screens show [Big Buck Bunny](https://peach.blender.org/) (c) Blender Fou
 noXa is a voice, video and chat app that you host yourself: voice channels,
 camera and screen sharing, direct and group conversations, and forums. It has
 a Windows desktop client and an installable web app for phones and browsers.
-The server is one Go process with PostgreSQL.
+The server is one Rust binary with PostgreSQL.
 
 ## Why
 
@@ -188,30 +189,33 @@ the source but no builds are published; use the web app there. More in the
 | [Development](docs/guide/development.md) | Building, tests, project structure, branding assets |
 | [Rust workspace map](rust/MAP.md) | Rust rewrite status, crates and golden parity |
 
-## Rust workspace
+## Building from source (Rust workspace)
 
-`rust/` contains the Rust rewrite workspace (**75 crates**, Rust 2024 edition,
-`#![forbid(unsafe_code)]`, `aws-lc-rs`, zero `ring`) targeting wire and
-behavioral parity with the Go server, operator tools and desktop client:
+`rust/` contains the complete noXa Rust workspace (Rust 2024 edition,
+`#![forbid(unsafe_code)]`, `aws-lc-rs`, zero `ring`) powering the server,
+operator tools, release tooling, and native Windows desktop client:
 
 - **Server & operator CLIs:** `noxa-server` (`noxa-cmd-server`), `noxa-migrate`
   (`noxa-cmd-migrate`), `noxa-adduser` (`noxa-cmd-adduser`), `noxa-role-setup`
   (`noxa-cmd-role-setup`), `noxa-loadtest` (`noxa-cmd-loadtest`), `noxa-e2e`
   (`noxa-cmd-e2e`), `noxa-cmd-signrelease`, `noxa-cmd-mkpatch`, `noxa-cmd-version`
-- **Desktop client host & UI:** `noxa-client` (`noxa-cmd-client`, currently a
-  headless software host via `--headless`; native GPU window and Windows OS
-  adapters remain in progress) built on the `noxa-client`, `noxa-client-updater`
-  and `noxa-ui` (`egui`) crates
+- **Windows desktop client:** `noxa-client` (`noxa-cmd-client`) built on
+  `egui`/`eframe`, `noxa-ui`, `noxa-client`, `noxa-client-updater`, and
+  `noxa-client-win32` (Win32 tray, hotkeys, toasts, overlay, audio playback,
+  capture source discovery/thumbnails, and verified `opus.dll` loader).
+  Native hardware GPU screen-share encoding and WASAPI process-loopback capture
+  are still in progress; full WebRTC voice, video and screen sharing are
+  available in the installable PWA (`mobile/`).
 
 ```bash
 cd rust
 cargo test --workspace --locked
 cargo run --locked -p noxa-cmd-server --bin noxa-server -- --version
-cargo run --locked -p noxa-cmd-client --bin noxa-client -- --headless --max-frames 4
+cargo run --locked -p noxa-cmd-client --bin noxa-client -- --version
 ```
 
 See [rust/MAP.md](rust/MAP.md) and [rust/DECISIONS.md](rust/DECISIONS.md) for
-crate parity status, open owner decisions and remaining OS-integration work.
+crate architecture notes and remaining desktop media work.
 
 ## License
 
