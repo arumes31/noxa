@@ -9,6 +9,12 @@ use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
 
+use crate::animations::{
+    CONNECT_QUIP_SWAP_SECS, CONNECT_SPLASH_MIN_VISIBLE_SECS, CONNECT_SPLASH_OUT_SECS,
+    CONNECT_SPLASH_QUIP_SECS, UPDATE_BLOOM_SECS, UPDATE_INTRO_DURATION_SECS,
+    UPDATE_INTRO_REDUCED_DURATION_SECS, UPDATE_LOGO_TWEEN_SECS, connect_quip,
+    shuffled_quip_indices,
+};
 use crate::audio_catalog::SpeechLocale;
 use crate::theme::ThemeId;
 
@@ -242,6 +248,7 @@ pub struct MemberEntry {
     pub streaming: bool,
     pub watching_stream: bool,
     pub connecting: bool,
+    pub key_pending: bool,
     pub role_name: String,
     pub role_color_hex: String,
     pub is_self: bool,
@@ -383,6 +390,25 @@ pub struct VoiceDiagnosticsSummary {
     pub e2ee_epoch: u64,
 }
 
+/// Three-step call connection status (`call-connection.css` #141).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallConnectionPhase {
+    Connecting,
+    Connected,
+    #[default]
+    Media,
+}
+
+impl CallConnectionPhase {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting…",
+            Self::Connected => "Connected",
+            Self::Media => "Voice active",
+        }
+    }
+}
+
 /// Active voice channel or private-call state.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveCallState {
@@ -390,6 +416,8 @@ pub struct ActiveCallState {
     pub label: String,
     pub is_private_call: bool,
     pub incoming_ringing: bool,
+    pub connection_phase: CallConnectionPhase,
+    pub media_direction: String,
     pub duration_secs: u64,
     pub mic_muted: bool,
     pub deafened: bool,
@@ -526,10 +554,19 @@ pub struct RulesPrompt {
     pub accepted_checked: bool,
 }
 
+/// Target field highlighted by a login validation/auth error (`login.css`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoginErrorField {
+    Addr,
+    Nickname,
+    Password,
+    ServerPassword,
+}
+
 /// Login / connect screen state.
 ///
-/// `password` is excluded from serialization and redacted in `Debug` output so
-/// credentials cannot leak into logs, snapshots, or crash reports.
+/// `password` and `server_password` are excluded from serialization and redacted
+/// in `Debug` output so credentials cannot leak into logs, snapshots, or crash reports.
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginFormState {
     pub addr: String,
@@ -537,11 +574,18 @@ pub struct LoginFormState {
     pub display_name: String,
     #[serde(skip)]
     pub password: String,
+    #[serde(skip)]
+    pub server_password: String,
     pub remember_password: bool,
+    pub has_saved_password: bool,
+    pub password_hint: Option<String>,
     pub guest_mode: bool,
     pub connecting: bool,
     pub error: Option<String>,
     pub error_category: Option<String>,
+    pub error_field: Option<LoginErrorField>,
+    pub error_technical_details: Option<String>,
+    pub error_details_expanded: bool,
     pub passkey_prompt: Option<String>,
     pub tofu_prompt: Option<TofuPrompt>,
     pub rules_prompt: Option<RulesPrompt>,
@@ -551,6 +595,9 @@ pub struct LoginFormState {
     pub client_version: String,
     pub options_expanded: bool,
     pub motion_paused: bool,
+    /// When `true`, the login view will request focus on `#login-addr` on the next frame.
+    #[serde(skip)]
+    pub focus_addr_requested: bool,
 }
 
 impl fmt::Debug for LoginFormState {
@@ -560,11 +607,17 @@ impl fmt::Debug for LoginFormState {
             .field("nickname", &self.nickname)
             .field("display_name", &self.display_name)
             .field("password", &"[REDACTED]")
+            .field("server_password", &"[REDACTED]")
             .field("remember_password", &self.remember_password)
+            .field("has_saved_password", &self.has_saved_password)
+            .field("password_hint", &self.password_hint)
             .field("guest_mode", &self.guest_mode)
             .field("connecting", &self.connecting)
             .field("error", &self.error)
             .field("error_category", &self.error_category)
+            .field("error_field", &self.error_field)
+            .field("error_technical_details", &self.error_technical_details)
+            .field("error_details_expanded", &self.error_details_expanded)
             .field("passkey_prompt", &self.passkey_prompt)
             .field("tofu_prompt", &self.tofu_prompt)
             .field("rules_prompt", &self.rules_prompt)
@@ -575,6 +628,170 @@ impl fmt::Debug for LoginFormState {
             .field("options_expanded", &self.options_expanded)
             .field("motion_paused", &self.motion_paused)
             .finish()
+    }
+}
+
+/// Connection-lost / reconnecting overlay state (`connection-overlay.css`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ConnectionOverlayState {
+    Checking,
+    Reconnecting {
+        attempt: u32,
+        next_retry_secs: Option<f32>,
+    },
+    Disconnected {
+        reason: Option<String>,
+    },
+}
+
+/// C04 full-screen connect splash state (`connect-splash.js` / `.css`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectSplashState {
+    pub host: String,
+    pub elapsed_secs: f32,
+    pub settled: bool,
+    pub leaving: bool,
+    pub leaving_elapsed_secs: f32,
+    pub quip_order: Vec<usize>,
+    pub quip_pos: usize,
+    pub quip_timer_secs: f32,
+    pub quip_swap_elapsed: f32,
+    pub german: bool,
+    pub seed: u64,
+}
+
+impl ConnectSplashState {
+    /// Start a new C04 connect splash for `host`.
+    pub fn start(host: impl Into<String>, german: bool, seed: u64) -> Self {
+        Self {
+            host: host.into(),
+            elapsed_secs: 0.0,
+            settled: false,
+            leaving: false,
+            leaving_elapsed_secs: 0.0,
+            quip_order: shuffled_quip_indices(seed, None),
+            quip_pos: 0,
+            quip_timer_secs: 0.0,
+            quip_swap_elapsed: 0.0,
+            german,
+            seed,
+        }
+    }
+
+    /// Return the currently active playful quip string.
+    pub fn current_quip(&self) -> &'static str {
+        let idx = self.quip_order.get(self.quip_pos).copied().unwrap_or(0);
+        connect_quip(idx, self.german)
+    }
+
+    /// Signal that the connection succeeded: stop orbiting comet, rest bars,
+    /// wait until 3s min hold, then fade out over 260ms.
+    pub fn settle(&mut self) {
+        self.settled = true;
+    }
+
+    /// Advance splash timers; returns `false` when the splash has finished and should be removed.
+    pub fn tick(&mut self, dt_secs: f32, reduce_motion: bool) -> bool {
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs.min(0.25)
+        } else {
+            0.0
+        };
+        self.elapsed_secs += dt;
+        self.quip_swap_elapsed = (self.quip_swap_elapsed + dt).min(CONNECT_QUIP_SWAP_SECS);
+
+        if self.settled {
+            if reduce_motion {
+                return false;
+            }
+            if !self.leaving && self.elapsed_secs >= CONNECT_SPLASH_MIN_VISIBLE_SECS {
+                self.leaving = true;
+                self.leaving_elapsed_secs = 0.0;
+            }
+            if self.leaving {
+                self.leaving_elapsed_secs += dt;
+                if self.leaving_elapsed_secs >= CONNECT_SPLASH_OUT_SECS {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Rotate playful quips every 2400ms while connecting
+        self.quip_timer_secs += dt;
+        if self.quip_timer_secs >= CONNECT_SPLASH_QUIP_SECS {
+            self.quip_timer_secs -= CONNECT_SPLASH_QUIP_SECS;
+            self.quip_pos += 1;
+            if self.quip_pos >= self.quip_order.len() {
+                let last = self.quip_order.last().copied();
+                self.seed = self.seed.wrapping_add(1);
+                self.quip_order = shuffled_quip_indices(self.seed, last);
+                self.quip_pos = 0;
+            }
+            self.quip_swap_elapsed = 0.0;
+        }
+        true
+    }
+}
+
+/// C20 post-update intro overlay state (`update-intro.js` / `connect-splash.css`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateIntroState {
+    pub elapsed_secs: f32,
+    pub leaving: bool,
+    pub leaving_elapsed_secs: f32,
+    pub duration_secs: f32,
+}
+
+impl UpdateIntroState {
+    /// Start the 4.5s C20 post-update greeting.
+    pub fn start() -> Self {
+        Self {
+            elapsed_secs: 0.0,
+            leaving: false,
+            leaving_elapsed_secs: 0.0,
+            duration_secs: UPDATE_INTRO_DURATION_SECS,
+        }
+    }
+
+    /// Begin the 260ms fade-out (instant under reduced motion).
+    pub fn begin_leave(&mut self) {
+        if !self.leaving {
+            self.leaving = true;
+            self.leaving_elapsed_secs = 0.0;
+        }
+    }
+
+    /// Advance intro timers; returns `false` when the intro is complete.
+    pub fn tick(&mut self, dt_secs: f32, reduce_motion: bool) -> bool {
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs.min(0.25)
+        } else {
+            0.0
+        };
+        self.elapsed_secs += dt;
+        let max_dur = if reduce_motion {
+            self.duration_secs.min(UPDATE_INTRO_REDUCED_DURATION_SECS)
+        } else {
+            self.duration_secs
+        };
+        if !self.leaving && self.elapsed_secs >= max_dur {
+            if reduce_motion {
+                return false;
+            }
+            self.leaving = true;
+            self.leaving_elapsed_secs = 0.0;
+        }
+        if self.leaving {
+            if reduce_motion {
+                return false;
+            }
+            self.leaving_elapsed_secs += dt;
+            if self.leaving_elapsed_secs >= CONNECT_SPLASH_OUT_SECS {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -618,6 +835,7 @@ pub struct ServerTabState {
     pub server_version: String,
     pub connected: bool,
     pub reconnecting: bool,
+    pub connection_overlay: Option<ConnectionOverlayState>,
     pub latency_ms: Option<u32>,
     pub unread_count: u32,
     pub has_mention: bool,
@@ -975,11 +1193,27 @@ pub enum UpdaterPhase {
     Available,
     Downloading,
     Verifying,
+    Installing,
     ReadyToRestart,
     Error,
 }
 
-/// Top-bar updater indicator and updater progress/restart modal state.
+impl UpdaterPhase {
+    /// Returns `true` while the updater modal must stay open and cannot be closed.
+    pub const fn locks_modal_close(self) -> bool {
+        matches!(self, Self::Downloading | Self::Verifying | Self::Installing)
+    }
+
+    /// Returns `true` when the L04 packet-assembly download view should be displayed.
+    pub const fn is_download_view(self) -> bool {
+        matches!(
+            self,
+            Self::Downloading | Self::Verifying | Self::Installing | Self::ReadyToRestart
+        )
+    }
+}
+
+/// Top-bar updater indicator and L04 updater progress/restart modal state.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdaterBannerState {
     pub visible: bool,
@@ -990,9 +1224,122 @@ pub struct UpdaterBannerState {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub speed_bps: u64,
+    pub is_patch: bool,
+    pub patch_size_bytes: u64,
+    pub cancelling: bool,
     pub countdown_secs: Option<f32>,
+    pub auto_install_secs: Option<f32>,
     pub release_notes: String,
     pub error_message: Option<String>,
+    /// Elapsed time of the `540ms` L04 download bloom animation.
+    #[serde(skip)]
+    pub download_bloom_elapsed: f32,
+    /// Smoothed `[0.0, 1.0]` download ratio currently painted by the L04 packet logo.
+    #[serde(skip)]
+    pub shown_progress_ratio: Option<f32>,
+    #[serde(skip)]
+    pub tween_from_ratio: f32,
+    #[serde(skip)]
+    pub tween_target_ratio: Option<f32>,
+    #[serde(skip)]
+    pub tween_elapsed_secs: f32,
+}
+
+impl UpdaterBannerState {
+    /// Measured download ratio `[0.0, 1.0]` when byte progress is known (`update-core.js`).
+    pub fn measured_ratio(&self) -> Option<f32> {
+        if self.total_bytes > 0 {
+            Some(
+                ((self.downloaded_bytes as f64) / (self.total_bytes as f64)).clamp(0.0, 1.0) as f32,
+            )
+        } else if self.progress_pct.is_finite() && self.progress_pct > 0.0 {
+            Some((self.progress_pct / 100.0).clamp(0.0, 1.0))
+        } else if matches!(
+            self.phase,
+            UpdaterPhase::Verifying | UpdaterPhase::Installing | UpdaterPhase::ReadyToRestart
+        ) {
+            Some(1.0)
+        } else {
+            None
+        }
+    }
+
+    /// Tick L04 download bloom, 420ms cubic-out packet ratio tween, and countdowns.
+    pub fn tick(&mut self, dt_secs: f32, reduce_motion: bool) {
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs.min(0.25)
+        } else {
+            0.0
+        };
+        if self.phase.is_download_view() {
+            if reduce_motion {
+                self.download_bloom_elapsed = UPDATE_BLOOM_SECS;
+            } else {
+                self.download_bloom_elapsed =
+                    (self.download_bloom_elapsed + dt).min(UPDATE_BLOOM_SECS);
+            }
+        } else {
+            self.download_bloom_elapsed = 0.0;
+        }
+
+        let target = self.measured_ratio();
+        if target != self.tween_target_ratio {
+            match (self.shown_progress_ratio, target) {
+                (Some(cur), Some(next)) if next > cur && !reduce_motion => {
+                    self.tween_from_ratio = cur;
+                    self.tween_target_ratio = Some(next);
+                    self.tween_elapsed_secs = 0.0;
+                }
+                _ => {
+                    self.shown_progress_ratio = target;
+                    self.tween_target_ratio = target;
+                    self.tween_elapsed_secs = UPDATE_LOGO_TWEEN_SECS;
+                }
+            }
+        }
+
+        if let Some(goal) = self.tween_target_ratio
+            && self
+                .shown_progress_ratio
+                .is_some_and(|s| (goal - s).abs() > 1e-4)
+        {
+            if reduce_motion {
+                self.shown_progress_ratio = Some(goal);
+                self.tween_elapsed_secs = UPDATE_LOGO_TWEEN_SECS;
+            } else {
+                self.tween_elapsed_secs =
+                    (self.tween_elapsed_secs + dt).min(UPDATE_LOGO_TWEEN_SECS);
+                let t = (self.tween_elapsed_secs / UPDATE_LOGO_TWEEN_SECS).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                self.shown_progress_ratio =
+                    Some(self.tween_from_ratio + (goal - self.tween_from_ratio) * eased);
+            }
+        }
+
+        if let Some(ref mut secs) = self.countdown_secs
+            && secs.is_finite()
+        {
+            *secs = (*secs - dt).max(0.0);
+        }
+        if let Some(ref mut secs) = self.auto_install_secs
+            && secs.is_finite()
+        {
+            *secs = (*secs - dt).max(0.0);
+        }
+    }
+
+    /// Returns `true` when the L04 bloom or packet ratio tween is still animating.
+    pub fn is_animating_l04(&self) -> bool {
+        if self.phase.is_download_view() && self.download_bloom_elapsed < UPDATE_BLOOM_SECS {
+            return true;
+        }
+        if let (Some(cur), Some(goal)) = (self.shown_progress_ratio, self.tween_target_ratio)
+            && (goal - cur).abs() > 1e-4
+        {
+            return true;
+        }
+        false
+    }
 }
 
 /// One search result in the Unified Search modal.
@@ -1080,6 +1427,9 @@ pub struct UiState {
     pub admin_panel: AdminPanelState,
     pub unified_search: UnifiedSearchState,
     pub updater: UpdaterBannerState,
+    pub connect_splash: Option<ConnectSplashState>,
+    pub update_intro: Option<UpdateIntroState>,
+    pub update_transition_blocking: bool,
     pub dialog: DialogState,
     pub toasts: Vec<ToastItem>,
 }
@@ -1098,6 +1448,9 @@ impl Default for UiState {
             admin_panel: AdminPanelState::default(),
             unified_search: UnifiedSearchState::default(),
             updater: UpdaterBannerState::default(),
+            connect_splash: None,
+            update_intro: None,
+            update_transition_blocking: false,
             dialog: DialogState::None,
             toasts: Vec::new(),
         }
@@ -1171,10 +1524,48 @@ impl UiState {
         });
     }
 
-    /// Earliest deadline (in seconds) at which a toast or updater countdown
+    /// Advance connect splash, post-update intro, L04 updater, and reconnect countdowns.
+    pub fn tick_overlays(&mut self, dt_secs: f32, reduce_motion: bool) {
+        if let Some(splash) = self.connect_splash.as_mut()
+            && !splash.tick(dt_secs, reduce_motion)
+        {
+            self.connect_splash = None;
+        }
+        if let Some(intro) = self.update_intro.as_mut()
+            && !intro.tick(dt_secs, reduce_motion)
+        {
+            self.update_intro = None;
+        }
+        self.updater.tick(dt_secs, reduce_motion);
+
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs.min(0.25)
+        } else {
+            0.0
+        };
+        for srv in &mut self.servers {
+            if let Some(ConnectionOverlayState::Reconnecting {
+                next_retry_secs: Some(secs),
+                ..
+            }) = srv.connection_overlay.as_mut()
+                && secs.is_finite()
+            {
+                *secs = (*secs - dt).max(0.0);
+            }
+        }
+    }
+
+    /// Earliest deadline (in seconds) at which a toast, overlay, or updater countdown
     /// needs a repaint even when reduced motion is enabled.
     pub fn next_timer_repaint_secs(&self) -> Option<f32> {
         let mut soonest: Option<f32> = None;
+        let mut consider = |rem: f32| {
+            let clamped = rem.max(0.016);
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(clamped),
+                None => clamped,
+            });
+        };
         for toast in &self.toasts {
             if toast.dismissing {
                 continue;
@@ -1189,27 +1580,45 @@ impl UiState {
             } else {
                 4.0
             };
-            let rem = (dur - age).max(0.016);
-            soonest = Some(match soonest {
-                Some(cur) => cur.min(rem),
-                None => rem,
-            });
+            consider(dur - age);
         }
         if let Some(secs) = self.updater.countdown_secs
             && secs.is_finite()
             && secs > 0.0
         {
-            let rem = secs.clamp(0.016, 0.25);
-            soonest = Some(match soonest {
-                Some(cur) => cur.min(rem),
-                None => rem,
-            });
+            consider(secs.min(0.25));
+        }
+        if let Some(secs) = self.updater.auto_install_secs
+            && secs.is_finite()
+            && secs > 0.0
+        {
+            consider(secs.min(0.25));
+        }
+        if self.connect_splash.is_some() {
+            consider(0.25);
+        }
+        if self.update_intro.is_some() {
+            consider(0.15);
+        }
+        if let Some(srv) = self.active_server()
+            && matches!(
+                srv.connection_overlay,
+                Some(ConnectionOverlayState::Reconnecting {
+                    next_retry_secs: Some(s),
+                    ..
+                }) if s.is_finite() && s > 0.0
+            )
+        {
+            consider(0.25);
         }
         soonest
     }
 
     /// Returns `true` when any continuous visual animation needs frame repaints.
     pub fn has_active_animations(&self) -> bool {
+        if self.connect_splash.is_some() || self.update_intro.is_some() {
+            return true;
+        }
         let login_aurora = matches!(
             ThemeId::from_setting(&self.settings_draft.settings.theme),
             ThemeId::Midnight | ThemeId::ArcticDark | ThemeId::ConsoleDark
@@ -1223,17 +1632,26 @@ impl UiState {
         }
         if matches!(
             self.updater.phase,
-            UpdaterPhase::Checking | UpdaterPhase::Downloading | UpdaterPhase::Verifying
-        ) || self.updater.countdown_secs.is_some()
+            UpdaterPhase::Checking
+                | UpdaterPhase::Downloading
+                | UpdaterPhase::Verifying
+                | UpdaterPhase::Installing
+        ) || self.updater.is_animating_l04()
+            || self.updater.countdown_secs.is_some()
+            || self.updater.auto_install_secs.is_some()
         {
             return true;
         }
         if let Some(srv) = self.active_server()
-            && (srv.members.iter().any(|m| m.speaking || m.connecting)
-                || srv
-                    .active_call
-                    .as_ref()
-                    .is_some_and(|c| c.ptt_active || c.incoming_ringing))
+            && (srv
+                .members
+                .iter()
+                .any(|m| m.speaking || m.connecting || m.key_pending)
+                || srv.active_call.as_ref().is_some_and(|c| {
+                    c.ptt_active
+                        || c.incoming_ringing
+                        || c.connection_phase == CallConnectionPhase::Connecting
+                }))
         {
             return true;
         }
@@ -1271,11 +1689,16 @@ pub enum UiAction {
         nickname: String,
         display_name: String,
         password: String,
+        server_password: String,
         remember_password: bool,
         guest_mode: bool,
     },
     SelectBookmark(usize),
     SelectRecentServer(usize),
+    ToggleBookmark {
+        addr: String,
+        nickname: String,
+    },
     TriggerPasskeyAuth,
     TofuAccept {
         server_addr: String,
@@ -1288,6 +1711,9 @@ pub enum UiAction {
         version: String,
     },
     DeclineServerRules,
+    RetryTabConnection,
+    StopTabReconnect,
+    OpenTabConnectionSettings,
 
     // Channels & DMs
     SelectChannel(i64),
@@ -1377,11 +1803,13 @@ pub enum UiAction {
         channel_id: i64,
     },
 
-    // Updater
+    // Updater & Intro
     CheckForUpdates,
     StartUpdateDownload,
+    CancelUpdateDownload,
     RestartToApplyUpdate,
     DismissUpdater,
+    DismissUpdateIntro,
 
     // Dialogs & toasts
     ConfirmDialogResult {
@@ -1414,6 +1842,7 @@ impl fmt::Debug for UiAction {
                 nickname,
                 display_name,
                 password: _,
+                server_password: _,
                 remember_password,
                 guest_mode,
             } => f
@@ -1422,11 +1851,17 @@ impl fmt::Debug for UiAction {
                 .field("nickname", nickname)
                 .field("display_name", display_name)
                 .field("password", &"[REDACTED]")
+                .field("server_password", &"[REDACTED]")
                 .field("remember_password", remember_password)
                 .field("guest_mode", guest_mode)
                 .finish(),
             Self::SelectBookmark(v) => f.debug_tuple("SelectBookmark").field(v).finish(),
             Self::SelectRecentServer(v) => f.debug_tuple("SelectRecentServer").field(v).finish(),
+            Self::ToggleBookmark { addr, nickname } => f
+                .debug_struct("ToggleBookmark")
+                .field("addr", addr)
+                .field("nickname", nickname)
+                .finish(),
             Self::TriggerPasskeyAuth => f.write_str("TriggerPasskeyAuth"),
             Self::TofuAccept {
                 server_addr,
@@ -1445,6 +1880,9 @@ impl fmt::Debug for UiAction {
                 .field("version", version)
                 .finish(),
             Self::DeclineServerRules => f.write_str("DeclineServerRules"),
+            Self::RetryTabConnection => f.write_str("RetryTabConnection"),
+            Self::StopTabReconnect => f.write_str("StopTabReconnect"),
+            Self::OpenTabConnectionSettings => f.write_str("OpenTabConnectionSettings"),
             Self::SelectChannel(v) => f.debug_tuple("SelectChannel").field(v).finish(),
             Self::JoinVoiceChannel(v) => f.debug_tuple("JoinVoiceChannel").field(v).finish(),
             Self::ToggleChannelCollapse(v) => {
@@ -1554,8 +1992,10 @@ impl fmt::Debug for UiAction {
                 .finish(),
             Self::CheckForUpdates => f.write_str("CheckForUpdates"),
             Self::StartUpdateDownload => f.write_str("StartUpdateDownload"),
+            Self::CancelUpdateDownload => f.write_str("CancelUpdateDownload"),
             Self::RestartToApplyUpdate => f.write_str("RestartToApplyUpdate"),
             Self::DismissUpdater => f.write_str("DismissUpdater"),
+            Self::DismissUpdateIntro => f.write_str("DismissUpdateIntro"),
             Self::ConfirmDialogResult { id, confirmed } => f
                 .debug_struct("ConfirmDialogResult")
                 .field("id", id)

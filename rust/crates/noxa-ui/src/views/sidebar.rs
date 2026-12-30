@@ -414,6 +414,24 @@ pub fn render(
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
+                                                    if member.key_pending {
+                                                        let (kr, _) = ui.allocate_exact_size(
+                                                            vec2(14.0, 14.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        let angle = crate::animations::member_key_spin_angle(
+                                                            anim.elapsed_secs(),
+                                                            anim.reduce_motion(),
+                                                        );
+                                                        crate::views::overlays::paint_spinning_ring(
+                                                            ui,
+                                                            kr.center(),
+                                                            5.0,
+                                                            1.4,
+                                                            c.accent,
+                                                            angle,
+                                                        );
+                                                    }
                                                     if member.streaming {
                                                         badge_pill(
                                                             ui,
@@ -630,6 +648,19 @@ fn render_voice_dock(
             });
 
             ui.add_space(6.0);
+
+            // 3-step call connection status (`call-connection.css` #141):
+            // connecting (1.4s spinning link) -> connected -> media
+            if let Some(call) = &srv.active_call {
+                crate::views::overlays::render_call_connection_status(
+                    ui,
+                    theme,
+                    call.connection_phase,
+                    &call.media_direction,
+                    anim,
+                );
+                ui.add_space(4.0);
+            }
 
             // Push-to-talk hold button (visible text -> NO hover tooltip).
             // Disabled when not connected to voice; tracks pointer-owned hold in egui temp

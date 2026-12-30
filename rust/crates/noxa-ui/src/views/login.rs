@@ -4,30 +4,33 @@
 use std::collections::HashSet;
 
 use egui::{
-    Align2, Color32, CornerRadius, Id, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke,
-    StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, accesskit::Role, epaint::Shadow, pos2,
-    text::LayoutJob, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Response, ScrollArea, Sense, Shape,
+    Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, accesskit::Role, pos2, text::LayoutJob,
+    vec2,
 };
 use noxa_client::TrustStatus;
 use zeroize::Zeroize as _;
 
 use crate::animations::AnimationClock;
-use crate::model::{UiAction, UiState, sanitize_display_text};
+use crate::model::{LoginErrorField, UiAction, UiState, sanitize_display_text};
 use crate::theme::{Theme, ThemeId, rgb};
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, button_enabled, named_region, paint_icon,
-    toggle_switch,
+    paint_noxa_logo_mark, toggle_switch,
 };
 
 const LOGIN_TEXT: Color32 = rgb(0xeaf6fa);
 const LOGIN_LABEL: Color32 = rgb(0xc6dce6);
 const LOGIN_MUTED: Color32 = rgb(0xa1bac7);
-const LOGIN_PLACEHOLDER: Color32 = rgb(0x7c9aa8);
+const LOGIN_PLACEHOLDER: Color32 = rgb(0x93afbc);
 const LOGIN_BORDER: Color32 = rgb(0x34535f);
 const LOGIN_CARD_BORDER: Color32 = rgb(0x294652);
 const LOGIN_STAR: Color32 = rgb(0xffc65d);
 const LOGIN_EDIT_BG: Color32 = rgb(0x102d42);
 const LOGIN_ERROR_CORAL: Color32 = rgb(0xffb0b8);
+const LOGIN_ACCENT_HOVER: Color32 = rgb(0xa0f5fa);
+const LOGIN_ACCENT_ACTIVE: Color32 = rgb(0x44ccdb);
+const LOGIN_ON_ACCENT: Color32 = rgb(0x06212b);
 
 const fn is_aurora_theme(id: ThemeId) -> bool {
     matches!(
@@ -36,7 +39,7 @@ const fn is_aurora_theme(id: ThemeId) -> bool {
     )
 }
 
-/// Render the login & connection onboarding screen.
+/// Render the login & connection onboarding screen (1:1 port of `login.css` + `login-background.js`).
 pub fn render(
     ui: &mut Ui,
     theme: &Theme,
@@ -49,20 +52,29 @@ pub fn render(
     ui.painter()
         .rect_filled(viewport, CornerRadius::ZERO, c.login_bg);
 
-    // Decorative aurora wave + vertical data-rain background on dark themes
-    // (ported from `client/frontend/src/login-background.js`).
+    // Decorative aurora wave + vertical data-rain background on dark themes.
+    // Under `reduce_motion`, start paused (`login-background.js`), while keeping
+    // the Play/Pause button visible so the user can manually override it.
     let show_aurora = is_aurora_theme(theme.id);
     if show_aurora {
-        // Maintain a login-only animation phase so Pause freezes the exact frame
-        // and Play resumes smoothly without resetting or touching the shared clock.
+        let rm_sync_id = Id::unique("login-reduce-motion-sync");
+        let last_rm = ui.ctx().data(|d| d.get_temp::<bool>(rm_sync_id));
+        if last_rm != Some(anim.reduce_motion()) {
+            if anim.reduce_motion() {
+                state.login.motion_paused = true;
+            }
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(rm_sync_id, anim.reduce_motion()));
+        }
+
         let phase_id = Id::unique("login-aurora-phase");
         let now_secs = anim.elapsed_secs();
         let (mut last_secs, mut phase) = ui.ctx().data(|d| {
             d.get_temp::<(f64, f32)>(phase_id)
                 .unwrap_or((now_secs, 0.0))
         });
-        if !state.login.motion_paused && !anim.reduce_motion() {
-            let dt = (now_secs - last_secs).clamp(0.0, 0.25) as f32;
+        if !state.login.motion_paused {
+            let dt = (now_secs - last_secs).clamp(0.0, 0.1) as f32;
             phase += dt * 0.7;
         }
         last_secs = now_secs;
@@ -76,12 +88,12 @@ pub fn render(
             .id_salt("login-screen-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Top-right Pause / Play motion toggle (hidden when system reduce_motion is on)
-                if show_aurora && !anim.reduce_motion() {
-                    ui.add_space(12.0);
+                // Top-right Pause / Play motion toggle (`#login-motion`, always shown on aurora themes)
+                if show_aurora {
+                    ui.add_space(18.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(18.0);
+                            ui.add_space(24.0);
                             if login_motion_toggle(ui, theme, state.login.motion_paused).clicked() {
                                 state.login.motion_paused = !state.login.motion_paused;
                             }
@@ -89,15 +101,15 @@ pub fn render(
                     });
                 }
 
-                // Vertical centering calculation so the card sits comfortably centered
-                // on desktop viewports while remaining scrollable on short windows.
+                // Exact `.login-shell`: width 26.286rem (368px outer -> 308px inner with 30px padding),
+                // ZERO drop shadow (`login.css`), vertically centered with `margin: auto 0`.
                 let estimated_card_h =
                     if state.login.tofu_prompt.is_some() || state.login.rules_prompt.is_some() {
                         410.0
                     } else {
-                        let base = 460.0;
+                        let base = 470.0;
                         let opts = if state.login.options_expanded {
-                            240.0
+                            300.0
                         } else {
                             0.0
                         };
@@ -106,21 +118,19 @@ pub fn render(
                             .bookmarks
                             .len()
                             .saturating_add(state.login.recents.len())
-                            .min(5) as f32;
-                        let recents_h = if recents_n > 0.0 {
-                            52.0 + recents_n * 46.0
-                        } else {
-                            0.0
-                        };
-                        base + opts + recents_h
+                            .clamp(1, 4) as f32;
+                        base + opts + 52.0 + recents_n * 45.0
                     };
                 let top_pad =
-                    ((viewport.height() - estimated_card_h - 90.0) * 0.42).clamp(16.0, 110.0);
+                    ((viewport.height() - estimated_card_h - 104.0) * 0.44).clamp(12.0, 110.0);
                 ui.add_space(top_pad);
 
                 ui.vertical_centered(|ui| {
-                    let card_inner_w = 356.0_f32.min((ui.available_width() - 88.0).max(240.0));
-                    let card_border = if is_aurora_theme(theme.id) {
+                    let narrow = viewport.width() <= 520.0;
+                    let pad = if narrow { 24 } else { 30 };
+                    let card_outer_w = 368.0_f32.min((ui.available_width() - 40.0).max(260.0));
+                    let card_inner_w = (card_outer_w - f32::from(pad * 2)).max(212.0);
+                    let card_border = if show_aurora {
                         LOGIN_CARD_BORDER
                     } else {
                         c.login_border
@@ -130,27 +140,15 @@ pub fn render(
                         .fill(c.login_card)
                         .stroke(Stroke::new(1.0, card_border))
                         .corner_radius(CornerRadius::same(14))
-                        .shadow(Shadow {
-                            offset: [0, 14],
-                            blur: 36,
-                            spread: 0,
-                            color: Color32::from_black_alpha(if theme.id.is_dark() {
-                                120
-                            } else {
-                                32
-                            }),
-                        })
-                        .inner_margin(egui::Margin::same(30))
+                        .inner_margin(egui::Margin::same(pad))
                         .show(ui, |ui| {
                             ui.set_width(card_inner_w);
 
-                            // Active TOFU fingerprint verification gate takes priority
                             if let Some(tofu) = state.login.tofu_prompt.clone() {
                                 render_tofu_card(ui, theme, &tofu, actions);
                                 return;
                             }
 
-                            // Active server rules acceptance gate
                             if state.login.rules_prompt.is_some() {
                                 render_rules_card(ui, theme, state, actions);
                                 return;
@@ -159,10 +157,10 @@ pub fn render(
                             render_connect_form(ui, theme, state, actions, card_inner_w);
                         });
 
-                    // Centered identity & version footer
+                    // Centered identity & version footnote (`login.css` `.identity-footnote`)
                     ui.add_space(18.0);
                     render_identity_footer(ui, theme, state);
-                    ui.add_space(22.0);
+                    ui.add_space(18.0);
                 });
             });
     });
@@ -190,16 +188,14 @@ fn render_connect_form(
         c.login_border
     };
 
-    // Centered brand header inside card: circular cyan (X) voice-bar logo + bold "noXa"
+    // Centered brand header: 58x58 circular logo + 15px gap + Sora 600 38px "noXa"
     ui.vertical_centered(|ui| {
-        let logo_size = (theme.typography.display * 1.8).clamp(44.0, 66.0);
-        let wordmark_font = theme
-            .typography
-            .semibold_font((theme.typography.display * 1.27).round());
+        let logo_size = 58.0_f32;
+        let wordmark_font = theme.typography.display_semibold_font(38.0);
         let wordmark_galley =
             ui.painter()
                 .layout_no_wrap("noXa".to_owned(), wordmark_font, c.login_accent);
-        let gap = 14.0;
+        let gap = 15.0;
         let total_w = logo_size + gap + wordmark_galley.size().x;
         let total_h = logo_size.max(wordmark_galley.size().y);
         let (brand_rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::hover());
@@ -218,10 +214,10 @@ fn render_connect_form(
         }
     });
 
-    ui.add_space(26.0);
+    ui.add_space(33.0);
 
-    let label_size = (theme.typography.body - 1.0).max(11.0);
-    let hint_size = theme.typography.xs;
+    let label_size = 13.0_f32; // .929rem @ 14px
+    let hint_size = 12.0_f32; // .857rem @ 14px
 
     ui.vertical(|ui| {
         // Server field
@@ -230,21 +226,37 @@ fn render_connect_form(
                 .size(label_size)
                 .color(label_color),
         );
-        ui.add_space(5.0);
+        ui.add_space(7.0);
+        let addr_invalid = state.login.error_field == Some(LoginErrorField::Addr);
         let addr_resp = login_text_input(
             ui,
             theme,
             "login-addr",
             &mut state.login.addr,
-            "Server address",
+            "host or host:port",
             false,
+            addr_invalid,
             "Server",
             card_w,
         );
-        if addr_resp.changed() && !state.login.options_expanded {
-            state.login.password.zeroize();
+        if state.login.focus_addr_requested {
+            addr_resp.request_focus();
+            state.login.focus_addr_requested = false;
         }
-        ui.add_space(16.0);
+        if addr_resp.changed() {
+            if state.login.error_field == Some(LoginErrorField::Addr) {
+                state.login.error_field = None;
+            }
+            if !state.login.options_expanded {
+                state.login.password.zeroize();
+                state.login.server_password.zeroize();
+            }
+        }
+        if addr_invalid && let Some(err) = &state.login.error {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(err).size(label_size).color(err_color));
+        }
+        ui.add_space(18.0);
 
         // Account login / guest name field
         ui.label(
@@ -252,7 +264,8 @@ fn render_connect_form(
                 .size(label_size)
                 .color(label_color),
         );
-        ui.add_space(5.0);
+        ui.add_space(7.0);
+        let nick_invalid = state.login.error_field == Some(LoginErrorField::Nickname);
         let nick_resp = login_text_input(
             ui,
             theme,
@@ -260,33 +273,49 @@ fn render_connect_form(
             &mut state.login.nickname,
             "owner",
             false,
+            nick_invalid,
             "Account login or guest name",
             card_w,
         );
-        if nick_resp.changed() && !state.login.options_expanded {
-            state.login.password.zeroize();
+        if nick_resp.changed() {
+            if state.login.error_field == Some(LoginErrorField::Nickname) {
+                state.login.error_field = None;
+            }
+            if !state.login.options_expanded {
+                state.login.password.zeroize();
+                state.login.server_password.zeroize();
+            }
         }
-        ui.add_space(14.0);
+        if nick_invalid && let Some(err) = &state.login.error {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(err).size(label_size).color(err_color));
+        }
+        ui.add_space(16.0);
 
-        // Auto-expand optional details if a passkey prompt is active
-        if state.login.passkey_prompt.is_some() {
+        // Auto-expand optional details if passkey prompt or password field error is active
+        if state.login.passkey_prompt.is_some()
+            || matches!(
+                state.login.error_field,
+                Some(LoginErrorField::Password | LoginErrorField::ServerPassword)
+            )
+        {
             state.login.options_expanded = true;
         }
 
-        // Collapsible "Optional details" accordion row
+        // Collapsible "Optional details" accordion row (`#login-options`)
         if optional_details_toggle(ui, theme, state.login.options_expanded, card_w).clicked() {
             state.login.options_expanded = !state.login.options_expanded;
         }
 
         let mut extra_submitted = false;
         if state.login.options_expanded {
-            ui.add_space(12.0);
+            ui.add_space(17.0);
             ui.label(
                 egui::RichText::new("Display name (optional)")
                     .size(label_size)
                     .color(label_color),
             );
-            ui.add_space(5.0);
+            ui.add_space(7.0);
             let dn_resp = login_text_input(
                 ui,
                 theme,
@@ -294,23 +323,26 @@ fn render_connect_form(
                 &mut state.login.display_name,
                 "Use account name",
                 false,
+                false,
                 "Display name override",
                 card_w,
             );
-            ui.add_space(4.0);
+            ui.add_space(5.0);
             ui.label(
                 egui::RichText::new("Visible to everyone. Your account login stays unchanged.")
                     .size(hint_size)
                     .color(muted_color),
             );
-            ui.add_space(12.0);
+            ui.add_space(16.0);
 
+            // Account password (optional)
             ui.label(
                 egui::RichText::new("Account password (optional)")
                     .size(label_size)
                     .color(label_color),
             );
-            ui.add_space(5.0);
+            ui.add_space(7.0);
+            let pwd_invalid = state.login.error_field == Some(LoginErrorField::Password);
             let pwd_resp = login_text_input(
                 ui,
                 theme,
@@ -318,39 +350,76 @@ fn render_connect_form(
                 &mut state.login.password,
                 "for a registered account",
                 true,
+                pwd_invalid,
                 "Account password",
                 card_w,
             );
+            if pwd_invalid && let Some(err) = &state.login.error {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(err).size(label_size).color(err_color));
+            }
+            ui.add_space(16.0);
+
+            // Server password (optional) — 1:1 with `#login-server-password`
+            ui.label(
+                egui::RichText::new("Server password (optional)")
+                    .size(label_size)
+                    .color(label_color),
+            );
+            ui.add_space(7.0);
+            let spwd_invalid = state.login.error_field == Some(LoginErrorField::ServerPassword);
+            let spwd_resp = login_text_input(
+                ui,
+                theme,
+                "login-server-password",
+                &mut state.login.server_password,
+                "if the server requires one",
+                true,
+                spwd_invalid,
+                "Server password",
+                card_w,
+            );
+            if spwd_invalid && let Some(err) = &state.login.error {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(err).size(label_size).color(err_color));
+            }
+
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if enter && (dn_resp.lost_focus() || pwd_resp.lost_focus()) {
+            if enter && (dn_resp.lost_focus() || pwd_resp.lost_focus() || spwd_resp.lost_focus()) {
                 extra_submitted = true;
             }
-            ui.add_space(10.0);
+            ui.add_space(14.0);
 
-            ui.horizontal(|ui| {
-                toggle_switch(
-                    ui,
-                    theme,
-                    &mut state.login.remember_password,
-                    "Remember password",
-                );
-                ui.label(
-                    egui::RichText::new("Remember password locally")
-                        .size(theme.typography.sm)
-                        .color(label_color),
-                );
-            });
-            ui.add_space(8.0);
+            // Native-style 18x18 checkbox matching `#login-remember-passwords` + `#login-password-hint`
+            login_remember_checkbox(
+                ui,
+                theme,
+                &mut state.login.remember_password,
+                "Remember passwords for this connection",
+                label_color,
+            );
+            let hint_text = state.login.password_hint.as_deref().or(state
+                .login
+                .has_saved_password
+                .then_some("Saved passwords are stored securely on this device."));
+            if let Some(hint) = hint_text {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(28.0);
+                    ui.label(egui::RichText::new(hint).size(hint_size).color(muted_color));
+                });
+            }
+            ui.add_space(12.0);
 
             ui.horizontal(|ui| {
                 toggle_switch(ui, theme, &mut state.login.guest_mode, "Connect as guest");
                 ui.label(
                     egui::RichText::new("Connect as guest")
-                        .size(theme.typography.sm)
+                        .size(hint_size)
                         .color(label_color),
                 );
             });
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
             if button_enabled(
                 ui,
@@ -381,11 +450,11 @@ fn render_connect_form(
                 });
         }
 
-        ui.add_space(18.0);
+        ui.add_space(20.0);
 
         let can_connect = !state.login.connecting && !state.login.addr.trim().is_empty();
         let connect_label = if state.login.connecting {
-            "Connecting..."
+            "Connecting…"
         } else {
             "Connect"
         };
@@ -402,6 +471,7 @@ fn render_connect_form(
                 nickname: state.login.nickname.trim().to_owned(),
                 display_name: state.login.display_name.trim().to_owned(),
                 password: state.login.password.clone(),
+                server_password: state.login.server_password.clone(),
                 remember_password: state.login.remember_password,
                 guest_mode: state.login.guest_mode,
             });
@@ -414,17 +484,54 @@ fn render_connect_form(
             }
         }
 
-        if let Some(err) = &state.login.error {
+        // Structured error box (`#login-error`): outlined coral category pill +
+        // explanation + collapsible Technical details `<details>`.
+        if state.login.error_field.is_none()
+            && let Some(err) = state.login.error.clone()
+        {
             ui.add_space(12.0);
             if let Some(cat) = &state.login.error_category {
-                badge_pill(ui, theme, &sanitize_display_text(cat), BadgeTone::Danger);
+                login_category_pill(ui, theme, &sanitize_display_text(cat), err_color);
                 ui.add_space(4.0);
             }
-            ui.label(egui::RichText::new(err).size(label_size).color(err_color));
+            ui.label(
+                egui::RichText::new(err)
+                    .size(theme.typography.body)
+                    .color(err_color),
+            );
+            if let Some(tech) = state.login.error_technical_details.clone() {
+                ui.add_space(6.0);
+                let toggle_label = if state.login.error_details_expanded {
+                    "Hide technical details"
+                } else {
+                    "Technical details"
+                };
+                if ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(toggle_label)
+                                .size(hint_size)
+                                .color(muted_color),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    state.login.error_details_expanded = !state.login.error_details_expanded;
+                }
+                if state.login.error_details_expanded {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(sanitize_display_text(&tech))
+                            .font(theme.typography.mono_font(theme.typography.xs))
+                            .color(muted_color),
+                    );
+                }
+            }
         }
 
-        // Unified "Recent servers" section (bookmarks with filled gold star +
-        // recent servers with outline gold star + right-aligned Edit button).
+        // Always-visible "Recent servers" panel (`login.css` `.login-recents-panel`)
         render_recent_servers_section(
             ui,
             theme,
@@ -432,8 +539,102 @@ fn render_connect_form(
             actions,
             card_w,
             label_color,
+            muted_color,
             divider_color,
         );
+    });
+}
+
+fn login_category_pill(ui: &mut Ui, theme: &Theme, text: &str, color: Color32) {
+    let upper = text.to_uppercase();
+    let font = theme.typography.medium_font(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(upper, font, color.gamma_multiply(0.85));
+    let desired = vec2(galley.size().x + 16.0, (galley.size().y + 4.0).max(18.0));
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(99),
+            Color32::TRANSPARENT,
+            Stroke::new(1.0, color.gamma_multiply(0.85)),
+            StrokeKind::Inside,
+        );
+        let pos = Align2::CENTER_CENTER
+            .align_size_within_rect(galley.size(), rect)
+            .min;
+        ui.painter().galley(pos, galley, color.gamma_multiply(0.85));
+    }
+}
+
+fn login_remember_checkbox(
+    ui: &mut Ui,
+    theme: &Theme,
+    checked: &mut bool,
+    label: &str,
+    label_color: Color32,
+) {
+    ui.horizontal(|ui| {
+        let (box_rect, box_resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+        box_resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *checked, label));
+        if box_resp.clicked() {
+            *checked = !*checked;
+        }
+        if ui.is_rect_visible(box_rect) {
+            let fill = if *checked {
+                theme.colors.login_accent
+            } else {
+                theme.colors.login_field
+            };
+            let border = if *checked || box_resp.hovered() || box_resp.has_focus() {
+                theme.colors.login_accent
+            } else if is_aurora_theme(theme.id) {
+                LOGIN_BORDER
+            } else {
+                theme.colors.login_border
+            };
+            ui.painter().rect(
+                box_rect,
+                CornerRadius::same(4),
+                fill,
+                Stroke::new(1.0, border),
+                StrokeKind::Inside,
+            );
+            if *checked {
+                let icon_rect = Rect::from_center_size(box_rect.center(), Vec2::splat(13.0));
+                paint_icon(
+                    ui,
+                    Icon::Check,
+                    icon_rect,
+                    if is_aurora_theme(theme.id) {
+                        LOGIN_ON_ACCENT
+                    } else {
+                        theme.colors.on_accent
+                    },
+                );
+            }
+            if box_resp.has_focus() {
+                ui.painter().rect_stroke(
+                    box_rect.expand(2.0),
+                    CornerRadius::same(5),
+                    Stroke::new(2.0, theme.colors.login_accent),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+        let _ = box_resp.on_hover_cursor(CursorIcon::PointingHand);
+
+        ui.add_space(4.0);
+        let lbl_resp = ui
+            .add(
+                egui::Label::new(egui::RichText::new(label).size(12.0).color(label_color))
+                    .sense(Sense::click()),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if lbl_resp.clicked() {
+            *checked = !*checked;
+        }
     });
 }
 
@@ -450,6 +651,7 @@ struct ServerRowEntry {
     display_label: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_recent_servers_section(
     ui: &mut Ui,
     theme: &Theme,
@@ -457,6 +659,7 @@ fn render_recent_servers_section(
     actions: &mut Vec<UiAction>,
     card_w: f32,
     label_color: Color32,
+    muted_color: Color32,
     divider_color: Color32,
 ) {
     let mut rows: Vec<ServerRowEntry> = Vec::new();
@@ -513,184 +716,229 @@ fn render_recent_servers_section(
         });
     }
 
-    if rows.is_empty() {
-        return;
-    }
-
-    ui.add_space(22.0);
+    // `.login-recents-panel`: margin-top 24px, padding-top 19px, border-top 1px #294652
+    ui.add_space(24.0);
     let (div_rect, _) = ui.allocate_exact_size(vec2(card_w, 1.0), Sense::hover());
     ui.painter().hline(
         div_rect.left()..=div_rect.right(),
         div_rect.center().y,
         Stroke::new(1.0, divider_color),
     );
-    ui.add_space(16.0);
+    ui.add_space(19.0);
 
     ui.label(
         egui::RichText::new("Recent servers")
-            .font(theme.typography.medium_font(theme.typography.sm))
+            .font(theme.typography.medium_font(12.0))
             .color(label_color),
     );
     ui.add_space(8.0);
 
-    let is_aurora = is_aurora_theme(theme.id);
-    let mut selected: Option<(ServerRowKind, String, String, bool)> = None;
-    for (row_idx, row) in rows.iter().enumerate() {
-        if row_idx > 0 {
-            let (sep_rect, _) = ui.allocate_exact_size(vec2(card_w, 1.0), Sense::hover());
-            ui.painter().hline(
-                sep_rect.left()..=sep_rect.right(),
-                sep_rect.center().y,
-                Stroke::new(1.0, divider_color),
-            );
-        }
-
-        ui.add_space(4.0);
-        let row_h = 38.0;
-        ui.allocate_ui(vec2(card_w, row_h), |ui| {
-            ui.horizontal_centered(|ui| {
-                // Gold star (filled for bookmark, outline for recent)
-                let star_color = if is_aurora {
-                    LOGIN_STAR
-                } else {
-                    theme.colors.warn
-                };
-                let (star_rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                if ui.is_rect_visible(star_rect) {
-                    paint_star(
-                        ui.painter(),
-                        star_rect.center(),
-                        8.5,
-                        row.starred,
-                        star_color,
-                    );
-                }
-
-                ui.add_space(6.0);
-
-                // Clickable single-line truncated "<nick> @ <addr>" label
-                let edit_w = 50.0;
-                let label_w = (ui.available_width() - edit_w - 8.0).max(80.0);
-                let (lbl_rect, lbl_resp) =
-                    ui.allocate_exact_size(vec2(label_w, row_h), Sense::click());
-                lbl_resp
-                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, &row.display_label));
-                if ui.is_rect_visible(lbl_rect) {
-                    if lbl_resp.has_focus() {
-                        ui.painter().rect_stroke(
-                            lbl_rect.shrink(1.0),
-                            CornerRadius::same(4),
-                            Stroke::new(2.0, theme.colors.border_accent),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    let color = if lbl_resp.hovered() || lbl_resp.has_focus() {
-                        theme.colors.login_accent
-                    } else if is_aurora {
-                        LOGIN_TEXT
-                    } else {
-                        theme.colors.text
-                    };
-                    let mut job = LayoutJob::single_section(
-                        row.display_label.clone(),
-                        egui::TextFormat::simple(
-                            theme.typography.body_font(theme.typography.body),
-                            color,
-                        ),
-                    );
-                    job.wrap.max_width = label_w;
-                    job.wrap.max_rows = 1;
-                    job.wrap.break_anywhere = true;
-                    let galley = ui.painter().layout_job(job);
-                    let pos = pos2(lbl_rect.left(), lbl_rect.center().y - galley.size().y * 0.5);
-                    ui.painter()
-                        .with_clip_rect(lbl_rect)
-                        .galley(pos, galley, color);
-                }
-                if lbl_resp.clicked() {
-                    selected = Some((
-                        match row.kind {
-                            ServerRowKind::Bookmark(i) => ServerRowKind::Bookmark(i),
-                            ServerRowKind::Recent(i) => ServerRowKind::Recent(i),
-                        },
-                        row.addr.clone(),
-                        row.nickname.clone(),
-                        false,
-                    ));
-                }
-
-                // Right-aligned bordered "Edit" pill button (visible text -> no hover tooltip)
-                let (edit_rect, edit_resp) =
-                    ui.allocate_exact_size(vec2(edit_w, 32.0), Sense::click());
-                let edit_a11y = format!("Edit {}", row.display_label);
-                edit_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &edit_a11y));
-                if ui.is_rect_visible(edit_rect) {
-                    let bg = if is_aurora {
-                        LOGIN_EDIT_BG
-                    } else {
-                        theme.colors.bg_panel
-                    };
-                    let border = if edit_resp.hovered() || edit_resp.has_focus() {
-                        theme.colors.login_accent
-                    } else if is_aurora {
-                        LOGIN_BORDER
-                    } else {
-                        theme.colors.login_border
-                    };
-                    ui.painter().rect(
-                        edit_rect,
-                        CornerRadius::same(6),
-                        bg,
-                        Stroke::new(1.0, border),
-                        StrokeKind::Inside,
-                    );
-                    if edit_resp.has_focus() {
-                        ui.painter().rect_stroke(
-                            edit_rect.expand(1.0),
-                            CornerRadius::same(7),
-                            Stroke::new(2.0, theme.colors.border_accent),
-                            StrokeKind::Outside,
-                        );
-                    }
-                    let text_col = if is_aurora {
-                        LOGIN_TEXT
-                    } else {
-                        theme.colors.text
-                    };
-                    ui.painter().text(
-                        edit_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "Edit",
-                        theme.typography.body_font(theme.typography.sm),
-                        text_col,
-                    );
-                }
-                if edit_resp.clicked() {
-                    selected = Some((
-                        match row.kind {
-                            ServerRowKind::Bookmark(i) => ServerRowKind::Bookmark(i),
-                            ServerRowKind::Recent(i) => ServerRowKind::Recent(i),
-                        },
-                        row.addr.clone(),
-                        row.nickname.clone(),
-                        true,
-                    ));
-                }
-            });
-        });
-        ui.add_space(4.0);
+    if rows.is_empty() {
+        ui.label(
+            egui::RichText::new("Your recent servers will appear here.")
+                .size(12.0)
+                .color(muted_color),
+        );
+        return;
     }
 
-    if let Some((kind, addr, nickname, expand_options)) = selected {
-        // Always zeroize any typed password when switching servers or accounts
-        // so credentials can never leak across selections.
+    let is_aurora = is_aurora_theme(theme.id);
+    let mut selected: Option<(ServerRowKind, String, String, bool)> = None;
+    let mut toggle_bookmark: Option<(String, String)> = None;
+
+    // `#login-recents`: max-height 14rem (196px) scrollable list
+    ScrollArea::vertical()
+        .id_salt("login-recents-scroll")
+        .max_height(196.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (row_idx, row) in rows.iter().enumerate() {
+                if row_idx > 0 {
+                    let (sep_rect, _) = ui.allocate_exact_size(vec2(card_w, 1.0), Sense::hover());
+                    ui.painter().hline(
+                        sep_rect.left()..=sep_rect.right(),
+                        sep_rect.center().y,
+                        Stroke::new(1.0, divider_color),
+                    );
+                }
+
+                let row_h = 44.0;
+                ui.allocate_ui(vec2(card_w, row_h), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        // Clickable gold star bookmark toggle (icon-only -> hover tooltip!)
+                        let star_color = if is_aurora {
+                            LOGIN_STAR
+                        } else {
+                            theme.colors.warn
+                        };
+                        let star_tip = if row.starred {
+                            "Remove bookmark"
+                        } else {
+                            "Bookmark server"
+                        };
+                        let (star_rect, star_resp) =
+                            ui.allocate_exact_size(vec2(28.0, row_h), Sense::click());
+                        star_resp.widget_info(|| {
+                            WidgetInfo::selected(Role::Button, true, row.starred, star_tip)
+                        });
+                        if ui.is_rect_visible(star_rect) {
+                            if star_resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    star_rect.shrink(2.0),
+                                    CornerRadius::same(4),
+                                    Stroke::new(2.0, theme.colors.login_accent),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let r = if star_resp.hovered() { 9.5 } else { 8.5 };
+                            paint_star(
+                                ui.painter(),
+                                star_rect.center(),
+                                r,
+                                row.starred,
+                                star_color,
+                            );
+                        }
+                        if star_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(star_tip)
+                            .clicked()
+                        {
+                            toggle_bookmark = Some((row.addr.clone(), row.nickname.clone()));
+                        }
+
+                        ui.add_space(4.0);
+
+                        // Clickable single-line truncated "<nick> @ <addr>" label
+                        let edit_w = 50.0;
+                        let label_w = (ui.available_width() - edit_w - 8.0).max(80.0);
+                        let (lbl_rect, lbl_resp) =
+                            ui.allocate_exact_size(vec2(label_w, 40.0), Sense::click());
+                        lbl_resp.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, &row.display_label)
+                        });
+                        if ui.is_rect_visible(lbl_rect) {
+                            if lbl_resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    lbl_rect.shrink(1.0),
+                                    CornerRadius::same(4),
+                                    Stroke::new(2.0, theme.colors.border_accent),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let color = if lbl_resp.hovered() || lbl_resp.has_focus() {
+                                theme.colors.login_accent
+                            } else if is_aurora {
+                                LOGIN_TEXT
+                            } else {
+                                theme.colors.text
+                            };
+                            let mut job = LayoutJob::single_section(
+                                row.display_label.clone(),
+                                egui::TextFormat::simple(theme.typography.body_font(13.0), color),
+                            );
+                            job.wrap.max_width = label_w;
+                            job.wrap.max_rows = 1;
+                            job.wrap.break_anywhere = true;
+                            let galley = ui.painter().layout_job(job);
+                            let pos =
+                                pos2(lbl_rect.left(), lbl_rect.center().y - galley.size().y * 0.5);
+                            ui.painter()
+                                .with_clip_rect(lbl_rect)
+                                .galley(pos, galley, color);
+                        }
+                        if lbl_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            selected = Some((
+                                match row.kind {
+                                    ServerRowKind::Bookmark(i) => ServerRowKind::Bookmark(i),
+                                    ServerRowKind::Recent(i) => ServerRowKind::Recent(i),
+                                },
+                                row.addr.clone(),
+                                row.nickname.clone(),
+                                false,
+                            ));
+                        }
+
+                        // Right-aligned bordered "Edit" pill button (visible text -> NO hover tooltip)
+                        let (edit_rect, edit_resp) =
+                            ui.allocate_exact_size(vec2(edit_w, 36.0), Sense::click());
+                        let edit_a11y = format!("Edit {}", row.display_label);
+                        edit_resp
+                            .widget_info(|| WidgetInfo::labeled(Role::Button, true, &edit_a11y));
+                        if ui.is_rect_visible(edit_rect) {
+                            let bg = if is_aurora {
+                                LOGIN_EDIT_BG
+                            } else {
+                                theme.colors.bg_panel
+                            };
+                            let border = if edit_resp.hovered() || edit_resp.has_focus() {
+                                theme.colors.login_accent
+                            } else if is_aurora {
+                                LOGIN_BORDER
+                            } else {
+                                theme.colors.login_border
+                            };
+                            ui.painter().rect(
+                                edit_rect,
+                                CornerRadius::same(6),
+                                bg,
+                                Stroke::new(1.0, border),
+                                StrokeKind::Inside,
+                            );
+                            if edit_resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    edit_rect.expand(1.0),
+                                    CornerRadius::same(7),
+                                    Stroke::new(2.0, theme.colors.border_accent),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            let text_col = if is_aurora {
+                                LOGIN_TEXT
+                            } else {
+                                theme.colors.text
+                            };
+                            ui.painter().text(
+                                edit_rect.center(),
+                                Align2::CENTER_CENTER,
+                                "Edit",
+                                theme.typography.body_font(12.0),
+                                text_col,
+                            );
+                        }
+                        if edit_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            selected = Some((
+                                match row.kind {
+                                    ServerRowKind::Bookmark(i) => ServerRowKind::Bookmark(i),
+                                    ServerRowKind::Recent(i) => ServerRowKind::Recent(i),
+                                },
+                                row.addr.clone(),
+                                row.nickname.clone(),
+                                true,
+                            ));
+                        }
+                    });
+                });
+            }
+        });
+
+    if let Some((addr, nickname)) = toggle_bookmark {
+        actions.push(UiAction::ToggleBookmark { addr, nickname });
+    }
+
+    if let Some((kind, addr, nickname, edit_mode)) = selected {
         state.login.password.zeroize();
+        state.login.server_password.zeroize();
         state.login.addr = addr;
         if !nickname.is_empty() {
             state.login.nickname = nickname;
         }
-        if expand_options {
+        if edit_mode {
             state.login.options_expanded = true;
+            state.login.focus_addr_requested = true;
         }
         match kind {
             ServerRowKind::Bookmark(idx) => actions.push(UiAction::SelectBookmark(idx)),
@@ -720,9 +968,9 @@ fn render_identity_footer(ui: &mut Ui, theme: &Theme, state: &UiState) {
         parts.push((label, true));
     }
 
-    let font_body = theme.typography.body_font(theme.typography.sm);
-    let font_mono = theme.typography.mono_font(theme.typography.sm);
-    let gap = 14.0;
+    let font_body = theme.typography.body_font(12.0);
+    let font_mono = theme.typography.mono_font(12.0);
+    let gap = 12.0;
     let galleys: Vec<_> = parts
         .into_iter()
         .map(|(text, is_mono)| {
@@ -756,7 +1004,7 @@ fn render_identity_footer(ui: &mut Ui, theme: &Theme, state: &UiState) {
     }
 }
 
-/// Custom tall sleek login input matching `#login-overlay .login-card input`.
+/// Custom 46px tall sleek login input matching `#login-overlay .login-card input`.
 #[allow(clippy::too_many_arguments)]
 fn login_text_input(
     ui: &mut Ui,
@@ -765,12 +1013,19 @@ fn login_text_input(
     value: &mut String,
     placeholder: &str,
     password: bool,
+    invalid: bool,
     accessible_label: &str,
     width: f32,
 ) -> Response {
     let c = &theme.colors;
     let is_aurora = is_aurora_theme(theme.id);
-    let border_idle = if is_aurora {
+    let border_idle = if invalid {
+        if is_aurora {
+            LOGIN_ERROR_CORAL
+        } else {
+            c.danger
+        }
+    } else if is_aurora {
         LOGIN_BORDER
     } else {
         c.login_border
@@ -785,17 +1040,17 @@ fn login_text_input(
     let id = ui.make_persistent_id(salt);
     let has_focus = ui.memory(|m| m.has_focus(id));
     let stroke = if has_focus {
-        Stroke::new(1.5, c.login_accent)
+        Stroke::new(2.0, c.login_accent)
     } else {
         Stroke::new(1.0, border_idle)
     };
 
-    let input_size = theme.typography.md;
+    let input_size = 14.0_f32;
     let frame_resp = egui::Frame::NONE
         .fill(c.login_field)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(12, 11))
+        .inner_margin(egui::Margin::symmetric(12, 13))
         .show(ui, |ui| {
             ui.set_width((width - 24.0).max(120.0));
             let edit = TextEdit::singleline(value)
@@ -825,9 +1080,9 @@ fn optional_details_toggle(ui: &mut Ui, theme: &Theme, expanded: bool, width: f3
     if ui.is_rect_visible(rect) {
         if resp.has_focus() {
             ui.painter().rect_stroke(
-                rect.expand(1.0),
+                rect.expand(2.0),
                 CornerRadius::same(4),
-                Stroke::new(2.0, theme.colors.border_accent),
+                Stroke::new(2.0, theme.colors.login_accent),
                 StrokeKind::Outside,
             );
         }
@@ -846,24 +1101,22 @@ fn optional_details_toggle(ui: &mut Ui, theme: &Theme, expanded: bool, width: f3
             pos2(rect.left(), rect.center().y),
             Align2::LEFT_CENTER,
             "Optional details",
-            theme
-                .typography
-                .body_font((theme.typography.body - 1.0).max(11.0)),
+            theme.typography.body_font(13.0),
             color,
         );
         let chev_rect =
             Rect::from_center_size(pos2(rect.right() - 8.0, rect.center().y), vec2(15.0, 15.0));
-        if expanded {
-            paint_chevron_up(ui.painter(), chev_rect, color);
+        let icon = if expanded {
+            Icon::ChevronUp
         } else {
-            paint_icon(ui, Icon::ChevronDown, chev_rect, color);
-        }
+            Icon::ChevronDown
+        };
+        paint_icon(ui, icon, chev_rect, color);
     }
-    resp
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Full-width primary `Connect  ->` button matching `#login-connect` while
-/// adapting cleanly to Light, HighContrast, and custom accent themes.
+/// Full-width 49px primary `Connect ->` button matching `#login-connect` (`login.css`).
 fn login_primary_connect_button(
     ui: &mut Ui,
     theme: &Theme,
@@ -872,22 +1125,29 @@ fn login_primary_connect_button(
     width: f32,
 ) -> Response {
     let c = &theme.colors;
+    let is_aurora = is_aurora_theme(theme.id);
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 46.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 49.0), sense);
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
 
     if ui.is_rect_visible(rect) {
         let base_fill = c.login_accent;
         let fill = if !enabled {
-            base_fill.gamma_multiply(0.55)
+            base_fill.gamma_multiply(0.65)
         } else if resp.is_pointer_button_down_on() {
-            base_fill.lerp_to_gamma(Color32::BLACK, 0.14)
+            if is_aurora {
+                LOGIN_ACCENT_ACTIVE
+            } else {
+                base_fill.lerp_to_gamma(Color32::BLACK, 0.14)
+            }
         } else if resp.hovered() {
-            if theme.id.is_dark() {
+            if is_aurora {
+                LOGIN_ACCENT_HOVER
+            } else if theme.id.is_dark() {
                 base_fill.lerp_to_gamma(Color32::WHITE, 0.22)
             } else {
                 base_fill.lerp_to_gamma(Color32::BLACK, 0.10)
@@ -898,35 +1158,40 @@ fn login_primary_connect_button(
         ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
         if resp.has_focus() {
             ui.painter().rect_stroke(
-                rect.expand(2.0),
+                rect.expand(3.0),
                 CornerRadius::same(8),
-                Stroke::new(2.0, c.text),
+                Stroke::new(2.0, if is_aurora { LOGIN_TEXT } else { c.text }),
                 StrokeKind::Outside,
             );
         }
-        let fg = if enabled {
-            c.on_accent
+        let fg = if is_aurora {
+            LOGIN_ON_ACCENT
         } else {
-            c.on_accent.gamma_multiply(0.75)
+            c.on_accent
         };
+        let fg = if enabled { fg } else { fg.gamma_multiply(0.75) };
         ui.painter().text(
             pos2(rect.left() + 16.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            theme.typography.semibold_font(theme.typography.md),
+            theme.typography.semibold_font(14.0),
             fg,
         );
         let arrow_rect =
-            Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(18.0, 18.0));
+            Rect::from_center_size(pos2(rect.right() - 25.0, rect.center().y), vec2(19.0, 19.0));
         paint_icon(ui, Icon::ArrowRight, arrow_rect, fg);
     }
-    resp
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
-/// Top-right `|| Pause` / `Play` motion toggle button matching `#login-motion`.
+/// Top-right stroked `|| Pause` / `Play` motion toggle button matching `#login-motion`.
 fn login_motion_toggle(ui: &mut Ui, theme: &Theme, paused: bool) -> Response {
     let label = if paused { "Play" } else { "Pause" };
-    let (rect, resp) = ui.allocate_exact_size(vec2(82.0, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(84.0, 34.0), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     if ui.is_rect_visible(rect) {
         let border = if resp.hovered() || resp.has_focus() {
@@ -943,110 +1208,49 @@ fn login_motion_toggle(ui: &mut Ui, theme: &Theme, paused: bool) -> Response {
         );
         if resp.has_focus() {
             ui.painter().rect_stroke(
-                rect.expand(1.0),
+                rect.expand(2.0),
                 CornerRadius::same(7),
-                Stroke::new(2.0, theme.colors.border_accent),
+                Stroke::new(2.0, theme.colors.login_accent),
                 StrokeKind::Outside,
             );
         }
-        let icon_c = pos2(rect.left() + 18.0, rect.center().y);
+        let icon_c = pos2(rect.left() + 19.0, rect.center().y);
+        let stroke = Stroke::new(1.7, LOGIN_TEXT);
         if paused {
-            ui.painter().add(Shape::convex_polygon(
+            // Stroked play triangle matching `#login-overlay svg` (stroke-width 1.7, fill: none)
+            ui.painter().add(Shape::closed_line(
                 vec![
                     pos2(icon_c.x - 4.0, icon_c.y - 5.0),
                     pos2(icon_c.x + 5.0, icon_c.y),
                     pos2(icon_c.x - 4.0, icon_c.y + 5.0),
                 ],
-                LOGIN_TEXT,
-                Stroke::NONE,
+                stroke,
             ));
         } else {
-            let st = Stroke::new(1.7, LOGIN_TEXT);
             ui.painter().line_segment(
                 [
                     pos2(icon_c.x - 3.0, icon_c.y - 5.0),
                     pos2(icon_c.x - 3.0, icon_c.y + 5.0),
                 ],
-                st,
+                stroke,
             );
             ui.painter().line_segment(
                 [
                     pos2(icon_c.x + 3.0, icon_c.y - 5.0),
                     pos2(icon_c.x + 3.0, icon_c.y + 5.0),
                 ],
-                st,
+                stroke,
             );
         }
         ui.painter().text(
-            pos2(rect.left() + 31.0, rect.center().y),
+            pos2(rect.left() + 33.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            theme.typography.body_font(theme.typography.sm),
+            theme.typography.body_font(12.0),
             LOGIN_TEXT,
         );
     }
-    resp
-}
-
-/// Paint the vector circular cyan `(X)` voice-bar logo mark matching
-/// `client/frontend/public/branding/logo.png`.
-fn paint_noxa_logo_mark(painter: &egui::Painter, rect: Rect, accent: Color32) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.5;
-    let ring_color = accent.lerp_to_gamma(rgb(0x18a7c4), 0.25);
-
-    // Outer circular ring
-    painter.circle_stroke(
-        c,
-        r - 1.5,
-        Stroke::new((r * 0.095).clamp(2.0, 3.2), ring_color),
-    );
-
-    // Symmetrical voice equalizer bars on left & right of the X
-    let bar_w = (r * 0.075).clamp(1.8, 2.6);
-    // (normalized_x_offset_from_center, normalized_half_height)
-    let bars: &[(f32, f32)] = &[
-        (0.32, 0.06),
-        (0.42, 0.17),
-        (0.52, 0.25),
-        (0.62, 0.34),
-        (0.72, 0.19),
-        (0.81, 0.11),
-        (0.89, 0.045),
-    ];
-    for &(nx, nh) in bars {
-        let h = (nh * r).max(bar_w * 0.5);
-        let col = accent.lerp_to_gamma(rgb(0x1398bb), (nx - 0.3).clamp(0.0, 0.7) * 0.55);
-        for sign in [-1.0_f32, 1.0_f32] {
-            let bx = c.x + sign * nx * r;
-            let bar_rect = Rect::from_center_size(pos2(bx, c.y), vec2(bar_w, h * 2.0));
-            painter.rect_filled(
-                bar_rect,
-                CornerRadius::same((bar_w * 0.5).ceil() as u8),
-                col,
-            );
-        }
-    }
-
-    // Crisp geometric X in center
-    let x_half_w = r * 0.42;
-    let x_half_h = r * 0.46;
-    let arm_w = r * 0.17;
-    let arm1 = vec![
-        pos2(c.x - x_half_w, c.y - x_half_h),
-        pos2(c.x - x_half_w + arm_w, c.y - x_half_h),
-        pos2(c.x + x_half_w, c.y + x_half_h),
-        pos2(c.x + x_half_w - arm_w, c.y + x_half_h),
-    ];
-    let arm2 = vec![
-        pos2(c.x + x_half_w - arm_w, c.y - x_half_h),
-        pos2(c.x + x_half_w, c.y - x_half_h),
-        pos2(c.x - x_half_w + arm_w, c.y + x_half_h),
-        pos2(c.x - x_half_w, c.y + x_half_h),
-    ];
-    let x_fill = accent.lerp_to_gamma(rgb(0x28bfd4), 0.18);
-    painter.add(Shape::convex_polygon(arm1, x_fill, Stroke::NONE));
-    painter.add(Shape::convex_polygon(arm2, x_fill, Stroke::NONE));
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Paint a crisp 5-point vector star (filled for bookmarks, outline for recents).
@@ -1062,7 +1266,6 @@ fn paint_star(painter: &egui::Painter, center: Pos2, outer_r: f32, filled: bool,
         ));
     }
     if filled {
-        // Fan triangles from center so concave star fills cleanly in egui.
         for i in 0..10 {
             let a = pts[i];
             let b = pts[(i + 1) % 10];
@@ -1077,26 +1280,13 @@ fn paint_star(painter: &egui::Painter, center: Pos2, outer_r: f32, filled: bool,
     }
 }
 
-fn paint_chevron_up(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let s = rect.width().min(rect.height()).max(6.0);
-    let c = rect.center();
-    let x0 = c.x - s * 0.5;
-    let y0 = c.y - s * 0.5;
-    let pt = |nx: f32, ny: f32| pos2(x0 + nx * s, y0 + ny * s);
-    let sw = (s * 0.11).clamp(1.2, 2.2);
-    painter.add(Shape::line(
-        vec![pt(0.22, 0.66), pt(0.50, 0.34), pt(0.78, 0.66)],
-        Stroke::new(sw, color),
-    ));
-}
-
 /// Deterministic pseudo-random helper matching `login-background.js`.
 fn aurora_random(seed: f32) -> f32 {
-    let v = (seed * 127.1 + 311.7).sin() * 43_758.547;
+    let v = (seed * 127.1 + 311.7).sin() * 43_758.545;
     v - v.floor()
 }
 
-/// Convert `hsla(hue_deg, 85%, 65%, alpha)` to premultiplied `Color32`.
+/// Convert `hsla(hue_deg, 85%, 65%, alpha)` to `Color32`.
 fn hsla_to_color32(hue_deg: f32, sat: f32, light: f32, alpha: f32) -> Color32 {
     let h = hue_deg.rem_euclid(360.0) / 60.0;
     let c = (1.0 - (2.0 * light - 1.0).abs()) * sat;
@@ -1122,8 +1312,8 @@ fn hsla_to_color32(hue_deg: f32, sat: f32, light: f32, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
-/// Paint the animated aurora waves + vertical rain streaks ported from
-/// `client/frontend/src/login-background.js`.
+/// Paint the full-density animated aurora waves + vertical rain streaks + radial
+/// center vignette ported 1:1 from `client/frontend/src/login-background.js` & `login.css`.
 fn paint_aurora_rain(ui: &Ui, viewport: Rect, time: f32) {
     let width = viewport.width();
     let height = viewport.height();
@@ -1134,11 +1324,11 @@ fn paint_aurora_rain(ui: &Ui, viewport: Rect, time: f32) {
     let x0 = viewport.left();
     let y0 = viewport.top();
 
-    // 4 flowing translucent aurora wave bands
-    const POINTS: usize = 64;
+    // 4 flowing translucent aurora wave bands x 18 strands x 100 segments (`login-background.js`)
+    const POINTS: usize = 100;
     for band in 0..4 {
         let bf = band as f32;
-        for strand in 0..10 {
+        for strand in 0..18 {
             let sf = strand as f32;
             let mut pts = Vec::with_capacity(POINTS + 1);
             for p in 0..=POINTS {
@@ -1149,16 +1339,16 @@ fn paint_aurora_rain(ui: &Ui, viewport: Rect, time: f32) {
                     + (u * 8.0 + time * 0.25 + bf * 0.65).sin() * height * 0.138
                     + (u * 17.0 - time * 0.18).sin() * 15.4
                     + (bf - 1.5) * 33.0
-                    + (sf - 5.0) * 5.2 * (u * 6.0 + bf + time * 0.1).sin();
+                    + (sf - 9.0) * 3.0 * (u * 6.0 + bf + time * 0.1).sin();
                 pts.push(pos2(x, y));
             }
-            let col = hsla_to_color32(150.0 + bf * 45.0 + sf * 1.8 + time * 7.0, 0.85, 0.65, 0.085);
-            painter.add(Shape::line(pts, Stroke::new(1.1, col)));
+            let col = hsla_to_color32(150.0 + bf * 45.0 + sf + time * 7.0, 0.85, 0.65, 0.065);
+            painter.add(Shape::line(pts, Stroke::new(1.0, col)));
         }
     }
 
-    // 2 depth layers of vertical glowing data-rain columns
-    let columns = (width / 17.0).round().clamp(12.0, 96.0) as usize;
+    // 2 depth layers of vertical glowing data-rain columns (up to 128 cols x 14 segments)
+    let columns = (width / 15.0).round().clamp(1.0, 128.0) as usize;
     for layer in 0..2 {
         let lf = layer as f32;
         let depth = (lf + 1.0) * 0.5;
@@ -1171,13 +1361,13 @@ fn paint_aurora_rain(ui: &Ui, viewport: Rect, time: f32) {
             let x = x0 + (cf + 0.5) / (columns as f32) * width + ((layer % 2) as f32) * 4.0;
             let pulse = 0.7 + 0.3 * (cf * 0.27 + time * 0.75 + lf).sin();
             let base_hue = 155.0 + (cf / (columns as f32)) * 150.0 + lf * 35.0 + time * 7.0;
-            for seg in 0..12 {
+            for seg in 0..14 {
                 let sf = seg as f32;
-                let y = y0 + phase + sf * (7.5 + depth * 6.0);
+                let y = y0 + phase + sf * (7.0 + depth * 6.0);
                 if y < y0 - 16.0 || y > viewport.bottom() + 16.0 {
                     continue;
                 }
-                let alpha = (sf / 11.0).powf(1.65) * (0.16 + depth * 0.43) * 0.72 * pulse;
+                let alpha = (sf / 13.0).powf(1.65) * (0.16 + depth * 0.43) * 0.7 * pulse;
                 let length = 3.0 + depth * 4.0 + (cf * 0.29 + time * 0.5 + sf * 0.12).sin() * 2.0;
                 let w = 1.4 + depth * 0.7;
                 let col = hsla_to_color32(base_hue, 0.85, 0.65, alpha);
@@ -1186,8 +1376,13 @@ fn paint_aurora_rain(ui: &Ui, viewport: Rect, time: f32) {
                     CornerRadius::ZERO,
                     col,
                 );
-                if seg == 11 && depth > 0.6 {
-                    let head_col = hsla_to_color32(base_hue + 20.0, 0.85, 0.70, alpha * 0.65);
+                if seg == 13 && depth > 0.6 {
+                    let head_col = hsla_to_color32(
+                        175.0 + (cf / (columns as f32)) * 120.0 + time * 7.0,
+                        0.85,
+                        0.65,
+                        alpha * 0.65,
+                    );
                     painter.rect_filled(
                         Rect::from_min_size(
                             pos2(x - 1.0, y - 1.0),
@@ -1199,6 +1394,21 @@ fn paint_aurora_rain(ui: &Ui, viewport: Rect, time: f32) {
                 }
             }
         }
+    }
+
+    // Center radial dark vignette matching `#login-overlay::before`:
+    // `radial-gradient(ellipse at center, rgb(6 21 30 / 50%), transparent 65%)`
+    let center = viewport.center();
+    let max_r = width.max(height) * 0.42;
+    const VIGNETTE_STEPS: usize = 8;
+    for step in (0..VIGNETTE_STEPS).rev() {
+        let frac = (step as f32 + 1.0) / (VIGNETTE_STEPS as f32);
+        let a = (1.0 - frac) * 0.14;
+        painter.circle_filled(
+            center,
+            max_r * frac,
+            Color32::from_rgba_unmultiplied(6, 21, 30, (a * 255.0).round() as u8),
+        );
     }
 }
 
@@ -1271,7 +1481,6 @@ fn render_tofu_card(
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             if matches!(status, TrustStatus::Mismatch) {
-                // On certificate mismatch, Abort Connection comes first and receives initial focus.
                 let abort_resp = button(ui, theme, "Abort Connection", ButtonVariant::Secondary);
                 let focus_key = Id::unique((
                     "tofu-mismatch-focused",

@@ -2,8 +2,8 @@
 //!
 //! Ported from `client/frontend/src/style.css`, `workspace.css`, `midnight.css`,
 //! `connect-splash.css`, `updater.css`, and `rust/spikes/ui-egui/src/main.rs`.
-//! All fonts (`Outfit` and `JetBrains Mono`) are embedded locally — zero external
-//! CDN requests.
+//! All fonts (`Sora`, `Outfit`, and `JetBrains Mono`) are embedded locally — zero
+//! external CDN requests.
 
 use std::sync::Arc;
 
@@ -11,14 +11,35 @@ use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
     TextFormat, TextStyle, Visuals,
     epaint::text::VariationCoords,
-    style::{Selection, WidgetVisuals, Widgets},
+    style::{ScrollStyle, Selection, WidgetVisuals, Widgets},
 };
 use serde::{Deserialize, Serialize};
 
-/// Embedded local variable font assets (copied from `rust/spikes/ui-egui/fonts/`).
+/// Embedded local variable font assets (`Sora`, `Outfit`, `JetBrains Mono`).
+const FONT_SORA_LATIN: &[u8] = include_bytes!("../assets/fonts/Sora-latin-wght.ttf");
+const FONT_SORA_LATIN_EXT: &[u8] = include_bytes!("../assets/fonts/Sora-latin-ext-wght.ttf");
 const FONT_OUTFIT_LATIN: &[u8] = include_bytes!("../assets/fonts/Outfit-latin-wght.ttf");
 const FONT_OUTFIT_LATIN_EXT: &[u8] = include_bytes!("../assets/fonts/Outfit-latin-ext-wght.ttf");
 const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-latin-wght.ttf");
+
+/// 5-color deterministic Arctic avatar palette (`workspace.css` / `midnight.css`).
+pub const AVATAR_PALETTE: [Color32; 5] = [
+    rgb(0x2ab3c7),
+    rgb(0x3a9c8e),
+    rgb(0x5a86b3),
+    rgb(0x4c749e),
+    rgb(0x3e6d8a),
+];
+
+/// Deterministically map a user/channel key to one of the 5 Arctic avatar colors.
+pub fn avatar_color_for_key(key: &str) -> Color32 {
+    let mut hash: u32 = 2166136261;
+    for b in key.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(16777619);
+    }
+    AVATAR_PALETTE[(hash as usize) % AVATAR_PALETTE.len()]
+}
 
 /// Construct an opaque sRGB `Color32` from a 24-bit `0xRRGGBB` hex constant.
 pub const fn rgb(hex: u32) -> Color32 {
@@ -113,6 +134,8 @@ pub struct ColorTokens {
     pub bg_raised: Color32,
     pub bg_panel: Color32,
     pub bg_hover: Color32,
+    pub glass_bg: Color32,
+    pub glass_border: Color32,
     pub border: Color32,
     pub border_accent: Color32,
     pub text: Color32,
@@ -144,6 +167,8 @@ impl ColorTokens {
                 bg_raised: rgb(0x070d12),
                 bg_panel: rgb(0x0c141c),
                 bg_hover: rgb(0x13222c),
+                glass_bg: Color32::from_rgba_premultiplied(11, 18, 25, 224),
+                glass_border: Color32::from_rgba_premultiplied(7, 29, 32, 34),
                 border: rgb(0x20313e),
                 border_accent: rgb(0x34d9ef),
                 text: rgb(0xedf4f8),
@@ -170,6 +195,8 @@ impl ColorTokens {
                 bg_raised: rgb(0x121c25),
                 bg_panel: rgb(0x16212b),
                 bg_hover: rgb(0x20313e),
+                glass_bg: Color32::from_rgba_premultiplied(20, 29, 38, 226),
+                glass_border: Color32::from_rgba_premultiplied(10, 30, 33, 36),
                 border: rgb(0x2a3b49),
                 border_accent: rgb(0x4ad8ed),
                 text: rgb(0xe7edf3),
@@ -196,6 +223,8 @@ impl ColorTokens {
                 bg_raised: rgb(0x111417),
                 bg_panel: rgb(0x1d2023),
                 bg_hover: rgb(0x272a2e),
+                glass_bg: Color32::from_rgba_premultiplied(20, 23, 26, 232),
+                glass_border: Color32::from_rgba_premultiplied(0, 34, 36, 36),
                 border: rgb(0x3a494b),
                 border_accent: rgb(0x00f2ff),
                 text: rgb(0xe1e2e7),
@@ -222,6 +251,8 @@ impl ColorTokens {
                 bg_raised: rgb(0xeaf2f8),
                 bg_panel: rgb(0xffffff),
                 bg_hover: rgb(0xddecf5),
+                glass_bg: Color32::from_rgba_premultiplied(235, 235, 235, 235),
+                glass_border: Color32::from_rgba_premultiplied(2, 22, 26, 44),
                 border: rgb(0xcfdde8),
                 border_accent: rgb(0x0b7f95),
                 text: rgb(0x10202e),
@@ -248,6 +279,8 @@ impl ColorTokens {
                 bg_raised: rgb(0x000000),
                 bg_panel: rgb(0x151515),
                 bg_hover: rgb(0x282828),
+                glass_bg: rgb(0x101010),
+                glass_border: rgb(0xffffff),
                 border: rgb(0xffffff),
                 border_accent: rgb(0x9fe3ff),
                 text: rgb(0xffffff),
@@ -388,6 +421,7 @@ pub struct TypographyTokens {
     pub display: f32,
     pub line_height_ratio: f32,
     pub use_mono_body: bool,
+    pub use_display_body: bool,
 }
 
 impl TypographyTokens {
@@ -406,6 +440,7 @@ impl TypographyTokens {
             display: (30.0 * scale).round(),
             line_height_ratio: 1.65,
             use_mono_body: ui_font.eq_ignore_ascii_case("jetbrains"),
+            use_display_body: ui_font.eq_ignore_ascii_case("sora"),
         }
     }
 
@@ -413,6 +448,8 @@ impl TypographyTokens {
     pub fn body_family(&self) -> FontFamily {
         if self.use_mono_body {
             FontFamily::Monospace
+        } else if self.use_display_body {
+            FontFamily::Name(Arc::from("display"))
         } else {
             FontFamily::Proportional
         }
@@ -427,6 +464,8 @@ impl TypographyTokens {
     pub fn medium_font(&self, size: f32) -> FontId {
         if self.use_mono_body {
             FontId::new(size, FontFamily::Name(Arc::from("mono-medium")))
+        } else if self.use_display_body {
+            FontId::new(size, FontFamily::Name(Arc::from("display-medium")))
         } else {
             FontId::new(size, FontFamily::Name(Arc::from("medium")))
         }
@@ -436,6 +475,8 @@ impl TypographyTokens {
     pub fn semibold_font(&self, size: f32) -> FontId {
         if self.use_mono_body {
             FontId::new(size, FontFamily::Name(Arc::from("mono-semibold")))
+        } else if self.use_display_body {
+            FontId::new(size, FontFamily::Name(Arc::from("display-semibold")))
         } else {
             FontId::new(size, FontFamily::Name(Arc::from("semibold")))
         }
@@ -445,9 +486,26 @@ impl TypographyTokens {
     pub fn bold_font(&self, size: f32) -> FontId {
         if self.use_mono_body {
             FontId::new(size, FontFamily::Name(Arc::from("mono-bold")))
+        } else if self.use_display_body {
+            FontId::new(size, FontFamily::Name(Arc::from("display-bold")))
         } else {
             FontId::new(size, FontFamily::Name(Arc::from("bold")))
         }
+    }
+
+    /// Sora display Regular (400) `FontId` (`--font-display`).
+    pub fn display_font(&self, size: f32) -> FontId {
+        FontId::new(size, FontFamily::Name(Arc::from("display")))
+    }
+
+    /// Sora display SemiBold (600) `FontId` (login wordmark & headings).
+    pub fn display_semibold_font(&self, size: f32) -> FontId {
+        FontId::new(size, FontFamily::Name(Arc::from("display-semibold")))
+    }
+
+    /// Sora display Bold (700) `FontId` (post-update C20 wordmark).
+    pub fn display_bold_font(&self, size: f32) -> FontId {
+        FontId::new(size, FontFamily::Name(Arc::from("display-bold")))
     }
 
     /// Monospace `FontId` at the given pixel size.
@@ -624,6 +682,24 @@ impl Theme {
             style.spacing.item_spacing = egui::vec2(sp.sm, sp.sm);
             style.spacing.button_padding = egui::vec2(sp.md, sp.sm);
             style.spacing.window_margin = egui::Margin::same(sp.lg as i8);
+            // Thin 6px pill scrollbars matching `scrollbars.css`.
+            style.spacing.scroll = ScrollStyle {
+                floating: true,
+                bar_width: 6.0,
+                handle_min_length: 28.0,
+                bar_inner_margin: 2.0,
+                bar_outer_margin: 2.0,
+                floating_width: 6.0,
+                floating_allocated_width: 0.0,
+                foreground_color: false,
+                dormant_background_opacity: 0.0,
+                active_background_opacity: 0.0,
+                interact_background_opacity: 0.0,
+                dormant_handle_opacity: 0.35,
+                active_handle_opacity: 0.55,
+                interact_handle_opacity: 0.90,
+                ..ScrollStyle::floating()
+            };
             style
                 .text_styles
                 .insert(TextStyle::Small, typo.body_font(typo.sm));
@@ -649,13 +725,48 @@ fn font_data_with_weight(bytes: &'static [u8], weight: f32) -> Arc<FontData> {
     Arc::new(data)
 }
 
-/// Build `egui::FontDefinitions` using the bundled local `Outfit` and `JetBrains Mono` fonts.
+/// Build `egui::FontDefinitions` using the bundled local `Sora`, `Outfit`, and
+/// `JetBrains Mono` fonts.
 ///
 /// Explicitly pins the variable-font `wght` axis (Regular 400, Medium 500,
 /// SemiBold 600, Bold 700) so text renders crisply instead of falling back to
 /// the minimum hairline `100` weight axis value.
 pub fn build_font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::empty();
+
+    // Sora Display Variable (400 / 500 / 600 / 700)
+    defs.font_data.insert(
+        "sora-latin".to_owned(),
+        font_data_with_weight(FONT_SORA_LATIN, 400.0),
+    );
+    defs.font_data.insert(
+        "sora-latin-ext".to_owned(),
+        font_data_with_weight(FONT_SORA_LATIN_EXT, 400.0),
+    );
+    defs.font_data.insert(
+        "sora-latin-500".to_owned(),
+        font_data_with_weight(FONT_SORA_LATIN, 500.0),
+    );
+    defs.font_data.insert(
+        "sora-latin-ext-500".to_owned(),
+        font_data_with_weight(FONT_SORA_LATIN_EXT, 500.0),
+    );
+    defs.font_data.insert(
+        "sora-latin-600".to_owned(),
+        font_data_with_weight(FONT_SORA_LATIN, 600.0),
+    );
+    defs.font_data.insert(
+        "sora-latin-ext-600".to_owned(),
+        font_data_with_weight(FONT_SORA_LATIN_EXT, 600.0),
+    );
+    defs.font_data.insert(
+        "sora-latin-700".to_owned(),
+        font_data_with_weight(FONT_SORA_LATIN, 700.0),
+    );
+    defs.font_data.insert(
+        "sora-latin-ext-700".to_owned(),
+        font_data_with_weight(FONT_SORA_LATIN_EXT, 700.0),
+    );
 
     // Regular (400) — default Proportional & Monospace families
     defs.font_data.insert(
@@ -754,6 +865,38 @@ pub fn build_font_definitions() -> FontDefinitions {
         ],
     );
     defs.families.insert(
+        FontFamily::Name(Arc::from("display")),
+        vec![
+            "sora-latin".to_owned(),
+            "sora-latin-ext".to_owned(),
+            "outfit-latin".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Name(Arc::from("display-medium")),
+        vec![
+            "sora-latin-500".to_owned(),
+            "sora-latin-ext-500".to_owned(),
+            "outfit-latin-500".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Name(Arc::from("display-semibold")),
+        vec![
+            "sora-latin-600".to_owned(),
+            "sora-latin-ext-600".to_owned(),
+            "outfit-latin-600".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Name(Arc::from("display-bold")),
+        vec![
+            "sora-latin-700".to_owned(),
+            "sora-latin-ext-700".to_owned(),
+            "outfit-latin-700".to_owned(),
+        ],
+    );
+    defs.families.insert(
         FontFamily::Name(Arc::from("mono-medium")),
         vec![
             "jetbrains-mono-500".to_owned(),
@@ -780,7 +923,7 @@ pub fn build_font_definitions() -> FontDefinitions {
     defs
 }
 
-/// Install noXa's bundled local fonts (`Outfit` + `JetBrains Mono`) into an `egui::Context`.
+/// Install noXa's bundled local fonts (`Sora` + `Outfit` + `JetBrains Mono`) into an `egui::Context`.
 pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(build_font_definitions());
 }

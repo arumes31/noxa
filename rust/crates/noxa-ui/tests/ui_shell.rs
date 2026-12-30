@@ -225,6 +225,8 @@ fn sample_workspace_state(message_count: usize) -> UiState {
             label: "Lobby Voice".to_owned(),
             is_private_call: false,
             incoming_ringing: false,
+            connection_phase: noxa_ui::CallConnectionPhase::Media,
+            media_direction: String::new(),
             duration_secs: 420,
             mic_muted: false,
             deafened: false,
@@ -1649,12 +1651,14 @@ fn password_is_redacted_in_debug_and_skipped_in_serde() {
         nickname: "Alice".to_owned(),
         display_name: String::new(),
         password: "super-secret-pass-99".to_owned(),
+        server_password: "secret-server-pass-42".to_owned(),
         remember_password: false,
         guest_mode: false,
     };
     let dbg_act = format!("{act:?}");
     assert!(dbg_act.contains("[REDACTED]"));
     assert!(!dbg_act.contains("super-secret-pass-99"));
+    assert!(!dbg_act.contains("secret-server-pass-42"));
 }
 
 #[test]
@@ -1996,4 +2000,240 @@ fn variable_font_weights_and_aurora_login_screen_work() {
     };
     let custom_theme = Theme::from_settings(&custom_settings);
     assert_eq!(custom_theme.colors.login_accent, custom_theme.colors.accent);
+}
+
+#[test]
+fn wave1_sora_font_scrollbars_login_parity_splash_intro_l04_updater_and_overlays() {
+    use noxa_ui::{
+        CallConnectionPhase, ConnectSplashState, ConnectionOverlayState, LoginErrorField,
+        LogoChoreography, LogoPacketPart, UpdateIntroState, avatar_color_for_key,
+        build_font_definitions, connect_quip, logo_geometry, place_logo_packet,
+        shuffled_quip_indices, update_logo_packets, update_packet_state,
+    };
+
+    // 1. Sora Variable font is registered with display families & pinned weights.
+    let defs = build_font_definitions();
+    assert!(defs.font_data.contains_key("sora-latin"));
+    assert!(defs.font_data.contains_key("sora-latin-600"));
+    assert!(defs.font_data.contains_key("sora-latin-700"));
+    assert!(
+        defs.families
+            .contains_key(&egui::FontFamily::Name(std::sync::Arc::from(
+                "display-semibold"
+            )))
+    );
+    assert!(
+        defs.families
+            .contains_key(&egui::FontFamily::Name(std::sync::Arc::from(
+                "display-bold"
+            )))
+    );
+    assert_eq!(avatar_color_for_key("alice"), avatar_color_for_key("alice"));
+
+    // 2. ScrollStyle matches scrollbars.css (6px floating pill).
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = UiState {
+        show_login: true,
+        ..Default::default()
+    };
+    state.login.addr = "wowcraft.pw".to_owned();
+    state.login.nickname = "Daniel".to_owned();
+    state.login.bookmarks.push(Bookmark {
+        name: "Daniel @ wowcraft.pw".to_owned(),
+        addr: "wowcraft.pw".to_owned(),
+        nickname: "Daniel".to_owned(),
+        ..Default::default()
+    });
+    state.login.error = Some("Invalid server password".to_owned());
+    state.login.error_category = Some("Authentication".to_owned());
+    state.login.error_technical_details = Some("MSG_ERROR code=401".to_owned());
+
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    assert_eq!(ctx.global_style().spacing.scroll.bar_width, 6.0);
+    assert!(ctx.global_style().spacing.scroll.floating);
+    // Standalone login caption bar is minimal: no Settings/About buttons on login bar.
+    assert!(
+        find_ak_node_rect(&out, "Settings").is_none(),
+        "standalone login caption bar must not show workspace Settings button"
+    );
+    assert!(
+        find_ak_node_rect(&out, "About").is_none(),
+        "standalone login caption bar must not show workspace About button"
+    );
+    // Clickable gold star emits ToggleBookmark.
+    let star_rect = find_ak_node_rect(&out, "Remove bookmark").expect("gold star toggle");
+    let (_, acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        star_rect.center(),
+        (1280.0, 960.0),
+    );
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        UiAction::ToggleBookmark { addr, nickname }
+            if addr == "wowcraft.pw" && nickname == "Daniel"
+    )));
+
+    // Inline server password field error auto-expands Optional details.
+    state.login.error_field = Some(LoginErrorField::ServerPassword);
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    assert!(state.login.options_expanded);
+    assert!(
+        find_ak_node_rect(&out, "Server password").is_some(),
+        "Server password (optional) input must render in Optional details"
+    );
+
+    // 3. C04 Connect Splash geometry, quips, settle, and fade-out.
+    let geo = logo_geometry();
+    assert!(
+        geo.iter()
+            .filter(|p| p.part == LogoPacketPart::Ring)
+            .count()
+            == 60
+    );
+    assert!(geo.iter().any(|p| p.part == LogoPacketPart::X));
+    assert!(geo.iter().any(|p| p.part == LogoPacketPart::Bar));
+    let settled_pl = place_logo_packet(&geo[0], LogoChoreography::Trace, 3.0);
+    assert!((settled_pl.alpha - 1.0).abs() < 1e-5);
+    let order = shuffled_quip_indices(7, Some(3));
+    assert_eq!(order.len(), 56);
+    assert_ne!(order[0], 3);
+    assert!(connect_quip(0, false).ends_with('…'));
+    assert!(connect_quip(0, true).ends_with('…'));
+
+    state.connect_splash = Some(ConnectSplashState::start("wowcraft.pw", false, 42));
+    assert!(state.has_active_animations());
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.1,
+    );
+    state.connect_splash.as_mut().unwrap().settle();
+    assert!(!state.connect_splash.as_mut().unwrap().tick(0.2, true));
+    state.connect_splash = None;
+
+    // 4. C20 Post-Update Intro & Update Transition Blocker.
+    state.update_intro = Some(UpdateIntroState::start());
+    state.update_transition_blocking = true;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.2,
+    );
+    state.update_intro = None;
+    state.update_transition_blocking = false;
+
+    // 5. L04 Updater voice-first packet assembly + close-lock during Downloading.
+    let upd_pkts = update_logo_packets();
+    let max_bar_start = upd_pkts
+        .iter()
+        .filter(|p| p.part == LogoPacketPart::Bar)
+        .map(|p| p.start)
+        .fold(0.0_f32, f32::max);
+    let min_body_start = upd_pkts
+        .iter()
+        .filter(|p| p.part != LogoPacketPart::Bar)
+        .map(|p| p.start)
+        .fold(1.0_f32, f32::min);
+    assert!(
+        max_bar_start < min_body_start,
+        "L04 voice-first ordering must assemble bars before ring/X"
+    );
+    let full = update_packet_state(&upd_pkts[0], Some(1.0));
+    assert!((full.alpha - 1.0).abs() < 1e-5);
+    let ghost_only = update_packet_state(&upd_pkts[0], None);
+    assert_eq!(ghost_only.alpha, 0.0);
+
+    state.dialog = DialogState::Updater;
+    state.updater.visible = true;
+    state.updater.current_version = "0.7.51".to_owned();
+    state.updater.target_version = "0.7.52".to_owned();
+    state.updater.phase = UpdaterPhase::Downloading;
+    state.updater.downloaded_bytes = 5 * 1024 * 1024;
+    state.updater.total_bytes = 10 * 1024 * 1024;
+    state.updater.speed_bps = 2 * 1024 * 1024;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.1,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.1,
+    );
+    assert!(
+        find_ak_node_rect(&out, "Cancel download").is_some(),
+        "L04 Downloading phase must expose Cancel download button"
+    );
+    // Escape must NOT close the L04 updater while downloading.
+    let mut esc_input = raw_input_sized(1280.0, 960.0);
+    esc_input.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, esc_input, 0.016);
+    assert_eq!(
+        state.dialog,
+        DialogState::Updater,
+        "Escape must stay locked during active L04 download"
+    );
+    // ReadyToRestart unlocks Escape and shows Restart now.
+    state.updater.phase = UpdaterPhase::ReadyToRestart;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Restart now").is_some());
+    state.dialog = DialogState::None;
+
+    // 6. Workspace Connection-Lost Overlay & 3-Step Call Connection Status.
+    let mut ws = sample_workspace_state(1);
+    ws.servers[0].connection_overlay = Some(ConnectionOverlayState::Reconnecting {
+        attempt: 2,
+        next_retry_secs: Some(4.0),
+    });
+    if let Some(call) = ws.servers[0].active_call.as_mut() {
+        call.connection_phase = CallConnectionPhase::Connecting;
+    }
+    ws.servers[0].members[0].key_pending = true;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1280.0, 960.0),
+        0.033,
+    );
+    assert!(find_ak_node_rect(&out, "Retry now").is_some());
+    assert!(find_ak_node_rect(&out, "Stop retrying").is_some());
+    assert!(find_ak_node_rect(&out, "Connection settings").is_some());
 }

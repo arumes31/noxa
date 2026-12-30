@@ -40,10 +40,11 @@ use noxa_netproto::{
 };
 use noxa_ui::{
     ActiveCallState, AdminRoleEntry, CenterViewMode, ChannelKind, ChannelTreeItem, ChatMessageItem,
-    ComposerScope, DialogState, DmConversationItem, E2eeBadgeState, LinkedDeviceEntry, MemberEntry,
-    NoxaUiShell, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, ServerTabState,
-    SettingsDraft, SettingsTab, SpeechLocale, StreamQuality, Theme, ToastTone, TofuPrompt,
-    UiAction, UiState, UpdaterPhase, sanitize_display_text,
+    ComposerScope, ConnectSplashState, ConnectionOverlayState, DialogState, DmConversationItem,
+    E2eeBadgeState, LinkedDeviceEntry, MemberEntry, NoxaUiShell, PresenceStatus, ReactionChip,
+    ReplyPreview, RulesPrompt, ServerTabState, SettingsDraft, SettingsTab, SpeechLocale,
+    StreamQuality, Theme, ToastTone, TofuPrompt, UiAction, UiState, UpdaterPhase,
+    sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -577,6 +578,7 @@ struct PendingConnectContext {
     nickname: String,
     display_name: String,
     password: Zeroizing<String>,
+    server_password: Zeroizing<String>,
     remember_password: bool,
     guest_mode: bool,
 }
@@ -671,6 +673,7 @@ impl Drop for ClientUiBridge {
         }
         self.pending_connect = None;
         self.ui_state.login.password.zeroize();
+        self.ui_state.login.server_password.zeroize();
         self.ui_state.settings_draft.export_passphrase.zeroize();
         if let Some(ref hooks) = self.e2ee_hooks {
             let managers = hooks.detach_all();
@@ -1197,6 +1200,7 @@ impl ClientUiBridge {
         }
         self.pending_connect = None;
         self.ui_state.login.password.zeroize();
+        self.ui_state.login.server_password.zeroize();
         self.ui_state.settings_draft.export_passphrase.zeroize();
         // Close live connections before stopping ratchet sessions so any
         // in-flight Olm RPC aborts immediately instead of blocking shutdown.
@@ -1403,6 +1407,11 @@ impl ClientUiBridge {
             }
             "disconnected" | "tab_disconnected" => {
                 let target_tab = payload.as_str().filter(|s| !s.is_empty()).or(origin_tab_id);
+                let reason = payload
+                    .get("reason")
+                    .or_else(|| payload.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let disconnected_tab_id = if let Some(idx) = self.resolve_target_tab_idx(target_tab)
                 {
                     let srv = &mut self.ui_state.servers[idx];
@@ -1410,6 +1419,14 @@ impl ClientUiBridge {
                     srv.connected = false;
                     srv.active_call = None;
                     srv.voice_channel_id = 0;
+                    srv.connection_overlay = Some(if srv.reconnecting {
+                        ConnectionOverlayState::Reconnecting {
+                            attempt: 1,
+                            next_retry_secs: Some(3.0),
+                        }
+                    } else {
+                        ConnectionOverlayState::Disconnected { reason }
+                    });
                     Some(tid)
                 } else {
                     None
@@ -3593,7 +3610,7 @@ impl ClientUiBridge {
                     if let Some(pending) = completed_pending
                         && !pending.guest_mode
                         && pending.remember_password
-                        && !pending.password.is_empty()
+                        && (!pending.password.is_empty() || !pending.server_password.is_empty())
                         && pending.addr == addr
                         && pending.nickname == nickname
                         && let Some(ref store) = self.login_password_store
@@ -3601,7 +3618,7 @@ impl ClientUiBridge {
                     {
                         let creds = LoginPasswords {
                             password: (*pending.password).clone(),
-                            server_password: String::new(),
+                            server_password: (*pending.server_password).clone(),
                         };
                         let save_err = store.save(&addr, &nickname, &creds).err();
                         if let Some(err) = save_err {
@@ -3614,18 +3631,27 @@ impl ClientUiBridge {
                     }
                     self.ui_state.login.error = None;
                     self.ui_state.login.error_category = None;
+                    self.ui_state.login.error_field = None;
+                    self.ui_state.login.error_technical_details = None;
                     self.ui_state.login.tofu_prompt = None;
+                    if let Some(splash) = self.ui_state.connect_splash.as_mut() {
+                        splash.settle();
+                    }
                     if self.ui_state.login.rules_prompt.is_none()
                         && self.ui_state.login.tofu_prompt.is_none()
                     {
                         self.ui_state.show_login = false;
                     }
-                    if !self
+                    if let Some(existing) = self
                         .ui_state
                         .servers
-                        .iter()
-                        .any(|s| s.tab_id == result.tab_id)
+                        .iter_mut()
+                        .find(|s| s.tab_id == result.tab_id)
                     {
+                        existing.connected = true;
+                        existing.reconnecting = false;
+                        existing.connection_overlay = None;
+                    } else {
                         self.ui_state.servers.push(ServerTabState {
                             tab_id: result.tab_id.clone(),
                             label: sanitize_display_text(&addr),
@@ -3687,6 +3713,7 @@ impl ClientUiBridge {
                     }
                 } else if let Some(fp) = extract_presented_fingerprint(&result.error) {
                     let previous_fingerprint = self.lookup_previous_fingerprint(&addr);
+                    self.ui_state.connect_splash = None;
                     self.ui_state.login.error = Some(result.error);
                     self.ui_state.login.tofu_prompt = Some(TofuPrompt {
                         server_addr: addr,
@@ -3700,6 +3727,7 @@ impl ClientUiBridge {
                     if matches_pending {
                         self.pending_connect = None;
                     }
+                    self.ui_state.connect_splash = None;
                     self.ui_state.login.error = Some(result.error.clone());
                     self.push_toast("Connection failed", &result.error, ToastTone::Error);
                     self.play_sound_cue("connection_failed");
@@ -3914,7 +3942,7 @@ impl ClientUiBridge {
                 if total > 0 {
                     self.ui_state.updater.total_bytes = total;
                     self.ui_state.updater.progress_pct =
-                        ((downloaded as f64) / (total as f64)).clamp(0.0, 1.0) as f32;
+                        (((downloaded as f64) / (total as f64)).clamp(0.0, 1.0) * 100.0) as f32;
                 }
                 self.ui_state.updater.speed_bps = speed_bps;
             }
@@ -4176,25 +4204,34 @@ impl ClientUiBridge {
                 nickname,
                 display_name,
                 password,
+                server_password,
                 remember_password,
                 guest_mode,
             } => {
-                // Zeroize raw password from LoginFormState immediately after submission.
+                // Zeroize raw passwords from LoginFormState immediately after submission.
                 self.ui_state.login.password.zeroize();
+                self.ui_state.login.server_password.zeroize();
                 let mut effective_password = Zeroizing::new(password);
+                let mut effective_server_password = Zeroizing::new(server_password);
                 if !guest_mode {
                     let remove_err = if let Some(ref store) = self.login_password_store {
                         if !remember_password {
-                            // Unchecking "Remember password" explicitly forgets any stored
-                            // credentials and never auto-loads a previously saved password.
                             store.remove(&addr, &nickname).err()
                         } else {
-                            if effective_password.is_empty()
-                                && store.is_available()
+                            if store.is_available()
+                                && (effective_password.is_empty()
+                                    || effective_server_password.is_empty())
                                 && let Ok(saved) = store.load(&addr, &nickname)
-                                && !saved.password.is_empty()
                             {
-                                effective_password = Zeroizing::new(saved.password.clone());
+                                if effective_password.is_empty() && !saved.password.is_empty() {
+                                    effective_password = Zeroizing::new(saved.password.clone());
+                                }
+                                if effective_server_password.is_empty()
+                                    && !saved.server_password.is_empty()
+                                {
+                                    effective_server_password =
+                                        Zeroizing::new(saved.server_password.clone());
+                                }
                             }
                             None
                         }
@@ -4214,6 +4251,7 @@ impl ClientUiBridge {
                     nickname,
                     display_name,
                     effective_password,
+                    effective_server_password,
                     remember_password,
                     guest_mode,
                 );
@@ -4222,27 +4260,68 @@ impl ClientUiBridge {
                 if let Some(bm) = self.ui_state.login.bookmarks.get(idx).cloned() {
                     self.pending_connect = None;
                     self.ui_state.login.password.zeroize();
-                    self.ui_state.login.addr = bm.addr;
+                    self.ui_state.login.server_password.zeroize();
+                    self.ui_state.login.addr = bm.addr.clone();
                     if !bm.nickname.is_empty() {
-                        self.ui_state.login.nickname = bm.nickname;
+                        self.ui_state.login.nickname = bm.nickname.clone();
                     }
+                    self.sync_saved_password_hint(&bm.addr, &self.ui_state.login.nickname.clone());
                     self.ui_state.login.error = None;
+                    self.ui_state.login.error_field = None;
                 }
             }
             UiAction::SelectRecentServer(idx) => {
                 if let Some(rec) = self.ui_state.login.recents.get(idx).cloned() {
                     self.pending_connect = None;
                     self.ui_state.login.password.zeroize();
-                    self.ui_state.login.addr = rec.addr;
+                    self.ui_state.login.server_password.zeroize();
+                    self.ui_state.login.addr = rec.addr.clone();
                     if !rec.nickname.is_empty() {
-                        self.ui_state.login.nickname = rec.nickname;
+                        self.ui_state.login.nickname = rec.nickname.clone();
                     }
+                    self.sync_saved_password_hint(&rec.addr, &self.ui_state.login.nickname.clone());
                     self.ui_state.login.error = None;
+                    self.ui_state.login.error_field = None;
+                }
+            }
+            UiAction::ToggleBookmark { addr, nickname } => {
+                let addr_norm = addr.trim().to_ascii_lowercase();
+                let nick_trim = nickname.trim().to_owned();
+                if let Ok(updated) = self.app.update_settings(|s| {
+                    let existing = s.bookmarks.iter().position(|b| {
+                        b.addr.trim().to_ascii_lowercase() == addr_norm
+                            && b.nickname.trim() == nick_trim
+                    });
+                    if let Some(pos) = existing {
+                        s.bookmarks.remove(pos);
+                    } else {
+                        s.bookmarks.insert(
+                            0,
+                            noxa_client::Bookmark {
+                                name: addr.clone(),
+                                addr: addr.clone(),
+                                nickname: nick_trim.clone(),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }) {
+                    *self
+                        .settings_snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = updated.clone();
+                    self.ui_state.login.bookmarks = updated.bookmarks.clone();
+                    self.ui_state.settings_draft.settings.bookmarks = updated.bookmarks.clone();
+                    if let Some(ref mut committed) = self.ui_state.settings_draft.committed_snapshot
+                    {
+                        committed.bookmarks = updated.bookmarks;
+                    }
                 }
             }
             UiAction::TriggerPasskeyAuth => {
                 self.pending_connect = None;
                 self.ui_state.login.password.zeroize();
+                self.ui_state.login.server_password.zeroize();
                 self.ui_state.login.passkey_prompt =
                     Some("Waiting for passkey / security key verification...".to_owned());
             }
@@ -4270,6 +4349,7 @@ impl ClientUiBridge {
                                 pending.nickname,
                                 pending.display_name,
                                 pending.password,
+                                pending.server_password,
                                 pending.remember_password,
                                 pending.guest_mode,
                             );
@@ -4285,11 +4365,50 @@ impl ClientUiBridge {
             UiAction::TofuReject { server_addr } => {
                 self.pending_connect = None;
                 self.ui_state.login.password.zeroize();
+                self.ui_state.login.server_password.zeroize();
                 self.ui_state.login.tofu_prompt = None;
                 self.ui_state.login.connecting = false;
+                self.ui_state.connect_splash = None;
                 self.ui_state.login.error = Some(format!(
                     "Connection aborted: certificate for {server_addr} was not trusted."
                 ));
+            }
+            UiAction::RetryTabConnection => {
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    let addr = srv.addr.clone();
+                    let nick = srv.nickname.clone();
+                    srv.reconnecting = true;
+                    srv.connection_overlay = Some(ConnectionOverlayState::Checking);
+                    self.start_connect(
+                        addr,
+                        nick,
+                        String::new(),
+                        Zeroizing::new(String::new()),
+                        Zeroizing::new(String::new()),
+                        true,
+                        false,
+                    );
+                }
+            }
+            UiAction::StopTabReconnect => {
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    srv.reconnecting = false;
+                    srv.connection_overlay = Some(ConnectionOverlayState::Disconnected {
+                        reason: Some("Automatic reconnect stopped.".to_owned()),
+                    });
+                }
+            }
+            UiAction::OpenTabConnectionSettings => {
+                self.ui_state.show_login = true;
+                if let Some((addr, nick)) = self
+                    .ui_state
+                    .active_server()
+                    .map(|srv| (srv.addr.clone(), srv.nickname.clone()))
+                {
+                    self.ui_state.login.addr = addr;
+                    self.ui_state.login.nickname = nick;
+                    self.ui_state.login.focus_addr_requested = true;
+                }
             }
             UiAction::AcceptServerRules { version } => {
                 let app = Arc::clone(&self.app);
@@ -5399,6 +5518,7 @@ impl ClientUiBridge {
                     return;
                 };
                 self.ui_state.updater.phase = UpdaterPhase::Downloading;
+                self.ui_state.updater.cancelling = false;
                 self.ui_state.updater.error_message = None;
                 self.ui_state.updater.downloaded_bytes = 0;
                 self.ui_state.updater.progress_pct = 0.0;
@@ -5409,9 +5529,8 @@ impl ClientUiBridge {
                     let res = updater
                         .download_and_apply(&info, move |progress| {
                             let phase = match updater_for_phase.phase() {
-                                UpdatePhase::Verifying | UpdatePhase::Installing => {
-                                    UpdaterPhase::Verifying
-                                }
+                                UpdatePhase::Verifying => UpdaterPhase::Verifying,
+                                UpdatePhase::Installing => UpdaterPhase::Installing,
                                 UpdatePhase::Ready => UpdaterPhase::ReadyToRestart,
                                 _ => UpdaterPhase::Downloading,
                             };
@@ -5483,11 +5602,20 @@ impl ClientUiBridge {
                     self.push_toast("Update restart failed", err, ToastTone::Error);
                 }
             }
+            UiAction::CancelUpdateDownload => {
+                self.ui_state.updater.cancelling = true;
+                if let Some(updater) = self.updater.as_ref() {
+                    let _ = updater.cancel_update();
+                }
+            }
             UiAction::DismissUpdater => {
                 self.ui_state.updater.visible = false;
                 if self.ui_state.dialog == DialogState::Updater {
                     self.ui_state.dialog = DialogState::None;
                 }
+            }
+            UiAction::DismissUpdateIntro => {
+                self.ui_state.update_intro = None;
             }
 
             // Dialogs & toasts
@@ -5505,25 +5633,52 @@ impl ClientUiBridge {
 
     // --- Internal helpers ----------------------------------------------------
 
+    fn sync_saved_password_hint(&mut self, addr: &str, nickname: &str) {
+        let has_saved = self.login_password_store.as_ref().is_some_and(|store| {
+            store.is_available()
+                && store
+                    .load(addr, nickname)
+                    .is_ok_and(|p| !p.password.is_empty() || !p.server_password.is_empty())
+        });
+        self.ui_state.login.has_saved_password = has_saved;
+        self.ui_state.login.password_hint = if has_saved {
+            Some("Saved passwords will be used automatically if left blank.".to_owned())
+        } else {
+            None
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start_connect(
         &mut self,
         addr: String,
         nickname: String,
         display_name: String,
         password: Zeroizing<String>,
+        server_password: Zeroizing<String>,
         remember_password: bool,
         guest_mode: bool,
     ) {
         self.ui_state.login.connecting = true;
         self.ui_state.login.error = None;
+        self.ui_state.login.error_field = None;
+        self.ui_state.login.error_technical_details = None;
         self.ui_state.login.tofu_prompt = None;
         let attempt_id = self.next_connect_attempt_id.fetch_add(1, Ordering::Relaxed);
+        let german = self
+            .ui_state
+            .settings_draft
+            .settings
+            .speech_language
+            .eq_ignore_ascii_case("de");
+        self.ui_state.connect_splash = Some(ConnectSplashState::start(&addr, german, attempt_id));
         self.pending_connect = Some(PendingConnectContext {
             attempt_id,
             addr: addr.clone(),
             nickname: nickname.clone(),
             display_name: display_name.clone(),
             password: password.clone(),
+            server_password: server_password.clone(),
             remember_password,
             guest_mode,
         });
@@ -5541,7 +5696,7 @@ impl ClientUiBridge {
                     &nickname,
                     &display_name,
                     password.as_str(),
-                    "",
+                    server_password.as_str(),
                 )
                 .await
             };
@@ -5557,6 +5712,7 @@ impl ClientUiBridge {
                 .await;
         }) {
             self.ui_state.login.connecting = false;
+            self.ui_state.connect_splash = None;
             self.pending_connect = None;
             let err = "Cannot connect: async runtime is unavailable.".to_owned();
             self.ui_state.login.error = Some(err.clone());

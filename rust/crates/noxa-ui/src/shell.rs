@@ -114,9 +114,12 @@ impl NoxaUiShell {
         self.clock.set_reduce_motion(s.reduce_motion);
         self.clock.advance(dt_secs);
         state.tick_toasts(dt_secs);
+        state.tick_overlays(dt_secs, self.clock.reduce_motion());
 
         // Global keyboard shortcuts (Escape dismisses modals; Ctrl+K / Ctrl+, / Ctrl+F).
-        handle_shortcuts(&ctx, state, &mut actions);
+        if !state.update_transition_blocking {
+            handle_shortcuts(&ctx, state, &mut actions);
+        }
 
         // If a dialog just opened (via shortcut or state mutation), immediately
         // surrender any background widget focus so underlying TextEdits cannot
@@ -136,9 +139,14 @@ impl NoxaUiShell {
         // or the pointer primary button was released while away.
         release_orphaned_ptt(&ctx, state, &mut actions);
 
-        // 1. Frameless top bar (ADR-001)
+        // 1. Frameless top bar (ADR-001): 36px minimal caption on standalone login, 44px in workspace
+        let top_bar_h = if state.servers.is_empty() {
+            views::top_bar::LOGIN_CAPTION_HEIGHT
+        } else {
+            self.theme.spacing.top_bar_height
+        };
         egui::Panel::top("noxa-top-bar")
-            .exact_size(self.theme.spacing.top_bar_height)
+            .exact_size(top_bar_h)
             .frame(egui::Frame::NONE.fill(self.theme.colors.bg_raised))
             .show(ui, |ui| {
                 views::top_bar::render(ui, &self.theme, state, &mut actions, &self.clock);
@@ -152,6 +160,10 @@ impl NoxaUiShell {
                     views::login::render(ui, &self.theme, state, &mut actions, &self.clock);
                 });
         } else {
+            let conn_overlay = state
+                .active_server()
+                .and_then(|srv| srv.connection_overlay.clone());
+
             // Left sidebar (channels, DMs, bottom voice dock)
             egui::Panel::left("noxa-sidebar")
                 .default_size(self.theme.spacing.sidebar_width)
@@ -162,7 +174,26 @@ impl NoxaUiShell {
                         .stroke(self.theme.colors.border_stroke()),
                 )
                 .show(ui, |ui| {
+                    let sidebar_rect = ui.max_rect();
                     views::sidebar::render(ui, &self.theme, state, &mut actions, &self.clock);
+                    if let Some(ref overlay) = conn_overlay {
+                        // Dim channels above voice dock (`connection-overlay.css`) while keeping
+                        // voice dock visible and loaded center chat readable.
+                        let overlay_rect = egui::Rect::from_min_max(
+                            sidebar_rect.min,
+                            egui::pos2(
+                                sidebar_rect.max.x,
+                                (sidebar_rect.max.y - 168.0).max(sidebar_rect.min.y + 120.0),
+                            ),
+                        );
+                        views::overlays::render_connection_overlay(
+                            ui,
+                            &self.theme,
+                            overlay,
+                            overlay_rect,
+                            &mut actions,
+                        );
+                    }
                 });
 
             // Optional right room/member details panel
@@ -177,7 +208,18 @@ impl NoxaUiShell {
                             .stroke(self.theme.colors.border_stroke()),
                     )
                     .show(ui, |ui| {
+                        let details_rect = ui.max_rect();
+                        if conn_overlay.is_some() {
+                            ui.disable();
+                        }
                         render_details_panel(ui, &self.theme, state, &mut actions, &self.clock);
+                        if conn_overlay.is_some() {
+                            ui.painter().rect_filled(
+                                details_rect,
+                                egui::CornerRadius::ZERO,
+                                self.theme.colors.bg_raised.gamma_multiply(0.68),
+                            );
+                        }
                     });
             }
 
@@ -207,6 +249,12 @@ impl NoxaUiShell {
             }
             actions.push(UiAction::DismissToast(id));
         }
+
+        // 5. Full-screen animated overlays: C04 Connect Splash, C20 Post-Update Intro,
+        //    and "Completing update…" startup transition blocker.
+        views::overlays::render_connect_splash(&ctx, &self.theme, state, &self.clock);
+        views::overlays::render_update_intro(&ctx, &self.theme, state, &mut actions, &self.clock);
+        views::overlays::render_update_transition_blocker(&ctx, &self.theme, state, &self.clock);
 
         // Schedule paced ambient repaints (30 FPS) when animations are active,
         // and ALWAYS schedule timer-driven wakeups for toasts / updater countdowns
@@ -258,6 +306,10 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
     });
 
     if escape && state.dialog != DialogState::None {
+        // Updater modal cannot be dismissed while actively downloading/verifying/installing (`updater.js`).
+        if state.dialog == DialogState::Updater && state.updater.phase.locks_modal_close() {
+            return;
+        }
         let prev = std::mem::replace(&mut state.dialog, DialogState::None);
         match prev {
             DialogState::Confirm(cfg) => {

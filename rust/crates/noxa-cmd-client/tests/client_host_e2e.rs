@@ -646,6 +646,7 @@ async fn bridge_projection_actions_controllers_settings_and_shutdown() {
         nickname: "alice".to_owned(),
         display_name: "Alice".to_owned(),
         password: "super-secret-password".to_owned(),
+        server_password: String::new(),
         remember_password: false,
         guest_mode: false,
     };
@@ -1145,6 +1146,7 @@ async fn live_loopback_tls13_connect_tofu_snapshot_chat_disconnect() {
         nickname: "RustDesktop".to_owned(),
         display_name: "RustDesktop".to_owned(),
         password: "live-loopback-password".to_owned(),
+        server_password: String::new(),
         remember_password: false,
         guest_mode: false,
     });
@@ -5353,6 +5355,7 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
         nickname: "QuicDesktop".to_owned(),
         display_name: "QuicDesktop".to_owned(),
         password: "live-quic-password".to_owned(),
+        server_password: String::new(),
         remember_password: false,
         guest_mode: false,
     });
@@ -5517,6 +5520,7 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
         nickname: "QuicDesktop".to_owned(),
         display_name: "QuicDesktop".to_owned(),
         password: "live-quic-password".to_owned(),
+        server_password: String::new(),
         remember_password: false,
         guest_mode: false,
     });
@@ -5694,6 +5698,7 @@ async fn login_password_store_saves_post_auth_and_respects_remember_flag() {
         nickname: "alice".to_owned(),
         display_name: "Alice".to_owned(),
         password: "secret-password".to_owned(),
+        server_password: String::new(),
         remember_password: true,
         guest_mode: false,
     });
@@ -5763,6 +5768,7 @@ async fn login_password_store_saves_post_auth_and_respects_remember_flag() {
         nickname: "bob".to_owned(),
         display_name: "Bob".to_owned(),
         password: String::new(),
+        server_password: String::new(),
         remember_password: false,
         guest_mode: false,
     });
@@ -6030,6 +6036,7 @@ async fn bare_hostname_srv_failover_and_tofu_pinning_e2e() {
         nickname: "SrvTester".to_owned(),
         display_name: "SrvTester".to_owned(),
         password: "srv-test-password".to_owned(),
+        server_password: String::new(),
         remember_password: false,
         guest_mode: false,
     });
