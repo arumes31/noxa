@@ -27,15 +27,18 @@ The desktop client lives in the Rust workspace under [`rust/crates/`](../rust/cr
   direct/group messaging, resumable file transfers, tabs, bookmarks, and
   desktop controllers.
 - **`noxa-client-win32`**: Windows-native Win32 adapters (system tray, global
-  hotkeys, WinRT toasts, gaming overlay, waveOut audio cue playback, screen and
-  window capture enumeration/thumbnails, and SHA-256-verified `opus.dll` loader).
+  hotkeys, WinRT toasts, gaming overlay, waveOut audio cue playback, screen,
+  window and camera capture, Studio rendering, Media Foundation video codecs,
+  share audio, and SHA-256-verified `opus.dll` loader).
+- **`noxa-client-video`**: capture-to-encoder pipeline, camera background
+  effects, share quality presets, software VP8, and one decoder per watched
+  stream, all in safe Rust.
 - **`noxa-client-updater`**: Ed25519-signed release manifest verification, delta
   patch application, atomic handoff, and automatic startup rollback.
 
-Native hardware GPU screen-share encoding (D3D11/WGC/Media Foundation) and
-WASAPI process-loopback audio capture in `noxa-client-win32` are still in
-progress; full WebRTC voice, video and screen sharing are available today in
-the PWA (`mobile/`).
+The video engine is a library so far: it is not yet connected to WebRTC and the
+UI of the native client. Full WebRTC voice, video and screen sharing are
+available today in the PWA (`mobile/`).
 
 `client/frontend/` retains the shared sound/speech WAV assets, branding icons,
 and web frontend test suite (`npm run lint`, `npm run build`, `npm run test:e2e`).

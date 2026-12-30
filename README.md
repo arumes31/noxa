@@ -203,10 +203,10 @@ operator tools, release tooling, and native Windows desktop client:
 - **Windows desktop client:** `noxa-client` (`noxa-cmd-client`) built on
   `egui`/`eframe`, `noxa-ui`, `noxa-client`, `noxa-client-updater`, and
   `noxa-client-win32` (Win32 tray, hotkeys, toasts, overlay, audio playback,
-  capture source discovery/thumbnails, and verified `opus.dll` loader).
-  Native hardware GPU screen-share encoding and WASAPI process-loopback capture
-  are still in progress; full WebRTC voice, video and screen sharing are
-  available in the installable PWA (`mobile/`).
+  screen/window/camera/share-audio capture, video codecs, and verified
+  `opus.dll` loader) with `noxa-client-video` (video pipeline and effects).
+  The video engine is not yet connected to WebRTC and the UI; full WebRTC voice,
+  video and screen sharing are available in the installable PWA (`mobile/`).
 
 ```bash
 cd rust
