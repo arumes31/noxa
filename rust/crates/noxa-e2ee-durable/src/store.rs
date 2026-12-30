@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 use crate::account::RetiredMark;
 use crate::admission::{AttemptDescriptor, check_send_authority, prepare_attempt};
 use crate::backend::BoundedFileBackend;
+use crate::go_import::import_go_store;
 use crate::json_wire::{
     bytes_b64, decode_ref, encode_aad, encode_namespace, encode_ref, serde_opt_receipt,
 };
@@ -232,6 +233,8 @@ struct ClaimRecord {
 struct StoreState {
     db: Database,
     aead: Aes256Gcm,
+    /// Lock on the replaced Go file, see [`import_go_store`].
+    _go_source: Option<fs::File>,
 }
 
 /// Borrowed transaction environment holding the store metadata and active AEAD
@@ -316,7 +319,7 @@ fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn open_db_file(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn open_db_file(path: &Path) -> std::io::Result<fs::File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -327,7 +330,7 @@ fn open_db_file(path: &Path) -> std::io::Result<fs::File> {
     opts.open(path)
 }
 
-fn open_redb_with_timeout(
+pub(crate) fn open_redb_with_timeout(
     file_path: &Path,
     timeout: Duration,
     max_db_size: Arc<AtomicU64>,
@@ -396,7 +399,8 @@ impl Store {
     /// Exclusively locks a hashed namespace database file in `dir` before
     /// reading or creating its wrapped 32-byte master key. `timeout` defaults
     /// to 500 ms when zero or greater than 5 s. Immediate durability
-    /// (`sync_data` on commit) is never disabled.
+    /// (`sync_data` on commit) is never disabled. A store left by the Go client
+    /// (<= v0.7.50) is imported first.
     pub fn open(
         dir: impl AsRef<Path>,
         ns: Namespace,
@@ -420,6 +424,7 @@ impl Store {
         create_dir_private(dir)?;
         let file_path = dir.join(format!("{}.db", hex_lower(&hash)));
         let mut dir_lock = lock_store_dir(dir, false, timeout)?;
+        let go_source = import_go_store(&file_path, &namespace, &protection, timeout)?;
         let max_db_size = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
         let store_max_db_size = Arc::clone(&max_db_size);
@@ -532,7 +537,11 @@ impl Store {
         match init_result {
             Ok((key, aead)) => Ok(Self {
                 dir_lock: Mutex::new(Some(dir_lock)),
-                state: RwLock::new(Some(StoreState { db, aead })),
+                state: RwLock::new(Some(StoreState {
+                    db,
+                    aead,
+                    _go_source: go_source,
+                })),
                 path: file_path,
                 ns: namespace,
                 key: RwLock::new(Some(key)),
@@ -554,7 +563,7 @@ impl Store {
         let db_res = {
             let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
             match guard.take() {
-                Some(StoreState { db, aead }) => {
+                Some(StoreState { db, aead, .. }) => {
                     drop(aead);
                     db.close().map_err(|e| Error::Backend(e.to_string()))
                 }
@@ -1618,7 +1627,15 @@ fn get_record<T: ReadableTable<&'static [u8], &'static [u8]>>(
     let Some(raw_guard) = table.get(key.as_slice()).map_err(map_storage_err)? else {
         return Ok(Record::default());
     };
-    let raw = raw_guard.value();
+    decode_record(raw_guard.value(), aead, ns, r)
+}
+
+pub(crate) fn decode_record(
+    raw: &[u8],
+    aead: &Aes256Gcm,
+    ns: &str,
+    r: &Ref,
+) -> Result<Record, Error> {
     if raw.len() < 8 + NONCE_LEN + TAG_LEN {
         return Err(Error::Corrupt);
     }
@@ -1680,7 +1697,7 @@ fn put_record(
     Ok(())
 }
 
-fn parse_control(r: &Record) -> Result<Control, Error> {
+pub(crate) fn parse_control(r: &Record) -> Result<Control, Error> {
     if r.revision == 0 {
         return Err(Error::Corrupt);
     }

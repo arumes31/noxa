@@ -5,11 +5,16 @@
 //! return values may be published. Uses `redb` (pure-Rust ACID B-tree) in
 //! place of Go's `bbolt` for local storage while keeping wire envelopes,
 //! signed directory bundles, reset transitions, and admission manifests
-//! byte-for-byte interoperable with Go.
+//! byte-for-byte interoperable with Go. Opening a store of the Go client
+//! imports it once (`go_import`).
 
 mod account;
 mod admission;
 mod backend;
+mod bbolt;
+mod go_import;
+#[cfg(test)]
+mod go_import_tests;
 mod json_wire;
 mod lock;
 mod shared;

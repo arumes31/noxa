@@ -388,9 +388,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
 - `noxa-e2ee-durable`: uses `redb = "5.0.1"` (pure-Rust single-file ACID B-tree,
   MIT OR Apache-2.0) in place of Go's `bbolt` for local encrypted storage, and
   Rust `std::fs::File::try_lock` / `try_lock_shared` for Unix directory and
-  destroy locking (zero `unsafe`). On-disk `.db` files are intentionally local
-  per-engine databases (as documented in `internal/e2ee/durable/README.md`) and
-  not exchanged across engines; all wire envelopes, signed directory bundles,
+  destroy locking (zero `unsafe`). A bbolt `.db` file of the Go client
+  (<= v0.7.50) is imported once, at the same path (`go_import.rs`, read-only
+  parser in `bbolt.rs`); Go cannot open the result. All wire envelopes, signed directory bundles,
   reset transitions, reset receipts, key-closure proofs, and admission
   manifests/parts/receipts remain 100% byte-for-byte interoperable with Go
   (verified both ways in `rust/golden/e2ee-durable/gen.go` and `golden.sh -verify`).

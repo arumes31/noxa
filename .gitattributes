@@ -21,3 +21,4 @@ rust/**/*.png binary
 rust/**/*.webp binary
 rust/**/*.jpg binary
 rust/**/*.ttf binary
+rust/**/*.bbolt binary
