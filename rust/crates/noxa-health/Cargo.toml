@@ -17,6 +17,7 @@ ipnet = "2"
 noxa-gocompat-json = { path = "../noxa-gocompat-json" }
 noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
 noxa-tlscert = { path = "../noxa-tlscert" }
+noxa-traffic = { path = "../noxa-traffic" }
 noxa-version = { path = "../noxa-version" }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

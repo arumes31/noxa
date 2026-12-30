@@ -30,6 +30,7 @@ use noxa_netproto::{
     MemberDisconnect, MemberKick, MemberVoiceSet, MessageBulkDelete, MoveClient, RoleChannelChange,
     RoleChannelQuery, ServerBroadcast, ServerConfig, ServerTextSet,
 };
+use noxa_traffic::listen::canonical;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
@@ -76,6 +77,8 @@ pub struct Session {
     /// negotiated on the channel before `login` or protected commands succeed.
     pub ssh_model_required: bool,
     pub ssh_model_accepted: bool,
+    /// The SSH connection this channel shares; `None` on other transports.
+    pub ssh: Option<Arc<crate::ssh::SshTransport>>,
 }
 
 impl Session {
@@ -152,7 +155,7 @@ struct DeliveryOutcome {
     delivered: bool,
 }
 
-async fn wait_stopped(stop_rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_stopped(stop_rx: &mut watch::Receiver<bool>) {
     let _ = stop_rx.wait_for(|&stopped| stopped).await;
 }
 
@@ -194,6 +197,10 @@ impl Server {
 
     fn is_stopped(&self) -> bool {
         *self.stop_tx.borrow()
+    }
+
+    pub(crate) fn subscribe_stop(&self) -> watch::Receiver<bool> {
+        self.stop_tx.subscribe()
     }
 
     pub fn addr(&self) -> &str {
@@ -347,7 +354,7 @@ impl Server {
     /// Binds `self.addr()` and serves plain TCP connections until `close()` is
     /// called or `stop_rx` fires.
     pub async fn start(self: &Arc<Self>) -> io::Result<()> {
-        let listener = TcpListener::bind(&self.cfg.addr).await?;
+        let listener = noxa_traffic::listen::bind_tcp(&self.cfg.addr).await?;
         info!(addr = %self.cfg.addr, "ServerQuery listener started");
         self.serve_listener(listener).await
     }
@@ -382,7 +389,7 @@ impl Server {
                 res = listener.accept() => res,
             };
             let (mut stream, peer) = match accept_res {
-                Ok(v) => v,
+                Ok((stream, peer)) => (stream, canonical(peer)),
                 Err(e) => {
                     if self.is_stopped() {
                         return Ok(());
@@ -512,7 +519,21 @@ impl Server {
         };
 
         loop {
-            let read_timeout = if !sess.authed {
+            let read_timeout = if let Some(transport) = &sess.ssh {
+                // SSH channels share one deadline, owned by the connection.
+                let idle = self.cfg.idle_timeout;
+                transport.arm(match auth_deadline {
+                    None => idle,
+                    Some(at) => {
+                        let rem = at.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return;
+                        }
+                        if idle.is_zero() { rem } else { idle.min(rem) }
+                    }
+                });
+                None
+            } else if !sess.authed {
                 if let Some(deadline) = auth_deadline {
                     let now = Instant::now();
                     if now >= deadline {
@@ -624,6 +645,11 @@ impl Server {
         if cmd.name.is_empty() {
             return true;
         }
+        let transport = sess.ssh.clone();
+        let _serial = match &transport {
+            Some(transport) => Some(transport.commands.lock().await),
+            None => None,
+        };
         if !sess.authed && !NO_AUTH_COMMANDS.contains(&cmd.name.as_str()) {
             return self
                 .write_bounded(
@@ -681,7 +707,7 @@ impl Server {
             .await
     }
 
-    async fn write_bounded<W: AsyncWrite + Unpin + Send>(
+    pub(crate) async fn write_bounded<W: AsyncWrite + Unpin + Send>(
         &self,
         writer: &mut W,
         text: &str,
@@ -2619,9 +2645,15 @@ impl Server {
     }
 }
 
-struct TaskGuard {
+pub(crate) struct TaskGuard {
     srv: Arc<Server>,
     conn_id: u64,
+}
+
+impl TaskGuard {
+    pub(crate) fn new(srv: Arc<Server>, conn_id: u64) -> Self {
+        Self { srv, conn_id }
+    }
 }
 
 impl Drop for TaskGuard {

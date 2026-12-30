@@ -43,7 +43,6 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 
@@ -350,7 +349,7 @@ impl Server {
         &self,
         listening: Option<oneshot::Sender<SocketAddr>>,
     ) -> Result<(), Error> {
-        let listener = TcpListener::bind(&self.inner.cfg.addr)
+        let listener = noxa_traffic::listen::bind_tcp(&self.inner.cfg.addr)
             .await
             .map_err(Error::Io)?;
         let local_addr = listener.local_addr().map_err(Error::Io)?;
@@ -386,7 +385,7 @@ impl Server {
                 res = listener.accept() => res,
             };
             let (stream, peer_addr) = match accept {
-                Ok(pair) => pair,
+                Ok((stream, peer)) => (stream, noxa_traffic::listen::canonical(peer)),
                 Err(err) => {
                     tracing::warn!(error = %err, "web accept error");
                     continue;

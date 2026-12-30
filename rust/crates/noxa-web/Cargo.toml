@@ -21,6 +21,7 @@ noxa-config = { path = "../noxa-config" }
 noxa-health = { path = "../noxa-health" }
 noxa-netproto = { path = "../noxa-netproto" }
 noxa-tlscert = { path = "../noxa-tlscert" }
+noxa-traffic = { path = "../noxa-traffic" }
 noxa-version = { path = "../noxa-version" }
 pem = "4"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs"] }
