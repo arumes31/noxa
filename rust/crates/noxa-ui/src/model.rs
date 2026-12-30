@@ -855,6 +855,24 @@ impl ComposerScope {
     }
 }
 
+/// Sort column for the 5-column channel File Browser (`files.css`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileSortColumn {
+    #[default]
+    Name,
+    Kind,
+    Size,
+    Encrypted,
+}
+
+/// Active tab inside the collapsible Theater right panel (`arctic-stage.css`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StageSideTab {
+    #[default]
+    Chat,
+    Viewers,
+}
+
 /// State of one connected (or connecting) server tab.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerTabState {
@@ -877,10 +895,14 @@ pub struct ServerTabState {
     pub selected_member_uid: Option<String>,
     pub channel_filter: String,
     pub dm_filter: String,
+    pub file_search_query: String,
+    pub file_sort_col: FileSortColumn,
+    pub file_sort_asc: bool,
     pub chat_search_query: String,
     pub chat_search_open: bool,
     pub pinned_only: bool,
     pub saved_only: bool,
+    pub active_thread_msg_id: Option<u64>,
     pub details_open: bool,
     pub composer_text: String,
     pub composer_scope: ComposerScope,
@@ -890,6 +912,9 @@ pub struct ServerTabState {
     pub last_submitted_draft: Option<(String, Option<ReplyPreview>)>,
     pub stage_layout: StageLayout,
     pub stage_fullscreen: bool,
+    pub stage_split_ratio: f32,
+    pub stage_side_panel_collapsed: bool,
+    pub stage_side_tab: StageSideTab,
     pub channels: Vec<ChannelTreeItem>,
     pub members: Vec<MemberEntry>,
     pub messages: Vec<ChatMessageItem>,
@@ -1799,6 +1824,10 @@ pub enum UiAction {
     OpenVoiceDiagnostics,
     AcceptPrivateCall(String),
     DeclinePrivateCall(String),
+    StartPrivateCall {
+        peer_uid: String,
+        video: bool,
+    },
     SetStageLayout(StageLayout),
     ToggleStageFullscreen,
     FocusVideoTile(String),
@@ -1976,6 +2005,11 @@ impl fmt::Debug for UiAction {
             Self::OpenVoiceDiagnostics => f.write_str("OpenVoiceDiagnostics"),
             Self::AcceptPrivateCall(v) => f.debug_tuple("AcceptPrivateCall").field(v).finish(),
             Self::DeclinePrivateCall(v) => f.debug_tuple("DeclinePrivateCall").field(v).finish(),
+            Self::StartPrivateCall { peer_uid, video } => f
+                .debug_struct("StartPrivateCall")
+                .field("peer_uid", peer_uid)
+                .field("video", video)
+                .finish(),
             Self::SetStageLayout(v) => f.debug_tuple("SetStageLayout").field(v).finish(),
             Self::ToggleStageFullscreen => f.write_str("ToggleStageFullscreen"),
             Self::FocusVideoTile(v) => f.debug_tuple("FocusVideoTile").field(v).finish(),

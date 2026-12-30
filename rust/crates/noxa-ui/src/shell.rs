@@ -265,6 +265,24 @@ impl NoxaUiShell {
         // 3. Active modal overlay
         views::modals::render(&ctx, &self.theme, state, &mut actions, &self.clock);
 
+        // 3b. Floating bottom-right Private Call panel (visible globally outside Stage,
+        //     suppressed while modals or startup/update overlays are open)
+        if !dialog_open
+            && !state.update_transition_blocking
+            && state.connect_splash.is_none()
+            && state.update_intro.is_none()
+            && !state.show_login
+            && !state.servers.is_empty()
+        {
+            views::stage::render_floating_call_panel(
+                &ctx,
+                &self.theme,
+                state,
+                &mut actions,
+                &self.clock,
+            );
+        }
+
         // 4. Floating toast overlay
         let dismissed = toast_overlay(&ctx, &self.theme, &state.toasts, &self.clock);
         for id in dismissed {

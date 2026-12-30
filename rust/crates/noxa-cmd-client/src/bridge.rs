@@ -5115,6 +5115,45 @@ impl ClientUiBridge {
                 }
                 self.sync_voice_controllers();
             }
+            UiAction::StartPrivateCall { peer_uid, video } => {
+                let peer_label = self
+                    .ui_state
+                    .active_server()
+                    .and_then(|s| {
+                        s.dm_conversations
+                            .iter()
+                            .find(|d| d.peer_uid == peer_uid || d.id == peer_uid)
+                            .map(|d| d.title.clone())
+                            .or_else(|| {
+                                s.members
+                                    .iter()
+                                    .find(|m| m.unique_id == peer_uid)
+                                    .map(|m| m.nickname.clone())
+                            })
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| peer_uid.clone());
+                let safe_label = noxa_ui::sanitize_display_text(&peer_label);
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    let call_id = format!("dm-call:{peer_uid}");
+                    srv.active_call = Some(ActiveCallState {
+                        call_id,
+                        label: safe_label.clone(),
+                        is_private_call: true,
+                        incoming_ringing: false,
+                        camera_on: video,
+                        connection_phase: noxa_ui::CallConnectionPhase::Connecting,
+                        ..Default::default()
+                    });
+                    srv.center_mode = CenterViewMode::Stage;
+                }
+                self.sync_voice_controllers();
+                self.push_toast(
+                    if video { "Video call" } else { "Voice call" },
+                    &format!("Calling {safe_label}…"),
+                    ToastTone::Info,
+                );
+            }
             UiAction::DeclinePrivateCall(call_id) => {
                 if let Some(srv) = self.ui_state.active_server_mut()
                     && srv
@@ -5256,6 +5295,9 @@ impl ClientUiBridge {
                 }
             }
             UiAction::OpenThread(msg_id) => {
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    srv.active_thread_msg_id = Some(msg_id);
+                }
                 self.push_toast(
                     "Thread",
                     &format!("Opened discussion thread for message #{msg_id}"),
