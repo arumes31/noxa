@@ -330,6 +330,30 @@ async fn conn_max_lifetime_retires_aged_pool_connections() {
 }
 
 #[tokio::test]
+async fn unused_connections_above_the_idle_limit_are_closed() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_idle").await;
+    let store = Store::new(&dsn, 4, 1, Duration::ZERO).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(store.pool().get().await.unwrap());
+    }
+    tokio::time::sleep(noxa_store::IDLE_TRIM_INTERVAL + Duration::from_secs(1)).await;
+    assert_eq!(store.stats().open_connections, 4, "in use, not idle");
+
+    drop(held);
+    tokio::time::sleep(noxa_store::IDLE_TRIM_INTERVAL + Duration::from_secs(1)).await;
+    let stats = store.stats();
+    assert_eq!((stats.open_connections, stats.idle), (1, 1));
+    assert_eq!(stats.max_idle_closed, 3);
+
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+#[tokio::test]
 async fn fresh_install_rejects_non_empty_unmarked_database() {
     let Some(base) = test_base_dsn() else {
         return;

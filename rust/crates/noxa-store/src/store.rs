@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use deadpool_postgres::{Hook, HookError, Object, Pool, Runtime, Timeouts};
+use deadpool_postgres::{Hook, HookError, Object, Pool, Runtime, Timeouts, WeakPool};
 use noxa_gocompat_strconv::quote;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -180,6 +180,7 @@ pub struct Store {
     wait_count: AtomicU64,
     wait_duration_nanos: AtomicU64,
     max_lifetime_closed: Arc<AtomicU64>,
+    max_idle_closed: Arc<AtomicU64>,
     conn_max_lifetime: Duration,
     max_idle: usize,
     max_pending_per_mailbox: AtomicI64,
@@ -189,16 +190,36 @@ pub struct Store {
     olm_pending_budgets: RwLock<OlmPendingBudgets>,
 }
 
+/// How often idle connections above the configured limit are closed.
+pub const IDLE_TRIM_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Enforces `db_max_idle_conns` until the pool is closed or dropped.
+async fn trim_idle(pool: WeakPool, max_idle: usize, closed: Arc<AtomicU64>) {
+    let mut ticker = tokio::time::interval(IDLE_TRIM_INTERVAL);
+    loop {
+        ticker.tick().await;
+        let Some(pool) = pool.upgrade() else { return };
+        if pool.is_closed() {
+            return;
+        }
+        let mut kept = 0;
+        let surplus = pool.retain(|_, _| {
+            kept += 1;
+            kept <= max_idle
+        });
+        closed.fetch_add(surplus.removed.len() as u64, Ordering::Relaxed);
+    }
+}
+
 impl Store {
     /// Opens a PostgreSQL connection pool for `database_url`, configures its
     /// size/timeouts, and pings PostgreSQL with a 5-second timeout.
     ///
     /// When `conn_max_lifetime > Duration::ZERO`, connections older than
     /// `conn_max_lifetime` are retired on recycle (and counted in
-    /// [`DbPoolStats::max_lifetime_closed`]). `deadpool` does not maintain a
-    /// separate idle-connection cap distinct from `max_open` (`max_size`), so
-    /// `max_idle` is retained for configuration inspection via
-    /// [`Self::max_idle_conns`].
+    /// [`DbPoolStats::max_lifetime_closed`]). Idle connections above `max_idle`
+    /// are closed every [`IDLE_TRIM_INTERVAL`] and counted in
+    /// [`DbPoolStats::max_idle_closed`]; `deadpool` has no such limit itself.
     pub async fn new(
         database_url: &str,
         max_open: usize,
@@ -238,6 +259,13 @@ impl Store {
             .build()
             .map_err(|e| Error::message(format!("opening database: {e}")))?;
 
+        let max_idle_closed = Arc::new(AtomicU64::new(0));
+        tokio::spawn(trim_idle(
+            pool.weak(),
+            max_idle,
+            Arc::clone(&max_idle_closed),
+        ));
+
         let store = Self {
             pool,
             dsn,
@@ -245,6 +273,7 @@ impl Store {
             wait_count: AtomicU64::new(0),
             wait_duration_nanos: AtomicU64::new(0),
             max_lifetime_closed,
+            max_idle_closed,
             conn_max_lifetime,
             max_idle,
             max_pending_per_mailbox: AtomicI64::new(DEFAULT_MAX_PENDING_PER_MAILBOX),
@@ -324,7 +353,7 @@ impl Store {
         &self.pool
     }
 
-    /// Configured idle target retained for pool configuration inspection.
+    /// Most connections kept open while unused.
     #[must_use]
     pub fn max_idle_conns(&self) -> usize {
         self.max_idle
@@ -349,7 +378,7 @@ impl Store {
             waiting: status.waiting,
             wait_count: self.wait_count.load(Ordering::Relaxed),
             wait_duration: Duration::from_nanos(self.wait_duration_nanos.load(Ordering::Relaxed)),
-            max_idle_closed: 0,
+            max_idle_closed: self.max_idle_closed.load(Ordering::Relaxed),
             max_idle_time_closed: 0,
             max_lifetime_closed: self.max_lifetime_closed.load(Ordering::Relaxed),
         }
