@@ -29,7 +29,7 @@ use noxa_client::ratchet::{
 use noxa_client::runtime::{EventSink, set_audio_state, set_screen_share, set_video_quality};
 use noxa_client::security::external_url::external_url;
 use noxa_client::security::srv::canonical_server_destination;
-use noxa_client::settings::{RecentServer, Settings, default_settings};
+use noxa_client::settings::{RecentServer, Settings, default_settings, is_in_dnd_quiet_hours};
 use noxa_client::tofu::{KnownServers, TrustStatus, normalize_fingerprint};
 use noxa_client_updater::{
     CancelToken, ReconnectCoordinator, RestartHooks, UpdateInfo, UpdatePhase, UpdaterEngine,
@@ -41,10 +41,10 @@ use noxa_netproto::{
 use noxa_ui::{
     ActiveCallState, AdminRoleEntry, CallConnectionPhase, CenterViewMode, ChannelKind,
     ChannelTreeItem, ChatMessageItem, ComposerScope, ConnectSplashState, ConnectionOverlayState,
-    DialogState, DmConversationItem, E2eeBadgeState, LinkedDeviceEntry, MemberEntry, NoxaUiShell,
-    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, ServerTabState, SettingsDraft,
-    SettingsTab, SpeechLocale, StreamQuality, Theme, ToastTone, TofuPrompt, UiAction, UiState,
-    UpdaterPhase, sanitize_display_text,
+    DialogState, DmConversationItem, E2eeBadgeState, LinkedDeviceEntry, MemberEntry,
+    NotificationEntry, NoxaUiShell, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt,
+    ServerTabState, SettingsDraft, SettingsTab, SpeechLocale, StreamQuality, Theme, ToastTone,
+    TofuPrompt, UiAction, UiState, UpdaterPhase, sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -2619,9 +2619,14 @@ impl ClientUiBridge {
                 if !view_matches {
                     srv.unread_count = srv.unread_count.saturating_add(1);
                 }
-                self.ui_state.unread_notifications =
-                    self.ui_state.unread_notifications.saturating_add(1);
                 let title = sanitize_display_text(author_name);
+                let ts_label = srv
+                    .dm_conversations
+                    .iter()
+                    .find(|d| d.id == dm_id)
+                    .map(|d| d.last_timestamp.clone())
+                    .unwrap_or_default();
+                self.push_notification(&title, &text, &ts_label);
                 self.push_toast(&title, &text, ToastTone::Info);
                 self.maybe_show_native_toast(&tab_id, &dm_id, &title, &text, true);
                 self.play_sound_cue("dm");
@@ -2838,9 +2843,8 @@ impl ClientUiBridge {
             if !view_matches {
                 srv.unread_count = srv.unread_count.saturating_add(1);
             }
-            self.ui_state.unread_notifications =
-                self.ui_state.unread_notifications.saturating_add(1);
             let title = sanitize_display_text(&author_name);
+            self.push_notification(&title, &plain, "");
             self.push_toast(&title, &plain, ToastTone::Info);
             self.maybe_show_native_toast(&tab_id, &dm_id, &title, &plain, true);
             self.play_sound_cue("dm");
@@ -3065,9 +3069,14 @@ impl ClientUiBridge {
             if !view_matches {
                 srv.unread_count = srv.unread_count.saturating_add(1);
             }
-            self.ui_state.unread_notifications =
-                self.ui_state.unread_notifications.saturating_add(1);
             let title = sanitize_display_text(author_name);
+            let ts_label = srv
+                .dm_conversations
+                .iter()
+                .find(|d| d.id == dm_id)
+                .map(|d| d.last_timestamp.clone())
+                .unwrap_or_default();
+            self.push_notification(&title, &text, &ts_label);
             self.push_toast(&title, &text, ToastTone::Info);
             self.maybe_show_native_toast(tab_id, &dm_id, &title, &text, true);
             self.play_sound_cue("dm");
@@ -4260,6 +4269,13 @@ impl ClientUiBridge {
             }
             UiAction::OpenNotifications => {
                 self.ui_state.unread_notifications = 0;
+                self.ui_state.dialog = DialogState::Notifications;
+                self.tray.clear_mentions();
+                self.sync_unread_tray();
+            }
+            UiAction::ClearNotifications => {
+                self.ui_state.notifications.clear();
+                self.ui_state.unread_notifications = 0;
                 self.tray.clear_mentions();
                 self.sync_unread_tray();
             }
@@ -4331,6 +4347,10 @@ impl ClientUiBridge {
             UiAction::CloseDialog => {
                 if self.ui_state.dialog == DialogState::Settings {
                     self.ui_state.settings_draft.cancel_edit();
+                } else if self.ui_state.dialog == DialogState::Notifications {
+                    for n in &mut self.ui_state.notifications {
+                        n.unread = false;
+                    }
                 }
                 self.ui_state.dialog = DialogState::None;
             }
@@ -5259,6 +5279,36 @@ impl ClientUiBridge {
                     ToastTone::Success,
                 );
             }
+            UiAction::VerifyDeviceSafetyNumber {
+                device_id,
+                fingerprint,
+            } => {
+                for dev in &mut self.ui_state.settings_draft.linked_devices {
+                    if dev.device_id == device_id {
+                        dev.verified = true;
+                    }
+                }
+                if !device_id.trim().is_empty() && !fingerprint.trim().is_empty() {
+                    let _ = self.app.update_settings(|s| {
+                        s.e2ee_verified
+                            .insert(device_id.clone(), fingerprint.clone());
+                    });
+                    self.ui_state
+                        .settings_draft
+                        .settings
+                        .e2ee_verified
+                        .insert(device_id.clone(), fingerprint.clone());
+                    if let Some(ref mut committed) = self.ui_state.settings_draft.committed_snapshot
+                    {
+                        committed.e2ee_verified.insert(device_id, fingerprint);
+                    }
+                }
+                self.push_toast(
+                    "Device verified",
+                    "Linked device safety number marked verified.",
+                    ToastTone::Success,
+                );
+            }
 
             // Chat & messages
             UiAction::SendMessage {
@@ -5461,7 +5511,13 @@ impl ClientUiBridge {
                 self.save_settings_inner(*boxed, true);
             }
             UiAction::ResetSettingsDefaults => {
-                self.save_settings_inner(default_settings(), false);
+                let cur = self.app.get_settings();
+                let mut reset = default_settings();
+                reset.bookmarks = cur.bookmarks;
+                reset.recents = cur.recents;
+                reset.contacts = cur.contacts;
+                reset.e2ee_verified = cur.e2ee_verified;
+                self.save_settings_inner(reset, true);
             }
             UiAction::RunConnectionBenchmark => {
                 let sec = self.app.connection_security();
@@ -6734,6 +6790,25 @@ impl ClientUiBridge {
         &mut self.ui_state.servers[idx]
     }
 
+    fn push_notification(&mut self, title: &str, body: &str, timestamp: &str) {
+        const MAX_NOTIFICATIONS: usize = 100;
+        let id = self.next_toast_id.fetch_add(1, Ordering::Relaxed);
+        self.ui_state.unread_notifications = self.ui_state.unread_notifications.saturating_add(1);
+        self.ui_state.notifications.insert(
+            0,
+            NotificationEntry {
+                id,
+                title: sanitize_display_text(title),
+                body: sanitize_display_text(body),
+                timestamp: sanitize_display_text(timestamp),
+                unread: true,
+            },
+        );
+        if self.ui_state.notifications.len() > MAX_NOTIFICATIONS {
+            self.ui_state.notifications.truncate(MAX_NOTIFICATIONS);
+        }
+    }
+
     fn push_toast(&mut self, title: &str, body: &str, tone: ToastTone) {
         let id = self.next_toast_id.fetch_add(1, Ordering::Relaxed);
         self.ui_state.push_toast(id, title, body, tone);
@@ -6748,7 +6823,14 @@ impl ClientUiBridge {
         replyable: bool,
     ) {
         let settings = self.app.get_settings();
-        if settings.dnd_enabled || settings.windows_notifications == Some(false) {
+        let now_minute = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| ((d.as_secs() / 60) % 1440) as u16)
+            .unwrap_or(0);
+        if settings.dnd_enabled
+            || is_in_dnd_quiet_hours(&settings.dnd_from, &settings.dnd_to, now_minute)
+            || settings.windows_notifications == Some(false)
+        {
             return;
         }
         let show_previews = settings.native_notification_previews != Some(false);

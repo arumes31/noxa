@@ -2518,3 +2518,469 @@ fn wave3_arctic_dm_5col_files_thread_drawer_split_stage_theater_and_floating_cal
             .any(|a| matches!(a, UiAction::ToggleStageFullscreen))
     );
 }
+
+#[test]
+fn wave4_arctic_settings_overlay_grid_spotlight_search_2col_admin_notifications_and_qr() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.notifications.push(noxa_ui::NotificationEntry {
+        id: 1,
+        title: "Mentioned by Alice".to_owned(),
+        body: "Please check #lobby".to_owned(),
+        timestamp: "12:05".to_owned(),
+        unread: true,
+    });
+
+    // 1. Arctic Settings: Gaming Overlay 16:9 preview + clickable 3x3 anchor grid
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::GamingOverlay;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let anchor_rect = find_ak_node_rect(&out, "Anchor overlay bottom right")
+        .expect("3x3 gaming overlay anchor button");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        anchor_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert_eq!(
+        state.settings_draft.settings.gaming_overlay_position,
+        "bottom-right"
+    );
+
+    // 2. Spotlight Quick Switcher keyboard ArrowDown + Enter navigation
+    state.dialog = DialogState::QuickSwitcher {
+        query: String::new(),
+    };
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let mut nav_in = raw_input_sized(1400.0, 900.0);
+    nav_in.events.push(Event::Key {
+        key: Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    nav_in.events.push(Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, nav_acts) = run_shell_frame(&ctx, &mut shell, &mut state, nav_in, 0.016);
+    assert_eq!(state.dialog, DialogState::None);
+    assert!(!nav_acts.is_empty());
+
+    // 3. 2-Column Unified Search with 5 scope tabs + right Context Preview Pane
+    state.unified_search.hits.push(SearchHit {
+        message_id: 1,
+        channel_id: 1,
+        channel_name: "lobby".to_owned(),
+        author_name: "Alice".to_owned(),
+        timestamp: "14:22".to_owned(),
+        snippet: "Release checklist ready".to_owned(),
+        has_attachment: true,
+    });
+    state.dialog = DialogState::UnifiedSearch;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Messages").is_some());
+    assert!(find_ak_node_rect(&out, "Jump to message").is_some());
+
+    // 4. 2-Column Admin Panel: Roles & Channel Invites summary + Copy Link
+    state.admin_panel.active_tab = AdminTab::ChannelInvites;
+    state.admin_panel.invite_url = "https://noxa.example/invite/abc".to_owned();
+    state.dialog = DialogState::Admin;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Copy Link").is_some());
+
+    // 5. Notifications Center & E2EE Safety Number QR modal
+    state.dialog = DialogState::Notifications;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Clear All").is_some());
+
+    state.dialog = DialogState::SafetyNumber {
+        peer_name: "Alice".to_owned(),
+        fingerprint: "12345 67890 11223 44556".to_owned(),
+        verified: false,
+        target: noxa_ui::SafetyNumberTarget::Call,
+    };
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Copy Fingerprint").is_some());
+    assert!(find_ak_node_rect(&out, "Mark Verified").is_some());
+}
+
+#[test]
+fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_small_viewport() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.servers[0].active_channel_id = 1;
+    state.settings_draft.linked_devices.push(LinkedDeviceEntry {
+        device_id: "dev-laptop".to_owned(),
+        label: "Work Laptop".to_owned(),
+        fingerprint: "ABCD-1234-EF56".to_owned(),
+        last_seen: "just now".to_owned(),
+        is_current: false,
+        verified: false,
+    });
+
+    // 1. All 8 Gaming Overlay anchor slots produce valid settings
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::GamingOverlay;
+    for (tip, expected_pos) in [
+        ("Anchor overlay top left", "top-left"),
+        ("Anchor overlay top center", "custom"),
+        ("Anchor overlay top right", "top-right"),
+        ("Anchor overlay center left", "center-left"),
+        ("Anchor overlay center right", "custom"),
+        ("Anchor overlay bottom left", "bottom-left"),
+        ("Anchor overlay bottom center", "custom"),
+        ("Anchor overlay bottom right", "bottom-right"),
+    ] {
+        let _ = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut state,
+            raw_input_sized(1400.0, 900.0),
+            0.016,
+        );
+        let (out, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut state,
+            raw_input_sized(1400.0, 900.0),
+            0.016,
+        );
+        let r = find_ak_node_rect(&out, tip).unwrap_or_else(|| panic!("missing anchor {tip}"));
+        let _ = click_at(&ctx, &mut shell, &mut state, r.center(), (1400.0, 900.0));
+        assert_eq!(
+            state.settings_draft.settings.gaming_overlay_position,
+            expected_pos
+        );
+        assert!(validate_settings(&state.settings_draft.settings).is_ok());
+    }
+
+    // 2. DND quiet hours validation and overnight wraparound
+    assert!(noxa_client::is_in_dnd_quiet_hours(
+        "22:00",
+        "08:00",
+        23 * 60 + 30
+    ));
+    assert!(noxa_client::is_in_dnd_quiet_hours("22:00", "08:00", 2 * 60));
+    assert!(!noxa_client::is_in_dnd_quiet_hours(
+        "22:00",
+        "08:00",
+        12 * 60
+    ));
+    let bad_dnd = Settings {
+        dnd_from: "99:99".to_owned(),
+        dnd_to: "08:00".to_owned(),
+        ..Settings::default()
+    };
+    assert!(validate_settings(&bad_dnd).is_err());
+
+    // 3. Devices & E2EE Trust "Safety #" -> "Mark Verified" verifies device, NOT active call, and returns to Settings
+    state.settings_draft.active_tab = SettingsTab::DevicesE2eeTrust;
+    state.dialog = DialogState::Settings;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let sn_btn = find_ak_node_rect(&out, "Safety #").expect("Device Safety # button");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        sn_btn.center(),
+        (1400.0, 900.0),
+    );
+    assert!(matches!(state.dialog, DialogState::SafetyNumber { .. }));
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let verify_btn = find_ak_node_rect(&out, "Mark Verified").expect("Mark Verified button");
+    let (_, verify_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        verify_btn.center(),
+        (1400.0, 900.0),
+    );
+    assert!(
+        !verify_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::VerifyCallSafetyNumber)),
+        "device verification must never verify an active call"
+    );
+    assert!(verify_acts.iter().any(|a| matches!(
+        a,
+        UiAction::VerifyDeviceSafetyNumber { device_id, .. } if device_id == "dev-laptop"
+    )));
+    assert_eq!(state.dialog, DialogState::Settings);
+    assert!(state.settings_draft.linked_devices[0].verified);
+
+    // 4. Unified Search: per-row "Jump" works + scope tabs (Files / Members / Channels) render distinct views
+    state.unified_search.hits = vec![SearchHit {
+        message_id: 42,
+        channel_id: 1,
+        channel_name: "lobby".to_owned(),
+        author_name: "Alice".to_owned(),
+        timestamp: "14:22".to_owned(),
+        snippet: "Ship Wave 4".to_owned(),
+        has_attachment: false,
+    }];
+    state.unified_search.scope_tab = noxa_ui::SearchScopeTab::All;
+    state.dialog = DialogState::UnifiedSearch;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let jump_btn = find_ak_node_rect(&out, "Jump").expect("per-row Jump button");
+    let (_, jump_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        jump_btn.center(),
+        (1400.0, 900.0),
+    );
+    assert!(jump_acts.iter().any(|a| matches!(
+        a,
+        UiAction::JumpToSearchHit {
+            channel_id: 1,
+            message_id: 42
+        }
+    )));
+
+    // Scope tabs: Members & Channels produce their own distinct preview actions
+    state.dialog = DialogState::UnifiedSearch;
+    state.unified_search.scope_tab = noxa_ui::SearchScopeTab::Members;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Open Direct Message").is_some());
+
+    state.unified_search.scope_tab = noxa_ui::SearchScopeTab::Channels;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Switch to channel").is_some());
+
+    // 5. Admin: stale selected_role_id recovers + switching to Channel Invites resolves non-zero channel_id & non-empty access_kind
+    state.admin_panel.selected_role_id = Some("deleted-role".to_owned());
+    state.admin_panel.roles = vec![AdminRoleEntry {
+        id: "r-mod".to_owned(),
+        name: "Moderator".to_owned(),
+        color_hex: "#34d9ef".to_owned(),
+        member_count: 2,
+        capabilities: vec![("kick".to_owned(), true)],
+    }];
+    state.admin_panel.invite_channel_id = 0;
+    state.admin_panel.invite_access_kind.clear();
+    state.admin_panel.active_tab = AdminTab::Roles;
+    state.dialog = DialogState::Admin;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert_eq!(state.admin_panel.selected_role_id.as_deref(), Some("r-mod"));
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let inv_tab = find_ak_node_rect(&out, "Channel Invites").expect("Channel Invites tab");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        inv_tab.center(),
+        (1400.0, 900.0),
+    );
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let regen_btn = find_ak_node_rect(&out, "Regenerate Invite").expect("Regenerate Invite btn");
+    let (_, regen_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        regen_btn.center(),
+        (1400.0, 900.0),
+    );
+    assert!(regen_acts.iter().any(|a| matches!(
+        a,
+        UiAction::RegenerateChannelInvite {
+            channel_id: 1,
+            access_kind
+        } if access_kind == "invite-only"
+    )));
+
+    // 6. Small viewport (800x480) + max font size (20px): Settings Cancel stays visible & clickable
+    state.settings_draft.settings.ui_font_size = 20;
+    state.settings_draft.active_tab = SettingsTab::AccountIdentity;
+    state.dialog = DialogState::Settings;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(800.0, 480.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(800.0, 480.0),
+        0.016,
+    );
+    let cancel_rect = find_ak_node_rect(&out, "Cancel").expect("Settings Cancel at 800x480");
+    assert!(
+        cancel_rect.max.y <= 480.0,
+        "Cancel button clipped below 480px viewport: {cancel_rect:?}"
+    );
+}
