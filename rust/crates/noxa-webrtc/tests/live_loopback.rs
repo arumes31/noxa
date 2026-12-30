@@ -629,6 +629,82 @@ fn late_viewer_probes_bandwidth_and_a_stalled_receiver_can_be_replaced() {
 }
 
 #[test]
+fn receiver_reset_is_refused_when_the_viewer_answered_inactive() {
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("server engine");
+    let voice = Voice::new(Arc::clone(&engine), Router::new());
+    voice.set_renegotiation_timings(
+        Duration::from_millis(20),
+        Duration::from_millis(50),
+        Duration::from_secs(2),
+    );
+    let alice = LoopbackClient::new("alice");
+    let bob = LoopbackClient::new("bob");
+    let answers = Arc::new(AtomicUsize::new(0));
+    let (seen, v_weak, bob_pc) = (
+        Arc::clone(&answers),
+        Arc::downgrade(&voice),
+        Arc::clone(&bob.pc),
+    );
+    voice.set_offer_sender(Some(Arc::new(move |client_id: &str, offer: &str| {
+        let (Some(voice), true) = (v_weak.upgrade(), client_id == "bob") else {
+            return Ok(());
+        };
+        let answer = bob_pc.handle_offer(offer).map_err(|e| e.to_string())?;
+        // Bob wants to receive nothing.
+        let answer = answer
+            .replace("a=recvonly", "a=inactive")
+            .replace("a=sendrecv", "a=sendonly");
+        voice
+            .handle_answer(client_id, &answer)
+            .map_err(|e| e.to_string())?;
+        seen.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    })));
+    for client in [&alice, &bob] {
+        voice.join_channel(&client.id, 1);
+        client.connect_to(&voice);
+    }
+    assert!(alice.wait_connected(Duration::from_secs(10)));
+    assert!(bob.wait_connected(Duration::from_secs(10)));
+    let bob_srv = engine.peer_connection("bob").expect("bob's server peer");
+    let generation = voice
+        .publish_video("alice", SLOT_CAM, 0, true)
+        .expect("publish");
+    for seq in 1..=10u16 {
+        let packet = make_vp8_keyframe(seq, u32::from(seq) * 1800, 640, 360, seq);
+        let _ = alice.video_tx.write_rtp_packet(&packet);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let session = voice.video_watch_session("bob");
+    assert!(
+        voice
+            .watch_video("bob", "alice", SLOT_CAM, generation, 1, session, true)
+            .expect("watch")
+    );
+    assert!(wait_until(Duration::from_secs(5), || {
+        answers.load(Ordering::Acquire) > 0 && bob_srv.signaling_state() == SignalingState::Stable
+    }));
+    // No attempt is spent, so the answer never becomes "limit reached".
+    for _ in 0..5 {
+        assert_eq!(
+            voice.reset_stream_receiver("bob", "alice", SLOT_CAM, generation, session, 1),
+            Err(ReceiverRecoveryError::NoActiveNegotiatedOutput)
+        );
+    }
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
 fn live_loopback_echo_and_whisper_isolation() {
     let engine = Engine::new_with_network(
         &[],

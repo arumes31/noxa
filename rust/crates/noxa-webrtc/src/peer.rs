@@ -2908,7 +2908,8 @@ impl PeerConnectionWrapper {
             t.sender().is_some()
                 && t.mid().is_some()
                 && matches!(
-                    t.direction(),
+                    // What the viewer answered, not what this side would like.
+                    t.current_direction(),
                     RTCRtpTransceiverDirection::Sendonly | RTCRtpTransceiverDirection::Sendrecv
                 )
         })
