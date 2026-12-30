@@ -30,8 +30,9 @@ pub use animations::{
     UPDATE_LOGO_PACKET_WINDOW, UPDATE_LOGO_TWEEN_SECS, UnreadPulse, UpdateCountdownAnim,
     UpdateLogoPacket, UpdatePacketState, alternate_ease_in_out, call_link_spin_angle, connect_quip,
     css_filter_brightness_saturate, cubic_bezier, cubic_bezier_ease_in_out, logo_bar_meter,
-    logo_comet_position, logo_geometry, member_key_spin_angle, place_logo_packet,
-    shuffled_quip_indices, update_logo_packets, update_packet_state,
+    logo_comet_position, logo_geometry, logo_geometry_cached, member_key_spin_angle,
+    place_logo_packet, shuffled_quip_indices, update_logo_packets, update_logo_packets_cached,
+    update_packet_state,
 };
 pub use audio_catalog::{
     FRONTEND_ASSETS_REL_DIR, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SoundCategory,
@@ -49,7 +50,7 @@ pub use model::{
     ToastItem, ToastTone, TofuPrompt, UiAction, UiState, UnifiedSearchState, UpdateIntroState,
     UpdaterBannerState, UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary,
     WebhookEntry, format_stream_stats, is_safe_http_url, safe_clamp_f32, safe_unit_f32,
-    sanitize_display_text, server_initial,
+    sanitize_display_text, sanitize_multiline_text, server_initial,
 };
 pub use shell::NoxaUiShell;
 pub use theme::{
@@ -61,6 +62,6 @@ pub use widgets::{
     confirm_dialog, context_menu_items, dropdown, hold_button_enabled, icon_button,
     icon_button_sized, inline_icon, modal_frame, modal_frame_custom, named_region, paint_avatar,
     paint_card, paint_glow, paint_icon, paint_noxa_logo_mark, paint_status_dot, search_input,
-    text_input, text_input_with_width, toast_overlay, toggle_switch, window_control_button,
-    window_control_button_sized,
+    set_context_reduce_motion, text_input, text_input_with_width, toast_overlay, toggle_switch,
+    window_control_button, window_control_button_sized,
 };

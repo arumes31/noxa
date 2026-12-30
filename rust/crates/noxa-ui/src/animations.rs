@@ -5,6 +5,7 @@
 //! compliance (ADR-005).
 
 use std::f64::consts::{PI, TAU};
+use std::sync::OnceLock;
 
 use egui::Color32;
 
@@ -719,6 +720,12 @@ pub fn logo_geometry() -> Vec<LogoMotionPacket> {
     packets
 }
 
+/// Cached immutable slice of [`logo_geometry`] for zero-allocation per-frame rendering.
+pub fn logo_geometry_cached() -> &'static [LogoMotionPacket] {
+    static CACHE: OnceLock<Vec<LogoMotionPacket>> = OnceLock::new();
+    CACHE.get_or_init(logo_geometry).as_slice()
+}
+
 /// Evaluate one packet's offset and opacity at elapsed time `t` seconds (`logo-motion.js`).
 pub fn place_logo_packet(
     packet: &LogoMotionPacket,
@@ -854,6 +861,12 @@ pub fn update_logo_packets() -> Vec<UpdateLogoPacket> {
         }
     }
     packets
+}
+
+/// Cached immutable slice of [`update_logo_packets`] for zero-allocation per-frame rendering.
+pub fn update_logo_packets_cached() -> &'static [UpdateLogoPacket] {
+    static CACHE: OnceLock<Vec<UpdateLogoPacket>> = OnceLock::new();
+    CACHE.get_or_init(update_logo_packets).as_slice()
 }
 
 /// Evaluate one L04 packet for download ratio in `[0.0, 1.0]` (`None` = ghost only).

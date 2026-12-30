@@ -12,7 +12,9 @@ use noxa_client::TrustStatus;
 use zeroize::Zeroize as _;
 
 use crate::animations::AnimationClock;
-use crate::model::{LoginErrorField, UiAction, UiState, sanitize_display_text};
+use crate::model::{
+    LoginErrorField, UiAction, UiState, sanitize_display_text, sanitize_multiline_text,
+};
 use crate::theme::{Theme, ThemeId, rgb};
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, button_enabled, named_region, paint_icon,
@@ -244,8 +246,13 @@ fn render_connect_form(
             state.login.focus_addr_requested = false;
         }
         if addr_resp.changed() {
+            state.login.has_saved_password = false;
+            state.login.password_hint = None;
             if state.login.error_field == Some(LoginErrorField::Addr) {
                 state.login.error_field = None;
+                state.login.error = None;
+                state.login.error_category = None;
+                state.login.error_technical_details = None;
             }
             if !state.login.options_expanded {
                 state.login.password.zeroize();
@@ -254,7 +261,11 @@ fn render_connect_form(
         }
         if addr_invalid && let Some(err) = &state.login.error {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(err).size(label_size).color(err_color));
+            ui.label(
+                egui::RichText::new(sanitize_display_text(err))
+                    .size(label_size)
+                    .color(err_color),
+            );
         }
         ui.add_space(18.0);
 
@@ -278,8 +289,13 @@ fn render_connect_form(
             card_w,
         );
         if nick_resp.changed() {
+            state.login.has_saved_password = false;
+            state.login.password_hint = None;
             if state.login.error_field == Some(LoginErrorField::Nickname) {
                 state.login.error_field = None;
+                state.login.error = None;
+                state.login.error_category = None;
+                state.login.error_technical_details = None;
             }
             if !state.login.options_expanded {
                 state.login.password.zeroize();
@@ -288,18 +304,35 @@ fn render_connect_form(
         }
         if nick_invalid && let Some(err) = &state.login.error {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(err).size(label_size).color(err_color));
+            ui.label(
+                egui::RichText::new(sanitize_display_text(err))
+                    .size(label_size)
+                    .color(err_color),
+            );
         }
         ui.add_space(16.0);
 
-        // Auto-expand optional details if passkey prompt or password field error is active
-        if state.login.passkey_prompt.is_some()
-            || matches!(
-                state.login.error_field,
-                Some(LoginErrorField::Password | LoginErrorField::ServerPassword)
-            )
-        {
-            state.login.options_expanded = true;
+        // Auto-expand optional details ONCE when a passkey prompt or password field error arrives
+        // (never re-locking the accordion open on every frame if the user collapses it).
+        let auto_expand_key = Id::unique("login-auto-expanded-reason");
+        let current_reason = if state.login.passkey_prompt.is_some() {
+            1u8
+        } else if state.login.error_field == Some(LoginErrorField::Password) {
+            2u8
+        } else if state.login.error_field == Some(LoginErrorField::ServerPassword) {
+            3u8
+        } else {
+            0u8
+        };
+        let last_reason = ui
+            .ctx()
+            .data(|d| d.get_temp::<u8>(auto_expand_key).unwrap_or(0));
+        if current_reason != last_reason {
+            if current_reason != 0 {
+                state.login.options_expanded = true;
+            }
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(auto_expand_key, current_reason));
         }
 
         // Collapsible "Optional details" accordion row (`#login-options`)
@@ -354,9 +387,19 @@ fn render_connect_form(
                 "Account password",
                 card_w,
             );
+            if pwd_resp.changed() && state.login.error_field == Some(LoginErrorField::Password) {
+                state.login.error_field = None;
+                state.login.error = None;
+                state.login.error_category = None;
+                state.login.error_technical_details = None;
+            }
             if pwd_invalid && let Some(err) = &state.login.error {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(err).size(label_size).color(err_color));
+                ui.label(
+                    egui::RichText::new(sanitize_display_text(err))
+                        .size(label_size)
+                        .color(err_color),
+                );
             }
             ui.add_space(16.0);
 
@@ -379,9 +422,21 @@ fn render_connect_form(
                 "Server password",
                 card_w,
             );
+            if spwd_resp.changed()
+                && state.login.error_field == Some(LoginErrorField::ServerPassword)
+            {
+                state.login.error_field = None;
+                state.login.error = None;
+                state.login.error_category = None;
+                state.login.error_technical_details = None;
+            }
             if spwd_invalid && let Some(err) = &state.login.error {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(err).size(label_size).color(err_color));
+                ui.label(
+                    egui::RichText::new(sanitize_display_text(err))
+                        .size(label_size)
+                        .color(err_color),
+                );
             }
 
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -480,6 +535,8 @@ fn render_connect_form(
         if !state.servers.is_empty() {
             ui.add_space(8.0);
             if button(ui, theme, "Back", ButtonVariant::Ghost).clicked() {
+                state.login.password.zeroize();
+                state.login.server_password.zeroize();
                 state.show_login = false;
             }
         }
@@ -495,7 +552,7 @@ fn render_connect_form(
                 ui.add_space(4.0);
             }
             ui.label(
-                egui::RichText::new(err)
+                egui::RichText::new(sanitize_display_text(&err))
                     .size(theme.typography.body)
                     .color(err_color),
             );
@@ -506,18 +563,44 @@ fn render_connect_form(
                 } else {
                     "Technical details"
                 };
-                if ui
-                    .add(
-                        egui::Label::new(
-                            egui::RichText::new(toggle_label)
-                                .size(hint_size)
-                                .color(muted_color),
-                        )
-                        .sense(Sense::click()),
+                let galley = ui.painter().layout_no_wrap(
+                    toggle_label.to_owned(),
+                    theme.typography.body_font(hint_size),
+                    muted_color,
+                );
+                let (tr, tresp) = ui.allocate_exact_size(
+                    vec2(galley.size().x + 4.0, (galley.size().y + 6.0).max(22.0)),
+                    Sense::click(),
+                );
+                tresp.widget_info(|| {
+                    WidgetInfo::selected(
+                        Role::Button,
+                        true,
+                        state.login.error_details_expanded,
+                        toggle_label,
                     )
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
+                });
+                if ui.is_rect_visible(tr) {
+                    if tresp.has_focus() {
+                        ui.painter().rect_stroke(
+                            tr.expand(2.0),
+                            CornerRadius::same(4),
+                            Stroke::new(2.0, theme.colors.login_accent),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    let col = if tresp.hovered() || tresp.has_focus() {
+                        if is_aurora { LOGIN_TEXT } else { c.text }
+                    } else {
+                        muted_color
+                    };
+                    ui.painter().galley(
+                        pos2(tr.left() + 2.0, tr.center().y - galley.size().y * 0.5),
+                        galley,
+                        col,
+                    );
+                }
+                if tresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     state.login.error_details_expanded = !state.login.error_details_expanded;
                 }
                 if state.login.error_details_expanded {
@@ -568,6 +651,7 @@ fn login_category_pill(ui: &mut Ui, theme: &Theme, text: &str, color: Color32) {
     }
 }
 
+/// Single-tab-stop native-style 18x18 checkbox + label (`#login-remember-passwords`).
 fn login_remember_checkbox(
     ui: &mut Ui,
     theme: &Theme,
@@ -575,67 +659,73 @@ fn login_remember_checkbox(
     label: &str,
     label_color: Color32,
 ) {
-    ui.horizontal(|ui| {
-        let (box_rect, box_resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-        box_resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *checked, label));
-        if box_resp.clicked() {
-            *checked = !*checked;
-        }
-        if ui.is_rect_visible(box_rect) {
-            let fill = if *checked {
-                theme.colors.login_accent
-            } else {
-                theme.colors.login_field
-            };
-            let border = if *checked || box_resp.hovered() || box_resp.has_focus() {
-                theme.colors.login_accent
-            } else if is_aurora_theme(theme.id) {
-                LOGIN_BORDER
-            } else {
-                theme.colors.login_border
-            };
-            ui.painter().rect(
-                box_rect,
-                CornerRadius::same(4),
-                fill,
-                Stroke::new(1.0, border),
-                StrokeKind::Inside,
-            );
-            if *checked {
-                let icon_rect = Rect::from_center_size(box_rect.center(), Vec2::splat(13.0));
-                paint_icon(
-                    ui,
-                    Icon::Check,
-                    icon_rect,
-                    if is_aurora_theme(theme.id) {
-                        LOGIN_ON_ACCENT
-                    } else {
-                        theme.colors.on_accent
-                    },
-                );
-            }
-            if box_resp.has_focus() {
-                ui.painter().rect_stroke(
-                    box_rect.expand(2.0),
-                    CornerRadius::same(5),
-                    Stroke::new(2.0, theme.colors.login_accent),
-                    StrokeKind::Outside,
-                );
-            }
-        }
-        let _ = box_resp.on_hover_cursor(CursorIcon::PointingHand);
+    let max_w = ui.available_width().max(120.0);
+    let mut job = LayoutJob::single_section(
+        label.to_owned(),
+        egui::TextFormat::simple(theme.typography.body_font(12.0), label_color),
+    );
+    job.wrap.max_width = (max_w - 28.0).max(80.0);
+    let galley = ui.painter().layout_job(job);
+    let total_w = (28.0 + galley.size().x).min(max_w);
+    let total_h = galley.size().y.max(20.0);
 
-        ui.add_space(4.0);
-        let lbl_resp = ui
-            .add(
-                egui::Label::new(egui::RichText::new(label).size(12.0).color(label_color))
-                    .sense(Sense::click()),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if lbl_resp.clicked() {
-            *checked = !*checked;
+    let (row_rect, resp) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *checked, label));
+    if resp.clicked() {
+        *checked = !*checked;
+    }
+    if ui.is_rect_visible(row_rect) {
+        let box_rect = Rect::from_min_size(
+            pos2(row_rect.left(), row_rect.top() + 1.0),
+            vec2(18.0, 18.0),
+        );
+        let fill = if *checked {
+            theme.colors.login_accent
+        } else {
+            theme.colors.login_field
+        };
+        let border = if *checked || resp.hovered() || resp.has_focus() {
+            theme.colors.login_accent
+        } else if is_aurora_theme(theme.id) {
+            LOGIN_BORDER
+        } else {
+            theme.colors.login_border
+        };
+        ui.painter().rect(
+            box_rect,
+            CornerRadius::same(4),
+            fill,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        if *checked {
+            let icon_rect = Rect::from_center_size(box_rect.center(), Vec2::splat(13.0));
+            paint_icon(
+                ui,
+                Icon::Check,
+                icon_rect,
+                if is_aurora_theme(theme.id) {
+                    LOGIN_ON_ACCENT
+                } else {
+                    theme.colors.on_accent
+                },
+            );
         }
-    });
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                row_rect.expand(2.0),
+                CornerRadius::same(5),
+                Stroke::new(2.0, theme.colors.login_accent),
+                StrokeKind::Outside,
+            );
+        }
+        let text_pos = pos2(
+            box_rect.right() + 10.0,
+            row_rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, label_color);
+    }
+    let _ = resp.on_hover_cursor(CursorIcon::PointingHand);
 }
 
 enum ServerRowKind {
@@ -970,38 +1060,20 @@ fn render_identity_footer(ui: &mut Ui, theme: &Theme, state: &UiState) {
 
     let font_body = theme.typography.body_font(12.0);
     let font_mono = theme.typography.mono_font(12.0);
-    let gap = 12.0;
-    let galleys: Vec<_> = parts
-        .into_iter()
-        .map(|(text, is_mono)| {
-            ui.painter().layout_no_wrap(
-                text,
-                if is_mono {
-                    font_mono.clone()
-                } else {
-                    font_body.clone()
-                },
-                muted,
-            )
-        })
-        .collect();
-    let total_w: f32 = galleys.iter().map(|g| g.size().x).sum::<f32>()
-        + gap * galleys.len().saturating_sub(1) as f32;
-    let max_h: f32 = galleys.iter().map(|g| g.size().y).fold(16.0_f32, f32::max);
-
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(total_w.min(ui.available_width()), max_h),
-        Sense::hover(),
-    );
-    if ui.is_rect_visible(rect) {
-        let mut x = rect.left();
-        for g in galleys {
-            let w = g.size().x;
-            let y = rect.center().y - g.size().y * 0.5;
-            ui.painter().galley(pos2(x, y), g, muted);
-            x += w + gap;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(12.0, 5.0);
+        for (text, is_mono) in parts {
+            ui.label(
+                egui::RichText::new(text)
+                    .font(if is_mono {
+                        font_mono.clone()
+                    } else {
+                        font_body.clone()
+                    })
+                    .color(muted),
+            );
         }
-    }
+    });
 }
 
 /// Custom 46px tall sleek login input matching `#login-overlay .login-card input`.
@@ -1324,8 +1396,8 @@ fn paint_aurora_rain(ui: &Ui, viewport: Rect, time: f32) {
     let x0 = viewport.left();
     let y0 = viewport.top();
 
-    // 4 flowing translucent aurora wave bands x 18 strands x 100 segments (`login-background.js`)
-    const POINTS: usize = 100;
+    // 4 flowing translucent aurora wave bands x 18 strands (`login-background.js`)
+    const POINTS: usize = 56;
     for band in 0..4 {
         let bf = band as f32;
         for strand in 0..18 {
@@ -1567,7 +1639,7 @@ fn render_rules_card(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             .show(ui, |ui| {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(&rules.rules_text)
+                        egui::RichText::new(sanitize_multiline_text(&rules.rules_text))
                             .size(theme.typography.sm)
                             .color(c.text_dim),
                     )

@@ -6,15 +6,15 @@
 //! - 3-Step Call Connection Status (`call-connection.css`)
 
 use egui::{
-    Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
-    accesskit::Role, pos2, vec2,
+    Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, ScrollArea, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2, accesskit::Role, pos2, text::LayoutJob, vec2,
 };
 
 use crate::animations::{
     AnimationClock, CONNECT_QUIP_SWAP_SECS, CONNECT_SPLASH_IN_SECS, CONNECT_SPLASH_OUT_SECS,
     LogoChoreography, LogoPacketPart, UPDATE_INTRO_LETTER_DELAYS_SECS,
     UPDATE_INTRO_LETTER_DUR_SECS, UPDATE_INTRO_SLIDE_DELAY_SECS, UPDATE_INTRO_SLIDE_DUR_SECS,
-    call_link_spin_angle, cubic_bezier, logo_bar_meter, logo_comet_position, logo_geometry,
+    call_link_spin_angle, cubic_bezier, logo_bar_meter, logo_comet_position, logo_geometry_cached,
     place_logo_packet,
 };
 use crate::model::{
@@ -106,14 +106,14 @@ fn paint_logo_motion(
     master_alpha: f32,
 ) {
     let painter = ui.painter();
-    let packets = logo_geometry();
+    let packets = logo_geometry_cached();
     let scale = rect.width().min(rect.height()) / 200.0;
     let ox = rect.center().x - 100.0 * scale;
     let oy = rect.center().y - 100.0 * scale;
     let settle = choreography.settle_secs();
     let eval_t = if reduce_motion { settle + 10.0 } else { t };
 
-    for pkt in &packets {
+    for pkt in packets {
         let (dx, dy, alpha) = if reduce_motion {
             (0.0, 0.0, 1.0)
         } else {
@@ -177,10 +177,60 @@ fn paint_logo_motion(
     }
 }
 
+/// Intercept pointer/key dismissal for active Connect Splash / Post-Update Intro
+/// BEFORE underlying workspace or login widgets process the event.
+pub fn handle_fullscreen_overlay_dismiss_input(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    reduce_motion: bool,
+) {
+    if state.update_transition_blocking {
+        return;
+    }
+    let has_splash = state.connect_splash.is_some();
+    let has_intro = state.update_intro.as_ref().is_some_and(|i| !i.leaving);
+    if !has_splash && !has_intro {
+        return;
+    }
+
+    let dismissed = ctx.input_mut(|i| {
+        let hit = i.pointer.any_pressed()
+            || i.events
+                .iter()
+                .any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. }));
+        if hit {
+            // Strip key/pointer-press events so the dismissing gesture cannot accidentally
+            // click a hidden button or type into an underlying input.
+            i.events.retain(|ev| {
+                !matches!(
+                    ev,
+                    egui::Event::Key { pressed: true, .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::PointerButton { pressed: true, .. }
+                )
+            });
+        }
+        hit
+    });
+    if !dismissed {
+        return;
+    }
+
+    if has_intro {
+        if reduce_motion {
+            state.update_intro = None;
+            actions.push(UiAction::DismissUpdateIntro);
+        } else if let Some(intro_mut) = state.update_intro.as_mut() {
+            intro_mut.begin_leave();
+        }
+    }
+    if has_splash {
+        state.connect_splash = None;
+    }
+}
+
 /// Render the C04 full-screen Connect Splash (`connect-splash.js` / `.css`).
-///
-/// Matches Go/Wails semantics: non-blocking overlay (`pointer-events: none`) that
-/// dismisses immediately on any pointer click or key press so the user is never trapped.
 pub fn render_connect_splash(
     ctx: &egui::Context,
     theme: &Theme,
@@ -190,18 +240,6 @@ pub fn render_connect_splash(
     let Some(splash) = state.connect_splash.as_ref() else {
         return;
     };
-
-    // Any click or key dismisses the decorative splash immediately (`connect-splash.js`).
-    let dismissed_by_input = ctx.input(|i| {
-        i.pointer.any_pressed()
-            || i.events
-                .iter()
-                .any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. }))
-    });
-    if dismissed_by_input {
-        state.connect_splash = None;
-        return;
-    }
 
     let palette = splash_palette(theme.id);
     let reduce = anim.reduce_motion();
@@ -245,23 +283,32 @@ pub fn render_connect_splash(
                         alpha,
                     );
 
-                    // "Connecting to <host>" (17px semibold)
+                    // Wrapped "Connecting to <host>" (17px semibold, max-width min(90vw, 560px))
                     let safe_host = sanitize_display_text(&splash.host);
                     let title = if splash.german {
                         format!("Verbinde mit {safe_host}")
                     } else {
                         format!("Connecting to {safe_host}")
                     };
-                    let title_y = logo_rect.bottom() + 22.0;
-                    ui.painter().text(
-                        pos2(center.x, title_y),
-                        Align2::CENTER_CENTER,
+                    let title_max_w = (screen.width() * 0.9).clamp(160.0, 560.0);
+                    let title_col = palette.text.gamma_multiply(alpha);
+                    let mut title_job = LayoutJob::single_section(
                         title,
-                        theme.typography.semibold_font(17.0),
-                        palette.text.gamma_multiply(alpha),
+                        egui::TextFormat::simple(theme.typography.semibold_font(17.0), title_col),
+                    );
+                    title_job.halign = egui::Align::Center;
+                    title_job.wrap.max_width = title_max_w;
+                    title_job.wrap.max_rows = 2;
+                    title_job.wrap.break_anywhere = true;
+                    let title_galley = ui.painter().layout_job(title_job);
+                    let title_y = logo_rect.bottom() + 14.0;
+                    ui.painter().galley(
+                        pos2(center.x - title_galley.size().x * 0.5, title_y),
+                        title_galley.clone(),
+                        title_col,
                     );
 
-                    // Rotating playful quip (14px, 68% alpha, 320ms translateY(6px -> 0) slide-in)
+                    // Wrapped rotating playful quip (14px, 68% alpha, 320ms translateY(6px -> 0))
                     let quip = splash.current_quip();
                     let (quip_alpha, quip_dy) = if reduce {
                         (1.0, 0.0)
@@ -270,12 +317,23 @@ pub fn render_connect_splash(
                         let eased = 1.0 - (1.0 - t).powi(3);
                         (eased, 6.0 * (1.0 - eased))
                     };
-                    ui.painter().text(
-                        pos2(center.x, title_y + 28.0 + quip_dy),
-                        Align2::CENTER_CENTER,
-                        quip,
-                        theme.typography.body_font(14.0),
-                        palette.text.gamma_multiply(0.68 * alpha * quip_alpha),
+                    let quip_max_w = (screen.width() * 0.9).clamp(160.0, 520.0);
+                    let quip_col = palette.text.gamma_multiply(0.68 * alpha * quip_alpha);
+                    let mut quip_job = LayoutJob::single_section(
+                        quip.to_owned(),
+                        egui::TextFormat::simple(theme.typography.body_font(14.0), quip_col),
+                    );
+                    quip_job.halign = egui::Align::Center;
+                    quip_job.wrap.max_width = quip_max_w;
+                    quip_job.wrap.max_rows = 2;
+                    let quip_galley = ui.painter().layout_job(quip_job);
+                    ui.painter().galley(
+                        pos2(
+                            center.x - quip_galley.size().x * 0.5,
+                            title_y + title_galley.size().y + 10.0 + quip_dy,
+                        ),
+                        quip_galley,
+                        quip_col,
                     );
                 },
             );
@@ -296,34 +354,16 @@ fn splash_opacity(splash: &ConnectSplashState, reduce_motion: bool) -> f32 {
 }
 
 /// Render the C20 full-screen Post-Update Intro (`update-intro.js` / `connect-splash.css`).
-///
-/// Any click or key press skips it immediately.
 pub fn render_update_intro(
     ctx: &egui::Context,
     theme: &Theme,
     state: &mut UiState,
-    actions: &mut Vec<UiAction>,
+    _actions: &mut Vec<UiAction>,
     anim: &AnimationClock,
 ) {
     let Some(intro) = state.update_intro.as_ref() else {
         return;
     };
-
-    let skip_pressed = ctx.input(|i| {
-        i.pointer.any_pressed()
-            || i.events
-                .iter()
-                .any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. }))
-    });
-    if skip_pressed {
-        if anim.reduce_motion() {
-            state.update_intro = None;
-        } else if let Some(intro_mut) = state.update_intro.as_mut() {
-            intro_mut.begin_leave();
-        }
-        actions.push(UiAction::DismissUpdateIntro);
-        return;
-    }
 
     let palette = splash_palette(theme.id);
     let reduce = anim.reduce_motion();
@@ -347,72 +387,76 @@ pub fn render_update_intro(
                 alpha,
             );
 
-            let stage_scale = if screen.width() <= 480.0 { 0.75 } else { 1.0 };
-            let stage_w = 420.0 * stage_scale;
-            let stage_h = 200.0 * stage_scale;
-            let stage_min = pos2(
-                screen.center().x - stage_w * 0.5,
-                screen.center().y - stage_h * 0.5,
-            );
+            named_region(ui, "update-intro", Role::Status, "noXa updated", |ui| {
+                let stage_scale = if screen.width() <= 480.0 { 0.75 } else { 1.0 };
+                let stage_w = 420.0 * stage_scale;
+                let stage_h = 200.0 * stage_scale;
+                let stage_min = pos2(
+                    screen.center().x - stage_w * 0.5,
+                    screen.center().y - stage_h * 0.5,
+                );
 
-            // Logo slide: 1300ms delay -> 700ms cubic-bezier(0.6, 0, 0.2, 1) -> translateX(-110px) scale(0.7)
-            let slide_p = if reduce {
-                1.0
-            } else {
-                let raw = ((intro.elapsed_secs - UPDATE_INTRO_SLIDE_DELAY_SECS)
-                    / UPDATE_INTRO_SLIDE_DUR_SECS)
-                    .clamp(0.0, 1.0);
-                cubic_bezier(0.6, 0.0, 0.2, 1.0, f64::from(raw))
-            };
-            let logo_scale = 1.0 - 0.3 * slide_p;
-            let logo_center_x = stage_min.x + (210.0 - 110.0 * slide_p) * stage_scale;
-            let logo_center_y = stage_min.y + 100.0 * stage_scale;
-            let logo_side = 200.0 * logo_scale * stage_scale;
-            let logo_rect =
-                Rect::from_center_size(pos2(logo_center_x, logo_center_y), Vec2::splat(logo_side));
-
-            paint_logo_motion(
-                ui,
-                logo_rect,
-                &palette,
-                LogoChoreography::Converge,
-                intro.elapsed_secs,
-                false,
-                reduce,
-                alpha,
-            );
-
-            // Staggered Sora Bold 64px wordmark: n, o, X (accent), a
-            let letters = ["n", "o", "X", "a"];
-            let font = theme.typography.display_bold_font(64.0 * stage_scale);
-            let mut cursor_x = stage_min.x + 190.0 * stage_scale;
-            let word_y = stage_min.y + 58.0 * stage_scale;
-            for (idx, glyph) in letters.into_iter().enumerate() {
-                let delay = UPDATE_INTRO_LETTER_DELAYS_SECS[idx];
-                let lp = if reduce {
+                // Logo slide: 1300ms delay -> 700ms cubic-bezier(0.6, 0, 0.2, 1) -> translateX(-110px) scale(0.7)
+                let slide_p = if reduce {
                     1.0
                 } else {
-                    let raw = ((intro.elapsed_secs - delay) / UPDATE_INTRO_LETTER_DUR_SECS)
+                    let raw = ((intro.elapsed_secs - UPDATE_INTRO_SLIDE_DELAY_SECS)
+                        / UPDATE_INTRO_SLIDE_DUR_SECS)
                         .clamp(0.0, 1.0);
-                    cubic_bezier(0.2, 0.8, 0.2, 1.0, f64::from(raw))
+                    cubic_bezier(0.6, 0.0, 0.2, 1.0, f64::from(raw))
                 };
-                let col = if idx == 2 { palette.hi } else { palette.text };
-                let galley = ui.painter().layout_no_wrap(
-                    glyph.to_owned(),
-                    font.clone(),
-                    col.gamma_multiply(alpha * lp),
+                let logo_scale = 1.0 - 0.3 * slide_p;
+                let logo_center_x = stage_min.x + (210.0 - 110.0 * slide_p) * stage_scale;
+                let logo_center_y = stage_min.y + 100.0 * stage_scale;
+                let logo_side = 200.0 * logo_scale * stage_scale;
+                let logo_rect = Rect::from_center_size(
+                    pos2(logo_center_x, logo_center_y),
+                    Vec2::splat(logo_side),
                 );
-                let advance = galley.size().x + 1.0 * stage_scale;
-                if lp > 0.005 {
-                    let dx = -14.0 * (1.0 - lp) * stage_scale;
-                    ui.painter().galley(
-                        pos2(cursor_x + dx, word_y),
-                        galley,
+
+                paint_logo_motion(
+                    ui,
+                    logo_rect,
+                    &palette,
+                    LogoChoreography::Converge,
+                    intro.elapsed_secs,
+                    false,
+                    reduce,
+                    alpha,
+                );
+
+                // Staggered Sora Bold 64px wordmark: n, o, X (accent), a
+                let letters = ["n", "o", "X", "a"];
+                let font = theme.typography.display_bold_font(64.0 * stage_scale);
+                let mut cursor_x = stage_min.x + 190.0 * stage_scale;
+                let word_y = stage_min.y + 58.0 * stage_scale;
+                for (idx, glyph) in letters.into_iter().enumerate() {
+                    let delay = UPDATE_INTRO_LETTER_DELAYS_SECS[idx];
+                    let lp = if reduce {
+                        1.0
+                    } else {
+                        let raw = ((intro.elapsed_secs - delay) / UPDATE_INTRO_LETTER_DUR_SECS)
+                            .clamp(0.0, 1.0);
+                        cubic_bezier(0.2, 0.8, 0.2, 1.0, f64::from(raw))
+                    };
+                    let col = if idx == 2 { palette.hi } else { palette.text };
+                    let galley = ui.painter().layout_no_wrap(
+                        glyph.to_owned(),
+                        font.clone(),
                         col.gamma_multiply(alpha * lp),
                     );
+                    let advance = galley.size().x + 1.0 * stage_scale;
+                    if lp > 0.005 {
+                        let dx = -14.0 * (1.0 - lp) * stage_scale;
+                        ui.painter().galley(
+                            pos2(cursor_x + dx, word_y),
+                            galley,
+                            col.gamma_multiply(alpha * lp),
+                        );
+                    }
+                    cursor_x += advance;
                 }
-                cursor_x += advance;
-            }
+            });
         });
 }
 
@@ -512,110 +556,121 @@ pub fn render_connection_overlay(
 
     let inner = card_area.shrink(12.0);
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-        named_region(
-            ui,
-            "channel-connection-overlay",
-            Role::Status,
-            "Connection status",
-            |ui| {
-                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                    ui.add_space(((inner.height() - 170.0) * 0.35).max(8.0));
+        ui.set_clip_rect(inner);
+        ScrollArea::vertical()
+            .id_salt("connection-overlay-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                named_region(
+                    ui,
+                    "channel-connection-overlay",
+                    Role::Status,
+                    "Connection status",
+                    |ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.add_space(((inner.height() - 170.0) * 0.35).max(4.0));
 
-                    let (title, body, countdown, reason, show_stop) = match overlay {
-                        ConnectionOverlayState::Checking => (
-                            "Checking connection…",
-                            Some("Verifying server reachability before reconnecting."),
-                            None,
-                            None,
-                            false,
-                        ),
-                        ConnectionOverlayState::Reconnecting {
-                            attempt,
-                            next_retry_secs,
-                        } => {
-                            let cd = next_retry_secs.filter(|s| s.is_finite()).map(|s| {
-                                format!(
-                                    "Retrying in {:.0}s (attempt {})",
-                                    s.ceil().max(0.0),
-                                    attempt.max(&1)
+                            let (title, body, countdown, reason, show_stop) = match overlay {
+                                ConnectionOverlayState::Checking => (
+                                    "Checking connection…",
+                                    Some("Verifying server reachability before reconnecting."),
+                                    None,
+                                    None,
+                                    false,
+                                ),
+                                ConnectionOverlayState::Reconnecting {
+                                    attempt,
+                                    next_retry_secs,
+                                } => {
+                                    let cd = next_retry_secs.filter(|s| s.is_finite()).map(|s| {
+                                        format!(
+                                            "Retrying in {:.0}s (attempt {})",
+                                            s.ceil().max(0.0),
+                                            attempt.max(&1)
+                                        )
+                                    });
+                                    (
+                                        "Reconnecting…",
+                                        Some("Trying to restore the server session automatically."),
+                                        cd,
+                                        None,
+                                        true,
+                                    )
+                                }
+                                ConnectionOverlayState::Disconnected { reason } => (
+                                    "Server disconnected",
+                                    Some("Loaded chat messages remain readable while offline."),
+                                    None,
+                                    reason.as_deref(),
+                                    false,
+                                ),
+                            };
+
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .font(theme.typography.semibold_font(theme.typography.md))
+                                    .color(c.text),
+                            );
+                            ui.add_space(6.0);
+                            if let Some(desc) = body {
+                                ui.label(
+                                    egui::RichText::new(desc)
+                                        .size(theme.typography.sm)
+                                        .color(c.text_dim),
+                                );
+                            }
+                            if let Some(cd) = countdown {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(cd)
+                                        .font(theme.typography.mono_font(theme.typography.sm))
+                                        .color(c.accent),
+                                );
+                            }
+                            if let Some(reason_text) = reason.filter(|r| !r.trim().is_empty()) {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(sanitize_display_text(reason_text))
+                                        .size(theme.typography.sm)
+                                        .color(c.text),
+                                );
+                            }
+
+                            ui.add_space(12.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let checking = matches!(overlay, ConnectionOverlayState::Checking);
+                                if crate::widgets::button_enabled(
+                                    ui,
+                                    theme,
+                                    "Retry now",
+                                    ButtonVariant::Secondary,
+                                    !checking,
                                 )
-                            });
-                            (
-                                "Reconnecting…",
-                                Some("Trying to restore the server session automatically."),
-                                cd,
-                                None,
-                                true,
-                            )
-                        }
-                        ConnectionOverlayState::Disconnected { reason } => (
-                            "Server disconnected",
-                            Some("Loaded chat messages remain readable while offline."),
-                            None,
-                            reason.as_deref(),
-                            false,
-                        ),
-                    };
-
-                    ui.label(
-                        egui::RichText::new(title)
-                            .font(theme.typography.semibold_font(theme.typography.md))
-                            .color(c.text),
-                    );
-                    ui.add_space(6.0);
-                    if let Some(desc) = body {
-                        ui.label(
-                            egui::RichText::new(desc)
-                                .size(theme.typography.sm)
-                                .color(c.text_dim),
-                        );
-                    }
-                    if let Some(cd) = countdown {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(cd)
-                                .font(theme.typography.mono_font(theme.typography.sm))
-                                .color(c.accent),
-                        );
-                    }
-                    if let Some(reason_text) = reason.filter(|r| !r.trim().is_empty()) {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(sanitize_display_text(reason_text))
-                                .size(theme.typography.sm)
-                                .color(c.text),
-                        );
-                    }
-
-                    ui.add_space(12.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let checking = matches!(overlay, ConnectionOverlayState::Checking);
-                        if crate::widgets::button_enabled(
-                            ui,
-                            theme,
-                            "Retry now",
-                            ButtonVariant::Secondary,
-                            !checking,
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::RetryTabConnection);
-                        }
-                        if button(ui, theme, "Connection settings", ButtonVariant::Secondary)
-                            .clicked()
-                        {
-                            actions.push(UiAction::OpenTabConnectionSettings);
-                        }
-                        if show_stop
-                            && button(ui, theme, "Stop retrying", ButtonVariant::Secondary)
                                 .clicked()
-                        {
-                            actions.push(UiAction::StopTabReconnect);
-                        }
-                    });
-                });
-            },
-        );
+                                {
+                                    actions.push(UiAction::RetryTabConnection);
+                                }
+                                if button(
+                                    ui,
+                                    theme,
+                                    "Connection settings",
+                                    ButtonVariant::Secondary,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::OpenTabConnectionSettings);
+                                }
+                                if show_stop
+                                    && button(ui, theme, "Stop retrying", ButtonVariant::Secondary)
+                                        .clicked()
+                                {
+                                    actions.push(UiAction::StopTabReconnect);
+                                }
+                            });
+                        });
+                    },
+                );
+            });
     });
 }
 

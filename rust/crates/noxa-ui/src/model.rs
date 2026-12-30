@@ -52,6 +52,30 @@ pub fn sanitize_display_text(raw: &str) -> String {
     out
 }
 
+/// Strip BiDi overrides and control characters from untrusted multiline text
+/// (server rules, release notes) while preserving `\n` and `\t`.
+pub fn sanitize_multiline_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+            continue;
+        }
+        let code = ch as u32;
+        let is_c0 = code <= 0x1F;
+        let is_del_or_c1 = (0x7F..=0x9F).contains(&code);
+        let is_bidi = matches!(
+            code,
+            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+        );
+        if is_c0 || is_del_or_c1 || is_bidi {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Validate that a link preview URL uses `http://` or `https://` (ASCII
 /// case-insensitive), has a non-empty host, and contains no control, BiDi,
 /// or whitespace bytes.
@@ -393,9 +417,9 @@ pub struct VoiceDiagnosticsSummary {
 /// Three-step call connection status (`call-connection.css` #141).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallConnectionPhase {
+    #[default]
     Connecting,
     Connected,
-    #[default]
     Media,
 }
 
@@ -628,6 +652,13 @@ impl fmt::Debug for LoginFormState {
             .field("options_expanded", &self.options_expanded)
             .field("motion_paused", &self.motion_paused)
             .finish()
+    }
+}
+
+impl Drop for LoginFormState {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.server_password.zeroize();
     }
 }
 
@@ -1248,17 +1279,18 @@ pub struct UpdaterBannerState {
 impl UpdaterBannerState {
     /// Measured download ratio `[0.0, 1.0]` when byte progress is known (`update-core.js`).
     pub fn measured_ratio(&self) -> Option<f32> {
+        if matches!(
+            self.phase,
+            UpdaterPhase::Verifying | UpdaterPhase::Installing | UpdaterPhase::ReadyToRestart
+        ) {
+            return Some(1.0);
+        }
         if self.total_bytes > 0 {
             Some(
                 ((self.downloaded_bytes as f64) / (self.total_bytes as f64)).clamp(0.0, 1.0) as f32,
             )
         } else if self.progress_pct.is_finite() && self.progress_pct > 0.0 {
             Some((self.progress_pct / 100.0).clamp(0.0, 1.0))
-        } else if matches!(
-            self.phase,
-            UpdaterPhase::Verifying | UpdaterPhase::Installing | UpdaterPhase::ReadyToRestart
-        ) {
-            Some(1.0)
         } else {
             None
         }
@@ -1290,6 +1322,12 @@ impl UpdaterBannerState {
                     self.tween_target_ratio = Some(next);
                     self.tween_elapsed_secs = 0.0;
                 }
+                (None, Some(next)) if next > 0.0 && !reduce_motion => {
+                    self.tween_from_ratio = 0.0;
+                    self.shown_progress_ratio = Some(0.0);
+                    self.tween_target_ratio = Some(next);
+                    self.tween_elapsed_secs = 0.0;
+                }
                 _ => {
                     self.shown_progress_ratio = target;
                     self.tween_target_ratio = target;
@@ -1316,15 +1354,19 @@ impl UpdaterBannerState {
             }
         }
 
-        if let Some(ref mut secs) = self.countdown_secs
-            && secs.is_finite()
-        {
-            *secs = (*secs - dt).max(0.0);
+        if let Some(secs) = self.countdown_secs {
+            if secs.is_finite() && secs > dt {
+                self.countdown_secs = Some(secs - dt);
+            } else {
+                self.countdown_secs = None;
+            }
         }
-        if let Some(ref mut secs) = self.auto_install_secs
-            && secs.is_finite()
-        {
-            *secs = (*secs - dt).max(0.0);
+        if let Some(secs) = self.auto_install_secs {
+            if secs.is_finite() && secs > dt {
+                self.auto_install_secs = Some(secs - dt);
+            } else {
+                self.auto_install_secs = None;
+            }
         }
     }
 
@@ -1525,16 +1567,21 @@ impl UiState {
     }
 
     /// Advance connect splash, post-update intro, L04 updater, and reconnect countdowns.
-    pub fn tick_overlays(&mut self, dt_secs: f32, reduce_motion: bool) {
+    ///
+    /// Returns `true` when `update_intro` finished naturally on this tick so the
+    /// shell can emit [`UiAction::DismissUpdateIntro`].
+    pub fn tick_overlays(&mut self, dt_secs: f32, reduce_motion: bool) -> bool {
         if let Some(splash) = self.connect_splash.as_mut()
             && !splash.tick(dt_secs, reduce_motion)
         {
             self.connect_splash = None;
         }
+        let mut intro_finished = false;
         if let Some(intro) = self.update_intro.as_mut()
             && !intro.tick(dt_secs, reduce_motion)
         {
             self.update_intro = None;
+            intro_finished = true;
         }
         self.updater.tick(dt_secs, reduce_motion);
 
@@ -1553,6 +1600,7 @@ impl UiState {
                 *secs = (*secs - dt).max(0.0);
             }
         }
+        intro_finished
     }
 
     /// Earliest deadline (in seconds) at which a toast, overlay, or updater countdown
@@ -1616,7 +1664,10 @@ impl UiState {
 
     /// Returns `true` when any continuous visual animation needs frame repaints.
     pub fn has_active_animations(&self) -> bool {
-        if self.connect_splash.is_some() || self.update_intro.is_some() {
+        if self.connect_splash.is_some()
+            || self.update_intro.is_some()
+            || self.update_transition_blocking
+        {
             return true;
         }
         let login_aurora = matches!(
@@ -1630,15 +1681,15 @@ impl UiState {
         if !self.toasts.is_empty() {
             return true;
         }
-        if matches!(
-            self.updater.phase,
-            UpdaterPhase::Checking
-                | UpdaterPhase::Downloading
-                | UpdaterPhase::Verifying
-                | UpdaterPhase::Installing
-        ) || self.updater.is_animating_l04()
-            || self.updater.countdown_secs.is_some()
-            || self.updater.auto_install_secs.is_some()
+        if (self.dialog == DialogState::Updater && self.updater.is_animating_l04())
+            || self
+                .updater
+                .countdown_secs
+                .is_some_and(|s| s.is_finite() && s > 0.0)
+            || self
+                .updater
+                .auto_install_secs
+                .is_some_and(|s| s.is_finite() && s > 0.0)
         {
             return true;
         }
@@ -1650,7 +1701,8 @@ impl UiState {
                 || srv.active_call.as_ref().is_some_and(|c| {
                     c.ptt_active
                         || c.incoming_ringing
-                        || c.connection_phase == CallConnectionPhase::Connecting
+                        || ((srv.voice_channel_id > 0 || c.is_private_call)
+                            && c.connection_phase == CallConnectionPhase::Connecting)
                 }))
         {
             return true;

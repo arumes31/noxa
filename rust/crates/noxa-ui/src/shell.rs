@@ -112,9 +112,21 @@ impl NoxaUiShell {
             self.applied_theme_sig = Some(sig);
         }
         self.clock.set_reduce_motion(s.reduce_motion);
+        crate::widgets::set_context_reduce_motion(&ctx, s.reduce_motion);
         self.clock.advance(dt_secs);
         state.tick_toasts(dt_secs);
-        state.tick_overlays(dt_secs, self.clock.reduce_motion());
+        if state.tick_overlays(dt_secs, self.clock.reduce_motion()) {
+            actions.push(UiAction::DismissUpdateIntro);
+        }
+
+        // Intercept full-screen splash/intro dismiss clicks/keys BEFORE underlying
+        // login/workspace widgets can process them.
+        views::overlays::handle_fullscreen_overlay_dismiss_input(
+            &ctx,
+            state,
+            &mut actions,
+            self.clock.reduce_motion(),
+        );
 
         // Global keyboard shortcuts (Escape dismisses modals; Ctrl+K / Ctrl+, / Ctrl+F).
         if !state.update_transition_blocking {
@@ -164,7 +176,8 @@ impl NoxaUiShell {
                 .active_server()
                 .and_then(|srv| srv.connection_overlay.clone());
 
-            // Left sidebar (channels, DMs, bottom voice dock)
+            // Left sidebar (channels, DMs, bottom voice dock; renders connection overlay
+            // strictly over the disabled channel/DM region above the voice dock).
             egui::Panel::left("noxa-sidebar")
                 .default_size(self.theme.spacing.sidebar_width)
                 .size_range(210.0..=420.0)
@@ -174,26 +187,7 @@ impl NoxaUiShell {
                         .stroke(self.theme.colors.border_stroke()),
                 )
                 .show(ui, |ui| {
-                    let sidebar_rect = ui.max_rect();
                     views::sidebar::render(ui, &self.theme, state, &mut actions, &self.clock);
-                    if let Some(ref overlay) = conn_overlay {
-                        // Dim channels above voice dock (`connection-overlay.css`) while keeping
-                        // voice dock visible and loaded center chat readable.
-                        let overlay_rect = egui::Rect::from_min_max(
-                            sidebar_rect.min,
-                            egui::pos2(
-                                sidebar_rect.max.x,
-                                (sidebar_rect.max.y - 168.0).max(sidebar_rect.min.y + 120.0),
-                            ),
-                        );
-                        views::overlays::render_connection_overlay(
-                            ui,
-                            &self.theme,
-                            overlay,
-                            overlay_rect,
-                            &mut actions,
-                        );
-                    }
                 });
 
             // Optional right room/member details panel
@@ -256,10 +250,18 @@ impl NoxaUiShell {
         views::overlays::render_update_intro(&ctx, &self.theme, state, &mut actions, &self.clock);
         views::overlays::render_update_transition_blocker(&ctx, &self.theme, state, &self.clock);
 
-        // Schedule paced ambient repaints (30 FPS) when animations are active,
-        // and ALWAYS schedule timer-driven wakeups for toasts / updater countdowns
-        // even under reduced motion.
-        if !self.clock.reduce_motion() && state.has_active_animations() {
+        // Schedule paced ambient repaints (30 FPS) when animations are active
+        // (including explicit user Play override on login aurora even under reduce_motion),
+        // and ALWAYS schedule timer-driven wakeups for toasts / updater countdowns.
+        let manual_login_play = (state.show_login || state.servers.is_empty())
+            && !state.login.motion_paused
+            && matches!(
+                crate::theme::ThemeId::from_setting(&state.settings_draft.settings.theme),
+                crate::theme::ThemeId::Midnight
+                    | crate::theme::ThemeId::ArcticDark
+                    | crate::theme::ThemeId::ConsoleDark
+            );
+        if (!self.clock.reduce_motion() || manual_login_play) && state.has_active_animations() {
             ctx.request_repaint_after(Duration::from_secs_f64(PACED_FRAME_INTERVAL_SECS));
         } else if let Some(next_secs) = state.next_timer_repaint_secs() {
             ctx.request_repaint_after(Duration::from_secs_f32(next_secs.max(0.016)));

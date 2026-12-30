@@ -48,6 +48,7 @@ pub fn render(
         // ONLY "noXa" brand label + full-width draggable titlebar + 42x36 window controls.
         named_region(ui, "top-bar", Role::Toolbar, "Top bar", |ui| {
             ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(12.0);
                 let brand_resp = ui.add(
                     egui::Label::new(
@@ -64,7 +65,7 @@ pub fn render(
                     actions.push(UiAction::WindowStartDrag);
                 }
 
-                let controls_w = 126.0; // 3 x 42px edge-to-edge window controls
+                let controls_w = 126.0; // 3 x 42px edge-to-edge window controls (0px gap)
                 let drag_w = (ui.available_width() - controls_w).max(0.0);
                 if drag_w > 0.0 {
                     let (_, drag_resp) = ui.allocate_exact_size(

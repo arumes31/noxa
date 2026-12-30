@@ -1272,6 +1272,21 @@ pub fn search_input(
     .inner
 }
 
+const REDUCE_MOTION_CTX_KEY: &str = "noxa-reduce-motion-flag";
+
+/// Sync the active `reduce_motion` preference into `egui::Context` temp memory
+/// so stateless widgets (`toggle_switch`, `modal_frame`) honor it automatically.
+pub fn set_context_reduce_motion(ctx: &egui::Context, reduce_motion: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(REDUCE_MOTION_CTX_KEY), reduce_motion));
+}
+
+fn context_reduce_motion(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(Id::unique(REDUCE_MOTION_CTX_KEY))
+            .unwrap_or(false)
+    })
+}
+
 /// Arctic-style 42x24 pill toggle switch with smooth 150ms knob slide (`arctic-settings.css`).
 pub fn toggle_switch(ui: &mut Ui, theme: &Theme, checked: &mut bool, label: &str) -> Response {
     let c = &theme.colors;
@@ -1283,7 +1298,12 @@ pub fn toggle_switch(ui: &mut Ui, theme: &Theme, checked: &mut bool, label: &str
     resp.widget_info(|| WidgetInfo::selected(Role::Switch, true, *checked, label));
 
     if ui.is_rect_visible(rect) {
-        let anim_t = ui.ctx().animate_bool_with_time(resp.id, *checked, 0.15);
+        let dur = if context_reduce_motion(ui.ctx()) {
+            0.0
+        } else {
+            0.15
+        };
+        let anim_t = ui.ctx().animate_bool_with_time(resp.id, *checked, dur);
         let bg = crate::theme::blend(c.bg_hover, c.accent, anim_t);
         let stroke = if *checked {
             Stroke::NONE
@@ -1441,8 +1461,8 @@ pub fn paint_avatar(
             7,
             theme.colors.accent.gamma_multiply(ring.glow_alpha),
         );
-        // Dual-pass primary plasma wave (`speaking-avatar.js`: 120 samples, 2.3px @ 0.28 + 0.95px @ 0.95)
-        let pts = ring.sample_ring_points(center, radius, 120);
+        // Dual-pass primary plasma wave (`speaking-avatar.js`: 80 samples, 2.3px @ 0.28 + 0.95px @ 0.95)
+        let pts = ring.sample_ring_points(center, radius, 80);
         p.add(egui::Shape::line(
             pts.clone(),
             Stroke::new(2.3, theme.colors.accent.gamma_multiply(0.28)),
@@ -1451,10 +1471,10 @@ pub fn paint_avatar(
             pts,
             Stroke::new(0.95, theme.colors.accent.gamma_multiply(0.95)),
         ));
-        // 4 swaying side echo arcs (2 sides x 2 echoes, 48 samples)
+        // 4 swaying side echo arcs (2 sides x 2 echoes, 32 samples)
         for side in 0..2 {
             for echo in 0..2 {
-                let arc = ring.sample_echo_arc_points(center, radius, side, echo, 48);
+                let arc = ring.sample_echo_arc_points(center, radius, side, echo, 32);
                 let (width, alpha) = if echo == 0 { (1.3, 0.92) } else { (0.8, 0.32) };
                 p.add(egui::Shape::line(
                     arc,
@@ -1520,8 +1540,9 @@ pub fn context_menu_items(ui: &mut Ui, theme: &Theme, items: &[ContextMenuItem])
 
 /// Render a centered dimmed modal frame backed by `egui::Modal` (`arctic-settings.css`).
 ///
-/// Includes a 150ms `w8c-fade-in` transition, deep elevation shadow, and
-/// backdrop-click dismissal. Returns `true` if closed via header button or backdrop click.
+/// Includes a 150ms `w8c-fade-in` transition (disabled under reduced motion) and
+/// deep elevation shadow. Backdrop clicks keep the dialog above the scrim without
+/// dismissing it; returns `true` if the header close icon button was clicked.
 pub fn modal_frame(
     ctx: &egui::Context,
     theme: &Theme,
@@ -1531,7 +1552,8 @@ pub fn modal_frame(
     add_contents: impl FnOnce(&mut Ui),
 ) -> bool {
     let mut close_clicked = false;
-    let dismissed = modal_frame_custom(
+    let reduce = context_reduce_motion(ctx);
+    let _ = modal_frame_custom(
         ctx,
         theme,
         id,
@@ -1541,7 +1563,7 @@ pub fn modal_frame(
         theme.colors.border_stroke(),
         CornerRadius::same(theme.radius.xl),
         false,
-        false,
+        reduce,
         |ui| {
             // Header strip
             egui::Frame::NONE
@@ -1569,7 +1591,7 @@ pub fn modal_frame(
                 .show(ui, add_contents);
         },
     );
-    close_clicked || dismissed
+    close_clicked
 }
 
 /// Custom-chrome modal frame (used by the L04 Updater modal, Spotlight switcher,
@@ -1594,12 +1616,27 @@ pub fn modal_frame_custom(
     let dialog_w = max_size.x.min((screen.width() - 32.0).max(300.0));
     let dialog_h = max_size.y.min((screen.height() - 32.0).max(240.0));
 
-    let anim_id = Id::unique((id, "fade-in"));
-    let opacity = if reduce_motion {
+    let opacity = if reduce_motion || context_reduce_motion(ctx) {
         1.0
     } else {
-        ctx.animate_value_with_time(anim_id, 1.0, MODAL_FADE_IN_SECS)
-            .clamp(0.15, 1.0)
+        let now = ctx.input(|i| i.time);
+        let pass = ctx.cumulative_pass_nr();
+        let state_id = Id::unique((id, "fade-in-state"));
+        let (opened_at, _) = ctx.data_mut(|d| {
+            let entry = d.get_temp_mut_or(state_id, (now, 0_u64));
+            if pass.saturating_sub(entry.1) > 2 {
+                entry.0 = now;
+            }
+            entry.1 = pass;
+            *entry
+        });
+        let elapsed = (now - opened_at).max(0.0) as f32;
+        if elapsed < MODAL_FADE_IN_SECS {
+            ctx.request_repaint();
+            (elapsed / MODAL_FADE_IN_SECS).clamp(0.18, 1.0)
+        } else {
+            1.0
+        }
     };
 
     let frame = egui::Frame::window(&ctx.global_style())

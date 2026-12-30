@@ -39,12 +39,12 @@ use noxa_netproto::{
     MSG_KEY_PUBLISH, PollRequest, RoleState, WebhookRequest,
 };
 use noxa_ui::{
-    ActiveCallState, AdminRoleEntry, CenterViewMode, ChannelKind, ChannelTreeItem, ChatMessageItem,
-    ComposerScope, ConnectSplashState, ConnectionOverlayState, DialogState, DmConversationItem,
-    E2eeBadgeState, LinkedDeviceEntry, MemberEntry, NoxaUiShell, PresenceStatus, ReactionChip,
-    ReplyPreview, RulesPrompt, ServerTabState, SettingsDraft, SettingsTab, SpeechLocale,
-    StreamQuality, Theme, ToastTone, TofuPrompt, UiAction, UiState, UpdaterPhase,
-    sanitize_display_text,
+    ActiveCallState, AdminRoleEntry, CallConnectionPhase, CenterViewMode, ChannelKind,
+    ChannelTreeItem, ChatMessageItem, ComposerScope, ConnectSplashState, ConnectionOverlayState,
+    DialogState, DmConversationItem, E2eeBadgeState, LinkedDeviceEntry, MemberEntry, NoxaUiShell,
+    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, ServerTabState, SettingsDraft,
+    SettingsTab, SpeechLocale, StreamQuality, Theme, ToastTone, TofuPrompt, UiAction, UiState,
+    UpdaterPhase, sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -198,6 +198,9 @@ pub enum BridgeAsyncOutcome {
         downloaded: u64,
         total: u64,
         speed_bps: u64,
+        phase: UpdaterPhase,
+    },
+    UpdatePhaseChanged {
         phase: UpdaterPhase,
     },
     UpdateDownloadCompleted {
@@ -574,6 +577,7 @@ impl BridgeConfig {
 /// or TOFU confirmation dialog is in flight.
 struct PendingConnectContext {
     attempt_id: u64,
+    reconnect_tab_id: Option<String>,
     addr: String,
     nickname: String,
     display_name: String,
@@ -894,7 +898,7 @@ impl ClientUiBridge {
         let theme = Theme::from_settings(&initial_settings);
         let shell = NoxaUiShell::new(theme);
 
-        Self {
+        let mut bridge = Self {
             app,
             known_servers,
             shell,
@@ -952,7 +956,13 @@ impl ClientUiBridge {
             active_capture_lease: None,
             clipboard_last_copied: None,
             in_flight_tasks: Vec::new(),
+        };
+        let initial_addr = bridge.ui_state.login.addr.clone();
+        let initial_nick = bridge.ui_state.login.nickname.clone();
+        if !initial_addr.is_empty() {
+            bridge.sync_saved_password_hint(&initial_addr, &initial_nick);
         }
+        bridge
     }
 
     // --- Accessors -----------------------------------------------------------
@@ -1253,7 +1263,17 @@ impl ClientUiBridge {
                 self.ui_state.login.connecting = false;
                 self.ui_state.login.error = None;
                 self.ui_state.login.error_category = None;
+                self.ui_state.login.error_field = None;
                 self.ui_state.login.tofu_prompt = None;
+                if let Some(splash) = self.ui_state.connect_splash.as_mut() {
+                    splash.settle();
+                }
+                if let Some(idx) = self.resolve_target_tab_idx(origin_tab_id) {
+                    let srv = &mut self.ui_state.servers[idx];
+                    srv.connected = true;
+                    srv.reconnecting = false;
+                    srv.connection_overlay = None;
+                }
                 if self.ui_state.login.rules_prompt.is_none()
                     && self.ui_state.login.tofu_prompt.is_none()
                 {
@@ -1269,6 +1289,7 @@ impl ClientUiBridge {
             "auth_error" | "servererror" => {
                 let msg = extract_message_text(payload);
                 self.ui_state.login.connecting = false;
+                self.ui_state.connect_splash = None;
                 self.pending_connect = None;
                 self.ui_state.login.error = Some(msg.clone());
                 self.ui_state.login.error_category = Some(name.to_owned());
@@ -2170,6 +2191,8 @@ impl ClientUiBridge {
 
         let srv = &mut self.ui_state.servers[target_idx];
         srv.connected = true;
+        srv.reconnecting = false;
+        srv.connection_overlay = None;
         if !snap.server_name.is_empty() {
             srv.label = sanitize_display_text(&snap.server_name);
         }
@@ -2200,6 +2223,7 @@ impl ClientUiBridge {
             call.label = ch_label;
             call.mic_muted = self_muted;
             call.deafened = self_deafened;
+            call.connection_phase = CallConnectionPhase::Media;
         } else if srv.active_call.as_ref().is_some_and(|c| !c.is_private_call) {
             srv.active_call = None;
             cleared_channel_call = true;
@@ -2241,6 +2265,7 @@ impl ClientUiBridge {
             .map(str::to_owned)
             .or_else(|| self.lookup_previous_fingerprint(&server_addr));
         self.ui_state.login.connecting = false;
+        self.ui_state.connect_splash = None;
         self.ui_state.login.tofu_prompt = Some(TofuPrompt {
             server_addr,
             fingerprint,
@@ -2296,6 +2321,7 @@ impl ClientUiBridge {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.ui_state.login.addr.clone());
         self.rules_prompt_tab_id = target_tab_id;
+        self.ui_state.connect_splash = None;
         self.ui_state.login.rules_prompt = Some(RulesPrompt {
             server_name,
             version,
@@ -3596,6 +3622,9 @@ impl ClientUiBridge {
                         None
                     };
                     if !result.tab_id.is_empty() && self.closed_tab_ids.contains(&result.tab_id) {
+                        if matches_pending {
+                            self.ui_state.connect_splash = None;
+                        }
                         // Stale connect completion for a tab already closed by the user:
                         // drop it cleanly instead of resurrecting a ghost tab.
                         if self.app.tab_cm_by_id(&result.tab_id).is_some() {
@@ -3607,6 +3636,9 @@ impl ClientUiBridge {
                         }
                         return;
                     }
+                    let reconnected_tab_id = completed_pending
+                        .as_ref()
+                        .and_then(|p| p.reconnect_tab_id.clone());
                     if let Some(pending) = completed_pending
                         && !pending.guest_mode
                         && pending.remember_password
@@ -3634,20 +3666,28 @@ impl ClientUiBridge {
                     self.ui_state.login.error_field = None;
                     self.ui_state.login.error_technical_details = None;
                     self.ui_state.login.tofu_prompt = None;
-                    if let Some(splash) = self.ui_state.connect_splash.as_mut() {
-                        splash.settle();
+                    if matches_pending {
+                        if self.ui_state.login.rules_prompt.is_some() {
+                            self.ui_state.connect_splash = None;
+                        } else if let Some(splash) = self.ui_state.connect_splash.as_mut() {
+                            splash.settle();
+                        }
                     }
                     if self.ui_state.login.rules_prompt.is_none()
                         && self.ui_state.login.tofu_prompt.is_none()
                     {
                         self.ui_state.show_login = false;
                     }
-                    if let Some(existing) = self
-                        .ui_state
-                        .servers
-                        .iter_mut()
-                        .find(|s| s.tab_id == result.tab_id)
-                    {
+                    let existing_tab = self.ui_state.servers.iter_mut().find(|s| {
+                        s.tab_id == result.tab_id
+                            || reconnected_tab_id
+                                .as_deref()
+                                .is_some_and(|rt| s.tab_id == rt)
+                    });
+                    if let Some(existing) = existing_tab {
+                        if !result.tab_id.is_empty() {
+                            existing.tab_id = result.tab_id.clone();
+                        }
                         existing.connected = true;
                         existing.reconnecting = false;
                         existing.connection_overlay = None;
@@ -3713,7 +3753,9 @@ impl ClientUiBridge {
                     }
                 } else if let Some(fp) = extract_presented_fingerprint(&result.error) {
                     let previous_fingerprint = self.lookup_previous_fingerprint(&addr);
-                    self.ui_state.connect_splash = None;
+                    if matches_pending {
+                        self.ui_state.connect_splash = None;
+                    }
                     self.ui_state.login.error = Some(result.error);
                     self.ui_state.login.tofu_prompt = Some(TofuPrompt {
                         server_addr: addr,
@@ -3724,10 +3766,22 @@ impl ClientUiBridge {
                     self.ui_state.show_login = true;
                     self.play_sound_cue("connection_failed");
                 } else {
-                    if matches_pending {
-                        self.pending_connect = None;
+                    let failed_reconnect_tab = if matches_pending {
+                        self.ui_state.connect_splash = None;
+                        self.pending_connect.take().and_then(|p| p.reconnect_tab_id)
+                    } else {
+                        None
+                    };
+                    if let Some(rtab) = failed_reconnect_tab
+                        && let Some(srv) =
+                            self.ui_state.servers.iter_mut().find(|s| s.tab_id == rtab)
+                    {
+                        srv.connected = false;
+                        srv.reconnecting = false;
+                        srv.connection_overlay = Some(ConnectionOverlayState::Disconnected {
+                            reason: Some(result.error.clone()),
+                        });
                     }
-                    self.ui_state.connect_splash = None;
                     self.ui_state.login.error = Some(result.error.clone());
                     self.push_toast("Connection failed", &result.error, ToastTone::Error);
                     self.play_sound_cue("connection_failed");
@@ -3776,10 +3830,20 @@ impl ClientUiBridge {
                 voice_seq,
             } => {
                 if self.voice_seq_by_tab.get(&tab_id) == Some(&voice_seq)
-                    && let Some(srv) = self.ui_state.servers.iter().find(|s| s.tab_id == tab_id)
+                    && let Some(srv) = self
+                        .ui_state
+                        .servers
+                        .iter_mut()
+                        .find(|s| s.tab_id == tab_id)
                 {
+                    if let Some(call) = srv.active_call.as_mut()
+                        && call.connection_phase == CallConnectionPhase::Connecting
+                    {
+                        call.connection_phase = CallConnectionPhase::Connected;
+                    }
+                    let call_clone = srv.active_call.clone();
                     self.committed_voice
-                        .insert(tab_id, (channel_id, srv.active_call.clone()));
+                        .insert(tab_id, (channel_id, call_clone));
                 }
             }
             BridgeAsyncOutcome::JoinVoiceFailed {
@@ -3912,6 +3976,9 @@ impl ClientUiBridge {
                 Ok(info) if info.available => {
                     self.ui_state.updater.visible = true;
                     self.ui_state.updater.phase = UpdaterPhase::Available;
+                    self.ui_state.updater.cancelling = false;
+                    self.ui_state.updater.shown_progress_ratio = None;
+                    self.ui_state.updater.tween_target_ratio = None;
                     self.ui_state.updater.target_version = info.version.clone();
                     self.ui_state.updater.total_bytes =
                         u64::try_from(info.size.max(0)).unwrap_or(0);
@@ -3921,12 +3988,14 @@ impl ClientUiBridge {
                 Ok(_) => {
                     self.last_update_info = None;
                     self.ui_state.updater.phase = UpdaterPhase::Idle;
+                    self.ui_state.updater.cancelling = false;
                     self.ui_state.updater.error_message = None;
                     self.push_toast("Updates", "noXa is up to date.", ToastTone::Info);
                 }
                 Err(err) => {
                     self.last_update_info = None;
                     self.ui_state.updater.phase = UpdaterPhase::Error;
+                    self.ui_state.updater.cancelling = false;
                     self.ui_state.updater.error_message = Some(err.clone());
                     self.push_toast("Update check failed", &err, ToastTone::Error);
                 }
@@ -3946,10 +4015,28 @@ impl ClientUiBridge {
                 }
                 self.ui_state.updater.speed_bps = speed_bps;
             }
+            BridgeAsyncOutcome::UpdatePhaseChanged { phase } => {
+                self.ui_state.updater.phase = phase;
+                if matches!(
+                    phase,
+                    UpdaterPhase::Verifying
+                        | UpdaterPhase::Installing
+                        | UpdaterPhase::ReadyToRestart
+                ) {
+                    self.ui_state.updater.progress_pct = 100.0;
+                    if self.ui_state.updater.total_bytes > 0 {
+                        self.ui_state.updater.downloaded_bytes = self.ui_state.updater.total_bytes;
+                    }
+                }
+            }
             BridgeAsyncOutcome::UpdateDownloadCompleted { result } => match result {
                 Ok(()) => {
                     self.ui_state.updater.phase = UpdaterPhase::ReadyToRestart;
-                    self.ui_state.updater.progress_pct = 1.0;
+                    self.ui_state.updater.cancelling = false;
+                    self.ui_state.updater.progress_pct = 100.0;
+                    if self.ui_state.updater.total_bytes > 0 {
+                        self.ui_state.updater.downloaded_bytes = self.ui_state.updater.total_bytes;
+                    }
                     self.ui_state.updater.error_message = None;
                     self.push_toast(
                         "Update ready",
@@ -3959,12 +4046,14 @@ impl ClientUiBridge {
                 }
                 Err(err) => {
                     self.ui_state.updater.phase = UpdaterPhase::Error;
+                    self.ui_state.updater.cancelling = false;
                     self.ui_state.updater.error_message = Some(err.clone());
                     self.push_toast("Update download failed", &err, ToastTone::Error);
                 }
             },
             BridgeAsyncOutcome::UpdateApplyFailed { error } => {
                 self.ui_state.updater.phase = UpdaterPhase::Error;
+                self.ui_state.updater.cancelling = false;
                 self.ui_state.updater.error_message = Some(error.clone());
                 self.push_toast("Update restart failed", &error, ToastTone::Error);
             }
@@ -4374,20 +4463,26 @@ impl ClientUiBridge {
                 ));
             }
             UiAction::RetryTabConnection => {
-                if let Some(srv) = self.ui_state.active_server_mut() {
-                    let addr = srv.addr.clone();
-                    let nick = srv.nickname.clone();
+                if let Some((tab_id, addr, nick)) = self.ui_state.active_server_mut().map(|srv| {
                     srv.reconnecting = true;
                     srv.connection_overlay = Some(ConnectionOverlayState::Checking);
-                    self.start_connect(
-                        addr,
-                        nick,
-                        String::new(),
-                        Zeroizing::new(String::new()),
-                        Zeroizing::new(String::new()),
-                        true,
-                        false,
-                    );
+                    (srv.tab_id.clone(), srv.addr.clone(), srv.nickname.clone())
+                }) {
+                    let (pwd, server_pwd) = self
+                        .login_password_store
+                        .as_ref()
+                        .filter(|s| s.is_available())
+                        .and_then(|s| s.load(&addr, &nick).ok())
+                        .map(|p| {
+                            (
+                                Zeroizing::new(p.password.clone()),
+                                Zeroizing::new(p.server_password.clone()),
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            (Zeroizing::new(String::new()), Zeroizing::new(String::new()))
+                        });
+                    self.start_reconnect_tab(tab_id, addr, nick, pwd, server_pwd);
                 }
             }
             UiAction::StopTabReconnect => {
@@ -4399,14 +4494,18 @@ impl ClientUiBridge {
                 }
             }
             UiAction::OpenTabConnectionSettings => {
+                self.pending_connect = None;
+                self.ui_state.login.password.zeroize();
+                self.ui_state.login.server_password.zeroize();
                 self.ui_state.show_login = true;
                 if let Some((addr, nick)) = self
                     .ui_state
                     .active_server()
                     .map(|srv| (srv.addr.clone(), srv.nickname.clone()))
                 {
-                    self.ui_state.login.addr = addr;
-                    self.ui_state.login.nickname = nick;
+                    self.ui_state.login.addr = addr.clone();
+                    self.ui_state.login.nickname = nick.clone();
+                    self.sync_saved_password_hint(&addr, &nick);
                     self.ui_state.login.focus_addr_requested = true;
                 }
             }
@@ -4529,6 +4628,7 @@ impl ClientUiBridge {
                     if channel_id > 0 {
                         let call = srv.active_call.get_or_insert_with(ActiveCallState::default);
                         call.label = label;
+                        call.connection_phase = CallConnectionPhase::Connecting;
                     } else {
                         srv.active_call = None;
                     }
@@ -5526,6 +5626,33 @@ impl ClientUiBridge {
                 if !self.spawn_task(async move {
                     let progress_tx = tx.clone();
                     let updater_for_phase = Arc::clone(&updater);
+                    // Lightweight phase watcher projects Verifying/Installing transitions
+                    // that occur after `download_client_asset` finishes calling `on_progress`.
+                    let watch_done = Arc::new(AtomicBool::new(false));
+                    let watch_done_bg = Arc::clone(&watch_done);
+                    let watch_updater = Arc::clone(&updater);
+                    let watch_tx = tx.clone();
+                    let watcher = tokio::spawn(async move {
+                        let mut last = UpdatePhase::Downloading;
+                        while !watch_done_bg.load(Ordering::Acquire) {
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            let cur = watch_updater.phase();
+                            if cur != last {
+                                last = cur;
+                                let mapped = match cur {
+                                    UpdatePhase::Verifying => Some(UpdaterPhase::Verifying),
+                                    UpdatePhase::Installing => Some(UpdaterPhase::Installing),
+                                    UpdatePhase::Ready => Some(UpdaterPhase::ReadyToRestart),
+                                    _ => None,
+                                };
+                                if let Some(phase) = mapped {
+                                    let _ = watch_tx.try_send(BridgeEvent::AsyncOutcome(
+                                        BridgeAsyncOutcome::UpdatePhaseChanged { phase },
+                                    ));
+                                }
+                            }
+                        }
+                    });
                     let res = updater
                         .download_and_apply(&info, move |progress| {
                             let phase = match updater_for_phase.phase() {
@@ -5553,6 +5680,8 @@ impl ClientUiBridge {
                         })
                         .await
                         .map_err(|e| e.to_string());
+                    watch_done.store(true, Ordering::Release);
+                    watcher.abort();
                     let _ = tx
                         .send(BridgeEvent::AsyncOutcome(
                             BridgeAsyncOutcome::UpdateDownloadCompleted { result: res },
@@ -5641,11 +5770,62 @@ impl ClientUiBridge {
                     .is_ok_and(|p| !p.password.is_empty() || !p.server_password.is_empty())
         });
         self.ui_state.login.has_saved_password = has_saved;
+        self.ui_state.login.remember_password = has_saved;
         self.ui_state.login.password_hint = if has_saved {
             Some("Saved passwords will be used automatically if left blank.".to_owned())
         } else {
             None
         };
+    }
+
+    fn start_reconnect_tab(
+        &mut self,
+        tab_id: String,
+        addr: String,
+        nickname: String,
+        password: Zeroizing<String>,
+        server_password: Zeroizing<String>,
+    ) {
+        let attempt_id = self.next_connect_attempt_id.fetch_add(1, Ordering::Relaxed);
+        self.pending_connect = Some(PendingConnectContext {
+            attempt_id,
+            reconnect_tab_id: Some(tab_id.clone()),
+            addr: addr.clone(),
+            nickname: nickname.clone(),
+            display_name: String::new(),
+            password: password.clone(),
+            server_password: server_password.clone(),
+            remember_password: true,
+            guest_mode: false,
+        });
+
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        if !self.spawn_task(async move {
+            let result = app
+                .reconnect_tab(&tab_id, (*password).clone(), (*server_password).clone())
+                .await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::ConnectCompleted {
+                        attempt_id,
+                        addr,
+                        nickname,
+                        result,
+                    },
+                ))
+                .await;
+        }) {
+            self.pending_connect = None;
+            let err = "Cannot reconnect: async runtime is unavailable.".to_owned();
+            if let Some(srv) = self.ui_state.active_server_mut() {
+                srv.reconnecting = false;
+                srv.connection_overlay = Some(ConnectionOverlayState::Disconnected {
+                    reason: Some(err.clone()),
+                });
+            }
+            self.push_toast("Reconnect failed", &err, ToastTone::Error);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5674,6 +5854,7 @@ impl ClientUiBridge {
         self.ui_state.connect_splash = Some(ConnectSplashState::start(&addr, german, attempt_id));
         self.pending_connect = Some(PendingConnectContext {
             attempt_id,
+            reconnect_tab_id: None,
             addr: addr.clone(),
             nickname: nickname.clone(),
             display_name: display_name.clone(),
@@ -5686,9 +5867,20 @@ impl ClientUiBridge {
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         if !self.spawn_task(async move {
-            let result = if guest_mode {
+            let result = if guest_mode && server_password.is_empty() {
                 app.connect_guest_bookmark_tab_with_id("", &addr, &nickname)
                     .await
+            } else if guest_mode {
+                // Guest auth uses empty account password while still passing server_password.
+                app.connect_named_bookmark_tab_with_id(
+                    "",
+                    &addr,
+                    &nickname,
+                    "",
+                    "",
+                    server_password.as_str(),
+                )
+                .await
             } else {
                 app.connect_named_bookmark_tab_with_id(
                     "",
