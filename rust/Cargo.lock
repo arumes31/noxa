@@ -2623,9 +2623,12 @@ dependencies = [
 name = "noxa-client-win32"
 version = "0.7.1"
 dependencies = [
+ "hex",
+ "image",
  "noxa-client",
  "noxa-client-updater",
  "serde_json",
+ "sha2",
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",

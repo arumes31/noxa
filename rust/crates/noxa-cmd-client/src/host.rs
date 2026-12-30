@@ -32,7 +32,9 @@ use noxa_ui::UiAction;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::{info, warn};
 
-use crate::audio_cues::{AudioCueResolver, AudioPlaybackBackend, NullAudioPlayback};
+use crate::audio_cues::{
+    AudioCueResolver, AudioPlaybackBackend, NullAudioPlayback, default_native_audio_playback,
+};
 use crate::bridge::{BridgeConfig, ClientUiBridge};
 use crate::cli::{CliCommand, ClientDiagnostics, ClientLaunchConfig, USAGE, parse_cli_args};
 use crate::e2ee_hooks::HostE2eeHooks;
@@ -919,6 +921,7 @@ where
             platform.gaming_overlay_backend,
         )));
         bridge_cfg.toast_backend = Some(platform.toast_backend);
+        bridge_cfg.native_capture_backend = Some(platform.native_capture_backend);
         if noxa_client_win32::has_os_tray() {
             bridge_cfg.os_tray_factory =
                 Some(Box::new(
@@ -976,7 +979,9 @@ where
 /// Runs the native `eframe 0.38.1` (`glow`) GPU desktop window host
 /// synchronously on the OS main thread (outside any Tokio runtime).
 pub fn run_native_client_app(cfg: &ClientLaunchConfig) -> Result<ClientRunOutcome, String> {
-    run_native_client_app_with(cfg, Arc::new(NullAudioPlayback), |k| std::env::var(k).ok())
+    let playback =
+        default_native_audio_playback(AudioCueResolver::discover(cfg.assets_dir.as_deref()));
+    run_native_client_app_with(cfg, playback, |k| std::env::var(k).ok())
 }
 
 /// Injectable variant of [`run_native_client_app`] forwarding custom
@@ -1410,7 +1415,12 @@ pub async fn dispatch_cli<S: AsRef<str>>(argv: &[S], out: &mut impl Write) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_production_exclusive_rename_supported;
+    use std::sync::Arc;
+
+    use super::{
+        BridgeConfig, ClientUiBridge, DesktopWindowHost, HeadlessWindowHost,
+        ensure_production_exclusive_rename_supported,
+    };
 
     #[test]
     fn production_exclusive_rename_fails_closed_on_non_linux() {
@@ -1420,6 +1430,18 @@ mod tests {
         assert!(
             err.contains("not supported on this platform"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn bridge_wires_default_native_capture_backend() {
+        let host: Arc<dyn DesktopWindowHost> = Arc::new(HeadlessWindowHost::default());
+        let mut cfg = BridgeConfig::with_host(host);
+        cfg.native_capture_backend = Some(noxa_client_win32::default_native_capture_backend());
+        let bridge = ClientUiBridge::new(cfg);
+        assert_eq!(
+            bridge.native_capture().supported(),
+            cfg!(target_os = "windows")
         );
     }
 }

@@ -18,7 +18,8 @@ pub mod quic_dialer;
 
 pub use audio_cues::{
     AudioCueKind, AudioCueResolver, AudioPlaybackBackend, MAX_AUDIO_CUE_BYTES, NullAudioPlayback,
-    RecordingAudioPlayback, ResolvedAudioCue, is_safe_wav_relpath, is_valid_wav_header,
+    RecordingAudioPlayback, ResolvedAudioCue, Win32AudioPlayback, default_native_audio_playback,
+    is_safe_wav_relpath, is_valid_wav_header,
 };
 pub use bridge::{
     BRIDGE_EVENT_CHANNEL_CAPACITY, BridgeAsyncOutcome, BridgeConfig, BridgeDesktopHooks,
