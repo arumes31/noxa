@@ -19,8 +19,8 @@ use crate::model::{
 use crate::theme::{Theme, ThemeId, blend, parse_hex_color, rgb};
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, button_enabled, confirm_dialog, dropdown,
-    modal_frame, modal_frame_custom, paint_icon, paint_noxa_logo_mark, search_input,
-    text_input_with_width, toggle_switch,
+    modal_frame, modal_frame_custom, paint_icon, paint_noxa_logo_image, paint_noxa_logo_mark,
+    search_input, text_input_with_width, toggle_switch,
 };
 
 /// Supported discrete camera FPS values matching `noxa-client/src/settings.rs::validate_settings`.
@@ -395,24 +395,21 @@ fn render_settings_modal(
                     ui.separator();
                     ui.add_space(8.0);
 
-                    // Footer: Reset (draft-only until Save), Status, Cancel, Save
+                    // Footer: Reset (current page only, draft-only until Save), Status, Cancel, Save
                     ui.horizontal(|ui| {
                         if button(ui, theme, "Reset Defaults", ButtonVariant::Ghost).clicked() {
-                            let cur = &state.settings_draft.settings;
-                            let reset = noxa_client::Settings {
-                                bookmarks: cur.bookmarks.clone(),
-                                recents: cur.recents.clone(),
-                                contacts: cur.contacts.clone(),
-                                e2ee_verified: cur.e2ee_verified.clone(),
-                                ..noxa_client::Settings::default()
-                            };
-                            state.settings_draft.settings = reset;
+                            reset_settings_tab_defaults(
+                                &mut state.settings_draft.settings,
+                                active_tab,
+                            );
                             state.settings_draft.speech_locale = SpeechLocale::from_code(
                                 &state.settings_draft.settings.speech_language,
                             );
                             state.settings_draft.dirty = true;
-                            state.settings_draft.save_status =
-                                Some("Defaults staged — Save to apply".to_owned());
+                            state.settings_draft.save_status = Some(format!(
+                                "{} defaults staged — Save to apply",
+                                active_tab.label()
+                            ));
                         }
                         if let Some(status) = &state.settings_draft.save_status {
                             ui.label(
@@ -446,6 +443,93 @@ fn render_settings_modal(
         state.settings_draft.cancel_edit();
         state.dialog = DialogState::None;
         actions.push(UiAction::CloseDialog);
+    }
+}
+
+/// Resets only the settings owned by `tab` back to their defaults, preserving
+/// all other tabs as well as user data (`blocked_users`, `muted_users`,
+/// `user_notes`, `user_volumes`, `notify_keywords`, `hotkey_profiles`,
+/// `whisper_lists`, `bookmarks`, `recents`, `contacts`, `e2ee_verified`).
+fn reset_settings_tab_defaults(s: &mut noxa_client::Settings, tab: SettingsTab) {
+    let def = noxa_client::Settings::default();
+    match tab {
+        SettingsTab::AccountIdentity => {
+            s.display_name = def.display_name;
+            s.auto_away_minutes = def.auto_away_minutes;
+        }
+        SettingsTab::DevicesE2eeTrust => {
+            s.allow_plaintext = def.allow_plaintext;
+        }
+        SettingsTab::AudioVoice => {
+            s.capture_device_id = def.capture_device_id;
+            s.playback_device_id = def.playback_device_id;
+            s.volume = def.volume;
+            s.vad_threshold = def.vad_threshold;
+            s.echo_cancellation = def.echo_cancellation;
+            s.noise_suppression = def.noise_suppression;
+            s.voice_limiter = def.voice_limiter;
+            s.gain_normalize = def.gain_normalize;
+            s.positional_audio = def.positional_audio;
+        }
+        SettingsTab::VideoCapture => {
+            s.camera_device_id = def.camera_device_id;
+            s.camera_fps = def.camera_fps;
+            s.camera_mirror_preview = def.camera_mirror_preview;
+            s.camera_blur_strength = def.camera_blur_strength;
+            s.low_bandwidth = def.low_bandwidth;
+        }
+        SettingsTab::HotkeysPtt => {
+            s.hotkey_ptt = def.hotkey_ptt;
+            s.ptt_release_delay_ms = def.ptt_release_delay_ms;
+            s.hotkey_mute = def.hotkey_mute;
+            s.hotkey_deafen = def.hotkey_deafen;
+            s.hotkey_compact = def.hotkey_compact;
+        }
+        SettingsTab::AppearanceThemes => {
+            s.theme = def.theme;
+            s.accent_color = def.accent_color;
+            s.ui_font = def.ui_font;
+            s.ui_font_size = def.ui_font_size;
+            s.reduce_motion = def.reduce_motion;
+            s.compact_mode = def.compact_mode;
+            s.close_to_tray = def.close_to_tray;
+            s.minimize_to_tray = def.minimize_to_tray;
+        }
+        SettingsTab::NotificationsSounds => {
+            s.effects_enabled = def.effects_enabled;
+            s.sound_volume = def.sound_volume;
+            s.spoken_messages = def.spoken_messages;
+            s.speech_language = def.speech_language;
+            s.dnd_enabled = def.dnd_enabled;
+            s.dnd_from = def.dnd_from;
+            s.dnd_to = def.dnd_to;
+            s.notify_join_leave = def.notify_join_leave;
+            s.notify_connection = def.notify_connection;
+        }
+        SettingsTab::GamingOverlay => {
+            s.gaming_overlay = def.gaming_overlay;
+            s.gaming_overlay_position = def.gaming_overlay_position;
+            s.gaming_overlay_x = def.gaming_overlay_x;
+            s.gaming_overlay_y = def.gaming_overlay_y;
+            s.gaming_overlay_animate = def.gaming_overlay_animate;
+            s.gaming_overlay_scale = def.gaming_overlay_scale;
+            s.gaming_overlay_opacity = def.gaming_overlay_opacity;
+            s.gaming_overlay_only_speaking = def.gaming_overlay_only_speaking;
+            s.gaming_overlay_avoid_zones = def.gaming_overlay_avoid_zones;
+            s.gaming_overlay_chat_peek = def.gaming_overlay_chat_peek;
+            s.gaming_overlay_auto_hide = def.gaming_overlay_auto_hide;
+        }
+        SettingsTab::NetworkDiagnostics => {
+            s.reconnect_on_loss = def.reconnect_on_loss;
+            s.disable_quic = def.disable_quic;
+        }
+        SettingsTab::Updates => {
+            s.updates_auto_check = def.updates_auto_check;
+            s.updates_auto_install = def.updates_auto_install;
+            s.updates_check_on_reconnect = def.updates_check_on_reconnect;
+            s.updates_check_periodically = def.updates_check_periodically;
+            s.updates_check_interval_hours = def.updates_check_interval_hours;
+        }
     }
 }
 
@@ -1954,11 +2038,14 @@ fn render_admin_modal(
                     {
                         state.admin_panel.active_tab = tab;
                         if tab == AdminTab::ChannelInvites
-                            && state.admin_panel.invite_channel_id <= 0
                             && active_ch_id > 0
+                            && state.admin_panel.invite_channel_id != active_ch_id
                         {
                             state.admin_panel.invite_channel_id = active_ch_id;
+                            state.admin_panel.invite_url.clear();
+                            state.admin_panel.invite_active = false;
                         }
+                        actions.push(UiAction::LoadAdminTab(tab));
                     }
                 }
             });
@@ -2109,68 +2196,75 @@ fn render_admin_modal(
                                             .corner_radius(CornerRadius::same(theme.radius.md))
                                             .inner_margin(egui::Margin::same(14))
                                             .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&safe_role)
-                                                            .font(
-                                                                theme
-                                                                    .typography
-                                                                    .display_semibold_font(17.0),
-                                                            )
-                                                            .color(c.text),
-                                                    );
-                                                    badge_pill(
-                                                        ui,
-                                                        theme,
-                                                        &format!("{} members", role.member_count),
-                                                        BadgeTone::Neutral,
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            if button(
-                                                                ui,
-                                                                theme,
-                                                                "Save Role",
-                                                                ButtonVariant::Primary,
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                save_role = Some((
-                                                                    role.id.clone(),
-                                                                    role.capabilities.clone(),
-                                                                ));
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                                ui.add_space(8.0);
-                                                ui.separator();
-                                                ui.add_space(6.0);
-                                                for (cap, granted) in &mut role.capabilities {
+                                                ui.vertical(|ui| {
                                                     ui.horizontal(|ui| {
                                                         ui.label(
-                                                            egui::RichText::new(
-                                                                sanitize_display_text(cap),
-                                                            )
-                                                            .size(theme.typography.sm)
-                                                            .color(c.text),
+                                                            egui::RichText::new(&safe_role)
+                                                                .font(
+                                                                    theme
+                                                                        .typography
+                                                                        .display_semibold_font(
+                                                                            17.0,
+                                                                        ),
+                                                                )
+                                                                .color(c.text),
+                                                        );
+                                                        badge_pill(
+                                                            ui,
+                                                            theme,
+                                                            &format!(
+                                                                "{} members",
+                                                                role.member_count
+                                                            ),
+                                                            BadgeTone::Neutral,
                                                         );
                                                         ui.with_layout(
                                                             egui::Layout::right_to_left(
                                                                 egui::Align::Center,
                                                             ),
                                                             |ui| {
-                                                                toggle_switch(
-                                                                    ui, theme, granted, cap,
-                                                                );
+                                                                if button(
+                                                                    ui,
+                                                                    theme,
+                                                                    "Save Role",
+                                                                    ButtonVariant::Primary,
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    save_role = Some((
+                                                                        role.id.clone(),
+                                                                        role.capabilities.clone(),
+                                                                    ));
+                                                                }
                                                             },
                                                         );
                                                     });
-                                                    ui.add_space(4.0);
-                                                }
+                                                    ui.add_space(8.0);
+                                                    ui.separator();
+                                                    ui.add_space(6.0);
+                                                    for (cap, granted) in &mut role.capabilities {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    sanitize_display_text(cap),
+                                                                )
+                                                                .size(theme.typography.sm)
+                                                                .color(c.text),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    toggle_switch(
+                                                                        ui, theme, granted, cap,
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
+                                                        ui.add_space(4.0);
+                                                    }
+                                                });
                                             });
                                     });
                                 } else {
@@ -2370,6 +2464,17 @@ fn render_admin_modal(
                                             BadgeTone::Neutral
                                         },
                                     );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if button(ui, theme, "Revoke", ButtonVariant::Danger)
+                                                .clicked()
+                                            {
+                                                actions
+                                                    .push(UiAction::RevokeWebhook(hook.id.clone()));
+                                            }
+                                        },
+                                    );
                                 });
                             }
                         });
@@ -2381,16 +2486,27 @@ fn render_admin_modal(
                     } else {
                         state.admin_panel.invite_access_kind.clone()
                     };
+                    let target_ch_id = if state.admin_panel.invite_channel_id > 0 {
+                        state.admin_panel.invite_channel_id
+                    } else {
+                        active_ch_id
+                    };
+                    let target_ch_name = state
+                        .active_server()
+                        .and_then(|s| s.channels.iter().find(|ch| ch.id == target_ch_id))
+                        .map(|ch| sanitize_display_text(&ch.name))
+                        .unwrap_or_else(|| active_ch_name.clone());
                     let has_link = !state.admin_panel.invite_url.trim().is_empty();
+                    let is_active = state.admin_panel.invite_active || has_link;
                     let card_w = ((ui.available_width() - 24.0) / 3.0).max(120.0);
                     ui.horizontal(|ui| {
                         for (title, val, tone_col) in [
-                            ("Channel", format!("# {active_ch_name}"), c.text),
+                            ("Channel", format!("# {target_ch_name}"), c.text),
                             ("Access Mode", sanitize_display_text(&access_kind), c.online),
                             (
                                 "Invite Link",
-                                if has_link { "Active" } else { "None" }.to_owned(),
-                                if has_link { c.accent } else { c.text_faint },
+                                if is_active { "Active" } else { "None" }.to_owned(),
+                                if is_active { c.accent } else { c.text_faint },
                             ),
                         ] {
                             egui::Frame::NONE
@@ -2447,10 +2563,10 @@ fn render_admin_modal(
                     );
                     ui.add_space(4.0);
                     let clean_url = sanitize_display_text(&state.admin_panel.invite_url);
-                    let target_ch_id = if state.admin_panel.invite_channel_id > 0 {
-                        state.admin_panel.invite_channel_id
+                    let url_hint = if is_active && !has_link {
+                        "Active invite link (regenerate to reveal a new URL)"
                     } else {
-                        active_ch_id
+                        "No active invite link"
                     };
                     ui.horizontal(|ui| {
                         let url_w = (ui.available_width() - 108.0).max(160.0);
@@ -2458,7 +2574,7 @@ fn render_admin_modal(
                         let url_resp = ui.add(
                             TextEdit::singleline(&mut readonly_slice)
                                 .id_salt("invite-url")
-                                .hint_text("No active invite link")
+                                .hint_text(url_hint)
                                 .desired_width(url_w)
                                 .font(theme.typography.mono_font(theme.typography.sm))
                                 .text_color(c.text),
@@ -2494,7 +2610,7 @@ fn render_admin_modal(
                             theme,
                             "Revoke Invite",
                             ButtonVariant::Danger,
-                            has_link,
+                            is_active,
                         )
                         .clicked()
                         {
@@ -4766,23 +4882,47 @@ fn render_about_modal(
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
 ) {
+    let server_ver = state
+        .active_server()
+        .map(|s| sanitize_display_text(&s.server_version))
+        .filter(|v| !v.is_empty());
     let closed = modal_frame(
         ctx,
         theme,
         "about-modal",
         "About noXa",
-        vec2(440.0, 260.0),
+        vec2(460.0, 290.0),
         |ui| {
-            ui.label(
-                egui::RichText::new("noXa Native Desktop Client")
-                    .size(theme.typography.lg)
-                    .strong()
-                    .color(theme.colors.accent),
-            );
-            ui.label(format!("Version: {}", env!("CARGO_PKG_VERSION")));
-            ui.label("Native Rust + egui interface (ADR-001, ADR-006).");
+            ui.horizontal(|ui| {
+                let (logo_r, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
+                paint_noxa_logo_image(ui, logo_r, theme.colors.accent);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("noXa Desktop")
+                            .font(theme.typography.semibold_font(theme.typography.lg))
+                            .color(theme.colors.text),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Client version {}",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .size(theme.typography.sm)
+                        .color(theme.colors.text_dim),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+            if let Some(ref sv) = server_ver {
+                ui.label(
+                    egui::RichText::new(format!("Server version: {sv}"))
+                        .size(theme.typography.sm)
+                        .color(theme.colors.text_dim),
+                );
+            }
             if !state.login.identity_uid_short.is_empty() {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(format!(
                         "Identity: {}",
@@ -4797,6 +4937,15 @@ fn render_about_modal(
                 if button(ui, theme, "Close", ButtonVariant::Primary).clicked() {
                     state.dialog = DialogState::None;
                     actions.push(UiAction::CloseDialog);
+                }
+                if button(ui, theme, "Copy version", ButtonVariant::Secondary).clicked() {
+                    let info = if let Some(ref sv) = server_ver {
+                        format!("noXa {} (server {sv})", env!("CARGO_PKG_VERSION"))
+                    } else {
+                        format!("noXa {}", env!("CARGO_PKG_VERSION"))
+                    };
+                    ui.ctx().copy_text(info.clone());
+                    actions.push(UiAction::CopyText(info));
                 }
             });
         },

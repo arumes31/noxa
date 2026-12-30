@@ -120,8 +120,8 @@ pub use tray::{
     TRAY_STATE_COUNT, TRAY_UNREAD_BUCKETS, TRAY_UNREAD_MAX, TRAY_VIOLET, TRAY_WHITE,
     TaskbarBackend, TaskbarOverlayQueue, TaskbarOverlayState, TrayBackend, TrayCanvas,
     TrayController, TrayGlyph, TrayIcoImage, TrayIconCache, TrayIconKey, TrayIconState,
-    TrayMenuState, TrayPresentation, TrayStatus, encode_rgba_png, taskbar_clamp_metric,
-    tray_alpha_mask, tray_area_mask, tray_badge, tray_encode_icon, tray_has_corner_badge, tray_ico,
-    tray_ico_entry, tray_logo_tint, tray_overlay_image, tray_present, tray_state_for,
-    tray_state_image, tray_unread_bucket,
+    TrayMenuState, TrayPresentation, TrayStatus, embedded_brand_logo_rgba, encode_rgba_png,
+    taskbar_clamp_metric, tray_alpha_mask, tray_area_mask, tray_badge, tray_encode_icon,
+    tray_has_corner_badge, tray_ico, tray_ico_entry, tray_logo_tint, tray_overlay_image,
+    tray_present, tray_state_for, tray_state_image, tray_unread_bucket,
 };

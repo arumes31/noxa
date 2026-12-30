@@ -167,29 +167,73 @@ impl NoxaUiShell {
             && state.connect_splash.is_none()
             && state.update_intro.is_none()
         {
-            // Non-overlapping flow bar for "Exit compact mode" (`index.html #compact-exit`)
-            // suppressed whenever a modal or startup/update overlay is active.
+            // Compact-mode 36px draggable caption strip with native window controls
+            // plus "Exit compact mode" (`index.html #compact-exit`, Audit #2).
             egui::Panel::top("noxa-compact-exit-bar")
                 .exact_size(36.0)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(self.theme.colors.bg_raised)
-                        .stroke(egui::Stroke::new(1.0, self.theme.colors.border)),
-                )
+                .frame(egui::Frame::NONE.fill(self.theme.colors.bg_raised))
                 .show(ui, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(10.0);
-                        if button(
-                            ui,
-                            &self.theme,
-                            "Exit compact mode",
-                            ButtonVariant::Secondary,
-                        )
-                        .clicked()
-                        {
-                            state.compact_mode = false;
-                            actions.push(UiAction::ToggleCompactMode);
+                    let bar_rect = ui.max_rect();
+                    ui.painter().hline(
+                        bar_rect.left()..=bar_rect.right(),
+                        bar_rect.bottom() - 0.5,
+                        self.theme.colors.border_stroke(),
+                    );
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(12.0);
+                        let brand_resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("noXa")
+                                    .size(11.2)
+                                    .color(self.theme.colors.text_dim),
+                            )
+                            .sense(egui::Sense::click_and_drag()),
+                        );
+                        if brand_resp.double_clicked() {
+                            state.window_maximized = !state.window_maximized;
+                            actions.push(UiAction::WindowToggleMaximize);
+                        } else if brand_resp.drag_started() {
+                            actions.push(UiAction::WindowStartDrag);
                         }
+
+                        let right_reserve = 264.0;
+                        let drag_w = (ui.available_width() - right_reserve).max(0.0);
+                        if drag_w > 0.0 {
+                            let (_, drag_resp) = ui.allocate_exact_size(
+                                egui::vec2(drag_w, bar_rect.height()),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if drag_resp.double_clicked() {
+                                state.window_maximized = !state.window_maximized;
+                                actions.push(UiAction::WindowToggleMaximize);
+                            } else if drag_resp.drag_started() {
+                                actions.push(UiAction::WindowStartDrag);
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            views::top_bar::render_window_controls(
+                                ui,
+                                &self.theme,
+                                state,
+                                &mut actions,
+                                bar_rect.height(),
+                            );
+                            ui.add_space(8.0);
+                            if button(
+                                ui,
+                                &self.theme,
+                                "Exit compact mode",
+                                ButtonVariant::Secondary,
+                            )
+                            .clicked()
+                            {
+                                state.compact_mode = false;
+                                actions.push(UiAction::ToggleCompactMode);
+                            }
+                        });
                     });
                 });
         }
@@ -208,29 +252,28 @@ impl NoxaUiShell {
 
             // Left sidebar (channels, DMs, bottom voice dock; renders connection overlay
             // strictly over the disabled channel/DM region above the voice dock).
+            // Single right-edge divider facing the center matching `midnight.css:22`.
             egui::Panel::left("noxa-sidebar")
                 .default_size(self.theme.spacing.sidebar_width)
                 .size_range(210.0..=420.0)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(self.theme.colors.bg_raised)
-                        .stroke(self.theme.colors.border_stroke()),
-                )
+                .frame(egui::Frame::NONE.fill(self.theme.colors.bg_raised))
                 .show(ui, |ui| {
+                    let panel_rect = ui.max_rect();
                     views::sidebar::render(ui, &self.theme, state, &mut actions, &self.clock);
+                    ui.painter().vline(
+                        panel_rect.right() - 0.5,
+                        panel_rect.top()..=panel_rect.bottom(),
+                        self.theme.colors.border_stroke(),
+                    );
                 });
 
-            // Optional right room/member details panel
+            // Optional right room/member details panel (single left-edge divider facing center)
             let details_open = state.active_server().is_some_and(|srv| srv.details_open);
             if details_open {
                 egui::Panel::right("noxa-details")
                     .default_size(self.theme.spacing.details_width)
                     .size_range(220.0..=380.0)
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(self.theme.colors.bg_raised)
-                            .stroke(self.theme.colors.border_stroke()),
-                    )
+                    .frame(egui::Frame::NONE.fill(self.theme.colors.bg_raised))
                     .show(ui, |ui| {
                         let details_rect = ui.max_rect();
                         if conn_overlay.is_some() {
@@ -244,6 +287,11 @@ impl NoxaUiShell {
                                 self.theme.colors.bg_raised.gamma_multiply(0.68),
                             );
                         }
+                        ui.painter().vline(
+                            details_rect.left() + 0.5,
+                            details_rect.top()..=details_rect.bottom(),
+                            self.theme.colors.border_stroke(),
+                        );
                     });
             }
 

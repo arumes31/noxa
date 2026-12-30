@@ -6282,3 +6282,82 @@ async fn reconnect_auth_ok_triggers_quiet_update_check_when_enabled() {
     );
     bridge_off.shutdown().await;
 }
+
+#[tokio::test]
+async fn wave2_admin_invites_and_server_switch_clear_stale_state() {
+    use noxa_ui::{AdminTab, ChannelKind, ChannelTreeItem, DialogState, WebhookEntry};
+
+    let host = Arc::new(HeadlessWindowHost::new("Wave2AdminScope"));
+    let mut bridge = ClientUiBridge::new(BridgeConfig::with_host(host));
+    bridge.ui_state_mut().servers.push(ServerTabState {
+        tab_id: "srv-a".to_owned(),
+        addr: "a.example:12333".to_owned(),
+        nickname: "Daniel".to_owned(),
+        connected: true,
+        active_channel_id: 10,
+        channels: vec![
+            ChannelTreeItem {
+                id: 10,
+                name: "Alpha".to_owned(),
+                kind: ChannelKind::Voice,
+                ..Default::default()
+            },
+            ChannelTreeItem {
+                id: 20,
+                name: "Beta".to_owned(),
+                kind: ChannelKind::Voice,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    bridge.ui_state_mut().servers.push(ServerTabState {
+        tab_id: "srv-b".to_owned(),
+        addr: "b.example:12333".to_owned(),
+        nickname: "Daniel".to_owned(),
+        connected: true,
+        active_channel_id: 30,
+        ..Default::default()
+    });
+    bridge.ui_state_mut().active_server_idx = 0;
+
+    // 1. Seed an invite URL on Channel 10 (Alpha), then select Channel 20 (Beta) and
+    //    open Channel Invites. Channel 10's secret URL must never survive under Channel 20.
+    bridge.dispatch_ui_action(UiAction::OpenAdminPanel(AdminTab::ChannelInvites));
+    bridge.ui_state_mut().admin_panel.invite_url =
+        "noxa://a.example:12333/invite/10#secret-alpha".to_owned();
+    bridge.ui_state_mut().admin_panel.invite_active = true;
+    bridge
+        .ui_state_mut()
+        .admin_panel
+        .webhooks
+        .push(WebhookEntry {
+            id: "77".to_owned(),
+            name: "ServerAHook".to_owned(),
+            channel_name: "Alpha".to_owned(),
+            enabled: true,
+        });
+
+    bridge.dispatch_ui_action(UiAction::SelectChannel(20));
+    bridge.dispatch_ui_action(UiAction::OpenAdminPanel(AdminTab::ChannelInvites));
+    assert_eq!(bridge.ui_state().dialog, DialogState::Admin);
+    assert_eq!(bridge.ui_state().admin_panel.invite_channel_id, 20);
+    assert!(
+        bridge.ui_state().admin_panel.invite_url.is_empty(),
+        "switching to channel 20 must clear channel 10's invite_url"
+    );
+    assert!(!bridge.ui_state().admin_panel.invite_active);
+
+    // 2. Activating Server B (even via direct active_server_idx transition + drain_events,
+    //    as happens on notification activation) must invalidate Server A's admin records.
+    bridge.ui_state_mut().active_server_idx = 1;
+    bridge.drain_events();
+    assert!(
+        bridge.ui_state().admin_panel.webhooks.is_empty(),
+        "activating server B must clear server A's cached webhooks"
+    );
+    assert_eq!(bridge.ui_state().admin_panel.invite_channel_id, 0);
+    assert!(bridge.ui_state().admin_panel.invite_url.is_empty());
+
+    bridge.shutdown().await;
+}

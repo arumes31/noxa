@@ -1,0 +1,6 @@
+Third-party font notices for `epaint_default_fonts` (enabled via `egui` features `default_fonts` and `monochrome_emoji_fonts`):
+
+- `Ubuntu-Light.ttf` — Copyright (c) Canonical Ltd. Licensed under the Ubuntu Font Licence v1.0 (`Ubuntu-font-1.0`). See https://ubuntu.com/legal/font-licence.
+- `Hack-Regular.ttf` — Copyright (c) Source Foundry Authors / Bitstream / DejaVu. Licensed under the MIT License (`MIT`).
+- `NotoEmoji-Regular.ttf` — Copyright (c) Google LLC. Licensed under the SIL Open Font License, Version 1.1 (`OFL-1.1`).
+- `emoji-icon-font.ttf` — Copyright (c) 2018-2021 egui contributors / jslegers. Licensed under the SIL Open Font License, Version 1.1 (`OFL-1.1`).
