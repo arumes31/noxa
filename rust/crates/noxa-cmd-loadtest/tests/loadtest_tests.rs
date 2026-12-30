@@ -1506,6 +1506,49 @@ async fn test_relay_only_without_a_turn_server_fails() {
 }
 
 #[tokio::test]
+async fn test_relay_allocation_stops_on_cancel() {
+    // Accepts the connection and never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let servers = [IceServer {
+        urls: vec![format!(
+            "turn:{}?transport=tcp",
+            silent.local_addr().unwrap()
+        )],
+        username: "u".to_owned(),
+        credential: "p".to_owned(),
+    }];
+    let (conn, _peer) = tokio::io::duplex(1024);
+    let (mut c_r, c_w) = tokio::io::split(conn);
+    let writer = ControlWriter::new(c_w);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let stats = Arc::new(Stats::new());
+    let publisher = start_opus_publisher(
+        &mut c_r,
+        &writer,
+        &servers,
+        true,
+        true,
+        cancel_rx,
+        stats,
+        0,
+        |_| Ok(()),
+    );
+    let cancel = async {
+        let _held = silent.accept().await.unwrap();
+        cancel_tx.send(true).unwrap();
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::select! {
+        result = publisher => result,
+        () = cancel => unreachable!(),
+    };
+    let Err(err) = result else {
+        panic!("a cancelled allocation must fail");
+    };
+    assert!(err.to_string().contains("cancelled"), "got {err}");
+}
+
+#[tokio::test]
 async fn test_await_role_join_cancel_safe_no_frame_desync() {
     use tokio::io::AsyncWriteExt as _;
 

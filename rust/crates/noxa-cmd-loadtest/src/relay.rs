@@ -16,9 +16,12 @@ use noxa_turn::{Error as TurnError, TurnClient};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use crate::protocol::ProtocolError;
 
+/// Connecting and allocating on one address.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
 const ALLOCATION_LIFETIME_SECS: u32 = 600;
 /// Permissions last five minutes.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -152,10 +155,33 @@ async fn connect(
     tcp: bool,
     server: &IceServer,
 ) -> Result<(TurnClient, SocketAddr), TurnError> {
-    let target = tokio::net::lookup_host(address)
-        .await?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))?;
+    let targets = tokio::net::lookup_host(address).await?.collect();
+    connect_any(targets, tcp, server).await
+}
+
+/// Allocates on the first address that accepts, IPv4 first.
+async fn connect_any(
+    mut targets: Vec<SocketAddr>,
+    tcp: bool,
+    server: &IceServer,
+) -> Result<(TurnClient, SocketAddr), TurnError> {
+    targets.sort_by_key(SocketAddr::is_ipv6);
+    let mut last = TurnError::Io(io::Error::new(io::ErrorKind::NotFound, "no address"));
+    for target in targets {
+        match timeout(ADDRESS_TIMEOUT, connect_address(target, tcp, server)).await {
+            Ok(Ok(allocated)) => return Ok(allocated),
+            Ok(Err(e)) => last = e,
+            Err(e) => last = TurnError::Io(e.into()),
+        }
+    }
+    Err(last)
+}
+
+async fn connect_address(
+    target: SocketAddr,
+    tcp: bool,
+    server: &IceServer,
+) -> Result<(TurnClient, SocketAddr), TurnError> {
     // The realm comes with the server's challenge.
     let mut client = if tcp {
         TurnClient::connect_tcp(target, &server.username, &server.credential, "", None).await?
@@ -242,6 +268,28 @@ async fn stand_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn every_resolved_address_is_tried_ipv4_first() {
+        let (seen_tx, mut seen) = mpsc::channel(4);
+        let mut targets = vec!["[::1]:1".parse().unwrap()];
+        for _ in 0..2 {
+            // Accepts and hangs up, so no address can allocate.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            targets.push(address);
+            let seen_tx = seen_tx.clone();
+            tokio::spawn(async move {
+                let _ = listener.accept().await;
+                let _ = seen_tx.send(address).await;
+            });
+        }
+        let want = targets[1..].to_vec();
+        let server = IceServer::default();
+        assert!(connect_any(targets, true, &server).await.is_err());
+        assert_eq!(seen.recv().await, Some(want[0]));
+        assert_eq!(seen.recv().await, Some(want[1]));
+    }
 
     #[test]
     fn turn_uris() {

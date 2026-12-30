@@ -288,7 +288,14 @@ where
     };
 
     let relay = if relay_only {
-        match TurnRelay::allocate(supplied, pc.local_udp_addr()).await {
+        let mut cancelled = cancel_rx.clone();
+        let allocated = tokio::select! {
+            allocated = TurnRelay::allocate(supplied, pc.local_udp_addr()) => allocated,
+            Ok(_) = cancelled.wait_for(|&stop| stop) => {
+                Err(ProtocolError::Message("allocating a TURN relay: cancelled".to_owned()))
+            }
+        };
+        match allocated {
             Ok(relay) => Some(relay),
             Err(err) => {
                 cleanup(&drain_stop, drain_opt.take(), &pc, &engine);
