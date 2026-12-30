@@ -2498,18 +2498,7 @@ impl ClientUiBridge {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-
-        let item = ChatMessageItem {
-            id,
-            author_uid: author_uid.to_owned(),
-            author_name: sanitize_display_text(author_name),
-            author_initials: initials_of(author_name),
-            timestamp: timestamp.clone(),
-            text: text.clone(),
-            is_self,
-            e2ee_state,
-            ..Default::default()
-        };
+        let reply_to_id = json_u64(obj.get("reply_to_id"));
 
         let peer_uid = if is_self {
             obj.get("to_unique_id")
@@ -2534,6 +2523,46 @@ impl ClientUiBridge {
             None => ChatScope::Channel(channel_id),
         };
 
+        let reply_to = if reply_to_id > 0 {
+            let parent = self
+                .scoped_messages
+                .get(&(tab_id.clone(), msg_scope.clone()))
+                .and_then(|msgs| msgs.iter().find(|m| m.id == reply_to_id))
+                .or_else(|| {
+                    self.ui_state.servers[target_idx]
+                        .messages
+                        .iter()
+                        .find(|m| m.id == reply_to_id)
+                });
+            let (parent_author, parent_excerpt) = match parent {
+                Some(p) => (
+                    p.author_name.clone(),
+                    sanitize_display_text(&p.text).chars().take(80).collect(),
+                ),
+                None => ("Message".to_owned(), format!("Reply to #{reply_to_id}")),
+            };
+            Some(ReplyPreview {
+                message_id: reply_to_id,
+                author_name: parent_author,
+                excerpt: parent_excerpt,
+            })
+        } else {
+            None
+        };
+
+        let item = ChatMessageItem {
+            id,
+            author_uid: author_uid.to_owned(),
+            author_name: sanitize_display_text(author_name),
+            author_initials: initials_of(author_name),
+            timestamp: timestamp.clone(),
+            text: text.clone(),
+            is_self,
+            e2ee_state,
+            reply_to,
+            ..Default::default()
+        };
+
         let already_seen = self
             .scoped_messages
             .get(&(tab_id.clone(), msg_scope.clone()))
@@ -2545,6 +2574,9 @@ impl ClientUiBridge {
             let matches = current_view_scope(srv).as_ref() == Some(&msg_scope);
             if matches && !srv.messages.iter().any(|m| m.id == item.id) {
                 srv.messages.push(item.clone());
+                if reply_to_id > 0 {
+                    recompute_thread_counts(&mut srv.messages);
+                }
             }
             matches && is_active_tab
         };
@@ -2554,10 +2586,14 @@ impl ClientUiBridge {
         if already_seen {
             return;
         }
-        self.scoped_messages
+        let scoped = self
+            .scoped_messages
             .entry((tab_id.clone(), msg_scope))
-            .or_default()
-            .push(item);
+            .or_default();
+        scoped.push(item);
+        if reply_to_id > 0 {
+            recompute_thread_counts(scoped);
+        }
 
         if let Some(dm_id) = dm_id_opt {
             let srv = &mut self.ui_state.servers[target_idx];
@@ -4594,6 +4630,7 @@ impl ClientUiBridge {
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     srv.active_channel_id = channel_id;
                     srv.selected_member_uid = None;
+                    srv.active_thread_msg_id = None;
                     srv.center_mode = CenterViewMode::ChannelChat;
                     srv.composer_scope = ComposerScope::Channel;
                     if let Some(ch) = srv.channels.iter_mut().find(|c| c.id == channel_id) {
@@ -4748,6 +4785,7 @@ impl ClientUiBridge {
                 let dm_supported = self.dm_e2ee_supported;
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     srv.center_mode = CenterViewMode::DirectMessages;
+                    srv.active_thread_msg_id = None;
                     if dm_supported {
                         srv.composer_scope = ComposerScope::Direct;
                     } else {
@@ -5115,6 +5153,37 @@ impl ClientUiBridge {
                 }
                 self.sync_voice_controllers();
             }
+            UiAction::StartPrivateCall { peer_uid, video } => {
+                let peer_label = self
+                    .ui_state
+                    .active_server()
+                    .and_then(|s| {
+                        s.dm_conversations
+                            .iter()
+                            .find(|d| d.peer_uid == peer_uid || d.id == peer_uid)
+                            .map(|d| d.title.clone())
+                            .or_else(|| {
+                                s.members
+                                    .iter()
+                                    .find(|m| m.unique_id == peer_uid)
+                                    .map(|m| m.nickname.clone())
+                            })
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| peer_uid.clone());
+                let safe_label = noxa_ui::sanitize_display_text(&peer_label);
+                self.push_toast(
+                    if video {
+                        "Video call unavailable"
+                    } else {
+                        "Voice call unavailable"
+                    },
+                    &format!(
+                        "Direct private calls to {safe_label} are not yet supported by the native voice backend; join a voice channel to call."
+                    ),
+                    ToastTone::Warn,
+                );
+            }
             UiAction::DeclinePrivateCall(call_id) => {
                 if let Some(srv) = self.ui_state.active_server_mut()
                     && srv
@@ -5130,6 +5199,14 @@ impl ClientUiBridge {
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     srv.stage_layout = layout;
                 }
+            }
+            UiAction::OpenStage => {
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    srv.active_thread_msg_id = None;
+                    srv.center_mode = CenterViewMode::Stage;
+                    srv.composer_scope = ComposerScope::Channel;
+                }
+                self.refresh_active_server_messages();
             }
             UiAction::ToggleStageFullscreen => {
                 if !already_toggled && let Some(srv) = self.ui_state.active_server_mut() {
@@ -5256,6 +5333,9 @@ impl ClientUiBridge {
                 }
             }
             UiAction::OpenThread(msg_id) => {
+                if let Some(srv) = self.ui_state.active_server_mut() {
+                    srv.active_thread_msg_id = Some(msg_id);
+                }
                 self.push_toast(
                     "Thread",
                     &format!("Opened discussion thread for message #{msg_id}"),
@@ -5365,6 +5445,7 @@ impl ClientUiBridge {
                 self.ui_state.dialog = DialogState::None;
                 if let Some(srv) = self.ui_state.active_server_mut() {
                     srv.active_channel_id = channel_id;
+                    srv.active_thread_msg_id = None;
                     srv.center_mode = CenterViewMode::ChannelChat;
                     srv.composer_scope = ComposerScope::Channel;
                 }
@@ -6938,6 +7019,34 @@ fn generate_toast_token(seq: u64) -> String {
     let h1 = RandomState::new().hash_one((seq, std::process::id(), 1u8));
     let h2 = RandomState::new().hash_one((seq, std::process::id(), 2u8));
     format!("{h1:016x}{h2:016x}")
+}
+
+fn recompute_thread_counts(messages: &mut [ChatMessageItem]) {
+    let parent_map: HashMap<u64, u64> = messages
+        .iter()
+        .filter_map(|m| m.reply_to.as_ref().map(|r| (m.id, r.message_id)))
+        .collect();
+    let mut counts: HashMap<u64, u32> = HashMap::new();
+    for msg in messages.iter() {
+        let mut cur = msg.id;
+        let mut root = None;
+        for _ in 0..64 {
+            let Some(&parent) = parent_map.get(&cur) else {
+                break;
+            };
+            if parent == 0 || parent == cur {
+                break;
+            }
+            root = Some(parent);
+            cur = parent;
+        }
+        if let Some(r) = root {
+            *counts.entry(r).or_insert(0) += 1;
+        }
+    }
+    for msg in messages.iter_mut() {
+        msg.thread_count = counts.get(&msg.id).copied().unwrap_or(0);
+    }
 }
 
 fn shorten_uid(uid: &str) -> String {

@@ -265,6 +265,28 @@ impl NoxaUiShell {
         // 3. Active modal overlay
         views::modals::render(&ctx, &self.theme, state, &mut actions, &self.clock);
 
+        // 3b. Floating Private Call panel (visible globally outside Stage,
+        //     suppressed while modals, connection overlays, or startup/update overlays are open)
+        let conn_overlay_active = state
+            .active_server()
+            .is_some_and(|s| s.connection_overlay.is_some());
+        if state.dialog == DialogState::None
+            && !conn_overlay_active
+            && !state.update_transition_blocking
+            && state.connect_splash.is_none()
+            && state.update_intro.is_none()
+            && !state.show_login
+            && !state.servers.is_empty()
+        {
+            views::stage::render_floating_call_panel(
+                &ctx,
+                &self.theme,
+                state,
+                &mut actions,
+                &self.clock,
+            );
+        }
+
         // 4. Floating toast overlay
         let dismissed = toast_overlay(&ctx, &self.theme, &state.toasts, &self.clock);
         for id in dismissed {
@@ -363,6 +385,16 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
 
     // Suppress workspace shortcuts while login/TOFU/rules gate or another modal is active.
     if state.is_auth_gate_active() || state.dialog != DialogState::None {
+        return;
+    }
+
+    if escape
+        && let Some(srv) = state.active_server_mut()
+        && srv.center_mode == CenterViewMode::Stage
+        && srv.stage_fullscreen
+    {
+        srv.stage_fullscreen = false;
+        actions.push(UiAction::ToggleStageFullscreen);
         return;
     }
 

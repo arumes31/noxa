@@ -2375,3 +2375,146 @@ fn wave2_five_ts3_menus_midnight_sidebar_voice_dock_room_hero_and_member_inspect
     );
     assert!(!state.compact_mode);
 }
+
+#[test]
+fn wave3_arctic_dm_5col_files_thread_drawer_split_stage_theater_and_floating_call() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(4);
+    state.servers[0].messages[0].text =
+        "Check `cargo test` with @alice\n```rust\nfn ok() {}\n```".to_owned();
+    state.servers[0].messages[0]
+        .attachments
+        .push(AttachmentItem {
+            id: "vn-1".to_owned(),
+            file_name: "note.ogg".to_owned(),
+            size_bytes: 24_000,
+            mime_type: "audio/ogg".to_owned(),
+            encrypted: true,
+            upload_progress: None,
+            download_progress: None,
+            is_voice_note: true,
+            duration_secs: Some(12.0),
+        });
+    state.servers[0].active_thread_msg_id = Some(state.servers[0].messages[0].id);
+
+    // 1. Channel chat: markdown code block, voice note player, thread drawer, floating private call
+    state.servers[0].active_call = Some(ActiveCallState {
+        call_id: "priv-call-1".to_owned(),
+        label: "Bob".to_owned(),
+        is_private_call: true,
+        incoming_ringing: false,
+        ..Default::default()
+    });
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Copy code block").is_some());
+    assert!(find_ak_node_rect(&out, "Close thread drawer").is_some());
+    assert!(find_ak_node_rect(&out, "Open Stage").is_some());
+
+    // 2. 5-Column File Browser with sortable headers and Upload File
+    state.servers[0].center_mode = CenterViewMode::ChannelFiles;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Upload File").is_some());
+    assert!(find_ak_node_rect(&out, "Sort by Name").is_some());
+    assert!(find_ak_node_rect(&out, "Sort by Size").is_some());
+
+    // 3. 2-Column Arctic DM View with search + Voice/Video call buttons
+    state.servers[0].center_mode = CenterViewMode::DirectMessages;
+    state.servers[0].active_dm_id = state.servers[0]
+        .dm_conversations
+        .first()
+        .map(|d| d.id.clone());
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Start new direct message").is_some());
+    let call_rect = find_ak_node_rect(&out, "Start voice call").expect("DM voice call button");
+    let (_, acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        call_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert!(
+        acts.iter()
+            .any(|a| matches!(a, UiAction::StartPrivateCall { video: false, .. }))
+    );
+
+    // 4. Split Stage with draggable splitter, Theater collapsible panel, and Fullscreen HUD
+    state.servers[0].center_mode = CenterViewMode::Stage;
+    state.servers[0].stage_layout = StageLayout::Grid;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Resize stage and chat split").is_some());
+
+    state.servers[0].stage_layout = StageLayout::Theater;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Collapse theater side panel").is_some());
+
+    state.servers[0].stage_fullscreen = true;
+    if let Some(call) = state.servers[0].active_call.as_mut() {
+        call.recording_active = true;
+    }
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Exit Fullscreen").is_some());
+    assert!(find_ak_node_rect(&out, "RECORDING ACTIVE").is_some());
+
+    // Pressing Escape exits Stage fullscreen when no modal is open
+    let mut esc_in = raw_input_sized(1400.0, 900.0);
+    esc_in.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, esc_acts) = run_shell_frame(&ctx, &mut shell, &mut state, esc_in, 0.016);
+    assert!(!state.servers[0].stage_fullscreen);
+    assert!(
+        esc_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::ToggleStageFullscreen))
+    );
+}
