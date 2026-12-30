@@ -3227,10 +3227,12 @@ dependencies = [
  "image",
  "noxa-client",
  "noxa-client-updater",
+ "noxa-client-video",
  "serde_json",
  "sha2",
  "tracing",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "zeroize",
 ]

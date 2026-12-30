@@ -1,6 +1,7 @@
 //! Native Windows screen/window discovery and GDI thumbnail capture backend
 //! implementing [`noxa_client::desktop::NativeCaptureBackend`] (port of
 //! `client/internal/nativecapture/wgc_windows.go` and `thumbs_windows.go`).
+//! Capture itself is in [`crate::media`].
 //!
 //! Uses deadlock-free `InternalGetWindowText` (never `GetWindowTextW`) during
 //! window enumeration, skips cloaked/zero-area/tool/excluded/self-helper
@@ -156,7 +157,14 @@ impl Win32NativeCaptureBackend {
 
 impl NativeCaptureBackend for Win32NativeCaptureBackend {
     fn supported(&self) -> bool {
-        cfg!(target_os = "windows")
+        #[cfg(target_os = "windows")]
+        {
+            crate::media::supported()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 
     fn monitors(&self) -> Vec<MonitorTarget> {
@@ -183,8 +191,7 @@ impl NativeCaptureBackend for Win32NativeCaptureBackend {
     }
 
     fn cameras(&self) -> Vec<Camera> {
-        // shortcut: Media Foundation camera enumeration (`MFEnumDeviceSources`) requires COM/MF bindings, upgrade in the dedicated COM/WinRT media capture wave.
-        Vec::new()
+        crate::default_camera_backend().cameras()
     }
 
     fn foreground_window(&self) -> u64 {
@@ -230,22 +237,49 @@ impl NativeCaptureBackend for Win32NativeCaptureBackend {
 
     fn start(
         &self,
-        _cfg: CaptureConfig,
-        _on_frame: Box<dyn Fn(CapturedFrame) + Send + Sync>,
+        cfg: CaptureConfig,
+        on_frame: Box<dyn Fn(CapturedFrame) + Send + Sync>,
     ) -> Result<Box<dyn NativeCaptureSession>, CaptureError> {
-        // shortcut: Full D3D11/WGC/Media Foundation H.264 GPU capture/encode pipeline requires COM/WinRT vtable bindings, upgrade in the dedicated COM/WinRT media capture wave.
-        Err(CaptureError::Unsupported)
+        #[cfg(target_os = "windows")]
+        {
+            crate::media::start(cfg, on_frame)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (cfg, on_frame);
+            Err(CaptureError::Unsupported)
+        }
     }
 
     fn start_audio(
         &self,
-        _mode: AudioMode,
-        _window: u64,
-        _on_packet: Box<dyn Fn(AudioPacket) + Send + Sync>,
+        mode: AudioMode,
+        window: u64,
+        on_packet: Box<dyn Fn(AudioPacket) + Send + Sync>,
     ) -> Result<Box<dyn NativeAudioSession>, CaptureError> {
-        // shortcut: WASAPI process-loopback audio capture requires COM/WASAPI vtable bindings, upgrade in the dedicated COM/WinRT media capture wave.
-        Err(CaptureError::AudioUnsupported)
+        #[cfg(target_os = "windows")]
+        {
+            crate::media::start_audio(mode, window, on_packet)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (mode, window, on_packet);
+            Err(CaptureError::AudioUnsupported)
+        }
     }
+}
+
+/// The handle of a monitor that [`NativeCaptureBackend::monitors`] listed.
+#[cfg(target_os = "windows")]
+pub(crate) fn monitor_handle(index: i32) -> Option<u64> {
+    let monitors = win32_impl::enumerate_monitors();
+    Some(monitors.get(usize::try_from(index).ok()?)?.handle)
+}
+
+/// Whether a window still exists, and whether it is minimized.
+#[cfg(target_os = "windows")]
+pub(crate) fn window_state(hwnd: u64) -> (bool, bool) {
+    win32_impl::window_state(hwnd)
 }
 
 #[cfg(target_os = "windows")]
@@ -992,11 +1026,11 @@ mod tests {
         assert!(encode_bgra_thumbnail_jpeg(&bgra, 0, 4, 70).is_err());
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
-    fn capture_start_returns_honest_unsupported_errors() {
+    fn capture_is_refused_elsewhere() {
         let backend = Win32NativeCaptureBackend;
-        assert_eq!(backend.supported(), cfg!(target_os = "windows"));
-        assert!(backend.cameras().is_empty());
+        assert!(!backend.supported());
         assert_eq!(
             backend
                 .start(CaptureConfig::default(), Box::new(|_| {}))
