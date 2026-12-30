@@ -1397,3 +1397,55 @@ async fn turn_client_buffers_relayed_data_and_channel_data_received_during_refre
 
     srv.close();
 }
+
+/// On Windows the relay sees a vanished client as an error of its own socket.
+#[tokio::test]
+async fn a_vanished_client_does_not_end_the_udp_relay() {
+    let mgr = Manager::new("gone", 8, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 40000,
+        relay_max_port: 49999,
+        max_allocations: 8,
+        bytes_per_second: 1 << 20,
+        realm: "gone".to_owned(),
+        ..TurnConfig::default()
+    };
+    let srv = listen(cfg, Arc::clone(&mgr), None).await.unwrap();
+    let mut relayed = Vec::new();
+    let mut clients = Vec::new();
+    for name in ["a", "b", "c"] {
+        mgr.register(name, name);
+        mgr.authorize(name, true);
+        let lease = mgr.issue(name).unwrap();
+        let mut client =
+            TurnClient::connect_udp(srv.udp_addr(), &lease.username, &lease.password, "gone")
+                .await
+                .unwrap();
+        relayed.push(client.allocate().await.unwrap());
+        clients.push(client);
+    }
+    for (i, client) in clients.iter_mut().enumerate() {
+        for (_, to) in relayed.iter().enumerate().filter(|(j, _)| *j != i) {
+            client.create_permission(*to).await.unwrap();
+        }
+    }
+    // c is gone, and what is still sent to it bounces.
+    clients.pop();
+    for _ in 0..3 {
+        clients[0]
+            .send_indication(relayed[2], b"bounce")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    clients[0]
+        .send_indication(relayed[1], b"still here")
+        .await
+        .unwrap();
+    let (from, data) = clients[1].recv_data(Duration::from_secs(2)).await.unwrap();
+    assert_eq!((from, &data[..]), (Some(relayed[0]), &b"still here"[..]));
+    srv.close();
+}
