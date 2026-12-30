@@ -1952,31 +1952,51 @@ impl ConnManager {
                 .await;
         }
 
+        const DEFAULT_SRV_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+        const DEFAULT_SRV_CONNECT_BUDGET: Duration = Duration::from_secs(15);
+        const MAX_SRV_DIAL_TARGETS: usize = 16;
+
         let raw_addr = creds.addr.clone();
+        let raw_addr_err = creds.addr.trim().to_owned();
         let lookup = self.srv_lookup.clone().unwrap_or_else(default_srv_lookup);
-        let (dial_addrs, trust_addr) = tokio::task::spawn_blocking(move || {
-            resolve_server_addresses(&raw_addr, |service, proto, host| {
-                lookup(service, proto, host)
-            })
-        })
+        let (dial_addrs, trust_addr) = tokio::time::timeout(
+            DEFAULT_SRV_LOOKUP_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                resolve_server_addresses(&raw_addr, |service, proto, host| {
+                    lookup(service, proto, host)
+                })
+            }),
+        )
         .await
+        .map_err(|_| {
+            ConnError::Timeout(format!(
+                "resolve _noxa._tcp.{raw_addr_err}: DNS SRV lookup timed out"
+            ))
+        })?
         .map_err(|e| ConnError::Transport(format!("resolve server address task failed: {e}")))?
         .map_err(ConnError::Transport)?;
 
-        const MAX_SRV_DIAL_TARGETS: usize = 16;
+        let deadline = tokio::time::Instant::now() + DEFAULT_SRV_CONNECT_BUDGET;
         let mut last_err = None;
         for dial_addr in dial_addrs.into_iter().take(MAX_SRV_DIAL_TARGETS) {
-            match self
-                .connect_with(
+            if tokio::time::Instant::now() >= deadline {
+                return Err(last_err.unwrap_or_else(|| {
+                    ConnError::Timeout("server connection budget expired".to_owned())
+                }));
+            }
+            let attempt = tokio::time::timeout_at(
+                deadline,
+                self.connect_with(
                     &dial_addr,
                     &trust_addr,
                     auth_msg.clone(),
                     Some(signer.clone()),
-                )
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(err) => {
+                ),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => {
                     if self.handover_committed()
                         || matches!(
                             err,
@@ -1986,6 +2006,11 @@ impl ConnManager {
                         return Err(err);
                     }
                     last_err = Some(err);
+                }
+                Err(_) => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        ConnError::Timeout("server connection budget expired".to_owned())
+                    }));
                 }
             }
         }

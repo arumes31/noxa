@@ -71,16 +71,61 @@ pub type SrvLookupFn =
     Arc<dyn Fn(&str, &str, &str) -> Result<Vec<Option<SrvRecord>>, SrvLookupError> + Send + Sync>;
 
 /// Sorts SRV records in RFC 2782 preference order: ascending `priority`,
-/// descending `weight` within each priority tier, and deterministic
-/// lexicographic `(target, port)` tie-breaking.
+/// and weighted random selection without replacement within each priority tier.
 pub fn sort_srv_records(records: &mut [SrvRecord]) {
-    records.sort_by(|a, b| {
-        a.priority
-            .cmp(&b.priority)
-            .then_with(|| b.weight.cmp(&a.weight))
-            .then_with(|| a.target.cmp(&b.target))
-            .then_with(|| a.port.cmp(&b.port))
+    sort_srv_records_with_rng(records, |upper_inclusive| {
+        if upper_inclusive == 0 {
+            return 0;
+        }
+        let mut bytes = [0u8; 8];
+        if getrandom::fill(&mut bytes).is_ok() {
+            u64::from_le_bytes(bytes) % (upper_inclusive + 1)
+        } else {
+            0
+        }
     });
+}
+
+/// RFC 2782 priority-tier sorting with pluggable RNG (`next_rand(max_inclusive)`
+/// returns a value in `0..=max_inclusive`) for deterministic testing.
+fn sort_srv_records_with_rng<R>(records: &mut [SrvRecord], mut next_rand: R)
+where
+    R: FnMut(u64) -> u64,
+{
+    records.sort_by_key(|r| r.priority);
+    let mut start = 0usize;
+    while start < records.len() {
+        let prio = records[start].priority;
+        let mut end = start + 1;
+        while end < records.len() && records[end].priority == prio {
+            end += 1;
+        }
+        let tier = &mut records[start..end];
+        if tier.len() > 1 {
+            // RFC 2782: place zero-weight records first in the candidate list,
+            // then repeatedly draw r in [0, sum(weights)] and pick the first
+            // candidate whose cumulative weight >= r.
+            tier.sort_by_key(|r| (r.weight != 0, r.target.clone(), r.port));
+            let mut remaining = tier.to_vec();
+            let mut ordered = Vec::with_capacity(remaining.len());
+            while !remaining.is_empty() {
+                let total_weight: u64 = remaining.iter().map(|r| u64::from(r.weight)).sum();
+                let pick = next_rand(total_weight);
+                let mut running = 0u64;
+                let mut chosen_idx = remaining.len() - 1;
+                for (idx, rec) in remaining.iter().enumerate() {
+                    running += u64::from(rec.weight);
+                    if running >= pick {
+                        chosen_idx = idx;
+                        break;
+                    }
+                }
+                ordered.push(remaining.remove(chosen_idx));
+            }
+            tier.clone_from_slice(&ordered);
+        }
+        start = end;
+    }
 }
 
 /// Parses an IP literal matching Go's `netip.ParseAddr` (IPv4, IPv6, or scoped
@@ -191,7 +236,9 @@ fn lookup_srv_via_resolv_conf(
 ) -> Result<Vec<Option<SrvRecord>>, SrvLookupError> {
     let nameservers = read_resolv_conf_nameservers();
     if nameservers.is_empty() {
-        return Err(SrvLookupError::NotFound);
+        return Err(SrvLookupError::Other(
+            "no DNS nameservers configured in /etc/resolv.conf".to_owned(),
+        ));
     }
     let svc = service.trim().trim_start_matches('_');
     let pr = proto.trim().trim_start_matches('_');
@@ -529,8 +576,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sort_srv_records_orders_priority_then_weight() {
-        let mut recs = vec![
+    fn sort_srv_records_orders_priority_then_rfc2782_weight() {
+        let base = vec![
             SrvRecord {
                 target: "b.example.org.".to_owned(),
                 port: 12333,
@@ -550,10 +597,19 @@ mod tests {
                 weight: 50,
             },
         ];
-        sort_srv_records(&mut recs);
-        assert_eq!(recs[0].target, "a1.example.org.");
-        assert_eq!(recs[1].target, "a2.example.org.");
-        assert_eq!(recs[2].target, "b.example.org.");
+
+        // Picking r=15 selects a1 (cumulative 50 >= 15); picking r=55 selects a2 (50+10 >= 55).
+        let mut r1 = base.clone();
+        sort_srv_records_with_rng(&mut r1, |max| 15.min(max));
+        assert_eq!(r1[0].target, "a1.example.org.");
+        assert_eq!(r1[1].target, "a2.example.org.");
+        assert_eq!(r1[2].target, "b.example.org.");
+
+        let mut r2 = base;
+        sort_srv_records_with_rng(&mut r2, |max| 55.min(max));
+        assert_eq!(r2[0].target, "a2.example.org.");
+        assert_eq!(r2[1].target, "a1.example.org.");
+        assert_eq!(r2[2].target, "b.example.org.");
     }
 
     #[test]

@@ -231,6 +231,9 @@ fn render_connect_form(
             "Server",
             card_w,
         );
+        if addr_resp.changed() && !state.login.options_expanded {
+            state.login.password.zeroize();
+        }
         ui.add_space(16.0);
 
         // Account login / guest name field
@@ -250,6 +253,9 @@ fn render_connect_form(
             "Account login or guest name",
             card_w,
         );
+        if nick_resp.changed() && !state.login.options_expanded {
+            state.login.password.zeroize();
+        }
         ui.add_space(14.0);
 
         // Auto-expand optional details if a passkey prompt is active
