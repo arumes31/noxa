@@ -21,7 +21,7 @@ use noxa_cmd_loadtest::{
 use noxa_config::GoDuration;
 use noxa_netproto::{
     AUTHORIZATION_MODEL_ROLES_V1, AuthResponse, Authenticate, ChannelJoined, ChannelKey,
-    ChatBroadcast, ChatSend, Error as WireError, Frame, JoinChannel, MSG_AUTH_RESPONSE,
+    ChatBroadcast, ChatSend, Error as WireError, Frame, IceServer, JoinChannel, MSG_AUTH_RESPONSE,
     MSG_AUTHENTICATE, MSG_CHANNEL_JOINED, MSG_CHANNEL_KEY, MSG_CHAT_SEND, MSG_ERROR, MSG_EVENT,
     MSG_JOIN_CHANNEL, MSG_SNAPSHOT, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER, MessageType, WebRTCAnswer,
     WebRTCOffer, WireEncode, decode, encode,
@@ -848,7 +848,9 @@ async fn test_answer_renegotiation_accepts_additional_publisher() {
         let w_clone = ctrl_writer.clone();
         let cli_clone = Arc::clone(&client);
         let ans_task =
-            tokio::spawn(async move { answer_renegotiation(&w_clone, &cli_clone, &frame).await });
+            tokio::spawn(
+                async move { answer_renegotiation(&w_clone, &cli_clone, None, &frame).await },
+            );
 
         let answer_frame = read_frame_async(&mut r_read).await.expect("read answer");
         assert_eq!(answer_frame.msg_type, MSG_WEBRTC_ANSWER.raw());
@@ -1344,31 +1346,148 @@ async fn test_control_writer_write_timeout_and_stalled_server_shutdown() {
     srv.abort();
 }
 
+/// Publishes through a TURN server reached over `transport` and returns once
+/// the far end received media.
+async fn publish_through_turn(transport: &str) {
+    let srv_engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("server engine");
+    let remote = srv_engine.new_peer_connection("remote").expect("remote pc");
+    let (track_tx, track_rx) = std::sync::mpsc::channel();
+    remote.set_on_track(Arc::new(move |t| {
+        let _ = track_tx.send(t);
+    }));
+
+    let manager = noxa_turn::Manager::new("test", 8, 1 << 20);
+    let turn = noxa_turn::listen(
+        noxa_config::TurnConfig {
+            managed: true,
+            listen_addr: "127.0.0.1:0".to_owned(),
+            public_ip: "127.0.0.1".to_owned(),
+            relay_min_port: 30000,
+            relay_max_port: 39999,
+            allowed_peers: vec![remote.local_udp_addr().to_string()],
+            max_allocations: 8,
+            bytes_per_second: 1 << 20,
+            realm: "test".to_owned(),
+            ..noxa_config::TurnConfig::default()
+        },
+        Arc::clone(&manager),
+        None,
+    )
+    .await
+    .expect("turn server");
+    manager.register("s", "acct");
+    manager.authorize("s", true);
+    let lease = manager.issue("s").expect("lease");
+    let address = if transport == "udp" {
+        turn.udp_addr()
+    } else {
+        turn.tcp_addr()
+    };
+    let servers = [IceServer {
+        urls: vec![
+            "stun:127.0.0.1:1".to_owned(),
+            format!("turn:{address}?transport={transport}"),
+        ],
+        username: lease.username.clone(),
+        credential: lease.password.clone(),
+    }];
+
+    let (conn, peer) = tokio::io::duplex(65536);
+    let (mut c_r, c_w) = tokio::io::split(conn);
+    let (mut p_r, mut p_w) = tokio::io::split(peer);
+    let writer = ControlWriter::new(c_w);
+    let remote_srv = Arc::clone(&remote);
+    let srv = tokio::spawn(async move {
+        let frame = read_frame_async(&mut p_r).await.expect("read offer");
+        let offer: WebRTCOffer = decode(Some(&frame)).expect("decode offer");
+        let candidates: Vec<&str> = offer
+            .sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .collect();
+        assert!(!candidates.is_empty());
+        assert!(
+            candidates.iter().all(|line| line.contains("typ relay")),
+            "only the relayed address may be offered: {candidates:?}"
+        );
+        let sdp = remote_srv.handle_offer(&offer.sdp).expect("handle_offer");
+        send_msg(
+            &mut p_w,
+            MSG_WEBRTC_ANSWER,
+            &WebRTCAnswer {
+                sdp,
+                ..WebRTCAnswer::default()
+            },
+        )
+        .await
+        .expect("send answer");
+    });
+
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let st = Arc::new(Stats::new());
+    let publisher = start_opus_publisher(
+        &mut c_r,
+        &writer,
+        &servers,
+        true,
+        true,
+        cancel_rx,
+        Arc::clone(&st),
+        0,
+        |_| Ok(()),
+    )
+    .await
+    .expect("start_opus_publisher");
+    srv.await.expect("server task");
+
+    let packet = tokio::task::spawn_blocking(move || {
+        track_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("remote track")
+            .read_rtp_timeout(Duration::from_secs(5))
+            .expect("read_rtp_timeout")
+            .expect("Opus RTP packet")
+    })
+    .await
+    .expect("reader");
+    assert_eq!(packet.payload, vec![0xF8, 0xFF, 0xFE]);
+    assert_eq!(st.webrtc_ok.load(Ordering::Relaxed), 1);
+
+    publisher.close().await;
+    remote.close();
+    srv_engine.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_relay_only_media_flows_through_turn() {
+    publish_through_turn("udp").await;
+    publish_through_turn("tcp").await;
+}
+
 #[tokio::test]
-async fn test_relay_only_fails_closed() {
+async fn test_relay_only_without_a_turn_server_fails() {
     let opts = Options {
         anonymous: true,
         webrtc: true,
         relay_only: true,
         clients: 1,
-        duration: GoDuration::from_nanos(100_000_000),
-        ramp: GoDuration::from_secs(0),
         ..Options::default()
     };
-    let cli_err = validate_cli_options(&opts).expect_err("CLI must reject -ice-relay-only");
-    assert!(cli_err.contains("relay-only"), "got {cli_err}");
-
-    let st = Arc::new(Stats::new());
-    let run_err = run(opts, st)
-        .await
-        .expect_err("run must reject -ice-relay-only");
-    assert!(run_err.contains("relay-only"), "got {run_err}");
+    validate_cli_options(&opts).expect("-ice-relay-only is supported");
 
     let (conn, _peer) = tokio::io::duplex(1024);
     let (mut c_r, c_w) = tokio::io::split(conn);
     let writer = ControlWriter::new(c_w);
     let (_tx, rx) = watch::channel(false);
-    let pub_err = match start_opus_publisher(
+    let result = start_opus_publisher(
         &mut c_r,
         &writer,
         &[],
@@ -1379,12 +1498,11 @@ async fn test_relay_only_fails_closed() {
         0,
         |_| Ok(()),
     )
-    .await
-    {
-        Ok(_) => panic!("start_opus_publisher must reject relay_only"),
-        Err(e) => e,
+    .await;
+    let Err(err) = result else {
+        panic!("a relay-only publisher needs a TURN server");
     };
-    assert!(pub_err.to_string().contains("relay-only"), "got {pub_err}");
+    assert!(err.to_string().contains("TURN relay"), "got {err}");
 }
 
 #[tokio::test]
