@@ -1492,6 +1492,42 @@ fn render_settings_tab_body(
             setting_row(
                 ui,
                 theme,
+                "Check on reconnect",
+                "Quietly check for client updates after reconnecting to a restarted server.",
+                |ui| {
+                    if toggle_switch(
+                        ui,
+                        theme,
+                        &mut s.updates_check_on_reconnect,
+                        "Check updates on reconnect",
+                    )
+                    .changed()
+                    {
+                        draft.dirty = true;
+                    }
+                },
+            );
+            setting_row(
+                ui,
+                theme,
+                "Check periodically",
+                "Poll for verified updates while noXa stays open.",
+                |ui| {
+                    if toggle_switch(
+                        ui,
+                        theme,
+                        &mut s.updates_check_periodically,
+                        "Check updates periodically",
+                    )
+                    .changed()
+                    {
+                        draft.dirty = true;
+                    }
+                },
+            );
+            setting_row(
+                ui,
+                theme,
                 "Check interval",
                 "Supported periodic update polling intervals (1, 2, 4, 8, or 24 hours).",
                 |ui| {

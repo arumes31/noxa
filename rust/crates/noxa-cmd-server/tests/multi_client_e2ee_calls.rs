@@ -535,18 +535,40 @@ impl QuicTestClient {
             .await
             .expect("MSG_KEY_PUBLISH must succeed over QUIC without peer STOP_SENDING");
 
-        Self {
+        let mut client = Self {
             nickname: nickname.to_owned(),
-            unique_id,
+            unique_id: unique_id.clone(),
             client_id,
             ed25519_pub_b64: pub_b64,
             x25519_pub,
             x25519_priv,
-            signed_key_record,
+            signed_key_record: signed_key_record.clone(),
             conn,
             _endpoint: endpoint,
             buffered: Vec::new(),
-        }
+        };
+
+        // Publication barrier: request our own published key record and wait for
+        // the server's response so subsequent peer key lookups never race.
+        client
+            .send(
+                MSG_KEY_REQUEST,
+                &KeyRequest {
+                    unique_id,
+                    devices: false,
+                },
+            )
+            .await;
+        let own_kr_frame = client
+            .recv_matching(Duration::from_secs(5), |f| {
+                f.msg_type == MSG_KEY_RESPONSE.raw()
+            })
+            .await;
+        let own_kr: KeyResponse = decode(Some(&own_kr_frame)).unwrap();
+        assert_eq!(own_kr.unique_id, client.unique_id);
+        assert_eq!(own_kr.public_key, signed_key_record);
+
+        client
     }
 
     async fn send(&mut self, msg_type: noxa_netproto::MessageType, msg: &impl WireEncode) {
@@ -1263,14 +1285,24 @@ async fn three_client_quic_e2ee_chat_voice_and_private_group_call() {
         after_charlie.ended_at, 0,
         "3-party group call must continue when 2 participants remain active"
     );
+    let accepted_uids: std::collections::HashSet<&str> = after_charlie
+        .participants
+        .iter()
+        .filter(|p| p.state == "accepted")
+        .map(|p| p.unique_id.as_str())
+        .collect();
+    let expected_accepted: std::collections::HashSet<&str> =
+        [alice.unique_id.as_str(), bob.unique_id.as_str()]
+            .into_iter()
+            .collect();
     assert_eq!(
-        after_charlie
-            .participants
-            .iter()
-            .filter(|p| p.state == "accepted")
-            .count(),
-        2
+        accepted_uids, expected_accepted,
+        "accepted participants after Charlie leaves must be exactly Alice and Bob"
     );
+    let charlie_part = after_charlie
+        .participant(&charlie.unique_id)
+        .expect("Charlie must remain in participant list");
+    assert_eq!(charlie_part.state, "left");
 
     // 9. Bob leaves -> only 1 active participant left, so the call cleanly ends!
     bob.send(

@@ -2878,7 +2878,7 @@ async fn finish_auth_rejects_cleanly_when_authority_unavailable() {
         !resp.ok,
         "must NOT send AuthResponse ok=true when authority is unavailable"
     );
-    assert_eq!(resp.reason, "authorization unavailable");
+    assert_eq!(resp.reason, "internal error");
     assert!(
         sm.get_client("c-authz-down").is_none(),
         "must NOT publish a zombie session into StateManager when authority is unavailable"

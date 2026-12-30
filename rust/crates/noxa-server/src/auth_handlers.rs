@@ -1140,6 +1140,17 @@ impl TcpServer {
         let mut kept_token = String::new();
 
         let admission_result: Result<(), AuthzError> = async {
+            // Acquire the shared policy lease BEFORE locking `role_metadata_mu`
+            // (global lock order: policy_gate (shared) -> role_metadata_mu).
+            // Holding the lease through policy evaluation, session publication,
+            // and resume restoration ensures concurrent policy mutations wait
+            // and unavailable authorization fails cleanly with a retryable
+            // `"internal error"` AuthResponse instead of aborting mid-handshake.
+            let policy_lease = if let Some(authority) = self.deps.authority.as_ref() {
+                Some(authority.acquire_shared_policy_lease().await?)
+            } else {
+                None
+            };
             let _meta = self.role_metadata_mu.lock().await;
             if client.session_revoked() {
                 return Err(AuthzError::RoleForbidden);
@@ -1213,21 +1224,6 @@ impl TcpServer {
             if id.custom_name || client.is_web_transport() {
                 id.nickname = self.dedupe_nickname(&id.nickname, client.is_web_transport(), "");
             }
-            // Verify the role policy snapshot is live before adopting a resumed
-            // client_id, publishing the authenticated session, or sending
-            // AuthResponse { ok: true }. Failing here sends a clean AuthResponse
-            // rejection without leaking the parked client_id or aborting mid-handshake.
-            let evaluator = if self.deps.authority.is_some() {
-                match self.role_evaluator() {
-                    Ok(eval) => Some(eval),
-                    Err(err) => {
-                        rejection = "authorization unavailable".to_string();
-                        return Err(err);
-                    }
-                }
-            } else {
-                None
-            };
             if let Some(ref p) = parked {
                 let stale = self
                     .deps
@@ -1254,8 +1250,13 @@ impl TcpServer {
                 );
             }
             if let Some(ref p) = parked {
-                self.restore_resumed_session(client, p, id.guest, evaluator.as_ref())
-                    .await;
+                self.restore_resumed_session(
+                    client,
+                    p,
+                    id.guest,
+                    policy_lease.as_ref().map(|l| &l.evaluator),
+                )
+                .await;
                 let (key, _) = client.presence_session_key();
                 self.presence.drop_kept(&key, &client.id());
             }

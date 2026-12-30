@@ -268,6 +268,16 @@ where
         })
     }
 
+    async fn acquire_shared_policy_lease(
+        &self,
+    ) -> Result<crate::deps::RolePolicyLease, AuthzError> {
+        let guard = <Self as RolePolicyAuthority>::acquire_shared_policy(self).await?;
+        Ok(crate::deps::RolePolicyLease::new(
+            guard.evaluator,
+            Some(guard._permit),
+        ))
+    }
+
     async fn refresh_if_changed(
         &self,
         user_id: i64,
@@ -583,6 +593,16 @@ impl RoleAuthorityBackend for InMemoryRoleAuthority {
             return Err(AuthzError::Unavailable(None));
         }
         RoleEvaluator::new(st.policy.clone()).map_err(AuthzError::from)
+    }
+
+    async fn acquire_shared_policy_lease(
+        &self,
+    ) -> Result<crate::deps::RolePolicyLease, AuthzError> {
+        let guard = <Self as RolePolicyAuthority>::acquire_shared_policy(self).await?;
+        Ok(crate::deps::RolePolicyLease::new(
+            guard.evaluator,
+            Some(guard._permit),
+        ))
     }
 
     async fn refresh_if_changed(

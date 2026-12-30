@@ -892,6 +892,7 @@ where
     bridge_cfg.audio_cues = audio_cues;
     bridge_cfg.audio_playback = audio_playback;
     bridge_cfg.updater = updater;
+    bridge_cfg.update_restored = confirmation.update_restored();
     bridge_cfg.launch_hidden = start_hidden;
     bridge_cfg.initial_server_addr = cfg.initial_server_addr().map(str::to_owned);
     bridge_cfg.deep_link_url = cfg.protocol_url.as_ref().map(|u| u.server_addr.clone());
