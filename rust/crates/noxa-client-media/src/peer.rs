@@ -63,6 +63,7 @@ const MTU: u16 = 1200;
 /// Repeat interval of keyframe requests while a picture is frozen.
 const PLI_INTERVAL: Duration = Duration::from_millis(500);
 const REMB_EXPIRY: Duration = Duration::from_secs(8);
+const RELAY_RETRY_MAX: Duration = Duration::from_secs(30);
 const MIN_BITRATE: i64 = 100_000;
 const START_BITRATE: i64 = 1_000_000;
 const MAX_BITRATE: i64 = 10_000_000;
@@ -146,10 +147,13 @@ pub(crate) struct Peer {
     servers: Vec<IceServer>,
     hosts: Vec<Host>,
     relays: BTreeMap<u64, Relay>,
-    /// Allocations of replaced credentials: they carry the media until the
-    /// ICE restart.
+    /// Allocations of replaced credentials: they carry the media until it
+    /// moved to a new one.
     old_relays: BTreeMap<u64, Relay>,
     next_relay: u64,
+    /// Every allocation failed: when to try again, and how often that was.
+    relay_retry: Option<Instant>,
+    relay_failures: u32,
     net: mpsc::Sender<NetMsg>,
     sends: [Option<Send>; 4],
     receivers: HashMap<String, RTCRtpReceiverId>,
@@ -303,6 +307,8 @@ impl Peer {
             relays: BTreeMap::new(),
             old_relays: BTreeMap::new(),
             next_relay: 0,
+            relay_retry: None,
+            relay_failures: 0,
             net,
             sends: [None, None, None, None],
             receivers: HashMap::new(),
@@ -407,13 +413,33 @@ impl Peer {
     /// New relay credentials: new allocations, used from the next ICE restart.
     pub(crate) fn replace_relays(&mut self, servers: Vec<IceServer>) {
         self.servers = servers;
+        self.relays.retain(|_, r| r.addr.is_some());
         self.old_relays.append(&mut self.relays);
+        self.relay_retry = None;
+        self.relay_failures = 0;
         self.start_relays();
     }
 
-    /// Whether the relays are allocated, or cannot be.
-    pub(crate) fn relays_settled(&self) -> bool {
-        self.relays.is_empty() || self.relays.values().any(|r| r.addr.is_some())
+    /// Whether an allocation with the current credentials exists.
+    pub(crate) fn relay_ready(&self) -> bool {
+        self.relays.values().any(|r| r.addr.is_some())
+    }
+
+    /// Releases the old allocations once the media runs without them.
+    fn release_old_relays(&mut self, now: Instant) {
+        if self.old_relays.is_empty()
+            || !self.relay_ready()
+            || self.state != ConnectionState::Connected
+        {
+            return;
+        }
+        let Some(selected) = self.selected_relay(now) else {
+            return;
+        };
+        let old = |r: &Relay| r.addr.map(|a| a.to_string()) == selected;
+        if selected.is_none() || !self.old_relays.values().any(old) {
+            self.old_relays.clear();
+        }
     }
 
     fn candidate(
@@ -458,9 +484,14 @@ impl Peer {
     /// Gives the agent every local candidate there is now.
     fn add_local_candidates(&mut self) {
         let hosts = self.hosts.iter().map(|h| self.candidate(None, h.local));
+        // A connected peer moves to the new relay only. When there is none, or
+        // it did not carry the media, the old one is offered as well.
+        let moving = self.relay_ready() && self.state == ConnectionState::Connected;
+        let old = self.old_relays.values().filter(|_| !moving);
         let relays = self
             .relays
             .values()
+            .chain(old)
             .filter_map(|r| r.addr)
             .map(|addr| self.candidate(Some(addr), addr));
         for init in hosts.chain(relays).flatten().collect::<Vec<_>>() {
@@ -607,7 +638,6 @@ impl Peer {
             .set_local_description(Instant::now(), sdp)
             .map_err(|e| e.to_string())?;
         if first || gather {
-            self.old_relays.clear();
             for host in &mut self.hosts {
                 // The computer may have moved to another network.
                 if let Some(ip) = route_address(host.v4) {
@@ -851,6 +881,7 @@ impl Peer {
                         return;
                     };
                     relay.addr = Some(addr);
+                    self.relay_failures = 0;
                     let rank = relay.rank;
                     self.relays
                         .retain(|_, r| r.addr.is_some() || r.rank <= rank);
@@ -866,6 +897,11 @@ impl Peer {
                     self.old_relays.remove(&id);
                     if let Some(relay) = self.relays.remove(&id) {
                         tracing::warn!("relay {}: {reason}", relay.url);
+                        if self.relays.is_empty() {
+                            let wait = Duration::from_secs(1 << self.relay_failures.min(5));
+                            self.relay_failures += 1;
+                            self.relay_retry = Some(now + wait.min(RELAY_RETRY_MAX));
+                        }
                     }
                     return;
                 }
@@ -890,6 +926,7 @@ impl Peer {
             .filter_map(|r| r.assembler.as_ref()?.deadline());
         frames
             .chain(self.pc.poll_timeout())
+            .chain(self.relay_retry)
             .min()
             .unwrap_or(now + Duration::from_secs(1))
     }
@@ -901,6 +938,9 @@ impl Peer {
         crypto: &mut MediaCrypto,
         out: &mut Vec<PeerEvent>,
     ) {
+        if self.relay_retry.take_if(|at| *at <= now).is_some() {
+            self.start_relays();
+        }
         if self.pc.poll_timeout().is_some_and(|at| at <= now) {
             let _ = self.pc.handle_timeout(now);
         }
@@ -1183,6 +1223,11 @@ impl Peer {
         self.target
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_target_bitrate(&mut self, target: i64) {
+        self.target = target;
+    }
+
     pub(crate) fn flush(&mut self) {
         while let Some(message) = self.pc.poll_write() {
             let (local, to) = (message.transport.local_addr, message.transport.peer_addr);
@@ -1216,7 +1261,9 @@ impl Peer {
         Some(relayed.then(|| format!("{}:{}", c.address.as_deref().unwrap_or(""), c.port)))
     }
 
+    /// Called every second.
     pub(crate) fn stats(&mut self, now: Instant) -> TransportStats {
+        self.release_old_relays(now);
         let report = self.pc.get_stats(now, rtc::statistics::StatsSelector::None);
         let mut stats = self.meter.read(&report, now);
         stats.available_outgoing_bitrate = self.target.max(0) as u64;

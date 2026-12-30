@@ -20,11 +20,14 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::crypto::Slot;
-use crate::keys::{Clock, Identity, KeyEngine, KeyInbox, KeyStatus, MediaScope, RosterMember};
+use crate::keys::{
+    Clock, Identity, KeyEngine, KeyInbox, KeyStatus, MediaScope, RosterMember, someone_joined,
+};
 use crate::peer::{ConnectionState, NetMsg, Peer, PeerConfig, PeerEvent, ice_identity, sections};
 use crate::recovery::{Care, RelayCare};
 use crate::session::{
-    KeyResult, LinkState, MediaLink, MediaReason, deliver_keys, fetch_lease, video_targets,
+    Admission, Commands, FRAME_QUEUE, Inlet, KeyResult, LinkState, MediaLink, MediaReason,
+    OrderedFrame, deliver_keys, fetch_lease, video_targets,
 };
 use crate::{Codec, EncodedFrame, ReceivedFrame, TransportStats};
 
@@ -34,7 +37,6 @@ const CANDIDATE_DELAY: Duration = Duration::from_millis(150);
 const CANDIDATE_BATCH: usize = 16;
 const MAX_CANDIDATES: usize = 64;
 const MAX_SIGNALS: usize = 256;
-const FRAME_QUEUE: usize = 256;
 const NET_QUEUE: usize = 1024;
 const CHANNEL_LABEL: &str = "call-media";
 const AUDIO_SLOTS: [Slot; 2] = [Slot::Mic, Slot::ScreenAudio];
@@ -121,8 +123,7 @@ enum Command {
 /// Controls a running call. Dropping every clone ends its media.
 #[derive(Clone)]
 pub struct CallHandle {
-    commands: mpsc::UnboundedSender<Command>,
-    frames: mpsc::Sender<(Slot, EncodedFrame)>,
+    inlet: Inlet<Command>,
     stats: watch::Receiver<BTreeMap<String, TransportStats>>,
 }
 
@@ -135,7 +136,7 @@ pub struct CallOutputs {
 
 impl CallHandle {
     fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+        self.inlet.send(command);
     }
 
     /// The call changed on the server, or the block list here.
@@ -161,9 +162,10 @@ impl CallHandle {
         self.send(Command::Unpublish(slot));
     }
 
-    /// Queues one encoded frame for everybody. `false`: dropped.
+    /// Queues one encoded frame for everybody who is in the call now, see
+    /// [`crate::voice::VoiceHandle::send_frame`]. `false`: dropped.
     pub fn send_frame(&self, slot: Slot, frame: EncodedFrame) -> bool {
-        self.frames.try_send((slot, frame)).is_ok()
+        self.inlet.send_frame(slot, frame)
     }
 
     pub fn request_keyframe(&self, client: &str, slot: Slot) {
@@ -187,18 +189,13 @@ impl CallHandle {
 /// Starts the media of a call this user started or accepted. Must run in a
 /// tokio runtime.
 pub fn start<L: CallLink>(link: Arc<L>, config: CallConfig) -> (CallHandle, CallOutputs) {
-    let (commands, command_rx) = mpsc::unbounded_channel();
-    let (frames, frame_rx) = mpsc::channel(FRAME_QUEUE);
+    let (inlet, commands, frames) = Inlet::new();
     let (event_tx, events) = mpsc::unbounded_channel();
     let (played, frames_out) = mpsc::channel(FRAME_QUEUE);
     let (stats_tx, stats) = watch::channel(BTreeMap::new());
     let call = Call::new(link, config, event_tx, played, stats_tx);
-    tokio::spawn(call.run(command_rx, frame_rx));
-    let handle = CallHandle {
-        commands,
-        frames,
-        stats,
-    };
+    tokio::spawn(call.run(commands, frames));
+    let handle = CallHandle { inlet, stats };
     let outputs = CallOutputs {
         events,
         frames: frames_out,
@@ -297,6 +294,7 @@ struct Call<L> {
     connection: String,
     blocked: HashSet<String>,
     published: [Option<Codec>; 4],
+    admission: Admission,
 
     keys: Option<KeyEngine>,
     early_keys: KeyInbox,
@@ -366,6 +364,7 @@ impl<L: CallLink> Call<L> {
             connection: config.connection,
             blocked: config.blocked,
             published,
+            admission: Admission::default(),
             keys: None,
             early_keys: KeyInbox::default(),
             generation: 0,
@@ -392,8 +391,8 @@ impl<L: CallLink> Call<L> {
 
     async fn run(
         mut self,
-        mut commands: mpsc::UnboundedReceiver<Command>,
-        mut frames: mpsc::Receiver<(Slot, EncodedFrame)>,
+        mut commands: Commands<Command>,
+        mut frames: mpsc::Receiver<OrderedFrame>,
     ) {
         let (link, notes) = (Arc::clone(&self.link), self.note_tx.clone());
         self.tasks.spawn(async move {
@@ -417,8 +416,12 @@ impl<L: CallLink> Call<L> {
             }
             let wake = tokio::time::Instant::from_std(self.wake_at(Instant::now()));
             tokio::select! {
+                // Commands first: they decide about the frames.
+                biased;
                 command = commands.recv() => {
-                    self.command(command.unwrap_or(Command::Close), Clock::now());
+                    let (order, command) = command.unwrap_or((u64::MAX, Command::Close));
+                    self.admission.command(order);
+                    self.command(command, Clock::now());
                 }
                 Some(note) = self.notes.recv() => self.note(note, Clock::now()).await,
                 Some((id, result)) = self.key_results.recv() => {
@@ -426,8 +429,12 @@ impl<L: CallLink> Call<L> {
                         keys.sent(id, result, Clock::now());
                     }
                 }
+                Some((order, slot, frame)) = frames.recv() => {
+                    if self.admission.admits(order, slot) {
+                        self.send_frame(slot, &frame);
+                    }
+                }
                 Some(message) = self.net.recv() => self.network(message, Instant::now()),
-                Some((slot, frame)) = frames.recv() => self.send_frame(slot, &frame),
                 () = tokio::time::sleep_until(wake) => {}
             }
         }
@@ -480,6 +487,7 @@ impl<L: CallLink> Call<L> {
         if call.id != self.call.id || call.revision < self.call.revision {
             return;
         }
+        let before = self.roster();
         self.call = call;
         self.blocked = blocked;
         let me = self.call.participant(&self.uid);
@@ -487,6 +495,9 @@ impl<L: CallLink> Call<L> {
             return self.close(CallEnd::Left);
         }
         let roster = self.roster();
+        if someone_joined(&before, &roster, &MediaScope::Call(self.call.id.clone())) {
+            self.admission.new_audience();
+        }
         if let Some(keys) = &mut self.keys {
             keys.set_roster(roster, clock);
         }
@@ -499,6 +510,8 @@ impl<L: CallLink> Call<L> {
         for id in gone {
             self.connections.remove(&id);
         }
+        // The slowest path may be gone.
+        self.report_bitrate();
     }
 
     /// Connects to everybody who accepted. Of two accounts the lower one
@@ -765,7 +778,9 @@ impl<L: CallLink> Call<L> {
                 }
             }
             Command::Publish(slot, codec) => {
-                self.published[slot as usize] = Some(codec);
+                if self.published[slot as usize].replace(codec).is_none() {
+                    self.admission.restart(slot);
+                }
                 self.published_changed(clock);
             }
             Command::Unpublish(slot) => {
@@ -1057,7 +1072,7 @@ impl<L: CallLink> Call<L> {
                 let uid = c.uid.clone();
                 return self.close(CallEnd::ConnectFailed(uid));
             }
-            let care = c.care.poll(c.peer.relays_settled(), now);
+            let care = c.care.poll(c.peer.relay_ready(), now);
             self.relay_care(id, care);
         }
         self.send_candidates(now);
@@ -1434,5 +1449,60 @@ mod tests {
         })
         .await;
         assert_eq!(end, Some(CallEnd::NoRelay));
+    }
+
+    #[tokio::test]
+    async fn the_bitrate_rises_when_the_slowest_participant_leaves() {
+        let participant = |name: &str| CallParticipant {
+            unique_id: name.to_owned(),
+            client_id: who(name).client_id,
+            state: "accepted".to_owned(),
+            device_id: who(name).device,
+            ..CallParticipant::default()
+        };
+        let mut all = call("rate");
+        all.participants.push(participant("c"));
+        let turn = Turn::start(Vec::new()).await;
+        let link = Arc::new(Link {
+            servers: Vec::new(),
+            said: Mutex::default(),
+            keys: Mutex::default(),
+        });
+        let config = CallConfig {
+            call: all.clone(),
+            uid: "b".to_owned(),
+            connection: "rate".to_owned(),
+            blocked: HashSet::new(),
+            publish: vec![(Slot::Cam, Codec::Vp8)],
+        };
+        let (events, mut out) = mpsc::unbounded_channel();
+        let (played, _frames) = mpsc::channel(1);
+        let (stats, _) = watch::channel(BTreeMap::new());
+        let mut session = Call::new(link, config, events, played, stats);
+        session.servers = turn.servers("b", false);
+        for (uid, target) in [("a", 300_000), ("c", 3_000_000)] {
+            let now = Instant::now();
+            let id = session.add_connection(uid, false, now).await.unwrap();
+            let c = session.connections.get_mut(&id).unwrap();
+            c.state = LinkState::Connected;
+            c.peer.set_target_bitrate(target);
+        }
+        let mut reported = || {
+            let events = std::iter::from_fn(|| out.try_recv().ok());
+            let targets = events.filter_map(|event| match event {
+                CallEvent::TargetBitrate {
+                    bits_per_second, ..
+                } => Some(bits_per_second),
+                _ => None,
+            });
+            targets.last()
+        };
+        session.report_bitrate();
+        let slow = reported().unwrap();
+        all.participants[0].state = "left".to_owned();
+        all.revision = 2;
+        session.call_changed(all, HashSet::new(), Clock::now());
+        let fast = reported().expect("a new target");
+        assert!(fast > slow * 5, "{slow} {fast}");
     }
 }

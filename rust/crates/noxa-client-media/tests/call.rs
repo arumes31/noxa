@@ -18,6 +18,10 @@ use noxa_client_media::{
 };
 use noxa_netproto::{CallParticipant, CallSession, CallSignal, IceServer};
 
+/// The tests share their people, and one process keeps one replay line per
+/// device.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Default)]
 struct Server {
     clients: Mutex<HashMap<String, CallHandle>>,
@@ -215,6 +219,7 @@ fn speech(name: &str, n: u32) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_people_call_over_relays_and_one_hangs_up() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let server = Arc::new(Server::default());
     let turn = Turn::start(Vec::new()).await;
     // Ann called and Bob accepted; Cem answers later.
@@ -296,4 +301,50 @@ async fn three_people_call_over_relays_and_one_hangs_up() {
     let seen = all[0].seen.lock().unwrap();
     assert_eq!(seen.states["bob"], LinkState::Connected);
     assert_eq!(seen.closed, None);
+}
+
+// One thread: what is handed in between two waits is still queued.
+#[tokio::test]
+async fn a_restarted_camera_does_not_show_what_was_queued() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let server = Arc::new(Server::default());
+    let turn = Turn::start(Vec::new()).await;
+    let two = call_of(&["ann", "bob"], 1);
+    let ann = Client::join(&server, &turn, "ann", two.clone());
+    let bob = Client::join(&server, &turn, "bob", two);
+    let film = |tag: u8, n: u32| {
+        let frame = EncodedFrame {
+            codec: Codec::Vp8,
+            rtp_timestamp: n * 3000,
+            data: vp8(true, tag, 500).into(),
+            keyframe: true,
+            audio_level: None,
+        };
+        ann.handle.send_frame(Slot::Cam, frame)
+    };
+    ann.handle.publish(Slot::Cam, Codec::Vp8);
+    let mut n = 0;
+    until("the camera", 30, || {
+        n += 1;
+        film(1, n);
+        bob.got("ann", Slot::Cam) > 10
+    })
+    .await;
+    for _ in 0..50 {
+        n += 1;
+        assert!(film(2, n));
+    }
+    ann.handle.unpublish(Slot::Cam);
+    ann.handle.publish(Slot::Cam, Codec::Vp8);
+    let shows = |tag: u8| {
+        let seen = bob.seen.lock().unwrap();
+        seen.frames.iter().any(|f| f.data == vp8(true, tag, 500))
+    };
+    until("the new picture", 10, || {
+        n += 1;
+        film(3, n);
+        shows(3)
+    })
+    .await;
+    assert!(!shows(2));
 }

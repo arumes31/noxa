@@ -230,9 +230,9 @@ impl RelayCare {
         self.generation
     }
 
-    /// `settled`: the new allocations exist or failed.
-    pub(crate) fn poll(&mut self, settled: bool, now: Instant) -> Care {
-        if self.allocating && settled {
+    /// `ready`: a new allocation exists. Until then the old one is kept.
+    pub(crate) fn poll(&mut self, ready: bool, now: Instant) -> Care {
+        if self.allocating && ready {
             self.allocating = false;
             self.restart_after = now + ms(1_000);
             return Care::Restart;

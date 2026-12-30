@@ -15,6 +15,7 @@ use noxa_client_media::{
     AudioLevel, Codec, EncodedFrame, LinkState, MediaLink, MediaReason, ReceivedFrame, Slot,
 };
 use noxa_netproto::{IceCandidate, IceServer, MediaLimits, WebRTCOffer};
+use noxa_turn::Manager;
 use noxa_webrtc::{
     Engine, MediaPolicy, MediaWriteError, NetworkConfig, Router, RtpPacket, TrackWriter,
     VideoBounds, Voice,
@@ -343,11 +344,12 @@ async fn all_hear(clients: &[&Client], frames: usize) {
 
 /// What the server can record of a channel.
 #[derive(Default)]
-struct Tap(Mutex<Vec<Vec<u8>>>);
+struct Tap(Mutex<Vec<(u32, Vec<u8>)>>);
 
 impl TrackWriter for Tap {
     fn write_rtp(&self, packet: &RtpPacket) -> Result<(), MediaWriteError> {
-        self.0.lock().unwrap().push(packet.payload.to_vec());
+        let packet = (packet.header.timestamp, packet.payload.clone());
+        self.0.lock().unwrap().push(packet);
         Ok(())
     }
 }
@@ -448,7 +450,7 @@ async fn the_server_sees_only_ciphertext() {
     assert!(
         taken
             .iter()
-            .all(|p| !p.windows(private.len()).any(|w| w == private))
+            .all(|(_, p)| !p.windows(private.len()).any(|w| w == private))
     );
 }
 
@@ -522,4 +524,134 @@ async fn a_member_moved_to_another_channel_gets_new_keys_there() {
     assert_eq!(one.heard(&two, Slot::Mic), 0);
     let speaking: HashSet<String> = HashSet::from(["3".to_owned()]);
     two.handle.set_speakers(speaking);
+}
+
+/// Frames that wait in the queue, marked by their time.
+const QUEUED: u32 = 1_000_000;
+
+fn hand_in(client: &Client, frames: u32) {
+    let who = client.id.as_bytes()[0];
+    for n in QUEUED..QUEUED + frames {
+        let frame = EncodedFrame {
+            codec: Codec::Opus,
+            rtp_timestamp: n * 960,
+            data: speech(who, n).into(),
+            keyframe: true,
+            audio_level: None,
+        };
+        assert!(client.handle.send_frame(Slot::Mic, frame));
+    }
+}
+
+// One thread: the session runs only while the test waits, so everything
+// handed in between two waits is still queued.
+#[tokio::test]
+async fn what_was_said_before_a_move_never_reaches_the_new_channel() {
+    let server = Server::start();
+    let one = Client::join(&server, "1", None);
+    let two = Client::join(&server, "2", None);
+    all_hear(&[&one, &two], 20).await;
+    let tap = Arc::new(Tap::default());
+    let writer: Arc<dyn TrackWriter> = Arc::clone(&tap) as _;
+    server.voice.add_tap(6, "tap", Some(writer), None);
+
+    server.voice.leave_channel("1", CHANNEL);
+    server.voice.join_channel("1", 6);
+    let mut roster = server.roster.lock().unwrap().clone();
+    roster[0].scope = MediaScope::Channel(6);
+    hand_in(&one, 100);
+    one.handle.move_channel(6, roster);
+    until("speech in the new channel", 20, || {
+        tap.0.lock().unwrap().len() > 50
+    })
+    .await;
+    let old = |(at, _): &&(u32, Vec<u8>)| *at >= QUEUED * 960;
+    assert_eq!(tap.0.lock().unwrap().iter().filter(old).count(), 0);
+}
+
+#[tokio::test]
+async fn a_restarted_publication_or_a_join_drops_what_was_queued() {
+    let server = Server::start();
+    let one = Client::join(&server, "1", None);
+    let two = Client::join(&server, "2", None);
+    all_hear(&[&one, &two], 20).await;
+    let queued = || {
+        let seen = two.seen.lock().unwrap();
+        let old = |f: &&ReceivedFrame| f.rtp_timestamp >= QUEUED * 960;
+        seen.frames.iter().filter(old).count()
+    };
+    hand_in(&one, 100);
+    one.handle.unpublish(Slot::Mic);
+    one.handle.publish(Slot::Mic, Codec::Opus);
+    all_hear(&[&one, &two], 50).await;
+    assert_eq!(queued(), 0);
+
+    let mut roster = server.roster.lock().unwrap().clone();
+    let mut joiner = roster[0].clone();
+    joiner.client_id = "9".to_owned();
+    joiner.unique_id = server.user("9");
+    joiner.media_device = "device-9".to_owned();
+    roster.push(joiner);
+    hand_in(&one, 100);
+    one.handle.set_roster(roster);
+    all_hear(&[&one, &two], 50).await;
+    assert_eq!(queued(), 0);
+
+    // Muting ends with silence, not with a cut: these are still for them.
+    hand_in(&one, 10);
+    until("queued speech", 5, || queued() > 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_old_relay_stays_until_a_new_one_works() {
+    let server = Server::start();
+    let turn = Turn::start(vec![server.udp.clone()]).await;
+    let one = Client::join(&server, "1", None);
+    let two = Client::join(&server, "2", Some(turn.servers("old", true)));
+    all_hear(&[&one, &two], 50).await;
+
+    // The new lease names a relay that is not up yet.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = port.local_addr().unwrap().to_string();
+    drop(port);
+    let manager = Manager::new("test", 32, 1 << 22);
+    manager.register("new", "new");
+    manager.authorize("new", true);
+    let lease = manager.issue("new").unwrap();
+    *two.link.ice.lock().unwrap() = vec![IceServer {
+        urls: vec![format!("turn:{addr}?transport=tcp")],
+        username: lease.username,
+        credential: lease.password,
+    }];
+    two.link.generation.store(2, Ordering::Relaxed);
+    // The server renews an authorization while its session is alive.
+    let sessions = [
+        (Arc::clone(&turn.manager), "old"),
+        (Arc::clone(&manager), "new"),
+    ];
+    tokio::spawn(async move {
+        loop {
+            sessions.iter().for_each(|(m, s)| m.authorize(s, true));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    let states = two.seen.lock().unwrap().states.len();
+    two.handle.relay_changed();
+    for _ in 0..4 {
+        all_hear(&[&one, &two], 45).await;
+    }
+    assert_eq!(two.seen.lock().unwrap().states.len(), states);
+    // Any other ICE restart keeps the old relay too.
+    two.handle.resumed();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    all_hear(&[&one, &two], 50).await;
+
+    let _new = Turn::start_at(&addr, manager, vec![server.udp.clone()]).await;
+    // The retries are at most 30 s apart. A restart must not lose the media.
+    for _ in 0..35 {
+        all_hear(&[&one, &two], 45).await;
+    }
+    drop(turn);
+    all_hear(&[&one, &two], 100).await;
+    assert_eq!(two.handle.stats().borrow().local_candidate, "relay");
 }

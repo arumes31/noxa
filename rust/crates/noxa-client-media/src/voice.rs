@@ -17,14 +17,17 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::crypto::Slot;
-use crate::keys::{Clock, Identity, KeyEngine, KeyInbox, KeyStatus, MediaScope, RosterMember};
+use crate::keys::{
+    Clock, Identity, KeyEngine, KeyInbox, KeyStatus, MediaScope, RosterMember, someone_joined,
+};
 use crate::peer::{
     ConnectionState, NetMsg, Peer, PeerConfig, PeerEvent, channel_bindings, far_session,
     ice_identity,
 };
 use crate::recovery::{Care, Ladder, Rebuild, Receiver, RelayCare, SPEAKER_SAMPLE, SpeakerWatch};
 use crate::session::{
-    KeyResult, LinkState, MediaLink, MediaReason, deliver_keys, fetch_lease, video_targets,
+    Admission, Commands, FRAME_QUEUE, Inlet, KeyResult, LinkState, MediaLink, MediaReason,
+    OrderedFrame, deliver_keys, fetch_lease, video_targets,
 };
 use crate::{Codec, EncodedFrame, ReceivedFrame, TransportStats};
 
@@ -33,7 +36,6 @@ const TICK: Duration = Duration::from_secs(1);
 const COLLISION_WAIT: Duration = Duration::from_millis(500);
 const COLLISION_RETRIES: u8 = 2;
 const ANSWER_RETRIES: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
-const FRAME_QUEUE: usize = 256;
 const NET_QUEUE: usize = 1024;
 
 /// The voice signalling of a server connection.
@@ -94,8 +96,7 @@ enum Command {
 /// Controls a running session. Dropping every clone ends it.
 #[derive(Clone)]
 pub struct VoiceHandle {
-    commands: mpsc::UnboundedSender<Command>,
-    frames: mpsc::Sender<(Slot, EncodedFrame)>,
+    inlet: Inlet<Command>,
     stats: watch::Receiver<TransportStats>,
 }
 
@@ -108,7 +109,7 @@ pub struct VoiceOutputs {
 
 impl VoiceHandle {
     fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+        self.inlet.send(command);
     }
 
     /// Starts sending `slot`. Repeating it for a published slot only changes
@@ -122,8 +123,10 @@ impl VoiceHandle {
     }
 
     /// Queues one encoded frame. `false`: dropped, the session is busy or over.
+    /// A queued frame only reaches those who could listen when it was handed
+    /// in: a move, a join or a restarted publication drops it.
     pub fn send_frame(&self, slot: Slot, frame: EncodedFrame) -> bool {
-        self.frames.try_send((slot, frame)).is_ok()
+        self.inlet.send_frame(slot, frame)
     }
 
     /// The member list changed (any channel; entries name their own).
@@ -193,18 +196,13 @@ impl VoiceHandle {
 
 /// Starts the media session of a voice channel. Must run in a tokio runtime.
 pub fn start<L: VoiceLink>(link: Arc<L>, config: VoiceConfig) -> (VoiceHandle, VoiceOutputs) {
-    let (commands, command_rx) = mpsc::unbounded_channel();
-    let (frames, frame_rx) = mpsc::channel(FRAME_QUEUE);
+    let (inlet, commands, frames) = Inlet::new();
     let (event_tx, events) = mpsc::unbounded_channel();
     let (played, frames_out) = mpsc::channel(FRAME_QUEUE);
     let (stats_tx, stats) = watch::channel(TransportStats::default());
     let voice = Voice::new(link, config, event_tx, played, stats_tx);
-    tokio::spawn(voice.run(command_rx, frame_rx));
-    let handle = VoiceHandle {
-        commands,
-        frames,
-        stats,
-    };
+    tokio::spawn(voice.run(commands, frames));
+    let handle = VoiceHandle { inlet, stats };
     let outputs = VoiceOutputs {
         events,
         frames: frames_out,
@@ -247,6 +245,7 @@ struct Voice<L> {
     relay_only: bool,
     roster: Vec<RosterMember>,
     published: [Option<Codec>; 4],
+    admission: Admission,
     speaking: HashSet<String>,
     limits: MediaLimits,
 
@@ -325,6 +324,7 @@ impl<L: VoiceLink> Voice<L> {
             relay_only: config.relay_only,
             roster: config.roster,
             published,
+            admission: Admission::default(),
             speaking: HashSet::new(),
             limits,
             keys: None,
@@ -363,8 +363,8 @@ impl<L: VoiceLink> Voice<L> {
 
     async fn run(
         mut self,
-        mut commands: mpsc::UnboundedReceiver<Command>,
-        mut frames: mpsc::Receiver<(Slot, EncodedFrame)>,
+        mut commands: Commands<Command>,
+        mut frames: mpsc::Receiver<OrderedFrame>,
     ) {
         self.emit(VoiceEvent::State(self.state));
         self.boot(Instant::now());
@@ -377,8 +377,12 @@ impl<L: VoiceLink> Voice<L> {
             }
             let wake = tokio::time::Instant::from_std(self.wake_at(Instant::now()));
             tokio::select! {
+                // Commands first: they decide about the frames.
+                biased;
                 command = commands.recv() => {
-                    self.command(command.unwrap_or(Command::Close), Clock::now());
+                    let (order, command) = command.unwrap_or((u64::MAX, Command::Close));
+                    self.admission.command(order);
+                    self.command(command, Clock::now());
                 }
                 Some((peer, note)) = self.notes.recv() => {
                     if peer == self.peer_id {
@@ -390,8 +394,12 @@ impl<L: VoiceLink> Voice<L> {
                         keys.sent(id, result, Clock::now());
                     }
                 }
+                Some((order, slot, frame)) = frames.recv() => {
+                    if self.admission.admits(order, slot) {
+                        self.send_frame(slot, &frame);
+                    }
+                }
                 Some(message) = self.net.recv() => self.network(message, Instant::now()),
-                Some((slot, frame)) = frames.recv() => self.send_frame(slot, &frame),
                 () = tokio::time::sleep_until(wake) => {}
             }
         }
@@ -510,6 +518,7 @@ impl<L: VoiceLink> Voice<L> {
                 let new = self.published[slot as usize].replace(codec).is_none();
                 self.want_offer |= self.peer.is_some();
                 if new {
+                    self.admission.restart(slot);
                     self.published_changed(clock);
                 }
             }
@@ -519,6 +528,9 @@ impl<L: VoiceLink> Voice<L> {
                 }
             }
             Command::Roster(roster) => {
+                if someone_joined(&self.roster, &roster, &MediaScope::Channel(self.channel)) {
+                    self.admission.new_audience();
+                }
                 self.roster.clone_from(&roster);
                 if let Some(keys) = &mut self.keys {
                     keys.set_roster(roster, clock);
@@ -587,6 +599,7 @@ impl<L: VoiceLink> Voice<L> {
         if channel == self.channel {
             return self.command(Command::Roster(roster), clock);
         }
+        self.admission.new_audience();
         self.channel = channel;
         self.roster.clone_from(&roster);
         self.speaking.clear();
@@ -966,7 +979,7 @@ impl<L: VoiceLink> Voice<L> {
             self.boot(now);
         }
         if let Some(peer) = &self.peer {
-            let care = self.care.poll(peer.relays_settled(), now);
+            let care = self.care.poll(peer.relay_ready(), now);
             self.relay_care(care, now);
         }
         if self.sample_at <= now {

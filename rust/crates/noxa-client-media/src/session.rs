@@ -2,13 +2,14 @@
 //! through, end reasons and the delivery of media keys.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use noxa_client::e2ee::MediaKeyRequest;
 use noxa_netproto::IceServer;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use crate::EncodedFrame;
 use crate::crypto::Slot;
 use crate::keys::{Identity, KeyEngine};
 
@@ -150,4 +151,109 @@ pub(crate) fn video_targets(
     let share = total / i64::try_from(slots.len().max(1)).unwrap_or(1);
     let share = if limit > 0 { share.min(limit) } else { share };
     slots.into_iter().map(|s| (s, share)).collect()
+}
+
+/// How many frames may wait for a session.
+pub(crate) const FRAME_QUEUE: usize = 256;
+
+/// Commands and frames of a session's caller. They travel in two queues; the
+/// order number says which commands a frame was handed in after.
+pub(crate) struct Inlet<C> {
+    order: Arc<Mutex<u64>>,
+    commands: mpsc::UnboundedSender<(u64, C)>,
+    frames: mpsc::Sender<OrderedFrame>,
+}
+
+pub(crate) type OrderedFrame = (u64, Slot, EncodedFrame);
+pub(crate) type Commands<C> = mpsc::UnboundedReceiver<(u64, C)>;
+
+impl<C> Clone for Inlet<C> {
+    fn clone(&self) -> Self {
+        Self {
+            order: Arc::clone(&self.order),
+            commands: self.commands.clone(),
+            frames: self.frames.clone(),
+        }
+    }
+}
+
+impl<C> Inlet<C> {
+    pub(crate) fn new() -> (Self, Commands<C>, mpsc::Receiver<OrderedFrame>) {
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (frames, frame_rx) = mpsc::channel(FRAME_QUEUE);
+        let inlet = Self {
+            order: Arc::default(),
+            commands,
+            frames,
+        };
+        (inlet, command_rx, frame_rx)
+    }
+
+    pub(crate) fn send(&self, command: C) {
+        // Numbering and queueing are one step, also between threads.
+        let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        *order += 1;
+        let _ = self.commands.send((*order, command));
+    }
+
+    pub(crate) fn send_frame(&self, slot: Slot, frame: EncodedFrame) -> bool {
+        let order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        self.frames.try_send((*order, slot, frame)).is_ok()
+    }
+}
+
+/// Decides which queued frames may still go out: none that was meant for
+/// another audience or for an earlier publication of its slot.
+#[derive(Default)]
+pub(crate) struct Admission {
+    applied: u64,
+    since: [u64; 4],
+}
+
+impl Admission {
+    /// The session is about to carry out command `order`.
+    pub(crate) fn command(&mut self, order: u64) {
+        self.applied = order;
+    }
+
+    /// Frames of `slot` from before the current command are stale.
+    pub(crate) fn restart(&mut self, slot: Slot) {
+        self.since[slot as usize] = self.applied;
+    }
+
+    /// The current command lets new people listen: what was recorded before
+    /// is not for them.
+    pub(crate) fn new_audience(&mut self) {
+        self.since = [self.applied; 4];
+    }
+
+    /// A frame ahead of its command is refused too: it belongs to a state the
+    /// session has not reached.
+    pub(crate) fn admits(&self, order: u64, slot: Slot) -> bool {
+        (self.since[slot as usize]..=self.applied).contains(&order)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_go_only_to_the_audience_they_were_handed_in_for() {
+        let mut gate = Admission::default();
+        assert!(gate.admits(0, Slot::Mic));
+        // Handed in after a command that is still waiting.
+        assert!(!gate.admits(1, Slot::Mic));
+        gate.command(1);
+        assert!(gate.admits(0, Slot::Mic) && gate.admits(1, Slot::Mic));
+        gate.command(2);
+        gate.restart(Slot::Cam);
+        assert!(!gate.admits(1, Slot::Cam) && gate.admits(2, Slot::Cam));
+        assert!(gate.admits(1, Slot::Mic));
+        gate.command(3);
+        gate.new_audience();
+        for slot in Slot::ALL {
+            assert!(!gate.admits(2, slot) && gate.admits(3, slot));
+        }
+    }
 }

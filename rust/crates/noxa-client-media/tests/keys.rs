@@ -651,3 +651,42 @@ fn keys_are_never_printed() {
         32
     );
 }
+
+#[test]
+fn a_late_result_of_the_old_channel_does_not_count_in_the_new_one() {
+    let clock = Clock::now();
+    let roster = |others: &[usize], scope: MediaScope| -> Vec<RosterMember> {
+        let all = [1].iter().chain(others);
+        all.map(|&n| RosterMember {
+            scope: scope.clone(),
+            ..member(n, "late")
+        })
+        .collect()
+    };
+    let mut e = KeyEngine::start(
+        identity(1, "late"),
+        CHANNEL,
+        "late",
+        roster(&[2], CHANNEL),
+        clock,
+    )
+    .unwrap();
+    let old = e.poll_send().unwrap();
+    let new = MediaScope::Channel(77);
+    let mut e = e.rescope(new.clone(), roster(&[3], new), clock).unwrap();
+    let send = e.poll_send().unwrap();
+    assert_eq!(send.request.device, "d3");
+    assert_ne!(old.id, send.id);
+    e.sent(old.id, Ok(()), clock);
+    assert_eq!(e.status().delivered, 0);
+    e.sent(send.id, Err("device_unavailable".to_owned()), clock);
+    let status = e.status();
+    assert_eq!(status.failed.len(), 1);
+    // And it is tried again.
+    let later = Clock {
+        mono: clock.mono + Duration::from_secs(30),
+        wall_ms: clock.wall_ms + 30_000,
+    };
+    e.handle_timeout(later);
+    assert_eq!(e.poll_send().unwrap().request.device, "d3");
+}

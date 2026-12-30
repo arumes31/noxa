@@ -26,9 +26,17 @@ pub struct Turn {
 impl Turn {
     pub async fn start(allowed_peers: Vec<String>) -> Self {
         let manager = Manager::new("test", 32, 1 << 22);
+        Self::start_at("127.0.0.1:0", manager, allowed_peers).await
+    }
+
+    pub async fn start_at(
+        listen_addr: &str,
+        manager: Arc<Manager>,
+        allowed_peers: Vec<String>,
+    ) -> Self {
         let cfg = TurnConfig {
             managed: true,
-            listen_addr: "127.0.0.1:0".to_owned(),
+            listen_addr: listen_addr.to_owned(),
             public_ip: "127.0.0.1".to_owned(),
             relay_min_port: 30000,
             relay_max_port: 39999,

@@ -194,6 +194,23 @@ pub fn recipients_of(
     seen.into_values().collect()
 }
 
+/// Whether `scope` has a member that was not in it before.
+pub(crate) fn someone_joined(
+    before: &[RosterMember],
+    after: &[RosterMember],
+    scope: &MediaScope,
+) -> bool {
+    let listens = |m: &&RosterMember| m.scope == *scope && !m.invisible;
+    let same = |a: &RosterMember, b: &RosterMember| {
+        (&a.client_id, &a.unique_id, &a.media_device)
+            == (&b.client_id, &b.unique_id, &b.media_device)
+    };
+    after
+        .iter()
+        .filter(listens)
+        .any(|a| !before.iter().filter(listens).any(|b| same(a, b)))
+}
+
 /// Digest of a set of devices, compared between members as a warning.
 pub fn membership_digest<'a>(devices: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
     let lines: BTreeSet<String> = devices
@@ -634,11 +651,12 @@ impl KeyEngine {
         roster: Vec<RosterMember>,
         clock: Clock,
     ) -> Result<Self, String> {
-        Self::with_crypto(MediaCrypto::new(), own, scope, connection, roster, clock)
+        Self::with_crypto(MediaCrypto::new(), 0, own, scope, connection, roster, clock)
     }
 
     fn with_crypto(
         crypto: MediaCrypto,
+        next_id: u64,
         own: Identity,
         scope: MediaScope,
         connection: &str,
@@ -688,7 +706,7 @@ impl KeyEngine {
             jobs: Vec::new(),
             in_flight: HashMap::new(),
             outbox: VecDeque::new(),
-            next_id: 0,
+            next_id,
             failed: BTreeMap::new(),
             retry: None,
             keyed: HashSet::new(),
@@ -717,7 +735,17 @@ impl KeyEngine {
     ) -> Result<Self, String> {
         let mut crypto = self.crypto;
         crypto.forget_all();
-        Self::with_crypto(crypto, self.own, scope, &self.connection, roster, clock)
+        // Results of deliveries of the old scope still arrive: their numbers
+        // must not come again.
+        Self::with_crypto(
+            crypto,
+            self.next_id,
+            self.own,
+            scope,
+            &self.connection,
+            roster,
+            clock,
+        )
     }
 
     pub fn crypto(&mut self) -> &mut MediaCrypto {
