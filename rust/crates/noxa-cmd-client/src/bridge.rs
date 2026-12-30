@@ -28,8 +28,9 @@ use noxa_client::ratchet::{
 };
 use noxa_client::runtime::{EventSink, set_audio_state, set_screen_share, set_video_quality};
 use noxa_client::security::external_url::external_url;
+use noxa_client::security::srv::canonical_server_destination;
 use noxa_client::settings::{RecentServer, Settings, default_settings};
-use noxa_client::tofu::{KnownServers, TrustStatus, normalize_fingerprint, normalize_server_addr};
+use noxa_client::tofu::{KnownServers, TrustStatus, normalize_fingerprint};
 use noxa_client_updater::{
     CancelToken, ReconnectCoordinator, RestartHooks, UpdateInfo, UpdatePhase, UpdaterEngine,
 };
@@ -6121,7 +6122,7 @@ impl ClientUiBridge {
 
     fn lookup_previous_fingerprint(&self, addr: &str) -> Option<String> {
         let ks = self.known_servers.as_ref()?;
-        let canonical = normalize_server_addr(addr).ok()?;
+        let canonical = canonical_server_destination(addr).ok()?;
         ks.servers().get(&canonical).cloned()
     }
 

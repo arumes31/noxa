@@ -550,6 +550,7 @@ pub struct LoginFormState {
     pub identity_uid_short: String,
     pub client_version: String,
     pub options_expanded: bool,
+    pub motion_paused: bool,
 }
 
 impl fmt::Debug for LoginFormState {
@@ -572,6 +573,7 @@ impl fmt::Debug for LoginFormState {
             .field("identity_uid_short", &self.identity_uid_short)
             .field("client_version", &self.client_version)
             .field("options_expanded", &self.options_expanded)
+            .field("motion_paused", &self.motion_paused)
             .finish()
     }
 }
@@ -1208,6 +1210,14 @@ impl UiState {
 
     /// Returns `true` when any continuous visual animation needs frame repaints.
     pub fn has_active_animations(&self) -> bool {
+        let login_aurora = matches!(
+            ThemeId::from_setting(&self.settings_draft.settings.theme),
+            ThemeId::Midnight | ThemeId::ArcticDark | ThemeId::ConsoleDark
+        );
+        if login_aurora && (self.show_login || self.servers.is_empty()) && !self.login.motion_paused
+        {
+            return true;
+        }
         if !self.toasts.is_empty() {
             return true;
         }

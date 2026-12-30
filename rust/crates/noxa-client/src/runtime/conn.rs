@@ -59,6 +59,7 @@ use crate::e2ee::{
 use crate::identity::Identity;
 use crate::ratchet::ratchet_binding_for;
 use crate::security::download::DownloadHistory;
+use crate::security::srv::{SrvLookupFn, default_srv_lookup, resolve_server_addresses};
 use crate::tofu::{KnownServers, TofuError, normalize_server_addr};
 
 use super::media_control::{
@@ -778,6 +779,7 @@ pub struct ConnConfig {
     pub allow_plaintext: bool,
     pub quic_dialer: Option<Arc<dyn QuicDialer>>,
     pub quic_disabled: Option<QuicDisabledFn>,
+    pub srv_lookup: Option<SrvLookupFn>,
     pub quic_head_start: Duration,
     pub dial_timeout: Duration,
     pub heartbeat_interval: Duration,
@@ -799,6 +801,7 @@ impl Default for ConnConfig {
             allow_plaintext: false,
             quic_dialer: None,
             quic_disabled: None,
+            srv_lookup: None,
             quic_head_start: DEFAULT_QUIC_HEAD_START,
             dial_timeout: DEFAULT_DIAL_TIMEOUT,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
@@ -975,6 +978,7 @@ pub struct ConnManager {
     allow_plaintext: bool,
     quic_dialer: Option<Arc<dyn QuicDialer>>,
     quic_disabled: Option<QuicDisabledFn>,
+    srv_lookup: Option<SrvLookupFn>,
     quic_head_start: Duration,
     dial_timeout: Duration,
     heartbeat_interval: Duration,
@@ -1048,6 +1052,7 @@ impl ConnManager {
             allow_plaintext: config.allow_plaintext,
             quic_dialer: config.quic_dialer,
             quic_disabled: config.quic_disabled,
+            srv_lookup: config.srv_lookup,
             quic_head_start: config.quic_head_start,
             dial_timeout: config.dial_timeout,
             heartbeat_interval: config.heartbeat_interval,
@@ -1941,9 +1946,76 @@ impl ConnManager {
             }
         };
 
-        let trust_addr = creds.trust_addr.as_deref().unwrap_or(&creds.addr);
-        self.connect_with(&creds.addr, trust_addr, auth_msg, Some(signer))
-            .await
+        if let Some(explicit_trust) = creds.trust_addr.as_deref() {
+            return self
+                .connect_with(&creds.addr, explicit_trust, auth_msg, Some(signer))
+                .await;
+        }
+
+        const DEFAULT_SRV_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+        const DEFAULT_SRV_CONNECT_BUDGET: Duration = Duration::from_secs(15);
+        const MAX_SRV_DIAL_TARGETS: usize = 16;
+
+        let raw_addr = creds.addr.clone();
+        let raw_addr_err = creds.addr.trim().to_owned();
+        let lookup = self.srv_lookup.clone().unwrap_or_else(default_srv_lookup);
+        let (dial_addrs, trust_addr) = tokio::time::timeout(
+            DEFAULT_SRV_LOOKUP_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                resolve_server_addresses(&raw_addr, |service, proto, host| {
+                    lookup(service, proto, host)
+                })
+            }),
+        )
+        .await
+        .map_err(|_| {
+            ConnError::Timeout(format!(
+                "resolve _noxa._tcp.{raw_addr_err}: DNS SRV lookup timed out"
+            ))
+        })?
+        .map_err(|e| ConnError::Transport(format!("resolve server address task failed: {e}")))?
+        .map_err(ConnError::Transport)?;
+
+        let deadline = tokio::time::Instant::now() + DEFAULT_SRV_CONNECT_BUDGET;
+        let mut last_err = None;
+        for dial_addr in dial_addrs.into_iter().take(MAX_SRV_DIAL_TARGETS) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(last_err.unwrap_or_else(|| {
+                    ConnError::Timeout("server connection budget expired".to_owned())
+                }));
+            }
+            let attempt = tokio::time::timeout_at(
+                deadline,
+                self.connect_with(
+                    &dial_addr,
+                    &trust_addr,
+                    auth_msg.clone(),
+                    Some(signer.clone()),
+                ),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => {
+                    if self.handover_committed()
+                        || matches!(
+                            err,
+                            ConnError::Tofu(_) | ConnError::AuthRejected(_) | ConnError::Server(_)
+                        )
+                    {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                }
+                Err(_) => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        ConnError::Timeout("server connection budget expired".to_owned())
+                    }));
+                }
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| ConnError::Transport("no server addresses resolved".to_owned())))
     }
 
     /// Dials and runs the complete control authentication handshake:
@@ -1979,6 +2051,26 @@ impl ConnManager {
             (hb, !self.heartbeat_interval.is_zero())
         };
 
+        struct HandoverRestoreGuard<'a> {
+            state: &'a Mutex<ConnState>,
+            cb: Option<HandoverBeginFn>,
+        }
+        impl Drop for HandoverRestoreGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(cb) = self.cb.take() {
+                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if st.handover_begin.is_none() && !st.handover_committed {
+                        st.handover_begin = Some(cb);
+                    }
+                }
+            }
+        }
+
+        let mut handover_guard = HandoverRestoreGuard {
+            state: &self.state,
+            cb: handover_begin,
+        };
+
         auth_msg.authorization_models = vec![AUTHORIZATION_MODEL_ROLES_V1.to_owned()];
         auth_msg.client_version = noxa_version::short();
         auth_msg.client_features = vec![
@@ -1994,7 +2086,7 @@ impl ConnManager {
                 .client_features
                 .push(CLIENT_FEATURE_FAST_HEARTBEAT.to_owned());
         }
-        if handover_begin.is_some() {
+        if handover_guard.cb.is_some() {
             auth_msg.handover = true;
             auth_msg
                 .client_features
@@ -2045,10 +2137,21 @@ impl ConnManager {
             let frame = read_of_type(
                 &mut dialed.stream,
                 timeout,
-                &[MSG_AUTH_RESPONSE, MSG_AUTH_CHALLENGE, MSG_POW_CHALLENGE],
+                &[
+                    MSG_AUTH_RESPONSE,
+                    MSG_AUTH_CHALLENGE,
+                    MSG_POW_CHALLENGE,
+                    MSG_ERROR,
+                ],
             )
             .await?;
             let mt = MessageType(frame.msg_type);
+
+            if mt == MSG_ERROR {
+                let err =
+                    decode::<ProtoError>(Some(&frame)).unwrap_or_else(|_| ProtoError::default());
+                return Err(ConnError::Server(err));
+            }
 
             if mt == MSG_POW_CHALLENGE {
                 if pow_answered {
@@ -2144,8 +2247,8 @@ impl ConnManager {
             }
             if parsed.ok
                 && parsed.standby
-                && let Some(begin) = &handover_begin
                 && !committed
+                && let Some(begin) = handover_guard.cb.take()
             {
                 if !begin() {
                     return Err(ConnError::AuthRejected(
@@ -2167,7 +2270,7 @@ impl ConnManager {
                     REASON_HANDOVER_UNAVAILABLE.to_owned(),
                 ));
             }
-            if parsed.ok && handover_begin.is_some() && !committed {
+            if parsed.ok && handover_guard.cb.take().is_some() && !committed {
                 let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 st.handover_committed = true;
             }
@@ -2263,7 +2366,11 @@ impl ConnManager {
             auth_msg.anonymous
         };
         let keyless = resp.unique_id.starts_with("guest:");
-        let addr_owned = addr.to_owned();
+        let addr_owned = if trust_addr.is_empty() {
+            addr.to_owned()
+        } else {
+            trust_addr.to_owned()
+        };
         let display_name = auth_msg.nickname;
         let hide_lobby_presence = auth_msg.hide_lobby_presence;
 

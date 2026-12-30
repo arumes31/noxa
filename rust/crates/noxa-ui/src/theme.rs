@@ -277,6 +277,7 @@ impl ColorTokens {
         if let Some(accent) = parse_hex_color(custom_hex) {
             self.accent = accent;
             self.border_accent = accent;
+            self.login_accent = accent;
             self.accent_dim = blend(self.bg_panel, accent, 0.22);
             let luma = 0.2126 * f32::from(accent.r())
                 + 0.7152 * f32::from(accent.g())
@@ -417,9 +418,36 @@ impl TypographyTokens {
         }
     }
 
-    /// Body `FontId` at the given pixel size.
+    /// Body `FontId` at the given pixel size (Regular 400).
     pub fn body_font(&self, size: f32) -> FontId {
         FontId::new(size, self.body_family())
+    }
+
+    /// Medium (500) `FontId` at the given pixel size.
+    pub fn medium_font(&self, size: f32) -> FontId {
+        if self.use_mono_body {
+            FontId::new(size, FontFamily::Name(Arc::from("mono-medium")))
+        } else {
+            FontId::new(size, FontFamily::Name(Arc::from("medium")))
+        }
+    }
+
+    /// SemiBold (600) `FontId` at the given pixel size.
+    pub fn semibold_font(&self, size: f32) -> FontId {
+        if self.use_mono_body {
+            FontId::new(size, FontFamily::Name(Arc::from("mono-semibold")))
+        } else {
+            FontId::new(size, FontFamily::Name(Arc::from("semibold")))
+        }
+    }
+
+    /// Bold (700) `FontId` at the given pixel size.
+    pub fn bold_font(&self, size: f32) -> FontId {
+        if self.use_mono_body {
+            FontId::new(size, FontFamily::Name(Arc::from("mono-bold")))
+        } else {
+            FontId::new(size, FontFamily::Name(Arc::from("bold")))
+        }
     }
 
     /// Monospace `FontId` at the given pixel size.
@@ -607,7 +635,7 @@ impl Theme {
                 .insert(TextStyle::Button, typo.body_font(typo.body));
             style
                 .text_styles
-                .insert(TextStyle::Heading, typo.body_font(typo.lg));
+                .insert(TextStyle::Heading, typo.semibold_font(typo.lg));
             style
                 .text_styles
                 .insert(TextStyle::Monospace, typo.mono_font(typo.sm));
@@ -615,20 +643,74 @@ impl Theme {
     }
 }
 
+fn font_data_with_weight(bytes: &'static [u8], weight: f32) -> Arc<FontData> {
+    let mut data = FontData::from_static(bytes);
+    data.tweak.coords = VariationCoords::new([(b"wght", weight)]);
+    Arc::new(data)
+}
+
 /// Build `egui::FontDefinitions` using the bundled local `Outfit` and `JetBrains Mono` fonts.
+///
+/// Explicitly pins the variable-font `wght` axis (Regular 400, Medium 500,
+/// SemiBold 600, Bold 700) so text renders crisply instead of falling back to
+/// the minimum hairline `100` weight axis value.
 pub fn build_font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::empty();
+
+    // Regular (400) — default Proportional & Monospace families
     defs.font_data.insert(
         "outfit-latin".to_owned(),
-        Arc::new(FontData::from_static(FONT_OUTFIT_LATIN)),
+        font_data_with_weight(FONT_OUTFIT_LATIN, 400.0),
     );
     defs.font_data.insert(
         "outfit-latin-ext".to_owned(),
-        Arc::new(FontData::from_static(FONT_OUTFIT_LATIN_EXT)),
+        font_data_with_weight(FONT_OUTFIT_LATIN_EXT, 400.0),
     );
     defs.font_data.insert(
         "jetbrains-mono".to_owned(),
-        Arc::new(FontData::from_static(FONT_JETBRAINS_MONO)),
+        font_data_with_weight(FONT_JETBRAINS_MONO, 400.0),
+    );
+
+    // Medium (500)
+    defs.font_data.insert(
+        "outfit-latin-500".to_owned(),
+        font_data_with_weight(FONT_OUTFIT_LATIN, 500.0),
+    );
+    defs.font_data.insert(
+        "outfit-latin-ext-500".to_owned(),
+        font_data_with_weight(FONT_OUTFIT_LATIN_EXT, 500.0),
+    );
+    defs.font_data.insert(
+        "jetbrains-mono-500".to_owned(),
+        font_data_with_weight(FONT_JETBRAINS_MONO, 500.0),
+    );
+
+    // SemiBold (600)
+    defs.font_data.insert(
+        "outfit-latin-600".to_owned(),
+        font_data_with_weight(FONT_OUTFIT_LATIN, 600.0),
+    );
+    defs.font_data.insert(
+        "outfit-latin-ext-600".to_owned(),
+        font_data_with_weight(FONT_OUTFIT_LATIN_EXT, 600.0),
+    );
+    defs.font_data.insert(
+        "jetbrains-mono-600".to_owned(),
+        font_data_with_weight(FONT_JETBRAINS_MONO, 600.0),
+    );
+
+    // Bold (700)
+    defs.font_data.insert(
+        "outfit-latin-700".to_owned(),
+        font_data_with_weight(FONT_OUTFIT_LATIN, 700.0),
+    );
+    defs.font_data.insert(
+        "outfit-latin-ext-700".to_owned(),
+        font_data_with_weight(FONT_OUTFIT_LATIN_EXT, 700.0),
+    );
+    defs.font_data.insert(
+        "jetbrains-mono-700".to_owned(),
+        font_data_with_weight(FONT_JETBRAINS_MONO, 700.0),
     );
 
     defs.families.insert(
@@ -645,6 +727,54 @@ pub fn build_font_definitions() -> FontDefinitions {
             "jetbrains-mono".to_owned(),
             "outfit-latin".to_owned(),
             "outfit-latin-ext".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Name(Arc::from("medium")),
+        vec![
+            "outfit-latin-500".to_owned(),
+            "outfit-latin-ext-500".to_owned(),
+            "jetbrains-mono-500".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Name(Arc::from("semibold")),
+        vec![
+            "outfit-latin-600".to_owned(),
+            "outfit-latin-ext-600".to_owned(),
+            "jetbrains-mono-600".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Name(Arc::from("bold")),
+        vec![
+            "outfit-latin-700".to_owned(),
+            "outfit-latin-ext-700".to_owned(),
+            "jetbrains-mono-700".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Name(Arc::from("mono-medium")),
+        vec![
+            "jetbrains-mono-500".to_owned(),
+            "outfit-latin-500".to_owned(),
+            "outfit-latin-ext-500".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Name(Arc::from("mono-semibold")),
+        vec![
+            "jetbrains-mono-600".to_owned(),
+            "outfit-latin-600".to_owned(),
+            "outfit-latin-ext-600".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Name(Arc::from("mono-bold")),
+        vec![
+            "jetbrains-mono-700".to_owned(),
+            "outfit-latin-700".to_owned(),
+            "outfit-latin-ext-700".to_owned(),
         ],
     );
     defs

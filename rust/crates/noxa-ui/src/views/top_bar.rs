@@ -27,13 +27,137 @@ pub fn render(
 ) {
     let c = &theme.colors;
     let bar_rect = ui.max_rect();
+    let standalone_login = state.servers.is_empty();
+    let bar_fill = if standalone_login {
+        c.login_bg
+    } else {
+        c.bg_raised
+    };
     ui.painter()
-        .rect_filled(bar_rect, CornerRadius::ZERO, c.bg_raised);
+        .rect_filled(bar_rect, CornerRadius::ZERO, bar_fill);
     ui.painter().hline(
         bar_rect.left()..=bar_rect.right(),
         bar_rect.bottom() - 0.5,
-        c.border_stroke(),
+        if standalone_login {
+            Stroke::new(1.0, c.login_border.gamma_multiply(0.45))
+        } else {
+            c.border_stroke()
+        },
     );
+
+    if standalone_login {
+        named_region(ui, "top-bar", Role::Toolbar, "Top bar", |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.add_space(12.0);
+                let brand_resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("noXa")
+                            .font(theme.typography.semibold_font(theme.typography.body))
+                            .color(c.text),
+                    )
+                    .sense(Sense::click_and_drag()),
+                );
+                if brand_resp.double_clicked() {
+                    state.window_maximized = !state.window_maximized;
+                    actions.push(UiAction::WindowToggleMaximize);
+                } else if brand_resp.drag_started() {
+                    actions.push(UiAction::WindowStartDrag);
+                }
+
+                ui.add_space(8.0);
+                if button(ui, theme, "Settings", ButtonVariant::Ghost).clicked() {
+                    actions.push(UiAction::OpenSettings(SettingsTab::AccountIdentity));
+                }
+                if button(ui, theme, "About", ButtonVariant::Ghost).clicked() {
+                    actions.push(UiAction::OpenAbout);
+                }
+
+                // Reserve deterministic right-side budget so window controls +
+                // optional updater/alpha indicators are never clipped.
+                let mut right_w = 148.0; // 3x42px window controls + spacing
+                if state.updater.visible {
+                    right_w += 148.0;
+                }
+                if state.alpha_badge.is_some() {
+                    right_w += 68.0;
+                }
+                let drag_w = (ui.available_width() - right_w).max(0.0);
+                if drag_w > 0.0 {
+                    let (_, drag_resp) = ui.allocate_exact_size(
+                        vec2(drag_w, bar_rect.height()),
+                        Sense::click_and_drag(),
+                    );
+                    if drag_resp.double_clicked() {
+                        state.window_maximized = !state.window_maximized;
+                        actions.push(UiAction::WindowToggleMaximize);
+                    } else if drag_resp.drag_started() {
+                        actions.push(UiAction::WindowStartDrag);
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if window_control_button(ui, theme, Icon::WindowClose, "Close window", true)
+                        .clicked()
+                    {
+                        actions.push(UiAction::WindowClose);
+                    }
+                    let (max_icon, max_tip) = if state.window_maximized {
+                        (Icon::WindowRestore, "Restore window")
+                    } else {
+                        (Icon::WindowMaximize, "Maximize window")
+                    };
+                    if window_control_button(ui, theme, max_icon, max_tip, false).clicked() {
+                        state.window_maximized = !state.window_maximized;
+                        actions.push(UiAction::WindowToggleMaximize);
+                    }
+                    if window_control_button(
+                        ui,
+                        theme,
+                        Icon::WindowMinimize,
+                        "Minimize window",
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::WindowMinimize);
+                    }
+
+                    if state.updater.visible {
+                        ui.add_space(6.0);
+                        let upd_label = match state.updater.phase {
+                            UpdaterPhase::Available => {
+                                format!(
+                                    "Update {}",
+                                    sanitize_display_text(&state.updater.target_version)
+                                )
+                            }
+                            UpdaterPhase::Downloading => {
+                                format!(
+                                    "Updating {}%",
+                                    safe_clamp_f32(state.updater.progress_pct, 0.0, 100.0).round()
+                                        as u32
+                                )
+                            }
+                            UpdaterPhase::ReadyToRestart => "Restart to update".to_owned(),
+                            UpdaterPhase::Checking => "Checking updates...".to_owned(),
+                            UpdaterPhase::Verifying => "Verifying update...".to_owned(),
+                            UpdaterPhase::Error => "Update failed".to_owned(),
+                            UpdaterPhase::Idle => "Updates".to_owned(),
+                        };
+                        if button(ui, theme, &upd_label, ButtonVariant::Secondary).clicked() {
+                            actions.push(UiAction::OpenUpdaterModal);
+                        }
+                    }
+
+                    if let Some(badge) = &state.alpha_badge {
+                        ui.add_space(6.0);
+                        badge_pill(ui, theme, &sanitize_display_text(badge), BadgeTone::Warn);
+                    }
+                });
+            });
+        });
+        return;
+    }
 
     let auth_gate = state.is_auth_gate_active();
 
