@@ -58,7 +58,7 @@ impl Decode for VoiceDecoder {
     }
 }
 
-type NewDecoder = Box<dyn Fn() -> Result<Box<dyn Decode>, String> + Send>;
+pub(crate) type NewDecoder = Box<dyn Fn() -> Result<Box<dyn Decode>, String> + Send>;
 
 struct Source {
     info: SourceInfo,
@@ -136,7 +136,7 @@ impl Mixer {
         )
     }
 
-    fn with_decoder(new_decoder: NewDecoder, settings: PlaybackSettings) -> Self {
+    pub(crate) fn with_decoder(new_decoder: NewDecoder, settings: PlaybackSettings) -> Self {
         Self {
             new_decoder,
             sources: HashMap::new(),

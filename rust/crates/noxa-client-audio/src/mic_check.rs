@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use noxa_client_win32::wasapi::{AudioError, CaptureStream, RenderStream};
 
 use crate::processing::MicProcessor;
-use crate::{BLOCK, CaptureSettings, SAMPLE_RATE};
+use crate::{BLOCK, CaptureSettings, SAMPLE_RATE, current_device_id};
 
 const RECORDING: Duration = Duration::from_secs(5);
 const CALIBRATION: Duration = Duration::from_secs(10);
@@ -218,7 +218,7 @@ impl MicCheck {
             return Ok(false);
         }
         self.clear_recording();
-        self.output_device = output_device.to_owned();
+        self.output_device = current_device_id(output_device).0.to_owned();
         self.testing = mode == MicCheckMode::Test;
         let on_event = Arc::clone(&self.on_event);
         let loopback = Arc::clone(&self.loopback);
@@ -279,7 +279,7 @@ impl MicCheck {
             return Ok(());
         }
         let on_event = Arc::clone(&self.on_event);
-        let device = output_device.to_owned();
+        let device = current_device_id(output_device).0.to_owned();
         self.playback = Some(Worker::start(move |stop| {
             let mut samples = recording.into_iter();
             // Half a second of silence lets the device play the end.

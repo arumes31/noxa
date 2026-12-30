@@ -5,12 +5,25 @@ use std::time::Duration;
 
 use noxa_client::Settings;
 
-use crate::ActivationMode;
+use crate::{ActivationMode, COMMUNICATIONS_DEVICE, DEFAULT_DEVICE};
 
 /// Stereo at or above this bitrate is a music channel, as on the server.
 const MUSIC_MIN_BITRATE: i64 = 96_000;
 /// The server's bitrate for channels without their own.
 const DEFAULT_BITRATE: i64 = 32_000;
+
+/// Returns the device ID to use for a saved one, and whether it had to be
+/// replaced: the browser client saved its own hashed IDs, which name no Windows
+/// device, so those become the default device. Windows endpoint IDs look like
+/// `{0.0.1.00000000}.{guid}`; one that is unplugged stays what it is.
+pub fn current_device_id(saved: &str) -> (&str, bool) {
+    let endpoint = saved.starts_with('{') && saved.contains("}.{") && saved.ends_with('}');
+    if endpoint || ["", DEFAULT_DEVICE, COMMUNICATIONS_DEVICE].contains(&saved) {
+        (saved, false)
+    } else {
+        ("", true)
+    }
+}
 
 /// The joined channel's Opus settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +62,9 @@ impl Default for ChannelAudio {
 pub struct CaptureSettings {
     /// Endpoint ID, or empty / "default" / "communications".
     pub device_id: String,
+    /// The saved ID was from the old browser client, so the default device is
+    /// used. Tell the user once and save the new choice.
+    pub device_replaced: bool,
     pub mode: ActivationMode,
     /// The 0..100 setting.
     pub vad_threshold: f64,
@@ -66,6 +82,7 @@ impl Default for CaptureSettings {
     fn default() -> Self {
         Self {
             device_id: String::new(),
+            device_replaced: false,
             mode: ActivationMode::PushToTalk,
             vad_threshold: 50.0,
             ptt_release_delay: Duration::ZERO,
@@ -80,9 +97,11 @@ impl Default for CaptureSettings {
 
 impl CaptureSettings {
     pub fn from_settings(settings: &Settings, channel: ChannelAudio) -> Self {
+        let (device_id, device_replaced) = current_device_id(&settings.capture_device_id);
         let delay = u64::try_from(settings.ptt_release_delay_ms).unwrap_or(0);
         Self {
-            device_id: settings.capture_device_id.clone(),
+            device_id: device_id.to_owned(),
+            device_replaced,
             mode: ActivationMode::parse(&settings.activation_mode),
             vad_threshold: settings.vad_threshold,
             ptt_release_delay: Duration::from_millis(delay),
@@ -103,6 +122,9 @@ impl CaptureSettings {
 pub struct PlaybackSettings {
     /// Endpoint ID, or empty / "default" / "communications".
     pub device_id: String,
+    /// The saved ID was from the old browser client, so the default device is
+    /// used. Tell the user once and save the new choice.
+    pub device_replaced: bool,
     /// Output volume, 0.0 to 2.0.
     pub volume: f32,
     pub limiter: bool,
@@ -119,6 +141,7 @@ impl Default for PlaybackSettings {
     fn default() -> Self {
         Self {
             device_id: String::new(),
+            device_replaced: false,
             volume: 1.0,
             limiter: true,
             normalize: false,
@@ -137,9 +160,11 @@ impl PlaybackSettings {
         let volumes = |map: &std::collections::BTreeMap<String, i32>| {
             map.iter().map(|(id, v)| (id.clone(), *v as f32)).collect()
         };
+        let (device_id, device_replaced) = current_device_id(&settings.playback_device_id);
         let users = |list: &[String]| list.iter().cloned().collect();
         Self {
-            device_id: settings.playback_device_id.clone(),
+            device_id: device_id.to_owned(),
+            device_replaced,
             volume: settings.volume as f32 / 100.0,
             limiter: settings.voice_limiter,
             normalize: settings.gain_normalize,
@@ -182,5 +207,20 @@ mod tests {
         assert!(!ChannelAudio::new(95_999, true, false, true).music);
         assert!(!ChannelAudio::new(128_000, true, false, false).music);
         assert_eq!(ChannelAudio::new(0, true, false, true).bitrate, 32_000);
+    }
+
+    #[test]
+    fn only_ids_of_the_old_client_are_replaced() {
+        let browser = "0f".repeat(32);
+        assert_eq!(current_device_id(&browser), ("", true));
+        for kept in [
+            "",
+            "default",
+            "communications",
+            "{0.0.0.00000000}.{6c26ba7d-f0b2-4225-b422-8168c5261e45}",
+            "{3.0.1.00000002}.{A3ED9185-1E02-411C-B11B-05D92F25CEF4}",
+        ] {
+            assert_eq!(current_device_id(kept), (kept, false));
+        }
     }
 }

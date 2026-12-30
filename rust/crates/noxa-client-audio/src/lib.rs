@@ -6,6 +6,7 @@
 //! bytes with RTP sequence numbers and 48 kHz timestamps. [`MicCheck`] is the
 //! separate microphone test of the settings page.
 
+mod devices;
 mod dsp;
 mod engine;
 mod gate;
@@ -29,7 +30,7 @@ pub use noxa_client_win32::OpusLibrary;
 pub use noxa_client_win32::wasapi::{
     AudioDevice, AudioError, AudioFlow, COMMUNICATIONS_DEVICE, DEFAULT_DEVICE, list_audio_devices,
 };
-pub use settings::{CaptureSettings, ChannelAudio, PlaybackSettings};
+pub use settings::{CaptureSettings, ChannelAudio, PlaybackSettings, current_device_id};
 pub use spatial::{Listener, Position};
 
 pub(crate) use noxa_client_win32::wasapi::SAMPLE_RATE;
