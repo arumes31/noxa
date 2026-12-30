@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use noxa_client_win32::wasapi::{AudioError, CaptureStream, RenderStream};
+use noxa_client_win32::wasapi::AudioError;
 
+use crate::devices::{Capture, Devices, Render, Wasapi};
 use crate::processing::MicProcessor;
 use crate::{BLOCK, CaptureSettings, SAMPLE_RATE, current_device_id};
 
@@ -214,6 +215,16 @@ impl MicCheck {
         settings: CaptureSettings,
         output_device: &str,
     ) -> Result<bool, String> {
+        self.start_on(Wasapi, mode, settings, output_device)
+    }
+
+    fn start_on<D: Devices>(
+        &mut self,
+        devices: D,
+        mode: MicCheckMode,
+        settings: CaptureSettings,
+        output_device: &str,
+    ) -> Result<bool, String> {
         if self.running() {
             return Ok(false);
         }
@@ -224,7 +235,11 @@ impl MicCheck {
         let loopback = Arc::clone(&self.loopback);
         let recording = Arc::clone(&self.recording);
         self.capture = Some(Worker::start(move |stop| {
-            let result = check(mode, &settings, stop, &on_event, &loopback, &recording);
+            let result = check(
+                &devices, mode, &settings, stop, &on_event, &loopback, &recording,
+            );
+            // Also ends hearing yourself, which has nothing left to play.
+            stop.store(true, Ordering::Relaxed);
             if let Err(error) = result {
                 on_event(MicCheckEvent::MicrophoneFailed(error));
             }
@@ -235,22 +250,30 @@ impl MicCheck {
 
     /// Turns hearing yourself on or off during a [`MicCheckMode::Test`].
     pub fn set_loopback(&mut self, enabled: bool) -> Result<(), String> {
+        self.set_loopback_on(Wasapi, enabled)
+    }
+
+    fn set_loopback_on<D: Devices>(&mut self, devices: D, enabled: bool) -> Result<(), String> {
         self.playback = None;
-        if !enabled || !self.testing || !self.running() {
+        let Some(capture) = self.capture.as_ref().filter(|c| c.running()) else {
+            return Ok(());
+        };
+        if !enabled || !self.testing {
             return Ok(());
         }
+        let ended = Arc::clone(&capture.stop);
         let loopback = Arc::clone(&self.loopback);
         *loopback.lock().unwrap_or_else(PoisonError::into_inner) =
             VecDeque::from(vec![0.0; LOOPBACK_DELAY]);
         let on_event = Arc::clone(&self.on_event);
         let device = self.output_device.clone();
         self.playback = Some(Worker::start(move |stop| {
-            let result = play(&device, stop, |out| {
+            let result = play(&devices, &device, stop, |out| {
                 let mut queue = loopback.lock().unwrap_or_else(PoisonError::into_inner);
                 for frame in out.as_chunks_mut::<2>().0 {
                     frame.fill(queue.pop_front().unwrap_or(0.0));
                 }
-                true
+                !ended.load(Ordering::Relaxed)
             });
             if let Err(error) = result {
                 on_event(MicCheckEvent::OutputFailed(error));
@@ -284,7 +307,7 @@ impl MicCheck {
             let mut samples = recording.into_iter();
             // Half a second of silence lets the device play the end.
             let mut tail = SAMPLE_RATE as usize / 2;
-            let result = play(&device, stop, |out| {
+            let result = play(&Wasapi, &device, stop, |out| {
                 for frame in out.as_chunks_mut::<2>().0 {
                     let sample = samples.next();
                     if sample.is_none() {
@@ -322,12 +345,13 @@ impl MicCheck {
 }
 
 /// Plays what `fill` writes until it returns `false`.
-fn play(
+fn play<D: Devices>(
+    devices: &D,
     device: &str,
     stop: &AtomicBool,
     mut fill: impl FnMut(&mut [f32]) -> bool,
 ) -> Result<(), AudioError> {
-    let mut stream = RenderStream::open(device)?;
+    let mut stream = devices.render(device)?;
     let mut more = true;
     while more && !stop.load(Ordering::Relaxed) {
         stream.write(WAIT_MS, |out| more = fill(out))?;
@@ -336,7 +360,8 @@ fn play(
 }
 
 /// Runs one check to its end.
-fn check(
+fn check<D: Devices>(
+    devices: &D,
     mode: MicCheckMode,
     settings: &CaptureSettings,
     stop: &AtomicBool,
@@ -345,7 +370,7 @@ fn check(
     recording: &Mutex<Vec<f32>>,
 ) -> Result<(), AudioError> {
     let channels = settings.channels();
-    let mut stream = CaptureStream::open(&settings.device_id, channels as u16)?;
+    let mut stream = devices.capture(&settings.device_id, channels as u16)?;
     on_event(MicCheckEvent::Started {
         device: stream.device().name.clone(),
     });
@@ -477,6 +502,7 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices::fake::{FakeDevices, world};
 
     #[test]
     fn levels_are_rated_like_the_original() {
@@ -532,6 +558,31 @@ mod tests {
             .chain([5, 4, 3, 2, 1, 0].map(|s| (true, s)))
             .collect();
         assert_eq!(countdown, expected);
+    }
+
+    #[test]
+    fn losing_the_microphone_ends_hearing_yourself() {
+        let devices = FakeDevices(Arc::new(Mutex::new(world(&["m"], &["s"]))));
+        let (send, events) = std::sync::mpsc::channel();
+        let mut check = MicCheck::new(move |event| {
+            let _ = send.send(event);
+        });
+        let settings = CaptureSettings::default();
+        check
+            .start_on(devices.clone(), MicCheckMode::Test, settings, "")
+            .unwrap();
+        check.set_loopback_on(devices.clone(), true).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while devices.0.lock().unwrap().playing != "s" {
+            assert!(Instant::now() < end, "loopback never played");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        devices.0.lock().unwrap().microphones.clear();
+        while events.recv_timeout(Duration::from_secs(10)).unwrap() != MicCheckEvent::Stopped {}
+        while check.playback.as_ref().is_some_and(Worker::running) {
+            assert!(Instant::now() < end, "loopback still playing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
