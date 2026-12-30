@@ -2137,10 +2137,21 @@ impl ConnManager {
             let frame = read_of_type(
                 &mut dialed.stream,
                 timeout,
-                &[MSG_AUTH_RESPONSE, MSG_AUTH_CHALLENGE, MSG_POW_CHALLENGE],
+                &[
+                    MSG_AUTH_RESPONSE,
+                    MSG_AUTH_CHALLENGE,
+                    MSG_POW_CHALLENGE,
+                    MSG_ERROR,
+                ],
             )
             .await?;
             let mt = MessageType(frame.msg_type);
+
+            if mt == MSG_ERROR {
+                let err =
+                    decode::<ProtoError>(Some(&frame)).unwrap_or_else(|_| ProtoError::default());
+                return Err(ConnError::Server(err));
+            }
 
             if mt == MSG_POW_CHALLENGE {
                 if pow_answered {

@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::tofu::{join_host_port, normalize_server_addr, split_host_port};
 
@@ -19,8 +19,12 @@ const DNS_TYPE_SRV: u16 = 33;
 /// DNS query class IN.
 const DNS_CLASS_IN: u16 = 1;
 
-/// Per-nameserver timeout for the portable RFC 1035 fallback resolver.
+/// Per-nameserver UDP/TCP timeout for the portable RFC 1035 fallback resolver.
 const RESOLV_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Overall wall-clock deadline across all nameservers and TCP reads for one
+/// portable SRV lookup (matches the documented 5-second SRV lookup budget).
+const RESOLV_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Maximum DNS compression pointer hops to prevent malformed pointer loops.
 const MAX_DNS_NAME_JUMPS: usize = 32;
@@ -252,9 +256,15 @@ fn lookup_srv_via_resolv_conf(
     let txid = next_dns_txid();
     let query = build_srv_query_packet(&qname, txid).map_err(SrvLookupError::Other)?;
 
+    let deadline = Instant::now() + RESOLV_TOTAL_DEADLINE;
     let mut last_err = None;
     for ns in nameservers {
-        match send_dns_query(ns, &query, txid) {
+        if Instant::now() >= deadline {
+            return Err(last_err.unwrap_or_else(|| {
+                SrvLookupError::Other("DNS SRV lookup deadline exceeded".to_owned())
+            }));
+        }
+        match send_dns_query(ns, &query, txid, deadline) {
             Ok(resp) => match parse_srv_response(&resp, txid) {
                 Ok(mut records) => {
                     if records.is_empty() {
@@ -332,15 +342,29 @@ fn build_srv_query_packet(qname: &str, txid: u16) -> Result<Vec<u8>, String> {
     Ok(pkt)
 }
 
-fn send_dns_query(ns: SocketAddr, query: &[u8], expected_txid: u16) -> Result<Vec<u8>, String> {
+fn remaining_budget(deadline: Instant, cap: Duration) -> Result<Duration, String> {
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "DNS query deadline exceeded".to_owned())?;
+    Ok(rem.min(cap))
+}
+
+fn send_dns_query(
+    ns: SocketAddr,
+    query: &[u8],
+    expected_txid: u16,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
     let bind_addr = match ns {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
     let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("bind udp socket: {e}"))?;
-    sock.set_read_timeout(Some(RESOLV_QUERY_TIMEOUT))
+    let timeout = remaining_budget(deadline, RESOLV_QUERY_TIMEOUT)?;
+    sock.set_read_timeout(Some(timeout))
         .map_err(|e| format!("set udp read timeout: {e}"))?;
-    sock.set_write_timeout(Some(RESOLV_QUERY_TIMEOUT))
+    sock.set_write_timeout(Some(timeout))
         .map_err(|e| format!("set udp write timeout: {e}"))?;
     sock.connect(ns)
         .map_err(|e| format!("connect nameserver {ns}: {e}"))?;
@@ -357,39 +381,70 @@ fn send_dns_query(ns: SocketAddr, query: &[u8], expected_txid: u16) -> Result<Ve
         let resp_txid = u16::from_be_bytes([buf[0], buf[1]]);
         let flags = u16::from_be_bytes([buf[2], buf[3]]);
         if resp_txid == expected_txid && (flags & 0x0200) != 0 {
-            return send_dns_query_tcp(ns, query);
+            return send_dns_query_tcp(ns, query, deadline);
         }
     }
     Ok(buf)
 }
 
-fn send_dns_query_tcp(ns: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
-    let mut stream = TcpStream::connect_timeout(&ns, RESOLV_QUERY_TIMEOUT)
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    while !buf.is_empty() {
+        let rem = remaining_budget(deadline, RESOLV_TOTAL_DEADLINE)?;
+        stream
+            .set_write_timeout(Some(rem))
+            .map_err(|e| format!("set tcp write timeout: {e}"))?;
+        let n = stream
+            .write(buf)
+            .map_err(|e| format!("write tcp dns query: {e}"))?;
+        if n == 0 {
+            return Err("write tcp dns query: connection closed".to_owned());
+        }
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+fn read_exact_with_deadline(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    while !buf.is_empty() {
+        let rem = remaining_budget(deadline, RESOLV_TOTAL_DEADLINE)?;
+        stream
+            .set_read_timeout(Some(rem))
+            .map_err(|e| format!("set tcp read timeout: {e}"))?;
+        let n = stream
+            .read(buf)
+            .map_err(|e| format!("read tcp dns payload: {e}"))?;
+        if n == 0 {
+            return Err("read tcp dns payload: unexpected EOF".to_owned());
+        }
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+fn send_dns_query_tcp(ns: SocketAddr, query: &[u8], deadline: Instant) -> Result<Vec<u8>, String> {
+    let connect_timeout = remaining_budget(deadline, RESOLV_QUERY_TIMEOUT)?;
+    let mut stream = TcpStream::connect_timeout(&ns, connect_timeout)
         .map_err(|e| format!("connect tcp nameserver {ns}: {e}"))?;
-    stream
-        .set_read_timeout(Some(RESOLV_QUERY_TIMEOUT))
-        .map_err(|e| format!("set tcp read timeout: {e}"))?;
-    stream
-        .set_write_timeout(Some(RESOLV_QUERY_TIMEOUT))
-        .map_err(|e| format!("set tcp write timeout: {e}"))?;
     let len = u16::try_from(query.len()).map_err(|_| "dns query too large".to_owned())?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .and_then(|()| stream.write_all(query))
-        .map_err(|e| format!("write tcp dns query: {e}"))?;
+    write_all_with_deadline(&mut stream, &len.to_be_bytes(), deadline)?;
+    write_all_with_deadline(&mut stream, query, deadline)?;
 
     let mut len_buf = [0u8; 2];
-    stream
-        .read_exact(&mut len_buf)
-        .map_err(|e| format!("read tcp dns length: {e}"))?;
+    read_exact_with_deadline(&mut stream, &mut len_buf, deadline)?;
     let resp_len = usize::from(u16::from_be_bytes(len_buf));
     if resp_len == 0 || resp_len > MAX_DNS_TCP_RESPONSE_BYTES {
         return Err("invalid tcp dns response length".to_owned());
     }
     let mut resp = vec![0u8; resp_len];
-    stream
-        .read_exact(&mut resp)
-        .map_err(|e| format!("read tcp dns payload: {e}"))?;
+    read_exact_with_deadline(&mut stream, &mut resp, deadline)?;
     Ok(resp)
 }
 
@@ -462,13 +517,19 @@ fn parse_srv_response(pkt: &[u8], expected_txid: u16) -> Result<Vec<SrvRecord>, 
                     "SRV target length does not match RDATA bounds".to_owned(),
                 ));
             }
+            let candidate = SrvRecord {
+                target,
+                port,
+                priority,
+                weight,
+            };
             if records.len() < MAX_SRV_RECORDS {
-                records.push(SrvRecord {
-                    target,
-                    port,
-                    priority,
-                    weight,
-                });
+                records.push(candidate);
+            } else if let Some((worst_idx, worst)) =
+                records.iter().enumerate().max_by_key(|(_, r)| r.priority)
+                && candidate.priority < worst.priority
+            {
+                records[worst_idx] = candidate;
             }
         }
         pos += rdlen;

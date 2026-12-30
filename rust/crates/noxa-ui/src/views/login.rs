@@ -53,12 +53,22 @@ pub fn render(
     // (ported from `client/frontend/src/login-background.js`).
     let show_aurora = is_aurora_theme(theme.id);
     if show_aurora {
-        let time = if state.login.motion_paused || anim.reduce_motion() {
-            0.0_f32
-        } else {
-            (anim.elapsed_secs() * 0.7) as f32
-        };
-        paint_aurora_rain(ui, viewport, time);
+        // Maintain a login-only animation phase so Pause freezes the exact frame
+        // and Play resumes smoothly without resetting or touching the shared clock.
+        let phase_id = Id::unique("login-aurora-phase");
+        let now_secs = anim.elapsed_secs();
+        let (mut last_secs, mut phase) = ui.ctx().data(|d| {
+            d.get_temp::<(f64, f32)>(phase_id)
+                .unwrap_or((now_secs, 0.0))
+        });
+        if !state.login.motion_paused && !anim.reduce_motion() {
+            let dt = (now_secs - last_secs).clamp(0.0, 0.25) as f32;
+            phase += dt * 0.7;
+        }
+        last_secs = now_secs;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(phase_id, (last_secs, phase)));
+        paint_aurora_rain(ui, viewport, phase);
     }
 
     named_region(ui, "login-screen", Role::Main, "Connect to server", |ui| {
@@ -455,7 +465,7 @@ fn render_recent_servers_section(
     for (idx, bm) in state.login.bookmarks.iter().enumerate() {
         let key = (
             bm.addr.trim().to_ascii_lowercase(),
-            bm.nickname.trim().to_ascii_lowercase(),
+            bm.nickname.trim().to_owned(),
         );
         if !seen.insert(key) {
             continue;
@@ -481,7 +491,7 @@ fn render_recent_servers_section(
     for (idx, rec) in state.login.recents.iter().enumerate() {
         let key = (
             rec.addr.trim().to_ascii_lowercase(),
-            rec.nickname.trim().to_ascii_lowercase(),
+            rec.nickname.trim().to_owned(),
         );
         if seen.contains(&key) {
             continue;
