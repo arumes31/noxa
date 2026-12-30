@@ -2274,7 +2274,13 @@ fn wave2_five_ts3_menus_midnight_sidebar_voice_dock_room_hero_and_member_inspect
     assert!(find_ak_node_rect(&out, "Messages").is_some());
     assert!(find_ak_node_rect(&out, "Accept").is_some());
     assert!(find_ak_node_rect(&out, "Decline").is_some());
-    assert!(find_ak_node_rect(&out, "Disconnect voice").is_some());
+    let leave_rect = find_ak_node_rect(&out, "Disconnect voice")
+        .expect("Leave voice button must render in voice dock");
+    assert!(
+        leave_rect.bottom() <= 900.0,
+        "Leave voice bar must stay inside viewport even with incoming call banner, got bottom={}",
+        leave_rect.bottom()
+    );
 
     // 3. Room Overview mode shows all 4 room action buttons and clickable member rows.
     assert!(find_ak_node_rect(&out, "Open channel chat").is_some());
@@ -2330,6 +2336,32 @@ fn wave2_five_ts3_menus_midnight_sidebar_voice_dock_room_hero_and_member_inspect
     assert!(find_ak_node_rect(&out, "Connections").is_none());
     let exit_rect = find_ak_node_rect(&out, "Exit compact mode")
         .expect("Exit compact mode pill must render when compact_mode is active");
+    if let Some(close_details_rect) = find_ak_node_rect(&out, "Close room details") {
+        assert!(
+            !exit_rect.intersects(close_details_rect),
+            "Exit compact mode bar must not overlap Close room details button"
+        );
+    }
+    // Suppresses compact exit bar while a modal dialog is open
+    state.dialog = DialogState::About;
+    let (modal_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&modal_out, "Exit compact mode").is_none());
+    state.dialog = DialogState::None;
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let exit_rect = find_ak_node_rect(&out, "Exit compact mode")
+        .expect("Exit compact mode pill must return after modal closes");
     let (_, acts) = click_at(
         &ctx,
         &mut shell,

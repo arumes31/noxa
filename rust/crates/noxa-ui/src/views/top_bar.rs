@@ -117,29 +117,45 @@ pub fn render(
             ui.separator();
 
             // Reserve deterministic right-side budget so unbounded server tabs can NEVER
-            // push window controls (minimize/maximize/close) outside the viewport.
-            let narrow = bar_rect.width() < 1100.0;
-            let mut right_budget = 134.0; // 3x42px edge-to-edge window controls + padding
-            right_budget += 36.0; // Notifications bell
-            if state
+            // push window controls (minimize/maximize/close) outside the viewport, and
+            // progressively hide optional pills on narrow windows so tools never overlap tabs.
+            let avail_after_menu = ui.available_width();
+            let add_btn_reserve = 36.0;
+            let min_tabs_w = if state.servers.is_empty() { 0.0 } else { 72.0 };
+            let core_right = 134.0 + 36.0; // 3x42px edge-to-edge controls + notifications bell
+            let mut right_budget = core_right;
+            let has_updater = state.updater.visible;
+            if has_updater {
+                right_budget += 148.0;
+            }
+            let has_latency = state
                 .active_server()
                 .and_then(|srv| srv.latency_ms)
-                .is_some()
-            {
+                .is_some();
+            let show_latency = has_latency
+                && (avail_after_menu - right_budget - add_btn_reserve - min_tabs_w) >= 80.0;
+            if show_latency {
                 right_budget += 80.0;
             }
-            if state.updater.visible {
-                right_budget += 144.0;
+            let show_full_search = !auth_gate
+                && bar_rect.width() >= 1100.0
+                && (avail_after_menu - right_budget - add_btn_reserve - min_tabs_w) >= 196.0;
+            let show_compact_search = !auth_gate
+                && !show_full_search
+                && (avail_after_menu - right_budget - add_btn_reserve - min_tabs_w) >= 42.0;
+            if show_full_search {
+                right_budget += 196.0;
+            } else if show_compact_search {
+                right_budget += 42.0;
             }
-            if !auth_gate {
-                right_budget += if narrow { 46.0 } else { 196.0 };
-            }
-            if state.alpha_badge.is_some() && !narrow {
-                right_budget += 62.0;
+            let show_alpha = state.alpha_badge.is_some()
+                && bar_rect.width() >= 1100.0
+                && (avail_after_menu - right_budget - add_btn_reserve - min_tabs_w) >= 64.0;
+            if show_alpha {
+                right_budget += 64.0;
             }
 
-            let add_btn_reserve = 36.0;
-            let tabs_budget = (ui.available_width() - right_budget - add_btn_reserve).max(48.0);
+            let tabs_budget = (avail_after_menu - right_budget - add_btn_reserve).max(48.0);
 
             // Bounded, horizontally scrollable multi-server tab strip
             let mut select_tab = None;
@@ -188,20 +204,31 @@ pub fn render(
                                                 } else {
                                                     clean_label.clone()
                                                 };
-                                                let tab_resp = ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&tab_label)
-                                                            .size(theme.typography.sm)
-                                                            .strong()
-                                                            .color(if active {
-                                                                c.text
-                                                            } else {
-                                                                c.text_dim
-                                                            }),
+                                                let tab_resp = ui
+                                                    .allocate_ui_with_layout(
+                                                        vec2(220.0, 20.0),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.set_max_width(220.0);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&tab_label)
+                                                                        .size(theme.typography.sm)
+                                                                        .strong()
+                                                                        .color(if active {
+                                                                            c.text
+                                                                        } else {
+                                                                            c.text_dim
+                                                                        }),
+                                                                )
+                                                                .truncate()
+                                                                .sense(Sense::click()),
+                                                            )
+                                                        },
                                                     )
-                                                    .truncate()
-                                                    .sense(Sense::click()),
-                                                );
+                                                    .inner;
                                                 tab_resp.widget_info(|| {
                                                     WidgetInfo::selected(
                                                         Role::Tab,
@@ -262,6 +289,19 @@ pub fn render(
                 actions.push(UiAction::OpenAddServer);
             }
 
+            // Draggable empty titlebar strip between `+` and right-side tools
+            let drag_w = (ui.available_width() - right_budget).max(0.0);
+            if drag_w >= 12.0 {
+                let (_, drag_resp) = ui
+                    .allocate_exact_size(vec2(drag_w, bar_rect.height()), Sense::click_and_drag());
+                if drag_resp.double_clicked() {
+                    state.window_maximized = !state.window_maximized;
+                    actions.push(UiAction::WindowToggleMaximize);
+                } else if drag_resp.drag_started() {
+                    actions.push(UiAction::WindowStartDrag);
+                }
+            }
+
             // Right-aligned tools & full-height 44px frameless window buttons
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Edge-to-edge 42x44 window controls
@@ -292,7 +332,8 @@ pub fn render(
                 }
 
                 // Connection latency / quality pill (`#voice-latency`)
-                if let Some(srv) = state.active_server()
+                if show_latency
+                    && let Some(srv) = state.active_server()
                     && let Some(ms) = srv.latency_ms
                 {
                     let quality = srv.quality();
@@ -372,28 +413,27 @@ pub fn render(
                 }
 
                 // Search or jump to… [Ctrl K] pill (`#quick-switch-open`, suppressed during auth gate)
-                if !auth_gate {
-                    if narrow {
-                        if icon_button_sized(
-                            ui,
-                            theme,
-                            Icon::Search,
-                            "Search or jump to (Ctrl+K)",
-                            vec2(30.0, 30.0),
-                            false,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::OpenQuickSwitcher);
-                        }
-                    } else if render_quick_switch_pill(ui, theme).clicked() {
+                if show_full_search {
+                    if render_quick_switch_pill(ui, theme).clicked() {
                         actions.push(UiAction::OpenQuickSwitcher);
                     }
+                } else if show_compact_search
+                    && icon_button_sized(
+                        ui,
+                        theme,
+                        Icon::Search,
+                        "Search or jump to (Ctrl+K)",
+                        vec2(30.0, 30.0),
+                        false,
+                        false,
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenQuickSwitcher);
                 }
 
                 // Optional ALPHA pill (`#alpha-badge`)
-                if !narrow && let Some(badge) = &state.alpha_badge {
+                if show_alpha && let Some(badge) = &state.alpha_badge {
                     badge_pill(ui, theme, &sanitize_display_text(badge), BadgeTone::Warn);
                 }
             });
@@ -614,20 +654,43 @@ fn render_application_menubar(
                     .active_server()
                     .and_then(|s| s.active_call.as_ref())
                     .is_some_and(|c| c.deafened);
-                if ui
-                    .button(if muted {
-                        "✓ Microphone Muted"
+                if menu_check_item(
+                    ui,
+                    theme,
+                    muted,
+                    if muted {
+                        "Microphone Muted"
                     } else {
                         "Mute Microphone"
-                    })
-                    .clicked()
+                    },
+                )
+                .clicked()
                 {
+                    if let Some(call) = state
+                        .active_server_mut()
+                        .and_then(|s| s.active_call.as_mut())
+                    {
+                        call.mic_muted = !call.mic_muted;
+                    }
                     actions.push(UiAction::ToggleMicMute);
                 }
-                if ui
-                    .button(if deaf { "✓ Deafened" } else { "Deafen Audio" })
-                    .clicked()
+                if menu_check_item(
+                    ui,
+                    theme,
+                    deaf,
+                    if deaf { "Deafened" } else { "Deafen Audio" },
+                )
+                .clicked()
                 {
+                    if let Some(call) = state
+                        .active_server_mut()
+                        .and_then(|s| s.active_call.as_mut())
+                    {
+                        call.deafened = !call.deafened;
+                        if call.deafened {
+                            call.mic_muted = true;
+                        }
+                    }
                     actions.push(UiAction::ToggleDeafen);
                 }
             }
@@ -641,14 +704,7 @@ fn render_application_menubar(
             ui.set_min_width(196.0);
             if !auth_gate {
                 let details_open = state.active_server().is_some_and(|s| s.details_open);
-                if ui
-                    .button(if details_open {
-                        "✓ Room Details Panel"
-                    } else {
-                        "Room Details Panel"
-                    })
-                    .clicked()
-                {
+                if menu_check_item(ui, theme, details_open, "Room Details Panel").clicked() {
                     if let Some(srv) = state.active_server_mut() {
                         srv.details_open = !srv.details_open;
                     }
@@ -656,37 +712,16 @@ fn render_application_menubar(
                 }
                 ui.separator();
             }
-            if ui
-                .button(if state.compact_mode {
-                    "✓ Compact Mode"
-                } else {
-                    "Compact Mode"
-                })
-                .clicked()
-            {
+            if menu_check_item(ui, theme, state.compact_mode, "Compact Mode").clicked() {
                 state.compact_mode = !state.compact_mode;
                 actions.push(UiAction::ToggleCompactMode);
             }
             let dnd = state.settings_draft.settings.dnd_enabled;
-            if ui
-                .button(if dnd {
-                    "✓ Do Not Disturb"
-                } else {
-                    "Do Not Disturb"
-                })
-                .clicked()
-            {
+            if menu_check_item(ui, theme, dnd, "Do Not Disturb").clicked() {
                 actions.push(UiAction::ToggleDnd);
             }
             let aot = state.settings_draft.settings.always_on_top;
-            if ui
-                .button(if aot {
-                    "✓ Always on Top"
-                } else {
-                    "Always on Top"
-                })
-                .clicked()
-            {
+            if menu_check_item(ui, theme, aot, "Always on Top").clicked() {
                 actions.push(UiAction::ToggleAlwaysOnTop);
             }
         });
@@ -741,4 +776,38 @@ fn render_application_menubar(
                 actions.push(UiAction::OpenAbout);
             }
         });
+}
+
+/// Menu row with a vector `Icon::Check` indicator (never uses Unicode `✓` which is
+/// absent from our embedded Latin font subsets).
+fn menu_check_item(ui: &mut Ui, theme: &Theme, checked: bool, label: &str) -> egui::Response {
+    let c = &theme.colors;
+    let w = ui.available_width().max(180.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, checked, label));
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), c.bg_hover);
+        }
+        if checked {
+            let icon_r = Rect::from_center_size(
+                pos2(rect.left() + 12.0, rect.center().y),
+                Vec2::splat(13.0),
+            );
+            crate::widgets::paint_icon(ui, Icon::Check, icon_r, c.accent);
+        }
+        ui.painter().text(
+            pos2(rect.left() + 26.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            theme.typography.body_font(theme.typography.sm),
+            if checked || resp.hovered() {
+                c.text
+            } else {
+                c.text_dim
+            },
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }

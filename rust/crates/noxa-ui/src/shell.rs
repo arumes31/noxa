@@ -162,23 +162,35 @@ impl NoxaUiShell {
                 .show(ui, |ui| {
                     views::top_bar::render(ui, &self.theme, state, &mut actions, &self.clock);
                 });
-        } else {
-            // Floating "Exit compact mode" pill (`index.html #compact-exit`)
-            egui::Area::new(Id::unique("noxa-compact-exit"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 8.0))
-                .show(&ctx, |ui| {
-                    if button(
-                        ui,
-                        &self.theme,
-                        "Exit compact mode",
-                        ButtonVariant::Secondary,
-                    )
-                    .clicked()
-                    {
-                        state.compact_mode = false;
-                        actions.push(UiAction::ToggleCompactMode);
-                    }
+        } else if !dialog_open
+            && !state.update_transition_blocking
+            && state.connect_splash.is_none()
+            && state.update_intro.is_none()
+        {
+            // Non-overlapping flow bar for "Exit compact mode" (`index.html #compact-exit`)
+            // suppressed whenever a modal or startup/update overlay is active.
+            egui::Panel::top("noxa-compact-exit-bar")
+                .exact_size(36.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(self.theme.colors.bg_raised)
+                        .stroke(egui::Stroke::new(1.0, self.theme.colors.border)),
+                )
+                .show(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        if button(
+                            ui,
+                            &self.theme,
+                            "Exit compact mode",
+                            ButtonVariant::Secondary,
+                        )
+                        .clicked()
+                        {
+                            state.compact_mode = false;
+                            actions.push(UiAction::ToggleCompactMode);
+                        }
+                    });
                 });
         }
 

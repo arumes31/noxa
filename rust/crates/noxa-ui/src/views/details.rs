@@ -9,8 +9,8 @@ use egui::{
 
 use crate::animations::AnimationClock;
 use crate::model::{
-    AdminTab, CenterViewMode, MemberEntry, PresenceStatus, ServerTabState, UiAction, UiState,
-    sanitize_display_text,
+    AdminTab, CenterViewMode, ComposerScope, MemberEntry, PresenceStatus, ServerTabState, UiAction,
+    UiState, sanitize_display_text,
 };
 use crate::theme::{Theme, ThemeId, avatar_color_for_key, blend, parse_hex_color, rgb};
 use crate::widgets::{
@@ -36,6 +36,9 @@ pub fn render(
         .as_deref()
         .and_then(|uid| srv.members.iter().find(|m| m.unique_id == uid))
         .cloned();
+    if srv.selected_member_uid.is_some() && selected_member.is_none() {
+        srv.selected_member_uid = None;
+    }
     let in_member_mode = selected_member.is_some();
 
     named_region(
@@ -57,7 +60,7 @@ pub fn render(
                             && icon_button_sized(
                                 ui,
                                 theme,
-                                Icon::ChevronRight,
+                                Icon::ChevronLeft,
                                 "Back to room overview",
                                 vec2(26.0, 26.0),
                                 false,
@@ -291,6 +294,7 @@ fn render_room_overview(
 
                     // 3. 4-button `.room-actions` bar (Chat, Files, Pins, Channel Settings)
                     let btn_w = ((ui.available_width() - 24.0) / 4.0).max(36.0);
+                    let mut open_channel_access = false;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if room_action_tile(
@@ -300,11 +304,13 @@ fn render_room_overview(
                             "Open channel chat",
                             btn_w,
                             srv.center_mode == CenterViewMode::ChannelChat,
-                            true,
+                            active_ch_id > 0,
                         )
                         .clicked()
                         {
                             srv.center_mode = CenterViewMode::ChannelChat;
+                            srv.composer_scope = ComposerScope::Channel;
+                            actions.push(UiAction::SelectChannel(active_ch_id));
                         }
                         if room_action_tile(
                             ui,
@@ -331,6 +337,11 @@ fn render_room_overview(
                         .clicked()
                         {
                             srv.pinned_only = !srv.pinned_only;
+                            if srv.center_mode != CenterViewMode::ChannelChat {
+                                srv.center_mode = CenterViewMode::ChannelChat;
+                                srv.composer_scope = ComposerScope::Channel;
+                                actions.push(UiAction::SelectChannel(active_ch_id));
+                            }
                         }
                         if room_action_tile(
                             ui,
@@ -339,13 +350,16 @@ fn render_room_overview(
                             "Channel access & roles",
                             btn_w,
                             false,
-                            true,
+                            active_ch_id > 0,
                         )
                         .clicked()
                         {
-                            actions.push(UiAction::OpenAdminPanel(AdminTab::ChannelInvites));
+                            open_channel_access = true;
                         }
                     });
+                    if open_channel_access {
+                        actions.push(UiAction::OpenAdminPanel(AdminTab::ChannelInvites));
+                    }
 
                     ui.add_space(14.0);
                     ui.separator();
@@ -647,23 +661,25 @@ fn render_member_inspector(
                                 .font(theme.typography.display_semibold_font(19.0))
                                 .color(c.text),
                         );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if !member.role_name.is_empty() {
-                                badge_pill(
-                                    ui,
-                                    theme,
-                                    &sanitize_display_text(&member.role_name),
-                                    BadgeTone::Accent,
-                                );
-                            }
-                            if member.streaming {
-                                badge_pill(ui, theme, "LIVE", BadgeTone::Live);
-                            }
-                            if member.is_self {
-                                badge_pill(ui, theme, "You", BadgeTone::Neutral);
-                            }
-                        });
+                        if !member.role_name.is_empty() || member.streaming || member.is_self {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if !member.role_name.is_empty() {
+                                    badge_pill(
+                                        ui,
+                                        theme,
+                                        &sanitize_display_text(&member.role_name),
+                                        BadgeTone::Accent,
+                                    );
+                                }
+                                if member.streaming {
+                                    badge_pill(ui, theme, "LIVE", BadgeTone::Live);
+                                }
+                                if member.is_self {
+                                    badge_pill(ui, theme, "You", BadgeTone::Neutral);
+                                }
+                            });
+                        }
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(member_status_text(member))
@@ -686,7 +702,8 @@ fn render_member_inspector(
                             actions.push(UiAction::OpenMemberDm(member.unique_id.clone()));
                         }
                         if button(ui, theme, "Copy User ID", ButtonVariant::Secondary).clicked() {
-                            actions.push(UiAction::CopyText(member.unique_id.clone()));
+                            ui.ctx().copy_text(uid.clone());
+                            actions.push(UiAction::CopyText(uid.clone()));
                         }
                     });
 

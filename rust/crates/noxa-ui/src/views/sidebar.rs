@@ -16,8 +16,8 @@ use crate::model::{
 };
 use crate::theme::{Theme, avatar_color_for_key, parse_hex_color, rgb};
 use crate::widgets::{
-    BadgeTone, ButtonVariant, Icon, badge_pill, button, hold_button_enabled, icon_button_sized,
-    inline_icon, named_region, paint_avatar, paint_icon, paint_status_dot, search_input,
+    BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button_sized, inline_icon,
+    named_region, paint_avatar, paint_icon, paint_status_dot, search_input,
 };
 
 const LEAVE_VOICE_BG: Color32 = rgb(0x8a2635);
@@ -43,6 +43,29 @@ pub fn render(
         Role::Navigation,
         "Channels and Direct Messages",
         |ui| {
+            // Bottom Midnight voice-status dock laid out FIRST via Panel::bottom so it
+            // ALWAYS receives its full natural height (including incoming ringing banner &
+            // crimson Leave voice bar) and never clips off-screen at any viewport height.
+            let incoming_ring = srv.active_call.as_ref().is_some_and(|c| c.incoming_ringing);
+            let in_voice = srv.active_call.is_some();
+            let default_dock_h = if incoming_ring {
+                320.0
+            } else if in_voice {
+                252.0
+            } else {
+                184.0
+            };
+            egui::Panel::bottom(Id::unique((
+                "noxa-sidebar-voice-dock",
+                incoming_ring,
+                in_voice,
+            )))
+            .default_size(default_dock_h)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                render_voice_dock(ui, theme, srv, actions, anim);
+            });
+
             let conn_overlay = srv.connection_overlay.clone();
             let top_before_channels = ui.cursor().top();
             ui.add_enabled_ui(conn_overlay.is_none(), |ui| {
@@ -75,24 +98,37 @@ pub fn render(
                                 c.accent,
                             );
 
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(&safe_srv_label)
-                                        .font(theme.typography.semibold_font(theme.typography.md))
-                                        .color(c.text),
-                                );
-                                let summary = if !srv.server_summary.is_empty() {
-                                    sanitize_display_text(&srv.server_summary)
-                                } else if srv.connected {
-                                    format!("{} online", srv.members.len())
-                                } else {
-                                    "Offline".to_owned()
-                                };
-                                ui.label(
-                                    egui::RichText::new(summary)
-                                        .size(theme.typography.xs)
-                                        .color(c.text_dim),
-                                );
+                            let text_w = (ui.available_width() - 36.0).max(60.0);
+                            ui.allocate_ui(vec2(text_w, 34.0), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&safe_srv_label)
+                                                .font(
+                                                    theme
+                                                        .typography
+                                                        .semibold_font(theme.typography.md),
+                                                )
+                                                .color(c.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    let summary = if !srv.server_summary.is_empty() {
+                                        sanitize_display_text(&srv.server_summary)
+                                    } else if srv.connected {
+                                        format!("{} online", srv.members.len())
+                                    } else {
+                                        "Offline".to_owned()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(summary)
+                                                .size(theme.typography.xs)
+                                                .color(c.text_dim),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
                             });
 
                             ui.with_layout(
@@ -124,8 +160,8 @@ pub fn render(
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let tools_w = 50.0;
-                            let search_w = (ui.available_width() - tools_w).max(90.0);
+                            let tools_w = 2.0 * 22.0 + 2.0 * ui.spacing().item_spacing.x;
+                            let search_w = (ui.available_width() - tools_w).max(80.0);
                             ui.allocate_ui(vec2(search_w, 28.0), |ui| {
                                 search_input(
                                     ui,
@@ -171,20 +207,7 @@ pub fn render(
                         });
                     });
 
-                // Reserve bottom space for the Midnight voice dock
-                let in_voice = srv.active_call.is_some();
-                let incoming_ring = srv
-                    .active_call
-                    .as_ref()
-                    .is_some_and(|c| c.incoming_ringing);
-                let dock_height = if incoming_ring {
-                    256.0
-                } else if in_voice {
-                    216.0
-                } else {
-                    168.0
-                };
-                let tree_height = (ui.available_height() - dock_height).max(110.0);
+                let tree_height = ui.available_height().max(80.0);
 
                 ScrollArea::vertical()
                     .id_salt("sidebar-scroll")
@@ -260,21 +283,39 @@ pub fn render(
                                             dm.presence,
                                             c.bg_raised,
                                         );
-                                        let row_resp = ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&safe_title)
-                                                    .size(theme.typography.sm)
-                                                    .color(if is_open {
-                                                        c.accent
-                                                    } else if dm.unread_count > 0 {
-                                                        c.text
-                                                    } else {
-                                                        c.text_dim
-                                                    }),
+                                        let mut dm_trailing = 0.0_f32;
+                                        if dm.unread_count > 0 {
+                                            dm_trailing += 32.0;
+                                        }
+                                        if dm.e2ee_state != E2eeBadgeState::None {
+                                            dm_trailing += 18.0;
+                                        }
+                                        let dm_label_w =
+                                            (ui.available_width() - dm_trailing).max(40.0);
+                                        let row_resp = ui
+                                            .allocate_ui_with_layout(
+                                                vec2(dm_label_w, 20.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.set_max_width(dm_label_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&safe_title)
+                                                                .size(theme.typography.sm)
+                                                                .color(if is_open {
+                                                                    c.accent
+                                                                } else if dm.unread_count > 0 {
+                                                                    c.text
+                                                                } else {
+                                                                    c.text_dim
+                                                                }),
+                                                        )
+                                                        .truncate()
+                                                        .sense(Sense::click()),
+                                                    )
+                                                },
                                             )
-                                            .truncate()
-                                            .sense(Sense::click()),
-                                        );
+                                            .inner;
                                         row_resp.widget_info(|| {
                                             WidgetInfo::selected(
                                                 Role::ListItem,
@@ -453,20 +494,37 @@ pub fn render(
                                                     14.0,
                                                     if is_mine { c.accent } else { c.text_dim },
                                                 );
-                                                let resp = ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&safe_ch_name)
-                                                            .size(theme.typography.body)
-                                                            .strong()
-                                                            .color(if is_mine {
-                                                                c.accent
-                                                            } else {
-                                                                c.text
-                                                            }),
+                                                let ch_trailing =
+                                                    if ch.recording { 68.0 } else { 32.0 };
+                                                let ch_label_w =
+                                                    (ui.available_width() - ch_trailing).max(40.0);
+                                                let resp = ui
+                                                    .allocate_ui_with_layout(
+                                                        vec2(ch_label_w, 20.0),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.set_max_width(ch_label_w);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        &safe_ch_name,
+                                                                    )
+                                                                    .size(theme.typography.body)
+                                                                    .strong()
+                                                                    .color(if is_mine {
+                                                                        c.accent
+                                                                    } else {
+                                                                        c.text
+                                                                    }),
+                                                                )
+                                                                .truncate()
+                                                                .sense(Sense::click()),
+                                                            )
+                                                        },
                                                     )
-                                                    .truncate()
-                                                    .sense(Sense::click()),
-                                                );
+                                                    .inner;
                                                 resp.widget_info(|| {
                                                     WidgetInfo::labeled(
                                                         Role::TreeItem,
@@ -550,10 +608,20 @@ pub fn render(
                                                 .show(ui, |ui| {
                                                     ui.horizontal(|ui| {
                                                         ui.add_space(f32::from(depth) * 12.0 + 18.0);
-                                                        let (av_rect, _) = ui.allocate_exact_size(
-                                                            vec2(26.0, 26.0),
-                                                            Sense::hover(),
-                                                        );
+                                                        let (av_rect, av_resp) = ui
+                                                            .allocate_exact_size(
+                                                                vec2(26.0, 26.0),
+                                                                Sense::click(),
+                                                            );
+                                                        if av_resp
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            inspect_member =
+                                                                Some(member.unique_id.clone());
+                                                        }
                                                         let fill = parse_hex_color(
                                                             &member.avatar_color_hex,
                                                         )
@@ -588,15 +656,43 @@ pub fn render(
                                                             parse_hex_color(&member.role_color_hex)
                                                                 .unwrap_or(c.text_dim)
                                                         };
-                                                        let nick_resp = ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&safe_nick)
-                                                                    .size(theme.typography.sm)
-                                                                    .color(name_color),
+                                                        let mut mem_trailing = 0.0_f32;
+                                                        if member.key_pending {
+                                                            mem_trailing += 18.0;
+                                                        }
+                                                        if member.streaming {
+                                                            mem_trailing += 50.0;
+                                                        }
+                                                        if member.deafened || member.muted {
+                                                            mem_trailing += 18.0;
+                                                        }
+                                                        let nick_w = (ui.available_width()
+                                                            - mem_trailing)
+                                                            .max(40.0);
+                                                        let nick_resp = ui
+                                                            .allocate_ui_with_layout(
+                                                                vec2(nick_w, 20.0),
+                                                                egui::Layout::left_to_right(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.set_max_width(nick_w);
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                &safe_nick,
+                                                                            )
+                                                                            .size(
+                                                                                theme.typography.sm,
+                                                                            )
+                                                                            .color(name_color),
+                                                                        )
+                                                                        .truncate()
+                                                                        .sense(Sense::click()),
+                                                                    )
+                                                                },
                                                             )
-                                                            .truncate()
-                                                            .sense(Sense::click()),
-                                                        );
+                                                            .inner;
                                                         if nick_resp
                                                             .on_hover_cursor(
                                                                 CursorIcon::PointingHand,
@@ -665,12 +761,17 @@ pub fn render(
                                 ui.add_space(10.0);
 
                                 // 5. TEXT CHANNELS section (`#text-section`)
+                                let has_explicit_text =
+                                    srv.channels.iter().any(|ch| ch.kind == ChannelKind::Text);
                                 ui.label(
                                     egui::RichText::new("TEXT CHANNELS")
                                         .font(theme.typography.semibold_font(theme.typography.xs))
                                         .color(c.text_faint),
                                 );
                                 for ch in &srv.channels {
+                                    if has_explicit_text && ch.kind != ChannelKind::Text {
+                                        continue;
+                                    }
                                     if !filter.is_empty()
                                         && !ch.name.to_ascii_lowercase().contains(&filter)
                                     {
@@ -683,21 +784,39 @@ pub fn render(
                                     ) && srv.active_channel_id == ch.id;
                                     ui.horizontal(|ui| {
                                         ui.add_space(4.0);
-                                        let row_resp = ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(format!("# {safe_ch_name}"))
-                                                    .size(theme.typography.sm)
-                                                    .color(if selected {
-                                                        c.accent
-                                                    } else if ch.unread_count > 0 {
-                                                        c.text
-                                                    } else {
-                                                        c.text_dim
-                                                    }),
+                                        let tc_trailing =
+                                            if ch.mention_count > 0 || ch.unread_count > 0 {
+                                                36.0
+                                            } else {
+                                                0.0
+                                            };
+                                        let tc_w = (ui.available_width() - tc_trailing).max(40.0);
+                                        let row_resp = ui
+                                            .allocate_ui_with_layout(
+                                                vec2(tc_w, 20.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.set_max_width(tc_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!(
+                                                                "# {safe_ch_name}"
+                                                            ))
+                                                            .size(theme.typography.sm)
+                                                            .color(if selected {
+                                                                c.accent
+                                                            } else if ch.unread_count > 0 {
+                                                                c.text
+                                                            } else {
+                                                                c.text_dim
+                                                            }),
+                                                        )
+                                                        .truncate()
+                                                        .sense(Sense::click()),
+                                                    )
+                                                },
                                             )
-                                            .truncate()
-                                            .sense(Sense::click()),
-                                        );
+                                            .inner;
                                         row_resp.widget_info(|| {
                                             WidgetInfo::selected(
                                                 Role::Tab,
@@ -747,6 +866,7 @@ pub fn render(
                                 }
                                 if let Some(id) = select_channel {
                                     srv.active_channel_id = id;
+                                    srv.selected_member_uid = None;
                                     if matches!(
                                         srv.center_mode,
                                         CenterViewMode::DirectMessages | CenterViewMode::Stage
@@ -783,9 +903,6 @@ pub fn render(
                     actions,
                 );
             }
-
-            // Bottom Midnight voice-status dock (`midnight.css #sidebar > #voice-bar`)
-            render_voice_dock(ui, theme, srv, actions, anim);
         },
     );
 }
@@ -849,6 +966,81 @@ fn render_messages_nav_row(
         }
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Full-width `#ptt-btn` hold button (`midnight.css #voice-bar > #ptt-btn`, height 28px).
+/// Visible text -> NO hover tooltip.
+fn render_full_width_ptt_button(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    let c = &theme.colors;
+    let w = ui.available_width().max(80.0);
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), sense);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && resp.hovered();
+        let (fill, text_color, border) = if active {
+            (c.accent, c.on_accent, c.accent)
+        } else {
+            (c.bg_panel, c.text, c.border)
+        };
+        let bg = if !enabled {
+            fill.gamma_multiply(0.55)
+        } else if hovered {
+            if active {
+                c.accent.lerp_to_gamma(Color32::WHITE, 0.12)
+            } else {
+                c.bg_hover
+            }
+        } else {
+            fill
+        };
+        let stroke = if hovered {
+            Stroke::new(1.0, c.border_accent)
+        } else {
+            Stroke::new(1.0, border)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(theme.radius.sm),
+            bg,
+            stroke,
+            StrokeKind::Inside,
+        );
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(1.0),
+                CornerRadius::same(theme.radius.sm.saturating_add(1)),
+                Stroke::new(2.0, c.border_accent),
+                StrokeKind::Outside,
+            );
+        }
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            if active {
+                theme.typography.semibold_font(theme.typography.sm)
+            } else {
+                theme.typography.body_font(theme.typography.sm)
+            },
+            if enabled { text_color } else { c.text_faint },
+        );
+    }
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// `"● LIVE"` pill badge matching `app-shell.css .client-stream-state.client-live`
@@ -982,39 +1174,76 @@ fn render_voice_dock(
                     &initials,
                     ptt_active.then_some(anim),
                 );
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(&safe_nick)
-                                .font(theme.typography.bold_font(theme.typography.body))
-                                .color(c.text),
-                        );
-                        if sharing {
-                            render_live_member_badge(ui, theme, false);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(&voice_label)
-                                .size(theme.typography.xs)
-                                .color(if connected_voice {
-                                    c.online
-                                } else {
-                                    c.text_dim
-                                }),
-                        );
-                        if has_safety_num {
-                            inline_icon(
-                                ui,
-                                if e2ee_verified {
-                                    Icon::Shield
-                                } else {
-                                    Icon::Lock
+                let id_w = (ui.available_width() - 32.0).max(60.0);
+                ui.allocate_ui(vec2(id_w, 34.0), |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let nick_w = if sharing {
+                                (ui.available_width() - 48.0).max(36.0)
+                            } else {
+                                ui.available_width().max(36.0)
+                            };
+                            ui.allocate_ui_with_layout(
+                                vec2(nick_w, 17.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_max_width(nick_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&safe_nick)
+                                                .font(
+                                                    theme
+                                                        .typography
+                                                        .bold_font(theme.typography.body),
+                                                )
+                                                .color(c.text),
+                                        )
+                                        .truncate(),
+                                    );
                                 },
-                                12.0,
-                                if e2ee_verified { c.online } else { c.accent },
                             );
-                        }
+                            if sharing {
+                                render_live_member_badge(ui, theme, false);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let lbl_w = if has_safety_num {
+                                (ui.available_width() - 18.0).max(36.0)
+                            } else {
+                                ui.available_width().max(36.0)
+                            };
+                            ui.allocate_ui_with_layout(
+                                vec2(lbl_w, 15.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_max_width(lbl_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&voice_label)
+                                                .size(theme.typography.xs)
+                                                .color(if connected_voice {
+                                                    c.online
+                                                } else {
+                                                    c.text_dim
+                                                }),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            if has_safety_num {
+                                inline_icon(
+                                    ui,
+                                    if e2ee_verified {
+                                        Icon::Shield
+                                    } else {
+                                        Icon::Lock
+                                    },
+                                    12.0,
+                                    if e2ee_verified { c.online } else { c.accent },
+                                );
+                            }
+                        });
                     });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1050,23 +1279,15 @@ fn render_voice_dock(
 
             ui.add_space(6.0);
 
-            // 3. Push-to-talk hold button (`#ptt-btn`, visible text -> NO hover tooltip)
+            // 3. Full-width Push-to-talk hold button (`midnight.css #voice-bar > #ptt-btn`,
+            //    visible text -> NO hover tooltip)
             let ptt_label = if ptt_active {
                 "TRANSMITTING (PTT)"
             } else {
                 "Hold to Talk"
             };
-            let ptt_resp = hold_button_enabled(
-                ui,
-                theme,
-                ptt_label,
-                if ptt_active {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
-                },
-                connected_voice,
-            );
+            let ptt_resp =
+                render_full_width_ptt_button(ui, theme, ptt_label, ptt_active, connected_voice);
             let ptt_id = Id::unique(("ptt-pointer-owned", srv.tab_id.as_str()));
             let pointer_owned = ui
                 .ctx()
@@ -1096,7 +1317,7 @@ fn render_voice_dock(
             ui.add_space(6.0);
 
             // 4. Equal-width 5-icon voice control row (`midnight.css .voice-buttons`)
-            let ctrl_w = ((ui.available_width() - 20.0) / 5.0).clamp(32.0, 48.0);
+            let ctrl_w = ((ui.available_width() - 20.0) / 5.0).clamp(24.0, 48.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 if icon_button_sized(
