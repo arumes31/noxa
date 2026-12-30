@@ -2518,3 +2518,167 @@ fn wave3_arctic_dm_5col_files_thread_drawer_split_stage_theater_and_floating_cal
             .any(|a| matches!(a, UiAction::ToggleStageFullscreen))
     );
 }
+
+#[test]
+fn wave4_arctic_settings_overlay_grid_spotlight_search_2col_admin_notifications_and_qr() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.notifications.push(noxa_ui::NotificationEntry {
+        id: 1,
+        title: "Mentioned by Alice".to_owned(),
+        body: "Please check #lobby".to_owned(),
+        timestamp: "12:05".to_owned(),
+        unread: true,
+    });
+
+    // 1. Arctic Settings: Gaming Overlay 16:9 preview + clickable 3x3 anchor grid
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::GamingOverlay;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let anchor_rect = find_ak_node_rect(&out, "Anchor overlay bottom right")
+        .expect("3x3 gaming overlay anchor button");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        anchor_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert_eq!(
+        state.settings_draft.settings.gaming_overlay_position,
+        "bottom-right"
+    );
+
+    // 2. Spotlight Quick Switcher keyboard ArrowDown + Enter navigation
+    state.dialog = DialogState::QuickSwitcher {
+        query: String::new(),
+    };
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let mut nav_in = raw_input_sized(1400.0, 900.0);
+    nav_in.events.push(Event::Key {
+        key: Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    nav_in.events.push(Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, nav_acts) = run_shell_frame(&ctx, &mut shell, &mut state, nav_in, 0.016);
+    assert_eq!(state.dialog, DialogState::None);
+    assert!(!nav_acts.is_empty());
+
+    // 3. 2-Column Unified Search with 5 scope tabs + right Context Preview Pane
+    state.unified_search.hits.push(SearchHit {
+        message_id: 1,
+        channel_id: 1,
+        channel_name: "lobby".to_owned(),
+        author_name: "Alice".to_owned(),
+        timestamp: "14:22".to_owned(),
+        snippet: "Release checklist ready".to_owned(),
+        has_attachment: true,
+    });
+    state.dialog = DialogState::UnifiedSearch;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Messages").is_some());
+    assert!(find_ak_node_rect(&out, "Jump to message").is_some());
+
+    // 4. 2-Column Admin Panel: Roles & Channel Invites summary + Copy Link
+    state.admin_panel.active_tab = AdminTab::ChannelInvites;
+    state.admin_panel.invite_url = "https://noxa.example/invite/abc".to_owned();
+    state.dialog = DialogState::Admin;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Copy Link").is_some());
+
+    // 5. Notifications Center & E2EE Safety Number QR modal
+    state.dialog = DialogState::Notifications;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Clear All").is_some());
+
+    state.dialog = DialogState::SafetyNumber {
+        peer_name: "Alice".to_owned(),
+        fingerprint: "12345 67890 11223 44556".to_owned(),
+        verified: false,
+    };
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(find_ak_node_rect(&out, "Copy Fingerprint").is_some());
+    assert!(find_ak_node_rect(&out, "Mark Verified").is_some());
+}

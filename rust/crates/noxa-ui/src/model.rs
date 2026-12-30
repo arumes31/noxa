@@ -1232,7 +1232,9 @@ pub struct AdminPanelState {
     pub roles: Vec<AdminRoleEntry>,
     pub selected_role_id: Option<String>,
     pub bans: Vec<BanEntry>,
+    pub ban_filter: String,
     pub audit_entries: Vec<AuditLogEntry>,
+    pub audit_filter: String,
     pub webhooks: Vec<WebhookEntry>,
     pub new_webhook_name: String,
     pub invite_channel_id: i64,
@@ -1422,15 +1424,57 @@ pub struct SearchHit {
     pub has_attachment: bool,
 }
 
+/// Scope tab inside the 2-column Unified Search modal (`midnight.css .search-workspace`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SearchScopeTab {
+    #[default]
+    All,
+    Messages,
+    Files,
+    Members,
+    Channels,
+}
+
+impl SearchScopeTab {
+    pub const ALL: &'static [Self] = &[
+        Self::All,
+        Self::Messages,
+        Self::Files,
+        Self::Members,
+        Self::Channels,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Messages => "Messages",
+            Self::Files => "Files",
+            Self::Members => "Members",
+            Self::Channels => "Channels",
+        }
+    }
+}
+
 /// Unified Search modal state (`midnight.css` `.search-workspace`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnifiedSearchState {
+    pub scope_tab: SearchScopeTab,
     pub query: String,
     pub author_filter: String,
     pub channel_filter: Option<i64>,
     pub has_attachment: bool,
     pub hits: Vec<SearchHit>,
     pub selected_hit: Option<usize>,
+}
+
+/// Activity / Notifications Center entry.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationEntry {
+    pub id: u64,
+    pub title: String,
+    pub body: String,
+    pub timestamp: String,
+    pub unread: bool,
 }
 
 /// Confirmation dialog payload.
@@ -1455,6 +1499,12 @@ pub enum DialogState {
         query: String,
     },
     Updater,
+    Notifications,
+    SafetyNumber {
+        peer_name: String,
+        fingerprint: String,
+        verified: bool,
+    },
     Confirm(ConfirmDialogState),
     About,
 }
@@ -1489,6 +1539,7 @@ pub struct UiState {
     pub show_login: bool,
     pub alpha_badge: Option<String>,
     pub unread_notifications: u32,
+    pub notifications: Vec<NotificationEntry>,
     pub servers: Vec<ServerTabState>,
     pub active_server_idx: usize,
     pub login: LoginFormState,
@@ -1511,6 +1562,7 @@ impl Default for UiState {
             show_login: true,
             alpha_badge: Some("ALPHA".to_owned()),
             unread_notifications: 0,
+            notifications: Vec::new(),
             servers: Vec::new(),
             active_server_idx: 0,
             login: LoginFormState::default(),
@@ -1755,6 +1807,7 @@ pub enum UiAction {
     CloseServerTab(usize),
     OpenAddServer,
     OpenNotifications,
+    ClearNotifications,
     OpenQuickSwitcher,
     OpenUnifiedSearch,
     OpenSettings(SettingsTab),
@@ -1923,6 +1976,7 @@ impl fmt::Debug for UiAction {
             Self::CloseServerTab(v) => f.debug_tuple("CloseServerTab").field(v).finish(),
             Self::OpenAddServer => f.write_str("OpenAddServer"),
             Self::OpenNotifications => f.write_str("OpenNotifications"),
+            Self::ClearNotifications => f.write_str("ClearNotifications"),
             Self::OpenQuickSwitcher => f.write_str("OpenQuickSwitcher"),
             Self::OpenUnifiedSearch => f.write_str("OpenUnifiedSearch"),
             Self::OpenSettings(v) => f.debug_tuple("OpenSettings").field(v).finish(),

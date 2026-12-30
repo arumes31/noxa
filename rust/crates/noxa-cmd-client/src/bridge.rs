@@ -4260,6 +4260,16 @@ impl ClientUiBridge {
             }
             UiAction::OpenNotifications => {
                 self.ui_state.unread_notifications = 0;
+                for n in &mut self.ui_state.notifications {
+                    n.unread = false;
+                }
+                self.ui_state.dialog = DialogState::Notifications;
+                self.tray.clear_mentions();
+                self.sync_unread_tray();
+            }
+            UiAction::ClearNotifications => {
+                self.ui_state.notifications.clear();
+                self.ui_state.unread_notifications = 0;
                 self.tray.clear_mentions();
                 self.sync_unread_tray();
             }
