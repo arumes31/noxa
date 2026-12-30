@@ -7,14 +7,33 @@ use std::io::Write as _;
 use std::process::ExitCode;
 
 use noxa_cmd_client::{
-    AudioCueResolver, CliCommand, default_native_audio_playback, dispatch_cli, parse_cli_args,
-    run_native_client_app_on_runtime,
+    AudioCueResolver, CliCommand, USAGE, default_native_audio_playback, dispatch_cli,
+    parse_cli_args, run_native_client_app_on_runtime,
 };
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
+
+    let parsed = parse_cli_args(&args);
+    match &parsed {
+        Ok(CliCommand::Version) => {
+            if let Err(err) = writeln!(stdout, "{}", noxa_version::string()) {
+                let _ = writeln!(stderr, "noxa-client: {err}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliCommand::Help) => {
+            if let Err(err) = write!(stdout, "{USAGE}") {
+                let _ = writeln!(stderr, "noxa-client: {err}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -33,7 +52,7 @@ fn main() -> ExitCode {
     // Launch native eframe directly on the OS main thread (required on
     // Windows, macOS, and Wayland/X11 event loops), using the Tokio runtime
     // handle for background network/updater/E2EE tasks and clean on_exit shutdown.
-    let result = match parse_cli_args(&args) {
+    let result = match parsed {
         Ok(CliCommand::Run(cfg)) if !cfg.headless => {
             let audio_playback = default_native_audio_playback(AudioCueResolver::discover(
                 cfg.assets_dir.as_deref(),
