@@ -246,6 +246,16 @@ impl OpusLibrary {
             Err("opus.dll dynamic loading is only supported on Windows".to_owned())
         }
     }
+
+    /// Resolves another libopus export of the verified DLL. The address stays
+    /// valid while this library is alive.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn symbol(
+        &self,
+        name: &std::ffi::CStr,
+    ) -> Result<unsafe extern "system" fn() -> isize, String> {
+        self.inner.symbol(name)
+    }
 }
 
 /// RAII wrapper around one `libopus` 48 kHz stereo encoder instance.
@@ -599,6 +609,10 @@ mod win32_impl {
     }
 
     impl LoadedOpusModule {
+        pub(super) fn symbol(&self, name: &CStr) -> Result<RawProc, String> {
+            resolve_proc(self.module, name)
+        }
+
         #[allow(unsafe_code)]
         pub(super) fn load_verified(path: &Path, expected: &[u8; 32]) -> Result<Self, String> {
             let (_lock_guard, load_path_w) = open_and_verify_handle(path, expected)?;

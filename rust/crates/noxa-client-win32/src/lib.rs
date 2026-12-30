@@ -14,9 +14,11 @@ pub mod hotkeys;
 pub mod keyprotect;
 pub mod native_capture;
 pub mod opus_loader;
+pub mod opus_voice;
 pub mod rename;
 pub mod system;
 pub mod tray;
+pub mod wasapi;
 
 use std::sync::Arc;
 

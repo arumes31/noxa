@@ -18,6 +18,17 @@ tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
+# COM interfaces (WASAPI); windows-sys has none.
+windows = { version = "0.62.2", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
