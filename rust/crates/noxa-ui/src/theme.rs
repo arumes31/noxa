@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
@@ -747,38 +747,6 @@ fn font_data_with_weight(bytes: &'static [u8], weight: f32) -> Arc<FontData> {
     Arc::new(data)
 }
 
-/// All named font families registered by noXa so discovered OS fallback fonts
-/// apply uniformly across Regular, Medium, SemiBold, Bold, Display, and Mono text.
-fn all_noxa_font_families() -> Vec<InsertFontFamily> {
-    let families = [
-        FontFamily::Proportional,
-        FontFamily::Monospace,
-        FontFamily::Name(Arc::from("medium")),
-        FontFamily::Name(Arc::from("semibold")),
-        FontFamily::Name(Arc::from("bold")),
-        FontFamily::Name(Arc::from("display")),
-        FontFamily::Name(Arc::from("display-medium")),
-        FontFamily::Name(Arc::from("display-semibold")),
-        FontFamily::Name(Arc::from("display-bold")),
-        FontFamily::Name(Arc::from("mono-medium")),
-        FontFamily::Name(Arc::from("mono-semibold")),
-        FontFamily::Name(Arc::from("mono-bold")),
-    ];
-    families
-        .into_iter()
-        .map(|family| InsertFontFamily {
-            family,
-            priority: FontPriority::Lowest,
-        })
-        .collect()
-}
-
-struct OsFallbackCandidate {
-    name: &'static str,
-    path: PathBuf,
-    matches: fn(char) -> bool,
-}
-
 fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -811,7 +779,11 @@ fn is_arabic_or_hebrew_char(ch: char) -> bool {
 }
 
 fn is_indic_char(ch: char) -> bool {
-    matches!(ch as u32, 0x0900..=0x0E7F)
+    matches!(ch as u32, 0x0900..=0x0DFF)
+}
+
+fn is_thai_char(ch: char) -> bool {
+    matches!(ch as u32, 0x0E00..=0x0E7F)
 }
 
 fn is_emoji_or_symbol_char(ch: char) -> bool {
@@ -822,161 +794,177 @@ fn is_general_fallback_char(_ch: char) -> bool {
     true
 }
 
-/// Lazy on-demand OS fallback font provider registered via
+/// Lazy on-demand OS fallback font provider registered per font file via
 /// `egui::Context::add_font_provider`.
 ///
-/// Only reads an OS font file when a glyph is missing from bundled `Outfit` /
-/// `Sora` / `JetBrains Mono` and `egui`'s built-in default/emoji fonts, uses a
-/// bounded `File::open` + `.take(...)` read (no TOCTOU), and relies on
-/// `epaint`'s provider discovery path so a corrupted OS font logs a warning
-/// rather than panicking at startup.
-struct OsFallbackFontProvider {
-    candidates: Vec<OsFallbackCandidate>,
-    attempted: Mutex<HashSet<usize>>,
+/// Reads each OS font file at most once (cached in `OnceLock<Option<FontData>>`
+/// whose backing `Blob` is reference-counted so clones do not duplicate bytes),
+/// tracks attempted families per provider so Regular, Bold, SemiBold, Display,
+/// and Monospace families each receive the font on demand, and registers one
+/// provider per candidate file so `epaint` advances to the next candidate when
+/// an earlier file lacks the requested glyph (e.g. Thai or CJK Extension B).
+struct SingleOsFontProvider {
+    name: &'static str,
+    path: PathBuf,
+    matches: fn(char) -> bool,
+    cached_data: OnceLock<Option<FontData>>,
+    attempted_families: Mutex<HashSet<FontFamily>>,
 }
 
-impl OsFallbackFontProvider {
-    fn new() -> Self {
-        #[cfg(target_os = "windows")]
-        let candidates = {
-            let windir = std::env::var_os("WINDIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-            let fonts = windir.join("Fonts");
-            vec![
-                OsFallbackCandidate {
-                    name: "sys-segoe-ui",
-                    path: fonts.join("segoeui.ttf"),
-                    matches: is_arabic_or_hebrew_char,
-                },
-                OsFallbackCandidate {
-                    name: "sys-segoe-sym",
-                    path: fonts.join("seguisym.ttf"),
-                    matches: is_emoji_or_symbol_char,
-                },
-                OsFallbackCandidate {
-                    name: "sys-segoe-emoji",
-                    path: fonts.join("seguiemj.ttf"),
-                    matches: is_emoji_or_symbol_char,
-                },
-                OsFallbackCandidate {
-                    name: "sys-yugothic",
-                    path: fonts.join("YuGothR.ttc"),
-                    matches: is_kana_char,
-                },
-                OsFallbackCandidate {
-                    name: "sys-malgun",
-                    path: fonts.join("malgun.ttf"),
-                    matches: is_hangul_char,
-                },
-                OsFallbackCandidate {
-                    name: "sys-msyh",
-                    path: fonts.join("msyh.ttc"),
-                    matches: is_cjk_char,
-                },
-                OsFallbackCandidate {
-                    name: "sys-nirmala",
-                    path: fonts.join("Nirmala.ttc"),
-                    matches: is_indic_char,
-                },
-                OsFallbackCandidate {
-                    name: "sys-segoe-ui-general",
-                    path: fonts.join("segoeui.ttf"),
-                    matches: is_general_fallback_char,
-                },
-            ]
+fn os_fallback_font_providers() -> Vec<SingleOsFontProvider> {
+    let make =
+        |name: &'static str, path: PathBuf, matches: fn(char) -> bool| SingleOsFontProvider {
+            name,
+            path,
+            matches,
+            cached_data: OnceLock::new(),
+            attempted_families: Mutex::new(HashSet::new()),
         };
-        #[cfg(target_os = "macos")]
-        let candidates = vec![
-            OsFallbackCandidate {
-                name: "sys-geeza-pro",
-                path: PathBuf::from("/System/Library/Fonts/GeezaPro.ttc"),
-                matches: is_arabic_or_hebrew_char,
-            },
-            OsFallbackCandidate {
-                name: "sys-pingfang",
-                path: PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-                matches: |ch| is_cjk_char(ch) || is_kana_char(ch) || is_hangul_char(ch),
-            },
-            OsFallbackCandidate {
-                name: "sys-apple-symbols",
-                path: PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf"),
-                matches: is_emoji_or_symbol_char,
-            },
-            OsFallbackCandidate {
-                name: "sys-arial-unicode",
-                path: PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
-                matches: is_general_fallback_char,
-            },
-        ];
-        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        let candidates = vec![
-            OsFallbackCandidate {
-                name: "sys-noto-arabic",
-                path: PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"),
-                matches: is_arabic_or_hebrew_char,
-            },
-            OsFallbackCandidate {
-                name: "sys-noto-cjk",
-                path: PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-                matches: |ch| is_cjk_char(ch) || is_kana_char(ch) || is_hangul_char(ch),
-            },
-            OsFallbackCandidate {
-                name: "sys-noto-symbols",
-                path: PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"),
-                matches: is_emoji_or_symbol_char,
-            },
-            OsFallbackCandidate {
-                name: "sys-dejavu-sans",
-                path: PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-                matches: is_general_fallback_char,
-            },
-            OsFallbackCandidate {
-                name: "sys-noto-sans",
-                path: PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
-                matches: is_general_fallback_char,
-            },
-        ];
-
-        Self {
-            candidates,
-            attempted: Mutex::new(HashSet::new()),
-        }
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts = windir.join("Fonts");
+        vec![
+            make(
+                "sys-segoe-sym",
+                fonts.join("seguisym.ttf"),
+                is_emoji_or_symbol_char,
+            ),
+            make(
+                "sys-segoe-emoji",
+                fonts.join("seguiemj.ttf"),
+                is_emoji_or_symbol_char,
+            ),
+            make("sys-yugothic", fonts.join("YuGothR.ttc"), is_kana_char),
+            make("sys-malgun", fonts.join("malgun.ttf"), is_hangul_char),
+            make("sys-msyh", fonts.join("msyh.ttc"), is_cjk_char),
+            make("sys-simsun-extb", fonts.join("simsunb.ttf"), is_cjk_char),
+            make("sys-nirmala", fonts.join("Nirmala.ttc"), is_indic_char),
+            make("sys-leelawadee", fonts.join("leelawui.ttf"), is_thai_char),
+            make("sys-segoe-ui", fonts.join("segoeui.ttf"), |ch| {
+                is_arabic_or_hebrew_char(ch) || is_general_fallback_char(ch)
+            }),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            make(
+                "sys-geeza-pro",
+                PathBuf::from("/System/Library/Fonts/GeezaPro.ttc"),
+                is_arabic_or_hebrew_char,
+            ),
+            make(
+                "sys-pingfang",
+                PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+                |ch| is_cjk_char(ch) || is_kana_char(ch) || is_hangul_char(ch),
+            ),
+            make(
+                "sys-apple-symbols",
+                PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf"),
+                is_emoji_or_symbol_char,
+            ),
+            make(
+                "sys-devanagari",
+                PathBuf::from("/System/Library/Fonts/Supplemental/DevanagariMT.ttc"),
+                is_indic_char,
+            ),
+            make(
+                "sys-thonburi",
+                PathBuf::from("/System/Library/Fonts/Supplemental/Thonburi.ttc"),
+                is_thai_char,
+            ),
+            make(
+                "sys-arial-unicode",
+                PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+                is_general_fallback_char,
+            ),
+        ]
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        vec![
+            make(
+                "sys-noto-arabic",
+                PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"),
+                is_arabic_or_hebrew_char,
+            ),
+            make(
+                "sys-noto-cjk",
+                PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+                |ch| is_cjk_char(ch) || is_kana_char(ch) || is_hangul_char(ch),
+            ),
+            make(
+                "sys-noto-symbols",
+                PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"),
+                is_emoji_or_symbol_char,
+            ),
+            make(
+                "sys-noto-indic",
+                PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"),
+                is_indic_char,
+            ),
+            make(
+                "sys-noto-thai",
+                PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf"),
+                is_thai_char,
+            ),
+            make(
+                "sys-dejavu-sans",
+                PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                is_general_fallback_char,
+            ),
+            make(
+                "sys-noto-sans",
+                PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+                is_general_fallback_char,
+            ),
+        ]
     }
 }
 
-impl FontProvider for OsFallbackFontProvider {
+impl FontProvider for SingleOsFontProvider {
     fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
-        const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
+        // Bounded cap large enough for multi-weight CJK TTC collections (e.g. macOS PingFang.ttc ~80 MiB).
+        const MAX_FONT_BYTES: usize = 128 * 1024 * 1024;
         let first_ch = request.cluster.chars().next()?;
-        for (idx, cand) in self.candidates.iter().enumerate() {
-            if !(cand.matches)(first_ch) {
-                continue;
-            }
-            {
-                let mut attempted = self.attempted.lock().unwrap_or_else(|e| e.into_inner());
-                if !attempted.insert(idx) {
-                    continue;
-                }
-            }
-            let Ok(file) = std::fs::File::open(&cand.path) else {
-                continue;
-            };
-            let mut bytes = Vec::new();
-            let mut limited = file.take((MAX_FONT_BYTES as u64) + 1);
-            if limited.read_to_end(&mut bytes).is_err()
-                || bytes.is_empty()
-                || bytes.len() > MAX_FONT_BYTES
-            {
-                continue;
-            }
-            return Some(FontInsert::new(
-                cand.name,
-                FontData::from_owned(bytes),
-                all_noxa_font_families(),
-            ));
+        if !(self.matches)(first_ch) {
+            return None;
         }
-        None
+        {
+            let mut attempted = self
+                .attempted_families
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !attempted.insert(request.family.clone()) {
+                return None;
+            }
+        }
+        let data = self
+            .cached_data
+            .get_or_init(|| {
+                let file = std::fs::File::open(&self.path).ok()?;
+                let mut bytes = Vec::new();
+                let mut limited = file.take((MAX_FONT_BYTES as u64) + 1);
+                if limited.read_to_end(&mut bytes).is_err()
+                    || bytes.is_empty()
+                    || bytes.len() > MAX_FONT_BYTES
+                {
+                    return None;
+                }
+                Some(FontData::from_owned(bytes))
+            })
+            .as_ref()?;
+        Some(FontInsert::new(
+            self.name,
+            data.clone(),
+            vec![InsertFontFamily {
+                family: request.family.clone(),
+                priority: FontPriority::Lowest,
+            }],
+        ))
     }
 }
 
@@ -1178,5 +1166,7 @@ pub fn build_font_definitions() -> FontDefinitions {
 /// on-demand Arabic/CJK/Indic/Symbol glyph discovery.
 pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(build_font_definitions());
-    ctx.add_font_provider(Arc::new(OsFallbackFontProvider::new()));
+    for provider in os_fallback_font_providers() {
+        ctx.add_font_provider(Arc::new(provider));
+    }
 }

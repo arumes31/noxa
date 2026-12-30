@@ -464,6 +464,22 @@ fn render_server_tab(
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(7),
+                Stroke::new(2.0, c.border_accent),
+                StrokeKind::Inside,
+            );
+        }
+        if close_resp.has_focus() {
+            ui.painter().rect_stroke(
+                close_rect.shrink(1.0),
+                CornerRadius::same(4),
+                Stroke::new(2.0, c.border_accent),
+                StrokeKind::Inside,
+            );
+        }
         if active {
             // Top-edge accent line only (`workspace.css:46`)
             ui.painter().hline(
@@ -579,6 +595,14 @@ fn render_alpha_pill(ui: &mut Ui, theme: &Theme, label: &str) -> egui::Response 
             Stroke::new(1.0, c.border),
             StrokeKind::Inside,
         );
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(10),
+                Stroke::new(2.0, c.border_accent),
+                StrokeKind::Inside,
+            );
+        }
         ui.painter().galley(
             pos2(
                 rect.center().x - galley.size().x * 0.5,
@@ -616,6 +640,14 @@ fn render_bell_button(ui: &mut Ui, theme: &Theme, unread: u32) -> egui::Response
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(4),
+                Stroke::new(2.0, c.border_accent),
+                StrokeKind::Inside,
+            );
+        }
         let icon_r = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
         paint_icon(
             ui,
@@ -688,6 +720,14 @@ fn render_latency_pill(
         if resp.hovered() {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(4), c.bg_hover);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(4),
+                Stroke::new(2.0, c.border_accent),
+                StrokeKind::Inside,
+            );
         }
         let dot_c = pos2(rect.left() + 10.0, rect.center().y);
         if quality != ConnectionQuality::Unknown {
@@ -791,6 +831,14 @@ fn render_compact_search_kbd(ui: &mut Ui, theme: &Theme) -> egui::Response {
             Stroke::new(1.0, c.border),
             StrokeKind::Inside,
         );
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(5),
+                Stroke::new(2.0, c.border_accent),
+                StrokeKind::Inside,
+            );
+        }
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,

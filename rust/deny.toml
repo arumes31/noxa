@@ -35,6 +35,11 @@ confidence-threshold = 0.93
 allow = ["CDLA-Permissive-2.0"]
 crate = "webpki-roots"
 
+[[licenses.exceptions]]
+# Bundled egui/epaint fallback fonts (Ubuntu-Light, Hack, NotoEmoji-Regular, emoji-icon-font) for Unicode & monochrome Emoji fallback.
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+crate = "epaint_default_fonts"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

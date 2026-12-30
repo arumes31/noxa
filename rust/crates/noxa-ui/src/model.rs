@@ -1265,6 +1265,7 @@ pub struct AdminPanelState {
     pub invite_channel_id: i64,
     pub invite_access_kind: String,
     pub invite_url: String,
+    pub invite_active: bool,
     pub status_message: Option<String>,
 }
 
@@ -2059,7 +2060,6 @@ pub enum UiAction {
     // Settings
     ApplyTheme(ThemeId),
     SaveSettings(Box<Settings>),
-    ResetSettingsDefaults,
     RunConnectionBenchmark,
     ExportIdentity,
     RevokeDevice(String),
@@ -2338,7 +2338,6 @@ impl fmt::Debug for UiAction {
                 .finish(),
             Self::ApplyTheme(v) => f.debug_tuple("ApplyTheme").field(v).finish(),
             Self::SaveSettings(v) => f.debug_tuple("SaveSettings").field(v).finish(),
-            Self::ResetSettingsDefaults => f.write_str("ResetSettingsDefaults"),
             Self::RunConnectionBenchmark => f.write_str("RunConnectionBenchmark"),
             Self::ExportIdentity => f.write_str("ExportIdentity"),
             Self::RevokeDevice(v) => f.debug_tuple("RevokeDevice").field(v).finish(),

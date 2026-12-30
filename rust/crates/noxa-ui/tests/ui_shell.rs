@@ -3224,14 +3224,79 @@ fn wave2_privacy_direct_recipient_reset_defaults_and_fallback_fonts() {
         );
     }
     noxa_ui::install_fonts(&ctx);
-    let sample = "v0.7.57 → v0.7.58 | Привет | Ελληνικά | مرحبا | 中文 | 日本語 | 한국어 | 😀👍";
+    let sample =
+        "v0.7.57 → v0.7.58 | Привет | Ελληνικά | مرحبا | 中文 | 日本語 | 한국어 | สวัสดี | 𠮷 | 😀👍";
     let mut font_out = ctx.run_ui(raw_input_sized(800.0, 200.0), |ui| {
-        let galley = ui.painter().layout_no_wrap(
-            sample.to_owned(),
-            egui::FontId::proportional(14.0),
-            egui::Color32::WHITE,
-        );
-        assert!(galley.size().x > 100.0);
+        for fam in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Name(std::sync::Arc::from("bold")),
+            egui::FontFamily::Name(std::sync::Arc::from("semibold")),
+            egui::FontFamily::Monospace,
+        ] {
+            let galley = ui.painter().layout_no_wrap(
+                sample.to_owned(),
+                egui::FontId::new(14.0, fam),
+                egui::Color32::WHITE,
+            );
+            assert!(galley.size().x > 100.0);
+        }
     });
     font_out.textures_delta.clear();
+
+    // 4. Channel Invites tab switch must sync invite_channel_id to the active channel
+    // and clear any stale invite_url / invite_active from a previously viewed channel.
+    state.dialog = DialogState::Admin;
+    state.admin_panel.active_tab = AdminTab::Roles;
+    state.admin_panel.invite_channel_id = 1;
+    state.admin_panel.invite_url = "noxa://voice.example/invite/1#secret-channel-a".to_owned();
+    state.admin_panel.invite_active = true;
+    state.servers[0].channels.push(ChannelTreeItem {
+        id: 20,
+        parent_id: 0,
+        name: "ChannelB".to_owned(),
+        kind: ChannelKind::Voice,
+        ..Default::default()
+    });
+    state.servers[0].active_channel_id = 20;
+    run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (invite_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let invite_tab_rect = find_ak_node_rect(&invite_out, "Channel Invites")
+        .expect("Channel Invites tab button should be rendered");
+    let (_, tab_actions) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        invite_tab_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert_eq!(
+        state.admin_panel.invite_channel_id, 20,
+        "switching to Channel Invites must target the active channel (20), not stale channel 1"
+    );
+    assert!(
+        state.admin_panel.invite_url.is_empty(),
+        "switching invite channels must clear the previous channel's invite_url"
+    );
+    assert!(
+        !state.admin_panel.invite_active,
+        "switching invite channels must reset invite_active until loaded"
+    );
+    assert!(
+        tab_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::LoadAdminTab(AdminTab::ChannelInvites))),
+        "clicking Channel Invites must dispatch LoadAdminTab(ChannelInvites)"
+    );
 }

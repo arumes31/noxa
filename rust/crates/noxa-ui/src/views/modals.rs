@@ -2038,10 +2038,12 @@ fn render_admin_modal(
                     {
                         state.admin_panel.active_tab = tab;
                         if tab == AdminTab::ChannelInvites
-                            && state.admin_panel.invite_channel_id <= 0
                             && active_ch_id > 0
+                            && state.admin_panel.invite_channel_id != active_ch_id
                         {
                             state.admin_panel.invite_channel_id = active_ch_id;
+                            state.admin_panel.invite_url.clear();
+                            state.admin_panel.invite_active = false;
                         }
                         actions.push(UiAction::LoadAdminTab(tab));
                     }
@@ -2484,16 +2486,27 @@ fn render_admin_modal(
                     } else {
                         state.admin_panel.invite_access_kind.clone()
                     };
+                    let target_ch_id = if state.admin_panel.invite_channel_id > 0 {
+                        state.admin_panel.invite_channel_id
+                    } else {
+                        active_ch_id
+                    };
+                    let target_ch_name = state
+                        .active_server()
+                        .and_then(|s| s.channels.iter().find(|ch| ch.id == target_ch_id))
+                        .map(|ch| sanitize_display_text(&ch.name))
+                        .unwrap_or_else(|| active_ch_name.clone());
                     let has_link = !state.admin_panel.invite_url.trim().is_empty();
+                    let is_active = state.admin_panel.invite_active || has_link;
                     let card_w = ((ui.available_width() - 24.0) / 3.0).max(120.0);
                     ui.horizontal(|ui| {
                         for (title, val, tone_col) in [
-                            ("Channel", format!("# {active_ch_name}"), c.text),
+                            ("Channel", format!("# {target_ch_name}"), c.text),
                             ("Access Mode", sanitize_display_text(&access_kind), c.online),
                             (
                                 "Invite Link",
-                                if has_link { "Active" } else { "None" }.to_owned(),
-                                if has_link { c.accent } else { c.text_faint },
+                                if is_active { "Active" } else { "None" }.to_owned(),
+                                if is_active { c.accent } else { c.text_faint },
                             ),
                         ] {
                             egui::Frame::NONE
@@ -2550,10 +2563,10 @@ fn render_admin_modal(
                     );
                     ui.add_space(4.0);
                     let clean_url = sanitize_display_text(&state.admin_panel.invite_url);
-                    let target_ch_id = if state.admin_panel.invite_channel_id > 0 {
-                        state.admin_panel.invite_channel_id
+                    let url_hint = if is_active && !has_link {
+                        "Active invite link (regenerate to reveal a new URL)"
                     } else {
-                        active_ch_id
+                        "No active invite link"
                     };
                     ui.horizontal(|ui| {
                         let url_w = (ui.available_width() - 108.0).max(160.0);
@@ -2561,7 +2574,7 @@ fn render_admin_modal(
                         let url_resp = ui.add(
                             TextEdit::singleline(&mut readonly_slice)
                                 .id_salt("invite-url")
-                                .hint_text("No active invite link")
+                                .hint_text(url_hint)
                                 .desired_width(url_w)
                                 .font(theme.typography.mono_font(theme.typography.sm))
                                 .text_color(c.text),
@@ -2597,7 +2610,7 @@ fn render_admin_modal(
                             theme,
                             "Revoke Invite",
                             ButtonVariant::Danger,
-                            has_link,
+                            is_active,
                         )
                         .clicked()
                         {

@@ -909,7 +909,7 @@ struct ConnState {
     next_pending_id: u64,
     media_roster: MediaRoster,
     probe_until: Option<Instant>,
-    last_ping_sent: Option<(u64, Instant)>,
+    pending_pings: std::collections::VecDeque<(u64, Instant)>,
     transfer_epoch: u64,
     accepting_transfers: bool,
     outbox_server: Option<OutboxServerBinding>,
@@ -959,7 +959,7 @@ impl Default for ConnState {
             next_pending_id: 0,
             media_roster: MediaRoster::new(),
             probe_until: None,
-            last_ping_sent: None,
+            pending_pings: std::collections::VecDeque::new(),
             transfer_epoch: 0,
             accepting_transfers: false,
             outbox_server: None,
@@ -2635,14 +2635,17 @@ impl ConnManager {
                     return;
                 }
                 let sent_at = Instant::now();
-                {
-                    let mut st = cm.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if st.epoch == epoch && !st.closed {
-                        st.last_ping_sent = Some((epoch, sent_at));
-                    }
-                }
                 match cm.write_on(epoch, MSG_PING, &Ping).await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        let mut st = cm.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if st.epoch == epoch && !st.closed {
+                            st.pending_pings.retain(|(e, _)| *e == epoch);
+                            if st.pending_pings.len() >= 8 {
+                                st.pending_pings.pop_front();
+                            }
+                            st.pending_pings.push_back((epoch, sent_at));
+                        }
+                    }
                     Err(ConnError::SendQueueFull) => {
                         warn!("heartbeat skipped: control send queue full epoch={epoch}");
                     }
@@ -3349,12 +3352,25 @@ impl ConnManager {
             MSG_PONG => {
                 let rtt_ms = {
                     let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.last_ping_sent
-                        .take()
-                        .filter(|(e, _)| *e == epoch)
-                        .map(|(_, sent)| {
-                            sent.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32
-                        })
+                    if st.epoch == epoch {
+                        let mut matched = None;
+                        while let Some((e, sent)) = st.pending_pings.front().copied() {
+                            if e < epoch {
+                                st.pending_pings.pop_front();
+                            } else if e == epoch {
+                                st.pending_pings.pop_front();
+                                matched =
+                                    Some(sent.elapsed().as_millis().clamp(1, u32::MAX as u128)
+                                        as u32);
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        matched
+                    } else {
+                        None
+                    }
                 };
                 if let Some(ms) = rtt_ms {
                     self.emit("latency", serde_json::json!({ "rtt_ms": ms }));

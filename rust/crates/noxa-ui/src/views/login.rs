@@ -91,6 +91,7 @@ pub fn render(
             .id_salt("login-screen-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let scroll_origin_y = ui.min_rect().top();
                 // Top action strip: Check for Updates (top-left) + Pause / Play motion toggle (top-right)
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
@@ -177,8 +178,8 @@ pub fn render(
                     });
 
                     // Anchor centered identity & version footnote to bottom of viewport (`login.css`)
-                    // using content-space coordinates so scrolling never expands the spacer.
-                    let used_h = (ui.cursor().top() - ui.min_rect().top()).max(0.0);
+                    // using content-space coordinates from the scroll origin so scrolling never expands the spacer.
+                    let used_h = (ui.cursor().top() - scroll_origin_y).max(0.0);
                     let remaining_to_bottom = (viewport.height() - used_h - 34.0).max(20.0);
                     ui.add_space(remaining_to_bottom);
                     render_identity_footer(ui, theme, state);

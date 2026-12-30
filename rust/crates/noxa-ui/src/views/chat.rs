@@ -917,8 +917,9 @@ fn render_channel_tab_strip(
                         if render_center_tab(ui, theme, Icon::Screen, "Stage", stage_sel).clicked()
                         {
                             srv.center_mode = CenterViewMode::Stage;
-                            if srv.composer_scope == ComposerScope::Direct {
+                            if srv.composer_scope != ComposerScope::Channel {
                                 srv.composer_scope = ComposerScope::Channel;
+                                actions.push(UiAction::SetComposerScope(ComposerScope::Channel));
                             }
                         }
                     }
@@ -1173,7 +1174,8 @@ fn render_chat_body_and_composer(
         srv.active_channel_id,
         srv.active_dm_id.as_deref().unwrap_or(""),
     ));
-    let row_width = (ui.available_width() - 32.0).max(160.0);
+    let h_margin: i8 = if embedded { 10 } else { 24 };
+    let row_width = (ui.available_width() - f32::from(h_margin) * 2.0).max(160.0);
     let mut cache = ui
         .ctx()
         .data(|d| d.get_temp::<ChatHeightCache>(cache_id).unwrap_or_default());
@@ -1250,23 +1252,30 @@ fn render_chat_body_and_composer(
             .stick_to_bottom(true)
             .show_viewport(ui, |ui, viewport| {
                 egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(if embedded { 10 } else { 24 }, 14))
+                    .inner_margin(egui::Margin::symmetric(h_margin, 14))
                     .show(ui, |ui| {
                         ui.set_min_width(row_width);
                         if visible_count == 0 {
-                            let empty_msg = if srv.center_mode == CenterViewMode::DirectMessages
-                                && srv.active_dm().is_none()
-                            {
-                                "Select a direct message conversation from the sidebar."
-                            } else if srv.voice_channel_id <= 0 && srv.active_channel_id <= 0 {
-                                "Join a channel to see its chat — or pick global/direct below."
+                            let has_filter = !srv.chat_search_query.trim().is_empty();
+                            let empty_msg = if has_filter {
+                                "No messages match your search."
+                            } else if srv.center_mode == CenterViewMode::DirectMessages {
+                                if srv.active_dm().is_none() {
+                                    "Select a direct message conversation from the sidebar."
+                                } else {
+                                    "No messages in this conversation yet."
+                                }
+                            } else if srv.composer_scope == ComposerScope::Server {
+                                "No server-wide messages yet."
+                            } else if srv.active_channel_id <= 0 && srv.voice_channel_id <= 0 {
+                                "Join a channel to see its chat — or pick Server below."
                             } else if srv
                                 .active_channel()
-                                .is_some_and(|ch| ch.name.eq_ignore_ascii_case("lobby"))
+                                .is_some_and(|ch| ch.system_kind == "home")
                             {
                                 "Chat is disabled in the Lobby. Join a voice channel, use a text channel, or send a direct message."
                             } else {
-                                "Join a channel to see its chat — or pick global/direct below."
+                                "No messages in this channel yet."
                             };
                             ui.label(
                                 egui::RichText::new(empty_msg)
@@ -2032,17 +2041,18 @@ fn render_channel_message_row(
             })
             .response;
 
-        // Floating overlay hover action bar (`midnight.css .msg-actions`, top-right of row, zero layout shift)
+        // Floating overlay hover action bar (`midnight.css .msg-actions`, top-right of row, zero layout shift).
+        // Buttons stay mounted for keyboard focus traversal; only visuals are gated on `show_toolbar`.
+        let btn_count = 5 + usize::from(allow_thread_drawer) + usize::from(msg.is_self);
+        let bar_w = (btn_count as f32) * 26.0 + 8.0;
+        let bar_rect = Rect::from_min_size(
+            pos2(
+                (frame_resp.rect.right() - bar_w - 6.0).max(frame_resp.rect.left() + 4.0),
+                (frame_resp.rect.top() - 6.0).max(ui.clip_rect().top()),
+            ),
+            vec2(bar_w, 26.0),
+        );
         if show_toolbar {
-            let btn_count = 5 + usize::from(allow_thread_drawer) + usize::from(msg.is_self);
-            let bar_w = (btn_count as f32) * 26.0 + 8.0;
-            let bar_rect = Rect::from_min_size(
-                pos2(
-                    (frame_resp.rect.right() - bar_w - 6.0).max(frame_resp.rect.left() + 4.0),
-                    (frame_resp.rect.top() - 6.0).max(ui.clip_rect().top()),
-                ),
-                vec2(bar_w, 26.0),
-            );
             ui.painter().rect(
                 bar_rect,
                 CornerRadius::same(7),
@@ -2050,135 +2060,135 @@ fn render_channel_message_row(
                 c.border_stroke(),
                 StrokeKind::Inside,
             );
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(bar_rect.shrink(2.0)),
-                |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let copy_r = icon_button_sized_visible(
-                            ui,
-                            theme,
-                            Icon::Copy,
-                            "Copy message text",
-                            vec2(24.0, 22.0),
-                            false,
-                            false,
-                            true,
-                        );
-                        any_action_focused |= copy_r.has_focus();
-                        if copy_r.clicked() {
-                            ui.ctx().copy_text(safe_body.clone());
-                            actions.push(UiAction::CopyMessageText(msg.id));
-                        }
-
-                        let react_r = icon_button_sized_visible(
-                            ui,
-                            theme,
-                            Icon::Emoji,
-                            "Quick react",
-                            vec2(24.0, 22.0),
-                            false,
-                            false,
-                            true,
-                        );
-                        any_action_focused |= react_r.has_focus();
-                        if react_r.clicked() {
-                            actions.push(UiAction::ToggleReaction {
-                                message_id: msg.id,
-                                emoji: "👍".to_owned(),
-                            });
-                        }
-
-                        let reply_r = icon_button_sized_visible(
-                            ui,
-                            theme,
-                            Icon::Reply,
-                            "Reply to message",
-                            vec2(24.0, 22.0),
-                            false,
-                            false,
-                            true,
-                        );
-                        any_action_focused |= reply_r.has_focus();
-                        if reply_r.clicked() {
-                            actions.push(UiAction::ReplyToMessage(msg.id));
-                        }
-
-                        if allow_thread_drawer {
-                            let thread_r = icon_button_sized_visible(
-                                ui,
-                                theme,
-                                Icon::Thread,
-                                "Open thread",
-                                vec2(24.0, 22.0),
-                                false,
-                                false,
-                                true,
-                            );
-                            any_action_focused |= thread_r.has_focus();
-                            if thread_r.clicked() {
-                                *open_thread_local = Some(msg.id);
-                            }
-                        }
-
-                        let pin_r = icon_button_sized_visible(
-                            ui,
-                            theme,
-                            Icon::Pin,
-                            if msg.pinned {
-                                "Unpin message"
-                            } else {
-                                "Pin message"
-                            },
-                            vec2(24.0, 22.0),
-                            msg.pinned,
-                            false,
-                            true,
-                        );
-                        any_action_focused |= pin_r.has_focus();
-                        if pin_r.clicked() {
-                            actions.push(UiAction::TogglePinMessage(msg.id));
-                        }
-
-                        let save_r = icon_button_sized_visible(
-                            ui,
-                            theme,
-                            Icon::Bookmark,
-                            if msg.saved {
-                                "Remove from saved"
-                            } else {
-                                "Save message"
-                            },
-                            vec2(24.0, 22.0),
-                            msg.saved,
-                            false,
-                            true,
-                        );
-                        any_action_focused |= save_r.has_focus();
-                        if save_r.clicked() {
-                            actions.push(UiAction::ToggleSaveMessage(msg.id));
-                        }
-
-                        if msg.is_self {
-                            let del_r = icon_button_sized_visible(
-                                ui,
-                                theme,
-                                Icon::Trash,
-                                "Delete message",
-                                vec2(24.0, 22.0),
-                                false,
-                                true,
-                                true,
-                            );
-                            any_action_focused |= del_r.has_focus();
-                            if del_r.clicked() {
-                                actions.push(UiAction::DeleteMessage(msg.id));
-                            }
-                        }
-                    });
-                },
-            );
         }
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(bar_rect.shrink(2.0)),
+            |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let copy_r = icon_button_sized_visible(
+                        ui,
+                        theme,
+                        Icon::Copy,
+                        "Copy message text",
+                        vec2(24.0, 22.0),
+                        false,
+                        false,
+                        show_toolbar,
+                    );
+                    any_action_focused |= copy_r.has_focus();
+                    if copy_r.clicked() {
+                        ui.ctx().copy_text(safe_body.clone());
+                        actions.push(UiAction::CopyMessageText(msg.id));
+                    }
+
+                    let react_r = icon_button_sized_visible(
+                        ui,
+                        theme,
+                        Icon::Emoji,
+                        "Quick react",
+                        vec2(24.0, 22.0),
+                        false,
+                        false,
+                        show_toolbar,
+                    );
+                    any_action_focused |= react_r.has_focus();
+                    if react_r.clicked() {
+                        actions.push(UiAction::ToggleReaction {
+                            message_id: msg.id,
+                            emoji: "👍".to_owned(),
+                        });
+                    }
+
+                    let reply_r = icon_button_sized_visible(
+                        ui,
+                        theme,
+                        Icon::Reply,
+                        "Reply to message",
+                        vec2(24.0, 22.0),
+                        false,
+                        false,
+                        show_toolbar,
+                    );
+                    any_action_focused |= reply_r.has_focus();
+                    if reply_r.clicked() {
+                        actions.push(UiAction::ReplyToMessage(msg.id));
+                    }
+
+                    if allow_thread_drawer {
+                        let thread_r = icon_button_sized_visible(
+                            ui,
+                            theme,
+                            Icon::Thread,
+                            "Open thread",
+                            vec2(24.0, 22.0),
+                            false,
+                            false,
+                            show_toolbar,
+                        );
+                        any_action_focused |= thread_r.has_focus();
+                        if thread_r.clicked() {
+                            *open_thread_local = Some(msg.id);
+                        }
+                    }
+
+                    let pin_r = icon_button_sized_visible(
+                        ui,
+                        theme,
+                        Icon::Pin,
+                        if msg.pinned {
+                            "Unpin message"
+                        } else {
+                            "Pin message"
+                        },
+                        vec2(24.0, 22.0),
+                        msg.pinned,
+                        false,
+                        show_toolbar,
+                    );
+                    any_action_focused |= pin_r.has_focus();
+                    if pin_r.clicked() {
+                        actions.push(UiAction::TogglePinMessage(msg.id));
+                    }
+
+                    let save_r = icon_button_sized_visible(
+                        ui,
+                        theme,
+                        Icon::Bookmark,
+                        if msg.saved {
+                            "Remove from saved"
+                        } else {
+                            "Save message"
+                        },
+                        vec2(24.0, 22.0),
+                        msg.saved,
+                        false,
+                        show_toolbar,
+                    );
+                    any_action_focused |= save_r.has_focus();
+                    if save_r.clicked() {
+                        actions.push(UiAction::ToggleSaveMessage(msg.id));
+                    }
+
+                    if msg.is_self {
+                        let del_r = icon_button_sized_visible(
+                            ui,
+                            theme,
+                            Icon::Trash,
+                            "Delete message",
+                            vec2(24.0, 22.0),
+                            false,
+                            true,
+                            show_toolbar,
+                        );
+                        any_action_focused |= del_r.has_focus();
+                        if del_r.clicked() {
+                            actions.push(UiAction::DeleteMessage(msg.id));
+                        }
+                    }
+                });
+            },
+        );
 
         frame_resp.container_context_menu(|ui| {
             render_message_context_menu(ui, msg, allow_thread_drawer, actions, open_thread_local);

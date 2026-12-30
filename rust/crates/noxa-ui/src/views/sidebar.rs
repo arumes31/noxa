@@ -782,12 +782,7 @@ pub fn render(
                                                     enabled: true,
                                                 },
                                             ];
-                                            if ch_id <= 0
-                                                || matches!(
-                                                    ch.system_kind.as_str(),
-                                                    "home" | "echo"
-                                                )
-                                            {
+                                            if ch_id <= 0 || !ch.system_kind.is_empty() {
                                                 items.retain(|it| it.id != "delete_ch");
                                             }
                                             if let Some(act) = context_menu_items(ui, theme, &items)
@@ -842,6 +837,14 @@ pub fn render(
                                                 vec2(m_avail, 36.0),
                                                 Sense::click(),
                                             );
+                                            m_resp.widget_info(|| {
+                                                WidgetInfo::selected(
+                                                    Role::ListItem,
+                                                    true,
+                                                    is_inspected,
+                                                    &display_nick,
+                                                )
+                                            });
                                             mem_block_bottom = m_outer.bottom() - 2.0;
                                             let m_rect = Rect::from_min_max(
                                                 pos2(guide_x + 7.0, m_outer.top() + 1.0),
@@ -854,6 +857,14 @@ pub fn render(
                                                         m_rect,
                                                         CornerRadius::same(5),
                                                         c.bg_hover,
+                                                    );
+                                                }
+                                                if m_resp.has_focus() {
+                                                    ui.painter().rect_stroke(
+                                                        m_rect.shrink(1.0),
+                                                        CornerRadius::same(5),
+                                                        Stroke::new(2.0, c.border_accent),
+                                                        StrokeKind::Inside,
                                                     );
                                                 }
 

@@ -31,7 +31,7 @@ use noxa_client::ratchet::{
 use noxa_client::runtime::{EventSink, set_audio_state, set_screen_share, set_video_quality};
 use noxa_client::security::external_url::external_url;
 use noxa_client::security::srv::canonical_server_destination;
-use noxa_client::settings::{RecentServer, Settings, default_settings, is_in_dnd_quiet_hours};
+use noxa_client::settings::{RecentServer, Settings, is_in_dnd_quiet_hours};
 use noxa_client::tofu::{KnownServers, TrustStatus, normalize_fingerprint};
 use noxa_client_updater::{
     CancelToken, ReconnectCoordinator, RestartHooks, UpdateInfo, UpdatePhase, UpdaterEngine,
@@ -283,6 +283,7 @@ pub enum BridgeAsyncOutcome {
     },
     WebhooksLoaded {
         tab_id: String,
+        channel_id: i64,
         result: Result<WebhookResult, String>,
     },
     ChannelInviteLoaded {
@@ -779,7 +780,10 @@ pub struct ClientUiBridge {
     role_policy_revision: HashMap<String, i64>,
     server_roles_by_tab: HashMap<String, HashMap<i64, Role>>,
     admin_roles_tab_id: Option<String>,
+    admin_panel_tab_id: Option<String>,
+    webhooks_channel_id: i64,
     webhook_channel_by_id: HashMap<String, i64>,
+    invite_url_cache: HashMap<(String, i64), String>,
     reconnect_attempt_by_tab: HashMap<String, u32>,
     reconnect_tasks_by_tab: HashMap<String, tokio::task::JoinHandle<()>>,
     reconnect_disabled_tabs: HashSet<String>,
@@ -1116,7 +1120,10 @@ impl ClientUiBridge {
             role_policy_revision: HashMap::new(),
             server_roles_by_tab: HashMap::new(),
             admin_roles_tab_id: None,
+            admin_panel_tab_id: None,
+            webhooks_channel_id: 0,
             webhook_channel_by_id: HashMap::new(),
+            invite_url_cache: HashMap::new(),
             reconnect_attempt_by_tab: HashMap::new(),
             reconnect_tasks_by_tab: HashMap::new(),
             reconnect_disabled_tabs: HashSet::new(),
@@ -1482,6 +1489,7 @@ impl ClientUiBridge {
             count += 1;
             self.project_local_ratchet_message(Some(&ev.tab_id), *ev.record, ev.is_new);
         }
+        self.sync_admin_panel_active_tab();
         count
     }
 
@@ -2226,7 +2234,8 @@ impl ClientUiBridge {
                 };
                 let tab_id = self.ui_state.servers[idx].tab_id.clone();
                 let sharing = data
-                    .get("sharing")
+                    .get("active")
+                    .or_else(|| data.get("sharing"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let cid = data.get("client_id").and_then(Value::as_str).unwrap_or("");
@@ -2242,11 +2251,11 @@ impl ClientUiBridge {
                             .cloned()
                     })
                     .unwrap_or_else(|| cid.to_owned());
-                if !uid.is_empty()
-                    && let Some(m) = self.ui_state.servers[idx]
-                        .members
-                        .iter_mut()
-                        .find(|m| m.unique_id == uid)
+                if (!uid.is_empty() || !cid.is_empty())
+                    && let Some(m) = self.ui_state.servers[idx].members.iter_mut().find(|m| {
+                        (!uid.is_empty() && m.unique_id == uid)
+                            || (!cid.is_empty() && m.client_id == cid)
+                    })
                 {
                     m.streaming = sharing;
                 }
@@ -5155,11 +5164,17 @@ impl ClientUiBridge {
                     }
                 }
             }
-            BridgeAsyncOutcome::WebhooksLoaded { tab_id, result } => {
+            BridgeAsyncOutcome::WebhooksLoaded {
+                tab_id,
+                channel_id,
+                result,
+            } => {
+                self.sync_admin_panel_active_tab();
                 if !self
                     .ui_state
                     .active_server()
-                    .is_some_and(|s| s.tab_id == tab_id)
+                    .is_some_and(|s| s.tab_id == tab_id && s.active_channel_id == channel_id)
+                    || self.webhooks_channel_id != channel_id
                 {
                     return;
                 }
@@ -5191,6 +5206,8 @@ impl ClientUiBridge {
                             .collect();
                     }
                     Err(err) => {
+                        self.webhook_channel_by_id.clear();
+                        self.ui_state.admin_panel.webhooks.clear();
                         self.ui_state.admin_panel.status_message = Some(err);
                     }
                 }
@@ -5201,28 +5218,44 @@ impl ClientUiBridge {
                 notify_on_success,
                 result,
             } => {
-                if !self
-                    .ui_state
-                    .active_server()
-                    .is_some_and(|s| s.tab_id == tab_id)
-                {
-                    return;
-                }
+                self.sync_admin_panel_active_tab();
                 match result {
                     Ok(res) => {
-                        if self.ui_state.admin_panel.invite_channel_id == channel_id {
+                        // Cache regenerated invite URL keyed by (tab_id, channel_id) even if the
+                        // user switched tabs or channels while the request was in flight, because
+                        // subsequent `get` responses cannot recover the plaintext token.
+                        if !res.token.is_empty() {
+                            let host = self
+                                .ui_state
+                                .servers
+                                .iter()
+                                .find(|s| s.tab_id == tab_id)
+                                .map(|s| s.addr.as_str())
+                                .unwrap_or("");
+                            let url = format!("noxa://{host}/invite/{channel_id}#{}", res.token);
+                            self.invite_url_cache
+                                .insert((tab_id.clone(), channel_id), url);
+                        } else if !res.active {
+                            self.invite_url_cache.remove(&(tab_id.clone(), channel_id));
+                        }
+                        if self
+                            .ui_state
+                            .active_server()
+                            .is_some_and(|s| s.tab_id == tab_id)
+                            && self.ui_state.admin_panel.invite_channel_id == channel_id
+                        {
                             if !res.access.is_empty() {
                                 self.ui_state.admin_panel.invite_access_kind = res.access;
                             }
-                            if !res.token.is_empty() {
-                                let host = self
-                                    .ui_state
-                                    .active_server()
-                                    .map(|s| s.addr.as_str())
-                                    .unwrap_or("");
-                                self.ui_state.admin_panel.invite_url =
-                                    format!("noxa://{host}/invite/{channel_id}#{}", res.token);
-                            } else if !res.active {
+                            self.ui_state.admin_panel.invite_active =
+                                res.active || !res.token.is_empty();
+                            if self.ui_state.admin_panel.invite_active {
+                                self.ui_state.admin_panel.invite_url = self
+                                    .invite_url_cache
+                                    .get(&(tab_id, channel_id))
+                                    .cloned()
+                                    .unwrap_or_default();
+                            } else {
                                 self.ui_state.admin_panel.invite_url.clear();
                             }
                         }
@@ -5235,6 +5268,17 @@ impl ClientUiBridge {
                         }
                     }
                     Err(err) => {
+                        if !notify_on_success
+                            && self
+                                .ui_state
+                                .active_server()
+                                .is_some_and(|s| s.tab_id == tab_id)
+                            && self.ui_state.admin_panel.invite_channel_id == channel_id
+                        {
+                            self.ui_state.admin_panel.invite_url.clear();
+                            self.ui_state.admin_panel.invite_active = false;
+                            self.ui_state.admin_panel.status_message = Some(err.clone());
+                        }
                         if notify_on_success {
                             let clean_err = sanitize_display_text(&err);
                             self.push_toast("Channel invite", &clean_err, ToastTone::Error);
@@ -5300,6 +5344,7 @@ impl ClientUiBridge {
     }
 
     fn dispatch_action_inner(&mut self, action: UiAction, already_toggled: bool) {
+        self.sync_admin_panel_active_tab();
         match action {
             // Window chrome (ADR-001)
             UiAction::WindowMinimize => {
@@ -5432,14 +5477,24 @@ impl ClientUiBridge {
                 }
             }
             UiAction::OpenAdminPanel(tab) => {
+                self.sync_admin_panel_active_tab();
                 if tab == AdminTab::ChannelInvites
-                    && let Some(ch_id) = self
+                    && let Some((tab_id, ch_id)) = self
                         .ui_state
                         .active_server()
-                        .map(|s| s.active_channel_id)
-                        .filter(|&id| id > 0)
+                        .map(|s| (s.tab_id.clone(), s.active_channel_id))
+                        .filter(|(_, id)| *id > 0)
+                    && self.ui_state.admin_panel.invite_channel_id != ch_id
                 {
                     self.ui_state.admin_panel.invite_channel_id = ch_id;
+                    self.ui_state.admin_panel.invite_url = self
+                        .invite_url_cache
+                        .get(&(tab_id, ch_id))
+                        .cloned()
+                        .unwrap_or_default();
+                    self.ui_state.admin_panel.invite_active =
+                        !self.ui_state.admin_panel.invite_url.is_empty();
+                    self.ui_state.admin_panel.invite_access_kind.clear();
                 }
                 self.ui_state.admin_panel.active_tab = tab;
                 self.ui_state.dialog = DialogState::Admin;
@@ -6937,39 +6992,54 @@ impl ClientUiBridge {
                 message_id,
                 new_text,
             } => {
-                if let Some((tab_id, ch_id)) = self
-                    .ui_state
-                    .active_server()
-                    .map(|s| (s.tab_id.clone(), s.active_channel_id))
-                    && message_id < LOCAL_RATCHET_MSG_ID_BASE
-                    && let Ok(id_i64) = i64::try_from(message_id)
-                    && self.app.connected()
-                {
-                    let app = Arc::clone(&self.app);
-                    let tx = self.event_tx.clone();
-                    let repaint = Arc::clone(&self.repaint_ctx);
-                    let _ = self.spawn_task(async move {
-                        let result = app
-                            .chat_edit_message_for_tab(&tab_id, ch_id, id_i64, &new_text, 0)
-                            .await
-                            .map(|_| "Message updated".to_owned());
-                        let _ = tx
-                            .send(BridgeEvent::AsyncOutcome(
-                                BridgeAsyncOutcome::MutationNotice {
-                                    title: "Edit message".to_owned(),
-                                    result,
-                                },
-                            ))
-                            .await;
-                        wake_repaint(&repaint);
-                    });
+                if let Some((tab_id, is_dm, ch_id)) = self.ui_state.active_server().map(|s| {
+                    let is_dm = s.center_mode == CenterViewMode::DirectMessages;
+                    let scope_ch = if s.composer_scope == ComposerScope::Server {
+                        0
+                    } else {
+                        s.active_channel_id
+                    };
+                    (s.tab_id.clone(), is_dm, scope_ch)
+                }) {
+                    if is_dm || message_id >= LOCAL_RATCHET_MSG_ID_BASE {
+                        self.push_toast(
+                            "Edit message",
+                            "Editing direct or private group messages is not yet supported.",
+                            ToastTone::Info,
+                        );
+                    } else if let Ok(id_i64) = i64::try_from(message_id)
+                        && self.app.connected()
+                    {
+                        let app = Arc::clone(&self.app);
+                        let tx = self.event_tx.clone();
+                        let repaint = Arc::clone(&self.repaint_ctx);
+                        let _ = self.spawn_task(async move {
+                            let result = app
+                                .chat_edit_message_for_tab(&tab_id, ch_id, id_i64, &new_text, 0)
+                                .await
+                                .map(|_| "Message updated".to_owned());
+                            let _ = tx
+                                .send(BridgeEvent::AsyncOutcome(
+                                    BridgeAsyncOutcome::MutationNotice {
+                                        title: "Edit message".to_owned(),
+                                        result,
+                                    },
+                                ))
+                                .await;
+                            wake_repaint(&repaint);
+                        });
+                    }
                 }
             }
             UiAction::DeleteMessage(msg_id) => {
-                if msg_id >= LOCAL_RATCHET_MSG_ID_BASE {
+                let is_dm = self
+                    .ui_state
+                    .active_server()
+                    .is_some_and(|s| s.center_mode == CenterViewMode::DirectMessages);
+                if is_dm || msg_id >= LOCAL_RATCHET_MSG_ID_BASE {
                     self.push_toast(
                         "Delete message",
-                        "Deleting encrypted direct messages is not yet supported.",
+                        "Deleting direct or private group messages is not yet supported.",
                         ToastTone::Info,
                     );
                 } else if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
@@ -7075,15 +7145,6 @@ impl ClientUiBridge {
             }
             UiAction::SaveSettings(boxed) => {
                 self.save_settings_inner(*boxed, true);
-            }
-            UiAction::ResetSettingsDefaults => {
-                let cur = self.app.get_settings();
-                let mut reset = default_settings();
-                reset.bookmarks = cur.bookmarks;
-                reset.recents = cur.recents;
-                reset.contacts = cur.contacts;
-                reset.e2ee_verified = cur.e2ee_verified;
-                self.save_settings_inner(reset, true);
             }
             UiAction::RunConnectionBenchmark => {
                 let sec = self.app.connection_security();
@@ -7476,9 +7537,11 @@ impl ClientUiBridge {
             }
             UiAction::RevokeChannelInvite { channel_id } => {
                 self.ui_state.admin_panel.invite_url.clear();
+                self.ui_state.admin_panel.invite_active = false;
                 if self.app.connected()
                     && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
                 {
+                    self.invite_url_cache.remove(&(tab_id.clone(), channel_id));
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
                     let repaint = Arc::clone(&self.repaint_ctx);
@@ -7830,8 +7893,17 @@ impl ClientUiBridge {
 
     // --- Internal helpers ----------------------------------------------------
 
+    fn sync_admin_panel_active_tab(&mut self) {
+        let cur_tab = self.ui_state.active_server().map(|s| s.tab_id.clone());
+        if self.admin_panel_tab_id != cur_tab {
+            self.clear_admin_panel_tab_data();
+            self.admin_panel_tab_id = cur_tab;
+        }
+    }
+
     fn clear_admin_panel_tab_data(&mut self) {
         self.admin_roles_tab_id = None;
+        self.webhooks_channel_id = 0;
         self.webhook_channel_by_id.clear();
         let ap = &mut self.ui_state.admin_panel;
         ap.roles.clear();
@@ -7840,11 +7912,14 @@ impl ClientUiBridge {
         ap.audit_entries.clear();
         ap.webhooks.clear();
         ap.invite_url.clear();
+        ap.invite_active = false;
+        ap.invite_access_kind.clear();
         ap.invite_channel_id = 0;
         ap.status_message = None;
     }
 
     fn load_admin_tab_data(&mut self, tab: AdminTab) {
+        self.sync_admin_panel_active_tab();
         let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) else {
             return;
         };
@@ -7889,9 +7964,12 @@ impl ClientUiBridge {
                     .ui_state
                     .active_server()
                     .map_or(0, |s| s.active_channel_id);
-                if ch_id <= 0 {
+                if self.webhooks_channel_id != ch_id {
                     self.ui_state.admin_panel.webhooks.clear();
                     self.webhook_channel_by_id.clear();
+                    self.webhooks_channel_id = ch_id;
+                }
+                if ch_id <= 0 {
                     return;
                 }
                 let app = Arc::clone(&self.app);
@@ -7911,22 +7989,33 @@ impl ClientUiBridge {
                         .await;
                     let _ = tx
                         .send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::WebhooksLoaded { tab_id, result },
+                            BridgeAsyncOutcome::WebhooksLoaded {
+                                tab_id,
+                                channel_id: ch_id,
+                                result,
+                            },
                         ))
                         .await;
                     wake_repaint(&repaint);
                 });
             }
             AdminTab::ChannelInvites => {
-                let ch_id = if self.ui_state.admin_panel.invite_channel_id > 0 {
-                    self.ui_state.admin_panel.invite_channel_id
-                } else {
-                    self.ui_state
-                        .active_server()
-                        .map_or(0, |s| s.active_channel_id)
-                };
+                let ch_id = self
+                    .ui_state
+                    .active_server()
+                    .map_or(0, |s| s.active_channel_id);
                 if ch_id > 0 {
-                    self.ui_state.admin_panel.invite_channel_id = ch_id;
+                    if self.ui_state.admin_panel.invite_channel_id != ch_id {
+                        self.ui_state.admin_panel.invite_channel_id = ch_id;
+                        self.ui_state.admin_panel.invite_url = self
+                            .invite_url_cache
+                            .get(&(tab_id.clone(), ch_id))
+                            .cloned()
+                            .unwrap_or_default();
+                        self.ui_state.admin_panel.invite_active =
+                            !self.ui_state.admin_panel.invite_url.is_empty();
+                        self.ui_state.admin_panel.invite_access_kind.clear();
+                    }
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();
                     let repaint = Arc::clone(&self.repaint_ctx);
@@ -8202,10 +8291,14 @@ impl ClientUiBridge {
             self.pending_reconnect_tofu = None;
         }
         self.shutdown_jitter_by_tab.remove(&removed.tab_id);
+        self.invite_url_cache
+            .retain(|(tid, _), _| tid != &removed.tab_id);
         if idx == self.ui_state.active_server_idx
             || self.admin_roles_tab_id.as_deref() == Some(removed.tab_id.as_str())
+            || self.admin_panel_tab_id.as_deref() == Some(removed.tab_id.as_str())
         {
             self.clear_admin_panel_tab_data();
+            self.admin_panel_tab_id = None;
         }
         self.seen_ratchet_keys.remove(&removed.tab_id);
         self.ratchet_msg_lookup
