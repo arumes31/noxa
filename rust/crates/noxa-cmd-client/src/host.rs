@@ -1395,6 +1395,9 @@ pub async fn dispatch_cli<S: AsRef<str>>(argv: &[S], out: &mut impl Write) -> Re
         CliCommand::Version => {
             writeln!(out, "{}", noxa_version::string()).map_err(|e| e.to_string())
         }
+        CliCommand::Licenses => {
+            write!(out, "{}", noxa_client::notices::THIRD_PARTY_NOTICES).map_err(|e| e.to_string())
+        }
         CliCommand::Help => write!(out, "{USAGE}").map_err(|e| e.to_string()),
         CliCommand::UpdateSupervisor { args } => run_update_supervisor(&args, out).await,
         CliCommand::PrintDiagnostics(cfg) => {

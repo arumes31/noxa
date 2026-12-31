@@ -701,6 +701,36 @@ Consequences:
 - `noxa-cmd-client` remains `#![forbid(unsafe_code)]` while wiring real Windows
   desktop backends on Windows and clean portable fallbacks on Linux/macOS.
 
+## ADR-017: Dependencies of the native video engine
+
+Decided 2026-12-30. Amends the last decision of ADR-016.
+
+Context: screen capture, Direct3D 11, Media Foundation and WASAPI process
+loopback are COM and WinRT interfaces. `windows-sys` has plain functions only.
+Every video peer must also be able to use VP8, which Windows does not encode.
+
+Decision:
+- `noxa-client-win32` also uses `windows` and `windows-core` 0.62 (`MIT OR
+  Apache-2.0`, by Microsoft), only in its `media` module. Hand-written vtables
+  would be more unsafe code, not less.
+- Media Foundation functions are looked up at run time: Windows N editions have
+  no such DLLs, and noXa must still start there.
+- `noxa-client-video` is a new crate in safe Rust with the platform-independent
+  part. It uses `vp8-encoder` and `vp8-decoder` 0.1.3 (`(MIT OR Apache-2.0) AND
+  BSD-3-Clause`), pinned exactly because both are young. They are pure Rust, so
+  no C toolchain or libvpx DLL is needed.
+- Camera backgrounds run the MediaPipe Selfie Segmenter model (Apache-2.0),
+  the one the web client uses, with a small interpreter for just its operators
+  instead of a machine-learning runtime.
+
+Consequences:
+- Binary releases must reproduce the BSD-3-Clause notices of the VP8 crates and
+  the Apache-2.0 licence of the model. A client release is a single file, so all
+  notices are in it: `noxa_client::notices`, printed by `noxa-client --licenses`.
+- `vp8-decoder` has `unsafe` SSE2/NEON loop filters. `RUSTFLAGS="--cfg
+  vp8_portable"` leaves them out; decoding then takes about twice as long. The
+  damaged-stream tests found no memory fault, so SIMD stays on.
+
 ## ADR-018: Dependencies of the native voice engine
 
 Decided 2026-12-30 while adding `noxa-client-audio`.

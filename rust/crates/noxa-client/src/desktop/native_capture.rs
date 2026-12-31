@@ -898,12 +898,24 @@ pub trait NativeCaptureSession: Send + Sync {
     fn set_scene(&self, scene: Scene, overlays: Vec<OverlayImage>);
     fn info(&self) -> EncoderInfo;
     fn stats(&self) -> CaptureStats;
+    /// The error that ended the session (`Session.Fatal`), once.
+    fn take_failure(&self) -> Option<CaptureError> {
+        None
+    }
+    /// The newest captured picture, scaled down to fit, for the local preview.
+    fn preview(&self, _max_w: i32, _max_h: i32) -> Option<OverlayImage> {
+        None
+    }
     fn close(&self);
 }
 
 /// Active native audio loopback session interface.
 pub trait NativeAudioSession: Send + Sync {
     fn mode(&self) -> AudioMode;
+    /// The error that ended the capture for good (`AudioSession.Failed`), once.
+    fn take_failure(&self) -> Option<CaptureError> {
+        None
+    }
     fn close(&self);
 }
 

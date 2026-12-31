@@ -12,6 +12,7 @@ hex = "0.4.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 noxa-client = { path = "../noxa-client" }
 noxa-client-updater = { path = "../noxa-client-updater" }
+noxa-client-video = { path = "../noxa-client-video" }
 serde_json = "1"
 sha2 = "0.11.3"
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
@@ -22,17 +23,39 @@ hex = "0.4.3"
 sha2 = "0.11.3"
 
 [target.'cfg(windows)'.dependencies]
-# COM interfaces (WASAPI); windows-sys has none.
+# COM and WinRT interfaces, which windows-sys does not have (ADR-017, ADR-018).
 windows = { version = "0.62.2", features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+# Named by the code that `windows::core::implement` generates.
+windows-core = "0.62.2"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -43,6 +66,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -53,6 +77,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_ProcessStatus"] }
 
 [lints.rust]
 unsafe_code = "deny"

@@ -8,10 +8,13 @@
 //! and returns clean portable fallbacks.
 
 pub mod audio_playback;
+pub mod console;
 pub mod dns;
 pub mod gaming_overlay;
 pub mod hotkeys;
 pub mod keyprotect;
+#[cfg(target_os = "windows")]
+mod media;
 pub mod native_capture;
 pub mod opus_loader;
 pub mod opus_voice;
@@ -38,6 +41,7 @@ use noxa_client::desktop::{
 #[cfg(not(target_os = "windows"))]
 use noxa_client_updater::DefaultExclusiveRename;
 use noxa_client_updater::ExclusiveRename;
+use noxa_client_video::{CameraBackend, CodecBackend};
 
 pub use audio_playback::{
     MAX_GAIN, MAX_PCM_OUT_BYTES, MAX_SAMPLE_RATE, MAX_WAV_BYTES, MIN_SAMPLE_RATE, ScaledPcm,
@@ -177,6 +181,33 @@ pub fn default_native_capture_backend() -> Arc<dyn NativeCaptureBackend> {
     #[cfg(not(target_os = "windows"))]
     {
         Arc::new(UnsupportedNativeCaptureBackend)
+    }
+}
+
+/// Video codecs for `noxa-client-video`: Media Foundation (hardware first) and
+/// software VP8 on Windows, software VP8 elsewhere.
+#[must_use]
+pub fn default_codec_backend() -> Arc<dyn CodecBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(media::MfCodecBackend)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Arc::new(noxa_client_video::vp8::Vp8Backend)
+    }
+}
+
+/// Cameras for `noxa-client-video`: Media Foundation on Windows, none elsewhere.
+#[must_use]
+pub fn default_camera_backend() -> Arc<dyn CameraBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(media::MfCameraBackend)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Arc::new(noxa_client_video::NoCameraBackend)
     }
 }
 
