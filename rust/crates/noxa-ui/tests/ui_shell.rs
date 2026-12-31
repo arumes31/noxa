@@ -6062,6 +6062,61 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         "pressing Backspace during hotkey capture must clear the binding"
     );
 
+    // Clipboard shortcuts (`Event::Copy`, `Event::Cut`, `Event::Paste`) never
+    // arrive as `Event::Key` in egui-winit: recorder must disarm with a clear
+    // notice and MUST NOT capture the next unrelated key press.
+    for (ev_label, ev) in [
+        ("Copy", Event::Copy),
+        ("Cut", Event::Cut),
+        ("Paste", Event::Paste("clip".to_owned())),
+    ] {
+        let (hk_out_cb, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        );
+        let rec_rect = find_topmost_rect(&hk_out_cb, "Record").expect("Record button before clip");
+        let _ = click_at(&ctx, &mut shell, &mut ws, rec_rect.center(), sz);
+        assert_eq!(
+            ws.settings_draft.recording_hotkey_id.as_deref(),
+            Some("hk-ptt")
+        );
+        let mut clip_in = raw_input_sized(sz.0, sz.1);
+        clip_in.events.push(ev);
+        let _ = run_shell_frame(&ctx, &mut shell, &mut ws, clip_in, 0.016);
+        assert!(
+            ws.settings_draft.recording_hotkey_id.is_none(),
+            "{ev_label} must disarm hotkey recorder"
+        );
+        let notice = ws
+            .settings_draft
+            .hotkey_capture_notice
+            .as_ref()
+            .expect("clipboard shortcut must set inline notice");
+        assert_eq!(notice.0, "hk-ptt");
+        assert!(
+            notice.1.contains("Clipboard shortcuts"),
+            "{ev_label} notice must explain clipboard shortcut limitation: {:?}",
+            notice.1
+        );
+        // A following unrelated key press must NOT be captured into hotkey_ptt.
+        let mut next_key = raw_input_sized(sz.0, sz.1);
+        next_key.events.push(Event::Key {
+            key: Key::K,
+            physical_key: Some(Key::K),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_shell_frame(&ctx, &mut shell, &mut ws, next_key, 0.016);
+        assert!(
+            ws.settings_draft.settings.hotkey_ptt.is_empty(),
+            "unrelated key after {ev_label} must not be captured into hotkey_ptt"
+        );
+    }
+
     // 2. Gaming Overlay safe zones + swatches + live preview (`INTERFACE-GAPS.md` #248).
     let scroll_settings_pane =
         |ctx: &egui::Context, shell: &mut NoxaUiShell, ws: &mut UiState, dy: f32| {

@@ -1,6 +1,7 @@
 //! Tray backend, desktop hooks, window actions, and clipboard.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use noxa_client::app::DesktopHooks;
@@ -123,6 +124,9 @@ pub struct BridgeDesktopHooks {
     tray: Arc<TrayController>,
     hotkeys: Arc<HotkeyManager>,
     settings_snapshot: Arc<Mutex<Settings>>,
+    hotkeys_suspended: Arc<AtomicBool>,
+    ptt_awaiting_release: Arc<AtomicBool>,
+    hotkeys_reapplying: Arc<AtomicBool>,
 }
 
 impl BridgeDesktopHooks {
@@ -133,11 +137,35 @@ impl BridgeDesktopHooks {
         hotkeys: Arc<HotkeyManager>,
         settings_snapshot: Arc<Mutex<Settings>>,
     ) -> Arc<Self> {
+        Self::with_hotkey_guards(
+            host,
+            tray,
+            hotkeys,
+            settings_snapshot,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    #[must_use]
+    pub fn with_hotkey_guards(
+        host: Arc<dyn DesktopWindowHost>,
+        tray: Arc<TrayController>,
+        hotkeys: Arc<HotkeyManager>,
+        settings_snapshot: Arc<Mutex<Settings>>,
+        hotkeys_suspended: Arc<AtomicBool>,
+        ptt_awaiting_release: Arc<AtomicBool>,
+        hotkeys_reapplying: Arc<AtomicBool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             host,
             tray,
             hotkeys,
             settings_snapshot,
+            hotkeys_suspended,
+            ptt_awaiting_release,
+            hotkeys_reapplying,
         })
     }
 }
@@ -160,13 +188,31 @@ impl DesktopHooks for BridgeDesktopHooks {
     }
 
     fn apply_hotkey_profile(&self, profile: &str) {
+        if self.hotkeys_suspended.load(Ordering::Acquire) {
+            // While recording a shortcut, record the profile change without
+            // re-registering global hotkeys until recording finishes.
+            let _ = self.hotkeys.set_active_profile(profile);
+            return;
+        }
         let settings = supported_hotkey_settings(
             &self
                 .settings_snapshot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
-        let _ = self.hotkeys.apply_hotkey_profile(profile, &settings);
+        let waiting = self.ptt_awaiting_release.load(Ordering::Acquire);
+        if waiting {
+            // Prevent the teardown's synthetic `ptt_up` from clearing
+            // `ptt_awaiting_release` while the recorded PTT chord is still held.
+            self.hotkeys_reapplying.store(true, Ordering::Release);
+        }
+        let changed = self.hotkeys.apply_hotkey_profile(profile, &settings);
+        if waiting {
+            self.hotkeys_reapplying.store(false, Ordering::Release);
+            if changed && self.hotkeys.action_chord_pressed(&settings, "ptt") == Some(false) {
+                self.ptt_awaiting_release.store(false, Ordering::Release);
+            }
+        }
     }
 
     fn hide_window_to_tray(&self) {

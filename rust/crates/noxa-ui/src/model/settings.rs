@@ -149,6 +149,10 @@ pub struct SettingsDraft {
     /// Active hotkey field currently recording key presses (e.g. `"hk-ptt"`).
     #[serde(skip)]
     pub recording_hotkey_id: Option<String>,
+    /// Inline recorder feedback for a specific hotkey slot (`(slot_id, message)`),
+    /// e.g. when egui intercepts a clipboard shortcut instead of emitting `Event::Key`.
+    #[serde(skip)]
+    pub hotkey_capture_notice: Option<(String, String)>,
     /// True after a key-down ends recording until all keys are released, keeping
     /// global PTT suspended so releasing the captured chord cannot transmit audio.
     #[serde(skip)]
@@ -227,6 +231,7 @@ impl std::fmt::Debug for SettingsDraft {
             .field("save_conflict", &self.save_conflict)
             .field("hotkey_errors", &self.hotkey_errors)
             .field("recording_hotkey_id", &self.recording_hotkey_id)
+            .field("hotkey_capture_notice", &self.hotkey_capture_notice)
             .field("awaiting_hotkey_release", &self.awaiting_hotkey_release)
             .field("hotkeys_suspended", &self.hotkeys_suspended)
             .field("start_with_windows", &self.start_with_windows)
@@ -297,6 +302,7 @@ impl SettingsDraft {
             save_conflict: false,
             hotkey_errors: std::collections::BTreeMap::new(),
             recording_hotkey_id: None,
+            hotkey_capture_notice: None,
             awaiting_hotkey_release: false,
             hotkeys_suspended: false,
             start_with_windows: false,
@@ -347,7 +353,10 @@ impl SettingsDraft {
         self.highlighted_setting = None;
         self.highlight_scroll_frames = 0;
         self.recording_hotkey_id = None;
-        self.awaiting_hotkey_release = false;
+        self.hotkey_capture_notice = None;
+        if !self.hotkeys_suspended {
+            self.awaiting_hotkey_release = false;
+        }
         self.overlay_placement_notice = None;
         self.save_status_is_error = false;
         self.save_conflict = false;
@@ -362,6 +371,7 @@ impl SettingsDraft {
         self.highlighted_setting = None;
         self.highlight_scroll_frames = 0;
         self.recording_hotkey_id = None;
+        self.hotkey_capture_notice = None;
         self.awaiting_hotkey_release = false;
         self.overlay_placement_notice = None;
         self.save_status_is_error = false;

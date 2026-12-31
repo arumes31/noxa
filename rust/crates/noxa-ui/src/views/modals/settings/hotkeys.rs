@@ -21,6 +21,7 @@ enum CapturedHotkey {
     Cancel,
     Clear,
     Spec(String),
+    Unavailable(&'static str),
 }
 
 /// Formats a canonical hotkey spec into a human-readable layout label
@@ -288,48 +289,59 @@ fn capture_egui_hotkey(ctx: &egui::Context) -> Option<CapturedHotkey> {
     ctx.input_mut(|i| {
         let mut consumed_idx: Option<usize> = None;
         for (idx, ev) in i.events.iter().enumerate() {
-            let Event::Key {
-                key,
-                physical_key,
-                pressed: true,
-                repeat: false,
-                modifiers,
-            } = *ev
-            else {
-                continue;
-            };
-            let no_mods =
-                !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd;
-            if key == Key::Escape && no_mods {
-                captured = Some(CapturedHotkey::Cancel);
-                consumed_idx = Some(idx);
-                break;
-            }
-            if matches!(key, Key::Backspace | Key::Delete) && no_mods {
-                captured = Some(CapturedHotkey::Clear);
-                consumed_idx = Some(idx);
-                break;
-            }
-            // Match `hotkey-input.js`: prefer physical scan position ONLY for
-            // punctuation (e.g. Ö/Semicolon, Ü/BracketLeft, Ä/Quote) and `NumpadAdd`
-            // (`physical_key == Some(Key::Plus)`). For letters (`A`..`Z`), digits,
-            // arrows, and function keys, prefer the logical key first so QWERTZ/AZERTY
-            // users pressing `Z` record `Z` instead of physical `Y`, falling back to
-            // `physical_key` only for AltGr/shifted cases where the logical key isn't mapped.
-            let candidate = if let Some(pk) = physical_key
-                && (is_physical_punctuation(pk) || pk == Key::Plus)
-            {
-                format_recorded_hotkey(pk, modifiers, true)
-                    .or_else(|| format_recorded_hotkey(key, modifiers, false))
-            } else {
-                format_recorded_hotkey(key, modifiers, false).or_else(|| {
-                    physical_key.and_then(|pk| format_recorded_hotkey(pk, modifiers, true))
-                })
-            };
-            if let Some(spec) = candidate {
-                captured = Some(CapturedHotkey::Spec(spec));
-                consumed_idx = Some(idx);
-                break;
+            match ev {
+                Event::Copy | Event::Cut | Event::Paste(_) => {
+                    captured = Some(CapturedHotkey::Unavailable(
+                        "Clipboard shortcuts (Ctrl+C/X/V, Ctrl/Shift+Insert, Shift+Delete) cannot be captured by the recorder yet — type the key combo directly into the field.",
+                    ));
+                    consumed_idx = Some(idx);
+                    break;
+                }
+                Event::Key {
+                    key,
+                    physical_key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                } => {
+                    let key = *key;
+                    let physical_key = *physical_key;
+                    let modifiers = *modifiers;
+                    let no_mods =
+                        !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd;
+                    if key == Key::Escape && no_mods {
+                        captured = Some(CapturedHotkey::Cancel);
+                        consumed_idx = Some(idx);
+                        break;
+                    }
+                    if matches!(key, Key::Backspace | Key::Delete) && no_mods {
+                        captured = Some(CapturedHotkey::Clear);
+                        consumed_idx = Some(idx);
+                        break;
+                    }
+                    // Match `hotkey-input.js`: prefer physical scan position ONLY for
+                    // punctuation (e.g. Ö/Semicolon, Ü/BracketLeft, Ä/Quote) and `NumpadAdd`
+                    // (`physical_key == Some(Key::Plus)`). For letters (`A`..`Z`), digits,
+                    // arrows, and function keys, prefer the logical key first so QWERTZ/AZERTY
+                    // users pressing `Z` record `Z` instead of physical `Y`, falling back to
+                    // `physical_key` only for AltGr/shifted cases where the logical key isn't mapped.
+                    let candidate = if let Some(pk) = physical_key
+                        && (is_physical_punctuation(pk) || pk == Key::Plus)
+                    {
+                        format_recorded_hotkey(pk, modifiers, true)
+                            .or_else(|| format_recorded_hotkey(key, modifiers, false))
+                    } else {
+                        format_recorded_hotkey(key, modifiers, false).or_else(|| {
+                            physical_key.and_then(|pk| format_recorded_hotkey(pk, modifiers, true))
+                        })
+                    };
+                    if let Some(spec) = candidate {
+                        captured = Some(CapturedHotkey::Spec(spec));
+                        consumed_idx = Some(idx);
+                        break;
+                    }
+                }
+                _ => continue,
             }
         }
         if let Some(idx) = consumed_idx {
@@ -353,6 +365,7 @@ fn hotkey_input_with_validation(
     value: &mut String,
     recording_id: &mut Option<String>,
     awaiting_release: &mut bool,
+    capture_notice: &mut Option<(String, String)>,
 ) -> bool {
     let mut changed = false;
     let is_recording = recording_id.as_deref() == Some(row.id);
@@ -361,14 +374,14 @@ fn hotkey_input_with_validation(
         if !ui.ctx().input(|i| i.focused) || ui.ctx().egui_wants_keyboard_input() {
             // Window lost focus or another text field (e.g. Settings search or
             // another hotkey box) took focus; cancel recording so global hotkeys
-            // are immediately restored and keystrokes are never stolen.
+            // are restored (preserving any held-chord release guard for the bridge).
             *recording_id = None;
-            *awaiting_release = false;
         } else {
             match capture_egui_hotkey(ui.ctx()) {
                 Some(CapturedHotkey::Cancel) => {
                     *recording_id = None;
                     *awaiting_release = true;
+                    *capture_notice = None;
                 }
                 Some(CapturedHotkey::Clear) => {
                     if !value.is_empty() {
@@ -377,6 +390,7 @@ fn hotkey_input_with_validation(
                     }
                     *recording_id = None;
                     *awaiting_release = true;
+                    *capture_notice = None;
                 }
                 Some(CapturedHotkey::Spec(spec)) => {
                     if *value != spec {
@@ -385,6 +399,12 @@ fn hotkey_input_with_validation(
                     }
                     *recording_id = None;
                     *awaiting_release = true;
+                    *capture_notice = None;
+                }
+                Some(CapturedHotkey::Unavailable(msg)) => {
+                    *recording_id = None;
+                    *awaiting_release = true;
+                    *capture_notice = Some((row.id.to_owned(), msg.to_owned()));
                 }
                 None => {}
             }
@@ -399,6 +419,7 @@ fn hotkey_input_with_validation(
                     if button(ui, theme, "Press a key… (Esc)", ButtonVariant::Primary).clicked() {
                         *recording_id = None;
                         *awaiting_release = false;
+                        *capture_notice = None;
                     }
                 } else {
                     if text_input_with_width(
@@ -407,6 +428,12 @@ fn hotkey_input_with_validation(
                     .changed()
                     {
                         changed = true;
+                        if capture_notice
+                            .as_ref()
+                            .is_some_and(|(slot, _)| slot == row.id)
+                        {
+                            *capture_notice = None;
+                        }
                     }
                     if button(ui, theme, "Record", ButtonVariant::Secondary).clicked() {
                         // Drop any text-field focus so the recorded key press isn't typed into a field.
@@ -417,15 +444,25 @@ fn hotkey_input_with_validation(
                         });
                         *recording_id = Some(row.id.to_owned());
                         *awaiting_release = false;
+                        *capture_notice = None;
                     }
                     if !value.is_empty()
                         && button(ui, theme, "Clear", ButtonVariant::Ghost).clicked()
                     {
                         value.clear();
                         changed = true;
+                        if capture_notice
+                            .as_ref()
+                            .is_some_and(|(slot, _)| slot == row.id)
+                        {
+                            *capture_notice = None;
+                        }
                     }
                 }
             });
+            let row_notice = capture_notice
+                .as_ref()
+                .and_then(|(slot, msg)| (slot == row.id).then_some(msg.as_str()));
             if still_recording {
                 ui.label(
                     egui::RichText::new(
@@ -440,6 +477,12 @@ fn hotkey_input_with_validation(
                     egui::RichText::new(sanitize_display_text(&err))
                         .size(theme.typography.xs)
                         .color(theme.colors.danger),
+                );
+            } else if let Some(notice) = row_notice {
+                ui.label(
+                    egui::RichText::new(sanitize_display_text(notice))
+                        .size(theme.typography.xs)
+                        .color(theme.colors.warn),
                 );
             } else if let Some(reg_err) = row.registration_error
                 && !reg_err.trim().is_empty()
@@ -476,6 +519,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     let s = &mut draft.settings;
     let recording_id = &mut draft.recording_hotkey_id;
     let awaiting_release = &mut draft.awaiting_hotkey_release;
+    let capture_notice = &mut draft.hotkey_capture_notice;
 
     setting_row(
         ui,
@@ -495,6 +539,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 &mut s.hotkey_ptt,
                 recording_id,
                 awaiting_release,
+                capture_notice,
             ) {
                 draft.dirty = true;
             }
@@ -538,6 +583,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 &mut s.hotkey_mute,
                 recording_id,
                 awaiting_release,
+                capture_notice,
             ) {
                 draft.dirty = true;
             }
@@ -561,6 +607,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 &mut s.hotkey_deafen,
                 recording_id,
                 awaiting_release,
+                capture_notice,
             ) {
                 draft.dirty = true;
             }
@@ -584,6 +631,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 &mut s.hotkey_compact,
                 recording_id,
                 awaiting_release,
+                capture_notice,
             ) {
                 draft.dirty = true;
             }

@@ -251,6 +251,8 @@ pub struct ClientUiBridge {
     host: Arc<dyn DesktopWindowHost>,
     tray: Arc<TrayController>,
     tray_backend: Arc<BridgeTrayBackend>,
+    #[cfg(test)]
+    desktop_hooks: Arc<BridgeDesktopHooks>,
     hotkeys: Arc<HotkeyManager>,
     toasts: Arc<NativeToastManager>,
     gaming_overlay: Arc<GamingOverlayController>,
@@ -362,6 +364,13 @@ pub struct ClientUiBridge {
     typing: Arc<AtomicBool>,
     /// Global hotkeys are temporarily suspended while recording a new shortcut.
     hotkeys_suspended: Arc<AtomicBool>,
+    /// Push-to-talk chord was still held when hotkey recording ended; suppress
+    /// `"ptt_down"` until that chord is actually released (`"ptt_up"` or key up).
+    ptt_awaiting_release: Arc<AtomicBool>,
+    /// True strictly while the bridge or desktop hook is re-applying hotkey
+    /// registrations so a teardown's synthetic `"ptt_up"` does not prematurely
+    /// clear `ptt_awaiting_release`.
+    hotkeys_reapplying: Arc<AtomicBool>,
 }
 
 impl Drop for ClientUiBridge {
@@ -465,6 +474,10 @@ impl ClientUiBridge {
         let hk_typing = Arc::clone(&typing);
         let hotkeys_suspended = Arc::new(AtomicBool::new(false));
         let hk_suspended = Arc::clone(&hotkeys_suspended);
+        let ptt_awaiting_release = Arc::new(AtomicBool::new(false));
+        let hk_ptt_wait = Arc::clone(&ptt_awaiting_release);
+        let hotkeys_reapplying = Arc::new(AtomicBool::new(false));
+        let hk_reapplying = Arc::clone(&hotkeys_reapplying);
         let hk_tx = event_tx.clone();
         let hk_repaint = Arc::clone(&repaint_ctx);
         let hk_backend = cfg
@@ -477,16 +490,23 @@ impl ClientUiBridge {
                 // Push-to-talk must not wait for the next frame.
                 if let HotkeyEvent::Triggered(action) = &ev {
                     match action.as_str() {
-                        // Typing or recording a shortcut never opens the
+                        // Typing, recording a shortcut, or waiting for a
+                        // still-held recorded chord to release never opens the
                         // microphone; letting go of the key always counts.
                         "ptt_down"
                             if hk_typing.load(Ordering::Relaxed)
-                                || hk_suspended.load(Ordering::Acquire) =>
+                                || hk_suspended.load(Ordering::Acquire)
+                                || hk_ptt_wait.load(Ordering::Acquire) =>
                         {
                             return;
                         }
                         "ptt_down" => hk_voice.send(VoiceCommand::PushToTalk(true)),
-                        "ptt_up" => hk_voice.send(VoiceCommand::PushToTalk(false)),
+                        "ptt_up" => {
+                            if !hk_reapplying.load(Ordering::Acquire) {
+                                hk_ptt_wait.store(false, Ordering::Release);
+                            }
+                            hk_voice.send(VoiceCommand::PushToTalk(false));
+                        }
                         _ => {}
                     }
                 }
@@ -580,14 +600,19 @@ impl ClientUiBridge {
             Arc::clone(&event_overflowed),
             Arc::clone(&repaint_ctx),
         ));
-        let desktop_hooks = BridgeDesktopHooks::new(
+        let desktop_hooks = BridgeDesktopHooks::with_hotkey_guards(
             Arc::clone(&cfg.host),
             Arc::clone(&tray),
             Arc::clone(&hotkeys),
             Arc::clone(&settings_snapshot),
+            Arc::clone(&hotkeys_suspended),
+            Arc::clone(&ptt_awaiting_release),
+            Arc::clone(&hotkeys_reapplying),
         );
 
         cfg.app_config.event_sink = Some(Arc::clone(&event_sink) as Arc<dyn EventSink>);
+        #[cfg(test)]
+        let desktop_hooks_ref = Arc::clone(&desktop_hooks);
         cfg.app_config.desktop_hooks = desktop_hooks;
 
         let app = App::with_config(cfg.app_config);
@@ -673,6 +698,8 @@ impl ClientUiBridge {
             host: cfg.host,
             tray,
             tray_backend,
+            #[cfg(test)]
+            desktop_hooks: desktop_hooks_ref,
             hotkeys,
             toasts,
             gaming_overlay,
@@ -776,6 +803,8 @@ impl ClientUiBridge {
             ptt_pointer: false,
             typing,
             hotkeys_suspended,
+            ptt_awaiting_release,
+            hotkeys_reapplying,
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();

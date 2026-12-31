@@ -293,8 +293,18 @@ impl ClientUiBridge {
                     return;
                 }
                 match action.as_str() {
-                    "ptt_down" => self.show_push_to_talk(true),
-                    "ptt_up" => self.show_push_to_talk(false),
+                    "ptt_down" => {
+                        if self.ptt_awaiting_release.load(Ordering::Acquire) {
+                            return;
+                        }
+                        self.show_push_to_talk(true);
+                    }
+                    "ptt_up" => {
+                        if !self.hotkeys_reapplying.load(Ordering::Acquire) {
+                            self.ptt_awaiting_release.store(false, Ordering::Release);
+                        }
+                        self.show_push_to_talk(false);
+                    }
                     "mute_toggle" => self.dispatch_ui_action(UiAction::ToggleMicMute),
                     "deafen_toggle" => self.dispatch_ui_action(UiAction::ToggleDeafen),
                     "compact_toggle" => self.action_toggle_compact_mode(false),
@@ -377,7 +387,9 @@ impl ClientUiBridge {
             self.ui_state.settings_draft.begin_edit();
         }
         if self.ui_state.settings_draft.hotkeys_suspended
-            && self.ui_state.settings_draft.recording_hotkey_id.is_none()
+            && (tab != SettingsTab::HotkeysPtt
+                || (self.ui_state.settings_draft.recording_hotkey_id.is_none()
+                    && !self.ui_state.settings_draft.awaiting_hotkey_release))
         {
             self.action_set_hotkey_recording(false);
         }
@@ -520,6 +532,37 @@ impl ClientUiBridge {
         }
     }
 
+    fn should_guard_ptt_release(&self, effective: &Settings, ui_awaiting_release: bool) -> bool {
+        match self.hotkeys.action_chord_pressed(effective, "ptt") {
+            Some(pressed) => pressed,
+            // Non-passive backend or Windows physical scan key: fall back to
+            // whether the UI just captured a key that has not been released yet.
+            None => ui_awaiting_release || self.ptt_awaiting_release.load(Ordering::Acquire),
+        }
+    }
+
+    /// Re-registers global hotkeys after recording ends while keeping
+    /// `ptt_awaiting_release` armed whenever the bound PTT chord is still held,
+    /// so `PassiveChordState::start("ptt", ...)` cannot open the microphone
+    /// until the user actually releases the chord.
+    pub(super) fn restore_hotkeys_after_recording(&mut self, settings: &Settings) {
+        let effective = supported_hotkey_settings(settings);
+        let ui_awaiting = self.ui_state.settings_draft.awaiting_hotkey_release;
+        let guard_ptt = self.should_guard_ptt_release(&effective, ui_awaiting);
+        self.hotkeys_reapplying.store(true, Ordering::Release);
+        if guard_ptt {
+            self.ptt_awaiting_release.store(true, Ordering::Release);
+        }
+        self.hotkeys.apply_settings_hotkeys(&effective);
+        self.hotkeys_reapplying.store(false, Ordering::Release);
+        self.ui_state.settings_draft.hotkeys_suspended = false;
+        self.ui_state.settings_draft.awaiting_hotkey_release = false;
+        self.hotkeys_suspended.store(false, Ordering::Release);
+        if guard_ptt && self.hotkeys.action_chord_pressed(&effective, "ptt") == Some(false) {
+            self.ptt_awaiting_release.store(false, Ordering::Release);
+        }
+    }
+
     pub(super) fn action_set_hotkey_recording(&mut self, active: bool) {
         if active {
             if !self.ui_state.settings_draft.hotkeys_suspended {
@@ -530,36 +573,50 @@ impl ClientUiBridge {
                 self.ui_state.settings_draft.hotkeys_suspended = true;
                 self.voice.send(VoiceCommand::PushToTalk(false));
                 self.show_push_to_talk(false);
+                self.hotkeys_reapplying.store(true, Ordering::Release);
                 for &action in noxa_client::desktop::HOTKEY_ACTIONS {
                     self.hotkeys.apply_hotkey(action, "");
                 }
+                self.hotkeys_reapplying.store(false, Ordering::Release);
             }
         } else if self.ui_state.settings_draft.hotkeys_suspended {
-            let effective = supported_hotkey_settings(&self.app.get_settings());
-            self.hotkeys.apply_settings_hotkeys(&effective);
-            self.ui_state.settings_draft.hotkeys_suspended = false;
-            self.hotkeys_suspended.store(false, Ordering::Release);
+            let current = self.app.get_settings();
+            self.restore_hotkeys_after_recording(&current);
         }
     }
 
     /// Restores suspended global hotkeys whenever Settings/Hotkeys is no longer
     /// actively visible (e.g. replaced by Updater/Confirm/None or minimized/hidden
-    /// to tray) so global PTT/mute/deafen can never stay permanently dead.
+    /// to tray) so global PTT/mute/deafen can never stay permanently dead, while
+    /// keeping `ptt_awaiting_release` armed until any still-held PTT chord releases.
     pub(super) fn sync_hotkey_recording_suspension(&mut self) {
         let still_recording_visible = self.ui_state.dialog == DialogState::Settings
             && self.ui_state.settings_draft.active_tab == SettingsTab::HotkeysPtt
             && !self.host.is_hidden()
             && !self.host.is_minimized();
+        let wants_suspension = still_recording_visible
+            && (self.ui_state.settings_draft.recording_hotkey_id.is_some()
+                || self.ui_state.settings_draft.awaiting_hotkey_release);
+        if self.ui_state.settings_draft.hotkeys_suspended && !wants_suspension {
+            // Restore BEFORE clearing `awaiting_hotkey_release` so the scan-key
+            // / non-passive fallback still observes that a chord was held.
+            let current = self.app.get_settings();
+            self.restore_hotkeys_after_recording(&current);
+        }
         if !still_recording_visible {
             self.ui_state.settings_draft.recording_hotkey_id = None;
             self.ui_state.settings_draft.awaiting_hotkey_release = false;
         }
-        let wants_suspension = self.ui_state.settings_draft.recording_hotkey_id.is_some()
-            || self.ui_state.settings_draft.awaiting_hotkey_release;
-        if self.ui_state.settings_draft.hotkeys_suspended
-            && (!still_recording_visible || !wants_suspension)
+        // Disarm the post-recording PTT release guard once the OS backend
+        // confirms the bound PTT chord is no longer pressed (covers the case
+        // where the key was released before the passive monitor's first poll).
+        if self.ptt_awaiting_release.load(Ordering::Acquire)
+            && !self.ui_state.settings_draft.hotkeys_suspended
         {
-            self.action_set_hotkey_recording(false);
+            let effective = supported_hotkey_settings(&self.app.get_settings());
+            if self.hotkeys.action_chord_pressed(&effective, "ptt") == Some(false) {
+                self.ptt_awaiting_release.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -914,17 +971,8 @@ impl ClientUiBridge {
     ) {
         next.accent_color = next.accent_color.trim().to_owned();
         next.gaming_overlay_self_color = next.gaming_overlay_self_color.trim().to_owned();
-        next.download_folder = next.download_folder.trim().to_owned();
 
-        let current_download_folder = self.app.get_settings().download_folder;
-        let validation = validate_settings_before_save(&next).and_then(|()| {
-            self.app
-                .file_grants()
-                .validate_download_folder(&current_download_folder, &next.download_folder)
-                .map_err(|err| format!("download folder: {err}"))
-        });
-
-        if let Err(err) = validation {
+        if let Err(err) = validate_settings_before_save(&next) {
             // Preserve the user's in-progress draft and keep Settings open so
             // validation errors never discard edits or leave unsaved theme changes active.
             self.ui_state.dialog = DialogState::Settings;
@@ -959,40 +1007,46 @@ impl ClientUiBridge {
             .map(|c| c.recents.clone())
             .unwrap_or_else(|| self.ui_state.settings_draft.settings.recents.clone());
 
-        let prev_protection_off = self
-            .app
-            .get_settings()
+        let current_settings = self.app.get_settings();
+        let prev_protection_off = current_settings
             .identity_key_protection
             .eq_ignore_ascii_case("off");
 
-        // Preflight the 3-way merge before entering `update_settings` so an obvious
-        // merge conflict fails without an unnecessary disk write.
-        let preflight_err = if preserve_external_fields && !next.settings_base.is_empty() {
-            merge_settings_edit(&self.app.get_settings(), next.clone()).err()
-        } else {
-            None
+        let resolve_candidate = |live: &Settings| -> Result<Settings, String> {
+            let mut candidate = if preserve_external_fields && !next.settings_base.is_empty() {
+                merge_settings_edit(live, next.clone())?
+            } else {
+                let mut direct = next.clone();
+                if preserve_external_fields
+                    && (direct.recents == draft_recents
+                        || (direct.recents.is_empty() && !live.recents.is_empty()))
+                {
+                    direct.recents = live.recents.clone();
+                }
+                direct
+            };
+            candidate.download_folder = candidate.download_folder.trim().to_owned();
+            // Validate `download_folder` AFTER 3-way merge against current live
+            // settings so unrelated edits from a stale draft never fail when
+            // `download_folder` changed on disk since the dialog opened.
+            self.app
+                .file_grants()
+                .validate_download_folder(&live.download_folder, &candidate.download_folder)
+                .map_err(|err| format!("download folder: {err}"))?;
+            Ok(candidate)
         };
 
-        let mut merge_err: Option<String> = preflight_err;
+        // Preflight the 3-way merge + post-merge folder validation before entering
+        // `update_settings` so conflicts or ungranted paths avoid a disk write.
+        let mut merge_err: Option<String> = resolve_candidate(&current_settings).err();
         let save_result = if merge_err.is_none() {
             Some(self.app.update_settings(|s| {
-                let candidate = if preserve_external_fields && !next.settings_base.is_empty() {
-                    match merge_settings_edit(s, next.clone()) {
-                        Ok(merged) => merged,
-                        Err(err) => {
-                            merge_err = Some(err);
-                            return;
-                        }
+                let candidate = match resolve_candidate(s) {
+                    Ok(merged) => merged,
+                    Err(err) => {
+                        merge_err = Some(err);
+                        return;
                     }
-                } else {
-                    let mut direct = next.clone();
-                    if preserve_external_fields
-                        && (direct.recents == draft_recents
-                            || (direct.recents.is_empty() && !s.recents.is_empty()))
-                    {
-                        direct.recents = s.recents.clone();
-                    }
-                    direct
                 };
                 let mut normalized = normalize_settings(candidate);
                 normalized.settings_base.clear();
@@ -1014,10 +1068,16 @@ impl ClientUiBridge {
                     .settings_snapshot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = saved.clone();
-                self.hotkeys
-                    .apply_settings_hotkeys(&supported_hotkey_settings(&saved));
-                self.ui_state.settings_draft.hotkeys_suspended = false;
-                self.hotkeys_suspended.store(false, Ordering::Release);
+                let was_recording = self.ui_state.settings_draft.hotkeys_suspended
+                    || self.ui_state.settings_draft.recording_hotkey_id.is_some()
+                    || self.ui_state.settings_draft.awaiting_hotkey_release
+                    || self.ptt_awaiting_release.load(Ordering::Acquire);
+                if was_recording {
+                    self.restore_hotkeys_after_recording(&saved);
+                } else {
+                    self.hotkeys
+                        .apply_settings_hotkeys(&supported_hotkey_settings(&saved));
+                }
                 self.ui_state.compact_mode = saved.compact_mode;
                 let _ = self.host.set_opacity(saved.window_opacity);
                 self.host.set_always_on_top(saved.always_on_top);
@@ -2321,6 +2381,350 @@ mod tests {
                 .as_ref()
                 .is_some_and(|c| c.ptt_active),
             "ending hotkey recording must restore the bound PTT hotkey"
+        );
+    }
+
+    #[test]
+    fn bridge_held_ptt_chord_never_opens_mic_across_all_recording_exits() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Mutex;
+
+        use noxa_client::app::DesktopHooks;
+        use noxa_client::desktop::{
+            HotkeyBackend, HotkeyPressCallback, HotkeyRegistrationHandle, HotkeySpec,
+            PassiveChordState,
+        };
+        use noxa_client::settings::HotkeyProfile;
+        use noxa_ui::{ActiveCallState, ServerTabState};
+
+        use crate::bridge::{BridgeConfig, ClientUiBridge};
+        use crate::host::{DesktopWindowHost, HeadlessWindowHost};
+
+        const VK_SPACE: u16 = 0x20;
+        const VK_F8: u16 = 0x77;
+
+        struct PassiveEntry {
+            chord: PassiveChordState,
+            on_press: HotkeyPressCallback,
+        }
+
+        struct PassiveHandle {
+            id: u64,
+            entries: Arc<Mutex<BTreeMap<u64, PassiveEntry>>>,
+        }
+        impl HotkeyRegistrationHandle for PassiveHandle {
+            fn stop(&self) {
+                self.entries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.id);
+            }
+        }
+
+        /// Faithful passive backend using the real `PassiveChordState::start`
+        /// (which intentionally treats an already-held `"ptt"` chord as down on
+        /// the first poll) so every exit path is verified end-to-end.
+        struct MockPassiveHotkeyBackend {
+            held: Arc<Mutex<BTreeSet<u16>>>,
+            entries: Arc<Mutex<BTreeMap<u64, PassiveEntry>>>,
+            next_id: std::sync::atomic::AtomicU64,
+        }
+        impl MockPassiveHotkeyBackend {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    held: Arc::new(Mutex::new(BTreeSet::new())),
+                    entries: Arc::new(Mutex::new(BTreeMap::new())),
+                    next_id: std::sync::atomic::AtomicU64::new(1),
+                })
+            }
+            fn set_key(&self, vk: u16, down: bool) {
+                let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+                if down {
+                    held.insert(vk);
+                } else {
+                    held.remove(&vk);
+                }
+            }
+            fn poll_all(&self) {
+                let held = self.held.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut to_fire: Vec<(HotkeyPressCallback, bool)> = Vec::new();
+                {
+                    let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    for entry in entries.values_mut() {
+                        if let Some(down) = entry.chord.poll(|_| 0, |vk| held.contains(&vk)) {
+                            to_fire.push((Arc::clone(&entry.on_press), down));
+                        }
+                    }
+                }
+                for (cb, down) in to_fire {
+                    cb(down);
+                }
+            }
+        }
+        impl HotkeyBackend for MockPassiveHotkeyBackend {
+            fn passive_available(&self) -> bool {
+                true
+            }
+            fn key_down(&self, vk: u16) -> bool {
+                self.held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&vk)
+            }
+            fn register(
+                &self,
+                action: &str,
+                spec: &HotkeySpec,
+                on_press: HotkeyPressCallback,
+            ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String> {
+                let held = self.held.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut chord =
+                    PassiveChordState::start(action, spec.clone(), |_| 0, |vk| held.contains(&vk));
+                // Simulate the passive poll thread's immediate first tick.
+                let immediate = chord.poll(|_| 0, |vk| held.contains(&vk));
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                self.entries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        id,
+                        PassiveEntry {
+                            chord,
+                            on_press: Arc::clone(&on_press),
+                        },
+                    );
+                if let Some(down) = immediate {
+                    on_press(down);
+                }
+                Ok(Arc::new(PassiveHandle {
+                    id,
+                    entries: Arc::clone(&self.entries),
+                }))
+            }
+        }
+
+        let backend = MockPassiveHotkeyBackend::new();
+        let host = Arc::new(HeadlessWindowHost::default());
+        let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as _);
+        cfg.hotkeys_backend = Some(Arc::clone(&backend) as Arc<dyn HotkeyBackend>);
+        let mut bridge = ClientUiBridge::new(cfg);
+        bridge.ui_state_mut().servers = vec![ServerTabState {
+            tab_id: "tab-1".to_owned(),
+            connected: true,
+            voice_channel_id: 1,
+            active_call: Some(ActiveCallState::default()),
+            ..Default::default()
+        }];
+        bridge.ui_state_mut().active_server_idx = 0;
+
+        let mut base = bridge.app().get_settings();
+        base.activation_mode = "ptt".to_owned();
+        base.hotkey_ptt = "Space".to_owned();
+        base.hotkey_profiles.insert(
+            "same-key".to_owned(),
+            HotkeyProfile {
+                ptt: "Space".to_owned(),
+                ..Default::default()
+            },
+        );
+        base.hotkey_profiles.insert(
+            "alt-key".to_owned(),
+            HotkeyProfile {
+                ptt: "F8".to_owned(),
+                ..Default::default()
+            },
+        );
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(base)));
+        bridge.drain_events();
+
+        let ptt_active = |b: &ClientUiBridge| {
+            b.ui_state().servers[0]
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.ptt_active)
+        };
+        let arm_and_hold_space = |b: &mut ClientUiBridge, backend: &MockPassiveHotkeyBackend| {
+            b.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::HotkeysPtt));
+            b.ui_state_mut().settings_draft.recording_hotkey_id = Some("hk-ptt".to_owned());
+            b.dispatch_ui_action(UiAction::SetHotkeyRecording(true));
+            // Simulate recording Space and keeping it physically held.
+            backend.set_key(VK_SPACE, true);
+            b.ui_state_mut().settings_draft.settings.hotkey_ptt = "Space".to_owned();
+            b.ui_state_mut().settings_draft.recording_hotkey_id = None;
+            b.ui_state_mut().settings_draft.awaiting_hotkey_release = true;
+            b.drain_events();
+        };
+        let verify_blocked_until_release =
+            |b: &mut ClientUiBridge, backend: &MockPassiveHotkeyBackend, label: &str| {
+                backend.poll_all();
+                b.drain_events();
+                assert!(
+                    !ptt_active(b),
+                    "{label}: still-held recorded Space must NOT open microphone"
+                );
+                // Releasing Space clears the guard cleanly.
+                backend.set_key(VK_SPACE, false);
+                backend.poll_all();
+                b.drain_events();
+                assert!(
+                    !ptt_active(b),
+                    "{label}: releasing Space must keep microphone closed"
+                );
+                // Next fresh press of Space must open PTT normally.
+                backend.set_key(VK_SPACE, true);
+                backend.poll_all();
+                b.drain_events();
+                assert!(
+                    ptt_active(b),
+                    "{label}: fresh Space press after release must open microphone"
+                );
+                backend.set_key(VK_SPACE, false);
+                backend.poll_all();
+                b.drain_events();
+                assert!(!ptt_active(b));
+            };
+
+        // Exit 1: Save while Space is still held.
+        arm_and_hold_space(&mut bridge, &backend);
+        let save_payload = bridge.ui_state().settings_draft.settings.clone();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(save_payload)));
+        bridge.ui_state_mut().dialog = DialogState::None;
+        verify_blocked_until_release(&mut bridge, &backend, "save");
+
+        // Exit 2: Cancel while Space is still held.
+        arm_and_hold_space(&mut bridge, &backend);
+        bridge.ui_state_mut().settings_draft.cancel_edit();
+        bridge.ui_state_mut().dialog = DialogState::None;
+        bridge.dispatch_ui_action(UiAction::CloseDialog);
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
+        verify_blocked_until_release(&mut bridge, &backend, "cancel");
+
+        // Exit 3: Close / dialog replaced (Updater) while Space is still held.
+        arm_and_hold_space(&mut bridge, &backend);
+        bridge.ui_state_mut().dialog = DialogState::Updater;
+        bridge.drain_events();
+        verify_blocked_until_release(&mut bridge, &backend, "close");
+
+        // Exit 4: Tab switch (HotkeysPtt -> AudioVoice) while Space is still held.
+        arm_and_hold_space(&mut bridge, &backend);
+        bridge.ui_state_mut().settings_draft.active_tab = SettingsTab::AudioVoice;
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AudioVoice));
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
+        verify_blocked_until_release(&mut bridge, &backend, "tab switch");
+
+        // Exit 5a: Focus lost (UI emits SetHotkeyRecording(false)) while Space is still held.
+        arm_and_hold_space(&mut bridge, &backend);
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
+        verify_blocked_until_release(&mut bridge, &backend, "focus lost");
+
+        // Exit 5b: Window hidden to tray while Space is still held.
+        arm_and_hold_space(&mut bridge, &backend);
+        host.hide_to_tray();
+        bridge.drain_events();
+        verify_blocked_until_release(&mut bridge, &backend, "window hidden");
+        host.show_from_tray();
+
+        // Exit 6a: Profile switch WHILE recording is suspended must not re-register
+        // or open PTT; once recording ends, the new profile applies while keeping
+        // the held Space blocked until released.
+        arm_and_hold_space(&mut bridge, &backend);
+        bridge.desktop_hooks.apply_hotkey_profile("same-key");
+        backend.poll_all();
+        bridge.drain_events();
+        assert!(
+            !ptt_active(&bridge),
+            "profile switch while suspended must not open microphone"
+        );
+        assert_eq!(bridge.hotkeys().active_profile(), "same-key");
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
+
+        // Exit 6b: Profile switch right AFTER recording ends while Space is STILL held
+        // must not let the teardown's synthetic `ptt_up` disarm the release guard!
+        bridge.desktop_hooks.apply_hotkey_profile("default");
+        backend.poll_all();
+        bridge.drain_events();
+        assert!(
+            !ptt_active(&bridge),
+            "profile switch while awaiting PTT release must keep held Space blocked"
+        );
+        verify_blocked_until_release(&mut bridge, &backend, "profile switch");
+
+        // Switching to a profile whose PTT key (F8) is NOT held clears the guard cleanly.
+        arm_and_hold_space(&mut bridge, &backend);
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
+        assert!(!ptt_active(&bridge));
+        bridge.desktop_hooks.apply_hotkey_profile("alt-key");
+        backend.set_key(VK_SPACE, false);
+        backend.set_key(VK_F8, true);
+        backend.poll_all();
+        bridge.drain_events();
+        assert!(
+            ptt_active(&bridge),
+            "switching to a profile with an unheld PTT key (F8) must allow F8 immediately"
+        );
+        backend.set_key(VK_F8, false);
+        backend.poll_all();
+        bridge.drain_events();
+    }
+
+    #[test]
+    fn bridge_save_settings_validates_download_folder_after_three_way_merge() {
+        use noxa_client::app::AppConfig;
+
+        use crate::bridge::{BridgeConfig, ClientUiBridge};
+        use crate::host::HeadlessWindowHost;
+
+        let mut cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        cfg.app_config = AppConfig {
+            settings: Settings {
+                download_folder: String::new(),
+                window_opacity: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bridge = ClientUiBridge::new(cfg);
+
+        // Open Settings so the draft snapshots `download_folder = ""` into `settings_base`.
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AccountIdentity));
+        let mut draft = bridge.ui_state().settings_draft.settings.clone();
+
+        // Simulate a concurrent background update changing `download_folder` on disk
+        // (e.g. from a native folder picker) while Settings was open.
+        let disk_folder = std::env::temp_dir()
+            .join("noxa-persisted-downloads")
+            .to_string_lossy()
+            .into_owned();
+        bridge
+            .app()
+            .update_settings(|s| s.download_folder = disk_folder.clone())
+            .expect("update live download_folder");
+
+        // Save an UNRELATED edit (`window_opacity = 82`) from the stale draft:
+        // 3-way merge preserves `disk_folder`, so post-merge validation must PASS.
+        draft.window_opacity = 82;
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(draft)));
+        assert!(
+            !bridge.ui_state().settings_draft.save_status_is_error,
+            "unrelated edit from stale draft must succeed after 3-way merge: {:?}",
+            bridge.ui_state().settings_draft.save_status
+        );
+        assert_eq!(bridge.app().get_settings().window_opacity, 82);
+        assert_eq!(bridge.app().get_settings().download_folder, disk_folder);
+
+        // Genuinely changing `download_folder` to an ungranted path must still fail.
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AccountIdentity));
+        let mut bad_draft = bridge.ui_state().settings_draft.settings.clone();
+        bad_draft.download_folder = std::env::temp_dir().to_string_lossy().into_owned();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(bad_draft)));
+        assert!(
+            bridge.ui_state().settings_draft.save_status_is_error,
+            "genuinely changed ungranted download_folder must still be rejected"
+        );
+        assert_eq!(
+            bridge.app().get_settings().download_folder,
+            disk_folder,
+            "rejected download_folder edit must not overwrite persisted value"
         );
     }
 }

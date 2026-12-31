@@ -21,6 +21,9 @@ impl ClientUiBridge {
         }
         self.ui_state.blocked_people_return_to_settings = false;
         if self.ui_state.dialog == DialogState::Settings {
+            if self.ui_state.settings_draft.hotkeys_suspended {
+                self.action_set_hotkey_recording(false);
+            }
             self.ui_state.settings_draft.cancel_edit();
         } else if self.ui_state.dialog == DialogState::Notifications {
             for n in &mut self.ui_state.notifications {

@@ -772,8 +772,10 @@ pub(super) fn render_settings_modal(
 ) {
     // Capture a pre-edit snapshot if the modal was opened directly via state mutation.
     state.settings_draft.begin_edit();
-    let was_recording_hotkey = state.settings_draft.recording_hotkey_id.is_some()
-        || state.settings_draft.awaiting_hotkey_release;
+    let was_recording_hotkey = state.settings_draft.hotkeys_suspended
+        || (state.settings_draft.active_tab == SettingsTab::HotkeysPtt
+            && (state.settings_draft.recording_hotkey_id.is_some()
+                || state.settings_draft.awaiting_hotkey_release));
 
     let c = &theme.colors;
     let closed = modal_frame(
@@ -1126,6 +1128,7 @@ pub(super) fn render_settings_modal(
                                 &state.settings_draft.settings.speech_language,
                             );
                             state.settings_draft.recording_hotkey_id = None;
+                            state.settings_draft.hotkey_capture_notice = None;
                             if active_tab == SettingsTab::GamingOverlay {
                                 state.settings_draft.overlay_placement_notice = None;
                             }
@@ -1195,15 +1198,22 @@ pub(super) fn render_settings_modal(
         actions.push(UiAction::CloseDialog);
     }
 
+    let focused = ctx.input(|i| i.focused);
+    // Only clear `awaiting_hotkey_release` on the UI side when the window is
+    // focused and all keys are confirmed released; leaving the tab, losing
+    // focus, saving, cancelling, or closing hands release tracking to the
+    // bridge's `ptt_awaiting_release` guard so a still-held PTT chord never
+    // opens the microphone on re-registration.
     if state.settings_draft.awaiting_hotkey_release
-        && (state.dialog != DialogState::Settings
-            || state.settings_draft.active_tab != SettingsTab::HotkeysPtt
-            || ctx.input(|i| !i.focused || (i.keys_down.is_empty() && !i.modifiers.any())))
+        && focused
+        && ctx.input(|i| i.keys_down.is_empty() && !i.modifiers.any())
     {
         state.settings_draft.awaiting_hotkey_release = false;
     }
 
     let now_recording_hotkey = state.dialog == DialogState::Settings
+        && state.settings_draft.active_tab == SettingsTab::HotkeysPtt
+        && focused
         && (state.settings_draft.recording_hotkey_id.is_some()
             || state.settings_draft.awaiting_hotkey_release);
     if was_recording_hotkey != now_recording_hotkey {
@@ -1240,7 +1250,7 @@ fn render_settings_tab_body(
 ) {
     if tab != SettingsTab::HotkeysPtt {
         state.settings_draft.recording_hotkey_id = None;
-        state.settings_draft.awaiting_hotkey_release = false;
+        state.settings_draft.hotkey_capture_notice = None;
     }
     match tab {
         SettingsTab::AccountIdentity => account::render(ui, theme, state, actions),
