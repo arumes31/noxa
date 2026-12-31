@@ -218,8 +218,9 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
     while let Some(scheme_rel) = out[url_from..].find("://") {
         let scheme_sep = url_from + scheme_rel;
         let scheme_start = out[url_from..scheme_sep]
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
-            .map_or(url_from, |r| url_from + r + 1);
+            .char_indices()
+            .rfind(|&(_, c)| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
+            .map_or(url_from, |(r, c)| url_from + r + c.len_utf8());
         let is_noxa_scheme = out[scheme_start..scheme_sep].eq_ignore_ascii_case("noxa");
         let after_scheme = scheme_sep + 3;
         let auth_end = out[after_scheme..]
@@ -330,10 +331,11 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
             let key_start = search_from + rel;
             let key_end = key_start + stem.len();
 
-            // Require a word boundary before the key stem (start, whitespace, punctuation, or quote).
+            // Require a non-alphanumeric boundary before the key stem so compound
+            // keys (`session_token=`, `client_secret=`, `X-Api-Key:`, `Proxy-Authorization:`)
+            // are still redacted while unrelated words are skipped.
             let prev_char = out[..key_start].chars().next_back();
-            let valid_before =
-                prev_char.is_none_or(|ch| !ch.is_alphanumeric() && ch != '_' && ch != '-');
+            let valid_before = prev_char.is_none_or(|ch| !ch.is_alphanumeric());
             if !valid_before {
                 search_from = key_end;
                 continue;
@@ -341,11 +343,9 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
 
             let bytes = out.as_bytes();
             let mut sep_pos = key_end;
-            // Allow matching closing quote around JSON/quoted keys (e.g. `"password" : "x"`).
-            if matches!(prev_char, Some('"') | Some('\''))
-                && sep_pos < bytes.len()
-                && bytes[sep_pos] as char == prev_char.unwrap()
-            {
+            // Allow an optional closing quote around JSON/quoted keys (including compound
+            // keys such as `"client_secret" : "x"` or `"x-api-key": "x"`).
+            if sep_pos < bytes.len() && matches!(bytes[sep_pos], b'"' | b'\'') {
                 sep_pos += 1;
             }
             while sep_pos < bytes.len() && matches!(bytes[sep_pos], b' ' | b'\t') {
@@ -561,8 +561,14 @@ fn is_network_reason(reason: &str) -> bool {
         || reason.contains("actively refused")
         || reason.contains("i/o timeout")
         || reason.contains("handshake timeout")
+        || reason.contains("connection timeout")
+        || reason.contains("connect timeout")
+        || reason.contains("dial timeout")
+        || reason.contains("network timeout")
+        || reason.contains("read timeout")
+        || reason.contains("write timeout")
         || reason.contains("timed out")
-        || reason.ends_with("timeout")
+        || reason == "timeout"
         || reason.contains("context deadline exceeded")
         || reason.contains("network is unreachable")
 }
@@ -954,6 +960,7 @@ fn render_connect_form(
         }
     } else {
         state.login.error_category = None;
+        state.login.error_field = None;
         state.login.error_technical_details = None;
         ui.ctx().data_mut(|d| {
             d.remove::<String>(last_classified_key);
@@ -1166,15 +1173,15 @@ fn render_connect_form(
         }
         ui.add_space(18.0);
 
-        // Auto-expand optional details ONCE when a passkey prompt or password field error arrives
+        // Auto-expand optional details ONCE when a password field error or passkey prompt arrives
         // (never re-locking the accordion open on every frame if the user collapses it).
         let auto_expand_key = Id::unique("login-auto-expanded-reason");
-        let current_reason = if state.login.passkey_prompt.is_some() {
-            1u8
-        } else if state.login.error_field == Some(LoginErrorField::Password) {
+        let current_reason = if state.login.error_field == Some(LoginErrorField::Password) {
             2u8
         } else if state.login.error_field == Some(LoginErrorField::ServerPassword) {
             3u8
+        } else if state.login.passkey_prompt.is_some() {
+            1u8
         } else {
             0u8
         };
@@ -1428,6 +1435,7 @@ fn render_connect_form(
                 ui.ctx().data_mut(|d| {
                     d.remove::<RememberOverride>(remember_override_key);
                     d.remove::<(String, String)>(pending_submit_pair_key);
+                    d.insert_temp(auto_expand_key, 0u8);
                     d.insert_temp(hint_dirty_key, false);
                 });
                 actions.push(UiAction::ConnectSubmit {

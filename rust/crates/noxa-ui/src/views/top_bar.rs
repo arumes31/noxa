@@ -152,13 +152,29 @@ pub fn render(
             if has_updater {
                 right_budget += 152.0;
             }
-            let has_latency = state
-                .active_server()
-                .is_some_and(|srv| srv.connected && !srv.reconnecting);
-            let show_latency = has_latency
-                && (avail_after_menu - right_budget - add_btn_reserve - min_tabs_w) >= 78.0;
+            let active_latency_info = state.active_server().and_then(|srv| {
+                if srv.connected && !srv.reconnecting {
+                    let now_secs = ui.ctx().input(|i| i.time);
+                    let stale =
+                        track_latency_stale(ui.ctx(), &srv.tab_id, srv.latency_ms, now_secs);
+                    let quality = if srv.latency_ms.is_some() && !stale {
+                        srv.quality()
+                    } else {
+                        ConnectionQuality::Unknown
+                    };
+                    Some((srv.latency_ms, quality, stale))
+                } else {
+                    None
+                }
+            });
+            let latency_w = match active_latency_info {
+                Some((Some(_), _, true)) => 124.0,
+                _ => 78.0,
+            };
+            let show_latency = active_latency_info.is_some()
+                && (avail_after_menu - right_budget - add_btn_reserve - min_tabs_w) >= latency_w;
             if show_latency {
-                right_budget += 78.0 + tools_gap;
+                right_budget += latency_w + tools_gap;
             }
             let show_full_search = !auth_gate
                 && !narrow_bar
@@ -270,20 +286,8 @@ pub fn render(
                 // Connection latency / quality pill (`#voice-latency`, `midnight.css:282-286`)
                 // Shown whenever connected (displays "— ms" while awaiting first pong,
                 // and transitions to stale after 15 s without a fresh sample).
-                if show_latency && let Some(srv) = state.active_server() {
+                if show_latency && let Some((live_latency, quality, stale)) = active_latency_info {
                     ui.add_space(tools_gap);
-                    let live_latency = if srv.connected && !srv.reconnecting {
-                        srv.latency_ms
-                    } else {
-                        None
-                    };
-                    let now_secs = ui.ctx().input(|i| i.time);
-                    let stale = track_latency_stale(ui.ctx(), &srv.tab_id, live_latency, now_secs);
-                    let quality = if live_latency.is_some() && !stale {
-                        srv.quality()
-                    } else {
-                        ConnectionQuality::Unknown
-                    };
                     if render_latency_pill(ui, theme, live_latency, quality, stale).clicked() {
                         actions.push(UiAction::OpenVoiceDiagnostics);
                     }

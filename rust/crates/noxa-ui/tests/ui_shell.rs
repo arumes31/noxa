@@ -4133,10 +4133,15 @@ fn p12_sidebar_details_and_review581_recheck_regressions() {
     let secrets = concat!(
         "err password = p1 \"password\" : \"p2\" pwd=p3 passphrase: p4 ",
         "api-key: p5 https://p6@host.example/ws ",
-        "https://docs.example/guide#install noxa://host.example/invite#p7"
+        "https://docs.example/guide#install noxa://host.example/invite#p7 ",
+        "连接失败：noxa://host.example/invite#p8 “https://alice:p9@host.example ",
+        "session_token=p10 client_secret=p11 X-Api-Key: p12 ",
+        "Proxy-Authorization: Basic p13 \"client_secret\" : \"p14\""
     );
     let redacted = classify_login_error(secrets);
-    for leaked in ["p1", "p2", "p3", "p4", "p5", "p6", "p7"] {
+    for leaked in [
+        "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14",
+    ] {
         assert!(
             !redacted.summary.contains(leaked),
             "secret `{leaked}` leaked in summary: {:?}",
@@ -4163,8 +4168,19 @@ fn p12_sidebar_details_and_review581_recheck_regressions() {
         tls_hs_timeout.category, "Network",
         "TLS handshake timeout must classify as Network, not Certificate"
     );
+    assert_eq!(
+        classify_login_error("permission denied: approval timeout").category,
+        "Authorization",
+        "permission timeout must stay Authorization, not Network"
+    );
+    assert_ne!(
+        classify_login_error("passkey ceremony timeout").category,
+        "Network",
+        "generic non-network timeout must not be misclassified as Network"
+    );
 
-    // 2. REVIEW-581 Defect D: active widget fg_stroke must match readable c.text in dark & light.
+    // 2. REVIEW-581 Defect D & role color legibility: active widget fg_stroke must match
+    //    readable c.text in dark & light, and readable_role_color must lift dark / darken light.
     for tid in [ThemeId::Midnight, ThemeId::Light] {
         let theme = Theme::from_id(tid);
         let visuals = theme.to_visuals();
@@ -4172,6 +4188,19 @@ fn p12_sidebar_details_and_review581_recheck_regressions() {
             visuals.widgets.active.fg_stroke.color, theme.colors.text,
             "active widget text color must stay high-contrast c.text for {tid:?}"
         );
+        let lifted_black = noxa_ui::theme::readable_role_color(egui::Color32::BLACK, &theme);
+        let adjusted_white = noxa_ui::theme::readable_role_color(egui::Color32::WHITE, &theme);
+        if theme.id.is_dark() {
+            assert!(
+                lifted_black.r() > 80 && lifted_black.g() > 80,
+                "near-black role color must be lifted on dark theme: {lifted_black:?}"
+            );
+        } else {
+            assert!(
+                adjusted_white.r() < 160 && adjusted_white.g() < 160,
+                "near-white role color must be darkened on light theme: {adjusted_white:?}"
+            );
+        }
     }
 
     // 3. REVIEW-581 #7: password error at 960x600 auto-expands Optional details and focuses password.
@@ -4258,9 +4287,11 @@ fn p12_sidebar_details_and_review581_recheck_regressions() {
         "room overview must show channel access summary badges"
     );
 
-    // Focus Home channel row -> ArrowLeft collapses it -> ArrowRight expands it again.
-    let home_id = ws.servers[0].channels[0].id;
-    ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("sidebar-voice-ch", home_id))));
+    // Focus Home channel row -> ArrowLeft collapses it -> ArrowRight expands it again ->
+    // ArrowDown advances by exactly 1 row (no double-move from Focus::end_pass).
+    let tab_id = ws.servers[0].tab_id.clone();
+    let home_row_id = egui::Id::unique(("sidebar-voice-ch", tab_id.as_str(), home_id));
+    ctx.memory_mut(|m| m.request_focus(home_row_id));
     let mut left_key = raw_input_sized(1400.0, 900.0);
     left_key.events.push(egui::Event::Key {
         key: egui::Key::ArrowLeft,
@@ -4288,9 +4319,51 @@ fn p12_sidebar_details_and_review581_recheck_regressions() {
         "ArrowRight on collapsed voice channel must expand it"
     );
 
-    // Focus text channel -> Shift+F10 opens its context menu with Open channel chat & Delete channel.
-    ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("sidebar-text-ch", 30i64))));
+    // Shift+Enter on a focused non-current voice channel joins voice without triggering SelectChannel.
+    let sub_row_id = egui::Id::unique(("sidebar-voice-ch", tab_id.as_str(), 25i64));
+    ctx.memory_mut(|m| m.request_focus(sub_row_id));
+    // Run one settle frame so focus lock is armed on the focused row.
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let mut shift_enter_key = raw_input_sized(1400.0, 900.0);
+    shift_enter_key.events.push(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    });
+    let (_, se_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, shift_enter_key, 0.016);
+    assert!(
+        se_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::JoinVoiceChannel(25))),
+        "Shift+Enter on focused non-current voice channel must emit JoinVoiceChannel(25): {se_acts:?}"
+    );
+    assert!(
+        !se_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::SelectChannel(25))),
+        "Shift+Enter must not also emit SelectChannel(25): {se_acts:?}"
+    );
+
+    // Focus text channel -> Shift+F10 WITH pointer inside viewport opens context menu and keeps it visible on frame 2.
+    ctx.memory_mut(|m| {
+        m.request_focus(egui::Id::unique((
+            "sidebar-text-ch",
+            tab_id.as_str(),
+            30i64,
+        )));
+    });
     let mut ctx_key = raw_input_sized(1400.0, 900.0);
+    ctx_key
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(600.0, 400.0)));
     ctx_key.events.push(egui::Event::Key {
         key: egui::Key::F10,
         physical_key: None,
@@ -4299,16 +4372,14 @@ fn p12_sidebar_details_and_review581_recheck_regressions() {
         modifiers: egui::Modifiers::SHIFT,
     });
     let _ = run_shell_frame(&ctx, &mut shell, &mut ws, ctx_key, 0.016);
-    let (menu_out, _) = run_shell_frame(
-        &ctx,
-        &mut shell,
-        &mut ws,
-        raw_input_sized(1400.0, 900.0),
-        0.016,
-    );
+    let mut frame2_with_ptr = raw_input_sized(1400.0, 900.0);
+    frame2_with_ptr
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(600.0, 400.0)));
+    let (menu_out, _) = run_shell_frame(&ctx, &mut shell, &mut ws, frame2_with_ptr, 0.016);
     assert!(
         find_ak_node_rect(&menu_out, "Delete channel…").is_some(),
-        "Shift+F10 on focused text channel must open its context menu"
+        "Shift+F10 on focused text channel must stay open on frame 2 even when mouse pointer is inside viewport"
     );
 
     // Close menu via Escape, then inspect another member (is_self = false) -> must NOT show our Latency: 24 ms.

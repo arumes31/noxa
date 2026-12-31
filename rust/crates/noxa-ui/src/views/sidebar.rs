@@ -15,7 +15,7 @@ use crate::model::{
     AdminTab, CenterViewMode, ChannelKind, ConnectionQuality, MemberEntry, PresenceStatus,
     ServerTabState, SettingsTab, UiAction, UiState, sanitize_display_text, server_initial,
 };
-use crate::theme::{Theme, avatar_color_for_key, parse_hex_color, rgb};
+use crate::theme::{Theme, avatar_color_for_key, parse_hex_color, readable_role_color, rgb};
 use crate::widgets::{
     ButtonVariant, ContextMenuItem, Icon, button, context_menu_items, icon_button_dock,
     icon_button_sized, inline_icon, named_region, paint_avatar, paint_icon, paint_noxa_logo_image,
@@ -50,16 +50,16 @@ struct TreeRowNav {
     rect: Rect,
 }
 
-fn voice_ch_row_id(ch_id: i64) -> Id {
-    Id::unique(("sidebar-voice-ch", ch_id))
+fn voice_ch_row_id(tab_id: &str, ch_id: i64) -> Id {
+    Id::unique(("sidebar-voice-ch", tab_id, ch_id))
 }
 
-fn member_row_id(ch_id: i64, uid: &str, client_id: &str) -> Id {
-    Id::unique(("sidebar-member", ch_id, uid, client_id))
+fn member_row_id(tab_id: &str, ch_id: i64, uid: &str, client_id: &str) -> Id {
+    Id::unique(("sidebar-member", tab_id, ch_id, uid, client_id))
 }
 
-fn text_ch_row_id(ch_id: i64) -> Id {
-    Id::unique(("sidebar-text-ch", ch_id))
+fn text_ch_row_id(tab_id: &str, ch_id: i64) -> Id {
+    Id::unique(("sidebar-text-ch", tab_id, ch_id))
 }
 
 fn show_row_context_menu(
@@ -67,6 +67,13 @@ fn show_row_context_menu(
     open_by_kbd: bool,
     add_contents: impl FnOnce(&mut Ui),
 ) {
+    // Keep pointer-opened menus anchored to their opening pointer position even if the
+    // pointer later leaves the viewport, and keep keyboard-opened (`Shift+F10`) menus
+    // anchored to the focused row for their entire lifetime (`egui::Popup::position_of_id`).
+    let popup_id = egui::Popup::default_response_id(resp);
+    let open_by_ptr = resp.secondary_clicked() && resp.ctx.pointer_hover_pos().is_some();
+    let keep_ptr_anchor =
+        !open_by_kbd && (open_by_ptr || egui::Popup::position_of_id(&resp.ctx, popup_id).is_some());
     let mut popup =
         egui::Popup::menu(resp).open_memory(if resp.secondary_clicked() || open_by_kbd {
             Some(egui::SetOpenCommand::Bool(true))
@@ -75,7 +82,7 @@ fn show_row_context_menu(
         } else {
             None
         });
-    if !open_by_kbd && resp.ctx.pointer_interact_pos().is_some() {
+    if keep_ptr_anchor {
         popup = popup.at_pointer_fixed();
     }
     popup.show(add_contents);
@@ -507,9 +514,10 @@ pub fn render(
                                     {
                                         continue;
                                     }
+                                    let mut visited = HashSet::from([ch.id]);
                                     let mut cur = ch.parent_id;
                                     let mut guard = 0;
-                                    while cur > 0 && guard < 16 {
+                                    while cur > 0 && visited.insert(cur) && guard < 16 {
                                         let entry = descendant_unread.entry(cur).or_insert((0, 0));
                                         entry.0 = entry.0.saturating_add(ch.unread_count);
                                         entry.1 = entry.1.saturating_add(ch.mention_count);
@@ -583,7 +591,7 @@ pub fn render(
                                     // indent OUTSIDE the row fill, min-height 30, 14px/500 name,
                                     // leaf chevron hidden (12px alignment slot kept), no "0" count.
                                     let avail_w = ui.available_width();
-                                    let row_id = voice_ch_row_id(ch.id);
+                                    let row_id = voice_ch_row_id(&srv.tab_id, ch.id);
                                     let (outer_rect, _) =
                                         ui.allocate_exact_size(vec2(avail_w, 30.0), Sense::hover());
                                     let row_resp = ui.interact(outer_rect, row_id, Sense::click());
@@ -735,15 +743,20 @@ pub fn render(
                                             );
                                         }
 
-                                        // Right-aligned trailing indicators: count (hidden at 0), unread pill, recording dot
+                                        // Right-aligned trailing indicators: voice occupancy (excluding
+                                        // lobby users displayed under Home), unread pill, recording dot.
+                                        let voice_occupancy = members_here
+                                            .iter()
+                                            .filter(|m| m.voice_channel_id == ch.id)
+                                            .count();
                                         let mut right_x = row_rect.right() - 8.0;
-                                        if !members_here.is_empty() || ch.user_limit > 0 {
+                                        if voice_occupancy > 0 || ch.user_limit > 0 {
                                             let full = ch.user_limit > 0
-                                                && members_here.len() >= ch.user_limit as usize;
+                                                && voice_occupancy >= ch.user_limit as usize;
                                             let occ = if ch.user_limit > 0 {
-                                                format!("{}/{}", members_here.len(), ch.user_limit)
+                                                format!("{voice_occupancy}/{}", ch.user_limit)
                                             } else {
-                                                members_here.len().to_string()
+                                                voice_occupancy.to_string()
                                             };
                                             let occ_col = if full { c.warn } else { c.text_dim };
                                             let g_occ = ui.painter().layout_no_wrap(
@@ -970,7 +983,10 @@ pub fn render(
                                     }
 
                                     // Render connected voice members beneath channel with 1px `#20313e` guide line
-                                    if !ch.collapsed && !members_here.is_empty() {
+                                    // (also show matching members inside collapsed channels while filtering).
+                                    if (!ch.collapsed || !filter.is_empty())
+                                        && !members_here.is_empty()
+                                    {
                                         let guide_x = row_rect.left() + 18.0;
                                         let mem_block_top = ui.cursor().top() + 2.0;
                                         let mut mem_block_bottom = mem_block_top;
@@ -985,6 +1001,7 @@ pub fn render(
                                                 == Some(member.unique_id.as_str());
                                             let m_avail = ui.available_width();
                                             let m_row_id = member_row_id(
+                                                &srv.tab_id,
                                                 ch.id,
                                                 &member.unique_id,
                                                 &member.client_id,
@@ -1043,8 +1060,11 @@ pub fn render(
                                                         .unwrap_or_else(|| {
                                                             avatar_color_for_key(&member.unique_id)
                                                         });
-                                                let show_plasma =
-                                                    member.speaking && !member.muted && is_mine;
+                                                let show_plasma = member.speaking
+                                                    && !member.muted
+                                                    && is_mine
+                                                    && member.voice_channel_id == ch.id
+                                                    && member.voice_channel_id > 0;
                                                 paint_avatar(
                                                     ui,
                                                     theme,
@@ -1129,6 +1149,7 @@ pub fn render(
                                                     c.text_dim.gamma_multiply(pulse)
                                                 } else {
                                                     parse_hex_color(&member.role_color_hex)
+                                                        .map(|col| readable_role_color(col, theme))
                                                         .unwrap_or(c.text_dim)
                                                 };
                                                 let name_x = m_rect.left() + 40.0;
@@ -1169,51 +1190,60 @@ pub fn render(
                                                 && ui.input_mut(|i| {
                                                     i.consume_key(egui::Modifiers::SHIFT, Key::F10)
                                                 });
-                                            // Member hover card (`INTERFACE-GAPS.md` #243)
-                                            let hover_nick = safe_nick.clone();
-                                            let hover_role =
-                                                sanitize_display_text(&member.role_name);
-                                            let hover_role_col =
-                                                parse_hex_color(&member.role_color_hex);
-                                            let hover_status = member_hover_status(member);
-                                            let hover_uid = member.unique_id.clone();
-                                            let m_resp = m_resp.on_hover_ui(|ui| {
-                                                ui.set_max_width(220.0);
-                                                ui.label(
-                                                    egui::RichText::new(&hover_nick)
-                                                        .font(
-                                                            theme
-                                                                .typography
-                                                                .semibold_font(theme.typography.sm),
-                                                        )
-                                                        .color(hover_role_col.unwrap_or(c.text)),
-                                                );
-                                                if !hover_role.is_empty() {
+                                            // Member hover card (`INTERFACE-GAPS.md` #243), suppressed
+                                            // while any popup/context menu is open so it never paints over menus.
+                                            let m_resp = if !egui::Popup::is_any_open(ui.ctx()) {
+                                                let hover_nick = safe_nick.clone();
+                                                let hover_role =
+                                                    sanitize_display_text(&member.role_name);
+                                                let hover_role_col =
+                                                    parse_hex_color(&member.role_color_hex)
+                                                        .map(|col| readable_role_color(col, theme));
+                                                let hover_status = member_hover_status(member);
+                                                let hover_uid = member.unique_id.clone();
+                                                m_resp.on_hover_ui(|ui| {
+                                                    ui.set_max_width(220.0);
                                                     ui.label(
-                                                        egui::RichText::new(&hover_role)
-                                                            .size(theme.typography.xs)
+                                                        egui::RichText::new(&hover_nick)
+                                                            .font(
+                                                                theme.typography.semibold_font(
+                                                                    theme.typography.sm,
+                                                                ),
+                                                            )
                                                             .color(
-                                                                hover_role_col.unwrap_or(c.accent),
+                                                                hover_role_col.unwrap_or(c.text),
                                                             ),
                                                     );
-                                                }
-                                                ui.label(
-                                                    egui::RichText::new(hover_status)
-                                                        .size(theme.typography.xs)
-                                                        .color(c.text_dim),
-                                                );
-                                                if !hover_uid.is_empty() {
-                                                    let short_uid: String =
-                                                        hover_uid.chars().take(16).collect();
+                                                    if !hover_role.is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new(&hover_role)
+                                                                .size(theme.typography.xs)
+                                                                .color(
+                                                                    hover_role_col
+                                                                        .unwrap_or(c.accent),
+                                                                ),
+                                                        );
+                                                    }
                                                     ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "UID: {short_uid}"
-                                                        ))
-                                                        .font(theme.typography.mono_font(10.5))
-                                                        .color(c.text_faint),
+                                                        egui::RichText::new(hover_status)
+                                                            .size(theme.typography.xs)
+                                                            .color(c.text_dim),
                                                     );
-                                                }
-                                            });
+                                                    if !hover_uid.is_empty() {
+                                                        let short_uid: String =
+                                                            hover_uid.chars().take(16).collect();
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "UID: {short_uid}"
+                                                            ))
+                                                            .font(theme.typography.mono_font(10.5))
+                                                            .color(c.text_faint),
+                                                        );
+                                                    }
+                                                })
+                                            } else {
+                                                m_resp
+                                            };
 
                                             // Member right-click context menu
                                             let uid_menu = member.unique_id.clone();
@@ -1389,7 +1419,7 @@ pub fn render(
                                             && srv.center_mode != CenterViewMode::Stage
                                             && srv.active_channel_id == ch.id;
                                         let w = ui.available_width();
-                                        let t_row_id = text_ch_row_id(ch.id);
+                                        let t_row_id = text_ch_row_id(&srv.tab_id, ch.id);
                                         let (rect, _) =
                                             ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
                                         let resp = ui.interact(rect, t_row_id, Sense::click());
@@ -1582,7 +1612,21 @@ pub fn render(
                                     && let Some(pos) =
                                         tree_rows.iter().position(|row| row.id == focused_id)
                                 {
-                                    let (up, down, left, right, home, end, enter, shift_enter) = ui
+                                    // Lock directional arrow focus on the focused tree row so egui's
+                                    // `Focus::end_pass` does not ALSO advance focus a second time.
+                                    ui.ctx().memory_mut(|m| {
+                                        m.set_focus_lock_filter(
+                                            focused_id,
+                                            egui::EventFilter {
+                                                vertical_arrows: true,
+                                                horizontal_arrows: true,
+                                                ..Default::default()
+                                            },
+                                        );
+                                    });
+                                    // Consume `Shift+Enter` BEFORE unmodified `Enter` because egui's
+                                    // logical modifier matching lets `Modifiers::NONE` match `Shift+Enter`.
+                                    let (up, down, left, right, home, end, shift_enter, enter) = ui
                                         .input_mut(|i| {
                                             (
                                                 i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
@@ -1600,8 +1644,8 @@ pub fn render(
                                                 ),
                                                 i.consume_key(egui::Modifiers::NONE, Key::Home),
                                                 i.consume_key(egui::Modifiers::NONE, Key::End),
-                                                i.consume_key(egui::Modifiers::NONE, Key::Enter),
                                                 i.consume_key(egui::Modifiers::SHIFT, Key::Enter),
+                                                i.consume_key(egui::Modifiers::NONE, Key::Enter),
                                             )
                                         });
                                     let mut move_focus_idx: Option<usize> = None;
@@ -1627,7 +1671,10 @@ pub fn render(
                                                 } else if *parent_id > 0
                                                     && let Some(p_idx) =
                                                         tree_rows.iter().position(|r| {
-                                                            r.id == voice_ch_row_id(*parent_id)
+                                                            r.id == voice_ch_row_id(
+                                                                &srv.tab_id,
+                                                                *parent_id,
+                                                            )
                                                         })
                                                 {
                                                     move_focus_idx = Some(p_idx);
@@ -1636,7 +1683,10 @@ pub fn render(
                                             TreeRowKind::Member { channel_id, .. } => {
                                                 if let Some(p_idx) =
                                                     tree_rows.iter().position(|r| {
-                                                        r.id == voice_ch_row_id(*channel_id)
+                                                        r.id == voice_ch_row_id(
+                                                            &srv.tab_id,
+                                                            *channel_id,
+                                                        )
                                                     })
                                                 {
                                                     move_focus_idx = Some(p_idx);
@@ -1654,15 +1704,19 @@ pub fn render(
                                         {
                                             if expandable && collapsed {
                                                 toggle_collapse = Some(id);
-                                            } else if pos + 1 < tree_rows.len() {
+                                            } else if expandable && pos + 1 < tree_rows.len() {
                                                 move_focus_idx = Some(pos + 1);
                                             }
                                         }
-                                    } else if enter || shift_enter {
+                                    } else if shift_enter || enter {
                                         match &tree_rows[pos].kind {
                                             TreeRowKind::VoiceChannel { id, is_mine, .. } => {
                                                 if shift_enter && !*is_mine {
                                                     join_voice = Some(*id);
+                                                    // Suppress egui's synthesized primary click on Shift+Enter.
+                                                    if select_channel == Some(*id) {
+                                                        select_channel = None;
+                                                    }
                                                 } else {
                                                     select_channel = Some(*id);
                                                 }

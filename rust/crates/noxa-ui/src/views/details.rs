@@ -12,7 +12,9 @@ use crate::model::{
     AdminTab, CenterViewMode, ComposerScope, MemberEntry, PresenceStatus, ServerTabState, UiAction,
     UiState, sanitize_display_text,
 };
-use crate::theme::{Theme, ThemeId, avatar_color_for_key, blend, parse_hex_color, rgb};
+use crate::theme::{
+    Theme, ThemeId, avatar_color_for_key, blend, parse_hex_color, readable_role_color, rgb,
+};
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button_sized, inline_icon,
     named_region, paint_avatar, paint_icon, paint_status_dot,
@@ -570,7 +572,9 @@ fn render_member_group(
             let text_right = row_rect.right() - 26.0;
             let max_text_w = (text_right - text_left).max(40.0);
 
-            let name_col = parse_hex_color(&member.role_color_hex).unwrap_or(c.text);
+            let name_col = parse_hex_color(&member.role_color_hex)
+                .map(|col| readable_role_color(col, theme))
+                .unwrap_or(c.text);
             let mut name_job = egui::text::LayoutJob::single_section(
                 nick,
                 egui::TextFormat::simple(
@@ -868,7 +872,9 @@ fn render_member_inspector(
 
 fn render_role_chip(ui: &mut Ui, theme: &Theme, role_name: &str, role_color_hex: &str) {
     let c = &theme.colors;
-    let role_col = parse_hex_color(role_color_hex).unwrap_or(c.accent);
+    let role_col = parse_hex_color(role_color_hex)
+        .map(|col| readable_role_color(col, theme))
+        .unwrap_or(c.accent);
     egui::Frame::NONE
         .fill(role_col.gamma_multiply(0.16))
         .stroke(Stroke::new(1.0, role_col.gamma_multiply(0.55)))

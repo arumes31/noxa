@@ -394,6 +394,28 @@ pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
+/// Adjust a server-supplied role hex color so it stays legible against
+/// the current theme's panel/raised surfaces (lifts near-black colors on
+/// dark themes and darkens near-white/pastel colors on light themes).
+pub fn readable_role_color(role_col: Color32, theme: &Theme) -> Color32 {
+    let luma = 0.2126 * (f32::from(role_col.r()) / 255.0)
+        + 0.7152 * (f32::from(role_col.g()) / 255.0)
+        + 0.0722 * (f32::from(role_col.b()) / 255.0);
+    if theme.id.is_dark() {
+        if luma < 0.40 {
+            let t = ((0.40 - luma) / 0.40).clamp(0.25, 0.78);
+            blend(role_col, theme.colors.text, t)
+        } else {
+            role_col
+        }
+    } else if luma > 0.55 {
+        let t = ((luma - 0.55) / 0.45).clamp(0.30, 0.78);
+        blend(role_col, theme.colors.text, t)
+    } else {
+        role_col
+    }
+}
+
 /// Spacing and layout dimension tokens matching `midnight.css` and `workspace.css`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpacingTokens {
