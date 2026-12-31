@@ -311,10 +311,10 @@ impl HotkeyCapture {
 
     /// Notes the first shortcut that is pressed. The keys that cancel and
     /// clear the recording and those that switch windows are left alone.
-    /// Keys for another window do not count, but one that opens it does.
+    /// Keys for another window do not count, but a shortcut that opens it does.
     // A tap shorter than one look is lost, as it is for the shortcuts in use.
     fn poll(&mut self, in_front: bool, key_down: impl Fn(u16) -> bool) {
-        let counts = std::mem::replace(&mut self.in_front, in_front);
+        let was_in_front = std::mem::replace(&mut self.in_front, in_front);
         let [ctrl, alt, shift] = [VK_CONTROL, VK_MENU, VK_SHIFT].map(&key_down);
         let win = key_down(VK_LWIN) || key_down(VK_RWIN);
         let mut held = ctrl || alt || shift || win;
@@ -329,6 +329,8 @@ impl HotkeyCapture {
                 "Backspace" | "Delete" => plain,
                 _ => false,
             };
+            let switches = ctrl || alt || win || *name == "PrintScreen";
+            let counts = in_front || (was_in_front && switches);
             if down && !*was_down && !reserved && counts && found.is_none() {
                 found = Some(*name);
             }
@@ -1192,6 +1194,10 @@ mod tests {
         // Win+E opens the other window itself.
         capture.poll(false, |vk| [VK_LWIN, 0x45].contains(&vk));
         assert_eq!(capture.pressed.take().as_deref(), Some("Win+E"));
+        // Another window was clicked just before this key.
+        capture.poll(true, |_| false);
+        capture.poll(false, |vk| vk == 0x41);
+        assert_eq!(capture.pressed, None);
         capture.poll(false, |_| false);
         capture.poll(false, |vk| vk == 0x41);
         // Still down when the user comes back.

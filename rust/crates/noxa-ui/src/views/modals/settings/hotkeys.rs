@@ -292,7 +292,11 @@ fn capture_native_hotkey(
 ) -> Option<CapturedHotkey> {
     let command = capture_egui_hotkey(ctx)
         .filter(|captured| matches!(captured, CapturedHotkey::Cancel | CapturedHotkey::Clear));
-    native.pressed.take().map(CapturedHotkey::Spec).or(command)
+    match native.pressed.take() {
+        // egui does not see the Win key and takes Win+Delete for Delete.
+        Some(spec) if spec.contains("Win+") => Some(CapturedHotkey::Spec(spec)),
+        pressed => command.or(pressed.map(CapturedHotkey::Spec)),
+    }
 }
 
 /// Consumes the first newly pressed key event while a hotkey slot is recording.
