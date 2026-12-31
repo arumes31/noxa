@@ -41,7 +41,7 @@ use noxa_client::e2ee::{
     is_offered_disappear_option, mark_unconfirmed_devices, media_e2ee_status, media_e2ee_supported,
     media_key_event_from_control, media_key_status_line, normalize_dm_encryption,
     open_device_copy_with, open_dm, open_file, open_file_limited, open_history_chunk, open_scope,
-    own_device_listed, own_direct_message_protocol, parse_device_x25519, passkey_rp_host,
+    own_device_listed, own_direct_message_protocol, parse_device_x25519,
     process_received_dm_change, ratchet_body_disappearing, ratchet_chat_body_with, read_dm_pin,
     record_dm_change, reopen_redaction_for_late_edit, resolve_revoke_signing_key, same_host,
     seal_channel_key_anonymous, seal_dm, seal_file, seal_scope,
@@ -1067,11 +1067,6 @@ fn device_linking_sas_approval_binding_and_confirmation() {
     assert!(same_host("[::1]", "::1"));
     assert!(!same_host("chat.example", "evil.example"));
     assert_eq!(connected_host("chat.example:9000"), "chat.example");
-    assert_eq!(passkey_rp_host("127.0.0.1:9987"), "");
-    assert_eq!(
-        passkey_rp_host("Chat.Example.Test.:9987"),
-        "chat.example.test"
-    );
 
     // Foreign link & invalid key_claim are dropped.
     let valid_qr_claim = sign_challenge(

@@ -4,14 +4,12 @@
 //! (port of `client/devices.go`).
 
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use noxa_auth::{canonical_public_key, load_public_key, sign_challenge};
-use noxa_deviceproof::verify as verify_passkey_proof;
 use noxa_devicetrust::verify_key_claim;
 use noxa_netproto::{
     DEVICE_ACTION_ACTIVITY, DEVICE_ACTION_ENDORSE, DEVICE_ACTION_KEY_CLAIM,
@@ -19,9 +17,9 @@ use noxa_netproto::{
     DEVICE_ACTION_LIST, DEVICE_ACTION_READ, DEVICE_ACTION_RENAME, DEVICE_ACTION_REVOKE,
     DEVICE_EVENT_ENDORSED, DEVICE_EVENT_LINK_CLAIMED, DEVICE_EVENT_LINKED, DEVICE_EVENT_REVOKED,
     DEVICE_REVOCATION_REASON_USER, DeviceEvent, DeviceInfo, DeviceRequest, DeviceResult,
-    KeyResponse, ReadMarker, device_approval_transcript, device_key_claim_ref,
-    device_key_claim_transcript, device_link_binding_transcript, device_revocation_transcript,
-    key_fingerprint, link_claim_transcript, link_sas,
+    ReadMarker, device_approval_transcript, device_key_claim_ref, device_key_claim_transcript,
+    device_link_binding_transcript, device_revocation_transcript, key_fingerprint,
+    link_claim_transcript, link_sas,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -31,11 +29,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::identity::Identity;
 use crate::security::safety_qr::safety_qr_image;
 
-use super::device_revocations::OwnDeviceRevocations;
-use super::dm_devices::{DmTrustedDevice, parse_device_x25519, verify_dm_devices};
-use super::signed_device_revocations::{
-    SignedRevocationPin, revoked_device, without_pinned_revocations, without_revoked_approvers,
-};
+use super::dm_devices::{DmTrustedDevice, parse_device_x25519};
 
 /// Error returned when a server does not advertise `devices_v1`
 /// (`errDevicesUnsupported`).
@@ -197,19 +191,6 @@ pub fn same_host(a: &str, b: &str) -> bool {
     !a.is_empty() && norm(a) == norm(b)
 }
 
-/// Returns the WebAuthn relying-party host derived from `addr`, or `""` for IP
-/// literals / unparseable addresses (`passkeyRPHost`).
-#[must_use]
-pub fn passkey_rp_host(addr: &str) -> String {
-    let host = connected_host(addr);
-    let trimmed = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    let host = trimmed.strip_suffix('.').unwrap_or(&trimmed);
-    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
-        return String::new();
-    }
-    host.to_owned()
-}
-
 /// Checks relayed claimed device keys before signing any approval or binding
 /// transcript (`validClaimedDeviceKeys`).
 ///
@@ -312,9 +293,6 @@ pub struct ProcessedDeviceEvent {
     pub view: DeviceEventView,
     /// True when the account's own verified device list must be forgotten.
     pub forget_own_devices: bool,
-    /// True when a newly linked device carries a passkey proof for background
-    /// auto-endorsement.
-    pub check_passkey_approval: bool,
 }
 
 /// Processes a [`DeviceEvent`] against pending `links`, deriving SAS &
@@ -363,15 +341,9 @@ pub fn process_device_event(
         view.sas = link_sas(link_key, &transcript);
         view.fingerprint = key_fingerprint(&event.ed25519_public_key);
     }
-    let check_passkey_approval = event.event == DEVICE_EVENT_LINKED
-        && event
-            .device
-            .as_ref()
-            .is_some_and(|d| d.passkey_proof.as_ref().is_some_and(|p| !p.is_empty()));
     Some(ProcessedDeviceEvent {
         view,
         forget_own_devices,
-        check_passkey_approval,
     })
 }
 
@@ -723,118 +695,4 @@ pub fn build_create_link_request() -> DeviceRequest {
         action: DEVICE_ACTION_LINK_CREATE.to_owned(),
         ..Default::default()
     }
-}
-
-/// Evaluates `list` of devices against `directory`, `pins`, `own_revoked`, and
-/// `rp_host` and returns signed `DeviceActionEndorse` requests for every
-/// unconfirmed `"web"` device with a valid key-bound passkey proof
-/// (`approvePasskeyDevices`).
-#[allow(clippy::too_many_arguments)]
-pub fn compute_passkey_endorsements<ApplyRevFn>(
-    principal: &str,
-    self_device: &str,
-    addr: &str,
-    identity: &Identity,
-    directory: &KeyResponse,
-    list: &[DeviceInfo],
-    mut pins: Vec<SignedRevocationPin>,
-    own_revoked: &OwnDeviceRevocations,
-    mut apply_revocations: ApplyRevFn,
-) -> Result<Vec<DeviceRequest>, String>
-where
-    ApplyRevFn: FnMut(&[DmTrustedDevice]) -> Result<Vec<SignedRevocationPin>, String>,
-{
-    let rp_host = passkey_rp_host(addr);
-    if self_device.is_empty() || rp_host.is_empty() {
-        return Ok(Vec::new());
-    }
-    let pinned = load_public_key(&identity.public_key).map_err(|e| e.to_string())?;
-    let encryption = identity.x25519_public()?;
-
-    let filtered_first = without_revoked_approvers(&directory.devices, &pins, own_revoked);
-    let trusted = verify_dm_devices(principal, &pinned, encryption, &filtered_first)?;
-    pins = apply_revocations(&trusted)?;
-
-    let filtered_second = without_revoked_approvers(&directory.devices, &pins, own_revoked);
-    let trusted = verify_dm_devices(principal, &pinned, encryption, &filtered_second)?;
-    let trusted = without_pinned_revocations(&trusted, &pins);
-
-    let mut server_revoked = HashSet::new();
-    for d in &directory.devices {
-        if d.revoked_at != 0 {
-            server_revoked.insert(d.device_id.clone());
-            pins.push(SignedRevocationPin {
-                device_id: d.device_id.clone(),
-                ed25519_public: d.ed25519_public.clone(),
-                signer_id: String::new(),
-                signed_at: 0,
-            });
-        }
-    }
-    let known: HashSet<&str> = trusted.iter().map(|d| d.device_id.as_str()).collect();
-    if !known.contains(self_device) {
-        return Ok(Vec::new());
-    }
-
-    let revoked_pred = |d: &noxa_netproto::DmDevice| -> bool {
-        server_revoked.contains(&d.device_id) || revoked_device(d, &pins, own_revoked)
-    };
-
-    let mut out = Vec::new();
-    for target in list {
-        let Some(proof) = target.passkey_proof.as_deref() else {
-            continue;
-        };
-        if proof.is_empty()
-            || target.kind != "web"
-            || target.device_id == self_device
-            || known.contains(target.device_id.as_str())
-            || target.first_device
-            || target.revoked_at != 0
-        {
-            continue;
-        }
-        if !valid_claimed_device_keys(&target.ed25519_public, &target.x25519_public) {
-            continue;
-        }
-        // Reject locally/signed/server-revoked target devices before endorsing.
-        let target_dm = noxa_netproto::DmDevice {
-            device_id: target.device_id.clone(),
-            ed25519_public: target.ed25519_public.clone(),
-            first_device: target.first_device,
-            ..Default::default()
-        };
-        if revoked_pred(&target_dm) {
-            continue;
-        }
-        if verify_passkey_proof(
-            principal,
-            &pinned,
-            &target.ed25519_public,
-            &target.x25519_public,
-            proof,
-            &rp_host,
-            Some(&revoked_pred),
-        )
-        .is_err()
-        {
-            continue;
-        }
-        let transcript = device_approval_transcript(
-            principal,
-            self_device,
-            &target.ed25519_public,
-            &target.x25519_public,
-        );
-        let Ok(sig) = sign_challenge(&identity.private_key, &transcript) else {
-            continue;
-        };
-        out.push(DeviceRequest {
-            action: DEVICE_ACTION_ENDORSE.to_owned(),
-            device_id: target.device_id.clone(),
-            signature: sig.to_vec(),
-            ..Default::default()
-        });
-    }
-    Ok(out)
 }

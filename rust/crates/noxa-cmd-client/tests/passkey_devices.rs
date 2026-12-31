@@ -1,26 +1,31 @@
-//! After a login this computer confirms the phones that signed in with a
-//! passkey of the account, and only those (`approvePasskeyDevices`).
+//! A passkey signs a device in, but never confirms it. A server can have the
+//! user's passkey sign a challenge over its own keys, and this computer cannot
+//! know what the browser checked. So nothing is signed after the login or when a
+//! device signs in, not even with a proof that is valid in itself.
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use noxa_auth::{generate_identity_key_pair, sign_challenge, verify_challenge};
-use noxa_client::app::{App, AppConfig};
+use noxa_auth::{generate_identity_key_pair, sign_challenge};
+use noxa_client::app::App;
 use noxa_client::identity::{Identity, IdentityManager};
 use noxa_client::runtime::{
-    ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
-    write_frame_async,
+    ConnCapabilities, ConnConfig, ConnManager, DialedStream, EventSink, TransportKind,
+    read_frame_async, write_frame_async,
 };
+use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
+use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_netproto::{
-    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_LIST, DeviceInfo, DeviceRequest, DeviceResult, DmDevice,
-    KeyResponse, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_KEY_REQUEST, MSG_KEY_RESPONSE,
-    MessageType, PasskeyCertificate, PasskeyLoginProof, WireEncode as _, decode,
-    device_approval_transcript, encode, passkey_device_challenge,
+    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_LIST, DEVICE_EVENT_LINKED, DeviceEvent, DeviceInfo,
+    DeviceRequest, DeviceResult, DmDevice, KeyResponse, MSG_DEVICE_EVENT, MSG_DEVICE_REQUEST,
+    MSG_DEVICE_RESULT, MSG_KEY_REQUEST, MSG_KEY_RESPONSE, MessageType, PasskeyCertificate,
+    PasskeyLoginProof, WireEncode as _, decode, encode, passkey_device_challenge,
 };
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 fn desktop_device(me: &Identity) -> DmDevice {
@@ -34,16 +39,9 @@ fn desktop_device(me: &Identity) -> DmDevice {
     }
 }
 
-/// A browser that signed in with a passkey which `me` delegated to `origin`.
-/// `change` edits its encryption key before the passkey signs it, `forge` the
-/// signature afterwards.
-fn phone(
-    me: &Identity,
-    id: &str,
-    origin: &str,
-    change: impl Fn(&mut String),
-    forge: bool,
-) -> DeviceInfo {
+/// A browser that signed in with a passkey which `me` delegated to the server.
+fn phone(me: &Identity) -> DeviceInfo {
+    let origin = "example.test";
     let (passkey, passkey_private) = generate_identity_key_pair().unwrap();
     // The account's key format holds the bare key; WebAuthn wraps it.
     let mut spki = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00".to_vec();
@@ -66,8 +64,7 @@ fn phone(
 
     let (ed25519, _) = generate_identity_key_pair().unwrap();
     let keys = Identity::generate("phone").unwrap();
-    let mut x25519 = STANDARD.encode(keys.x25519_public().unwrap());
-    change(&mut x25519);
+    let x25519 = STANDARD.encode(keys.x25519_public().unwrap());
     let nonce = vec![0; 32];
     let challenge = passkey_device_challenge(&nonce, &ed25519, &x25519);
     let data = serde_json::json!({
@@ -79,8 +76,7 @@ fn phone(
     let mut auth = Sha256::digest(origin.as_bytes()).to_vec();
     auth.extend_from_slice(&[5, 0, 0, 0, 1]);
     let signed = [auth.as_slice(), &Sha256::digest(data.as_bytes())].concat();
-    let mut signature = sign_challenge(&passkey_private, &signed).unwrap();
-    signature[0] ^= u8::from(forge);
+    let signature = sign_challenge(&passkey_private, &signed).unwrap();
     let assertion = serde_json::json!({
         "type": "public-key",
         "rawId": certificate.credential_id,
@@ -99,7 +95,7 @@ fn phone(
     .wire_encode(&mut proof)
     .unwrap();
     DeviceInfo {
-        device_id: id.to_owned(),
+        device_id: "phone".to_owned(),
         kind: "web".to_owned(),
         ed25519_public: ed25519,
         x25519_public: x25519,
@@ -108,19 +104,40 @@ fn phone(
     }
 }
 
-/// Answers for the server; collects the devices this computer confirmed.
+/// Hands the events of the connection to its tab.
+#[derive(Default)]
+struct Relay(Mutex<Option<(Weak<App>, String)>>);
+
+impl EventSink for Relay {
+    fn emit(&self, name: &str, payload: Value) {
+        if let Some((app, tab_id)) = &*self.0.lock().unwrap() {
+            app.upgrade()
+                .unwrap()
+                .relay_tab_event_from(tab_id, None, name, payload);
+        }
+    }
+}
+
+/// Answers for the server, tells about the new phone and collects what this
+/// computer signs.
 async fn serve(
     mut io: tokio::io::DuplexStream,
     me: Identity,
-    phones: Vec<DeviceInfo>,
-    confirmed: Arc<Mutex<Vec<String>>>,
+    phone: DeviceInfo,
+    signed: Arc<Mutex<Vec<String>>>,
 ) {
-    let principal = me.unique_id().unwrap();
+    let linked = DeviceEvent {
+        event: DEVICE_EVENT_LINKED.to_owned(),
+        device: Some(phone.clone()),
+        ..DeviceEvent::default()
+    };
+    let linked = encode(MSG_DEVICE_EVENT, &linked).unwrap();
+    write_frame_async(&mut io, &linked).await.unwrap();
     while let Ok(frame) = read_frame_async(&mut io).await {
         let kind = MessageType(frame.msg_type);
         let reply = if kind == MSG_KEY_REQUEST {
             let directory = KeyResponse {
-                unique_id: principal.clone(),
+                unique_id: me.unique_id().unwrap(),
                 devices: vec![desktop_device(&me)],
                 ..KeyResponse::default()
             };
@@ -132,14 +149,9 @@ async fn serve(
                 ..DeviceResult::default()
             };
             if req.action == DEVICE_ACTION_LIST {
-                res.devices.clone_from(&phones);
+                res.devices = vec![phone.clone()];
             } else if req.action == DEVICE_ACTION_ENDORSE {
-                let phone = phones.iter().find(|p| p.device_id == req.device_id);
-                let phone = phone.unwrap();
-                let keys = (&phone.ed25519_public, &phone.x25519_public);
-                let signed = device_approval_transcript(&principal, "desktop", keys.0, keys.1);
-                verify_challenge(&me.public_key, &signed, &req.signature).unwrap();
-                confirmed.lock().unwrap().push(req.device_id);
+                signed.lock().unwrap().push(req.device_id);
                 res.device = Some(phone.clone());
             }
             encode(MSG_DEVICE_RESULT, &res)
@@ -153,22 +165,25 @@ async fn serve(
 }
 
 #[tokio::test]
-async fn only_phones_with_a_valid_passkey_proof_are_confirmed_after_the_login() {
+async fn a_passkey_never_confirms_a_device() {
     let dir = std::env::temp_dir().join(format!("noxa-passkey-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let ids = IdentityManager::new(&dir, "default", "off", None);
     let (me, _) = ids.active_identity().unwrap();
     let hooks = HostE2eeHooks::new(&dir, ids.deletion_fence());
-    let app = App::with_config(AppConfig {
-        config_dir: Some(dir.clone()),
-        settings_path: Some(dir.join("settings.json")),
-        identity_manager: Some(ids),
-        e2ee_hook: Some(hooks),
-        ..AppConfig::default()
-    });
+    let mut cfg = BridgeConfig::with_host(
+        Arc::new(HeadlessWindowHost::default()) as Arc<dyn DesktopWindowHost>
+    )
+    .with_e2ee_hooks(hooks);
+    cfg.app_config.config_dir = Some(dir.clone());
+    cfg.app_config.identity_manager = Some(ids);
+    let mut bridge = ClientUiBridge::new(cfg);
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let sink = Arc::new(Relay::default());
     let cm = ConnManager::new(ConnConfig {
+        tab_id: "tab-1".to_owned(),
+        sink: Some(sink.clone()),
         identity: Some(me.clone()),
         ..ConnConfig::default()
     });
@@ -184,50 +199,34 @@ async fn only_phones_with_a_valid_passkey_proof_are_confirmed_after_the_login() 
             ..ConnCapabilities::default()
         },
     );
+    let app = Arc::clone(bridge.app());
+    let tab_id = app.register_tab_with_cm(Arc::clone(&cm), "example.test:9987", "Ada", "", true);
+    *sink.0.lock().unwrap() = Some((Arc::downgrade(&app), tab_id));
     cm.attach_stream(DialedStream {
         stream: Box::new(client_io),
         transport: TransportKind::TcpTls,
         remote_addr: None,
     });
-    app.register_tab_with_cm(Arc::clone(&cm), "example.test:9987", "Ada", "", true);
-
-    let other = Identity::generate("other").unwrap();
-    let same = |_: &mut String| {};
-    // The good one is last, so the others were looked at before it.
-    let phones = vec![
-        phone(&me, "forged", "example.test", same, true),
-        phone(&me, "another-site", "example.org", same, false),
-        phone(&other, "another-account", "example.test", same, false),
-        phone(
-            &me,
-            "smuggled-line",
-            "example.test",
-            |x| x.insert_str(20, "\r\n"),
-            false,
-        ),
-        DeviceInfo {
-            passkey_proof: None,
-            ..phone(&me, "no-proof", "example.test", same, false)
-        },
-        phone(&me, "good", "example.test", same, false),
-    ];
-    let confirmed = Arc::new(Mutex::new(Vec::new()));
-    let server = tokio::spawn(serve(server_io, me, phones, Arc::clone(&confirmed)));
+    let signed = Arc::new(Mutex::new(Vec::new()));
+    let phone = phone(&me);
+    let server = tokio::spawn(serve(server_io, me, phone, Arc::clone(&signed)));
 
     app.notify_authenticated(&cm);
+    let told = |bridge: &ClientUiBridge| {
+        let toasts = &bridge.ui_state().toasts;
+        toasts.iter().filter(|t| t.title == "New device").count()
+    };
     for _ in 0..500 {
-        if !confirmed.lock().unwrap().is_empty() {
+        bridge.drain_events();
+        if told(&bridge) > 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(*confirmed.lock().unwrap(), ["good"]);
-
-    // Nothing more once the connection ended.
+    assert_eq!(told(&bridge), 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(*signed.lock().unwrap(), Vec::<String>::new());
     cm.close_now();
-    app.notify_authenticated(&cm);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(*confirmed.lock().unwrap(), ["good"]);
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

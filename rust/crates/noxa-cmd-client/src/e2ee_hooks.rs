@@ -19,8 +19,7 @@ use noxa_client::e2ee::{
     ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, MediaKeyEvent,
     OwnDeviceRevocations, OwnRevocationsStore, PEER_CONFIRMATION_TIMEOUT, PinTarget, PubKeyCache,
     RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore,
-    apply_device_revocations, build_dm_copies, build_list_devices_request,
-    compute_passkey_endorsements, contact_safety_number, media_key_event_from_control,
+    apply_device_revocations, build_dm_copies, contact_safety_number, media_key_event_from_control,
     open_device_copy_with, open_dm, pinned_safety_number, seal_dm, sync_own_revocations_on_start,
     verify_dm_devices, without_own_revoked_devices, without_pinned_revocations,
     without_revoked_approvers,
@@ -36,11 +35,11 @@ use noxa_client::ratchet::{
 };
 use noxa_client::runtime::{BoxFuture, ConnError, ConnManager, SessionSnapshot};
 use noxa_netproto::{
-    ChatBroadcast, ChatSend, DM_ACTION_DELETE, DeviceRequest, DeviceResult, Frame, KeyRequest,
-    KeyResponse, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_KEY_REQUEST, MSG_KEY_RESPONSE,
-    MSG_OLM_ADMISSION_REQUEST, MSG_OLM_ADMISSION_RESULT, MSG_OLM_DIRECTORY_REQUEST,
-    MSG_OLM_DIRECTORY_RESULT, MessageType, OlmAdmissionRequest, OlmAdmissionResult,
-    OlmDirectoryRequest, OlmDirectoryResult, REQUEST_RATE_LIMIT_MESSAGE, WireEncode, decode,
+    ChatBroadcast, ChatSend, DM_ACTION_DELETE, Frame, KeyRequest, KeyResponse, MSG_KEY_REQUEST,
+    MSG_KEY_RESPONSE, MSG_OLM_ADMISSION_REQUEST, MSG_OLM_ADMISSION_RESULT,
+    MSG_OLM_DIRECTORY_REQUEST, MSG_OLM_DIRECTORY_RESULT, MessageType, OlmAdmissionRequest,
+    OlmAdmissionResult, OlmDirectoryRequest, OlmDirectoryResult, REQUEST_RATE_LIMIT_MESSAGE,
+    WireEncode, decode,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -794,87 +793,6 @@ impl HostE2eeHooks {
         }
     }
 
-    /// Endorsements for browsers whose passkey proof a trusted device of this
-    /// account signed. A revoked device cannot vouch.
-    async fn find_passkey_endorsements(
-        &self,
-        cm: &ConnManager,
-    ) -> Result<Vec<DeviceRequest>, String> {
-        let identity = cm.identity()?;
-        let snap = cm.session_snapshot();
-        let (addr, principal) = (&snap.addr, &snap.unique_id);
-        let pins = self
-            .signed_revocations
-            .load_pins(&self.trust, &identity, addr, principal)?;
-        let own_revoked = self
-            .own_revocations
-            .load(&self.trust, &identity, addr, principal)?;
-        let request = KeyRequest {
-            unique_id: principal.clone(),
-            devices: true,
-        };
-        let frame = cm
-            .request_on(
-                snap.epoch,
-                MSG_KEY_REQUEST,
-                MSG_KEY_RESPONSE,
-                &request,
-                KEY_REQUEST_TIMEOUT,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let directory = decode::<KeyResponse>(Some(&frame)).map_err(|e| e.to_string())?;
-        if directory.unique_id != *principal {
-            return Err("invalid device directory response".to_owned());
-        }
-        let request = build_list_devices_request();
-        let frame = cm
-            .request_on(
-                snap.epoch,
-                MSG_DEVICE_REQUEST,
-                MSG_DEVICE_RESULT,
-                &request,
-                KEY_REQUEST_TIMEOUT,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let list = decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string())?;
-        if list.action != request.action {
-            return Err("invalid device list response".to_owned());
-        }
-        let consumer = self.active_ratchet_consumer(cm);
-        compute_passkey_endorsements(
-            principal,
-            &snap.device_id,
-            addr,
-            &identity,
-            &directory,
-            &list.devices,
-            pins,
-            &own_revoked,
-            |trusted| {
-                let (_, pins, events) = apply_device_revocations(
-                    &self.signed_revocations,
-                    &self.revocation_notices,
-                    &self.trust,
-                    Some(&identity),
-                    addr,
-                    &Self::tab_key(cm),
-                    principal,
-                    trusted,
-                    &directory.revocations,
-                    consumer.as_deref(),
-                )?;
-                for event in events {
-                    if let Ok(json) = serde_json::to_string(&event) {
-                        cm.emit("device_revoked", Value::String(json));
-                    }
-                }
-                Ok(pins)
-            },
-        )
-    }
-
     /// Reports what is really in use, never a fixed label (`e2eeDiagnostics`).
     async fn e2ee_diagnostics(
         &self,
@@ -1445,20 +1363,6 @@ impl E2eeAppHook for HostE2eeHooks {
         force: bool,
     ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
         Box::pin(async move { self.fetch_verified_dm_devices(cm, epoch, uid, force).await })
-    }
-
-    fn passkey_endorsements<'a>(
-        &'a self,
-        cm: &'a ConnManager,
-    ) -> BoxFuture<'a, Vec<DeviceRequest>> {
-        Box::pin(async move {
-            self.find_passkey_endorsements(cm)
-                .await
-                .unwrap_or_else(|err| {
-                    warn!(error = %err, "devices: passkey devices not checked");
-                    Vec::new()
-                })
-        })
     }
 
     fn diagnostics<'a>(

@@ -83,6 +83,7 @@ impl ClientUiBridge {
             "toast" => self.event_toast(origin_tab_id, payload),
             "ft_progress" => self.project_ft_progress(origin_tab_id, payload),
             "app_closing" => self.event_app_closing(),
+            "device_event" => self.event_device_event(payload),
             "device_revoked" => self.event_device_revoked(origin_tab_id, payload),
             "olm_pending" => self.event_olm_pending(origin_tab_id),
             _ => {
