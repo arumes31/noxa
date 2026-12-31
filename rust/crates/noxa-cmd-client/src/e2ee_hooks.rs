@@ -31,7 +31,7 @@ use noxa_client::ratchet::{
     RatchetSessionManager, new_client_msg_id, ratchet_body_disappearing, ratchet_failure,
     ratchet_semantic_key, rfail,
 };
-use noxa_client::runtime::{BoxFuture, ConnManager};
+use noxa_client::runtime::{BoxFuture, ConnManager, SessionSnapshot};
 use noxa_netproto::{
     ChatBroadcast, ChatSend, DM_ACTION_DELETE, KeyRequest, KeyResponse, MSG_KEY_REQUEST,
     MSG_KEY_RESPONSE, MSG_OLM_ADMISSION_REQUEST, MSG_OLM_ADMISSION_RESULT,
@@ -398,9 +398,20 @@ impl HostE2eeHooks {
         cm: &ConnManager,
         uid: &str,
     ) -> Result<Option<[u8; 32]>, String> {
+        self.fetch_peer_key_on(cm, cm.current_epoch(), uid).await
+    }
+
+    /// Asks only the server of the connection `conn`: the next one must not
+    /// learn who the user talked to, and its answer is about its own accounts.
+    async fn fetch_peer_key_on(
+        &self,
+        cm: &ConnManager,
+        conn: u64,
+        uid: &str,
+    ) -> Result<Option<[u8; 32]>, String> {
+        let snap = snapshot_of(cm, conn)?;
         let caches = self.caches_for(cm);
         let identity = cm.identity()?;
-        let snap = cm.session_snapshot();
         let addr = snap.addr.clone();
 
         if let Some(cached) = caches.pub_keys.get(uid) {
@@ -417,7 +428,8 @@ impl HostE2eeHooks {
 
         let epoch = caches.pub_keys.epoch();
         let frame = cm
-            .request(
+            .request_on(
+                conn,
                 MSG_KEY_REQUEST,
                 MSG_KEY_RESPONSE,
                 &KeyRequest {
@@ -447,12 +459,13 @@ impl HostE2eeHooks {
     async fn fetch_verified_dm_devices(
         &self,
         cm: &ConnManager,
+        conn: u64,
         uid: &str,
         force: bool,
     ) -> Result<Vec<DmTrustedDevice>, String> {
+        let snap = snapshot_of(cm, conn)?;
         let caches = self.caches_for(cm);
         let identity = cm.identity()?;
-        let snap = cm.session_snapshot();
         let own_uid = if !snap.unique_id.is_empty() {
             snap.unique_id.clone()
         } else {
@@ -485,7 +498,8 @@ impl HostE2eeHooks {
         }
 
         let frame = cm
-            .request(
+            .request_on(
+                conn,
                 MSG_KEY_REQUEST,
                 MSG_KEY_RESPONSE,
                 &KeyRequest {
@@ -977,14 +991,17 @@ impl E2eeAppHook for HostE2eeHooks {
                 identity.unique_id().unwrap_or_default()
             };
 
-            let Some(peer_key) = self.fetch_and_verify_peer_key(cm, target).await? else {
+            let Some(peer_key) = self.fetch_peer_key_on(cm, snap.epoch, target).await? else {
                 return Err(ERR_PEER_NO_E2E_KEY.to_owned());
             };
 
             if cm.capabilities().dm_devices {
-                let recipient_devs = self.fetch_verified_dm_devices(cm, target, false).await?;
+                let recipient_devs = self
+                    .fetch_verified_dm_devices(cm, snap.epoch, target, false)
+                    .await?;
                 let own_devs = if own_uid != target {
-                    self.fetch_verified_dm_devices(cm, &own_uid, false).await?
+                    self.fetch_verified_dm_devices(cm, snap.epoch, &own_uid, false)
+                        .await?
                 } else {
                     Vec::new()
                 };
@@ -1031,7 +1048,16 @@ impl E2eeAppHook for HostE2eeHooks {
         cm: &'a ConnManager,
         uid: &'a str,
     ) -> BoxFuture<'a, Option<[u8; 32]>> {
-        Box::pin(async move { self.fetch_and_verify_peer_key(cm, uid).await.ok().flatten() })
+        self.lookup_peer_pub_key_on(cm, cm.current_epoch(), uid)
+    }
+
+    fn lookup_peer_pub_key_on<'a>(
+        &'a self,
+        cm: &'a ConnManager,
+        epoch: u64,
+        uid: &'a str,
+    ) -> BoxFuture<'a, Option<[u8; 32]>> {
+        Box::pin(async move { self.fetch_peer_key_on(cm, epoch, uid).await.ok().flatten() })
     }
 
     fn is_trusted_sender_device<'a>(
@@ -1056,7 +1082,10 @@ impl E2eeAppHook for HostE2eeHooks {
                 return key == own_pub;
             }
             for force in [false, true] {
-                let Ok(devices) = self.fetch_verified_dm_devices(cm, uid, force).await else {
+                let Ok(devices) = self
+                    .fetch_verified_dm_devices(cm, snap.epoch, uid, force)
+                    .await
+                else {
                     return false;
                 };
                 if let Some(d) = devices.iter().find(|d| d.device_id == device_id) {
@@ -1073,7 +1102,17 @@ impl E2eeAppHook for HostE2eeHooks {
         uid: &'a str,
         force: bool,
     ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
-        Box::pin(async move { self.fetch_verified_dm_devices(cm, uid, force).await })
+        self.dm_device_list_on(cm, cm.current_epoch(), uid, force)
+    }
+
+    fn dm_device_list_on<'a>(
+        &'a self,
+        cm: &'a ConnManager,
+        epoch: u64,
+        uid: &'a str,
+        force: bool,
+    ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
+        Box::pin(async move { self.fetch_verified_dm_devices(cm, epoch, uid, force).await })
     }
 
     fn forget_peer_pub_key(&self, cm: &ConnManager, uid: &str, rejected: [u8; 32]) {
@@ -1363,6 +1402,7 @@ impl RatchetSessionHost for ConnRatchetHost {
 
     fn device_key(
         &self,
+        conn_id: u64,
         principal: &str,
         device: &str,
         fresh: bool,
@@ -1374,7 +1414,7 @@ impl RatchetSessionHost for ConnRatchetHost {
             .runtime
             .block_on(async move {
                 hooks
-                    .fetch_verified_dm_devices(&cm, &principal_s, fresh)
+                    .fetch_verified_dm_devices(&cm, conn_id, &principal_s, fresh)
                     .await
             })
             .map_err(|e| RatchetError::wrapped("device_unverified", e))?;
@@ -1445,6 +1485,15 @@ impl RatchetSessionHost for ConnRatchetHost {
         self.cm
             .emit("local_ratchet_status", Value::String(event_json.to_owned()));
     }
+}
+
+/// The session of the connection `conn`, also after it ended: what is already
+/// known about a contact stays usable.
+fn snapshot_of(cm: &ConnManager, conn: u64) -> Result<SessionSnapshot, String> {
+    let snap = cm.session_snapshot();
+    (snap.epoch == conn)
+        .then_some(snap)
+        .ok_or_else(|| "the connection has changed".to_owned())
 }
 
 /// Returns `true` strictly when `addr`'s host component is `localhost` or a
@@ -1532,10 +1581,16 @@ mod tests {
         let request = admission();
         let refused = tokio::task::spawn_blocking(move || {
             let directory = asking.directory_request(old, OlmDirectoryRequest::default());
-            (asking.admission_request(old, request), directory)
+            let key = asking.device_key(old, "somebody", "their-device", true);
+            (asking.admission_request(old, request), directory, key)
         });
-        let (admitted, listed) = refused.await.unwrap();
-        assert!(admitted.is_err() && listed.is_err());
+        let (admitted, listed, key) = refused.await.unwrap();
+        assert!(admitted.is_err() && listed.is_err() && key.is_err());
+        // Nor does what a call of the old connection still looks up.
+        let hooks = &host.hooks;
+        let key = hooks.lookup_peer_pub_key_on(&cm, old, "somebody").await;
+        let devices = hooks.dm_device_list_on(&cm, old, "somebody", true).await;
+        assert!(key.is_none() && devices.is_err());
 
         // The first thing the new server hears is the new session.
         let request = admission();

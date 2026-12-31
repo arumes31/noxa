@@ -4101,6 +4101,7 @@ async fn wave_c1_erase_cleared_archive_removes_ratchet_plaintext() {
         }
         fn device_key(
             &self,
+            _conn_id: u64,
             _principal: &str,
             _device: &str,
             _fresh: bool,
@@ -5011,6 +5012,7 @@ async fn pr554_check_outbox_cancelable_blocks_pending_and_allows_resolved_or_ack
         }
         fn device_key(
             &self,
+            _conn_id: u64,
             _principal: &str,
             _device: &str,
             _fresh: bool,

@@ -202,6 +202,16 @@ pub trait E2eeAppHook: Send + Sync {
     ) -> BoxFuture<'a, Option<[u8; 32]>> {
         Box::pin(async { None })
     }
+    /// [`Self::lookup_peer_pub_key`] on the connection `epoch` only: after
+    /// another login no server learns who was looked up.
+    fn lookup_peer_pub_key_on<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _epoch: u64,
+        _uid: &'a str,
+    ) -> BoxFuture<'a, Option<[u8; 32]>> {
+        Box::pin(async { None })
+    }
     fn is_trusted_sender_device<'a>(
         &'a self,
         _cm: &'a ConnManager,
@@ -215,6 +225,16 @@ pub trait E2eeAppHook: Send + Sync {
     fn dm_device_list<'a>(
         &'a self,
         _cm: &'a ConnManager,
+        _uid: &'a str,
+        _force: bool,
+    ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
+        Box::pin(async { Err(crate::e2ee::ERR_DM_DEVICES_UNVERIFIED.to_owned()) })
+    }
+    /// [`Self::dm_device_list`] on the connection `epoch` only.
+    fn dm_device_list_on<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _epoch: u64,
         _uid: &'a str,
         _force: bool,
     ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {

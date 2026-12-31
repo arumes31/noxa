@@ -2450,6 +2450,7 @@ impl RatchetSessionHost for TestSessionHost {
     }
     fn device_key(
         &self,
+        _conn_id: u64,
         principal: &str,
         device: &str,
         _fresh: bool,
@@ -2865,6 +2866,7 @@ fn sync_own_revocations_runs_before_session_publish_and_drain() {
         }
         fn device_key(
             &self,
+            _conn_id: u64,
             principal: &str,
             device: &str,
             _fresh: bool,

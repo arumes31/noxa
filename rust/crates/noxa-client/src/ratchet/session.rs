@@ -278,6 +278,7 @@ pub trait RatchetSessionHost: Send + Sync {
     ) -> Result<OlmDirectoryResult, RatchetError>;
     fn device_key(
         &self,
+        conn_id: u64,
         principal: &str,
         device: &str,
         fresh: bool,
@@ -312,6 +313,7 @@ impl RatchetTransportClient for HostTransport {
 }
 
 struct HostDeviceKeys {
+    conn_id: u64,
     host: Arc<dyn RatchetSessionHost>,
 }
 
@@ -322,7 +324,7 @@ impl RatchetDeviceKeyProvider for HostDeviceKeys {
         device: &str,
         fresh: bool,
     ) -> Result<[u8; 32], RatchetError> {
-        self.host.device_key(principal, device, fresh)
+        self.host.device_key(self.conn_id, principal, device, fresh)
     }
 }
 
@@ -847,6 +849,7 @@ impl RatchetSessionManager {
                 host: Arc::clone(&self.host),
             }),
             device_keys: Arc::new(HostDeviceKeys {
+                conn_id,
                 host: Arc::clone(&self.host),
             }),
             signer,
