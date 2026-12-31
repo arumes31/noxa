@@ -29,6 +29,10 @@ impl FileDialogs for SaveDialog {
         Ok(Vec::new())
     }
 
+    fn pick_folder(&self, _: &str) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
+
     fn save_file(&self, _: &str, _: &str) -> Result<Option<PathBuf>, String> {
         Ok(Some(self.0.lock().unwrap().clone()))
     }

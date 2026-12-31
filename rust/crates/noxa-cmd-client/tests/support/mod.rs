@@ -224,6 +224,11 @@ impl FileDialogs for Dialogs {
         Ok(Vec::new())
     }
 
+    fn pick_folder(&self, _: &str) -> Result<Option<PathBuf>, String> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
+    }
+
     fn save_file(&self, _: &str, _: &str) -> Result<Option<PathBuf>, String> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(None)

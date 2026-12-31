@@ -52,7 +52,7 @@ pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatur
     video_capture: false,
     overlay_safe_zones: true,
     overlay_chat_peek: false,
-    download_folder: false,
+    download_folder: true,
 };
 
 const SYSTEM_DEFAULT: &str = "System Default";
@@ -1170,6 +1170,9 @@ pub(super) fn render_settings_modal(
                             );
                             state.settings_draft.recording_hotkey_id = None;
                             state.settings_draft.hotkey_capture_notice = None;
+                            if active_tab == SettingsTab::AccountIdentity {
+                                state.settings_draft.folder_request = None;
+                            }
                             if active_tab == SettingsTab::GamingOverlay {
                                 state.settings_draft.overlay_placement_notice = None;
                             }
@@ -1248,6 +1251,11 @@ pub(super) fn render_settings_modal(
     if state.settings_draft.awaiting_hotkey_release
         && focused
         && ctx.input(|i| i.keys_down.is_empty() && !i.modifiers.any())
+        && !state
+            .settings_draft
+            .native_hotkey_capture
+            .as_ref()
+            .is_some_and(|native| native.held)
     {
         state.settings_draft.awaiting_hotkey_release = false;
     }
@@ -1257,6 +1265,10 @@ pub(super) fn render_settings_modal(
         && focused
         && (state.settings_draft.recording_hotkey_id.is_some()
             || state.settings_draft.awaiting_hotkey_release);
+    if now_recording_hotkey {
+        // Media keys, CapsLock and the like do not wake the window.
+        ctx.request_repaint_after(std::time::Duration::from_millis(10));
+    }
     if was_recording_hotkey != now_recording_hotkey {
         actions.push(UiAction::SetHotkeyRecording(now_recording_hotkey));
     }

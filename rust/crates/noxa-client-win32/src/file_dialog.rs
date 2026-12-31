@@ -16,6 +16,8 @@ pub enum FileKind {
 pub trait FileDialogs: Send + Sync {
     /// Existing files to read; empty when the user cancelled.
     fn pick_files(&self, title: &str, kind: FileKind) -> Result<Vec<PathBuf>, String>;
+    /// An existing folder; `None` when the user cancelled.
+    fn pick_folder(&self, title: &str) -> Result<Option<PathBuf>, String>;
     /// Where to save `name`; `None` when the user cancelled.
     fn save_file(&self, title: &str, name: &str) -> Result<Option<PathBuf>, String>;
     /// Opens a file with the program the system has for its type.
@@ -152,6 +154,10 @@ impl FileDialogs for SystemFileDialogs {
         system::pick_files(title, kind)
     }
 
+    fn pick_folder(&self, title: &str) -> Result<Option<PathBuf>, String> {
+        system::pick_folder(title)
+    }
+
     fn save_file(&self, title: &str, name: &str) -> Result<Option<PathBuf>, String> {
         system::save_file(title, name)
     }
@@ -193,8 +199,8 @@ mod system {
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
         FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-        FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
-        SIGDN_FILESYSPATH,
+        FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog,
+        IFileSaveDialog, IShellItem, SIGDN_FILESYSPATH,
     };
     use windows::core::{HRESULT, HSTRING, Interface, PCWSTR, w};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -323,6 +329,31 @@ mod system {
         }
     }
 
+    pub(super) fn pick_folder(title: &str) -> Result<Option<PathBuf>, String> {
+        on_shell_thread(|| folder(title))
+    }
+
+    #[allow(unsafe_code)]
+    fn folder(title: &str) -> Result<Option<PathBuf>, String> {
+        // SAFETY: COM is initialized on this thread and the class matches the
+        // interface.
+        let dialog = unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| e.message())?;
+            let options = dialog.GetOptions().map_err(|e| e.message())?;
+            dialog
+                .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)
+                .map_err(|e| e.message())?;
+            dialog
+        };
+        if !show(&dialog.cast().map_err(|e| e.message())?, title)? {
+            return Ok(None);
+        }
+        // SAFETY: The dialog returned with a result; the pointer is live.
+        path(&unsafe { dialog.GetResult() }.map_err(|e| e.message())?).map(Some)
+    }
+
     pub(super) fn save_file(title: &str, name: &str) -> Result<Option<PathBuf>, String> {
         on_shell_thread(|| save(title, name))
     }
@@ -440,6 +471,13 @@ mod system {
             zenity.push("--multiple");
         }
         ask(&zenity, &kdialog)
+    }
+
+    pub(super) fn pick_folder(title: &str) -> Result<Option<PathBuf>, String> {
+        let title = format!("--title={title}");
+        let zenity = ["--file-selection", "--directory", &title];
+        let kdialog = [&*title, "--getexistingdirectory", "."];
+        Ok(ask(&zenity, &kdialog)?.pop())
     }
 
     pub(super) fn save_file(title: &str, name: &str) -> Result<Option<PathBuf>, String> {

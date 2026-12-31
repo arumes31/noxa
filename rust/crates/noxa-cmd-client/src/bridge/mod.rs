@@ -423,6 +423,8 @@ pub struct ClientUiBridge {
     /// before saving (e.g. recorded `Space` over committed `F8`, switched tabs
     /// or dialog temporarily replaced, then clicked Apply while `Space` remained held).
     recorded_ptt_guard_spec: Option<String>,
+    /// Reads the keyboard while a shortcut is recorded and until it is released.
+    hotkey_capture: Option<Arc<Mutex<noxa_client::desktop::HotkeyCapture>>>,
 }
 
 impl Drop for ClientUiBridge {
@@ -872,6 +874,7 @@ impl ClientUiBridge {
             hotkey_apply_lock,
             suppressed_ptt_specs,
             recorded_ptt_guard_spec: None,
+            hotkey_capture: None,
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();

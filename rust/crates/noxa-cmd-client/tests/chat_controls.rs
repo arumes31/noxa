@@ -14,7 +14,7 @@ use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_ui::{
     AttachmentContent, AttachmentView, CenterViewMode, ChannelTreeItem, ChatToolAction,
     ComposerPanel, ComposerScope, ConversationKey, DialogState, DmConversationItem, PollItem,
-    PollOptionItem, SaveState, ServerTabState, ToastTone, UiAction, UiState,
+    PollOptionItem, SaveState, ServerTabState, SettingsTab, ToastTone, UiAction, UiState,
 };
 use serde_json::json;
 
@@ -26,6 +26,7 @@ const SIZE: (f32, f32) = (1280.0, 800.0);
 struct FakeDialogs {
     files: Vec<PathBuf>,
     save_as: Option<PathBuf>,
+    folder: Option<PathBuf>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -39,6 +40,11 @@ impl FileDialogs for FakeDialogs {
     fn pick_files(&self, _: &str, kind: FileKind) -> Result<Vec<PathBuf>, String> {
         self.note(format!("pick {kind:?}"));
         Ok(self.files.clone())
+    }
+
+    fn pick_folder(&self, _: &str) -> Result<Option<PathBuf>, String> {
+        self.note("pick folder".to_owned());
+        Ok(self.folder.clone())
     }
 
     fn save_file(&self, _: &str, name: &str) -> Result<Option<PathBuf>, String> {
@@ -517,4 +523,66 @@ async fn composer_buttons_open_their_tools() {
         assert!(open(&app.srv().composer_panel), "{label}");
     }
     assert_eq!(app.bridge.ui_state().dialog, DialogState::None);
+}
+
+#[tokio::test]
+async fn files_go_to_the_chosen_download_folder_without_asking() {
+    let dir = std::env::temp_dir().join(format!("noxa-downloads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::new(FakeDialogs {
+        folder: Some(dir.clone()),
+        ..Default::default()
+    });
+    app.bridge
+        .dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AccountIdentity));
+    // The answer for settings that were closed is not for the next ones.
+    app.bridge.dispatch_ui_action(UiAction::PickDownloadFolder);
+    app.bridge.dispatch_ui_action(UiAction::CloseDialog);
+    app.bridge
+        .dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AccountIdentity));
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        app.bridge.drain_events();
+    }
+    assert_eq!(app.dialogs.calls.lock().unwrap().len(), 1);
+    let draft = &app.bridge.ui_state().settings_draft;
+    assert!(draft.settings.download_folder.is_empty() && !draft.dirty);
+
+    app.bridge.dispatch_ui_action(UiAction::PickDownloadFolder);
+    app.until("folder", |a| a.bridge.ui_state().settings_draft.dirty)
+        .await;
+    let draft = app.bridge.ui_state().settings_draft.settings.clone();
+    app.bridge
+        .dispatch_ui_action(UiAction::SaveSettings(Box::new(draft)));
+    let saved = app.bridge.app().get_settings().download_folder;
+    assert_eq!(
+        Path::new(&saved).canonicalize().unwrap(),
+        dir.canonicalize().unwrap()
+    );
+
+    app.message(
+        1,
+        2,
+        "[file:0123456789abcdef0123456789abcdef.vcx#c2VjcmV0#nx1;s=5#notes.txt]",
+    );
+    let id = app.srv().messages[0].attachments[0].id.clone();
+    let save = UiAction::ChatTool(ChatToolAction::SaveAttachment(id));
+    app.dialogs.calls.lock().unwrap().clear();
+    app.bridge.dispatch_ui_action(save.clone());
+    // It goes straight to the download, which fails: there is no server.
+    app.until("download", |a| {
+        let view = a.srv().attachment_view.as_ref().unwrap();
+        matches!(view.save, SaveState::Failed(_))
+    })
+    .await;
+    assert!(app.dialogs.calls.lock().unwrap().is_empty());
+
+    // A file with that name is never overwritten.
+    std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+    app.bridge.dispatch_ui_action(save);
+    app.until("dialog", |a| {
+        *a.dialogs.calls.lock().unwrap() == ["save notes.txt"]
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(dir);
 }

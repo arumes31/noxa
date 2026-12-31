@@ -1766,6 +1766,8 @@ mod tests {
             .spawn(|| panic!("broken https://chat.example.test/app?token=opaque_secret_value"))
             .unwrap()
             .join();
+        // It also gets the panics of other tests in this process.
+        let _ = std::panic::take_hook();
         assert!(joined.is_err());
 
         let mut cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));

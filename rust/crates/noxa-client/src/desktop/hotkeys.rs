@@ -269,6 +269,85 @@ fn modifiers_pressed(modifiers: &[Modifier], key_pressed: impl Fn(u16) -> bool) 
     true
 }
 
+/// Every main key a shortcut can have, named as in `hotkey-input.js`.
+const CAPTURE_KEYS: &str = "Numpad0 Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 \
+    Numpad8 Numpad9 NumpadAdd NumpadSubtract NumpadMultiply NumpadDivide NumpadDecimal \
+    A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 \
+    F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23 F24 \
+    Backquote Minus Equal BracketLeft BracketRight Backslash Semicolon Quote IntlBackslash \
+    Comma Period Slash Space Tab Enter Escape Backspace Delete Insert Home End PageUp PageDown \
+    Up Down Left Right CapsLock NumLock ScrollLock Pause PrintScreen ContextMenu \
+    AudioVolumeUp AudioVolumeDown AudioVolumeMute MediaPlayPause MediaTrackNext \
+    MediaTrackPrevious MediaStop";
+
+/// Reads a new shortcut from the live key state, which also knows the keys
+/// that egui does not report or tell apart (numpad, Win, media, CapsLock).
+pub struct HotkeyCapture {
+    /// Name, virtual-key code and whether the key was down at the last look.
+    keys: Vec<(&'static str, u16, bool)>,
+    held: bool,
+    pressed: Option<String>,
+    /// Whether the window was in front at the last look.
+    in_front: bool,
+}
+
+impl HotkeyCapture {
+    /// Keys that are down now count only after they were released.
+    fn new(map_scan: impl Fn(u16) -> u16, key_down: impl Fn(u16) -> bool) -> Self {
+        let keys = CAPTURE_KEYS
+            .split_whitespace()
+            .filter_map(|name| {
+                let vk = windows_virtual_key(parse_hotkey_spec_windows(name).ok()?.key, &map_scan)?;
+                Some((name, vk, key_down(vk)))
+            })
+            .collect();
+        Self {
+            keys,
+            held: true,
+            pressed: None,
+            in_front: true,
+        }
+    }
+
+    /// Notes the first shortcut that is pressed. The keys that cancel and
+    /// clear the recording and those that switch windows are left alone.
+    /// Keys for another window do not count, but one that opens it does.
+    // A tap shorter than one look is lost, as it is for the shortcuts in use.
+    fn poll(&mut self, in_front: bool, key_down: impl Fn(u16) -> bool) {
+        let counts = std::mem::replace(&mut self.in_front, in_front);
+        let [ctrl, alt, shift] = [VK_CONTROL, VK_MENU, VK_SHIFT].map(&key_down);
+        let win = key_down(VK_LWIN) || key_down(VK_RWIN);
+        let mut held = ctrl || alt || shift || win;
+        let plain = !held;
+        let mut found = None;
+        for (name, vk, was_down) in &mut self.keys {
+            let down = key_down(*vk);
+            held |= down;
+            let reserved = match *name {
+                "Escape" => plain || ctrl || alt || win,
+                "Tab" => alt || win,
+                "Backspace" | "Delete" => plain,
+                _ => false,
+            };
+            if down && !*was_down && !reserved && counts && found.is_none() {
+                found = Some(*name);
+            }
+            *was_down = down;
+        }
+        self.held = held;
+        let modifiers = [
+            (ctrl, "Ctrl+"),
+            (alt, "Alt+"),
+            (shift, "Shift+"),
+            (win, "Win+"),
+        ];
+        if let (Some(key), None) = (found, &self.pressed) {
+            let held = modifiers.iter().filter(|(down, _)| *down);
+            self.pressed = Some(held.map(|(_, name)| *name).chain([key]).collect());
+        }
+    }
+}
+
 /// Pure edge-detecting state machine for passive hotkey polling (`ptt_windows.go`).
 #[derive(Debug, Clone)]
 pub struct PassiveChordState {
@@ -362,6 +441,11 @@ pub trait HotkeyBackend: Send + Sync {
     /// Whether the key with this Windows virtual-key code is down now.
     fn key_down(&self, _vk: u16) -> bool {
         false
+    }
+
+    /// Whether keys go to a window of this client now.
+    fn window_in_front(&self) -> bool {
+        true
     }
 }
 
@@ -506,6 +590,39 @@ impl HotkeyManager {
         }
         windows_virtual_key(parsed.key, |sc| self.backend.map_scan_code(sc))
             .map(|vk| self.backend.key_down(vk))
+    }
+
+    /// Starts to record a new shortcut; `None` when the backend cannot read keys.
+    /// It ends when the returned capture is dropped.
+    pub fn start_capture(&self) -> Option<Arc<Mutex<HotkeyCapture>>> {
+        if !self.backend.passive_available() {
+            return None;
+        }
+        let capture = Arc::new(Mutex::new(HotkeyCapture::new(
+            |scan| self.backend.map_scan_code(scan),
+            |vk| self.backend.key_down(vk),
+        )));
+        // A short tap must not fall between two frames of a busy window.
+        let (watched, backend) = (Arc::downgrade(&capture), Arc::clone(&self.backend));
+        std::thread::spawn(move || {
+            while let Some(capture) = watched.upgrade() {
+                let mut keys = capture.lock().unwrap_or_else(|e| e.into_inner());
+                keys.poll(backend.window_in_front(), |vk| backend.key_down(vk));
+                drop(keys);
+                drop(capture);
+                std::thread::sleep(PASSIVE_HOTKEY_POLL_INTERVAL);
+            }
+        });
+        Some(capture)
+    }
+
+    /// Takes the shortcut that was pressed and tells whether keys are down now.
+    pub fn poll_capture(&self, capture: &Mutex<HotkeyCapture>) -> (Option<String>, bool) {
+        let mut keys = capture.lock().unwrap_or_else(|e| e.into_inner());
+        keys.poll(self.backend.window_in_front(), |vk| {
+            self.backend.key_down(vk)
+        });
+        (keys.pressed.take(), keys.held)
     }
 
     /// Reports whether the effective chord bound to `action` under `settings`
@@ -914,6 +1031,7 @@ mod tests {
     #[derive(Default)]
     struct FakeKeys {
         down: Mutex<Vec<u16>>,
+        behind: AtomicBool,
         press: Mutex<HashMap<String, HotkeyPressCallback>>,
     }
 
@@ -936,6 +1054,9 @@ mod tests {
         }
         fn key_down(&self, vk: u16) -> bool {
             self.down.lock().unwrap().contains(&vk)
+        }
+        fn window_in_front(&self) -> bool {
+            !self.behind.load(Ordering::Relaxed)
         }
     }
 
@@ -1005,6 +1126,98 @@ mod tests {
         assert_eq!(toggle.poll(|_| 0, |_| true), Some(true));
         let mut ptt = PassiveChordState::start("ptt", spec, |_| 0, |_| true);
         assert_eq!(ptt.poll(|_| 0, |_| true), Some(true));
+    }
+
+    #[test]
+    fn recording_reads_the_keys_that_egui_does_not_know() {
+        let map_scan = |scan| if scan == 0x56 { 0xE2 } else { 0 };
+        // Enter pressed the "Record" button and is still down.
+        let mut capture = HotkeyCapture::new(map_scan, |vk| vk == 0x0D);
+        let mut hold = |down: &[u16]| {
+            capture.poll(true, |vk| down.contains(&vk));
+            (capture.pressed.take(), capture.held)
+        };
+        assert_eq!(hold(&[0x0D]), (None, true));
+        assert_eq!(hold(&[]), (None, false));
+        for (down, name) in [
+            (&[0x61][..], "Numpad1"),
+            (&[VK_CONTROL, 0x14], "Ctrl+CapsLock"),
+            (&[0x13], "Pause"),
+            (&[0x2C], "PrintScreen"),
+            (&[0xB3], "MediaPlayPause"),
+            (&[VK_CONTROL, VK_SHIFT, 0xE2], "Ctrl+Shift+IntlBackslash"),
+            (&[VK_MENU, VK_LWIN, 0x41], "Alt+Win+A"),
+            (&[VK_CONTROL, 0x43], "Ctrl+C"),
+            (&[VK_CONTROL, 0x58], "Ctrl+X"),
+            (&[VK_CONTROL, 0x56], "Ctrl+V"),
+            (&[VK_CONTROL, 0x2D], "Ctrl+Insert"),
+            (&[VK_SHIFT, 0x2D], "Shift+Insert"),
+            (&[VK_SHIFT, 0x2E], "Shift+Delete"),
+        ] {
+            assert_eq!(hold(down), (Some(name.to_owned()), true));
+            assert_eq!(hold(down), (None, true), "{name} counts once");
+            assert!(parse_hotkey_spec_windows(name).is_ok(), "{name}");
+            assert_eq!(hold(&[]), (None, false));
+        }
+        // Escape cancels, Delete clears, Alt+Tab leaves the window.
+        for down in [&[0x1B][..], &[0x2E], &[0x08], &[VK_MENU, 0x09]] {
+            assert_eq!(hold(down), (None, true));
+            hold(&[]);
+        }
+        // A modifier that is let go last still counts as held.
+        assert_eq!(hold(&[VK_CONTROL]), (None, true));
+    }
+
+    #[test]
+    fn a_tap_while_the_window_is_busy_is_recorded() {
+        let keys = Arc::new(FakeKeys::default());
+        let backend = Arc::clone(&keys) as Arc<dyn HotkeyBackend>;
+        let manager = HotkeyManager::new(backend, Arc::new(|_| {}));
+        let capture = manager.start_capture().unwrap();
+        *keys.down.lock().unwrap() = vec![0x61];
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while capture.lock().unwrap().pressed.is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        keys.down.lock().unwrap().clear();
+        let numpad = Some("Numpad1".to_owned());
+        assert_eq!(manager.poll_capture(&capture), (numpad, false));
+        assert_eq!(manager.poll_capture(&capture), (None, false));
+    }
+
+    #[test]
+    fn keys_for_another_window_are_not_recorded() {
+        let mut capture = HotkeyCapture::new(|_| 0, |_| false);
+        // Win+E opens the other window itself.
+        capture.poll(false, |vk| [VK_LWIN, 0x45].contains(&vk));
+        assert_eq!(capture.pressed.take().as_deref(), Some("Win+E"));
+        capture.poll(false, |_| false);
+        capture.poll(false, |vk| vk == 0x41);
+        // Still down when the user comes back.
+        capture.poll(true, |vk| vk == 0x41);
+        assert_eq!(capture.pressed, None);
+        capture.poll(true, |_| false);
+        capture.poll(true, |vk| vk == 0x41);
+        assert_eq!(capture.pressed.as_deref(), Some("A"));
+
+        let keys = Arc::new(FakeKeys::default());
+        let backend = Arc::clone(&keys) as Arc<dyn HotkeyBackend>;
+        let manager = HotkeyManager::new(backend, Arc::new(|_| {}));
+        let capture = manager.start_capture().unwrap();
+        keys.behind.store(true, Ordering::Relaxed);
+        manager.poll_capture(&capture);
+        *keys.down.lock().unwrap() = vec![0x41];
+        assert_eq!(manager.poll_capture(&capture), (None, true));
+        std::thread::sleep(PASSIVE_HOTKEY_POLL_INTERVAL * 5);
+        assert_eq!(manager.poll_capture(&capture), (None, true));
+    }
+
+    #[test]
+    fn every_recorded_key_is_a_valid_shortcut() {
+        for name in CAPTURE_KEYS.split_whitespace() {
+            assert!(parse_hotkey_spec_windows(name).is_ok(), "{name}");
+        }
     }
 
     #[test]

@@ -319,6 +319,11 @@ pub enum BridgeAsyncOutcome {
         unique_id: String,
         image: Vec<u8>,
     },
+    /// The granted folder from the settings page; `None` when cancelled.
+    DownloadFolderPicked {
+        request: u64,
+        picked: Result<Option<std::path::PathBuf>, String>,
+    },
     ReadReceiptSent {
         tab_id: String,
         peer: String,

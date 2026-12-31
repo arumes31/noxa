@@ -409,6 +409,9 @@ impl ClientUiBridge {
                 unique_id,
                 image,
             } => self.outcome_avatar_loaded(&tab_id, unique_id, image),
+            BridgeAsyncOutcome::DownloadFolderPicked { request, picked } => {
+                self.outcome_download_folder_picked(request, picked);
+            }
             BridgeAsyncOutcome::ReadReceiptSent { tab_id, peer, sent } => {
                 self.outcome_read_receipt_sent(tab_id, peer, sent)
             }
@@ -709,6 +712,7 @@ impl ClientUiBridge {
                 self.action_preview_gaming_overlay(*settings);
             }
             UiAction::SetHotkeyRecording(active) => self.action_set_hotkey_recording(active),
+            UiAction::PickDownloadFolder => self.action_pick_download_folder(),
             UiAction::ExportIdentity => self.action_export_identity(),
             UiAction::OpenIdentityBackupFolder => self.action_open_identity_backup_folder(),
             UiAction::RestoreIdentityEncrypted => self.action_restore_identity_encrypted(),

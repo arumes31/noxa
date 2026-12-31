@@ -175,28 +175,28 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Download folder",
-        "Optional folder where received files are saved (requires native folder picker).",
+        "Files you save land here without asking. Leave it unset to be asked for a place each time.",
         SETTINGS_FEATURES.download_folder,
         |ui| {
             ui.horizontal(|ui| {
-                if text_input_with_width(
-                    ui,
-                    theme,
-                    "set-download-folder",
-                    &mut s.download_folder,
-                    "Default Downloads folder",
-                    false,
-                    "Download folder",
-                    200.0,
-                )
-                .changed()
-                {
-                    draft.dirty = true;
+                let folder = if s.download_folder.is_empty() {
+                    "Ask each time".to_owned()
+                } else {
+                    sanitize_display_text(&s.download_folder)
+                };
+                ui.scope(|ui| {
+                    ui.set_max_width(200.0);
+                    ui.add(egui::Label::new(&folder).truncate())
+                        .on_hover_text(&folder);
+                });
+                if button(ui, theme, "Browse…", ButtonVariant::Secondary).clicked() {
+                    actions.push(UiAction::PickDownloadFolder);
                 }
                 if !s.download_folder.is_empty()
                     && button(ui, theme, "Clear", ButtonVariant::Ghost).clicked()
                 {
                     s.download_folder.clear();
+                    draft.folder_request = None;
                     draft.dirty = true;
                 }
             });

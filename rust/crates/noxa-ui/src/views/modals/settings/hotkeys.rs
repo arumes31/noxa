@@ -4,7 +4,7 @@
 use egui::{Event, Key, Modifiers, Ui};
 
 use super::{SETTINGS_FEATURES, labeled_slider, setting_row, setting_row_gated};
-use crate::model::{UiState, sanitize_display_text};
+use crate::model::{NativeHotkeyCapture, UiState, sanitize_display_text};
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button, text_input_with_width};
 
@@ -283,6 +283,18 @@ fn format_recorded_hotkey(key: Key, modifiers: Modifiers, from_physical: bool) -
         .map(|()| spec)
 }
 
+/// Takes the shortcut that the bridge read from the keyboard. egui's events
+/// then only cancel or clear: it does not know all keys and cannot tell the
+/// numpad from the digits.
+fn capture_native_hotkey(
+    ctx: &egui::Context,
+    native: &mut NativeHotkeyCapture,
+) -> Option<CapturedHotkey> {
+    let command = capture_egui_hotkey(ctx)
+        .filter(|captured| matches!(captured, CapturedHotkey::Cancel | CapturedHotkey::Clear));
+    native.pressed.take().map(CapturedHotkey::Spec).or(command)
+}
+
 /// Consumes the first newly pressed key event while a hotkey slot is recording.
 fn capture_egui_hotkey(ctx: &egui::Context) -> Option<CapturedHotkey> {
     let mut captured: Option<CapturedHotkey> = None;
@@ -292,7 +304,7 @@ fn capture_egui_hotkey(ctx: &egui::Context) -> Option<CapturedHotkey> {
             match ev {
                 Event::Copy | Event::Cut | Event::Paste(_) => {
                     captured = Some(CapturedHotkey::Unavailable(
-                        "Clipboard shortcuts (Ctrl+C/X/V, Ctrl/Shift+Insert, Shift+Delete) cannot be captured by the recorder yet — type the key combo directly into the field.",
+                        "Clipboard shortcuts (Ctrl+C/X/V, Ctrl/Shift+Insert, Shift+Delete) cannot be recorded on this system — type the key combo directly into the field.",
                     ));
                     consumed_idx = Some(idx);
                     break;
@@ -363,6 +375,7 @@ struct HotkeyRowCtx<'a> {
     registration_error: Option<&'a str>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hotkey_input_with_validation(
     ui: &mut Ui,
     theme: &Theme,
@@ -371,6 +384,7 @@ fn hotkey_input_with_validation(
     recording_id: &mut Option<String>,
     awaiting_release: &mut bool,
     capture_notice: &mut Option<(String, String)>,
+    native: &mut Option<NativeHotkeyCapture>,
 ) -> bool {
     let mut changed = false;
     let is_recording = recording_id.as_deref() == Some(row.id);
@@ -394,15 +408,22 @@ fn hotkey_input_with_validation(
                 )
             })
         });
-        if !ui.ctx().input(|i| i.focused)
-            || (ui.ctx().egui_wants_keyboard_input() && !tab_press_pending)
+        // Shortcuts such as Win+E take the focus away as they are pressed.
+        let native_press = native.as_ref().is_some_and(|n| n.pressed.is_some());
+        if !native_press
+            && (!ui.ctx().input(|i| i.focused)
+                || (ui.ctx().egui_wants_keyboard_input() && !tab_press_pending))
         {
             // Window lost focus or another text field (e.g. Settings search or
             // another hotkey box) took focus; cancel recording so global hotkeys
             // are restored (preserving any held-chord release guard for the bridge).
             *recording_id = None;
         } else {
-            match capture_egui_hotkey(ui.ctx()) {
+            let captured = match native {
+                Some(native) => capture_native_hotkey(ui.ctx(), native),
+                None => capture_egui_hotkey(ui.ctx()),
+            };
+            match captured {
                 Some(CapturedHotkey::Cancel) => {
                     *recording_id = None;
                     *awaiting_release = true;
@@ -552,6 +573,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     let recording_id = &mut draft.recording_hotkey_id;
     let awaiting_release = &mut draft.awaiting_hotkey_release;
     let capture_notice = &mut draft.hotkey_capture_notice;
+    let native = &mut draft.native_hotkey_capture;
 
     setting_row(
         ui,
@@ -572,6 +594,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 recording_id,
                 awaiting_release,
                 capture_notice,
+                native,
             ) {
                 draft.dirty = true;
             }
@@ -616,6 +639,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 recording_id,
                 awaiting_release,
                 capture_notice,
+                native,
             ) {
                 draft.dirty = true;
             }
@@ -640,6 +664,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 recording_id,
                 awaiting_release,
                 capture_notice,
+                native,
             ) {
                 draft.dirty = true;
             }
@@ -664,19 +689,23 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 recording_id,
                 awaiting_release,
                 capture_notice,
+                native,
             ) {
                 draft.dirty = true;
             }
         },
     );
-    ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new(
-            "Note: Numpad keys (Numpad0–9, NumpadSubtract/Multiply/Divide/Decimal), Win+ chords, IntlBackslash (< / >), CapsLock, Pause, PrintScreen, and media/volume keys cannot be distinguished by the recorder yet — type their key name directly into the field.",
-        )
-        .size(theme.typography.xs)
-        .color(theme.colors.text_faint),
-    );
+    // Windows reads every key; elsewhere only egui's key events are known.
+    if !cfg!(target_os = "windows") {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Note: Numpad keys (Numpad0–9, NumpadSubtract/Multiply/Divide/Decimal), Win+ chords, IntlBackslash (< / >), CapsLock, Pause, PrintScreen, and media/volume keys cannot be recorded on this system — type their key name directly into the field.",
+            )
+            .size(theme.typography.xs)
+            .color(theme.colors.text_faint),
+        );
+    }
 }
 
 #[cfg(test)]
