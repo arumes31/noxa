@@ -28,6 +28,7 @@ impl ClientUiBridge {
         }
         self.role_policy_revision
             .insert(tab_id.to_owned(), state.policy.revision);
+        self.apply_moderation_rights(tab_id, state);
         let mut by_id = HashMap::with_capacity(state.policy.roles.len());
         let mut entries = Vec::with_capacity(state.policy.roles.len());
         for role in &state.policy.roles {

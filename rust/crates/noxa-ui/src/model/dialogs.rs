@@ -80,6 +80,46 @@ pub struct ConfirmDialogState {
     pub dont_ask_again: Option<bool>,
 }
 
+/// What the moderation dialog does with the member.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModerationKind {
+    KickFromChannel {
+        channel_id: i64,
+    },
+    #[default]
+    KickFromServer,
+    Ban,
+}
+
+/// Ban lengths in seconds and their labels; zero is permanent.
+pub const BAN_DURATIONS: &[(i64, &str)] = &[
+    (300, "5 minutes"),
+    (3600, "1 hour"),
+    (86_400, "1 day"),
+    (0, "Permanent"),
+];
+
+/// The server rejects longer reasons.
+pub const MAX_MODERATION_REASON_BYTES: usize = 4096;
+
+/// Kick or ban dialog with the reason the user types.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModerationDialog {
+    pub tab_id: String,
+    pub client_id: String,
+    pub nickname: String,
+    pub kind: ModerationKind,
+    pub reason: String,
+    pub ban_seconds: i64,
+}
+
+/// One row in the list of blocked people.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedPerson {
+    pub unique_id: String,
+    pub name: String,
+}
+
 /// Target context for the E2EE Safety Number modal (`DialogState::SafetyNumber`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SafetyNumberTarget {
@@ -112,6 +152,8 @@ pub enum DialogState {
         target: SafetyNumberTarget,
     },
     Confirm(ConfirmDialogState),
+    Moderation(ModerationDialog),
+    BlockedPeople,
     About,
 }
 

@@ -178,13 +178,19 @@ pub(super) fn extract_file_attachments(body: &str) -> (String, Vec<AttachmentIte
         clean.push_str(&rest[..start]);
         let after = &rest[start + 6..];
         let Some(end) = after.find(']') else {
-            clean.push_str(&rest[start..]);
+            // A cut-off token may still contain the key.
+            if after.contains('#') {
+                clean.push_str("[file]");
+            } else {
+                clean.push_str(&rest[start..]);
+            }
             rest = "";
             break;
         };
         let capture = &after[..end];
         let (storage, key_b64, name, meta) = split_file_ref(capture);
-        if !storage.is_empty() && !name.is_empty() {
+        // A `#` left in the ID means that the token was incomplete.
+        if !storage.is_empty() && !name.is_empty() && !storage.contains('#') {
             let is_voice = meta.duration_ms > 0;
             attachments.push(AttachmentItem {
                 id: storage.to_owned(),
@@ -198,7 +204,7 @@ pub(super) fn extract_file_attachments(body: &str) -> (String, Vec<AttachmentIte
                 ..Default::default()
             });
         } else {
-            clean.push_str(&rest[start..start + 6 + end + 1]);
+            clean.push_str("[file]");
         }
         rest = &after[end + 1..];
     }
@@ -570,6 +576,23 @@ impl ClientUiBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_file_references_never_show_the_key() {
+        const KEY: &str = "c2VjcmV0LWtleQ==";
+        for broken in [
+            format!("a [file:id1#{KEY}] b"),
+            format!("a [file:#{KEY}#photo.png] b"),
+            format!("a [file:id1#{KEY}#] b"),
+            format!("a [file:id1#{KEY}#photo.png"),
+        ] {
+            let (text, files) = extract_file_attachments(&broken);
+            assert!(text.starts_with("a [file]"), "{text}");
+            assert!(!text.contains(KEY) && files.is_empty(), "{text} {files:?}");
+        }
+        let (text, _) = extract_file_attachments("plain [file: see below");
+        assert_eq!(text, "plain [file: see below");
+    }
 
     fn file(name: &str, size_bytes: u64) -> AttachmentItem {
         AttachmentItem {

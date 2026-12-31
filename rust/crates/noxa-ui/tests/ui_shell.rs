@@ -10,14 +10,15 @@ use egui::{
 use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus, validate_settings};
 use noxa_ui::{
     ANIMATION_FPS, ActiveCallState, AdminRoleEntry, AdminTab, AnimationClock, AttachmentItem,
-    AuditLogEntry, BanEntry, ButtonVariant, CenterViewMode, ChannelKind, ChannelTreeItem,
-    ChatMessageItem, ComposerScope, ConfirmDialogState, ConnectionQuality, DeliveryReceipt,
-    DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkPreviewCard, LinkPreviewKind,
-    LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS, MemberEntry, NoxaUiShell, PollItem,
-    PollOptionItem, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG,
-    SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory,
-    SpeakingRingState, SpeechLocale, StageLayout, StreamQuality, Theme, ThemeId, ToastSlideAnim,
-    ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase, VideoTileKind,
+    AuditLogEntry, BanEntry, BlockedPerson, ButtonVariant, CenterViewMode, ChannelKind,
+    ChannelTreeItem, ChatMessageItem, ComposerScope, ConfirmDialogState, ConnectionQuality,
+    DeliveryReceipt, DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkPreviewCard,
+    LinkPreviewKind, LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS, MemberEntry,
+    ModerationDialog, ModerationKind, ModerationRights, NoxaUiShell, PollItem, PollOptionItem,
+    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE,
+    SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState,
+    SpeechLocale, StageLayout, StreamQuality, Theme, ThemeId, ToastSlideAnim, ToastTone,
+    TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase, VideoTileKind,
     VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
     build_font_definitions, button, css_filter_brightness_saturate, find_sound_cue,
     find_speech_cue, format_stream_stats, icon_button, is_safe_http_url, paint_icon,
@@ -4991,4 +4992,101 @@ fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark(
         login_ctx.memory(|m| m.focused()).is_some(),
         "transitioning from login to workspace must focus a workspace landmark control"
     );
+}
+
+/// Renders one frame, clicks the control named `label` and returns the actions.
+fn click_label(
+    ctx: &egui::Context,
+    shell: &mut NoxaUiShell,
+    state: &mut UiState,
+    label: &str,
+) -> Vec<UiAction> {
+    let size = (1400.0, 900.0);
+    // Dialogs need a second frame to settle.
+    let _ = run_shell_frame(ctx, shell, state, raw_input_sized(size.0, size.1), 0.5);
+    let (out, _) = run_shell_frame(ctx, shell, state, raw_input_sized(size.0, size.1), 0.5);
+    let rect = find_ak_node_rect(&out, label).unwrap_or_else(|| panic!("'{label}' is missing"));
+    click_at(ctx, shell, state, rect.center(), size).1
+}
+
+#[test]
+fn profile_blocks_kicks_and_bans_only_as_far_as_the_user_may() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    let srv = &mut state.servers[0];
+    srv.details_open = true;
+    srv.selected_member_uid = Some("u-alice".to_owned());
+    let alice = srv.members.iter_mut().find(|m| m.unique_id == "u-alice");
+    let alice = alice.expect("alice");
+    alice.client_id = "c-alice".to_owned();
+    alice.is_self = false;
+    let nickname = alice.nickname.clone();
+
+    let block = |blocked| UiAction::SetUserBlocked {
+        unique_id: "u-alice".to_owned(),
+        blocked,
+    };
+    assert!(click_label(&ctx, &mut shell, &mut state, "Block").contains(&block(true)));
+    assert!(
+        click_label(&ctx, &mut shell, &mut state, "Ban").contains(&UiAction::BanMember {
+            client_id: "c-alice".to_owned(),
+            nickname: nickname.clone(),
+        })
+    );
+    let kick = UiAction::KickMemberFromServer {
+        client_id: "c-alice".to_owned(),
+        nickname,
+    };
+    assert!(click_label(&ctx, &mut shell, &mut state, "Kick").contains(&kick));
+
+    let srv = &mut state.servers[0];
+    srv.moderation_rights = Some(ModerationRights::default());
+    for m in &mut srv.members {
+        m.blocked = m.unique_id == "u-alice";
+    }
+    assert!(click_label(&ctx, &mut shell, &mut state, "Unblock").contains(&block(false)));
+    let input = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    for label in ["Kick", "Ban"] {
+        assert!(find_ak_node_rect(&out, label).is_none(), "{label} shown");
+    }
+}
+
+#[test]
+fn moderation_dialog_returns_reason_and_duration_and_the_block_list_removes_people() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    let dialog = ModerationDialog {
+        tab_id: "srv-1".to_owned(),
+        client_id: "c-eve".to_owned(),
+        nickname: "Eve".to_owned(),
+        kind: ModerationKind::Ban,
+        reason: "spam".to_owned(),
+        ban_seconds: 300,
+    };
+    state.dialog = DialogState::Moderation(dialog.clone());
+    let actions = click_label(&ctx, &mut shell, &mut state, "Ban");
+    assert!(actions.contains(&UiAction::SubmitModeration(dialog.clone())));
+    assert_eq!(state.dialog, DialogState::None);
+
+    state.dialog = DialogState::Moderation(dialog);
+    let actions = click_label(&ctx, &mut shell, &mut state, "Cancel");
+    let submitted = |a: &UiAction| matches!(a, UiAction::SubmitModeration(_));
+    assert!(!actions.iter().any(submitted));
+    assert_eq!(state.dialog, DialogState::None);
+
+    state.dialog = DialogState::BlockedPeople;
+    state.blocked_people = vec![BlockedPerson {
+        unique_id: "u-eve".to_owned(),
+        name: "Eve".to_owned(),
+    }];
+    let actions = click_label(&ctx, &mut shell, &mut state, "Unblock");
+    assert!(actions.contains(&UiAction::SetUserBlocked {
+        unique_id: "u-eve".to_owned(),
+        blocked: false,
+    }));
 }

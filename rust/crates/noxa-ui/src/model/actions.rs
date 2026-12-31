@@ -7,6 +7,7 @@ use noxa_client::Settings;
 use super::admin::AdminTab;
 use super::call::{StageLayout, StreamQuality};
 use super::chat_tools::ChatToolAction;
+use super::dialogs::ModerationDialog;
 use super::server::ComposerScope;
 use super::settings::SettingsTab;
 use crate::audio_catalog::SpeechLocale;
@@ -100,6 +101,17 @@ pub enum UiAction {
         client_id: String,
         nickname: String,
     },
+    BanMember {
+        client_id: String,
+        nickname: String,
+    },
+    /// The user confirmed the kick or ban dialog.
+    SubmitModeration(ModerationDialog),
+    SetUserBlocked {
+        unique_id: String,
+        blocked: bool,
+    },
+    OpenBlockedPeople,
     ToggleServerMuteMember {
         client_id: String,
         muted: bool,
@@ -368,6 +380,23 @@ impl fmt::Debug for UiAction {
                 .field("client_id", client_id)
                 .field("nickname", nickname)
                 .finish(),
+            Self::BanMember {
+                client_id,
+                nickname,
+            } => f
+                .debug_struct("BanMember")
+                .field("client_id", client_id)
+                .field("nickname", nickname)
+                .finish(),
+            Self::SubmitModeration(dialog) => {
+                f.debug_tuple("SubmitModeration").field(dialog).finish()
+            }
+            Self::SetUserBlocked { unique_id, blocked } => f
+                .debug_struct("SetUserBlocked")
+                .field("unique_id", unique_id)
+                .field("blocked", blocked)
+                .finish(),
+            Self::OpenBlockedPeople => f.write_str("OpenBlockedPeople"),
             Self::ToggleServerMuteMember { client_id, muted } => f
                 .debug_struct("ToggleServerMuteMember")
                 .field("client_id", client_id)

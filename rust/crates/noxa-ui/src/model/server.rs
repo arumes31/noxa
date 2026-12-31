@@ -104,6 +104,16 @@ pub struct MemberEntry {
     pub role_name: String,
     pub role_color_hex: String,
     pub is_self: bool,
+    /// The user blocked this person.
+    #[serde(default)]
+    pub blocked: bool,
+}
+
+/// Server-wide moderation rights of the user, as reported by the server.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModerationRights {
+    pub kick: bool,
+    pub ban: bool,
 }
 
 /// Connection-lost / reconnecting overlay state (`connection-overlay.css`).
@@ -265,9 +275,29 @@ pub struct ServerTabState {
     pub dm_conversations: Vec<DmConversationItem>,
     pub active_call: Option<ActiveCallState>,
     pub video_tiles: Vec<VideoTileState>,
+    /// `None` until the server reports them. It reports them only to people who
+    /// may manage roles, so everybody else gets the answer when they try.
+    #[serde(default)]
+    pub moderation_rights: Option<ModerationRights>,
 }
 
 impl ServerTabState {
+    /// `false` only when the server said that the user may not kick.
+    pub const fn may_kick(&self) -> bool {
+        match self.moderation_rights {
+            Some(rights) => rights.kick,
+            None => true,
+        }
+    }
+
+    /// `false` only when the server said that the user may not ban.
+    pub const fn may_ban(&self) -> bool {
+        match self.moderation_rights {
+            Some(rights) => rights.ban,
+            None => true,
+        }
+    }
+
     /// Connection quality derived from current RTT latency.
     pub const fn quality(&self) -> ConnectionQuality {
         ConnectionQuality::from_latency_ms(self.latency_ms)

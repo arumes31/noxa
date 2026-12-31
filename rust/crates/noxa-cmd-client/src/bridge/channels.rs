@@ -955,62 +955,6 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_kick_member_from_channel(&mut self, client_id: String) {
-        if let Some((tab_id, target_ch)) = self.ui_state.active_server().map(|s| {
-            let ch = s
-                .members
-                .iter()
-                .find(|m| m.client_id == client_id)
-                .map_or(0, |m| m.voice_channel_id);
-            (s.tab_id.clone(), ch)
-        }) && !client_id.is_empty()
-            && self.app.connected()
-        {
-            let app = Arc::clone(&self.app);
-            let tx = self.event_tx.clone();
-            let repaint = Arc::clone(&self.repaint_ctx);
-            let _ = self.spawn_task(async move {
-                let result = app
-                    .disconnect_member_for_tab(&tab_id, &client_id, target_ch, "")
-                    .await
-                    .map(|_| "Kicked user from channel".to_owned());
-                let _ = tx
-                    .send(BridgeEvent::AsyncOutcome(
-                        BridgeAsyncOutcome::MutationNotice {
-                            title: "Moderation".to_owned(),
-                            result,
-                        },
-                    ))
-                    .await;
-                wake_repaint(&repaint);
-            });
-        }
-    }
-
-    pub(super) fn action_kick_member_from_server(&mut self, client_id: String, nickname: String) {
-        if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
-            && !client_id.is_empty()
-        {
-            let cid = format!("kick-srv-{client_id}");
-            self.pending_confirm = Some((
-                cid.clone(),
-                PendingConfirmAction::KickFromServer {
-                    tab_id,
-                    client_id,
-                    nickname: nickname.clone(),
-                },
-            ));
-            self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
-                id: cid,
-                title: "Kick from server".to_owned(),
-                body: format!("Kick {nickname} from this server?"),
-                confirm_label: "Kick".to_owned(),
-                danger: true,
-                ..Default::default()
-            });
-        }
-    }
-
     pub(super) fn action_toggle_server_mute_member(&mut self, client_id: String, muted: bool) {
         if let Some((tab_id, target_ch)) = self.ui_state.active_server().map(|s| {
             let ch = s

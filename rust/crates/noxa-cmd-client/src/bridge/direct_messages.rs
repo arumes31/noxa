@@ -30,7 +30,7 @@ use super::helpers::{
 use super::{ChatScope, ClientUiBridge};
 
 /// Text of a message in the list of conversations.
-fn item_preview(item: &ChatMessageItem) -> String {
+pub(super) fn item_preview(item: &ChatMessageItem) -> String {
     match item.attachments.first() {
         Some(file) if item.text.is_empty() && file.is_voice_note => "Voice message".to_owned(),
         Some(file) if item.text.is_empty() => file.file_name.clone(),
@@ -147,6 +147,8 @@ impl ClientUiBridge {
         if rec.purpose != "chat" {
             return;
         }
+        // Messages of blocked people are kept but do not alert.
+        let is_new = is_new && !self.is_blocked(&rec.sender);
         let plain = ratchet_body_text(&rec.body);
         let is_group = rec.scope == "group";
         let dm_id = if is_group {
@@ -960,9 +962,16 @@ impl ClientUiBridge {
         else {
             return;
         };
+        let (_, self_uid) = self.self_ids_for_tab(tab_id, Some(tab_id));
+        let app = Arc::clone(&self.app);
         let srv = &mut self.ui_state.servers[target_idx];
         for conv in conversations {
             if conv.id.is_empty() {
+                continue;
+            }
+            // An invitation from a blocked person stays invisible.
+            if conv.member(&self_uid).is_some_and(|m| m.pending) && app.is_blocked(&conv.owner) {
+                srv.dm_conversations.retain(|d| d.id != conv.id);
                 continue;
             }
             let title = if !conv.name.is_empty() {

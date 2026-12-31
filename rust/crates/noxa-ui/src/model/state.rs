@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::admin::AdminPanelState;
 use super::call::{CallConnectionPhase, ScreenSharePickerState};
-use super::dialogs::{DialogState, NotificationEntry, ToastItem, ToastTone, UnifiedSearchState};
+use super::dialogs::{
+    BlockedPerson, DialogState, NotificationEntry, ToastItem, ToastTone, UnifiedSearchState,
+};
 use super::login::{ConnectSplashState, LoginFormState};
 use super::server::{ConnectionOverlayState, ServerTabState};
 use super::settings::SettingsDraft;
@@ -36,6 +38,7 @@ pub struct UiState {
     pub update_transition_blocking: bool,
     pub dialog: DialogState,
     pub toasts: Vec<ToastItem>,
+    pub blocked_people: Vec<BlockedPerson>,
 }
 
 impl Default for UiState {
@@ -60,6 +63,7 @@ impl Default for UiState {
             update_transition_blocking: false,
             dialog: DialogState::None,
             toasts: Vec::new(),
+            blocked_people: Vec::new(),
         }
     }
 }

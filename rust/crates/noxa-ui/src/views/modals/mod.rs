@@ -3,6 +3,8 @@
 
 mod about;
 mod admin;
+mod blocked;
+mod moderation;
 mod notifications;
 mod quick_switcher;
 mod safety_number;
@@ -19,6 +21,8 @@ use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button, confirm_dialog, modal_frame};
 use about::render_about_modal;
 use admin::render_admin_modal;
+use blocked::render_blocked_people_modal;
+use moderation::render_moderation_modal;
 use notifications::render_notifications_modal;
 use quick_switcher::render_quick_switcher_modal;
 use safety_number::render_safety_number_modal;
@@ -104,6 +108,10 @@ pub fn render(
                 });
             }
         }
+        DialogState::Moderation(dialog) => {
+            render_moderation_modal(ctx, theme, state, dialog, actions);
+        }
+        DialogState::BlockedPeople => render_blocked_people_modal(ctx, theme, state, actions),
         DialogState::About => render_about_modal(ctx, theme, state, actions),
     }
 }
