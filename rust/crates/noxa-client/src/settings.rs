@@ -90,6 +90,25 @@ pub struct Bookmark {
     pub avatar_override_b64: String,
 }
 
+impl Bookmark {
+    /// Whether both name the same entry, wherever it stands in its folder.
+    pub fn is_entry(&self, other: &Self) -> bool {
+        self.addr == other.addr
+            && self.nickname == other.nickname
+            && self.name == other.name
+            && self.folder == other.folder
+    }
+}
+
+/// Brings bookmarks into the order in which they are shown: by folder, within a
+/// folder as the user arranged them (`sortedBookmarks`).
+pub fn sort_bookmarks(bookmarks: &mut [Bookmark]) {
+    bookmarks.sort_by_cached_key(|b| {
+        let folder = (b.folder.to_lowercase(), b.folder.clone());
+        (folder, b.order, b.name.to_lowercase())
+    });
+}
+
 /// Stored contact (unique ID + label + nickname history).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contact {

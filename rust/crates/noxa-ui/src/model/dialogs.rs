@@ -1,8 +1,26 @@
 //! Active dialog, unified search, notifications, confirmations and toasts.
 
+use noxa_client::Bookmark;
 use noxa_client::app::ContactVerification;
 use noxa_client::e2ee::E2eeDiagnostics;
 use serde::{Deserialize, Serialize};
+
+/// What the user does with a saved server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BookmarkChange {
+    Edit { name: String, folder: String },
+    Up,
+    Down,
+    Remove,
+}
+
+/// The fields of a saved server while they are edited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkEdit {
+    pub bookmark: Bookmark,
+    pub name: String,
+    pub folder: String,
+}
 
 /// One search result in the Unified Search modal.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +314,10 @@ pub enum DialogState {
     NewDirectMessage {
         query: String,
         contacts: Vec<BlockedPerson>,
+    },
+    /// The saved servers.
+    Bookmarks {
+        edit: Option<BookmarkEdit>,
     },
     /// Bookmarks, of one collection or of all.
     SavedMessages {

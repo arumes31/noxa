@@ -60,6 +60,9 @@ pub enum UiAction {
         addr: String,
         nickname: String,
     },
+    OpenBookmarks,
+    /// Changes the bookmark that looks like this one.
+    ChangeBookmark(Box<noxa_client::Bookmark>, BookmarkChange),
     RefreshSavedPasswordHint {
         addr: String,
         nickname: String,
@@ -394,6 +397,12 @@ impl fmt::Debug for UiAction {
                 .debug_struct("ToggleBookmark")
                 .field("addr", &without_invite_token(addr))
                 .field("nickname", nickname)
+                .finish(),
+            Self::OpenBookmarks => f.write_str("OpenBookmarks"),
+            Self::ChangeBookmark(bookmark, change) => f
+                .debug_struct("ChangeBookmark")
+                .field("addr", &without_invite_token(&bookmark.addr))
+                .field("change", change)
                 .finish(),
             Self::RefreshSavedPasswordHint { addr, nickname } => f
                 .debug_struct("RefreshSavedPasswordHint")

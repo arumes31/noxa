@@ -25,7 +25,7 @@ use super::{ClientUiBridge, PendingConnectContext, PendingReconnectTofu};
 use crate::cli::parse_protocol_url;
 
 /// The server of a pasted invite; any other address stays as it is.
-fn server_of_invite(addr: &str) -> String {
+pub(super) fn server_of_invite(addr: &str) -> String {
     let link = addr.trim();
     if link.to_ascii_lowercase().starts_with("noxa://") {
         redact_deep_link_target(link)
@@ -929,41 +929,6 @@ impl ClientUiBridge {
             self.sync_saved_password_hint(&rec.addr, &self.ui_state.login.nickname.clone(), false);
             self.ui_state.login.error = None;
             self.ui_state.login.error_field = None;
-        }
-    }
-
-    pub(super) fn action_toggle_bookmark(&mut self, addr: String, nickname: String) {
-        // A pasted invite is saved as its server, without the secret token.
-        let addr = server_of_invite(&addr);
-        let addr_norm = addr.trim().to_ascii_lowercase();
-        let nick_trim = nickname.trim().to_owned();
-        if let Ok(updated) = self.app.update_settings(|s| {
-            let existing = s.bookmarks.iter().position(|b| {
-                b.addr.trim().to_ascii_lowercase() == addr_norm && b.nickname.trim() == nick_trim
-            });
-            if let Some(pos) = existing {
-                s.bookmarks.remove(pos);
-            } else {
-                s.bookmarks.insert(
-                    0,
-                    noxa_client::Bookmark {
-                        name: addr.clone(),
-                        addr: addr.clone(),
-                        nickname: nick_trim.clone(),
-                        ..Default::default()
-                    },
-                );
-            }
-        }) {
-            *self
-                .settings_snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = updated.clone();
-            self.ui_state.login.bookmarks = updated.bookmarks.clone();
-            self.ui_state.settings_draft.settings.bookmarks = updated.bookmarks.clone();
-            if let Some(ref mut committed) = self.ui_state.settings_draft.committed_snapshot {
-                committed.bookmarks = updated.bookmarks;
-            }
         }
     }
 

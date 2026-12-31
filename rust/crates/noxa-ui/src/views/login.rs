@@ -8,7 +8,7 @@ use egui::{
     Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, accesskit::Role, pos2, text::LayoutJob,
     vec2,
 };
-use noxa_client::TrustStatus;
+use noxa_client::{Bookmark, TrustStatus};
 use zeroize::Zeroize as _;
 
 use crate::animations::AnimationClock;
@@ -1903,6 +1903,20 @@ enum ServerRowKind {
     Recent(usize),
 }
 
+/// The name the user gave it. A new bookmark has only the address as its name.
+pub(crate) fn bookmark_label(bookmark: &Bookmark) -> String {
+    let name = sanitize_display_text(&bookmark.name);
+    let addr = sanitize_display_text(&bookmark.addr);
+    let nickname = sanitize_display_text(&bookmark.nickname);
+    if !name.trim().is_empty() && name != addr {
+        name
+    } else if nickname.is_empty() {
+        addr
+    } else {
+        format!("{nickname} @ {addr}")
+    }
+}
+
 struct ServerRowEntry {
     kind: ServerRowKind,
     starred: bool,
@@ -1933,15 +1947,7 @@ fn render_recent_servers_section(
         if !seen.insert(key) {
             continue;
         }
-        let addr_clean = sanitize_display_text(&bm.addr);
-        let nick_clean = sanitize_display_text(&bm.nickname);
-        let display_label = if !nick_clean.is_empty() {
-            format!("{nick_clean} @ {addr_clean}")
-        } else if !bm.name.is_empty() {
-            sanitize_display_text(&bm.name)
-        } else {
-            addr_clean
-        };
+        let display_label = bookmark_label(bm);
         rows.push(ServerRowEntry {
             kind: ServerRowKind::Bookmark(idx),
             starred: true,

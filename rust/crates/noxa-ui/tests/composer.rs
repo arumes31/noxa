@@ -3,14 +3,14 @@
 use egui::{
     Event, ImeEvent, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, vec2,
 };
-use noxa_client::Settings;
 use noxa_client::app::{ContactVerification, SavedMessageReference};
 use noxa_client::e2ee::E2eeDiagnostics;
+use noxa_client::{Bookmark, Settings};
 use noxa_ui::{
-    BlockedPerson, CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel,
-    ComposerScope, DialogState, DmConversationItem, EmojiPanel, EncryptionDetails,
-    EncryptionDialog, MemberEntry, NoxaUiShell, OlderMessages, ReplyPreview, ServerEmoji,
-    ServerTabState, Theme, UiAction, UiState, UploadItem,
+    BlockedPerson, BookmarkChange, CenterViewMode, ChannelTreeItem, ChatMessageItem,
+    ChatToolAction, ComposerPanel, ComposerScope, DialogState, DmConversationItem, EmojiPanel,
+    EncryptionDetails, EncryptionDialog, MemberEntry, NoxaUiShell, OlderMessages, ReplyPreview,
+    ServerEmoji, ServerTabState, Theme, UiAction, UiState, UploadItem,
 };
 
 const TOOLS: [&str; 6] = [
@@ -539,6 +539,43 @@ fn saved_messages_are_filtered_moved_and_opened() {
     screen.typing(" later ");
     let moved = screen.click("Move");
     assert!(moved.contains(&UiAction::MoveSavedMessage(saved(8, "later").1)));
+}
+
+#[test]
+fn bookmarks_are_arranged_and_renamed_in_their_dialog() {
+    let bookmark = |name: &str| Bookmark {
+        name: name.to_owned(),
+        addr: format!("{name}.test"),
+        ..Default::default()
+    };
+    let changed = |name: &str, change| UiAction::ChangeBookmark(Box::new(bookmark(name)), change);
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.state.login.bookmarks = vec![bookmark("home"), bookmark("work")];
+    screen.state.dialog = DialogState::Bookmarks { edit: None };
+    // The first button of each name belongs to the first bookmark, which cannot go up.
+    let down = screen.click("Down");
+    assert!(down.contains(&changed("home", BookmarkChange::Down)));
+    assert!(screen.click("Up").is_empty());
+    let deleted = screen.click("Delete");
+    assert!(deleted.contains(&changed("home", BookmarkChange::Remove)));
+
+    screen.click("Edit");
+    let DialogState::Bookmarks { edit: Some(edit) } = &mut screen.state.dialog else {
+        panic!("{:?}", screen.state.dialog);
+    };
+    assert_eq!(edit.name, "home");
+    edit.name = "Friends".to_owned();
+    edit.folder = "Games".to_owned();
+    // It got another place meanwhile: the text stays.
+    screen.state.login.bookmarks[0].order = 1;
+    let mut moved = bookmark("home");
+    moved.order = 1;
+    let edit = BookmarkChange::Edit {
+        name: "Friends".to_owned(),
+        folder: "Games".to_owned(),
+    };
+    let saved = screen.click("Save");
+    assert!(saved.contains(&UiAction::ChangeBookmark(Box::new(moved), edit)));
 }
 
 #[test]
