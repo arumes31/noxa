@@ -1896,11 +1896,15 @@ impl TcpServer {
         loop {
             self.run_device_expiry_pass(OffsetDateTime::now_utc()).await;
             loop {
-                tokio::select! {
+                let everything = tokio::select! {
                     _ = stop_rx.wait_for(|&stopped| stopped) => return,
-                    _ = ticker.tick() => break,
-                    _ = controls.tick() => self.expire_stale_olm_controls().await,
+                    _ = ticker.tick() => true,
+                    _ = controls.tick() => false,
+                };
+                if everything {
+                    break;
                 }
+                self.expire_stale_olm_controls().await;
             }
         }
     }
