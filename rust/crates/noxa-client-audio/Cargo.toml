@@ -15,5 +15,9 @@ noxa-client-win32 = { path = "../noxa-client-win32" }
 sonora = "0.3.0"
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 
+[features]
+# Pretend devices for the end-to-end tests of other crates.
+test-support = []
+
 [lints]
 workspace = true

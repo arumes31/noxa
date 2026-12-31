@@ -14,6 +14,8 @@ mod gate;
 mod jitter;
 mod mic_check;
 mod mixer;
+#[cfg(feature = "test-support")]
+pub mod pretend;
 mod processing;
 mod settings;
 mod spatial;

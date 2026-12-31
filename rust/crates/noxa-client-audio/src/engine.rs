@@ -34,8 +34,8 @@ const TALKING_SAMPLES: u32 = 10;
 
 type Block = Box<[f32; BLOCK * 2]>;
 /// Encodes one 20 ms frame.
-type Encode = Box<dyn FnMut(&[f32]) -> Result<Vec<u8>, String> + Send>;
-type NewEncoder = Box<dyn FnMut(VoiceEncoderConfig) -> Result<Encode, String> + Send>;
+pub(crate) type Encode = Box<dyn FnMut(&[f32]) -> Result<Vec<u8>, String> + Send>;
+pub(crate) type NewEncoder = Box<dyn FnMut(VoiceEncoderConfig) -> Result<Encode, String> + Send>;
 
 /// One 20 ms Opus packet from the microphone. Packets keep coming while muted
 /// or silent (they then carry silence), as WebRTC senders do.
@@ -144,6 +144,8 @@ struct Controls {
     deafened: bool,
     silenced: bool,
     ptt: PushToTalk,
+    /// Counts the audiences; a packet recorded for an earlier one is dropped.
+    audience: u64,
     retry: bool,
     stop: bool,
 }
@@ -181,7 +183,8 @@ pub struct AudioEngine {
 impl AudioEngine {
     /// Opens the devices in the background; a missing microphone or speaker
     /// is reported through `on_event` and does not stop the other direction.
-    /// Both callbacks run on audio threads and must return quickly.
+    /// Both callbacks run on audio threads and must return quickly;
+    /// `on_packet` must not call this engine.
     pub fn start(
         opus: Arc<OpusLibrary>,
         capture: CaptureSettings,
@@ -190,13 +193,9 @@ impl AudioEngine {
         on_event: impl Fn(AudioEvent) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let mixer = Mixer::new(Arc::clone(&opus), playback.clone());
-        let new_encoder: NewEncoder = Box::new(move |config| {
-            let mut encoder = VoiceEncoder::new(Arc::clone(&opus), config)?;
-            Ok(Box::new(move |pcm: &[f32]| encoder.encode(pcm)))
-        });
         Self::start_with(
             &Wasapi,
-            new_encoder,
+            opus_encoder(opus),
             mixer,
             capture,
             &playback,
@@ -205,7 +204,7 @@ impl AudioEngine {
         )
     }
 
-    fn start_with<D: Devices>(
+    pub(crate) fn start_with<D: Devices>(
         devices: &D,
         mut new_encoder: NewEncoder,
         mixer: Mixer,
@@ -227,6 +226,7 @@ impl AudioEngine {
                 deafened: false,
                 silenced: false,
                 ptt: PushToTalk::default(),
+                audience: 0,
                 retry: false,
                 stop: false,
             }),
@@ -250,6 +250,7 @@ impl AudioEngine {
             encoder_config: config,
             played,
             on_packet,
+            audience: 0,
         };
         let devices = devices.clone();
         // A failed spawn drops `engine`, which stops the first thread.
@@ -327,6 +328,12 @@ impl AudioEngine {
         self.control(|c| c.retry = true);
     }
 
+    /// Other people listen from now on. Everything recorded so far is thrown
+    /// away: when this returns, no packet with older sound follows.
+    pub fn new_audience(&self) {
+        self.control(|c| c.audience += 1);
+    }
+
     /// Packet loss the receivers report (RTCP), in percent.
     pub fn set_packet_loss(&self, percent: u8) {
         self.control(|c| c.packet_loss = percent.min(100));
@@ -397,6 +404,13 @@ impl Drop for AudioEngine {
             }
         }
     }
+}
+
+pub(crate) fn opus_encoder(opus: Arc<OpusLibrary>) -> NewEncoder {
+    Box::new(move |config| {
+        let mut encoder = VoiceEncoder::new(Arc::clone(&opus), config)?;
+        Ok(Box::new(move |pcm: &[f32]| encoder.encode(pcm)))
+    })
 }
 
 fn encoder_config(channel: ChannelAudio, packet_loss: u8) -> VoiceEncoderConfig {
@@ -548,6 +562,8 @@ struct Microphone<D: Devices> {
     encoder_config: VoiceEncoderConfig,
     played: Receiver<Block>,
     on_packet: Box<dyn FnMut(EncodedPacket) + Send>,
+    /// The audience the buffers were recorded for.
+    audience: u64,
 }
 
 impl<D: Devices> Microphone<D> {
@@ -558,7 +574,7 @@ impl<D: Devices> Microphone<D> {
         let mut last_poll = Instant::now();
         let mut pending = Vec::new();
         loop {
-            let (wanted, packet_loss, retry, replaced) = {
+            let (wanted, packet_loss, retry, replaced, audience) = {
                 let mut controls = lock(&self.shared.controls);
                 if controls.stop {
                     return;
@@ -568,6 +584,7 @@ impl<D: Devices> Microphone<D> {
                     controls.packet_loss,
                     std::mem::take(&mut controls.retry),
                     controls.capture_replaced.take(),
+                    controls.audience,
                 )
             };
             if replaced {
@@ -583,6 +600,14 @@ impl<D: Devices> Microphone<D> {
                 self.active = wanted;
                 self.pipeline.reconfigure(&self.active);
                 stream = self.open_first();
+            }
+            if audience != self.audience {
+                if let Some(open) = &mut stream {
+                    // An error comes again with the next read.
+                    let _ = open.read(0, &mut pending);
+                }
+                pending.clear();
+                self.new_audience(audience, packet_loss);
             }
             self.update_encoder(packet_loss);
 
@@ -725,18 +750,33 @@ impl<D: Devices> Microphone<D> {
         stream
     }
 
+    /// Empties the processing, the open frame and the encoder. Without a fresh
+    /// encoder nothing is sent; the next round tries again.
+    fn new_audience(&mut self, audience: u64, packet_loss: u8) {
+        self.pipeline.reconfigure(&self.active);
+        if self.replace_encoder(encoder_config(self.active.channel, packet_loss)) {
+            self.audience = audience;
+        }
+    }
+
     fn update_encoder(&mut self, packet_loss: u8) {
         let config = encoder_config(self.active.channel, packet_loss);
-        if config == self.encoder_config {
-            return;
+        if config != self.encoder_config {
+            self.replace_encoder(config);
         }
-        match (self.new_encoder)(config) {
+    }
+
+    fn replace_encoder(&mut self, config: VoiceEncoderConfig) -> bool {
+        let encoder = (self.new_encoder)(config);
+        let replaced = encoder.is_ok();
+        match encoder {
             Ok(encoder) => {
                 self.encoder = encoder;
                 self.encoder_config = config;
             }
             Err(error) => tracing::warn!(%error, "voice encoder settings not applied"),
         }
+        replaced
     }
 
     /// After a device error: the same microphone may only have been
@@ -799,12 +839,19 @@ impl<D: Devices> Microphone<D> {
         self.publish(self.pipeline.status.clone());
         let Some(frame) = frame else { return };
         match (self.encoder)(&frame.pcm) {
-            Ok(payload) => (self.on_packet)(EncodedPacket {
-                payload,
-                timestamp: frame.timestamp,
-                speaking: frame.speaking,
-                level: audio_level(&frame.pcm),
-            }),
+            Ok(payload) => {
+                let packet = EncodedPacket {
+                    payload,
+                    timestamp: frame.timestamp,
+                    speaking: frame.speaking,
+                    level: audio_level(&frame.pcm),
+                };
+                // The lock keeps the audience from changing in between.
+                let controls = lock(&self.shared.controls);
+                if controls.audience == self.audience {
+                    (self.on_packet)(packet);
+                }
+            }
             Err(error) => tracing::warn!(%error, "microphone frame not encoded"),
         }
     }
@@ -967,6 +1014,7 @@ mod tests {
             deafened: false,
             silenced: false,
             ptt: PushToTalk::default(),
+            audience: 0,
             retry: false,
             stop: false,
         };
@@ -1087,6 +1135,59 @@ mod tests {
             noise_suppression: false,
             auto_gain: false,
             ..CaptureSettings::default()
+        }
+    }
+
+    #[test]
+    fn a_new_audience_never_hears_what_was_said_before() {
+        let secret = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let world = FakeDevices(Arc::new(Mutex::new(world(&["m"], &["s"]))));
+        let (packet_out, packets) = std::sync::mpsc::channel();
+        let capture = CaptureSettings {
+            mode: ActivationMode::Continuous,
+            ..plain_capture()
+        };
+        // Like Opus, this encoder also sends some of the previous frame.
+        let new_encoder: NewEncoder = Box::new(|_| {
+            let mut before = 0.0f32;
+            Ok(Box::new(move |pcm: &[f32]| {
+                let loudest = pcm.iter().fold(before, |m, s| m.max(s.abs()));
+                before = pcm.iter().fold(0.0, |m, s| m.max(s.abs()));
+                Ok(vec![(loudest * 100.0) as u8])
+            }))
+        });
+        let said = Arc::clone(&secret);
+        let engine = AudioEngine::start_with(
+            &world,
+            new_encoder,
+            Mixer::with_decoder(
+                Box::new(|| Err("unused".into())),
+                PlaybackSettings::default(),
+            ),
+            capture,
+            &PlaybackSettings::default(),
+            Box::new(move |packet| {
+                let _ = packet_out.send((said.load(std::sync::atomic::Ordering::SeqCst), packet));
+            }),
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        for round in 0..20 {
+            lock(&world.0).amplitude = 0.5;
+            while packets.recv_timeout(WAIT).unwrap().1.payload[0] < 40 {}
+            std::thread::sleep(Duration::from_millis(round));
+            lock(&world.0).amplitude = 0.0;
+            engine.new_audience();
+            secret.store(false, std::sync::atomic::Ordering::SeqCst);
+            let mut heard = 0;
+            while heard < 3 {
+                let (secret, packet) = packets.recv_timeout(WAIT).unwrap();
+                if !secret {
+                    assert_eq!(packet.payload[0], 0, "round {round}");
+                    heard += 1;
+                }
+            }
+            secret.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
