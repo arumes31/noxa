@@ -941,6 +941,7 @@ mod tests {
         );
 
         // `!` is Shift+1, so both shortcuts use the same key.
+        manager.set_windows_keys(true);
         manager.apply_hotkey("mute_toggle", "Ctrl+1");
         manager.apply_hotkey("deafen_toggle", "Ctrl+!");
         assert_eq!(
