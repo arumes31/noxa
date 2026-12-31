@@ -161,7 +161,7 @@ export function renderYou(root) {
                 try {
                     await revokeDevice(session, device, app.dm);
                 } catch (e) {
-                    const known = { keys_changed: "acct.revokeKeysChanged", revoke_refused: "acct.revokeRefused" }[e.code];
+                    const known = { keys_changed: "acct.revokeKeysChanged", revoke_refused: "acct.revokeRefused", revoke_shared: "acct.revokeShared", own_device: "acct.listedTwice" }[e.code];
                     if (known) await sheet(t("settings.revoke"), t(known, { error: e.message }), [{ label: t("acct.close"), value: true, primary: true }]);
                     else toast(e.message, "warn");
                 }

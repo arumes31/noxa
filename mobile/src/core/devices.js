@@ -28,6 +28,14 @@ function keysOf(device) {
     return signing && device.x25519_public_key ? `${toBase64(signing)} ${device.x25519_public_key}` : "";
 }
 
+const signingKeyOf = device => toBase64(ed25519FromPEM(device?.ed25519_public_key || "") || new Uint8Array());
+
+/** Whether a listed device is this one, by ID or key: a server can list it again under another ID and name. */
+export function isThisDevice(session, device) {
+    const own = session.identity?.edPublic;
+    return !!device.current || (!!session.deviceID && device.device_id === session.deviceID) || (!!own && signingKeyOf(device) === toBase64(own));
+}
+
 /** The device with the keys that own (dm.devicesOf this account) verified for it. */
 function withVerifiedKeys(own, device) {
     const verified = own?.devices.find(d => d.deviceID === device.device_id);
@@ -54,7 +62,9 @@ export function checkedDevices(own, listed) {
  * device's signature over DeviceRevocationTranscript, so contacts can verify
  * that the account (not the server alone) revoked it. It names the keys this
  * device verified (dm); only without them those the server lists now. Nothing
- * is signed when they are no longer the shown ones.
+ * is signed when they are no longer the shown ones. Never this device itself:
+ * that would lock it out for good. The account's computers share the account's
+ * key, so one of them can only be signed out at the server, not cut off here.
  */
 export async function revokeDevice(session, shown, dm = null) {
     const deviceID = shown.device_id, request = { action: "revoke", device_id: deviceID };
@@ -63,6 +73,7 @@ export async function revokeDevice(session, shown, dm = null) {
     const listed = devices.find(d => d.device_id === deviceID), verified = withVerifiedKeys(own, shown);
     const target = verified || listed;
     if (!target) throw new Error("device not found");
+    if (isThisDevice(session, target)) throw Object.assign(new Error("this is this device itself"), { code: "own_device" });
     if (keysOf(target) !== keysOf(shown)) throw Object.assign(new Error("the device's keys changed since the list was shown"), { code: "keys_changed" });
     const self = devices.find(d => d.device_id === session.deviceID);
     const mayVouch = own?.devices.some(d => d.deviceID === session.deviceID) || self?.first_device || self?.confirmed;
@@ -74,11 +85,17 @@ export async function revokeDevice(session, shown, dm = null) {
         request.signature = toBase64(signature);
         request.revoked_at = signedAt;
     }
+    const shared = !!own?.signingKey && signingKeyOf(target) === toBase64(own.signingKey);
     // A server that hides the verified key refuses: then at least this device
     // stops sending to it.
     const hides = !!verified && (!listed || (!!listed.ed25519_public_key && keysOf(listed) !== keysOf(verified)));
     let result, refused;
     try { result = await deviceRequest(session.conn, request); } catch (error) { refused = error; }
+    if (shared) {
+        const kept = await dm.devicesOf(session.uniqueID, { refresh: true }).then(now => now.devices.some(d => d.deviceID === deviceID), () => true);
+        if (refused || kept) throw Object.assign(refused || new Error("the server still lists it"), { code: "revoke_shared" });
+        return result;
+    }
     if (refused && !hides) throw refused;
     if (verified) await dm.recordRevocation(deviceID, ed25519FromPEM(verified.ed25519_public_key));
     if (refused) throw Object.assign(refused, { code: "revoke_refused" });

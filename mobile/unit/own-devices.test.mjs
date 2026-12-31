@@ -8,7 +8,7 @@ const { DirectMessages } = await import("../src/core/direct.js");
 const { fromBase64, generateIdentity, keyFingerprint, publicKeyPEM, sign, toBase64 } = await import("../src/core/crypto.js");
 const { approvalTranscript, revocationTranscript, signKeyRecord } = await import("../src/core/dm-trust.js");
 const { linkBindingTranscript } = await import("../src/core/link-binding.js");
-const { checkedDevices, needsConfirmation, numberOf, revokeDevice } = await import("../src/core/devices.js");
+const { checkedDevices, isThisDevice, needsConfirmation, numberOf, revokeDevice } = await import("../src/core/devices.js");
 const { verifySignature } = await import("../src/core/olm-keys.js");
 
 const BINDING = "tls-sha256:" + "ab".repeat(32);
@@ -39,7 +39,7 @@ function account() {
     const relist = key => { server.list = server.list.map(d => d.device_id === "tablet" ? { ...d, ed25519_public_key: publicKeyPEM(key.edPublic), x25519_public_key: toBase64(key.xPublic) } : d); };
     const signedFor = (request, key) => verifySignature(fromBase64(request.signature),
         revocationTranscript(uid, "phone", "tablet", publicKeyPEM(key.edPublic), toBase64(key.xPublic), request.revoked_at, "user"), phone.edPublic);
-    return { uid, phone, tablet, server, session, open, relist, signedFor };
+    return { uid, desktop, phone, tablet, entry, server, session, open, relist, signedFor };
 }
 const rows = async (dm, server) => checkedDevices(await dm.devicesOf(dm.ownUID, { refresh: true }), server.list);
 
@@ -90,4 +90,37 @@ test("an ordinary revocation is signed, and kept even if the server hides it", a
     await revokeDevice(session, row, dm);
     assert.equal(signedFor(server.requests[1], tablet), true);
     assert.deepEqual((await open().devicesOf(uid)).devices.map(d => d.deviceID), ["desk", "phone"]);
+});
+
+test("this device listed a second time under another name is never revoked", async () => {
+    const { uid, desktop, phone, entry, server, session, open } = account();
+    const dm = open(), again = entry("unknown-pc", phone, ["desk", desktop]);
+    server.directory.push(again);
+    server.list.push({ ...again, name: "Unknown PC", confirmed: true });
+    const row = (await rows(dm, server)).find(d => d.device_id === "unknown-pc");
+    assert.equal(isThisDevice(session, row), true);
+    assert.equal(isThisDevice(session, (await rows(dm, server)).find(d => d.device_id === "tablet")), false);
+    await assert.rejects(revokeDevice(session, row, dm), { code: "own_device" });
+    // Nor under its own ID with another key.
+    await assert.rejects(revokeDevice(session, { ...server.list.find(d => d.device_id === "tablet"), device_id: "phone" }, null), { code: "own_device" });
+    assert.equal(server.requests.length, 0);
+    assert.ok((await open().devicesOf(uid, { refresh: true })).devices.some(d => d.deviceID === "phone"), "not blocked here");
+});
+
+test("a second computer shares the account's key, so it is only signed out, never reported as cut off", async () => {
+    const { uid, desktop, entry, server, session, open } = account();
+    const dm = open(), laptop = entry("laptop", desktop, ["desk", desktop]);
+    const ids = async () => (await open().devicesOf(uid, { refresh: true })).devices.map(d => d.deviceID);
+    server.directory.push(laptop);
+    server.list.push({ ...laptop, name: "Laptop", confirmed: true });
+    const row = (await rows(dm, server)).find(d => d.device_id === "laptop");
+    server.refuses = "busy";
+    await assert.rejects(revokeDevice(session, row, dm), error => error.code === "revoke_shared" && /busy/.test(error.message));
+    // The server says yes and goes on listing it.
+    server.refuses = "";
+    await assert.rejects(revokeDevice(session, row, dm), { code: "revoke_shared" });
+    assert.deepEqual(await ids(), ["desk", "phone", "tablet", "laptop"], "the account's key is not blocked");
+    server.directory = server.directory.filter(d => d.device_id !== "laptop");
+    await revokeDevice(session, row, dm);
+    assert.deepEqual(await ids(), ["desk", "phone", "tablet"]);
 });

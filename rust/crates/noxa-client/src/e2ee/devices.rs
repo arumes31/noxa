@@ -601,13 +601,25 @@ pub fn build_signed_revoke_request(
     Ok((req, differs))
 }
 
-/// The error after the server refused to revoke a device whose key it hides.
+/// The error when the server did not confirm the revocation of a device whose
+/// key it hides; this desktop has recorded it anyway.
 #[must_use]
 pub fn hidden_key_revoke_error(err: &str) -> String {
     format!(
-        "This desktop no longer sends to the device, but the server, which lists another key for \
-         it, did not take the revocation ({err}). Your contacts and your other devices may still \
-         send to it. Tell them, and do not write private messages on this server."
+        "This desktop no longer sends to the device, but the server did not confirm the \
+         revocation ({err}). Your contacts and your other devices may still send to it. Tell them."
+    )
+}
+
+/// The error when the server did not confirm the revocation of a device that
+/// has the account's own key, as this desktop itself does.
+#[must_use]
+pub fn shared_key_revoke_error(err: &str) -> String {
+    format!(
+        "It was not cut off ({err}). This device has the key that all computers of your account \
+         share, so nothing can block it alone and your private messages still go to it. If it is \
+         lost or stolen, use a new identity. If you do not know it, the server may have listed \
+         this computer twice."
     )
 }
 

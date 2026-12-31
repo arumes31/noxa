@@ -3,7 +3,7 @@
 // messages to it, back up this device's keys and the server bookmark list.
 import { app } from "../app.js";
 import { backupFileName, exportBackup } from "../core/backup.js";
-import { checkedDevices, copyHistory, endorseDevice, listDevices, needsConfirmation, numberOf, ownDeviceListed, renameDevice } from "../core/devices.js";
+import { checkedDevices, copyHistory, endorseDevice, isThisDevice, listDevices, needsConfirmation, numberOf, ownDeviceListed, renameDevice } from "../core/devices.js";
 import { addServer, appURL, fetchServerInfo, listServers, normalizeServer, removeServer } from "../core/servers.js";
 import { get as setting, set as setSettings } from "../core/settings.js";
 import { t } from "../i18n.js";
@@ -99,6 +99,9 @@ export async function confirmFlow(session, device) {
  * the number of the device in hand.
  */
 export function deviceRow(session, device, { canVouch, refresh, revokeButton, number }) {
+    const self = isThisDevice(session, device), twice = self && !device.current && device.device_id !== session.deviceID;
+    if (self) canVouch = false;
+    if (self) revokeButton = null;
     const actions = [
         h("button", { class: "btn", type: "button", "aria-label": t("acct.renameNamed", { name: device.name }), onclick: async () => { if (await renameFlow(session, device)) refresh(); } }, t("acct.rename")),
     ];
@@ -118,6 +121,7 @@ export function deviceRow(session, device, { canVouch, refresh, revokeButton, nu
             h("span", { class: "row-main" },
                 h("span", { class: "row-title" }, device.name),
                 h("span", { class: "row-sub" }, [device.kind ? t(`settings.kind.${device.kind}`) : null, device.current ? t("settings.current") : null, device.first_device ? t("settings.firstDevice") : null].filter(Boolean).join(" · ")),
+                twice ? h("p", { class: "error", role: "alert" }, t("acct.listedTwice")) : null,
                 device.otherKey ? h("p", { class: "error", role: "alert" }, t("acct.otherKey")) : null,
                 needsConfirmation(device) ? h("span", { class: "row-sub acct-warning" }, t("acct.unconfirmed")) : null,
                 device.expiry_warned_at ? h("span", { class: "row-sub acct-warning" }, t("settings.expiry", { date: new Date((device.last_seen_at + 180 * 86400) * 1000).toLocaleDateString() })) : null)),

@@ -13,8 +13,8 @@ use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, toggle_switch
 
 /// The same words as `acct.otherKey` of the web app.
 const OTHER_KEY_WARNING: &str = "Warning: the server lists another key for this device than the one \
-    your account confirmed. The confirmed one still receives your private messages. Revoke this \
-    device.";
+    your account confirmed. Compare its number first. If it is the same, the device is fine and \
+    the server is wrong. Revoke the device only if its number differs.";
 
 fn own_key_warning_text(number: &str) -> String {
     format!(

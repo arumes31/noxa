@@ -307,9 +307,12 @@ Equal numbers prove that this device is the right one, not that no other device 
 ever signed for your account: the server decides which devices each side sees.
 
 If the server lists another key for a confirmed device than the one your account
-signed, the row says so and shows the number of the signed key. Revoking names
-that signed key. If the server refuses, this device still stops sending to it, but
-your contacts and your other devices may not, and noXa tells you.
+signed, the row says so and shows the number of the signed key. Compare it: if it
+is the same, the device is fine and the server is wrong; if not, revoke the device.
+Revoking names that signed key. If the server does not confirm it, this device
+still stops sending to it, but your contacts and your other devices may not, and
+noXa tells you. All computers of an account share the account's key, so a single
+one can be signed out but not cut off: after a theft, use a new identity.
 
 #### Safety codes (QR)
 

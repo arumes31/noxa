@@ -215,6 +215,8 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     let (desktop, _) = ids.active_identity().unwrap();
     let principal = desktop.unique_id().unwrap();
     let own_public = desktop.public_key.clone();
+    let own_private = desktop.private_key.clone();
+    let own_x = STANDARD.encode(desktop.x25519_public().unwrap());
     let own_number = device_key_number(&own_public);
     let hooks = HostE2eeHooks::new(&dir, ids.deletion_fence());
     let mut cfg = BridgeConfig::with_host(
@@ -416,6 +418,31 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     }
     reload(&mut bridge).await;
     assert!(!phone_row(&bridge).unwrap().verified);
+
+    // A second computer has the account's own key. With another key listed and
+    // the revocation refused, the reason is that key, not "the keys changed",
+    // and nothing is blocked here.
+    bridge.ui_state_mut().toasts.clear();
+    let transcript = device_approval_transcript(&principal, "desktop", &own_public, &own_x);
+    *phone.lock().unwrap() = Phone {
+        approval: sign_challenge(&own_private, &transcript).unwrap().to_vec(),
+        listed_ed25519: Some(new_phone(&principal).ed25519),
+        ed25519: own_public.clone(),
+        x25519: own_x,
+        ..Phone::default()
+    };
+    reload(&mut bridge).await;
+    assert!(phone_row(&bridge).unwrap().other_key);
+    bridge.dispatch_ui_action(UiAction::RevokeDevice("phone".to_owned()));
+    wait_for(&mut bridge, "the refusal for a second computer", |b| {
+        toasts(b, "Device revocation failed") == 1
+    })
+    .await;
+    let all = &bridge.ui_state().toasts;
+    assert!(all.iter().any(|t| t.body.contains("all computers of your")));
+    assert_eq!(phone.lock().unwrap().revocations.len(), 1);
+    reload(&mut bridge).await;
+    assert!(phone_row(&bridge).unwrap().other_key);
 
     // The list shows another key than the one that was signed: only a
     // comparison, with the number of the signed key, and never a confirmation.

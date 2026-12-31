@@ -625,7 +625,8 @@ export class DirectMessages extends EventTarget {
         // A running lookup would write the pin back without this revocation.
         await this.#lookups.get(this.ownUID)?.catch(() => {});
         const pinned = await this.#read(Stores.pins, this.ownUID);
-        if (toBase64(signingKey) === pinned?.signingKey) return;
+        // Every computer of the account has this key, not one device.
+        if (toBase64(signingKey) === pinned?.signingKey) throw new Error("the account's own key cannot be revoked");
         const { pins } = mergeRevocationPins(pinned?.revoked, [{ deviceID, signingKey, signerID: this.deviceID }]);
         await this.#put(Stores.pins, this.ownUID, { ...pinned, revoked: pins });
         this.directory.delete(this.ownUID);

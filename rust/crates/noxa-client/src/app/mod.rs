@@ -49,7 +49,7 @@ use crate::e2ee::{
     DeviceView, DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, E2eeDiagnostics,
     ERR_DEVICES_UNSUPPORTED, build_confirm_device_request, build_list_devices_request,
     build_signed_revoke_request, device_key_number, hidden_key_revoke_error, listed_keys,
-    mark_trusted_devices, mark_unconfirmed_devices, own_device_listed,
+    mark_trusted_devices, mark_unconfirmed_devices, own_device_listed, shared_key_revoke_error,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
@@ -1114,33 +1114,29 @@ impl App {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
+        let root = noxa_auth::load_public_key(&identity.public_key).ok();
         let verified = if !principal.is_empty() {
-            let root = noxa_auth::load_public_key(&identity.public_key).ok();
             self.lookup_dm_device_list(cm, &principal, true)
                 .await
                 .ok()
-                .and_then(|devices| {
-                    devices.into_iter().find(|d| {
-                        d.device_id == device_id && !d.first && root.is_none_or(|r| d.signing != r)
-                    })
-                })
+                .and_then(|devices| devices.into_iter().find(|d| d.device_id == device_id))
         } else {
             None
         };
-        if let Some(shown) = shown {
-            let listed = list_res.devices.iter().find(|d| d.device_id == device_id);
-            let now = match &verified {
-                Some(d) => Some((d.signing, d.x25519)),
-                None => listed.and_then(listed_keys),
-            };
-            if now != listed_keys(shown) {
-                return Err(
-                    "the device's keys changed since the list was shown; nothing was revoked. \
-                     Open the list again and compare its number once more"
-                        .to_owned(),
-                );
-            }
+        let listed = list_res.devices.iter().find(|d| d.device_id == device_id);
+        let now = match &verified {
+            Some(d) => Some((d.signing, d.x25519)),
+            None => listed.and_then(listed_keys),
+        };
+        if shown.is_some_and(|shown| now != listed_keys(shown)) {
+            return Err(
+                "the device's keys changed since the list was shown; nothing was revoked. \
+                 Open the list again and compare its number once more"
+                    .to_owned(),
+            );
         }
+        // The account's computers share this key: only the ID can be revoked.
+        let shared = root.is_some() && now.map(|(signing, _)| signing) == root;
         let (req, differs) = build_signed_revoke_request(
             &principal,
             &self_device,
@@ -1150,7 +1146,7 @@ impl App {
             &identity,
             now_unix,
         )?;
-        let signing = verified.map(|d| d.signing);
+        let signing = verified.filter(|_| !shared).map(|d| d.signing);
         if !req.valid() {
             return Err("invalid device revocation request".to_owned());
         }
@@ -1171,7 +1167,11 @@ impl App {
                     .ok_or_else(|| "invalid device revocation response".to_owned())
             });
         // A server that hides the signed key refuses; this desktop stops anyway.
-        if !differs {
+        if shared {
+            answer
+                .clone()
+                .map_err(|err| shared_key_revoke_error(&err))?;
+        } else if !differs {
             answer.clone()?;
         }
         if !principal.is_empty() {
