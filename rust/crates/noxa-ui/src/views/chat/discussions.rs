@@ -3,6 +3,7 @@
 use egui::{Align, CornerRadius, Layout, ScrollArea, Ui, vec2};
 use noxa_netproto::{DiscussionRequest, DiscussionThread};
 
+use super::rich_text::render_rich_message_body;
 use super::tools::multiline;
 use crate::model::{
     ChatToolAction, DiscussionMode, DiscussionsPanel, ServerTabState, UiAction,
@@ -383,7 +384,9 @@ fn thread_page(
                     if message.deleted {
                         hint(ui, theme, "Message deleted");
                     } else {
-                        ui.label(sanitize_multiline_text(&message.body));
+                        // Encrypted text: its links open, but no preview is asked for.
+                        let body = sanitize_multiline_text(&message.body);
+                        render_rich_message_body(ui, theme, &body, None, requests.actions);
                     }
                     ui.add_space(6.0);
                 });

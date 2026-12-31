@@ -81,7 +81,8 @@ fn message_layout_fingerprint(
     grouped: bool,
     bubble_mode: bool,
     editing: bool,
-    previews: bool,
+    // Whether the message has cards, and whether its video is playing.
+    previews: (bool, bool),
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     msg.is_system.hash(&mut h);
@@ -351,6 +352,7 @@ pub(super) fn render_chat_body_and_composer(
     let private = bubble_mode || srv.center_mode == CenterViewMode::DirectMessages;
     let mut previews = std::mem::take(&mut srv.link_previews);
     let show_previews = previews.enabled && !private;
+    let playing = previews.player.as_ref().map(|p| p.message_id);
     let mut no_previews = LinkPreviews::default();
 
     let older = srv.older_messages;
@@ -371,7 +373,7 @@ pub(super) fn render_chat_body_and_composer(
             grouped,
             bubble_mode,
             editing == Some(msg.id),
-            show_previews,
+            (show_previews, playing == Some(msg.id)),
         );
         let h = cache
             .heights
@@ -401,9 +403,13 @@ pub(super) fn render_chat_body_and_composer(
     let jump = srv
         .highlighted_msg_id
         .and_then(|id| (0..visible_count).find(|&pos| id_at(pos) == id));
-    let scroll_to = match jump {
-        Some(pos) => Some(offsets[pos] - log_height / 3.0),
-        None => moved.map(|by| cache.offset + by),
+    let reveal = std::mem::take(&mut previews.reveal_player)
+        .then(|| (0..visible_count).find(|&pos| playing == Some(id_at(pos))))
+        .flatten();
+    let scroll_to = match (reveal, jump) {
+        (Some(pos), _) => Some(offsets[pos]),
+        (None, Some(pos)) => Some(offsets[pos] - log_height / 3.0),
+        (None, None) => moved.map(|by| cache.offset + by),
     };
     let now = ui.input(|i| i.time);
     let marked = cache.marked.filter(|&(_, until)| now < until);
@@ -434,7 +440,7 @@ pub(super) fn render_chat_body_and_composer(
             .max_height(log_height)
             .auto_shrink([false, false])
             // At the end the area would ignore the place to jump to.
-            .stick_to_bottom(jump.is_none())
+            .stick_to_bottom(jump.is_none() && reveal.is_none())
             .show_viewport(ui, |ui, viewport| {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(h_margin, LOG_MARGIN as i8))
@@ -542,7 +548,7 @@ pub(super) fn render_chat_body_and_composer(
                                 grouped,
                                 bubble_mode,
                                 editing == Some(msg.id),
-                                show_previews,
+                                (show_previews, playing == Some(msg.id)),
                             );
                             let prev = cache.heights.insert(msg.id, (fp, measured));
                             if prev.map(|(_, h)| (h - measured).abs()).unwrap_or(10.0) > 0.5 {

@@ -1,5 +1,5 @@
-//! Preview cards and pictures below channel messages, and the card that appears while the
-//! pointer rests on a link.
+//! Preview cards, pictures and the inline video below channel messages, and the card that
+//! appears while the pointer rests on a link.
 //!
 //! Every card has its final size before anything is loaded, so the message log never jumps.
 
@@ -12,18 +12,21 @@ use egui::{
 };
 
 use crate::model::{
-    ChatMessageItem, LinkPreviews, PreviewContent, PreviewEntry, PreviewKey, PreviewProvider,
-    PreviewState, PreviewTarget, UiAction, link_host, message_previews, sanitize_display_text,
-    sanitize_multiline_text,
+    ChatMessageItem, LinkPreviews, PlayerArea, PreviewContent, PreviewEntry, PreviewKey,
+    PreviewProvider, PreviewState, PreviewTarget, UiAction, VideoPlayer, is_youtube_id, link_host,
+    message_previews, sanitize_display_text, sanitize_multiline_text,
 };
 use crate::theme::{Theme, rgb};
-use crate::widgets::{BadgeTone, ButtonVariant, badge_pill};
+use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button};
 
 const CARD_GAP: f32 = 10.0;
 /// Below this width the picture sits above the text.
 const STACK_BELOW: f32 = 340.0;
 const VIDEO_CARD_H: f32 = 140.0;
 const POST_CARD_H: f32 = 164.0;
+/// YouTube requires at least 200 × 200 for an embedded player.
+const PLAYER_MIN_H: f32 = 200.0;
+const PLAYER_BAR_H: f32 = 40.0;
 const IMAGE_MAX: egui::Vec2 = vec2(320.0, 200.0);
 
 /// What link widgets of one channel message need to load previews. Private messages have
@@ -137,6 +140,12 @@ pub(super) fn render_message_previews(
                 link.load_if_needed(ui, &card.key, actions);
                 if provider == PreviewProvider::XPost {
                     render_post(ui, theme, &card, link, actions);
+                } else if link.previews.player.as_ref().is_some_and(|p| {
+                    p.message_id == msg.id
+                        && provider == PreviewProvider::YouTube
+                        && p.video_id == card.key.resource
+                }) {
+                    render_player(ui, theme, &card, link, actions);
                 } else {
                     render_video(ui, theme, &card, link, actions);
                 }
@@ -286,7 +295,8 @@ fn paint_play(ui: &Ui, rect: Rect, hot: bool) {
     ));
 }
 
-/// YouTube and video-portal card. A click opens the browser.
+/// YouTube and video-portal card. For YouTube the picture plays the video in place;
+/// everything else opens the browser.
 fn render_video(
     ui: &mut Ui,
     theme: &Theme,
@@ -341,19 +351,37 @@ fn render_video(
         format!("Watch on {name}")
     };
 
-    let open = hot_area(
-        ui,
-        rect,
-        ("preview-open", link.message_id, &card.key),
-        &format!("Watch {title} on {name}"),
-        Role::Link,
-    );
+    let id = |part| (part, link.message_id, &card.key);
+    let open_name = format!("Watch {title} on {name}");
+    let (open, play) = if youtube {
+        (
+            hot_area(ui, info, id("preview-open"), &open_name, Role::Link),
+            Some(hot_area(
+                ui,
+                visual,
+                id("preview-play"),
+                &format!("Play {title}"),
+                Role::Button,
+            )),
+        )
+    } else {
+        (
+            hot_area(ui, rect, id("preview-open"), &open_name, Role::Link),
+            None,
+        )
+    };
 
     if ui.is_rect_visible(rect) {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(12), c.bg_panel);
         paint_visual(ui, theme, visual, rounding, card, link);
-        paint_play(ui, visual, open.hovered());
+        let play_hot = play
+            .as_ref()
+            .unwrap_or(&open)
+            .clone()
+            .union(open.clone())
+            .hovered();
+        paint_play(ui, visual, play_hot);
 
         let text = info.shrink(12.0);
         let small = theme.typography.body_font(11.0);
@@ -407,7 +435,7 @@ fn render_video(
             );
         }
         let domain = if youtube {
-            "youtube.com".to_owned()
+            "youtube.com · Open in browser".to_owned()
         } else {
             link_host(&card.url)
         };
@@ -417,11 +445,99 @@ fn render_video(
             domain,
             Color32::PLACEHOLDER,
         );
-        paint_card(ui, theme, rect, open.hovered(), open.has_focus());
+        let focused = open.has_focus() || play.as_ref().is_some_and(Response::has_focus);
+        paint_card(
+            ui,
+            theme,
+            rect,
+            play_hot || focused,
+            open.has_focus() && !youtube,
+        );
+        for part in [Some(&open), play.as_ref()].into_iter().flatten() {
+            if youtube && part.has_focus() {
+                ui.painter().rect_stroke(
+                    part.rect.shrink(3.0),
+                    CornerRadius::same(9),
+                    Stroke::new(2.0, c.accent),
+                    StrokeKind::Inside,
+                );
+            }
+        }
     }
     if open.clicked() {
         actions.push(UiAction::OpenLinkUrl(card.url.clone()));
     }
+    if play.is_some_and(|p| p.clicked()) && is_youtube_id(&card.key.resource) {
+        // Replaces a video that is already playing: there is only ever one.
+        link.previews.player = Some(VideoPlayer {
+            message_id: link.message_id,
+            video_id: card.key.resource.clone(),
+            url: card.url.clone(),
+        });
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The place of the running video with its controls. The host puts the video window here.
+fn render_player(
+    ui: &mut Ui,
+    theme: &Theme,
+    card: &PreviewTarget,
+    link: &mut LinkContext<'_>,
+    actions: &mut Vec<UiAction>,
+) {
+    let c = &theme.colors;
+    let width = ui.available_width().min(640.0);
+    let video_h = (width * 9.0 / 16.0).max(PLAYER_MIN_H);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, video_h + PLAYER_BAR_H), Sense::hover());
+    let (video, bar) = rect.split_top_bottom_at_y(rect.top() + video_h);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(12), c.bg_panel);
+    ui.painter().rect_filled(video, 0, Color32::BLACK);
+    ui.painter().text(
+        video.center(),
+        Align2::CENTER_CENTER,
+        "Video player",
+        theme.typography.body_font(13.0),
+        c.text_faint,
+    );
+    link.previews.player_area = Some(PlayerArea {
+        rect: video,
+        clip: video.intersect(ui.clip_rect()),
+        layer: ui.layer_id(),
+    });
+
+    let title = link
+        .content(&card.key)
+        .map(|content| content.title.clone())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "YouTube video".to_owned());
+    let mut bar_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("player-bar", link.message_id))
+            .max_rect(bar.shrink2(vec2(10.0, 4.0)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    if button(&mut bar_ui, theme, "Stop video", ButtonVariant::Secondary).clicked() {
+        link.previews.player = None;
+        link.previews.player_area = None;
+    }
+    if button(&mut bar_ui, theme, "Open in browser", ButtonVariant::Ghost).clicked() {
+        link.previews.player = None;
+        link.previews.player_area = None;
+        actions.push(UiAction::OpenLinkUrl(card.url.clone()));
+    }
+    bar_ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(title)
+                    .font(theme.typography.semibold_font(13.0))
+                    .color(c.text),
+            )
+            .truncate(),
+        );
+    });
+    paint_card(ui, theme, rect, false, false);
 }
 
 /// X post card (`.x-post-preview`).

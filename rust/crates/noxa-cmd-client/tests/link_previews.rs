@@ -10,7 +10,7 @@ use noxa_netproto::{
     LinkPreviewRequest, LinkPreviewResult, MSG_LINK_PREVIEW_REQUEST, MSG_LINK_PREVIEW_RESULT,
     encode,
 };
-use noxa_ui::{PreviewEntry, PreviewKey, PreviewProvider, PreviewState, UiAction};
+use noxa_ui::{PreviewEntry, PreviewKey, PreviewProvider, PreviewState, UiAction, VideoPlayer};
 use serde_json::json;
 use support::{CHANNEL, Reply, TestClient};
 
@@ -199,6 +199,74 @@ async fn waiting_requests_end_with_their_message_and_their_tab() {
     ask(&mut client, &tab, 4, &pages[3]).await;
     assert_eq!(asked(), 3);
 
+    client.close().await;
+    server.stop().await;
+}
+
+/// Whether the video of message 1 still plays after `change`.
+fn still_playing(client: &mut TestClient, change: impl FnOnce(&mut TestClient)) -> bool {
+    let srv = client.bridge.ui_state_mut().active_server_mut().unwrap();
+    let tab_id = srv.tab_id.clone();
+    srv.link_previews.player = Some(VideoPlayer {
+        message_id: 1,
+        video_id: "aqz-KE-bpKQ".to_owned(),
+        url: "https://youtu.be/aqz-KE-bpKQ".to_owned(),
+    });
+    change(client);
+    client.bridge.drain_events();
+    let ui = client.bridge.ui_state();
+    let srv = ui.servers.iter().find(|s| s.tab_id == tab_id).unwrap();
+    srv.link_previews.player.is_some()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_video_ends_with_its_channel_its_message_and_the_setting() {
+    let mut client = TestClient::new("video-player");
+    let (server, tab) = client.connect(|_| {}).await;
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::SelectChannel(CHANNEL));
+    chat(&mut client, &tab, 1, "https://youtu.be/aqz-KE-bpKQ");
+
+    assert!(still_playing(&mut client, |_| {}));
+    let go_to = |client: &mut TestClient, id| {
+        let ui = client.bridge.ui_state_mut();
+        ui.active_server_mut().unwrap().active_channel_id = id;
+    };
+    assert!(!still_playing(&mut client, |c| go_to(c, CHANNEL + 1)));
+    go_to(&mut client, CHANNEL);
+    client.bridge.drain_events();
+    assert!(!still_playing(&mut client, |c| {
+        c.bridge.ui_state_mut().active_server_idx += 1;
+    }));
+    client.bridge.ui_state_mut().active_server_idx -= 1;
+    client.bridge.drain_events();
+    let edit = |c: &mut TestClient, text: &str| {
+        let srv = c.bridge.ui_state_mut().active_server_mut().unwrap();
+        let message = srv.messages.iter_mut().find(|m| m.id == 1).unwrap();
+        message.text = text.to_owned();
+    };
+    assert!(still_playing(&mut client, |c| edit(
+        c,
+        "look: https://youtu.be/aqz-KE-bpKQ"
+    )));
+    assert!(!still_playing(&mut client, |c| edit(
+        c,
+        "https://youtu.be/dQw4w9WgXcQ"
+    )));
+    edit(&mut client, "https://youtu.be/aqz-KE-bpKQ");
+    assert!(!still_playing(&mut client, |c| {
+        let srv = c.bridge.ui_state_mut().active_server_mut().unwrap();
+        srv.messages.retain(|m| m.id != 1);
+    }));
+
+    chat(&mut client, &tab, 1, "https://youtu.be/aqz-KE-bpKQ");
+    assert!(!still_playing(&mut client, |c| {
+        let mut settings = c.bridge.app().get_settings();
+        settings.link_previews = Some(false);
+        c.bridge
+            .dispatch_ui_action(UiAction::SaveSettings(Box::new(settings)));
+    }));
     client.close().await;
     server.stop().await;
 }

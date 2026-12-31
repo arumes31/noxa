@@ -764,3 +764,37 @@ Consequences:
   from the `libopus` artifact of a CI run.
 - Echo cancellation was measured on generated files only. A test with a real
   loudspeaker and microphone in a room is still open.
+
+## ADR-019: Inline YouTube player in WebView2
+
+Decided 2026-12-31. Narrows ADR-001: the interface stays native, one card may
+show web content.
+
+Context: the user asked for a YouTube player inside the chat. YouTube allows
+playback in other programs only through its own embed page, so a browser engine
+is needed. The old client showed a card and opened the browser.
+
+Decision:
+- `webview2-com` 0.39 (MIT) in `noxa-client-win32`. It is made for the
+  `windows` 0.62 that ADR-017 added. It links Microsoft's static WebView2
+  loader (BSD-3-Clause, notice in `noxa_client::notices`); the runtime itself
+  is part of Windows 11 and is not shipped.
+- Nothing is loaded from YouTube before the user presses play. There is one
+  video at a time.
+- The video is a frame with `https://www.youtube-nocookie.com/embed/<ID>`, a
+  checked 11-character ID, in a page the app serves from memory. Every other
+  navigation of the page is cancelled; frames may load Google hosts only. Links
+  the user clicks open in the browser, https only.
+- The browser gets a private profile in its own folder, deleted when the video
+  ends. No host objects, web messages, permissions, downloads, new windows,
+  dialogs, developer tools or sign-in with the Windows account.
+- YouTube refuses players without a referrer (error 153), and ignores a
+  `Referer` header set by the app. The page around the video therefore has the
+  address `https://desktop-app.invalid/`, which names no user and no server.
+- Other systems, and Windows without the runtime, open the browser and say so.
+
+Consequences:
+- YouTube sees the user's address once play is pressed, as in a browser.
+- The video is a window on top of the egui surface. `video_host` cuts out what
+  lies above it and hides it behind dialogs.
+- While the pointer is over the video, the mouse wheel belongs to the player.

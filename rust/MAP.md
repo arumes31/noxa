@@ -1183,7 +1183,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   shared. `presence.rs` compares rosters to tell joins, leaves and (forced)
   moves apart, `speech.rs` holds the spoken announcements and their queue, and
   `cues.rs` joins both with the notification settings. New behaviour goes into
-  an area module.
+  an area module. `src/video_host.rs` keeps the inline YouTube player, a WebView2
+  child window (`noxa-client-win32/src/youtube_player.rs`, ADR-019), on the place
+  that `link_preview` reserves for it in the chat.
 - `noxa-cmd-server` (Phase 6 Wave 6E-2, `cmd/server/`): final runnable server
   binary (`noxa-server`) composing `noxa-server` (Waves 6A–6E-1 via
   `CompositeExtensionDispatcher`: `RolesAdminExtension`, `ChatContentExtension`,
