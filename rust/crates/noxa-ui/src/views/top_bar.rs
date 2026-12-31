@@ -805,21 +805,28 @@ fn render_latency_pill(
             ConnectionQuality::Unknown => c.text_faint,
         }
     };
-    let text = match latency_ms {
+    let base_text = match latency_ms {
         Some(ms) => format!("{ms} ms"),
         None => "— ms".to_owned(),
     };
+    let visible_text = if stale && latency_ms.is_some() {
+        format!("{base_text} stale")
+    } else {
+        base_text.clone()
+    };
     let status_label = if stale { "stale" } else { quality.label() };
-    let g_measure =
-        ui.painter()
-            .layout_no_wrap(text.clone(), theme.typography.mono_font(12.0), c.text_dim);
+    let g_measure = ui.painter().layout_no_wrap(
+        visible_text.clone(),
+        theme.typography.mono_font(12.0),
+        c.text_dim,
+    );
     let w = (22.0 + g_measure.size().x + 8.0).max(64.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     resp.widget_info(|| {
         WidgetInfo::labeled(
             Role::Button,
             true,
-            format!("Latency {text} ({status_label})"),
+            format!("Latency {base_text} ({status_label})"),
         )
     });
     if ui.is_rect_visible(rect) {
@@ -849,7 +856,7 @@ fn render_latency_pill(
         };
         let g = ui
             .painter()
-            .layout_no_wrap(text, theme.typography.mono_font(12.0), fg);
+            .layout_no_wrap(visible_text, theme.typography.mono_font(12.0), fg);
         let text_x = rect.left() + 20.0;
         let text_y = rect.center().y - g.size().y * 0.5;
         let text_w = g.size().x;

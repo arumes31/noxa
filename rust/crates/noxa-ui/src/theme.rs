@@ -695,11 +695,11 @@ impl Theme {
                 expansion: 0.0,
             },
             active: WidgetVisuals {
-                bg_fill: c.accent.gamma_multiply(0.85),
+                bg_fill: c.accent_dim,
                 weak_bg_fill: c.accent_dim,
                 bg_stroke: Stroke::new(1.5, c.accent),
                 corner_radius: r_sm,
-                fg_stroke: Stroke::new(1.0, c.on_accent),
+                fg_stroke: Stroke::new(1.0, c.text),
                 expansion: 0.0,
             },
             open: WidgetVisuals {
