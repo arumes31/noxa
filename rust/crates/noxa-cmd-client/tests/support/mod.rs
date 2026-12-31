@@ -1,0 +1,365 @@
+//! A real server with scripted answers and a headless client for bridge tests.
+// Each test binary compiles its own copy and uses a part of it.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use noxa_auth::{Ban, User, verify_login_challenge};
+use noxa_authorization::{Capability, ChannelPolicy, Role, RolePolicy};
+use noxa_broadcast::{Broadcaster, Observers};
+use noxa_client::app::AppConfig;
+use noxa_client::identity::IdentityManager;
+use noxa_client::settings::default_settings;
+use noxa_client::tofu::KnownServers;
+use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
+use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
+use noxa_config::Config;
+use noxa_netproto::{Frame, MessageType};
+use noxa_server::{
+    AuthBackend, BackendError, Client, Deps, DispatchError, ExtensionDispatcher,
+    StaticRoleAuthority, TcpServer,
+};
+use noxa_state::{Channel, Manager as StateManager};
+use noxa_tlscert::ensure as ensure_tls_cert;
+use noxa_ui::UiAction;
+
+const PASSWORD: &str = "bridge-test-password";
+pub const CHANNEL: i64 = 10;
+
+pub fn temp_dir(prefix: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "noxa-{prefix}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create test dir");
+    dir
+}
+
+/// What the server does with a request.
+pub enum Reply {
+    Silence,
+    Answer(Frame),
+}
+
+/// Records every request that reaches the server and answers as scripted.
+/// Requests without a script are refused.
+#[derive(Default)]
+pub struct Script {
+    pub seen: Mutex<Vec<(MessageType, Vec<u8>)>>,
+    replies: Mutex<HashMap<MessageType, Reply>>,
+}
+
+impl Script {
+    pub fn on(&self, request: MessageType, reply: Reply) {
+        self.replies.lock().unwrap().insert(request, reply);
+    }
+
+    pub fn count(&self, request: MessageType) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().filter(|(mt, _)| *mt == request).count()
+    }
+}
+
+#[async_trait]
+impl ExtensionDispatcher for Script {
+    async fn dispatch(
+        &self,
+        server: &TcpServer,
+        client: &Arc<Client>,
+        msg_type: MessageType,
+        frame: &Frame,
+    ) -> Result<bool, DispatchError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((msg_type, frame.payload.clone()));
+        let answer = match self.replies.lock().unwrap().get(&msg_type) {
+            Some(Reply::Answer(frame)) => Some(frame.clone()),
+            Some(Reply::Silence) => return Ok(true),
+            None => None,
+        };
+        if let Some(frame) = answer {
+            server
+                .write_frame_with_ceiling(client, &frame, Duration::from_secs(5))
+                .await?;
+        } else {
+            server
+                .send_error_for(client, msg_type, 403, "refused by the test server")
+                .await?;
+        }
+        Ok(true)
+    }
+
+    fn capabilities(&self, _server: &TcpServer) -> Vec<&'static str> {
+        vec![
+            noxa_netproto::CAPABILITY_AUDIO_STATE,
+            noxa_netproto::CAPABILITY_DEVICES,
+            noxa_netproto::CAPABILITY_STREAM_VIDEO_QUALITY,
+        ]
+    }
+}
+
+struct OneUser {
+    user: User,
+    public_key: String,
+}
+
+#[async_trait]
+impl AuthBackend for OneUser {
+    async fn authenticate_identifier(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<Option<User>, BackendError> {
+        let known = identifier == self.user.nickname || identifier == self.user.unique_id;
+        Ok((known && password == PASSWORD).then(|| self.user.clone()))
+    }
+
+    async fn authenticate_identity_challenge(
+        &self,
+        unique_id: &str,
+        server_binding: &str,
+        challenge: &[u8],
+        signature: &[u8],
+    ) -> Result<(String, bool), BackendError> {
+        self.lookup_user(unique_id).await?;
+        let ok =
+            verify_login_challenge(&self.public_key, server_binding, challenge, signature).is_ok();
+        Ok((self.public_key.clone(), ok))
+    }
+
+    async fn lookup_user(&self, unique_id: &str) -> Result<User, BackendError> {
+        if unique_id == self.user.unique_id {
+            Ok(self.user.clone())
+        } else {
+            Err(BackendError::UserNotFound)
+        }
+    }
+
+    async fn lookup_user_by_public_key(&self, public_key: &str) -> Result<User, BackendError> {
+        if public_key == self.public_key {
+            Ok(self.user.clone())
+        } else {
+            Err(BackendError::UserNotFound)
+        }
+    }
+
+    async fn lookup_active_ban(
+        &self,
+        _unique_id: &str,
+        _ip: &str,
+    ) -> Result<Option<Ban>, BackendError> {
+        Ok(None)
+    }
+
+    async fn bind_public_key(
+        &self,
+        _user_id: i64,
+        _public_key: &str,
+        _proven: bool,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn set_e2e_public_key(
+        &self,
+        _user_id: i64,
+        _public_key: &str,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn get_e2e_public_key(&self, _unique_id: &str) -> Result<String, BackendError> {
+        Ok(String::new())
+    }
+}
+
+pub struct TestServer {
+    pub script: Arc<Script>,
+    server: Arc<TcpServer>,
+    dir: PathBuf,
+}
+
+impl TestServer {
+    pub async fn stop(&self) {
+        let _ = self.server.shutdown(Duration::from_secs(5)).await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A headless client whose identity owns every server it starts.
+pub struct TestClient {
+    pub bridge: ClientUiBridge,
+    pub host: Arc<HeadlessWindowHost>,
+    pub dir: PathBuf,
+    user: User,
+    public_key: String,
+    known: Arc<KnownServers>,
+}
+
+impl TestClient {
+    pub fn new(prefix: &str) -> Self {
+        let dir = temp_dir(prefix);
+        let identities = IdentityManager::new(&dir, "default", "off", None);
+        let (identity, _) = identities.active_identity().expect("client identity");
+        let user = User {
+            id: 42,
+            unique_id: identity.unique_id().expect("client uid"),
+            nickname: "Owner".to_owned(),
+            display_name: "Owner".to_owned(),
+            is_bot: false,
+        };
+        let known = Arc::new(KnownServers::load_at(dir.join("known_servers.json")));
+        let host = Arc::new(HeadlessWindowHost::default());
+        let mut settings = default_settings();
+        settings.disable_quic = true;
+        settings.reconnect_on_loss = false;
+        let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+        cfg.app_config = AppConfig {
+            settings,
+            settings_path: Some(dir.join("settings.json")),
+            config_dir: Some(dir.clone()),
+            known_servers: Some(Arc::clone(&known)),
+            identity_manager: Some(identities),
+            ..AppConfig::default()
+        };
+        Self {
+            bridge: ClientUiBridge::new(cfg),
+            host,
+            public_key: identity.public_key.clone(),
+            dir,
+            user,
+            known,
+        }
+    }
+
+    /// Starts a server, connects a new tab to it and returns the tab's ID.
+    pub async fn connect(&mut self, change: impl FnOnce(&mut Deps)) -> (TestServer, String) {
+        let dir = temp_dir("bridge-server");
+        let (cert, fingerprint) = ensure_tls_cert(
+            &dir,
+            Some(&dir.join("server.crt")),
+            Some(&dir.join("server.key")),
+            &["127.0.0.1", "localhost"],
+        )
+        .expect("test certificate");
+        let state = Arc::new(StateManager::new());
+        state.add_channel(Channel {
+            channel_id: CHANNEL,
+            name: "Lobby".to_owned(),
+            ..Default::default()
+        });
+        let script = Arc::new(Script::default());
+        let mut deps = Deps {
+            auth: Some(Arc::new(OneUser {
+                user: self.user.clone(),
+                public_key: self.public_key.clone(),
+            })),
+            broadcast: Some(Broadcaster::new(
+                Some(Arc::clone(&state)),
+                Observers::default(),
+            )),
+            state: Some(state),
+            authority: Some(Arc::new(StaticRoleAuthority::new(RolePolicy {
+                revision: 1,
+                owner_id: self.user.id,
+                everyone_id: 1,
+                roles: vec![Role {
+                    id: 1,
+                    name: "@everyone".to_owned(),
+                    permissions: vec![Capability::CONNECT, Capability::VIEW_CHANNEL],
+                    ..Default::default()
+                }],
+                channels: vec![ChannelPolicy {
+                    channel_id: CHANNEL,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))),
+            extension_dispatcher: Some(Arc::clone(&script) as Arc<dyn ExtensionDispatcher>),
+            ..Deps::default()
+        };
+        change(&mut deps);
+        let mut cfg = Config::default();
+        cfg.tcp_addr = "127.0.0.1:0".to_owned();
+        cfg.tls_enabled = true;
+        cfg.quic_enabled = false;
+        cfg.dev_mode = true;
+        let server = TcpServer::new(cfg, deps);
+        server.use_tls_material(cert, fingerprint.clone());
+        let run = Arc::clone(&server);
+        tokio::spawn(async move { run.start().await });
+        server.wait_started().await;
+        let addr = server.local_addr().expect("server address").to_string();
+        self.known.trust(&addr, &fingerprint).expect("trust server");
+
+        self.bridge.dispatch_ui_action(UiAction::ConnectSubmit {
+            addr: addr.clone(),
+            nickname: self.user.nickname.clone(),
+            display_name: self.user.display_name.clone(),
+            password: PASSWORD.to_owned(),
+            server_password: String::new(),
+            remember_password: false,
+            guest_mode: false,
+        });
+        let want = addr.clone();
+        self.until("the connection", 20, move |bridge| {
+            bridge.ui_state().active_server().is_some_and(|s| {
+                s.connected && s.addr == want && s.channels.iter().any(|c| c.id == CHANNEL)
+            })
+        })
+        .await;
+        let tab = self.bridge.ui_state().active_server().unwrap();
+        let tab_id = tab.tab_id.clone();
+        let server = TestServer {
+            script,
+            server,
+            dir,
+        };
+        (server, tab_id)
+    }
+
+    /// Handles events until `done`; fails with the visible messages when it takes too long.
+    pub async fn until(
+        &mut self,
+        what: &str,
+        secs: u64,
+        mut done: impl FnMut(&ClientUiBridge) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        loop {
+            self.bridge.drain_events();
+            if done(&self.bridge) {
+                return;
+            }
+            let ui = self.bridge.ui_state();
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}; login error {:?}, admin status {:?}, toasts {:?}",
+                ui.login.error,
+                ui.admin_panel.status_message,
+                ui.toasts
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub fn tab_connected(&self, tab_id: &str) -> bool {
+        self.bridge
+            .app()
+            .tab_cm_by_id(tab_id)
+            .is_some_and(|cm| cm.connected())
+    }
+
+    pub async fn close(mut self) {
+        self.bridge.shutdown().await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}

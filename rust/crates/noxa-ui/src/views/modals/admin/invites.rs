@@ -6,6 +6,15 @@ use crate::model::{UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button, button_enabled};
 
+/// The server knows exactly these two kinds of invite (`ChannelInviteRequest::valid`).
+fn access_label(kind: &str) -> &'static str {
+    if kind == "guest" {
+        "Members and guests"
+    } else {
+        "Registered members"
+    }
+}
+
 pub(super) fn render(
     ui: &mut Ui,
     theme: &Theme,
@@ -17,10 +26,10 @@ pub(super) fn render(
     let c = &theme.colors;
 
     // 3 Summary Cards (`midnight.css .access-summary`) + Access kind selector + Copy Link
-    let access_kind = if state.admin_panel.invite_access_kind.is_empty() {
-        "invite-only".to_owned()
+    let access_kind = if state.admin_panel.invite_access_kind == "guest" {
+        "guest"
     } else {
-        state.admin_panel.invite_access_kind.clone()
+        "member"
     };
     let target_ch_id = if state.admin_panel.invite_channel_id > 0 {
         state.admin_panel.invite_channel_id
@@ -34,11 +43,15 @@ pub(super) fn render(
         .unwrap_or_else(|| active_ch_name.clone());
     let has_link = !state.admin_panel.invite_url.trim().is_empty();
     let is_active = state.admin_panel.invite_active || has_link;
+    let link_access = match state.admin_panel.invite_link_access.as_str() {
+        "" => "—",
+        kind => access_label(kind),
+    };
     let card_w = ((ui.available_width() - 24.0) / 3.0).max(120.0);
     ui.horizontal(|ui| {
         for (title, val, tone_col) in [
             ("Channel", format!("# {target_ch_name}"), c.text),
-            ("Access Mode", sanitize_display_text(&access_kind), c.online),
+            ("Link Works For", link_access.to_owned(), c.online),
             (
                 "Invite Link",
                 if is_active { "Active" } else { "None" }.to_owned(),
@@ -72,16 +85,19 @@ pub(super) fn render(
 
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Access policy:")
+            egui::RichText::new("Who may use the invite:")
                 .size(theme.typography.sm)
                 .color(c.text_dim),
         );
         egui::ComboBox::from_id_salt("invite-access-kind")
-            .selected_text(sanitize_display_text(&access_kind))
+            .selected_text(access_label(access_kind))
             .width(160.0)
             .show_ui(ui, |ui| {
-                for opt in ["open", "invite-only", "password"] {
-                    if ui.selectable_label(access_kind == opt, opt).clicked() {
+                for opt in ["member", "guest"] {
+                    if ui
+                        .selectable_label(access_kind == opt, access_label(opt))
+                        .clicked()
+                    {
                         state.admin_panel.invite_access_kind = opt.to_owned();
                     }
                 }
@@ -120,10 +136,10 @@ pub(super) fn render(
     ui.horizontal(|ui| {
         if button(ui, theme, "Regenerate Invite", ButtonVariant::Primary).clicked() {
             state.admin_panel.invite_channel_id = target_ch_id;
-            state.admin_panel.invite_access_kind = access_kind.clone();
+            state.admin_panel.invite_access_kind = access_kind.to_owned();
             actions.push(UiAction::RegenerateChannelInvite {
                 channel_id: target_ch_id,
-                access_kind: access_kind.clone(),
+                access_kind: access_kind.to_owned(),
             });
         }
         if button_enabled(ui, theme, "Revoke Invite", ButtonVariant::Danger, is_active).clicked() {

@@ -2968,8 +2968,39 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         UiAction::RegenerateChannelInvite {
             channel_id: 1,
             access_kind
-        } if access_kind == "invite-only"
+        } if access_kind == "member"
     )));
+
+    // The server knows only member and guest invites; the card shows the live link,
+    // not what is picked for the next one.
+    let combo = find_ak_node_rect(&out, "Registered members").expect("invite access drop-down");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        combo.center(),
+        (1400.0, 900.0),
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let guests = find_ak_node_rect(&out, "Members and guests").expect("guest option");
+    for wrong in ["open", "invite-only", "password"] {
+        assert!(find_ak_node_rect(&out, wrong).is_none(), "{wrong} offered");
+    }
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        guests.center(),
+        (1400.0, 900.0),
+    );
+    assert_eq!(state.admin_panel.invite_access_kind, "guest");
+    assert!(state.admin_panel.invite_link_access.is_empty());
 
     // 6. Small viewport (800x480) + max font size (20px): Settings Cancel stays visible & clickable
     state.settings_draft.settings.ui_font_size = 20;
