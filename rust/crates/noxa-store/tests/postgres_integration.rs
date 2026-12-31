@@ -3536,3 +3536,428 @@ async fn rules_acceptance_sql_and_service_lifecycle() {
     store.close();
     drop_scratch_db(&admin, &dbname).await;
 }
+
+// --- Many Olm admissions at once ---
+
+/// People in a ring who write to the next one. Every session exists already.
+struct Ring {
+    store: Arc<Store>,
+    admin: Store,
+    dbname: String,
+    people: Vec<OlmSource>,
+}
+
+impl Ring {
+    async fn new(n: usize) -> Option<Self> {
+        let base = test_base_dsn()?;
+        let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_olm_ring").await;
+        let store = Store::new(&dsn, 40, 40, Duration::from_secs(60))
+            .await
+            .unwrap();
+        store.ensure_fresh_install().await.unwrap();
+        store.migrate().await.unwrap();
+        let mut ring = Self {
+            store: Arc::new(store),
+            admin,
+            dbname,
+            people: Vec::new(),
+        };
+        for i in 0..n {
+            let source = ring.person(i as u8).await;
+            ring.people.push(source);
+        }
+        for i in 0..n {
+            for to in [(i + 1) % n, (i + n - 1) % n] {
+                let id = if to == (i + 1) % n { "1" } else { "2" };
+                let claim = ring.claim(i, to).await;
+                let (m, part) = ring.message(i, to, id, id, &claim).await;
+                let source = &ring.people[i];
+                ring.store.begin_olm_attempt(source, &m).await.unwrap();
+                ring.store.put_olm_part(source, id, 0, &part).await.unwrap();
+                let r = ring.store.finalize_olm_attempt(source, id).await.unwrap();
+                assert_eq!(r.state, "accepted", "{}", r.reason);
+                let fence = ring.store.retire_olm_receipt(source, id, &r.digest);
+                assert_eq!(fence.await.unwrap().to_string(), id);
+            }
+        }
+        Some(ring)
+    }
+
+    async fn person(&self, i: u8) -> OlmSource {
+        let uid = format!("ring-{i:02}");
+        let user_id = self
+            .store
+            .register_user_with_default_role(&uid, &format!("ring_{i}"), "pw", "")
+            .await
+            .unwrap();
+        let (_, private, pem) = gen_test_ed25519(100 + i);
+        let device = NewDevice {
+            principal: uid.clone(),
+            user_id,
+            kind: DEVICE_KIND_DESKTOP.to_owned(),
+            name: "Ring".to_owned(),
+            ed25519_public: pem.clone(),
+            x25519_public: gen_test_x25519_b64(),
+            ..NewDevice::default()
+        };
+        let device = self.store.add_device(device, 5).await.unwrap().device_id;
+        let server = format!("tls-sha256:{}", "b".repeat(64));
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let key = |n| OlmKey {
+            id: olm_key_id(n),
+            key: gen_test_olm_curve_nopad(),
+        };
+        let bundle = OlmBundle {
+            version: OLM_VERSION.to_owned(),
+            protocol: OLM_PROTOCOL.to_owned(),
+            server: server.clone(),
+            principal: uid.clone(),
+            device_id: device.clone(),
+            account_epoch: 1,
+            generation: 1,
+            issued_at: now - 10,
+            expires_at: now + 3600,
+            identity: gen_test_olm_curve_nopad(),
+            signing: gen_test_olm_signing_nopad(100 + i),
+            one_time_keys: vec![key(1), key(2)],
+            signature: Vec::new(),
+        }
+        .sign(&private)
+        .unwrap();
+        self.store
+            .publish_olm_bundle(&uid, &device, &server, &bundle)
+            .await
+            .unwrap();
+        OlmSource {
+            server,
+            principal: uid,
+            device,
+            signing: pem,
+            account_epoch: 1,
+            allow_groups: true,
+        }
+    }
+
+    fn copy(&self, m: &Manifest, from: usize, to: usize, claim: &str) -> AdmissionCopy {
+        let target = m.targets.iter().find(|t| !t.local).unwrap();
+        let b = expected_binding(m, target);
+        let session = format!("session-{from:02}-{to:02}");
+        let envelope = serde_json::json!({
+            "version": RATCHET_VERSION,
+            "session_id": session,
+            "binding": {
+                "server": b.server,
+                "conversation": b.conversation,
+                "sender": b.sender,
+                "sender_device": b.sender_device,
+                "recipient": b.recipient,
+                "recipient_device": b.recipient_device,
+                "message_id": b.message_id,
+                "purpose": b.purpose,
+            },
+            "message": {"type": "prekey", "body": "ciphertext"}
+        });
+        AdmissionCopy {
+            principal: target.principal.clone(),
+            device: target.device.clone(),
+            account_epoch: 1,
+            session_id: session,
+            claim_id: claim.to_owned(),
+            envelope: Some(serde_json::to_vec(&envelope).unwrap()),
+        }
+    }
+
+    async fn message(
+        &self,
+        from: usize,
+        to: usize,
+        id: &str,
+        logical: &str,
+        claim: &str,
+    ) -> (Manifest, Vec<u8>) {
+        let (source, peer) = (&self.people[from], &self.people[to]);
+        let snap = self
+            .store
+            .olm_control_snapshot(source, &peer.principal, &peer.device)
+            .await
+            .unwrap();
+        let mut m = Manifest {
+            version: ADMISSION_VERSION.to_owned(),
+            server: source.server.clone(),
+            sender: source.principal.clone(),
+            device: source.device.clone(),
+            account_epoch: 1,
+            attempt_id: id.to_owned(),
+            logical_id: logical.to_owned(),
+            purpose: "chat".to_owned(),
+            reference: String::new(),
+            scope: "direct".to_owned(),
+            peer: peer.principal.clone(),
+            conversation: String::new(),
+            revision: 0,
+            epoch: 0,
+            deadline: OffsetDateTime::now_utc().unix_timestamp() + 300,
+            rosters: snap.rosters,
+            targets: snap.targets,
+            parts: Vec::new(),
+        };
+        let copy = self.copy(&m, from, to, claim);
+        let mut parts = freeze(&mut m, &[copy]).unwrap();
+        (m, parts.remove(0))
+    }
+
+    async fn claim(&self, from: usize, to: usize) -> String {
+        let (source, peer) = (&self.people[from], &self.people[to]);
+        let claim = format!("claim-{from}-{to}");
+        let until = OffsetDateTime::now_utc().unix_timestamp() + 600;
+        self.store
+            .claim_olm_key(
+                &source.principal,
+                &source.device,
+                &peer.principal,
+                &peer.device,
+                &claim,
+                until,
+                &source.server,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        claim
+    }
+
+    async fn number(&self, query: &str) -> i64 {
+        let client = self.store.pool().get().await.unwrap();
+        client.query_one(query, &[]).await.unwrap().get(0)
+    }
+
+    async fn no_deadlock(self) {
+        // The statistics of a connection arrive when it is idle.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let query = "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()";
+        assert_eq!(self.number(query).await, 0, "deadlocks");
+        self.store.close();
+        drop_scratch_db(&self.admin, &self.dbname).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_sends_fill_the_server_wide_byte_limit_exactly() {
+    let Some(ring) = Ring::new(9).await else {
+        return;
+    };
+    // Every copy is as big as this one: `sent` when it is checked, and `stored`
+    // when it counts.
+    let (m, part) = ring.message(8, 0, "3", "probe", "").await;
+    let sent = ring.copy(&m, 8, 0, "").envelope.unwrap().len() as i64;
+    let (before, _) = ring.store.olm_pending_usage().await.unwrap();
+    let probe = &ring.people[8];
+    ring.store.begin_olm_attempt(probe, &m).await.unwrap();
+    ring.store.put_olm_part(probe, "3", 0, &part).await.unwrap();
+    ring.store.finalize_olm_attempt(probe, "3").await.unwrap();
+    let stored = ring.store.olm_pending_usage().await.unwrap().0 - before;
+    let ring = Arc::new(ring);
+    for (round, fits) in [(0u64, 10usize), (1, 1), (2, 23), (3, 0)] {
+        let mut ready = Vec::new();
+        for n in 0..24usize {
+            let (from, nth) = (n % 8, (n / 8) as u64);
+            let id = (3 + round * 3 + nth).to_string();
+            let logical = format!("r{round}-{n:02}");
+            let (m, part) = ring.message(from, from + 1, &id, &logical, "").await;
+            let source = &ring.people[from];
+            ring.store.begin_olm_attempt(source, &m).await.unwrap();
+            ring.store
+                .put_olm_part(source, &id, 0, &part)
+                .await
+                .unwrap();
+            ready.push((from, id));
+        }
+        let (used, _) = ring.store.olm_pending_usage().await.unwrap();
+        let mut budgets = ring.store.olm_pending_budgets();
+        // The smallest limit that lets `fits` in; chat gets 15/16 of it.
+        let wanted = used + stored * fits as i64 - stored + sent;
+        budgets.global_bytes = (wanted..)
+            .find(|&l| noxa_store::pending_limit(l, false) >= wanted)
+            .unwrap();
+        ring.store.set_olm_pending_budgets(budgets);
+        let mut sends = Vec::new();
+        for (from, id) in ready {
+            let ring = Arc::clone(&ring);
+            sends.push(tokio::spawn(async move {
+                ring.store
+                    .finalize_olm_attempt(&ring.people[from], &id)
+                    .await
+            }));
+        }
+        let mut accepted = 0;
+        for send in sends {
+            match send.await.unwrap() {
+                Ok(r) => {
+                    assert_eq!(r.state, "accepted", "{}", r.reason);
+                    accepted += 1;
+                }
+                Err(e) => assert!(e.is_olm_limit(), "{e}"),
+            }
+        }
+        assert_eq!(accepted, fits, "round {round}");
+        // Who was refused is still open, and fits after the limit was raised.
+        budgets.global_bytes = i64::MAX / 32;
+        ring.store.set_olm_pending_budgets(budgets);
+        for n in 0..24usize {
+            let id = (3 + round * 3 + (n / 8) as u64).to_string();
+            let r = ring
+                .store
+                .finalize_olm_attempt(&ring.people[n % 8], &id)
+                .await
+                .unwrap();
+            assert_eq!(r.state, "accepted", "{}", r.reason);
+        }
+    }
+    let Ok(ring) = Arc::try_unwrap(ring) else {
+        panic!("somebody still sends")
+    };
+    ring.no_deadlock().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_begins_fill_the_server_wide_attempt_limit_exactly() {
+    let Some(ring) = Ring::new(8).await else {
+        return;
+    };
+    let ring = Arc::new(ring);
+    let fill = "INSERT INTO olm_attempts(server, sender, device_id, account_epoch, attempt_id, \
+                logical_id, manifest, digest, deadline, state, receipt) \
+                SELECT 's', 'p', 'other-' || n, 1, '1', 'l', ''::bytea, 'd', \
+                       EXTRACT(EPOCH FROM now())::bigint + 600, 'staging', ''::bytea \
+                FROM generate_series(1, 1024 - 13) n";
+    let client = ring.store.pool().get().await.unwrap();
+    client.batch_execute(fill).await.unwrap();
+    drop(client);
+    let mut begins = Vec::new();
+    for n in 0..32usize {
+        let ring = Arc::clone(&ring);
+        begins.push(tokio::spawn(async move {
+            let id = (3 + n / 8).to_string();
+            let (from, logical) = (n % 8, format!("begin-{n:02}"));
+            let (m, _) = ring.message(from, (from + 1) % 8, &id, &logical, "").await;
+            ring.store.begin_olm_attempt(&ring.people[from], &m).await
+        }));
+    }
+    let mut begun = 0;
+    for begin in begins {
+        match begin.await.unwrap() {
+            Ok(r) => {
+                assert_eq!(r.state, "staging");
+                begun += 1;
+            }
+            Err(e) => assert!(e.is_olm_limit(), "{e}"),
+        }
+    }
+    assert_eq!(begun, 13);
+    let open = "SELECT count(*) FROM olm_attempts WHERE state = 'staging'";
+    assert_eq!(ring.number(open).await, 1024);
+    let Ok(ring) = Arc::try_unwrap(ring) else {
+        panic!("somebody still sends")
+    };
+    ring.no_deadlock().await;
+}
+
+/// Everything that takes these locks at once, on the same rows, in both
+/// directions; some attempts run out or stop halfway, like after a crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn olm_admissions_of_everybody_at_once_never_deadlock() {
+    const TURNS: usize = 30;
+    let Some(ring) = Ring::new(6).await else {
+        return;
+    };
+    let ring = Arc::new(ring);
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut sweeps = Vec::new();
+    for sweep in 0..3 {
+        let (ring, busy) = (Arc::clone(&ring), Arc::clone(&busy));
+        sweeps.push(tokio::spawn(async move {
+            while busy.load(std::sync::atomic::Ordering::Relaxed) {
+                if sweep == 0 {
+                    // Every fifth attempt runs out while somebody works on it.
+                    let client = ring.store.pool().get().await.unwrap();
+                    let late = "UPDATE olm_attempts SET deadline = 1 WHERE ctid = ANY(ARRAY(\
+                                SELECT ctid FROM olm_attempts WHERE state = 'staging' \
+                                AND attempt_id::int % 5 = 0 AND deadline > 1 \
+                                FOR UPDATE SKIP LOCKED))";
+                    client.execute(late, &[]).await.unwrap();
+                } else {
+                    ring.store.expire_olm_attempts().await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        }));
+    }
+    let mut people = Vec::new();
+    for from in 0..6usize {
+        let ring = Arc::clone(&ring);
+        people.push(tokio::spawn(async move {
+            let (store, source) = (&ring.store, &ring.people[from]);
+            let mut accepted = 0;
+            for turn in 0..TURNS {
+                let id = (3 + turn).to_string();
+                let to = (from + if turn % 2 == 0 { 1 } else { 5 }) % 6;
+                let logical = format!("mix-{from}-{turn}");
+                let (m, part) = ring.message(from, to, &id, &logical, "").await;
+                store.begin_olm_attempt(source, &m).await.unwrap();
+                let begin_again = store.begin_olm_attempt(source, &m);
+                let status = store.olm_attempt_status(source, &id);
+                let put = store.put_olm_part(source, &id, 0, &part);
+                let (again, status, put) = tokio::join!(begin_again, status, put);
+                again.unwrap();
+                status.unwrap();
+                if let Err(e) = put {
+                    assert!(e.is_olm_conflict(), "put: {e}");
+                }
+                if turn % 7 == 6 {
+                    // Interrupted in the middle, and then asked again.
+                    let cut = store.finalize_olm_attempt(source, &id);
+                    let _ = tokio::time::timeout(Duration::from_millis(turn as u64 / 3), cut).await;
+                }
+                let r = if turn % 4 == 3 {
+                    let (abort, last) = tokio::join!(
+                        store.abort_olm_attempt(source, &m),
+                        store.finalize_olm_attempt(source, &id)
+                    );
+                    match last {
+                        Ok(last) => assert_eq!(last.state, abort.as_ref().unwrap().state),
+                        Err(e) => assert!(e.is_olm_incomplete(), "finalize: {e}"),
+                    }
+                    abort.unwrap()
+                } else {
+                    match store.finalize_olm_attempt(source, &id).await {
+                        Ok(r) => r,
+                        Err(e) => panic!("finalize {from} {turn}: {e}"),
+                    }
+                };
+                assert_ne!(r.state, "staging");
+                accepted += i64::from(r.state == "accepted");
+                assert_eq!(store.finalize_olm_attempt(source, &id).await.unwrap(), r);
+                let fence = store.retire_olm_receipt(source, &id, &r.digest).await;
+                assert_eq!(fence.unwrap(), 3 + turn as i64);
+            }
+            accepted
+        }));
+    }
+    let mut accepted = 0;
+    for person in people {
+        accepted += person.await.unwrap();
+    }
+    busy.store(false, std::sync::atomic::Ordering::Relaxed);
+    for sweep in sweeps {
+        sweep.await.unwrap();
+    }
+    assert!(accepted > 60, "{accepted} accepted");
+    let messages = "SELECT count(*) FROM olm_messages WHERE logical_id LIKE 'mix-%'";
+    assert_eq!(ring.number(messages).await, accepted);
+    let left = "SELECT count(*) FROM olm_parts";
+    assert_eq!(ring.number(left).await, 0);
+    let Ok(ring) = Arc::try_unwrap(ring) else {
+        panic!("somebody still sends")
+    };
+    ring.no_deadlock().await;
+}

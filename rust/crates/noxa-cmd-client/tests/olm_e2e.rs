@@ -11,7 +11,7 @@ use noxa_client::e2ee::{
     MEDIA_KEY_CONTROL_KIND, MediaControlScope, MediaKeyEvent, MediaKeyFailureLimiter,
     MediaKeyRequest, media_key_event_from_control, send_media_key_with,
 };
-use noxa_client::ratchet::new_client_msg_id;
+use noxa_client::ratchet::{RatchetSessionManager, new_client_msg_id};
 use real_server::{Client, LONG, Server, World, login, secure, until};
 
 /// Sends and waits until everyone listed shows the text exactly once.
@@ -24,6 +24,34 @@ async fn exchange(server: &Server, clients: &mut [Client], from: usize, peer: &s
     .await;
 }
 
+fn key_request(principal: &str, device: &str) -> MediaKeyRequest {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    MediaKeyRequest {
+        logical_id: new_client_msg_id(),
+        principal: principal.to_owned(),
+        device: device.to_owned(),
+        kind: MEDIA_KEY_CONTROL_KIND.to_owned(),
+        scope: MediaControlScope {
+            scope_type: "channel-media".to_owned(),
+            id: "1".to_owned(),
+        },
+        epoch: 7,
+        expires_at: now.as_secs() as i64 + 120,
+        data: br#"{"key":"test"}"#.to_vec(),
+    }
+}
+
+fn send_key(ratchet: &RatchetSessionManager, request: &MediaKeyRequest) {
+    let (result, sent) = send_media_key_with(
+        request,
+        &MediaKeyFailureLimiter::new(),
+        Instant::now(),
+        |_| Ok(()),
+        |intent| ratchet.send_ratchet_control(intent),
+    );
+    sent.unwrap_or_else(|err| panic!("media key: {err} {result:?}"));
+}
+
 /// Media keys travel over the same requests.
 async fn media_key(from: &Client, to: &Client, principal: &str) {
     let heard: Arc<Mutex<Vec<MediaKeyEvent>>> = Arc::default();
@@ -34,33 +62,12 @@ async fn media_key(from: &Client, to: &Client, principal: &str) {
             let event = media_key_event_from_control(&control);
             store.lock().unwrap().extend(event);
         }));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let request = MediaKeyRequest {
-        logical_id: new_client_msg_id(),
-        principal: principal.to_owned(),
-        device: to.cm().session_snapshot().device_id,
-        kind: MEDIA_KEY_CONTROL_KIND.to_owned(),
-        scope: MediaControlScope {
-            scope_type: "channel-media".to_owned(),
-            id: "1".to_owned(),
-        },
-        epoch: 7,
-        expires_at: now.as_secs() as i64 + 120,
-        data: br#"{"key":"test"}"#.to_vec(),
-    };
+    let device = to.cm().session_snapshot().device_id;
+    let request = key_request(principal, &device);
     let ratchet = from.ratchet().await;
-    let (result, sent) = tokio::task::spawn_blocking(move || {
-        send_media_key_with(
-            &request,
-            &MediaKeyFailureLimiter::new(),
-            Instant::now(),
-            |_| Ok(()),
-            |intent| ratchet.send_ratchet_control(intent),
-        )
-    })
-    .await
-    .unwrap();
-    sent.unwrap_or_else(|err| panic!("media key: {err} {result:?}"));
+    tokio::task::spawn_blocking(move || send_key(&ratchet, &request))
+        .await
+        .unwrap();
     let end = Instant::now() + LONG;
     while heard.lock().unwrap().is_empty() {
         assert!(Instant::now() < end, "the media key did not arrive");
@@ -217,4 +224,66 @@ async fn private_messages_reach_the_other_side_through_the_real_server() {
     .await;
     assert!(!clients[0].texts().contains(&"to a changed key"));
     assert!(!clients[2].texts().contains(&"to a changed key"));
+}
+
+/// Eight people join a voice channel: everybody sends everybody a key at once.
+/// Private messages of the same time wait for none of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_messages_get_through_while_eight_people_join_voice() {
+    const PEOPLE: [&str; 8] = ["Ada", "Ben", "Cleo", "Dan", "Eve", "Finn", "Gina", "Hugo"];
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let mut clients = Vec::new();
+    for (i, name) in PEOPLE.into_iter().enumerate() {
+        if i > 1 {
+            world.add_person(name);
+        }
+        clients.push(world.client(name, name));
+        login(&world.server, &mut clients, i).await;
+        secure(&world.server, &mut clients, i).await;
+    }
+    let people: Vec<(String, String)> = clients
+        .iter()
+        .map(|c| c.cm().session_snapshot())
+        .map(|s| (s.unique_id, s.device_id))
+        .collect();
+    clients[0].open(&world.ben.0);
+    clients[1].open(&world.ada.0);
+    exchange(&world.server, &mut clients[..2], 0, &world.ben.0, "before").await;
+
+    let mut joins = Vec::new();
+    for (i, client) in clients.iter().enumerate() {
+        let ratchet = client.ratchet().await;
+        let mut others = people.clone();
+        others.remove(i);
+        joins.push(tokio::task::spawn_blocking(move || {
+            // As often as a channel needs new keys while everybody arrives.
+            for _ in 0..3 {
+                for (principal, device) in &others {
+                    send_key(&ratchet, &key_request(principal, device));
+                }
+            }
+        }));
+    }
+    let mut worst = Duration::ZERO;
+    let mut during = 0;
+    while !joins.iter().all(tokio::task::JoinHandle::is_finished) {
+        let (from, to) = [(0, &world.ben.0), (1, &world.ada.0)][during % 2];
+        let start = Instant::now();
+        let text = format!("during {during}");
+        exchange(&world.server, &mut clients[..2], from, to, &text).await;
+        worst = worst.max(start.elapsed());
+        during += 1;
+    }
+    for join in joins {
+        join.await.unwrap();
+    }
+    println!("{during} messages meanwhile, the slowest took {worst:?}");
+    assert!(during > 0);
+    for client in &clients[..2] {
+        let toasts = &client.bridge.ui_state().toasts;
+        let refused = toasts.iter().find(|t| t.body.contains("unavailable"));
+        assert!(refused.is_none(), "{refused:?}");
+    }
 }

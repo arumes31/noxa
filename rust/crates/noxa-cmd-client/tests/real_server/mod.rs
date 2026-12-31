@@ -457,6 +457,13 @@ impl World {
         })
     }
 
+    /// Creates an account; its name comes after Ada and Ben.
+    #[allow(dead_code)] // Not every test that includes this file needs it.
+    pub fn add_person(&self, name: &str) {
+        let args = ["-nickname", name, "-password-stdin"];
+        self.server.tool("noxa-adduser", &args);
+    }
+
     pub fn client(&self, folder: &'static str, nickname: &'static str) -> Client {
         Client::new(&self.dir, folder, nickname)
     }

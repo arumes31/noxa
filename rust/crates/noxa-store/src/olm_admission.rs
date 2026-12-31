@@ -132,16 +132,32 @@ pub(crate) async fn source_authority(
     Ok(())
 }
 
-pub(crate) async fn admission_budget(tx: &Transaction<'_>) -> Result<(), Error> {
+/// Every Olm transaction locks in this order: conversation, rosters by name,
+/// devices, the attempt, one-time keys, and the budget last. A wait that is too
+/// long fails as retryable and leaves no receipt.
+pub(crate) async fn admission_timeout(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute("SET LOCAL lock_timeout = '1s'", &[])
+        .await
+        .map_err(|e| Error::database("setting admission lock timeout", e))?;
+    Ok(())
+}
+
+/// Serializes everybody who raises a server-wide sum, from the check to the
+/// commit. Taken last, after the rows are written: whoever holds it waits for
+/// nothing any more, so it is short and in no deadlock. The next statement sees
+/// what its former holders committed. Who only lowers a sum needs no lock.
+async fn admission_budget(tx: &Transaction<'_>) -> Result<(), Error> {
+    // PostgreSQL does not notice when a request gives up after 5 seconds: end
+    // the wait before that, or it keeps its place and its connection.
+    tx.execute("SET LOCAL lock_timeout = '4s'", &[])
+        .await
+        .map_err(|e| Error::database("setting olm budget lock timeout", e))?;
     tx.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended('olm-admission-budget', 0))",
         &[],
     )
     .await
     .map_err(|e| Error::database("locking olm admission budget", e))?;
-    tx.execute("SET LOCAL lock_timeout = '100ms'", &[])
-        .await
-        .map_err(|e| Error::database("setting admission lock timeout", e))?;
     Ok(())
 }
 
@@ -212,10 +228,21 @@ fn make_receipt(m: &Manifest, state: &str, reason: &str) -> Receipt {
     }
 }
 
+/// Locks the attempt. The caller already holds its source, see
+/// [`admission_timeout`].
 pub(crate) async fn load_attempt(
     tx: &Transaction<'_>,
     a: &OlmSource,
     id: &str,
+) -> Result<LoadedAttempt, Error> {
+    read_attempt(tx, a, id, " FOR UPDATE").await
+}
+
+async fn read_attempt(
+    tx: &Transaction<'_>,
+    a: &OlmSource,
+    id: &str,
+    lock: &str,
 ) -> Result<LoadedAttempt, Error> {
     let seq = attempt_sequence(id)?;
     let retired: i64 = tx
@@ -241,9 +268,11 @@ pub(crate) async fn load_attempt(
 
     let row = tx
         .query_opt(
-            "SELECT manifest, receipt FROM olm_attempts \
-             WHERE server = $1 AND device_id = $2 AND account_epoch = $3 \
-               AND attempt_id = $4 AND sender = $5 FOR UPDATE",
+            &format!(
+                "SELECT manifest, receipt FROM olm_attempts \
+                 WHERE server = $1 AND device_id = $2 AND account_epoch = $3 \
+                   AND attempt_id = $4 AND sender = $5{lock}"
+            ),
             &[&a.server, &a.device, &a.account_epoch, &id, &a.principal],
         )
         .await
@@ -316,6 +345,10 @@ pub(crate) async fn save_receipt(
     Ok(())
 }
 
+/// Open attempts of the whole server, and the bytes of their manifests.
+const MAX_OPEN_ATTEMPTS: i64 = 1024;
+const MAX_OPEN_MANIFEST_BYTES: i64 = 128 << 20;
+
 async fn insert_attempt(
     tx: &Transaction<'_>,
     a: &OlmSource,
@@ -350,7 +383,8 @@ async fn insert_attempt(
 
     let dev_row = tx
         .query_one(
-            "SELECT count(*), count(*) FILTER(WHERE state = 'staging') \
+            "SELECT count(*), count(*) FILTER(WHERE state = 'staging' \
+                 AND deadline > EXTRACT(EPOCH FROM now())::bigint) \
              FROM olm_attempts WHERE device_id = $1",
             &[&a.device],
         )
@@ -359,20 +393,8 @@ async fn insert_attempt(
     let retained: i64 = dev_row.get(0);
     let open_cnt: i64 = dev_row.get(1);
 
-    let global_row = tx
-        .query_one(
-            "SELECT count(*), COALESCE(sum(octet_length(manifest)), 0) \
-             FROM olm_attempts WHERE state = 'staging'",
-            &[],
-        )
-        .await
-        .map_err(|e| Error::database("counting global olm attempts", e))?;
-    let total: i64 = global_row.get(0);
-    let wire: i64 = global_row.get(1);
-
-    if retained >= 10_000
-        || (state == "staging" && (open_cnt >= 4 || total >= 1024 || wire >= 128 << 20))
-    {
+    let staging = state == "staging";
+    if retained >= 10_000 || (staging && open_cnt >= 4) {
         return Err(Error::OlmLimit);
     }
 
@@ -398,7 +420,40 @@ async fn insert_attempt(
     )
     .await
     .map_err(|e| Error::database("inserting olm attempt", e))?;
+
+    if staging {
+        admission_budget(tx).await?;
+        // What ran out does not count: somebody else may be removing it.
+        let row = tx
+            .query_one(
+                "SELECT count(*), COALESCE(sum(octet_length(manifest)), 0) \
+                 FROM olm_attempts WHERE state = 'staging' \
+                   AND deadline > EXTRACT(EPOCH FROM now())::bigint",
+                &[],
+            )
+            .await
+            .map_err(|e| Error::database("counting global olm attempts", e))?;
+        // Both include this attempt.
+        let (total, wire): (i64, i64) = (row.get(0), row.get(1));
+        if total > MAX_OPEN_ATTEMPTS || wire - b.len() as i64 >= MAX_OPEN_MANIFEST_BYTES {
+            return Err(Error::OlmLimit);
+        }
+    }
     Ok(r)
+}
+
+/// Locks an attempt that was read before: `Err` holds the receipt if it ended
+/// meanwhile.
+async fn still_open(
+    tx: &Transaction<'_>,
+    a: &OlmSource,
+    id: &str,
+) -> Result<Result<Receipt, Receipt>, Error> {
+    match load_attempt(tx, a, id).await? {
+        LoadedAttempt::Absent => Err(Error::NotFound),
+        LoadedAttempt::Found(_, r) if r.state == "staging" => Ok(Ok(r)),
+        LoadedAttempt::Found(_, r) | LoadedAttempt::Retired(r) => Ok(Err(r)),
+    }
 }
 
 fn control_coverage(m: &Manifest, snap: &OlmRosterSnapshot) -> bool {
@@ -549,14 +604,11 @@ impl Store {
             .map_err(|e| Error::database("beginning olm attempt", e))?;
 
         let body_res: Result<Receipt, Error> = async {
-            admission_budget(&tx).await?;
+            admission_timeout(&tx).await?;
+            source_lock(&tx, a, true).await?;
             match load_attempt(&tx, a, &m.attempt_id).await? {
-                LoadedAttempt::Retired(r) => {
-                    source_lock(&tx, a, true).await?;
-                    Ok(r)
-                }
+                LoadedAttempt::Retired(r) => Ok(r),
                 LoadedAttempt::Found(old, r) => {
-                    source_lock(&tx, a, true).await?;
                     let b = m.bytes()?;
                     let ob = old.bytes()?;
                     if b != ob {
@@ -565,7 +617,6 @@ impl Store {
                     Ok(r)
                 }
                 LoadedAttempt::Absent => {
-                    source_lock(&tx, a, true).await?;
                     let now = OffsetDateTime::now_utc().unix_timestamp();
                     if m.deadline <= now
                         || m.deadline > now.saturating_add(3600)
@@ -621,15 +672,12 @@ impl Store {
                 .await
                 .map_err(|e| Error::database("setting olm part lock timeout", e))?;
 
+            source_lock(&tx, a, true).await?;
             let (m, mut r) = match load_attempt(&tx, a, id).await? {
-                LoadedAttempt::Retired(_) => {
-                    source_lock(&tx, a, true).await?;
-                    return Err(Error::OlmRetired);
-                }
+                LoadedAttempt::Retired(_) => return Err(Error::OlmRetired),
                 LoadedAttempt::Absent => return Err(Error::NotFound),
                 LoadedAttempt::Found(m, r) => (m, r),
             };
-            source_lock(&tx, a, true).await?;
 
             if index >= m.parts.len()
                 || m.parts[index].length != data.len() as i64
@@ -695,9 +743,8 @@ impl Store {
             .map_err(|e| Error::database("loading olm attempt status", e))?;
 
         let body_res: Result<Receipt, Error> = async {
-            let loaded = load_attempt(&tx, a, id).await?;
             source_lock(&tx, a, false).await?;
-            match loaded {
+            match read_attempt(&tx, a, id, "").await? {
                 LoadedAttempt::Retired(r) | LoadedAttempt::Found(_, r) => Ok(r),
                 LoadedAttempt::Absent => Ok(Receipt {
                     state: "absent".to_owned(),
@@ -736,18 +783,12 @@ impl Store {
             .map_err(|e| Error::database("aborting olm attempt", e))?;
 
         let body_res: Result<Receipt, Error> = async {
-            admission_budget(&tx).await?;
+            admission_timeout(&tx).await?;
+            source_lock(&tx, a, false).await?;
             match load_attempt(&tx, a, &m.attempt_id).await? {
-                LoadedAttempt::Retired(r) => {
-                    source_lock(&tx, a, false).await?;
-                    Ok(r)
-                }
-                LoadedAttempt::Absent => {
-                    source_lock(&tx, a, false).await?;
-                    insert_attempt(&tx, a, m, "aborted").await
-                }
+                LoadedAttempt::Retired(r) => Ok(r),
+                LoadedAttempt::Absent => insert_attempt(&tx, a, m, "aborted").await,
                 LoadedAttempt::Found(old, mut r) => {
-                    source_lock(&tx, a, false).await?;
                     let b = m.bytes()?;
                     let ob = old.bytes()?;
                     if b != ob {
@@ -811,8 +852,9 @@ impl Store {
         let budgets = self.olm_pending_budgets();
 
         let body_res: Result<(Receipt, Vec<OlmDeliveredDevice>), Error> = async {
-            admission_budget(&tx).await?;
-            let (m, mut r) = match load_attempt(&tx, a, id).await? {
+            admission_timeout(&tx).await?;
+            // Only the manifest, which never changes, says what to lock first.
+            let (m, mut r) = match read_attempt(&tx, a, id, "").await? {
                 LoadedAttempt::Retired(r) => {
                     source_lock(&tx, a, true).await?;
                     return Ok((r, Vec::new()));
@@ -840,6 +882,10 @@ impl Store {
                 Err(err) => {
                     source_lock(&tx, a, true).await?;
                     if err.is_olm_conflict() || err.is_olm_authority() || err.is_not_found() {
+                        r = match still_open(&tx, a, id).await? {
+                            Ok(r) => r,
+                            Err(done) => return Ok((done, Vec::new())),
+                        };
                         r.state = "rejected".to_owned();
                         r.reason = "membership".to_owned();
                         save_receipt(&tx, a, &r).await?;
@@ -859,6 +905,10 @@ impl Store {
                 read_olm_roster(&tx, &ps, a).await?
             };
             source_authority(&tx, a, true).await?;
+            r = match still_open(&tx, a, id).await? {
+                Ok(r) => r,
+                Err(done) => return Ok((done, Vec::new())),
+            };
 
             let now = OffsetDateTime::now_utc().unix_timestamp();
             if m.deadline <= now {
@@ -972,20 +1022,6 @@ impl Store {
                 incoming = incoming.saturating_add(env_len);
                 let entry = per_account.entry(c.principal.clone()).or_insert(0);
                 *entry = entry.saturating_add(env_len);
-            }
-
-            let global: i64 = tx
-                .query_one(
-                    "SELECT COALESCE(sum(copy_bytes), 0) FROM olm_deliveries WHERE state = 'pending'",
-                    &[],
-                )
-                .await
-                .map_err(|e| Error::database("checking global pending olm bytes", e))?
-                .get(0);
-            self.note_pending_usage(global);
-            if global.saturating_add(incoming) > pending_limit(budgets.global_bytes, control) {
-                self.note_pending_refusal("global", global);
-                return Err(Error::OlmLimit);
             }
 
             if !control {
@@ -1110,6 +1146,7 @@ impl Store {
             .map_err(|e| Error::database("inserting olm message", e))?;
 
             let mut delivered = Vec::with_capacity(copies.len());
+            let mut own = 0;
             for c in &copies {
                 let delivery_id = new_uuid_v4()?;
                 let data = encode_copy(c)?;
@@ -1227,6 +1264,7 @@ impl Store {
 
                 let data_digest = digest(&data);
                 let data_slice = data.as_slice();
+                own += data.len() as i64;
                 tx.execute(
                     "INSERT INTO olm_deliveries\
                      (id, message_id, principal, device_id, account_epoch, copy, digest, sender, control) \
@@ -1254,6 +1292,24 @@ impl Store {
             r.state = "accepted".to_owned();
             r.message_id = message_id;
             save_receipt(&tx, a, &r).await?;
+
+            // The rosters of all people involved are locked, so the limits per
+            // person and device above are exact. This one is about everybody.
+            admission_budget(&tx).await?;
+            let global: i64 = tx
+                .query_one(
+                    "SELECT COALESCE(sum(copy_bytes), 0) FROM olm_deliveries WHERE state = 'pending'",
+                    &[],
+                )
+                .await
+                .map_err(|e| Error::database("checking global pending olm bytes", e))?
+                .get(0);
+            let global = global - own;
+            self.note_pending_usage(global);
+            if global.saturating_add(incoming) > pending_limit(budgets.global_bytes, control) {
+                self.note_pending_refusal("global", global);
+                return Err(Error::OlmLimit);
+            }
             Ok((r, delivered))
         }
         .await;
