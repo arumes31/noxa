@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -956,11 +956,22 @@ async fn init_file_transfer_on(
     cm: &ConnManager,
     req: &FileTransferInit,
 ) -> Result<(FileTransferInitResponse, FtEndpoint), String> {
+    let wanted = Arc::new(());
+    init_file_transfer_while(cm, req, &Arc::downgrade(&wanted)).await
+}
+
+/// Asks for nothing when `wanted` ended before it was this request's turn.
+async fn init_file_transfer_while(
+    cm: &ConnManager,
+    req: &FileTransferInit,
+    wanted: &Weak<()>,
+) -> Result<(FileTransferInitResponse, FtEndpoint), String> {
     let snap = cm
         .transfer_target_snapshot()
         .ok_or_else(|| "not connected".to_owned())?;
     let frame = cm
-        .request_on(
+        .request_on_while(
+            wanted,
             snap.control_epoch,
             MSG_FILE_TRANSFER_INIT,
             MSG_FILE_TRANSFER_INIT_RESPONSE,
@@ -1812,7 +1823,7 @@ fn verify_file_mutation_saved(frame: &Frame, want: &FileMutationSaved) -> Result
 /// Downloads a file in memory on `cm` up to `max_bytes` (`ftGetBytesInFolderWithLimit`).
 /// `on_progress` gets the number of bytes received so far.
 pub async fn ft_get_bytes_in_folder_with_limit(
-    cm: &ConnManager,
+    cm: &Arc<ConnManager>,
     dialer: &dyn FtDialer,
     channel_id: i64,
     folder: &str,
@@ -1820,18 +1831,23 @@ pub async fn ft_get_bytes_in_folder_with_limit(
     max_bytes: usize,
     on_progress: &(dyn Fn(i64) + Send + Sync),
 ) -> Result<Vec<u8>, String> {
-    let (init, ep) = init_file_transfer_on(
-        cm,
-        &FileTransferInit {
-            channel_id,
-            folder: folder.to_owned(),
-            direction: "download".to_owned(),
-            name: name.to_owned(),
-            size: 0,
-            sha256: String::new(),
-        },
-    )
-    .await?;
+    let request = FileTransferInit {
+        channel_id,
+        folder: folder.to_owned(),
+        direction: "download".to_owned(),
+        name: name.to_owned(),
+        size: 0,
+        sha256: String::new(),
+    };
+    // Canceling drops this function. A request dropped before its answer closes the
+    // connection, so it runs in its own task. The server forgets an unused answer itself.
+    let wanted = Arc::new(());
+    let (asking, still_wanted) = (Arc::clone(cm), Arc::downgrade(&wanted));
+    let asked =
+        tokio::spawn(
+            async move { init_file_transfer_while(&asking, &request, &still_wanted).await },
+        );
+    let (init, ep) = asked.await.map_err(|e| e.to_string())??;
     let Some((mut cancel_rx, token)) = cm.track_transfer_at(&init.transfer_id, ep.epoch) else {
         return Err(ERR_TRANSFER_CANCELED.to_owned());
     };
