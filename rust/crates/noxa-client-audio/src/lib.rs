@@ -4,7 +4,8 @@
 //! Opus packets and mixes decrypted Opus packets from remote sources to the
 //! speakers. It knows nothing about WebRTC or encryption: both sides are plain
 //! bytes with RTP sequence numbers and 48 kHz timestamps. [`MicCheck`] is the
-//! separate microphone test of the settings page.
+//! separate microphone test of the settings page, [`VoiceNotes`] records and
+//! plays voice messages.
 
 mod devices;
 mod dsp;
@@ -16,6 +17,7 @@ mod mixer;
 mod processing;
 mod settings;
 mod spatial;
+mod voice_note;
 
 pub use dsp::personal_volume_gain;
 pub use engine::{AudioEngine, AudioEvent, EncodedPacket, MicState, MicStatus};
@@ -32,6 +34,7 @@ pub use noxa_client_win32::wasapi::{
 };
 pub use settings::{CaptureSettings, ChannelAudio, PlaybackSettings, current_device_id};
 pub use spatial::{Listener, Position};
+pub use voice_note::{Recording, VOICE_NOTE_MAX, VoiceNoteEvent, VoiceNotes};
 
 pub(crate) use noxa_client_win32::wasapi::SAMPLE_RATE;
 

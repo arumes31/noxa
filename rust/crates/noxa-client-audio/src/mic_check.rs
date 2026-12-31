@@ -22,7 +22,7 @@ const PEAK_HOLD: Duration = Duration::from_millis(1200);
 const WINDOW: usize = 2048;
 /// Hearing yourself is delayed by 150 ms.
 const LOOPBACK_DELAY: usize = SAMPLE_RATE as usize * 150 / 1000;
-const WAIT_MS: u32 = 50;
+pub(crate) const WAIT_MS: u32 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MicCheckMode {
@@ -141,13 +141,13 @@ pub fn recommend_threshold(ambient: &[f32], speech: &[f32]) -> Calibration {
 type OnEvent = Arc<dyn Fn(MicCheckEvent) + Send + Sync>;
 
 /// A thread that ends when told to or when this is dropped.
-struct Worker {
+pub(crate) struct Worker {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
-    fn start(run: impl FnOnce(&AtomicBool) + Send + 'static) -> Result<Self, String> {
+    pub(crate) fn start(run: impl FnOnce(&AtomicBool) + Send + 'static) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
@@ -345,7 +345,7 @@ impl MicCheck {
 }
 
 /// Plays what `fill` writes until it returns `false`.
-fn play<D: Devices>(
+pub(crate) fn play<D: Devices>(
     devices: &D,
     device: &str,
     stop: &AtomicBool,
