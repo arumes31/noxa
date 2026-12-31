@@ -117,39 +117,34 @@ fn show(server: &TestServer, policy: &RolePolicy) {
     server.script.on(MSG_ROLE_QUERY, Reply::Answer(state));
 }
 
-/// Answers the review of the current draft like the server does.
-async fn review(client: &mut TestClient, server: &TestServer) -> ChannelAccessPreview {
-    server.script.on(MSG_CHANNEL_ACCESS_PREVIEW, Reply::Silence);
-    let before = server.script.count(MSG_CHANNEL_ACCESS_PREVIEW);
-    act(client, AccessAction::Review);
-    let script = std::sync::Arc::clone(&server.script);
-    client
-        .until("the question", 15, move |_| {
-            script.count(MSG_CHANNEL_ACCESS_PREVIEW) > before
-        })
-        .await;
-    let asked: ChannelAccessPreview = sent(server, MSG_CHANNEL_ACCESS_PREVIEW).unwrap();
+/// Answers a review like the server does.
+fn impact(request: &Frame) -> Frame {
+    let mut asked = ChannelAccessPreview::default();
+    asked.wire_decode_strict(&request.payload).unwrap();
     let impact = preview_channel_access_in_scope(
         &Background,
         &policy(),
         OWNER,
-        asked.change.clone(),
+        asked.change,
         asked.scope_channel_id,
         &asked.user_ids,
     )
     .expect("the server accepts the draft");
-    let answer = Frame::new(
+    Frame::new(
         MSG_CHANNEL_ACCESS_IMPACT.raw(),
         serde_json::to_vec(&impact).unwrap(),
-    );
+    )
+}
+
+async fn review(client: &mut TestClient, server: &TestServer) -> ChannelAccessPreview {
     server
         .script
-        .on(MSG_CHANNEL_ACCESS_PREVIEW, Reply::Answer(answer));
+        .on(MSG_CHANNEL_ACCESS_PREVIEW, Reply::With(Box::new(impact)));
     act(client, AccessAction::Review);
     client
         .until("the effect", 15, |b| b.ui_state().channel_access.reviewed)
         .await;
-    asked
+    sent(server, MSG_CHANNEL_ACCESS_PREVIEW).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
