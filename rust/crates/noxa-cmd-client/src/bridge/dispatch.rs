@@ -409,8 +409,8 @@ impl ClientUiBridge {
                 unique_id,
                 image,
             } => self.outcome_avatar_loaded(&tab_id, unique_id, image),
-            BridgeAsyncOutcome::DownloadFolderPicked(picked) => {
-                self.outcome_download_folder_picked(picked);
+            BridgeAsyncOutcome::DownloadFolderPicked { request, picked } => {
+                self.outcome_download_folder_picked(request, picked);
             }
             BridgeAsyncOutcome::ReadReceiptSent { tab_id, peer, sent } => {
                 self.outcome_read_receipt_sent(tab_id, peer, sent)

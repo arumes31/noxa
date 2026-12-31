@@ -286,6 +286,7 @@ pub struct HotkeyCapture {
     /// Name, virtual-key code and whether the key was down at the last look.
     keys: Vec<(&'static str, u16, bool)>,
     held: bool,
+    pressed: Option<String>,
 }
 
 impl HotkeyCapture {
@@ -298,12 +299,16 @@ impl HotkeyCapture {
                 Some((name, vk, key_down(vk)))
             })
             .collect();
-        Self { keys, held: true }
+        Self {
+            keys,
+            held: true,
+            pressed: None,
+        }
     }
 
-    /// Returns the shortcut that was just pressed. The keys that cancel and
+    /// Notes the first shortcut that is pressed. The keys that cancel and
     /// clear the recording and those that switch windows are left alone.
-    fn poll(&mut self, key_down: impl Fn(u16) -> bool) -> Option<String> {
+    fn poll(&mut self, key_down: impl Fn(u16) -> bool) {
         let [ctrl, alt, shift] = [VK_CONTROL, VK_MENU, VK_SHIFT].map(&key_down);
         let win = key_down(VK_LWIN) || key_down(VK_RWIN);
         let mut held = ctrl || alt || shift || win;
@@ -330,15 +335,10 @@ impl HotkeyCapture {
             (shift, "Shift+"),
             (win, "Win+"),
         ];
-        found.map(|key| {
+        if let (Some(key), None) = (found, &self.pressed) {
             let held = modifiers.iter().filter(|(down, _)| *down);
-            held.map(|(_, name)| *name).chain([key]).collect()
-        })
-    }
-
-    /// True until every key, modifiers included, was up at the last look.
-    pub fn keys_held(&self) -> bool {
-        self.held
+            self.pressed = Some(held.map(|(_, name)| *name).chain([key]).collect());
+        }
     }
 }
 
@@ -582,18 +582,34 @@ impl HotkeyManager {
     }
 
     /// Starts to record a new shortcut; `None` when the backend cannot read keys.
-    pub fn start_capture(&self) -> Option<HotkeyCapture> {
-        self.backend.passive_available().then(|| {
-            HotkeyCapture::new(
-                |scan| self.backend.map_scan_code(scan),
-                |vk| self.backend.key_down(vk),
-            )
-        })
+    /// It ends when the returned capture is dropped.
+    pub fn start_capture(&self) -> Option<Arc<Mutex<HotkeyCapture>>> {
+        if !self.backend.passive_available() {
+            return None;
+        }
+        let capture = Arc::new(Mutex::new(HotkeyCapture::new(
+            |scan| self.backend.map_scan_code(scan),
+            |vk| self.backend.key_down(vk),
+        )));
+        // A short tap must not fall between two frames of a busy window.
+        let (watched, backend) = (Arc::downgrade(&capture), Arc::clone(&self.backend));
+        std::thread::spawn(move || {
+            while let Some(capture) = watched.upgrade() {
+                let mut keys = capture.lock().unwrap_or_else(|e| e.into_inner());
+                keys.poll(|vk| backend.key_down(vk));
+                drop(keys);
+                drop(capture);
+                std::thread::sleep(PASSIVE_HOTKEY_POLL_INTERVAL);
+            }
+        });
+        Some(capture)
     }
 
-    /// Looks at the keys again; returns the shortcut that was just pressed.
-    pub fn poll_capture(&self, capture: &mut HotkeyCapture) -> Option<String> {
-        capture.poll(|vk| self.backend.key_down(vk))
+    /// Takes the shortcut that was pressed and tells whether keys are down now.
+    pub fn poll_capture(&self, capture: &Mutex<HotkeyCapture>) -> (Option<String>, bool) {
+        let mut keys = capture.lock().unwrap_or_else(|e| e.into_inner());
+        keys.poll(|vk| self.backend.key_down(vk));
+        (keys.pressed.take(), keys.held)
     }
 
     /// Reports whether the effective chord bound to `action` under `settings`
@@ -1101,8 +1117,8 @@ mod tests {
         // Enter pressed the "Record" button and is still down.
         let mut capture = HotkeyCapture::new(map_scan, |vk| vk == 0x0D);
         let mut hold = |down: &[u16]| {
-            let spec = capture.poll(|vk| down.contains(&vk));
-            (spec, capture.keys_held())
+            capture.poll(|vk| down.contains(&vk));
+            (capture.pressed.take(), capture.held)
         };
         assert_eq!(hold(&[0x0D]), (None, true));
         assert_eq!(hold(&[]), (None, false));
@@ -1133,6 +1149,24 @@ mod tests {
         }
         // A modifier that is let go last still counts as held.
         assert_eq!(hold(&[VK_CONTROL]), (None, true));
+    }
+
+    #[test]
+    fn a_tap_while_the_window_is_busy_is_recorded() {
+        let keys = Arc::new(FakeKeys::default());
+        let backend = Arc::clone(&keys) as Arc<dyn HotkeyBackend>;
+        let manager = HotkeyManager::new(backend, Arc::new(|_| {}));
+        let capture = manager.start_capture().unwrap();
+        *keys.down.lock().unwrap() = vec![0x61];
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while capture.lock().unwrap().pressed.is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        keys.down.lock().unwrap().clear();
+        let numpad = Some("Numpad1".to_owned());
+        assert_eq!(manager.poll_capture(&capture), (numpad, false));
+        assert_eq!(manager.poll_capture(&capture), (None, false));
     }
 
     #[test]

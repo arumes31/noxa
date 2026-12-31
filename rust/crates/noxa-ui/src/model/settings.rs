@@ -166,6 +166,9 @@ pub struct SettingsDraft {
     /// global PTT suspended so releasing the captured chord cannot transmit audio.
     #[serde(skip)]
     pub awaiting_hotkey_release: bool,
+    /// The open dialog for the download folder; its answer is only for this edit.
+    #[serde(skip)]
+    pub folder_request: Option<u64>,
     /// What the bridge reads from the keyboard while a shortcut is recorded;
     /// `None` where only egui's key events are known.
     #[serde(skip)]
@@ -250,6 +253,7 @@ impl std::fmt::Debug for SettingsDraft {
             .field("recording_hotkey_id", &self.recording_hotkey_id)
             .field("hotkey_capture_notice", &self.hotkey_capture_notice)
             .field("awaiting_hotkey_release", &self.awaiting_hotkey_release)
+            .field("folder_request", &self.folder_request)
             .field("native_hotkey_capture", &self.native_hotkey_capture)
             .field("hotkeys_suspended", &self.hotkeys_suspended)
             .field("start_with_windows", &self.start_with_windows)
@@ -323,6 +327,7 @@ impl SettingsDraft {
             recording_hotkey_id: None,
             hotkey_capture_notice: None,
             awaiting_hotkey_release: false,
+            folder_request: None,
             native_hotkey_capture: None,
             hotkeys_suspended: false,
             start_with_windows: false,
@@ -374,6 +379,7 @@ impl SettingsDraft {
         self.highlighted_setting = None;
         self.highlight_scroll_frames = 0;
         self.recording_hotkey_id = None;
+        self.folder_request = None;
         self.hotkey_capture_notice = None;
         if !self.hotkeys_suspended {
             self.awaiting_hotkey_release = false;
@@ -392,6 +398,7 @@ impl SettingsDraft {
         self.highlighted_setting = None;
         self.highlight_scroll_frames = 0;
         self.recording_hotkey_id = None;
+        self.folder_request = None;
         self.hotkey_capture_notice = None;
         self.awaiting_hotkey_release = false;
         self.overlay_placement_notice = None;

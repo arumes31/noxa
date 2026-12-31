@@ -645,12 +645,12 @@ impl ClientUiBridge {
     fn poll_hotkey_capture(&mut self) {
         let draft = &mut self.ui_state.settings_draft;
         let (Some(capture), Some(native)) =
-            (&mut self.hotkey_capture, &mut draft.native_hotkey_capture)
+            (&self.hotkey_capture, &mut draft.native_hotkey_capture)
         else {
             return;
         };
-        let pressed = self.hotkeys.poll_capture(capture);
-        native.held = capture.keys_held();
+        let (pressed, held) = self.hotkeys.poll_capture(capture);
+        native.held = held;
         native.pressed = if draft.recording_hotkey_id.is_some() {
             native.pressed.take().or(pressed)
         } else {
@@ -662,6 +662,8 @@ impl ClientUiBridge {
         let Some(dialogs) = self.file_dialogs() else {
             return;
         };
+        let request = self.next_tool_id();
+        self.ui_state.settings_draft.folder_request = Some(request);
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -674,7 +676,7 @@ impl ClientUiBridge {
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
-            let outcome = BridgeAsyncOutcome::DownloadFolderPicked(picked);
+            let outcome = BridgeAsyncOutcome::DownloadFolderPicked { request, picked };
             let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
             wake_repaint(&repaint);
         });
@@ -682,16 +684,21 @@ impl ClientUiBridge {
 
     pub(super) fn outcome_download_folder_picked(
         &mut self,
+        request: u64,
         picked: Result<Option<PathBuf>, String>,
     ) {
+        let draft = &mut self.ui_state.settings_draft;
+        // The settings were closed or saved in the meantime.
+        if draft.folder_request != Some(request) {
+            return;
+        }
+        draft.folder_request = None;
         match picked {
-            // Closed while the dialog was open: there is nothing left to edit.
-            Ok(Some(folder)) if self.ui_state.dialog == DialogState::Settings => {
-                let draft = &mut self.ui_state.settings_draft;
+            Ok(Some(folder)) => {
                 draft.settings.download_folder = folder.to_string_lossy().into_owned();
                 draft.dirty = true;
             }
-            Ok(_) => {}
+            Ok(None) => {}
             Err(error) => self.push_toast("Download folder", &error, ToastTone::Error),
         }
     }

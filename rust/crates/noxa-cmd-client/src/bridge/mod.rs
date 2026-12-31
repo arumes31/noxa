@@ -402,7 +402,7 @@ pub struct ClientUiBridge {
     /// or dialog temporarily replaced, then clicked Apply while `Space` remained held).
     recorded_ptt_guard_spec: Option<String>,
     /// Reads the keyboard while a shortcut is recorded and until it is released.
-    hotkey_capture: Option<noxa_client::desktop::HotkeyCapture>,
+    hotkey_capture: Option<Arc<Mutex<noxa_client::desktop::HotkeyCapture>>>,
 }
 
 impl Drop for ClientUiBridge {

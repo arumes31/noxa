@@ -535,6 +535,19 @@ async fn files_go_to_the_chosen_download_folder_without_asking() {
     });
     app.bridge
         .dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AccountIdentity));
+    // The answer for settings that were closed is not for the next ones.
+    app.bridge.dispatch_ui_action(UiAction::PickDownloadFolder);
+    app.bridge.dispatch_ui_action(UiAction::CloseDialog);
+    app.bridge
+        .dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AccountIdentity));
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        app.bridge.drain_events();
+    }
+    assert_eq!(app.dialogs.calls.lock().unwrap().len(), 1);
+    let draft = &app.bridge.ui_state().settings_draft;
+    assert!(draft.settings.download_folder.is_empty() && !draft.dirty);
+
     app.bridge.dispatch_ui_action(UiAction::PickDownloadFolder);
     app.until("folder", |a| a.bridge.ui_state().settings_draft.dirty)
         .await;

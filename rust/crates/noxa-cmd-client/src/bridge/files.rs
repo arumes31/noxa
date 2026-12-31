@@ -397,17 +397,17 @@ impl ClientUiBridge {
         };
         view.save = SaveState::Saving(None);
         let name = safe_attachment_filename(&view.name);
-        // A name that is taken there is asked for as well.
-        if let Some(path) = self.app.download_path(&name) {
-            self.save_to(&tab_id, &id, Some(path));
-            return;
-        }
-        let report = self.reporter();
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
         self.spawn_task(async move {
             let picked =
-                tokio::task::spawn_blocking(move || dialogs.save_file("Save attachment", &name))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()));
+                // The folder may be on a network drive that is gone, which takes long.
+                // A name that is taken there is asked for as well.
+                tokio::task::spawn_blocking(move || match app.download_path(&name) {
+                    Some(path) => Ok(Some(path)),
+                    None => dialogs.save_file("Save attachment", &name),
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
             let outcome = match picked {
                 Ok(path) => ChatOutcome::SavePath { tab_id, id, path },
                 Err(error) => ChatOutcome::Saved {
@@ -591,6 +591,88 @@ mod tests {
             size_bytes,
             ..Default::default()
         }
+    }
+
+    struct NoDialogs(Mutex<Vec<String>>);
+
+    impl noxa_client_win32::FileDialogs for NoDialogs {
+        fn pick_files(
+            &self,
+            _: &str,
+            _: noxa_client_win32::FileKind,
+        ) -> Result<Vec<PathBuf>, String> {
+            unreachable!()
+        }
+        fn pick_folder(&self, _: &str) -> Result<Option<PathBuf>, String> {
+            unreachable!()
+        }
+        fn save_file(&self, _: &str, name: &str) -> Result<Option<PathBuf>, String> {
+            self.0.lock().unwrap().push(name.to_owned());
+            Ok(None)
+        }
+        fn open_file(&self, _: &std::path::Path) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_without_asking_stays_in_the_folder_and_overwrites_nothing() {
+        let root = std::env::temp_dir().join(format!("noxa-save-{}", std::process::id()));
+        let folder = root.join("downloads");
+        std::fs::create_dir_all(&folder).unwrap();
+        let dialogs = Arc::new(NoDialogs(Mutex::default()));
+        let host = Arc::new(crate::host::HeadlessWindowHost::default());
+        let mut cfg = crate::bridge::BridgeConfig::with_host(host);
+        cfg.app_config.settings.download_folder = folder.to_string_lossy().into_owned();
+        cfg.file_dialogs = Some(Arc::clone(&dialogs) as _);
+        let mut bridge = ClientUiBridge::new(cfg);
+        let item = AttachmentItem {
+            id: "f".to_owned(),
+            ..file("..\\../evil.exe", 5)
+        };
+        bridge.ui_state.servers = vec![noxa_ui::ServerTabState {
+            tab_id: "t".to_owned(),
+            active_channel_id: 2,
+            messages: vec![ChatMessageItem {
+                attachments: vec![item.clone()],
+                ..Default::default()
+            }],
+            attachment_view: Some(AttachmentView {
+                id: item.id,
+                name: item.file_name,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let bytes = Arc::from(&b"hello"[..]);
+        bridge.chat_tools.opened = Some(("t".to_owned(), "f".to_owned(), bytes));
+
+        let target = folder.join("evil.exe");
+        // The second time the name is taken, so the user is asked and cancels.
+        for expected in [SaveState::Saved(target.clone()), SaveState::Idle] {
+            bridge.save_attachment("f".to_owned());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                bridge.drain_events();
+                let view = bridge.attachment_view("t", "f").unwrap();
+                if !matches!(view.save, SaveState::Saving(_)) {
+                    assert_eq!(view.save, expected);
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+        }
+        assert_eq!(*dialogs.0.lock().unwrap(), ["evil.exe"]);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        #[cfg(windows)]
+        {
+            let mark = format!("{}:Zone.Identifier", target.display());
+            assert!(std::fs::read_to_string(mark).unwrap().contains("ZoneId=3"));
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
