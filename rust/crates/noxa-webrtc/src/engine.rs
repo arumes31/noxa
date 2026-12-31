@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,7 +21,8 @@ use crate::context_rwmutex::{CancelFlag, ContextRwMutex, LockError};
 use crate::media_egress::MediaEgressRegistry;
 use crate::media_socket::{MEDIA_RECEIVE_BUFFER_BYTES, MediaUdpSocket};
 use crate::peer::{
-    ConnectionState, MediaPolicy, OnStateFn, PeerConnectionWrapper, format_host_candidate,
+    ConnectionState, MediaPolicy, OnStateFn, PeerConnectionWrapper, QueuedFeedback,
+    format_host_candidate, spawn_feedback_writer,
 };
 use crate::remote_ice_policy::RemoteIcePolicy;
 #[cfg(unix)]
@@ -176,6 +178,7 @@ struct SharedDemux {
     addrs: Mutex<DemuxAddrTable>,
     closed: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
+    feedback: SyncSender<QueuedFeedback>,
 }
 
 /// Core WebRTC engine for the noXa server (`engine.go:Engine`).
@@ -370,6 +373,7 @@ impl Engine {
                 ),
             }
             let demux = Arc::new(SharedDemux {
+                feedback: spawn_feedback_writer(Arc::clone(&socket)),
                 socket,
                 external_ips: network.external_ips.clone(),
                 remote_policy: remote_policy.clone(),
@@ -590,6 +594,9 @@ impl Engine {
             state_hook,
             spawn_driver,
         )?);
+        if let Some(ref demux) = self.shared_demux {
+            let _ = wrapper.inner.feedback.set(demux.feedback.clone());
+        }
 
         self.state
             .lock()
@@ -1149,5 +1156,48 @@ mod tests {
         for ip in ["8.8.8.8", "100.128.0.1", "172.32.0.1"] {
             assert!(reachable_from_internet(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[test]
+    fn slow_feedback_does_not_hold_up_the_shared_reader() {
+        let network = NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        };
+        let engine = Engine::new_with_network(&[], false, network).expect("engine");
+        let peer = engine.new_peer_connection("p1").expect("peer");
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let to = receiver.local_addr().unwrap();
+        let slow = Duration::from_millis(400);
+        engine
+            .shared_demux
+            .as_ref()
+            .unwrap()
+            .socket
+            .set_fault(Some(Arc::new(move |data: &[u8]| {
+                if data[1] == 205 {
+                    thread::sleep(slow);
+                }
+                Ok(())
+            })));
+        let feedback = [&[0x8f, 205, 0, 4][..], &[1; 16]].concat();
+        let voice = [&[0x80, 111, 0, 1][..], &[2; 16]].concat();
+        let start = Instant::now();
+        peer.inner
+            .send_datagrams(vec![
+                (feedback.as_slice().into(), to),
+                (voice.as_slice().into(), to),
+            ])
+            .unwrap();
+        assert!(start.elapsed() < slow, "blocked for {:?}", start.elapsed());
+        let mut buf = [0u8; 64];
+        for expected in [&voice, &feedback] {
+            let (len, _) = receiver.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..len], expected.as_slice());
+        }
+        engine.close();
     }
 }

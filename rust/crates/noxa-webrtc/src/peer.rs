@@ -5,7 +5,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1907,6 +1908,38 @@ struct PeerCallbacks {
     video_startup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// How long bandwidth feedback may wait before it says nothing useful.
+const FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
+
+/// Bandwidth feedback on its way to [`spawn_feedback_writer`].
+pub(crate) struct QueuedFeedback {
+    data: BytesMut,
+    to: SocketAddr,
+    at: Instant,
+}
+
+/// Writes bandwidth feedback on its own thread, so that a slow write does not
+/// hold up the thread that reads for every peer
+/// (`upstream_twcc_dispatch.go:upstreamTWCCDispatch`). A full queue drops the
+/// report; the next one follows within 100 ms. Ends with the last sender.
+pub(crate) fn spawn_feedback_writer(socket: Arc<MediaUdpSocket>) -> SyncSender<QueuedFeedback> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<QueuedFeedback>(1024);
+    thread::spawn(move || {
+        for report in rx {
+            if report.at.elapsed() < FEEDBACK_MAX_AGE {
+                let _ = socket.send_to(&report.data, report.to);
+            }
+        }
+    });
+    tx
+}
+
+/// Whether an encrypted datagram starts with transport-wide feedback; SRTCP
+/// leaves the first header readable.
+fn is_bandwidth_feedback(data: &[u8]) -> bool {
+    data.len() > 8 && data[0] >> 6 == 2 && data[0] & 0x1f == 15 && data[1] == 205
+}
+
 pub(crate) struct PeerInner {
     pub(crate) peer_instance_id: u64,
     pub(crate) client_id: String,
@@ -1924,6 +1957,8 @@ pub(crate) struct PeerInner {
     pacer: Arc<MediaPacer>,
     released_repairs: ReleasedRepairs,
     late_writes: LateWrites,
+    /// Set when one thread reads for several peers.
+    pub(crate) feedback: OnceLock<SyncSender<QueuedFeedback>>,
     video_recovery: Mutex<VideoReceiverRecoveryState>,
     candidates: Mutex<CandidateState>,
     callbacks: Mutex<PeerCallbacks>,
@@ -1936,10 +1971,20 @@ pub(crate) struct PeerInner {
 }
 
 impl PeerInner {
-    fn send_datagrams(&self, datagrams: Vec<(BytesMut, SocketAddr)>) -> Result<(), PeerError> {
+    pub(crate) fn send_datagrams(
+        &self,
+        datagrams: Vec<(BytesMut, SocketAddr)>,
+    ) -> Result<(), PeerError> {
         let mut first_err: Option<PeerError> = None;
         for (data, to) in datagrams {
             if !self.remote_policy.permits(to.ip()) {
+                continue;
+            }
+            if is_bandwidth_feedback(&data)
+                && let Some(queue) = self.feedback.get()
+            {
+                let at = Instant::now();
+                let _ = queue.try_send(QueuedFeedback { data, to, at });
                 continue;
             }
             let sent = self.socket.send_to(&data, to);
@@ -2699,6 +2744,7 @@ impl PeerConnectionWrapper {
             pacer,
             released_repairs,
             late_writes,
+            feedback: OnceLock::new(),
             video_recovery: Mutex::default(),
             candidates: Mutex::new(CandidateState::default()),
             callbacks: Mutex::new(PeerCallbacks {
