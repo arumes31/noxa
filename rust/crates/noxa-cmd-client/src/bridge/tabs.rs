@@ -9,6 +9,7 @@ use zeroize::Zeroize as _;
 
 use super::ClientUiBridge;
 use super::helpers::shorten_uid;
+use super::presence::Presence;
 
 pub(super) fn extract_payload_tab_id(payload: &Value) -> Option<String> {
     let from_obj = |v: &Value| {
@@ -88,7 +89,12 @@ impl ClientUiBridge {
         self.ui_state.login.rules_prompt = None;
         self.rules_prompt_tab_id = None;
         if let Some(tid) = payload.as_str().filter(|s| !s.is_empty()).or(origin_tab_id) {
+            let known = self.ui_state.servers.iter().any(|s| s.tab_id == tid);
             self.replaying_tabs.insert(tid.to_owned());
+            self.cues
+                .presence
+                .insert(tid.to_owned(), Presence::replaying(!known));
+            self.clear_speech();
         }
         if let Some(tab_id) = payload.as_str()
             && !tab_id.is_empty()
@@ -130,9 +136,17 @@ impl ClientUiBridge {
     pub(super) fn event_tab_replay_done(&mut self, origin_tab_id: Option<&str>, payload: &Value) {
         if let Some(tid) = payload.as_str().filter(|s| !s.is_empty()).or(origin_tab_id) {
             self.replaying_tabs.remove(tid);
+            self.finish_replay(tid);
         } else {
-            self.replaying_tabs.clear();
+            for tid in std::mem::take(&mut self.replaying_tabs) {
+                self.finish_replay(&tid);
+            }
         }
+    }
+
+    fn finish_replay(&mut self, tab_id: &str) {
+        let news = self.presence_mut(tab_id).replay_done();
+        self.announce_presence(tab_id, news);
     }
 
     pub(super) fn project_tab_update(&mut self, payload: &Value) {
@@ -286,6 +300,8 @@ impl ClientUiBridge {
         self.conversation_history_loaded
             .retain(|(tid, _)| tid != &removed.tab_id);
         self.replaying_tabs.remove(&removed.tab_id);
+        self.cues.forget_tab(&removed.tab_id);
+        self.activity.forget_tab(&removed.tab_id);
         self.pre_deafen_muted.remove(&removed.tab_id);
         self.tab_muted_fallback.remove(&removed.tab_id);
         self.cancel_tab_reconnect(&removed.tab_id);
@@ -410,7 +426,7 @@ impl ClientUiBridge {
         tab_id: &str,
         origin_tab_id: Option<&str>,
     ) -> (String, String) {
-        let (cid, mut uid) = if let Some(cm) = self.cm_for_tab(tab_id, origin_tab_id) {
+        let (mut cid, mut uid) = if let Some(cm) = self.cm_for_tab(tab_id, origin_tab_id) {
             let snap = cm.session_snapshot();
             let uid = if !snap.unique_id.is_empty() {
                 snap.unique_id
@@ -423,6 +439,12 @@ impl ClientUiBridge {
         };
         if uid.is_empty() {
             uid = self.ui_state.settings_draft.identity_uid.clone();
+        }
+        // The session is gone after a disconnect; the last roster still knows.
+        if cid.is_empty()
+            && let Some(presence) = self.cues.presence.get(tab_id)
+        {
+            cid.clone_from(&presence.self_id);
         }
         (cid, uid)
     }
@@ -456,5 +478,36 @@ impl ClientUiBridge {
             .active_server_idx
             .min(self.ui_state.servers.len() - 1);
         &mut self.ui_state.servers[idx]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    use crate::bridge::BridgeConfig;
+    use crate::host::HeadlessWindowHost;
+
+    #[tokio::test]
+    async fn closing_a_tab_forgets_its_loaded_conversations_only() {
+        let host = Arc::new(HeadlessWindowHost::default());
+        let mut bridge = ClientUiBridge::new(BridgeConfig::with_host(host));
+        for tab in ["a", "b"] {
+            bridge.ui_state.servers.push(ServerTabState {
+                tab_id: tab.to_owned(),
+                ..Default::default()
+            });
+            bridge.conversations_loaded_tabs.insert(tab.to_owned());
+            bridge
+                .conversation_history_loaded
+                .insert((tab.to_owned(), "group".to_owned()));
+        }
+        bridge.event_tab_closed(&Value::String("a".to_owned()));
+        let open = HashSet::from(["b".to_owned()]);
+        assert_eq!(bridge.conversations_loaded_tabs, open);
+        let histories = HashSet::from([("b".to_owned(), "group".to_owned())]);
+        assert_eq!(bridge.conversation_history_loaded, histories);
+        bridge.shutdown().await;
     }
 }

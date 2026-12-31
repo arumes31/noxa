@@ -140,6 +140,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
                 image_blocked: false,
             }),
             receipt: Some(DeliveryReceipt::Read),
+            ..Default::default()
         })
         .collect();
 
@@ -225,6 +226,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
             e2ee_state: E2eeBadgeState::Verified,
             typing_peers: vec!["Bob".to_owned()],
             disappearing_ttl_secs: Some(3600),
+            ..Default::default()
         }],
         active_call: Some(ActiveCallState {
             call_id: "call-1".to_owned(),
@@ -2566,6 +2568,7 @@ fn wave4_arctic_settings_overlay_grid_spotlight_search_2col_admin_notifications_
         body: "Please check #lobby".to_owned(),
         timestamp: "12:05".to_owned(),
         unread: true,
+        ..Default::default()
     });
 
     // 1. Arctic Settings: Gaming Overlay 16:9 preview + clickable 3x3 anchor grid
@@ -4700,9 +4703,9 @@ fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark(
         0.016,
     );
     assert!(
-        find_ak_node_rect(&notif_modal_out, "Not available yet").is_some()
+        find_ak_node_rect(&notif_modal_out, "Not available yet").is_none()
             && find_ak_node_rect(&notif_modal_out, "60 min").is_some(),
-        "Notifications modal must render Snooze bar marked Not available yet while delivery enforcement is pending"
+        "Notifications modal must offer the Snooze bar"
     );
 
     // 4. Account & Identity: Local Identities list, Switch, Restore & redaction (`INTERFACE-GAPS.md` #58)

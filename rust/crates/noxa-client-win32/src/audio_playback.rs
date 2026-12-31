@@ -355,19 +355,42 @@ impl Win32WaveOutPlayer {
     /// Parses and volume-scales `wav_bytes`, then queues the PCM buffer for
     /// non-blocking playback. Returns immediately once validated and queued.
     pub fn play_wav_bytes(&self, wav_bytes: &[u8], gain: f32) -> Result<(), String> {
+        self.play_wav_bytes_tagged("", wav_bytes, gain)
+    }
+
+    /// Like [`Self::play_wav_bytes`]; [`Self::stop_tag`] with the same `tag`
+    /// stops only this clip.
+    pub fn play_wav_bytes_tagged(
+        &self,
+        tag: &'static str,
+        wav_bytes: &[u8],
+        gain: f32,
+    ) -> Result<(), String> {
         let scaled = parse_and_scale_wav_pcm(wav_bytes, gain)?;
         if !gain.is_finite() || gain <= 0.0 {
             return Ok(());
         }
         #[cfg(target_os = "windows")]
         {
-            self.inner.enqueue_play(scaled);
+            self.inner.enqueue_play(tag, scaled);
             Ok(())
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = scaled;
+            let _ = (tag, scaled);
             Ok(())
+        }
+    }
+
+    /// Cancels the active and queued clips started with `tag`.
+    pub fn stop_tag(&self, tag: &'static str) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.stop_tag(tag);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = tag;
         }
     }
 
@@ -390,7 +413,8 @@ mod queue_state {
     pub(super) const MAX_QUEUED_COMMANDS: usize = 16;
 
     pub(super) enum AudioCommand {
-        Play(ScaledPcm),
+        Play(&'static str, ScaledPcm),
+        StopTag(&'static str),
         StopAll,
         Shutdown,
     }
@@ -408,7 +432,7 @@ mod queue_state {
             }
         }
 
-        pub(super) fn enqueue_play(&mut self, pcm: ScaledPcm) -> bool {
+        pub(super) fn enqueue_play(&mut self, tag: &'static str, pcm: ScaledPcm) -> bool {
             if self.closed {
                 return false;
             }
@@ -416,14 +440,25 @@ mod queue_state {
                 if let Some(idx) = self
                     .commands
                     .iter()
-                    .position(|c| matches!(c, AudioCommand::Play(_)))
+                    .position(|c| matches!(c, AudioCommand::Play(..)))
                 {
                     self.commands.remove(idx);
                 } else {
                     break;
                 }
             }
-            self.commands.push_back(AudioCommand::Play(pcm));
+            self.commands.push_back(AudioCommand::Play(tag, pcm));
+            true
+        }
+
+        pub(super) fn enqueue_stop_tag(&mut self, tag: &'static str) -> bool {
+            if self.closed {
+                return false;
+            }
+            self.commands.retain(
+                |c| !matches!(c, AudioCommand::Play(t, _) | AudioCommand::StopTag(t) if *t == tag),
+            );
+            self.commands.push_back(AudioCommand::StopTag(tag));
             true
         }
 
@@ -486,6 +521,7 @@ mod win32_impl {
     /// inside `Vec<ActiveVoice>` never triggers `Box` noalias retagging UB
     /// while `winmm` holds pointers to them.
     struct ActiveVoice {
+        tag: &'static str,
         hwo: HWAVEOUT,
         done_event: HANDLE,
         hdr: *mut AlignedWaveHdr,
@@ -496,7 +532,7 @@ mod win32_impl {
 
     impl ActiveVoice {
         #[allow(unsafe_code)]
-        fn start(pcm: ScaledPcm) -> Result<Self, String> {
+        fn start(tag: &'static str, pcm: ScaledPcm) -> Result<Self, String> {
             let byte_len = u32::try_from(pcm.pcm_i16_le.len())
                 .map_err(|_| "PCM buffer exceeds u32 length".to_owned())?;
             if byte_len == 0 {
@@ -566,6 +602,7 @@ mod win32_impl {
             })));
 
             let mut voice = Self {
+                tag,
                 hwo,
                 done_event,
                 hdr,
@@ -761,10 +798,10 @@ mod win32_impl {
         }
 
         #[allow(unsafe_code)]
-        pub(super) fn enqueue_play(&self, pcm: ScaledPcm) {
+        pub(super) fn enqueue_play(&self, tag: &'static str, pcm: ScaledPcm) {
             let should_wake = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.enqueue_play(pcm)
+                q.enqueue_play(tag, pcm)
             };
             if should_wake {
                 // SAFETY: `self.wake_event` remains open until after thread join in `Drop`.
@@ -774,11 +811,19 @@ mod win32_impl {
             }
         }
 
-        #[allow(unsafe_code)]
         pub(super) fn stop_all(&self) {
+            self.enqueue_stop(SharedQueue::enqueue_stop_all);
+        }
+
+        pub(super) fn stop_tag(&self, tag: &'static str) {
+            self.enqueue_stop(|q| q.enqueue_stop_tag(tag));
+        }
+
+        #[allow(unsafe_code)]
+        fn enqueue_stop(&self, enqueue: impl FnOnce(&mut SharedQueue) -> bool) {
             let should_wake = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.enqueue_stop_all()
+                enqueue(&mut q)
             };
             if should_wake {
                 // SAFETY: `self.wake_event` remains open until after thread join in `Drop`.
@@ -839,13 +884,14 @@ mod win32_impl {
                     AudioCommand::StopAll => {
                         voices.clear();
                     }
-                    AudioCommand::Play(pcm) => {
+                    AudioCommand::StopTag(tag) => voices.retain(|v| v.tag != tag),
+                    AudioCommand::Play(tag, pcm) => {
                         voices.retain(|v| !v.is_done());
                         if voices.len() >= MAX_ACTIVE_VOICES {
                             // Evict the oldest active voice cleanly (`Drop` resets & closes it).
                             voices.remove(0);
                         }
-                        match ActiveVoice::start(pcm) {
+                        match ActiveVoice::start(tag, pcm) {
                             Ok(voice) => voices.push(voice),
                             Err(err) => {
                                 tracing::debug!(
@@ -1136,7 +1182,7 @@ mod tests {
 
         let mut q = SharedQueue::new();
         for i in 0..4 {
-            assert!(q.enqueue_play(sample_pcm(i)));
+            assert!(q.enqueue_play("a", sample_pcm(i)));
         }
         assert_eq!(q.commands.len(), 4);
 
@@ -1151,7 +1197,7 @@ mod tests {
         // and evict the oldest Play entries while preserving the leading StopAll.
         let total_plays = (MAX_QUEUED_COMMANDS + 10) as u32;
         for i in 0..total_plays {
-            assert!(q.enqueue_play(sample_pcm(i)));
+            assert!(q.enqueue_play("a", sample_pcm(i)));
         }
         assert_eq!(q.commands.len(), MAX_QUEUED_COMMANDS);
         assert!(matches!(q.commands.front(), Some(AudioCommand::StopAll)));
@@ -1159,8 +1205,8 @@ mod tests {
             .commands
             .iter()
             .filter_map(|cmd| match cmd {
-                AudioCommand::Play(pcm) => Some(pcm.sample_rate),
-                AudioCommand::StopAll | AudioCommand::Shutdown => None,
+                AudioCommand::Play(_, pcm) => Some(pcm.sample_rate),
+                _ => None,
             })
             .collect();
         let expected_first_tag = total_plays - (MAX_QUEUED_COMMANDS as u32 - 1);
@@ -1174,12 +1220,24 @@ mod tests {
             Some(8_000 + total_plays - 1)
         );
 
+        // Stopping one tag keeps clips of other tags.
+        assert!(q.enqueue_play("b", sample_pcm(7)));
+        assert!(q.enqueue_stop_tag("a"));
+        assert!(matches!(
+            q.commands.make_contiguous(),
+            [
+                AudioCommand::StopAll,
+                AudioCommand::Play("b", _),
+                AudioCommand::StopTag("a")
+            ]
+        ));
+
         // Shutdown closes the queue so subsequent calls are ignored.
         q.enqueue_shutdown();
         assert_eq!(q.commands.len(), 1);
         assert!(matches!(q.commands.front(), Some(AudioCommand::Shutdown)));
         assert!(!q.enqueue_stop_all());
-        assert!(!q.enqueue_play(sample_pcm(999)));
+        assert!(!q.enqueue_play("a", sample_pcm(999)));
         assert_eq!(q.commands.len(), 1);
     }
 

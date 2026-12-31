@@ -1,5 +1,8 @@
 //! One server tab: connection, channel tree, members and per-tab view state.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use super::call::{ActiveCallState, StageLayout, StageSideTab, VideoTileState};
 use super::chat::{ChatMessageItem, DmConversationItem, ReplyPreview};
 use super::chat_tools::{AttachmentView, ComposerPanel, ServerEmoji, UploadItem, VoicePlayback};
@@ -104,6 +107,20 @@ pub struct MemberEntry {
     pub role_name: String,
     pub role_color_hex: String,
     pub is_self: bool,
+    #[serde(default)]
+    pub status_message: String,
+    /// Restarting into a new version; its place is kept.
+    #[serde(default)]
+    pub updating: bool,
+    /// Lost the connection; its place is kept for a while.
+    #[serde(default)]
+    pub reconnecting: bool,
+    #[serde(default)]
+    pub on_mobile: bool,
+    #[serde(default)]
+    pub priority_speaker: bool,
+    #[serde(default)]
+    pub whispering: bool,
     /// The user blocked this person.
     #[serde(default)]
     pub blocked: bool,
@@ -275,6 +292,12 @@ pub struct ServerTabState {
     pub dm_conversations: Vec<DmConversationItem>,
     pub active_call: Option<ActiveCallState>,
     pub video_tiles: Vec<VideoTileState>,
+    /// Server announcement shown as a banner until dismissed.
+    #[serde(default)]
+    pub announcement: Option<String>,
+    /// Encoded avatar images by unique ID.
+    #[serde(skip)]
+    pub avatars: BTreeMap<String, Arc<[u8]>>,
     /// `None` until the server reports them. It reports them only to people who
     /// may manage roles, so everybody else gets the answer when they try.
     #[serde(default)]

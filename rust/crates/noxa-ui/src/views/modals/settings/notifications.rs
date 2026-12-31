@@ -28,10 +28,8 @@ fn current_unix_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-fn current_utc_minute_of_day() -> u16 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| ((d.as_secs() / 60) % 1440) as u16)
+fn minute_of_day(unix_ms: i64, utc_offset_minutes: i64) -> u16 {
+    (unix_ms.div_euclid(60_000) + utc_offset_minutes).rem_euclid(1440) as u16
 }
 
 /// Computes human-readable reasons why notification audio is currently silenced
@@ -54,7 +52,7 @@ pub(crate) fn compute_audio_silence_reasons(
         reasons.push("Do Not Disturb is on — toasts and audio cues are silenced.".to_owned());
     } else if noxa_client::is_in_dnd_quiet_hours(&s.dnd_from, &s.dnd_to, now_minute) {
         reasons.push(format!(
-            "Quiet hours active ({}–{} UTC) — Windows desktop notifications are silenced.",
+            "Quiet hours active ({}–{}) — toasts and audio cues are silenced.",
             s.dnd_from.trim(),
             s.dnd_to.trim()
         ));
@@ -106,7 +104,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
 
     // Live audio / silence-reason banner (`INTERFACE-GAPS.md` #167)
     let now_ms = current_unix_ms();
-    let now_minute = current_utc_minute_of_day();
+    let now_minute = minute_of_day(now_ms, state.utc_offset_minutes);
     let silence_reasons = compute_audio_silence_reasons(s, now_ms, now_minute);
     let snooze_active = s.notification_snooze_until > now_ms;
     egui::Frame::NONE
@@ -161,7 +159,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Sound playback (effects)",
-        "Master mute switch for desktop sound effects (spoken announcements are controlled separately below).",
+        "Master switch for sound effects and spoken announcements.",
         |ui| {
             if toggle_switch(ui, theme, &mut s.play_sounds, "Enable sound playback").changed() {
                 draft.dirty = true;
@@ -431,5 +429,24 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_hours_banner_uses_local_time() {
+        let mut s = noxa_client::default_settings();
+        (s.dnd_from, s.dnd_to) = ("22:00".to_owned(), "08:00".to_owned());
+        // 21:30 UTC is 22:30 in Central Europe in winter.
+        let now = (21 * 60 + 30) * 60_000;
+        let quiet = |offset| {
+            let reasons = compute_audio_silence_reasons(&s, now, minute_of_day(now, offset));
+            reasons.iter().any(|r| r.contains("Quiet hours"))
+        };
+        assert!(quiet(60));
+        assert!(!quiet(0));
     }
 }

@@ -634,7 +634,7 @@ impl ClientUiBridge {
 
     pub(super) fn action_snooze_notifications(&mut self, minutes: i32) {
         if !matches!(minutes, 0 | 30 | 60) {
-            self.push_toast(
+            self.push_answer_toast(
                 "Notifications",
                 "Snooze duration must be Off, 30 min, or 60 min.",
                 ToastTone::Warn,
@@ -666,10 +666,10 @@ impl ClientUiBridge {
                 } else {
                     "Notification snooze cleared.".to_owned()
                 };
-                self.push_toast("Notifications", &msg, ToastTone::Info);
+                self.push_answer_toast("Notifications", &msg, ToastTone::Info);
             }
             Err(err) => {
-                self.push_toast(
+                self.push_answer_toast(
                     "Notifications",
                     &format!("Failed to update snooze: {err}"),
                     ToastTone::Warn,

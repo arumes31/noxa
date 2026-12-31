@@ -1,5 +1,7 @@
 //! Chat messages, attachments, polls, link previews and DM conversations.
 
+use std::collections::BTreeMap;
+
 use super::server::PresenceStatus;
 use serde::{Deserialize, Serialize};
 
@@ -146,6 +148,9 @@ pub struct ChatMessageItem {
     /// groups and direct messages from before the ratchet.
     #[serde(default)]
     pub read_only: bool,
+    /// Deleted or disappearing: the text must not live on in a quote.
+    #[serde(default)]
+    pub unquotable: bool,
     pub e2ee_state: E2eeBadgeState,
     pub reply_to: Option<ReplyPreview>,
     pub reactions: Vec<ReactionChip>,
@@ -184,4 +189,7 @@ pub struct DmConversationItem {
     pub e2ee_state: E2eeBadgeState,
     pub typing_peers: Vec<String>,
     pub disappearing_ttl_secs: Option<u64>,
+    /// Newest group message each member has seen, by unique ID.
+    #[serde(default)]
+    pub seen_message_ids: BTreeMap<String, i64>,
 }

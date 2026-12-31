@@ -642,6 +642,8 @@ pub fn run_eframe_host_with_ready_hook(
         Box::new(move |cc| {
             host.attach_context(cc.egui_ctx.clone());
             bridge.attach_repaint_context(cc.egui_ctx.clone());
+            // Frames keep running until the goodbye is spoken.
+            bridge.app().ready_for_close_notifications();
             if start_hidden && !host.has_os_tray() && !host.is_minimized() {
                 host.minimize();
             }

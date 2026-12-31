@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use super::admin::AdminPanelState;
 use super::call::{CallConnectionPhase, ScreenSharePickerState};
 use super::dialogs::{
-    BlockedPerson, DialogState, NotificationEntry, ToastItem, ToastTone, UnifiedSearchState,
+    BlockedPerson, DialogState, NotificationEntry, PokeEntry, ToastItem, ToastTone,
+    UnifiedSearchState,
 };
 use super::login::{ConnectSplashState, LoginFormState};
 use super::server::{ConnectionOverlayState, ServerTabState};
@@ -25,6 +26,12 @@ pub struct UiState {
     pub alpha_badge: Option<String>,
     pub unread_notifications: u32,
     pub notifications: Vec<NotificationEntry>,
+    /// Pokes for the poke popup, oldest first.
+    #[serde(default)]
+    pub incoming_pokes: Vec<PokeEntry>,
+    /// Local time minus UTC, for the quiet hours.
+    #[serde(default)]
+    pub utc_offset_minutes: i64,
     pub servers: Vec<ServerTabState>,
     pub active_server_idx: usize,
     pub login: LoginFormState,
@@ -54,6 +61,8 @@ impl Default for UiState {
             alpha_badge: Some("ALPHA".to_owned()),
             unread_notifications: 0,
             notifications: Vec::new(),
+            incoming_pokes: Vec::new(),
+            utc_offset_minutes: 0,
             servers: Vec::new(),
             active_server_idx: 0,
             login: LoginFormState::default(),

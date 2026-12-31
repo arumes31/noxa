@@ -1,5 +1,6 @@
 //! Small pure helpers shared by several area modules.
 
+use noxa_client_win32::local_offset_minutes;
 use serde_json::Value;
 
 use crate::cli::parse_protocol_url;
@@ -55,15 +56,19 @@ pub(super) fn normalize_unix_ms(raw: i64) -> Option<i64> {
     }
 }
 
-/// Formats a Unix millisecond timestamp as `HH:MM` (today UTC) or
+/// Formats a Unix millisecond timestamp in local time as `HH:MM` (today) or
 /// `YYYY-MM-DD HH:MM` (older days) using Hinnant's civil-from-days algorithm.
 pub(super) fn format_unix_ms_timestamp(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
+    let local = |ms: i64| {
+        let secs = ms.div_euclid(1000);
+        secs + local_offset_minutes(secs) * 60
+    };
+    let secs = local(ms);
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400);
     let hour = sod / 3600;
     let minute = (sod % 3600) / 60;
-    let today_days = current_unix_ms().div_euclid(1000).div_euclid(86_400);
+    let today_days = local(current_unix_ms()).div_euclid(86_400);
     if days == today_days {
         format!("{hour:02}:{minute:02}")
     } else {

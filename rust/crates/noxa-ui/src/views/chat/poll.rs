@@ -1,5 +1,7 @@
 //! Poll card.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use egui::{
     Align2, CornerRadius, CursorIcon, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
     accesskit::Role, pos2, vec2,
@@ -7,7 +9,16 @@ use egui::{
 
 use crate::model::{UiAction, safe_unit_f32, sanitize_display_text};
 use crate::theme::Theme;
-use crate::widgets::{BadgeTone, Icon, badge_pill, inline_icon};
+use crate::widgets::{BadgeTone, ButtonVariant, Icon, badge_pill, button_enabled, inline_icon};
+
+fn time_left(seconds: i64) -> String {
+    let minutes = seconds.max(1).div_euclid(60) + i64::from(seconds.rem_euclid(60) > 0);
+    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+        (0, 0, m) => format!("{m} min"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, h, _) => format!("{d} d {h} h"),
+    }
+}
 
 /// Proportional progress-bar Poll card (`midnight.css .poll-card`).
 pub(super) fn render_poll_card(
@@ -17,6 +28,17 @@ pub(super) fn render_poll_card(
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let left = poll.closes_at - now;
+    let closed = poll.closed || (poll.closes_at > 0 && left <= 0);
+    let can_vote = !closed && !poll.busy;
+    if !closed && poll.closes_at > 0 {
+        // Keeps the remaining time current and closes the card on time.
+        let next = u64::try_from(left.clamp(1, 30)).unwrap_or(30);
+        ui.ctx().request_repaint_after(Duration::from_secs(next));
+    }
     let safe_q = sanitize_display_text(&poll.question);
     egui::Frame::NONE
         .fill(c.bg_panel)
@@ -32,7 +54,7 @@ pub(super) fn render_poll_card(
                         .strong()
                         .color(c.text),
                 );
-                if poll.closed {
+                if closed {
                     badge_pill(ui, theme, "Closed", BadgeTone::Neutral);
                 }
             });
@@ -48,17 +70,17 @@ pub(super) fn render_poll_card(
                 let safe_opt = sanitize_display_text(&opt.label);
                 let (rect, resp) = ui.allocate_exact_size(
                     vec2(bar_w, 32.0),
-                    if poll.closed {
-                        Sense::hover()
-                    } else {
+                    if can_vote {
                         Sense::click()
+                    } else {
+                        Sense::hover()
                     },
                 );
                 resp.widget_info(|| {
-                    WidgetInfo::selected(Role::Button, !poll.closed, opt.voted_by_self, &safe_opt)
+                    WidgetInfo::selected(Role::Button, can_vote, opt.voted_by_self, &safe_opt)
                 });
                 if ui.is_rect_visible(rect) {
-                    let base_bg = if resp.hovered() && !poll.closed {
+                    let base_bg = if resp.hovered() && can_vote {
                         c.bg_hover
                     } else {
                         c.bg_raised
@@ -114,7 +136,7 @@ pub(super) fn render_poll_card(
                         c.text,
                     );
                 }
-                if !poll.closed && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                if can_vote && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     actions.push(UiAction::VotePoll {
                         poll_id: poll.id.clone(),
                         option_id: opt.id.clone(),
@@ -123,18 +145,99 @@ pub(super) fn render_poll_card(
                 ui.add_space(4.0);
             }
 
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} total {}",
-                    poll.total_votes,
-                    if poll.total_votes == 1 {
-                        "vote"
-                    } else {
-                        "votes"
-                    }
-                ))
-                .font(theme.typography.mono_font(theme.typography.xs))
-                .color(c.text_faint),
+            let mut status = format!(
+                "{} {}",
+                poll.total_votes,
+                if poll.total_votes == 1 {
+                    "voter"
+                } else {
+                    "voters"
+                }
             );
+            if !closed && poll.closes_at > 0 {
+                status.push_str(&format!(" · closes in {}", time_left(left)));
+            }
+            if poll.busy {
+                status.push_str(" · updating…");
+            }
+            ui.label(
+                egui::RichText::new(status)
+                    .font(theme.typography.mono_font(theme.typography.xs))
+                    .color(c.text_faint),
+            );
+            if let Some(error) = &poll.error {
+                ui.label(
+                    egui::RichText::new(sanitize_display_text(error))
+                        .size(theme.typography.sm)
+                        .color(c.danger),
+                );
+            }
+            // The server decides who may close it, so moderators see it too.
+            if !closed
+                && let Ok(message_id) = poll.id.parse()
+                && button_enabled(ui, theme, "Close poll", ButtonVariant::Ghost, can_vote).clicked()
+            {
+                actions.push(UiAction::ClosePoll(message_id));
+            }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{PollItem, PollOptionItem};
+    use crate::theme::ThemeId;
+
+    /// Labels and disabled state of everything the card shows.
+    fn shown(poll: &PollItem) -> Vec<(String, bool)> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let theme = Theme::from_id(ThemeId::default());
+        theme.apply(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            render_poll_card(ui, &theme, poll, &mut Vec::new());
+        });
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .expect("accesskit")
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                let text = n.label().or_else(|| n.value())?;
+                Some((text.to_owned(), n.is_disabled()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn card_shows_failures_and_locks_while_a_request_runs() {
+        let mut poll = PollItem {
+            id: "5".to_owned(),
+            options: vec![PollOptionItem {
+                label: "Tea".to_owned(),
+                ..Default::default()
+            }],
+            closes_at: i64::MAX / 2000,
+            error: Some("Poll failed: no permission".to_owned()),
+            ..Default::default()
+        };
+        let labels = shown(&poll);
+        assert!(labels.contains(&("Poll failed: no permission".to_owned(), false)));
+        assert!(labels.contains(&("Tea".to_owned(), false)));
+        assert!(labels.iter().any(|(l, _)| l.contains("closes in")));
+        poll.busy = true;
+        let labels = shown(&poll);
+        assert!(labels.contains(&("Tea".to_owned(), true)));
+        assert!(labels.contains(&("Close poll".to_owned(), true)));
+        poll.closes_at = 1;
+        assert!(shown(&poll).contains(&("Closed".to_owned(), false)));
+    }
+
+    #[test]
+    fn time_left_rounds_up() {
+        assert_eq!(time_left(1), "1 min");
+        assert_eq!(time_left(3_660), "1 h 1 min");
+        assert_eq!(time_left(90_000), "1 d 1 h");
+    }
 }

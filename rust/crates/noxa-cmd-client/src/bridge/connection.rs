@@ -82,7 +82,6 @@ impl ClientUiBridge {
             .is_empty();
         }
         self.tray.set_connected(true);
-        self.play_sound_cue("connection_connected");
         let settings = self.app.get_settings();
         if (was_reconnecting && settings.updates_check_on_reconnect)
             || (server_recommends_update && settings.updates_auto_install && !self.update_restored)
@@ -99,11 +98,42 @@ impl ClientUiBridge {
         self.ui_state.login.error = Some(msg.clone());
         self.ui_state.login.error_category = Some(name.to_owned());
         self.push_toast("Server error", &msg, ToastTone::Error);
-        self.play_sound_cue(if name == "auth_error" {
-            "connection_failed"
+    }
+
+    /// The server refused an action; the connection itself is fine.
+    pub(super) fn event_server_error(&mut self, origin_tab_id: Option<&str>, payload: &Value) {
+        if self.ui_state.show_login && self.ui_state.login.connecting {
+            self.event_auth_error("servererror", payload);
+            return;
+        }
+        let msg = extract_message_text(payload);
+        let digits = msg.trim_start_matches(|c: char| c.is_ascii_digit());
+        let text = match digits.strip_prefix(':') {
+            Some(rest) if digits.len() < msg.len() => rest.trim_start(),
+            _ => msg.as_str(),
+        };
+        let body = if text.is_empty() {
+            "The server rejected the action."
         } else {
-            "server_error"
-        });
+            text
+        };
+        self.push_toast("Server error", body, ToastTone::Warn);
+        let tab_id = self.target_tab_id(origin_tab_id).unwrap_or_default();
+        if tab_id != self.active_tab_id() {
+            return;
+        }
+        let lower = text.to_ascii_lowercase();
+        let denied = lower
+            .strip_prefix("insufficient permission")
+            .is_some_and(|rest| rest.starts_with([':', ' ']))
+            || lower
+                .strip_prefix("permission denied")
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+        if denied {
+            self.say("permission_denied");
+        } else {
+            self.cue("server_error");
+        }
     }
 
     pub(super) fn event_intentional_disconnect(
@@ -114,7 +144,10 @@ impl ClientUiBridge {
         if let Some(tid) = payload.as_str().filter(|s| !s.is_empty()).or(origin_tab_id) {
             self.cancel_tab_reconnect(tid);
         }
-        self.play_sound_cue("connection_disconnected");
+        self.clear_speech();
+        self.push_connection_toast("Disconnected", "You left the server.", ToastTone::Info);
+        // Spoken once the tab that takes over has replayed its history.
+        self.cues.farewell = true;
     }
 
     pub(super) fn event_tab_reconnect_disabled(
@@ -189,8 +222,10 @@ impl ClientUiBridge {
             .or_else(|| payload.get("error"))
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let refused = target_tab.is_some_and(|tid| self.reconnect_disabled_tabs.contains(tid));
         let auto_reconnect =
-            name == "tab_disconnected" && self.app.get_settings().reconnect_on_loss;
+            name == "tab_disconnected" && !refused && self.app.get_settings().reconnect_on_loss;
+        let mut first_attempt = false;
         let disconnected_tab_id = if let Some(idx) = self.resolve_target_tab_idx(target_tab) {
             let srv = &mut self.ui_state.servers[idx];
             let tid = srv.tab_id.clone();
@@ -221,13 +256,16 @@ impl ClientUiBridge {
             self.conversations_loaded_tabs.remove(tid);
             if auto_reconnect && !self.reconnect_attempt_by_tab.contains_key(tid) {
                 self.schedule_tab_reconnect(tid.clone(), 1);
+                first_attempt = true;
             }
         }
         self.sync_voice_controllers();
         // `tabs.rs` emits both `tab_disconnected` and `disconnected` for the active
-        // tab; play `connection_lost` once on `tab_disconnected` to avoid double audio.
-        if name == "tab_disconnected" {
-            self.play_sound_cue("connection_lost");
+        // tab; announce the loss once.
+        if name == "tab_disconnected"
+            && let Some(tid) = disconnected_tab_id
+        {
+            self.connection_dropped(&tid, first_attempt);
         }
     }
 
@@ -247,12 +285,51 @@ impl ClientUiBridge {
         {
             self.shutdown_jitter_by_tab.insert(tid, jitter);
         }
-        self.push_toast(
+        let secs = secs.max(1);
+        // Minutes only when exact, so the warning never overstates the time left.
+        let when = if secs % 60 == 0 {
+            format!("The server shuts down in {} min.", secs / 60)
+        } else {
+            format!("The server shuts down in {secs} s.")
+        };
+        self.push_connection_toast("Server maintenance", &when, ToastTone::Warn);
+    }
+
+    pub(super) fn server_event_server_shutdown(&mut self, origin_tab_id: Option<&str>) {
+        let Some(tab_id) = self.target_tab_id(origin_tab_id) else {
+            return;
+        };
+        if self.replaying_tabs.contains(&tab_id) {
+            return;
+        }
+        if tab_id == self.active_tab_id() {
+            self.say("server_shutdown");
+        }
+        self.push_connection_toast(
             "Server maintenance",
-            &format!("Server restarting in {secs}s"),
+            "The server is shutting down.",
             ToastTone::Warn,
         );
-        self.play_speech_cue("server_shutdown");
+        self.arm_shutdown_notice(&tab_id);
+    }
+
+    fn connection_dropped(&mut self, tab_id: &str, reconnecting: bool) {
+        let announced = self.take_shutdown_notice(tab_id);
+        self.presence_mut(tab_id).connection_lost();
+        self.session_ended(tab_id);
+        if announced || tab_id != self.active_tab_id() {
+            return;
+        }
+        self.push_connection_toast(
+            "Connection lost",
+            "The connection to the server was lost.",
+            ToastTone::Warn,
+        );
+        self.connection_cue(tab_id, "connection_lost");
+        if reconnecting && !self.reconnect_disabled_tabs.contains(tab_id) {
+            self.connection_cue(tab_id, "connection_reconnecting");
+        }
+        self.push_system_line(tab_id, "disconnected from server");
     }
 
     pub(super) fn project_tofu_prompt(&mut self, payload: &Value, trust_status: TrustStatus) {
@@ -465,11 +542,20 @@ impl ClientUiBridge {
             if let Some(ref rtid) = reconnected_tab_id {
                 self.reconnect_disabled_tabs.remove(rtid);
             }
-            self.play_sound_cue(if was_reconnecting {
-                "connection_reconnected"
-            } else {
-                "connection_connected"
-            });
+            let now = self.cues.now();
+            if was_reconnecting {
+                self.presence_mut(&result.tab_id).connection_restored(now);
+            }
+            self.reset_watches(&result.tab_id);
+            self.connection_cue(
+                &result.tab_id,
+                if was_reconnecting {
+                    "connection_reconnected"
+                } else {
+                    "connection_connected"
+                },
+            );
+            self.session_started(&result.tab_id);
             // Ensure the Olm ratchet session initializes on authenticated
             // Olm-capable tabs (even before any inbox doorbell arrives)
             // and that the global chat scope key (0) is published.
@@ -588,8 +674,10 @@ impl ClientUiBridge {
                     });
                 }
                 self.push_toast("Certificate changed", &result.error, ToastTone::Error);
+                self.connection_cue(&rtab, "reconnect_failed");
+                return;
             }
-            self.play_sound_cue("connection_failed");
+            self.say("connection_failed");
         } else {
             let pending_reconnect = if matches_pending {
                 self.ui_state.connect_splash = None;
@@ -623,12 +711,14 @@ impl ClientUiBridge {
                     srv.connection_overlay = Some(ConnectionOverlayState::Disconnected {
                         reason: Some(result.error.clone()),
                     });
+                    self.connection_cue(&rtab, "reconnect_failed");
                 }
+                self.push_connection_toast("Connection failed", &result.error, ToastTone::Error);
             } else {
                 self.ui_state.login.error = Some(result.error.clone());
+                self.say("connection_failed");
+                self.push_toast("Connection failed", &result.error, ToastTone::Error);
             }
-            self.push_toast("Connection failed", &result.error, ToastTone::Error);
-            self.play_sound_cue("connection_failed");
         }
     }
 
@@ -681,7 +771,6 @@ impl ClientUiBridge {
                 (srv.addr.clone(), srv.nickname.clone())
             });
         if let Some((addr, nick)) = target {
-            self.play_sound_cue("connection_reconnecting");
             let (pwd, server_pwd) = self
                 .login_password_store
                 .as_ref()
@@ -1102,7 +1191,7 @@ impl ClientUiBridge {
                     reason: Some(err.clone()),
                 });
             }
-            self.push_toast("Reconnect failed", &err, ToastTone::Error);
+            self.push_connection_toast("Reconnect failed", &err, ToastTone::Error);
         }
     }
 

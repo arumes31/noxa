@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -33,7 +32,6 @@ use super::files::{decode_image, friendly_file_error};
 
 /// Files staged for one message.
 const MAX_STAGED: usize = 20;
-const TYPING_INTERVAL: Duration = Duration::from_secs(3);
 /// `attachment-meta.js` ALPHABET.
 const PEAK_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -104,7 +102,6 @@ pub(super) struct ChatTools {
     pub(super) dialogs: Option<Arc<dyn FileDialogs>>,
     next_id: u64,
     jobs: HashMap<String, UploadJob>,
-    typing: HashMap<(String, ConversationKey), Instant>,
     /// Tabs whose size limit was asked for.
     info_loaded: HashSet<String>,
     emoji_loaded: HashSet<String>,
@@ -690,35 +687,11 @@ impl ClientUiBridge {
 
     // --- Typing and server limits ---
 
+    /// The signal to the others is sent by `pump_typing_out`.
     fn typing(&mut self) {
-        let Some((tab_id, conversation)) = self.visible_target() else {
-            return;
-        };
-        self.load_size_limit(&tab_id);
-        let now = Instant::now();
-        let key = (tab_id.clone(), conversation.clone());
-        let recent = self.chat_tools.typing.get(&key);
-        if recent.is_some_and(|t| now.duration_since(*t) < TYPING_INTERVAL) {
-            return;
+        if let Some((tab_id, _)) = self.visible_target() {
+            self.load_size_limit(&tab_id);
         }
-        self.chat_tools
-            .typing
-            .retain(|_, t| now.duration_since(*t) < TYPING_INTERVAL);
-        self.chat_tools.typing.insert(key, now);
-        let target = self
-            .ui_state
-            .active_server()
-            .and_then(|srv| self.target(srv, &conversation));
-        let app = Arc::clone(&self.app);
-        self.spawn_task(async move {
-            // The app respects "hide chat activity"; a lost signal is no error.
-            let _ = match target {
-                Some(Target::Channel(id)) => app.send_typing_for_tab(&tab_id, id, "").await,
-                Some(Target::Peer(uid)) => app.send_typing_for_tab(&tab_id, 0, &uid).await,
-                Some(Target::Group(id)) => app.send_conversation_typing_for_tab(&tab_id, &id).await,
-                Some(Target::Server) | None => Ok(()),
-            };
-        });
     }
 
     fn load_size_limit(&mut self, tab_id: &str) {
@@ -1000,6 +973,13 @@ impl ClientUiBridge {
         });
         let tab_id = srv.tab_id.clone();
         self.load_server_emoji(&tab_id);
+    }
+
+    /// Another user changed the list; it is loaded once the picker needs it.
+    pub(super) fn reload_server_emoji(&mut self, tab_id: &str) {
+        if self.chat_tools.emoji_loaded.remove(tab_id) {
+            self.load_server_emoji(tab_id);
+        }
     }
 
     fn load_server_emoji(&mut self, tab_id: &str) {
@@ -1500,7 +1480,6 @@ impl ClientUiBridge {
             }
             job.tab_id != tab_id
         });
-        tools.typing.retain(|(tab, _), _| tab != tab_id);
         tools.logical_ids.retain(|(tab, _), _| tab != tab_id);
         tools.info_loaded.remove(tab_id);
         tools.emoji_loaded.remove(tab_id);

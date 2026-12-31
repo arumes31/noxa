@@ -15,6 +15,7 @@ use crate::host::DesktopWindowHost;
 
 use super::ClientUiBridge;
 use super::events::BridgeEvent;
+use super::settings::supported_hotkey_settings;
 
 /// Snapshot of the last tray presentation pushed to [`BridgeTrayBackend`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -159,11 +160,12 @@ impl DesktopHooks for BridgeDesktopHooks {
     }
 
     fn apply_hotkey_profile(&self, profile: &str) {
-        let settings = self
-            .settings_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let settings = supported_hotkey_settings(
+            &self
+                .settings_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         let _ = self.hotkeys.apply_hotkey_profile(profile, &settings);
     }
 
@@ -195,9 +197,11 @@ pub type OsTrayBackendFactory =
     Box<dyn FnOnce(noxa_client_win32::Win32TrayCallbacks) -> Option<Arc<dyn TrayBackend>>>;
 
 impl ClientUiBridge {
+    /// The window closes after the goodbye; `App` bounds how long that may take.
     pub(super) fn event_app_closing(&mut self) {
-        self.app.complete_close();
-        self.host.close();
+        if !self.say_goodbye() {
+            self.app.complete_close();
+        }
     }
 
     pub(super) fn apply_tray_command(&mut self, event: &str, _payload: Option<&str>) {
@@ -249,7 +253,7 @@ impl ClientUiBridge {
             "tray_registration_restored" => {
                 self.host.set_os_tray(true);
             }
-            "tray_quit" => self.host.close(),
+            "tray_quit" => self.action_quit(),
             _ => {}
         }
     }
@@ -267,8 +271,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_quit(&mut self) {
-        self.app.complete_close();
-        self.host.close();
+        self.app.quit();
     }
 
     pub(super) fn action_copy_text(&mut self, text: String) {

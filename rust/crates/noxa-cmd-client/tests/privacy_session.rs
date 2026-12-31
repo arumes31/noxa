@@ -177,8 +177,10 @@ async fn blocking_hides_a_channel_member_and_unblocking_brings_the_messages_back
     );
     let before = alerts(&client);
     channel_chat(&mut client, &tab, 3, EVE, "live eve");
+    assert_eq!(alerts(&client), before);
     channel_chat(&mut client, &tab, 4, BOB, "live bob");
     assert_eq!(ids(&server(&client).messages), [2, 4]);
+    let before = alerts(&client);
     // A channel that is not open would count as unread.
     let data = json!({"id": 5, "from_unique_id": EVE, "channel_id": 99, "text": "elsewhere"});
     let chat = json!({"type": "chat", "data": data});

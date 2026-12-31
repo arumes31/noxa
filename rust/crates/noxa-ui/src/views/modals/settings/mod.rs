@@ -40,12 +40,12 @@ pub(crate) struct SettingsFeatureAvailability {
 }
 
 pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatureAvailability {
-    read_receipts_and_typing: false,
+    read_receipts_and_typing: true,
     link_previews: false,
-    auto_away: false,
-    join_leave_alerts: false,
-    connection_alerts: false,
-    notification_snooze: false,
+    auto_away: true,
+    join_leave_alerts: true,
+    connection_alerts: true,
+    notification_snooze: true,
     audio_engine: false,
     video_capture: false,
     overlay_safe_zones: false,

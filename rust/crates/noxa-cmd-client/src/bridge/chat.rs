@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::e2ee_hooks::DmDecryptOutcome;
 
+use super::activity::{lists_user, preview_line};
 use super::channels::initials_of;
 use super::chat_tools::{ChatOutcome, message_preview};
 use super::events::{BridgeAsyncOutcome, BridgeEvent, LOCAL_RATCHET_MSG_ID_BASE, wake_repaint};
@@ -89,13 +90,20 @@ fn recompute_thread_counts(messages: &mut [ChatMessageItem]) {
     }
 }
 
-/// Prefixes `text` with a Markdown quote of the message it answers.
+/// Longest part of an answered message that travels along as a quote.
+const QUOTE_CHARS: usize = 80;
+
+/// Prefixes `text` with a short Markdown quote of the message it answers.
 fn quote_reply(reply: &ReplyPreview, text: &str) -> String {
     let excerpt = reply
         .excerpt
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    let excerpt = match excerpt.char_indices().nth(QUOTE_CHARS) {
+        Some((end, _)) => format!("{}…", excerpt[..end].trim_end()),
+        None => excerpt,
+    };
     format!("> {}: {excerpt}\n\n{text}", reply.author_name)
 }
 
@@ -680,7 +688,13 @@ impl ClientUiBridge {
                     ..Default::default()
                 });
             }
-            if !is_self {
+            let client_msg_id = obj
+                .get("client_msg_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if is_self {
+                self.track_own_dm(&tab_id, client_msg_id, id);
+            } else {
                 if !view_matches {
                     srv.unread_count = srv.unread_count.saturating_add(1);
                 }
@@ -691,21 +705,32 @@ impl ClientUiBridge {
                     .find(|d| d.id == dm_id)
                     .map(|d| d.last_timestamp.clone())
                     .unwrap_or_default();
-                let text = message_preview(&text);
-                self.push_notification(&title, &text, &ts_label);
-                self.push_toast(&title, &text, ToastTone::Info);
-                self.maybe_show_native_toast(&tab_id, &dm_id, &title, &text, true);
-                self.play_sound_cue("dm");
+                self.dm_received(&tab_id, author_uid, client_msg_id);
+                if obj.get("offline").and_then(Value::as_bool) == Some(true) {
+                    self.batch_offline_dm(&tab_id, &dm_id, &title);
+                } else {
+                    let preview = preview_line(&text);
+                    self.notify_message(&tab_id, &dm_id, &title, &preview, &ts_label, 0);
+                }
             }
         } else if !is_self {
+            self.clear_typing(&tab_id, author_uid);
+            let muted = self.is_channel_muted(&tab_id, channel_id);
+            let mentioned = lists_user(&obj, "mentions", &self_uid)
+                || lists_user(&obj, "role_mentions", &self_uid);
             let srv = &mut self.ui_state.servers[target_idx];
-            if channel_id != 0 && !view_matches {
+            let count_unread = channel_id != 0 && !view_matches && !muted;
+            if count_unread {
                 if let Some(ch) = srv.channels.iter_mut().find(|c| c.id == channel_id) {
                     ch.unread_count = ch.unread_count.saturating_add(1);
+                    ch.mention_count = ch.mention_count.saturating_add(u32::from(mentioned));
                 }
                 srv.unread_count = srv.unread_count.saturating_add(1);
+                srv.has_mention |= mentioned && !is_active_tab;
             }
-            self.play_sound_cue("channel_message");
+            self.notify_channel_message(
+                &tab_id, channel_id, id, &obj, &self_uid, &text, e2ee_state,
+            );
         }
         self.sync_unread_tray();
     }
@@ -731,8 +756,7 @@ impl ClientUiBridge {
             srv.last_submitted_draft = None;
         }
         srv.restore_failed_send(&conversation, text, reply_to, error.clone());
-        self.push_toast("Message not sent", &error, ToastTone::Error);
-        self.play_sound_cue("server_error");
+        self.push_answer_toast("Message not sent", &error, ToastTone::Error);
     }
 
     pub(super) fn outcome_send_message_succeeded(&mut self, tab_id: String, send_seq: u64) {
@@ -843,6 +867,14 @@ impl ClientUiBridge {
         if let Some(srv) = self.ui_state.active_server_mut()
             && let Some(msg) = srv.messages.iter().find(|m| m.id == msg_id).cloned()
         {
+            if msg.unquotable {
+                self.push_toast(
+                    "Reply",
+                    "Deleted and disappearing messages cannot be quoted.",
+                    ToastTone::Warn,
+                );
+                return;
+            }
             srv.sync_composer();
             srv.reply_to = Some(ReplyPreview {
                 message_id: msg.id,
@@ -1181,7 +1213,7 @@ impl ClientUiBridge {
             .iter()
             .position(|s| !tab_id.is_empty() && s.tab_id == tab_id)
         else {
-            self.push_toast(
+            self.push_answer_toast(
                 "Message not sent",
                 "The server tab for this message is no longer open.",
                 ToastTone::Error,
@@ -1234,7 +1266,7 @@ impl ClientUiBridge {
         let reply_preview = reply_to_id.and_then(|rid| {
             self.scoped_messages
                 .get(&(tab_id.clone(), msg_scope))
-                .and_then(|msgs| msgs.iter().find(|m| m.id == rid))
+                .and_then(|msgs| msgs.iter().find(|m| m.id == rid && !m.unquotable))
                 .map(|m| ReplyPreview {
                     message_id: m.id,
                     author_name: m.author_name.clone(),
@@ -1312,7 +1344,7 @@ impl ClientUiBridge {
             {
                 srv.restore_failed_send(&conversation, text, reply_preview, err.clone());
             }
-            self.push_toast("Message not sent", &err, ToastTone::Error);
+            self.push_answer_toast("Message not sent", &err, ToastTone::Error);
         }
     }
 
@@ -1382,6 +1414,7 @@ impl ClientUiBridge {
     }
 
     fn delete_tab_message(&mut self, tab_id: &str, msg_id: u64) {
+        self.forget_notification(tab_id, msg_id);
         if let Some(srv) = self
             .ui_state
             .servers
@@ -1539,5 +1572,11 @@ mod tests {
             excerpt: "first\nsecond".to_owned(),
         };
         assert_eq!(quote_reply(&reply, "yes"), "> Alice: first second\n\nyes");
+        let long = ReplyPreview {
+            excerpt: "ä".repeat(QUOTE_CHARS + 1),
+            ..reply
+        };
+        let quoted = format!("> Alice: {}…\n\nyes", "ä".repeat(QUOTE_CHARS));
+        assert_eq!(quote_reply(&long, "yes"), quoted);
     }
 }

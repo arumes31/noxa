@@ -123,6 +123,12 @@ pub struct ResolvedAudioCue {
 /// Platform audio playback backend for UI sound and spoken cues.
 pub trait AudioPlaybackBackend: Send + Sync {
     fn play_cue(&self, cue: &ResolvedAudioCue, gain: f32) -> Result<(), String>;
+    /// Plays a WAV that is not in the catalog, such as a spoken name.
+    fn play_wav(&self, _tag: &'static str, _wav: &[u8], _gain: f32) -> Result<(), String> {
+        Ok(())
+    }
+    /// Stops only what was started with this cue id or tag.
+    fn stop_cue(&self, _tag: &'static str) {}
     fn stop_all(&self);
 }
 
@@ -142,6 +148,7 @@ impl AudioPlaybackBackend for NullAudioPlayback {
 #[derive(Debug, Default)]
 pub struct RecordingAudioPlayback {
     played: Mutex<Vec<(ResolvedAudioCue, f32)>>,
+    stopped: Mutex<Vec<&'static str>>,
 }
 
 impl RecordingAudioPlayback {
@@ -158,7 +165,20 @@ impl RecordingAudioPlayback {
             .clone()
     }
 
+    /// Tags stopped one by one, in order.
+    #[must_use]
+    pub fn stopped(&self) -> Vec<&'static str> {
+        self.stopped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn clear(&self) {
+        self.stopped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.played
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -173,6 +193,24 @@ impl AudioPlaybackBackend for RecordingAudioPlayback {
             .unwrap_or_else(|e| e.into_inner())
             .push((cue.clone(), gain));
         Ok(())
+    }
+
+    fn play_wav(&self, tag: &'static str, _wav: &[u8], gain: f32) -> Result<(), String> {
+        let cue = ResolvedAudioCue {
+            id: tag,
+            kind: AudioCueKind::Sound,
+            relative_asset_path: String::new(),
+            resolved_path: None,
+            gain: 1.0,
+        };
+        self.play_cue(&cue, gain)
+    }
+
+    fn stop_cue(&self, tag: &'static str) {
+        self.stopped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tag);
     }
 
     fn stop_all(&self) {}
@@ -198,7 +236,15 @@ impl Win32AudioPlayback {
 impl AudioPlaybackBackend for Win32AudioPlayback {
     fn play_cue(&self, cue: &ResolvedAudioCue, gain: f32) -> Result<(), String> {
         let wav_bytes = self.resolver.load_wav_bytes(&cue.relative_asset_path)?;
-        self.player.play_wav_bytes(&wav_bytes, gain)
+        self.play_wav(cue.id, &wav_bytes, gain)
+    }
+
+    fn play_wav(&self, tag: &'static str, wav: &[u8], gain: f32) -> Result<(), String> {
+        self.player.play_wav_bytes_tagged(tag, wav, gain)
+    }
+
+    fn stop_cue(&self, tag: &'static str) {
+        self.player.stop_tag(tag);
     }
 
     fn stop_all(&self) {

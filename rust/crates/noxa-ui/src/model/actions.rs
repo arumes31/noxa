@@ -123,6 +123,14 @@ pub enum UiAction {
     CopyText(String),
     ToggleCompactMode,
     ToggleDnd,
+    DismissAnnouncement,
+    DismissPokes,
+    /// `status` is `online`, `away`, `busy` or `invisible`.
+    SetStatus {
+        status: String,
+        message: String,
+    },
+    ClosePoll(u64),
     ToggleAlwaysOnTop,
     DisconnectCurrentTab,
 
@@ -224,6 +232,7 @@ pub enum UiAction {
         id: String,
         confirm_unexported: bool,
     },
+    /// Mutes notifications for that many minutes; 0 ends it.
     SnoozeNotifications(i32),
     PreviewSoundCue {
         cue_id: String,
@@ -413,6 +422,14 @@ impl fmt::Debug for UiAction {
             Self::CopyText(_) => f.write_str("CopyText([REDACTED])"),
             Self::ToggleCompactMode => f.write_str("ToggleCompactMode"),
             Self::ToggleDnd => f.write_str("ToggleDnd"),
+            Self::DismissAnnouncement => f.write_str("DismissAnnouncement"),
+            Self::DismissPokes => f.write_str("DismissPokes"),
+            Self::SetStatus { status, message } => f
+                .debug_struct("SetStatus")
+                .field("status", status)
+                .field("message", message)
+                .finish(),
+            Self::ClosePoll(v) => f.debug_tuple("ClosePoll").field(v).finish(),
             Self::ToggleAlwaysOnTop => f.write_str("ToggleAlwaysOnTop"),
             Self::DisconnectCurrentTab => f.write_str("DisconnectCurrentTab"),
             Self::ToggleMicMute => f.write_str("ToggleMicMute"),
