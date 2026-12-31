@@ -240,6 +240,7 @@ pub enum BridgeAsyncOutcome {
     ConversationHistoryLoaded {
         tab_id: String,
         conversation_id: String,
+        before_id: i64,
         result: Result<ConversationResult, String>,
     },
     ScreenShareSourcesLoaded {

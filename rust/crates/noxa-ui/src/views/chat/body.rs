@@ -17,14 +17,11 @@ use super::rich_text::reset_link_menu;
 use super::tools::{render_file_strip, take_dropped_files};
 use crate::animations::AnimationClock;
 use crate::model::{
-    CenterViewMode, ChatMessageItem, ComposerScope, ConversationKey, LinkPreviews, ServerTabState,
-    UiAction, sanitize_display_text,
+    CenterViewMode, ChatMessageItem, ComposerScope, ConversationKey, LinkPreviews, OlderMessages,
+    ServerTabState, UiAction, sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button};
-
-/// Space above and below the messages.
-const LOG_MARGIN: f32 = 14.0;
 
 /// Per-conversation measured row-height cache for variable-height virtualization.
 #[derive(Clone, Default)]
@@ -35,6 +32,46 @@ struct ChatHeightCache {
     /// log is not at its end.
     offset: f32,
     anchor: Option<(u64, f32)>,
+}
+
+/// Space above and below the messages.
+const LOG_MARGIN: f32 = 14.0;
+/// Height of the line above the first message.
+const HISTORY_LINE: f32 = 34.0;
+/// Older messages load when the log is this close to its beginning.
+const LOAD_OLDER_AT: f32 = 200.0;
+
+/// Says whether there are older messages; clicking the error tries again.
+fn render_history_line(ui: &mut Ui, theme: &Theme, older: OlderMessages) -> bool {
+    let rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(ui.available_width(), HISTORY_LINE),
+    );
+    // Exactly the height the rows count on, without item spacing.
+    ui.add_space(HISTORY_LINE);
+    let builder =
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::centered_and_justified(
+                egui::Direction::LeftToRight,
+            ));
+    let mut line = ui.new_child(builder);
+    let ui = &mut line;
+    let text = match older {
+        OlderMessages::Failed => {
+            let label = "Could not load older messages. Try again";
+            return button(ui, theme, label, ButtonVariant::Ghost).clicked();
+        }
+        OlderMessages::None => "Beginning of the conversation",
+        _ => "Loading older messages…",
+    };
+    ui.label(
+        egui::RichText::new(text)
+            .size(theme.typography.xs)
+            .italics()
+            .color(theme.colors.text_faint),
+    );
+    false
 }
 
 fn message_layout_fingerprint(
@@ -318,8 +355,15 @@ pub(super) fn render_chat_body_and_composer(
     let show_previews = previews.enabled && !private;
     let mut no_previews = LinkPreviews::default();
 
+    let older = srv.older_messages;
+    let history_line = !needs_filter
+        && match older {
+            OlderMessages::Unknown => false,
+            OlderMessages::None => true,
+            _ => srv.connected,
+        };
     let mut offsets = Vec::with_capacity(visible_count + 1);
-    offsets.push(0.0_f32);
+    offsets.push(if history_line { HISTORY_LINE } else { 0.0 });
     for pos in 0..visible_count {
         let msg_idx = filtered_indices.as_ref().map_or(pos, |v| v[pos]);
         let msg = &srv.messages[msg_idx];
@@ -350,11 +394,11 @@ pub(super) fn render_chat_body_and_composer(
 
     // Rows above the first visible one appeared or were measured: stay with it.
     let id_at = |pos: usize| srv.messages[filtered_indices.as_ref().map_or(pos, |v| v[pos])].id;
-    let moved = cache.anchor.and_then(|(id, y)| {
+    let anchor = cache.anchor.and_then(|(id, y)| {
         let pos = (0..visible_count).find(|&pos| id_at(pos) == id)?;
-        let by = offsets[pos] - y;
-        (by.abs() > 0.5).then_some(by)
+        Some((pos, offsets[pos] - y))
     });
+    let moved = anchor.map(|(_, by)| by).filter(|by| by.abs() > 0.5);
 
     let list_builder = egui::UiBuilder::new()
         .id_salt(if embedded {
@@ -368,9 +412,13 @@ pub(super) fn render_chat_body_and_composer(
     let mut height_changed = false;
     let mut open_thread_local: Option<u64> = None;
 
+    let mut retry_older = false;
     let scrolled = ui.scope_builder(list_builder, |ui| {
         let mut area = ScrollArea::vertical();
         if let Some(by) = moved {
+            // The new place can lie past the end of the old content; without this
+            // the area takes it for a pull over the edge and springs back.
+            ui.spacing_mut().scroll.kinetic.rubber_band = false;
             area = area.vertical_scroll_offset((cache.offset + by).max(0.0));
         }
         // Every conversation has its own place; a new one starts at the end.
@@ -421,7 +469,11 @@ pub(super) fn render_chat_body_and_composer(
                         let last = (offsets.partition_point(|&y| y <= viewport.max.y) + 1)
                             .min(visible_count);
 
-                        let top_space = offsets[first];
+                        let mut top_space = offsets[first];
+                        if first == 0 && history_line {
+                            retry_older = render_history_line(ui, theme, older);
+                            top_space = 0.0;
+                        }
                         if top_space > 0.0 {
                             ui.add_space(top_space);
                         }
@@ -467,7 +519,13 @@ pub(super) fn render_chat_body_and_composer(
                                 ui.add_space(if grouped { 2.0 } else { theme.spacing.row_gap });
                             }
                             let measured = (ui.cursor().min.y - y0).max(18.0);
-let fp = message_layout_fingerprint(msg, grouped, bubble_mode, editing == Some(msg.id), show_previews);
+                            let fp = message_layout_fingerprint(
+                                msg,
+                                grouped,
+                                bubble_mode,
+                                editing == Some(msg.id),
+                                show_previews,
+                            );
                             let prev = cache.heights.insert(msg.id, (fp, measured));
                             if prev.map(|(_, h)| (h - measured).abs()).unwrap_or(10.0) > 0.5 {
                                 height_changed = true;
@@ -486,12 +544,22 @@ let fp = message_layout_fingerprint(msg, grouped, bubble_mode, editing == Some(m
     cache.offset = scrolled.state.clamped_offset().y;
     let end = scrolled.content_size.y - scrolled.inner_rect.height();
     cache.anchor = (cache.offset < end - 1.0 && visible_count > 0).then(|| {
-        let pos = offsets
+        let first = offsets
             .partition_point(|&y| y + LOG_MARGIN <= cache.offset)
             .saturating_sub(1)
             .min(visible_count - 1);
+        // A row that was just measured cannot hold the place: it grows itself.
+        let pos = anchor
+            .filter(|_| height_changed)
+            .map_or(first, |(pos, _)| pos);
         (id_at(pos), offsets[pos])
     });
+    if history_line
+        && visible_count > 0
+        && (retry_older || older == OlderMessages::More && cache.offset < LOAD_OLDER_AT)
+    {
+        actions.push(UiAction::LoadOlderMessages);
+    }
 
     take_editing(ui, srv);
     if let Some(key) = previews.lightbox.clone() {
@@ -512,6 +580,10 @@ let fp = message_layout_fingerprint(msg, grouped, bubble_mode, editing == Some(m
 
     ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
     if height_changed {
+        if moved.is_some() {
+            // Do not show older messages before their rows are measured.
+            ui.ctx().request_discard("older messages were measured");
+        }
         ui.ctx().request_repaint();
     }
 }

@@ -56,8 +56,8 @@ use noxa_client::settings::Settings;
 use noxa_client::tofu::KnownServers;
 use noxa_client_updater::{ReconnectCoordinator, RestartHooks, UpdateInfo, UpdaterEngine};
 use noxa_ui::{
-    ActiveCallState, ChatMessageItem, DialogState, NoxaUiShell, SettingsDraft, Theme, ToastTone,
-    UiAction, UiState, UpdaterPhase, sanitize_display_text,
+    ActiveCallState, ChatMessageItem, DialogState, NoxaUiShell, OlderMessages, SettingsDraft,
+    Theme, ToastTone, UiAction, UiState, UpdaterPhase, sanitize_display_text,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -299,6 +299,8 @@ pub struct ClientUiBridge {
     pre_deafen_muted: HashMap<String, bool>,
     tab_muted_fallback: HashMap<String, (bool, bool)>,
     scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
+    /// What lies before the loaded messages; 1:1 messages are always complete.
+    older_messages: HashMap<(String, ChatScope), OlderMessages>,
     channel_history_loaded: HashSet<(String, i64)>,
     channel_history_in_flight: HashSet<(String, i64)>,
     preview_queues: HashMap<String, previews::PreviewQueue>,
@@ -717,6 +719,7 @@ impl ClientUiBridge {
             pre_deafen_muted: HashMap::new(),
             tab_muted_fallback: HashMap::new(),
             scoped_messages: HashMap::new(),
+            older_messages: HashMap::new(),
             channel_history_loaded: HashSet::new(),
             channel_history_in_flight: HashSet::new(),
             preview_queues: HashMap::new(),
@@ -1023,7 +1026,7 @@ impl ClientUiBridge {
         self.poll_voice();
         self.watch_mic_check();
         self.sync_admin_panel_active_tab();
-        self.drain_audio_ends();
+        count += self.drain_audio_ends();
         self.forget_new_webhook();
         self.end_left_recording();
         if count > 0 {

@@ -21,12 +21,13 @@ use noxa_client_win32::{FileDialogs, FileKind};
 use noxa_netproto::{DiscussionRequest, DiscussionResult};
 use noxa_ui::{
     AttachmentSource, ChatToolAction, ComposerPanel, ConversationKey, DiscussionsPanel, EmojiPanel,
-    PendingAttachment, RecorderPhase, ServerEmoji, ServerTabState, ToastTone, UploadItem,
-    VoicePlayback, VoiceRecorder, record_emoji_use, sanitize_display_text,
+    PendingAttachment, RecorderPhase, ReplyPreview, ServerEmoji, ServerTabState, ToastTone,
+    UploadItem, VoicePlayback, VoiceRecorder, record_emoji_use, sanitize_display_text,
 };
 use tokio::sync::mpsc;
 
 use super::ClientUiBridge;
+use super::chat::quote_reply;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::files::{decode_image, friendly_file_error};
 
@@ -74,6 +75,8 @@ pub(super) struct UploadJob {
     /// Duration and waveform of a voice message.
     voice: Option<(i64, String)>,
     token: Option<String>,
+    /// The message this file answers.
+    reply: Option<ReplyPreview>,
     operation_id: String,
     canceled: Arc<AtomicBool>,
 }
@@ -319,11 +322,25 @@ async fn upload(app: &App, job: &UploadJob) -> Result<String, String> {
     Ok(format_file_ref(storage, key, &meta, name))
 }
 
+/// The message that carries an uploaded file, and the message it answers.
+fn token_message(job: &UploadJob, token: &str) -> (String, i64) {
+    match (&job.reply, &job.target) {
+        (None, _) => (token.to_owned(), 0),
+        // No reply field on the wire: the reference travels inside the encrypted text.
+        (Some(reply), Target::Peer(_) | Target::Group(_)) => (quote_reply(reply, token), 0),
+        (Some(reply), _) => (
+            token.to_owned(),
+            i64::try_from(reply.message_id).unwrap_or(0),
+        ),
+    }
+}
+
 async fn send_token(app: &App, job: &UploadJob, token: &str) -> Result<(), String> {
+    let (text, reply_to) = token_message(job, token);
     let (scope, target) = match &job.target {
         Target::Group(group) => {
             return app
-                .send_conversation_for_tab(&job.tab_id, group, token, &job.operation_id)
+                .send_conversation_for_tab(&job.tab_id, group, &text, &job.operation_id)
                 .await
                 .map(|_| ());
         }
@@ -331,8 +348,15 @@ async fn send_token(app: &App, job: &UploadJob, token: &str) -> Result<(), Strin
         Target::Server => ("global", String::new()),
         Target::Peer(uid) => ("direct", uid.clone()),
     };
-    app.send_chat_operation_for_tab(&job.tab_id, scope, &target, token, 0, &job.operation_id)
-        .await
+    app.send_chat_operation_for_tab(
+        &job.tab_id,
+        scope,
+        &target,
+        &text,
+        reply_to,
+        &job.operation_id,
+    )
+    .await
 }
 
 /// Reads names and sizes of chosen files.
@@ -363,7 +387,7 @@ fn stage_paths(paths: Vec<PathBuf>) -> (Vec<PendingAttachment>, Option<String>) 
     (files, problem)
 }
 
-fn encode_png(image: &egui::ColorImage) -> Result<Vec<u8>, String> {
+pub(super) fn encode_png(image: &egui::ColorImage) -> Result<Vec<u8>, String> {
     let [width, height] = image.resolution();
     let pixels: Vec<u8> = image
         .pixels()
@@ -814,11 +838,22 @@ impl ClientUiBridge {
             return Some(text);
         }
         let tab_id = srv.tab_id.clone();
+        // Without text the first file is the answer.
+        let reply = text
+            .trim()
+            .is_empty()
+            .then(|| srv.last_submitted_draft.take())
+            .flatten()
+            .and_then(|(_, reply)| reply);
         let mut jobs = Vec::new();
         for file in files {
             if let Some(job) = self.new_job(&tab_id, &conversation, file.name, file.source, None) {
                 jobs.push(job);
             }
+        }
+        if let Some(first) = jobs.first_mut() {
+            first.reply = reply;
+            self.chat_tools.jobs.insert(first.id.clone(), first.clone());
         }
         let after = TextAfterFiles {
             tab_id,
@@ -851,6 +886,7 @@ impl ClientUiBridge {
             source,
             voice,
             token: None,
+            reply: None,
             operation_id: new_client_msg_id(),
             canceled: Arc::default(),
         };
@@ -1140,7 +1176,8 @@ impl ClientUiBridge {
         );
     }
 
-    pub(super) fn drain_audio_ends(&mut self) {
+    /// Applies the ends of recordings and playbacks and returns how many there were.
+    pub(super) fn drain_audio_ends(&mut self) -> usize {
         let ends = std::mem::take(
             &mut *self
                 .chat_tools
@@ -1148,9 +1185,11 @@ impl ClientUiBridge {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        let count = ends.len();
         for outcome in ends {
             self.outcome_chat(outcome);
         }
+        count
     }
 
     fn recorder_open(&self) -> bool {
@@ -1196,7 +1235,10 @@ impl ClientUiBridge {
         let mut finished = None;
         if let Some(recorder) = self.recorder() {
             match event {
-                VoiceNoteEvent::Level { elapsed_ms, db } => {
+                // A level may arrive after the end, which does not wait in the queue.
+                VoiceNoteEvent::Level { elapsed_ms, db }
+                    if recorder.phase == RecorderPhase::Recording =>
+                {
                     recorder.elapsed_ms = elapsed_ms;
                     recorder.level_db = db;
                 }
@@ -1214,7 +1256,7 @@ impl ClientUiBridge {
                     recorder.phase = RecorderPhase::Ready;
                     recorder.error = Some(error);
                 }
-                VoiceNoteEvent::Position { .. } => {}
+                VoiceNoteEvent::Level { .. } | VoiceNoteEvent::Position { .. } => {}
             }
         }
         if finished.is_some() {
@@ -1433,6 +1475,10 @@ impl ClientUiBridge {
         if run != self.chat_tools.playback_run {
             return;
         }
+        if !matches!(event, VoiceNoteEvent::Position { .. }) {
+            // The run is over; a position still in the queue must not move it again.
+            self.chat_tools.playback_run += 1;
+        }
         let playback = self
             .chat_tab_mut(tab_id)
             .and_then(|s| s.voice_playback.as_mut());
@@ -1518,6 +1564,23 @@ mod tests {
         assert_eq!(decode_peaks(&text), [12, 51, 100, 100]);
     }
 
+    impl ClientUiBridge {
+        /// A finished recording in the visible conversation, without a microphone.
+        pub(in crate::bridge) fn set_recording(&mut self, ogg: &[u8]) {
+            self.chat_tools.recording_place = self.visible_target();
+            self.chat_tools.recording = Some(Recording {
+                ogg: Arc::from(ogg),
+                duration_ms: 1500,
+                peaks: vec![1.0],
+            });
+            self.ui_state.active_server_mut().unwrap().composer_panel =
+                ComposerPanel::Voice(VoiceRecorder {
+                    phase: RecorderPhase::Ready,
+                    ..Default::default()
+                });
+        }
+    }
+
     fn bridge_with_recording() -> ClientUiBridge {
         let host = Arc::new(crate::host::HeadlessWindowHost::default());
         let mut bridge = ClientUiBridge::new(crate::bridge::BridgeConfig::with_host(host));
@@ -1535,11 +1598,7 @@ mod tests {
         bridge.ui_state.active_server_idx = 0;
         let conversation = ConversationKey::Channel(1);
         bridge.chat_tools.recording_place = Some(("a".to_owned(), conversation));
-        bridge.chat_tools.recording = Some(Recording {
-            ogg: Arc::from(*b"OggS"),
-            duration_ms: 900,
-            peaks: vec![1.0],
-        });
+        bridge.set_recording(b"OggS");
         bridge
     }
 
@@ -1612,6 +1671,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn progress_after_the_end_changes_nothing() {
+        let mut bridge = bridge_with_recording();
+        let run = bridge.chat_tools.playback_run;
+        let playback = |event| ChatOutcome::Playback {
+            run,
+            tab_id: "a".to_owned(),
+            event,
+        };
+        bridge.ui_state.servers[0].voice_playback = Some(VoicePlayback {
+            playing: true,
+            position_ms: 800,
+            ..Default::default()
+        });
+        while bridge.drain_events() > 0 {}
+        bridge.reporter().audio(VoiceNoteEvent::Finished, playback);
+        assert_eq!(bridge.drain_events(), 1, "the window must repaint");
+        bridge.outcome_chat(playback(VoiceNoteEvent::Position {
+            position_ms: 900,
+            duration_ms: 900,
+        }));
+        let shown = bridge.ui_state.servers[0].voice_playback.as_ref().unwrap();
+        assert_eq!((shown.playing, shown.position_ms), (false, 0));
+
+        let run = bridge.chat_tools.recording_run;
+        let elapsed = bridge.recorder().unwrap().elapsed_ms;
+        let event = VoiceNoteEvent::Level {
+            elapsed_ms: elapsed + 5,
+            db: -9.0,
+        };
+        bridge.outcome_chat(ChatOutcome::Recording { run, event });
+        assert_eq!(bridge.recorder().unwrap().elapsed_ms, elapsed);
+    }
+
+    #[tokio::test]
     async fn a_late_poll_answer_leaves_a_newer_form_alone() {
         let mut bridge = bridge_with_recording();
         let form = |submission| {
@@ -1635,6 +1728,41 @@ mod tests {
             bridge.ui_state.servers[0].composer_panel,
             ComposerPanel::None
         );
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_text_goes_with_the_first_file() {
+        let mut bridge = bridge_with_recording();
+        let reply = ReplyPreview {
+            message_id: 7,
+            author_name: "Bob".to_owned(),
+            excerpt: "hi".to_owned(),
+        };
+        let mut send = |text: &str| {
+            let srv = &mut bridge.ui_state.servers[0];
+            srv.last_submitted_draft = Some((text.to_owned(), Some(reply.clone())));
+            srv.outgoing_attachments = ["a.txt", "b.txt"]
+                .map(|name| PendingAttachment {
+                    id: 1,
+                    name: name.to_owned(),
+                    size_bytes: 1,
+                    source: AttachmentSource::Bytes(Arc::from(&b"x"[..])),
+                })
+                .into();
+            bridge.chat_tools.jobs.clear();
+            let scope = noxa_ui::ComposerScope::Channel;
+            bridge.send_files_first(1, None, scope, text.to_owned(), Some(7));
+            let mut jobs: Vec<_> = bridge.chat_tools.jobs.values().cloned().collect();
+            jobs.sort_by(|a, b| a.name.cmp(&b.name));
+            jobs
+        };
+        let mut jobs = send("");
+        assert_eq!(token_message(&jobs[0], "T"), ("T".to_owned(), 7));
+        assert_eq!(token_message(&jobs[1], "T"), ("T".to_owned(), 0));
+        jobs[0].target = Target::Peer("bob".to_owned());
+        assert_eq!(token_message(&jobs[0], "T").0, "> Bob: hi\n\nT");
+        // With text the text is the answer.
+        assert_eq!(token_message(&send("yes")[0], "T"), ("T".to_owned(), 0));
     }
 
     #[test]
