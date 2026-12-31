@@ -398,7 +398,6 @@ impl ChatContentExtension {
 
     pub(crate) async fn acknowledge_chat(
         &self,
-        server: &TcpServer,
         client: &Client,
         msg: &ChatSend,
         disposition: &str,
@@ -407,20 +406,19 @@ impl ChatContentExtension {
         if !msg.ack_requested {
             return Ok(());
         }
-        server
-            .write_committed_reply(
-                client,
-                MSG_CHAT_ACCEPTED,
-                &ChatAccepted {
-                    client_msg_id: msg.client_msg_id.clone(),
-                    channel_id: msg.channel_id.clone(),
-                    to_unique_id: msg.to_unique_id.clone(),
-                    to_client_id: msg.to_client_id.clone(),
-                    disposition: disposition.to_string(),
-                    message_id,
-                },
-            )
-            .await
+        // Queued: the caller may hold a policy lease.
+        client.queue_message(
+            MSG_CHAT_ACCEPTED,
+            &ChatAccepted {
+                client_msg_id: msg.client_msg_id.clone(),
+                channel_id: msg.channel_id.clone(),
+                to_unique_id: msg.to_unique_id.clone(),
+                to_client_id: msg.to_client_id.clone(),
+                disposition: disposition.to_string(),
+                message_id,
+            },
+            COMMITTED_REPLY_TIMEOUT,
+        )
     }
 
     pub(crate) async fn echo_accepted_direct(
@@ -432,9 +430,8 @@ impl ChatContentExtension {
     ) -> Result<(), DispatchError> {
         if msg.ack_requested {
             let frame = Frame::new(MSG_EVENT.raw(), payload.to_vec());
-            return server
-                .write_frame_with_ceiling(client, &frame, COMMITTED_REPLY_TIMEOUT)
-                .await;
+            client.queue_frame(frame, COMMITTED_REPLY_TIMEOUT);
+            return Ok(());
         }
         if let Some(bc) = server.deps.broadcast.as_ref() {
             let _ = bc.broadcast_to_client(&client.id(), payload);
@@ -873,8 +870,7 @@ impl ChatContentExtension {
             .await?;
         server.metrics_sink().inc_chat_message("direct");
         self.push_direct(client, &chat.to_unique_id);
-        self.acknowledge_chat(server, client, &msg, CHAT_RELAYED, 0)
-            .await
+        self.acknowledge_chat(client, &msg, CHAT_RELAYED, 0).await
     }
 
     async fn send_direct_by_unique_id(
@@ -974,9 +970,7 @@ impl ChatContentExtension {
                 .await?;
             server.metrics_sink().inc_chat_message("direct");
             self.push_direct(client, &msg.to_unique_id);
-            return self
-                .acknowledge_chat(server, client, msg, CHAT_QUEUED, 0)
-                .await;
+            return self.acknowledge_chat(client, msg, CHAT_QUEUED, 0).await;
         }
 
         let Some(auth) = server.deps.auth.as_ref() else {
@@ -1072,8 +1066,7 @@ impl ChatContentExtension {
         self.echo_accepted_direct(server, client, msg, payload)
             .await?;
         self.push_direct(client, &msg.to_unique_id);
-        self.acknowledge_chat(server, client, msg, CHAT_QUEUED, 0)
-            .await
+        self.acknowledge_chat(client, msg, CHAT_QUEUED, 0).await
     }
 
     pub(crate) fn push_direct(&self, client: &Client, to_unique_id: &str) {

@@ -1253,7 +1253,7 @@ impl ChatContentExtension {
                     guard.finish(false);
                 }
                 return self
-                    .acknowledge_chat(server, client, msg, CHAT_STORED, message_id)
+                    .acknowledge_chat(client, msg, CHAT_STORED, message_id)
                     .await;
             }
         }
@@ -1291,7 +1291,7 @@ impl ChatContentExtension {
         server
             .push_mentions(client, channel_id, mention_body, &mentioned)
             .await;
-        self.acknowledge_chat(server, client, msg, CHAT_STORED, message_id)
+        self.acknowledge_chat(client, msg, CHAT_STORED, message_id)
             .await
     }
 
@@ -1726,7 +1726,14 @@ impl ChatContentExtension {
             resp.truncated = truncated;
         }
         server
-            .write_message(client, MSG_CHAT_HISTORY_RESPONSE, &resp)
+            .write_if_allowed(
+                client,
+                origin,
+                msg.channel_id,
+                &Capability::READ_HISTORY,
+                MSG_CHAT_HISTORY_RESPONSE,
+                &resp,
+            )
             .await
     }
 
@@ -1813,8 +1820,11 @@ impl ChatContentExtension {
             .scope_key_bundle(msg.channel_id, &member_pub, &gens)
             .await;
         server
-            .write_message(
+            .write_if_allowed(
                 client,
+                origin,
+                msg.channel_id,
+                &Capability::READ_HISTORY,
                 MSG_CHAT_KEY_BUNDLE,
                 &ChatKeyBundle {
                     channel_id: msg.channel_id,
@@ -2415,7 +2425,14 @@ impl ChatContentExtension {
             resp.truncated = truncated;
         }
         server
-            .write_message(client, MSG_CHAT_PINS_RESPONSE, &resp)
+            .write_if_allowed(
+                client,
+                origin,
+                msg.channel_id,
+                &Capability::READ_HISTORY,
+                MSG_CHAT_PINS_RESPONSE,
+                &resp,
+            )
             .await
     }
 

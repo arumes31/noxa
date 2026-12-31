@@ -186,7 +186,7 @@ impl Drop for ExclusiveFlagGuard {
 /// `reload()` reconciles cleanly.
 struct CloseOnDrop {
     closed: Arc<AtomicBool>,
-    armed: bool,
+    left_closed: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl CloseOnDrop {
@@ -194,24 +194,20 @@ impl CloseOnDrop {
         closed.store(true, Ordering::Release);
         Self {
             closed,
-            armed: true,
+            left_closed: None,
         }
     }
 
     fn disarm_and_reopen(mut self) {
-        self.armed = false;
+        self.left_closed = None;
         self.closed.store(false, Ordering::Release);
-    }
-
-    fn disarm_keep_closed(mut self) {
-        self.armed = false;
     }
 }
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        if self.armed {
-            self.closed.store(true, Ordering::Release);
+        if let Some(left_closed) = self.left_closed.take() {
+            left_closed();
         }
     }
 }
@@ -231,6 +227,7 @@ pub struct FullAuthorityHandle<B, R> {
     policy_gate: Arc<AsyncRwLock<()>>,
     exclusive_active: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
+    recovering: Arc<AtomicBool>,
 }
 
 impl<B, R> FullAuthorityHandle<B, R> {
@@ -241,12 +238,70 @@ impl<B, R> FullAuthorityHandle<B, R> {
             policy_gate: Arc::new(AsyncRwLock::new(())),
             exclusive_active: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
+            recovering: Arc::new(AtomicBool::new(false)),
         }
     }
 
     #[must_use]
     pub fn inner(&self) -> &Arc<Authority<B, R>> {
         &self.inner
+    }
+}
+
+impl<B, R> FullAuthorityHandle<B, R>
+where
+    B: PolicyBackend + Send + Sync + 'static,
+    R: Fn(&dyn AuthContext, &RoleEvaluator, &RoleEvaluator) -> Result<(), AuthzError>
+        + Send
+        + Sync
+        + 'static,
+{
+    /// Closes the authority. If it is still closed when the guard goes, a task
+    /// loads the stored policy until that works.
+    fn close_guard(&self) -> CloseOnDrop {
+        let mut guard = CloseOnDrop::new(Arc::clone(&self.closed));
+        let inner = Arc::downgrade(&self.inner);
+        let policy_gate = Arc::clone(&self.policy_gate);
+        let exclusive_active = Arc::clone(&self.exclusive_active);
+        let closed = Arc::clone(&self.closed);
+        let recovering = Arc::clone(&self.recovering);
+        guard.left_closed = Some(Box::new(move || {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            if recovering.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            runtime.spawn(async move {
+                let mut delay = Duration::from_millis(250);
+                loop {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                    let Some(inner) = inner.upgrade() else {
+                        return;
+                    };
+                    let handle = Self {
+                        inner,
+                        policy_gate: Arc::clone(&policy_gate),
+                        exclusive_active: Arc::clone(&exclusive_active),
+                        closed: Arc::clone(&closed),
+                        recovering: Arc::clone(&recovering),
+                    };
+                    if closed.load(Ordering::Acquire)
+                        && let Err(err) = RolePolicyAuthority::reload(&handle).await
+                    {
+                        tracing::warn!(error = %err, "loading the role policy failed; it is repeated");
+                        continue;
+                    }
+                    recovering.store(false, Ordering::Release);
+                    // Closed again before the flag was back: nobody else started.
+                    if !closed.load(Ordering::Acquire) || recovering.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                }
+            });
+        }));
+        guard
     }
 }
 
@@ -326,7 +381,7 @@ where
         .await
         .map_err(|_| AuthzError::DeadlineExceeded)?;
         let _flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
-        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
+        let close_guard = self.close_guard();
         let inner = Arc::clone(&self.inner);
         let res = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT);
@@ -337,8 +392,6 @@ where
         .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?;
         if res.is_ok() {
             close_guard.disarm_and_reopen();
-        } else {
-            close_guard.disarm_keep_closed();
         }
         res
     }
@@ -432,7 +485,7 @@ where
         if let Some(validate_fn) = validate {
             validate_fn().await?;
         }
-        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
+        let close_guard = self.close_guard();
         let inner = Arc::clone(&self.inner);
         let res = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_MUTATION_TIMEOUT);
@@ -445,7 +498,7 @@ where
             | Err(
                 AuthzError::RoleForbidden | AuthzError::RoleInvalid(_) | AuthzError::RoleConflict,
             ) => close_guard.disarm_and_reopen(),
-            Err(_) => close_guard.disarm_keep_closed(),
+            Err(_) => drop(close_guard),
         }
         res
     }
@@ -482,7 +535,7 @@ where
         }
         // Mark authority closed BEFORE commit() runs so cancellation or panic
         // after persistence leaves the authority fail-closed until reload().
-        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
+        let close_guard = self.close_guard();
         let commit_res = commit().await;
         let inner = Arc::clone(&self.inner);
         let res = tokio::task::spawn_blocking(move || {
@@ -499,7 +552,7 @@ where
                 | AuthzError::LifecycleUnchanged
                 | AuthzError::RoleConflict,
             ) => close_guard.disarm_and_reopen(),
-            Err(_) => close_guard.disarm_keep_closed(),
+            Err(_) => drop(close_guard),
         }
         res
     }
@@ -512,7 +565,7 @@ where
         .await
         .map_err(|_| AuthzError::DeadlineExceeded)?;
         let _flag = ExclusiveFlagGuard::enter(&self.exclusive_active);
-        let close_guard = CloseOnDrop::new(Arc::clone(&self.closed));
+        let close_guard = self.close_guard();
         let inner = Arc::clone(&self.inner);
         let res = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT);
@@ -522,8 +575,6 @@ where
         .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))?;
         if res.is_ok() {
             close_guard.disarm_and_reopen();
-        } else {
-            close_guard.disarm_keep_closed();
         }
         res
     }
@@ -776,7 +827,7 @@ impl RolePolicyAuthority for InMemoryRoleAuthority {
         if let Some(hook) = self.reconcile.read().await.as_ref()
             && let Err(cause) = hook(&before_eval, &after_eval)
         {
-            close_guard.disarm_keep_closed();
+            drop(close_guard);
             return Err(AuthzError::EnforcementPending {
                 committed: Box::new(next),
                 cause: Some(Box::new(cause)),
@@ -836,7 +887,7 @@ impl RolePolicyAuthority for InMemoryRoleAuthority {
                     st.pending_policy = Some((*p).clone());
                     st.revision = p.revision;
                     st.closed = true;
-                    close_guard.disarm_keep_closed();
+                    drop(close_guard);
                     return Err(AuthzError::EnforcementPending {
                         committed: p,
                         cause: Some(Box::new(error)),
@@ -851,13 +902,13 @@ impl RolePolicyAuthority for InMemoryRoleAuthority {
                     self.state.write().unwrap_or_else(|e| e.into_inner()).closed = false;
                     close_guard.disarm_and_reopen();
                 } else {
-                    close_guard.disarm_keep_closed();
+                    drop(close_guard);
                 }
                 return Err(error);
             }
         };
         if next.revision <= before_policy.revision {
-            close_guard.disarm_keep_closed();
+            drop(close_guard);
             return Err(AuthzError::Unavailable(None));
         }
         let before_eval = RoleEvaluator::new(before_policy).map_err(AuthzError::from)?;
@@ -871,7 +922,7 @@ impl RolePolicyAuthority for InMemoryRoleAuthority {
         if let Some(hook) = self.reconcile.read().await.as_ref()
             && let Err(cause) = hook(&before_eval, &after_eval)
         {
-            close_guard.disarm_keep_closed();
+            drop(close_guard);
             return Err(AuthzError::EnforcementPending {
                 committed: Box::new(next),
                 cause: Some(Box::new(cause)),
@@ -911,7 +962,7 @@ impl RolePolicyAuthority for InMemoryRoleAuthority {
         if let Some(hook) = self.reconcile.read().await.as_ref()
             && let Err(cause) = hook(&before_eval, &after_eval)
         {
-            close_guard.disarm_keep_closed();
+            drop(close_guard);
             return Err(cause);
         }
         {

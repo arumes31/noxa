@@ -1373,12 +1373,7 @@ impl RolesAdminExtension {
                 let Ok(frame) = noxa_netproto::encode(MSG_CHANNEL_KEY, &sealed) else {
                     return;
                 };
-                let Some(_wguard) = client.wmu.lock_timeout(METADATA_WRITE_CEILING).await else {
-                    return;
-                };
-                let _ = client
-                    .write_frame_with_timeout(&frame, METADATA_WRITE_CEILING)
-                    .await;
+                client.queue_frame(frame, METADATA_WRITE_CEILING);
             }));
         }
         for h in handles {

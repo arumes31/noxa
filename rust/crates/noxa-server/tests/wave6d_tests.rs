@@ -869,11 +869,7 @@ fn make_client(
     nick: &str,
     user_id: i64,
     channel_id: i64,
-) -> (
-    Arc<Client>,
-    DuplexStream,
-    tokio::sync::mpsc::Receiver<Vec<u8>>,
-) {
+) -> (Arc<Client>, DuplexStream, noxa_broadcast::Receiver) {
     let (server_end, client_end) = duplex(65536);
     let client = Client::new(
         id.to_string(),

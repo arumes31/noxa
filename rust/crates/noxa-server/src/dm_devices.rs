@@ -424,12 +424,10 @@ impl TcpServer {
                     // Match Go's echoAcceptedDirect: write acknowledged self-echo
                     // directly before MsgChatAccepted so a full broadcast queue
                     // cannot silently drop sender history.
-                    self.write_frame_with_ceiling(
-                        client,
-                        &Frame::new(MSG_EVENT.raw(), payload),
+                    client.queue_frame(
+                        Frame::new(MSG_EVENT.raw(), payload),
                         COMMITTED_REPLY_TIMEOUT,
-                    )
-                    .await?;
+                    );
                 } else if let Some(bc) = self.deps.broadcast.as_ref()
                     && let Err(err) = bc.broadcast_to_client(&client.id(), &payload)
                 {
@@ -522,8 +520,7 @@ impl TcpServer {
             self.push_direct(client, &msg.to_unique_id);
         }
         if msg.ack_requested {
-            self.write_committed_reply(
-                client,
+            client.queue_message(
                 MSG_CHAT_ACCEPTED,
                 &ChatAccepted {
                     to_unique_id: msg.to_unique_id.clone(),
@@ -531,8 +528,8 @@ impl TcpServer {
                     disposition: CHAT_QUEUED.to_string(),
                     ..Default::default()
                 },
-            )
-            .await?;
+                COMMITTED_REPLY_TIMEOUT,
+            )?;
         }
         Ok(())
     }

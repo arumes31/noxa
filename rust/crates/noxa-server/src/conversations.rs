@@ -1297,6 +1297,18 @@ impl ChatContentExtension {
             }
         }
 
+        if !mutation {
+            return server
+                .write_if_allowed(
+                    client,
+                    origin,
+                    req.channel_id,
+                    &Capability::READ_HISTORY,
+                    MSG_DISCUSSION_RESULT,
+                    &result,
+                )
+                .await;
+        }
         server
             .write_committed_reply(client, MSG_DISCUSSION_RESULT, &result)
             .await

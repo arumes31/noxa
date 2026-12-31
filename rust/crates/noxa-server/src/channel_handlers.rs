@@ -35,9 +35,6 @@ use crate::shield::audit_with_detail;
 /// Bounded concurrency for stopping recordings across deleted channel subtrees.
 pub const MAX_CONCURRENT_DELETED_RECORDER_STOPS: usize = 8;
 
-/// Bounded concurrency for key-rotation fan-out (`runReconcileFanout`).
-const MAX_CONCURRENT_KEY_FANOUT: usize = 16;
-
 /// Broadcast payload for `channel_deleted`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ChannelDeletedEvent {
@@ -735,38 +732,21 @@ impl ChatContentExtension {
             let cfg = server.cfg.read().unwrap_or_else(|e| e.into_inner());
             cfg.chat_key_rotate_min_secs
         };
-        if window_secs > 0
-            && let (Ok(handle), Some(srv_arc)) =
-                (tokio::runtime::Handle::try_current(), server.upgrade_self())
+        if window_secs <= 0
+            && do_rotate_and_redistribute(server, self.chat_keys.as_deref(), scope).await
         {
-            {
-                let mut pending = self.rot_pending.lock().unwrap_or_else(|e| e.into_inner());
-                if !pending.insert(scope) {
-                    // A timer is already armed for this scope; this leave rides along.
-                    return;
-                }
-            }
-            let pending_arc = Arc::clone(&self.rot_pending);
-            let chat_keys = self.chat_keys.clone();
-            let window = Duration::from_secs(window_secs as u64);
-            let mut stop_rx = srv_arc.stop_tx.subscribe();
-            handle.spawn(async move {
-                let stopped = tokio::select! {
-                    _ = tokio::time::sleep(window) => false,
-                    _ = stop_rx.wait_for(|&s| s) => true,
-                };
-                {
-                    let mut pending = pending_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    pending.remove(&scope);
-                }
-                if !stopped {
-                    do_rotate_and_redistribute(&srv_arc, chat_keys.as_deref(), scope).await;
-                }
-            });
             return;
         }
-
-        do_rotate_and_redistribute(server, self.chat_keys.as_deref(), scope).await;
+        let Some(srv) = server.upgrade_self() else {
+            do_rotate_and_redistribute(server, self.chat_keys.as_deref(), scope).await;
+            return;
+        };
+        let first = Duration::from_secs(window_secs.max(1) as u64);
+        let chat_keys = self.chat_keys.clone();
+        server.rotate_until_done(&self.rot_pending, scope, first, move || {
+            let (srv, chat_keys) = (Arc::clone(&srv), chat_keys.clone());
+            async move { do_rotate_and_redistribute(&srv, chat_keys.as_deref(), scope).await }
+        });
     }
 
     async fn acknowledge_join(
@@ -1169,177 +1149,115 @@ impl ChatContentExtension {
 
 /// Performs one scope-key rotation and fans out the new generation to eligible
 /// online members and subscribers with bounded concurrency, strictly outside
-/// `role_metadata_mu`. Fails closed if `server.role_evaluator()` is unavailable.
+/// `role_metadata_mu`. The key changes at once; a delivery waits for a running
+/// policy change. Returns `false` when the rotation must be tried again.
 async fn do_rotate_and_redistribute(
     server: &TcpServer,
     chat_keys: Option<&ChatKeyManager>,
     scope: i64,
-) {
-    // Skipping the rotation would leave the departed member a valid key.
-    if let Some(authority) = server.deps.authority.as_ref() {
-        let _ = authority.wait_for_policy_change().await;
+) -> bool {
+    let Some(deliveries) = rotate_and_seal(server, chat_keys, scope).await else {
+        return false;
+    };
+    let Some(srv) = server.upgrade_self() else {
+        for (client, key) in deliveries {
+            server.deliver_sealed_key(&client, scope, &key).await;
+        }
+        return true;
+    };
+    let mut fanout = tokio::task::JoinSet::new();
+    for (client, key) in deliveries {
+        let srv = Arc::clone(&srv);
+        fanout.spawn(async move { srv.deliver_sealed_key(&client, scope, &key).await });
     }
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        // Fail closed when the role policy snapshot is unavailable so keys are
-        // never distributed without checking VIEW_CHANNEL.
-        let evaluator = match server.role_evaluator() {
-            Ok(e) => e,
-            Err(err) => {
-                tracing::warn!(
-                    scope,
-                    error = %err,
-                    "chat key rotation authorization unavailable; skipping redistribution"
-                );
-                return;
-            }
-        };
+    while fanout.join_next().await.is_some() {}
+    true
+}
 
-        let new_gen = if let Some(keys) = chat_keys.filter(|k| k.configured()) {
-            match keys.rotate(scope).await {
-                Ok((generation, _)) => Some(generation),
+const ROTATE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Rotates the key and seals it for everybody in the channel. `None` when the
+/// rotation failed. Only the rotation has a time limit: once the key is new, slow
+/// sealing must not lead to yet another one.
+async fn rotate_and_seal(
+    server: &TcpServer,
+    chat_keys: Option<&ChatKeyManager>,
+    scope: i64,
+) -> Option<Vec<(Arc<Client>, noxa_netproto::ChannelKey)>> {
+    let new_gen = if let Some(keys) = chat_keys.filter(|k| k.configured()) {
+        match tokio::time::timeout(ROTATE_LIMIT, keys.rotate(scope)).await {
+            Ok(Ok((generation, _))) => Some(generation),
+            Ok(Err(err)) => {
+                tracing::warn!(scope, error = %err, "rotating scope key failed");
+                return None;
+            }
+            Err(_) => return None,
+        }
+    } else if let Some(sealer) = server
+        .deps
+        .chat_key_sealer
+        .as_ref()
+        .filter(|s| s.configured())
+    {
+        let rotated = tokio::time::timeout(ROTATE_LIMIT, sealer.rotate_scope_key(scope)).await;
+        if rotated != Ok(true) {
+            return None;
+        }
+        None
+    } else {
+        return Some(Vec::new());
+    };
+
+    let Some(sm) = server.deps.state.as_ref() else {
+        return Some(Vec::new());
+    };
+    let mut recipient_ids = std::collections::BTreeSet::new();
+    for m in sm.channel_members(scope) {
+        recipient_ids.insert(m.client_id);
+    }
+    for s in sm.channel_subscribers(scope) {
+        recipient_ids.insert(s.client_id);
+    }
+
+    let mut deliveries = Vec::new();
+    for cid in recipient_ids {
+        let Some(c) = server.client_by_id(&cid) else {
+            continue;
+        };
+        if c.session_revoked() || c.is_closed() {
+            continue;
+        }
+        let pub_key = sm
+            .get_client(&cid)
+            .map(|sc| sc.e2e_public_key)
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| c.x25519());
+        if pub_key.is_empty() {
+            continue;
+        }
+        let ck = if let (Some(keys), Some(generation)) = (chat_keys, new_gen) {
+            match keys.seal_for(scope, generation, &pub_key).await {
+                Ok(ck) => ck,
                 Err(err) => {
-                    tracing::warn!(scope, error = %err, "rotating scope key failed");
-                    return;
+                    tracing::warn!(
+                        client_id = %cid,
+                        scope,
+                        error = %err,
+                        "sealing rotated scope key failed"
+                    );
+                    continue;
                 }
             }
-        } else if let Some(sealer) = server
-            .deps
-            .chat_key_sealer
-            .as_ref()
-            .filter(|s| s.configured())
-        {
-            sealer.rotate_scope_key(scope).await;
-            None
-        } else {
-            return;
-        };
-
-        let Some(sm) = server.deps.state.as_ref() else {
-            return;
-        };
-        let mut recipient_ids = std::collections::BTreeSet::new();
-        for m in sm.channel_members(scope) {
-            recipient_ids.insert(m.client_id);
-        }
-        for s in sm.channel_subscribers(scope) {
-            recipient_ids.insert(s.client_id);
-        }
-
-        // Snapshot eligible recipients and pre-seal their channel key payloads
-        // before spawning bounded concurrent writes.
-        let mut deliveries = Vec::new();
-        for cid in recipient_ids {
-            let Some(c) = server.client_by_id(&cid) else {
-                continue;
-            };
-            if c.session_revoked() || c.is_closed() {
-                continue;
-            }
-            if !evaluator
-                .evaluate(c.user_id(), scope, &Capability::VIEW_CHANNEL)
-                .allowed
-            {
-                continue;
-            }
-            let pub_key = sm
-                .get_client(&cid)
-                .map(|sc| sc.e2e_public_key)
-                .filter(|k| !k.is_empty())
-                .unwrap_or_else(|| c.x25519());
-            if pub_key.is_empty() {
-                continue;
-            }
-            let ck = if let (Some(keys), Some(generation)) = (chat_keys, new_gen) {
-                match keys.seal_for(scope, generation, &pub_key).await {
-                    Ok(ck) => ck,
-                    Err(err) => {
-                        tracing::warn!(
-                            client_id = %cid,
-                            scope,
-                            error = %err,
-                            "sealing rotated scope key failed"
-                        );
-                        continue;
-                    }
-                }
-            } else if let Some(sealer) = server.deps.chat_key_sealer.as_ref() {
-                match sealer.seal_current_for(scope, &pub_key).await {
-                    Ok(Some(ck)) => ck,
-                    _ => continue,
-                }
-            } else {
-                continue;
-            };
-            deliveries.push((c, ck));
-        }
-
-        if deliveries.is_empty() {
-            return;
-        }
-
-        // Bounded concurrency fan-out matching Go's runReconcileFanout.
-        // Re-verify fresh channel authorization under the client's role-action
-        // lock right before delivering each sealed key so a policy revocation
-        // or kick that completed during key rotation/sealing blocks delivery.
-        if let Some(srv_arc) = server.upgrade_self() {
-            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_KEY_FANOUT));
-            let mut handles = Vec::with_capacity(deliveries.len());
-            for (c, ck) in deliveries {
-                let srv = Arc::clone(&srv_arc);
-                let sem = Arc::clone(&sem);
-                handles.push(tokio::spawn(async move {
-                    let Ok(_permit) = sem.acquire_owned().await else {
-                        return;
-                    };
-                    let _action = c.lock_role_action().await;
-                    if c.session_revoked() || c.is_closed() {
-                        return;
-                    }
-                    let Ok(fresh_eval) = srv.role_evaluator() else {
-                        return;
-                    };
-                    if !fresh_eval
-                        .evaluate(c.user_id(), scope, &Capability::VIEW_CHANNEL)
-                        .allowed
-                    {
-                        return;
-                    }
-                    if let Err(err) = srv
-                        .write_metadata_reply(&c, noxa_netproto::MSG_CHANNEL_KEY, &ck)
-                        .await
-                    {
-                        tracing::warn!(
-                            client_id = %c.id(),
-                            scope,
-                            error = %err,
-                            "delivering rotated key failed"
-                        );
-                    }
-                }));
-            }
-            for h in handles {
-                let _ = h.await;
+        } else if let Some(sealer) = server.deps.chat_key_sealer.as_ref() {
+            match sealer.seal_current_for(scope, &pub_key).await {
+                Ok(Some(ck)) => ck,
+                _ => continue,
             }
         } else {
-            for (c, ck) in deliveries {
-                let _action = c.lock_role_action().await;
-                if c.session_revoked() || c.is_closed() {
-                    continue;
-                }
-                let Ok(fresh_eval) = server.role_evaluator() else {
-                    continue;
-                };
-                if !fresh_eval
-                    .evaluate(c.user_id(), scope, &Capability::VIEW_CHANNEL)
-                    .allowed
-                {
-                    continue;
-                }
-                let _ = server
-                    .write_metadata_reply(&c, noxa_netproto::MSG_CHANNEL_KEY, &ck)
-                    .await;
-            }
-        }
-    })
-    .await;
+            continue;
+        };
+        deliveries.push((c, ck));
+    }
+
+    Some(deliveries)
 }

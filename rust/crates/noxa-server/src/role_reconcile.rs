@@ -759,18 +759,7 @@ impl RolesAdminExtension {
                         client_clone.close_connection();
                         return;
                     };
-                    let Some(_wguard) = client_clone.wmu.lock_timeout(METADATA_WRITE_CEILING).await
-                    else {
-                        client_clone.close_connection();
-                        return;
-                    };
-                    if client_clone
-                        .write_frame_with_timeout(&frame, METADATA_WRITE_CEILING)
-                        .await
-                        .is_err()
-                    {
-                        client_clone.close_connection();
-                    }
+                    client_clone.queue_frame(frame, METADATA_WRITE_CEILING);
                 }));
             }
             for h in handles {
@@ -785,13 +774,7 @@ impl RolesAdminExtension {
             .into_iter()
             .filter_map(|m| server.client_by_id(&m.client_id))
             .collect();
-        let sem = Arc::new(tokio::sync::Semaphore::new(RECONCILE_FANOUT_WORKERS));
-        let mut handles = Vec::with_capacity(all_clients.len());
         for client in all_clients {
-            let permit = Arc::clone(&sem)
-                .acquire_owned()
-                .await
-                .map_err(|_| AuthzError::Unavailable(None))?;
             let ids: Vec<i64> = server
                 .subscription_set(&client)
                 .into_iter()
@@ -811,39 +794,15 @@ impl RolesAdminExtension {
             let snap_frame = serde_json::to_vec(&snapshot)
                 .ok()
                 .map(|raw| Frame::new(MSG_SNAPSHOT.raw(), raw));
-            handles.push(tokio::spawn(async move {
-                let _permit = permit;
-                let (Some(sub_f), Some(snap_f)) = (sub_frame, snap_frame) else {
-                    client.close_connection();
-                    return;
-                };
-                let Some(_wguard) = client.wmu.lock_timeout(METADATA_WRITE_CEILING).await else {
-                    client.close_connection();
-                    return;
-                };
-                if client
-                    .write_frame_with_timeout(&sub_f, METADATA_WRITE_CEILING)
-                    .await
-                    .is_err()
-                {
-                    client.close_connection();
-                    return;
-                }
-                if client
-                    .write_frame_with_timeout(&snap_f, METADATA_WRITE_CEILING)
-                    .await
-                    .is_err()
-                {
-                    client.close_connection();
-                    return;
-                }
-                if let Some(d) = digest {
-                    client.record_snapshot_digest(d);
-                }
-            }));
-        }
-        for h in handles {
-            let _ = h.await;
+            let (Some(sub_f), Some(snap_f)) = (sub_frame, snap_frame) else {
+                client.close_connection();
+                continue;
+            };
+            client.queue_frame(sub_f, METADATA_WRITE_CEILING);
+            if let Some(d) = digest {
+                client.record_snapshot_digest(d);
+            }
+            client.queue_frame(snap_f, METADATA_WRITE_CEILING);
         }
         Ok(())
     }

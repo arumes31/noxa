@@ -1935,8 +1935,9 @@ pub trait ChatKeySealer: Send + Sync {
         x25519_public_key: &str,
     ) -> Result<Option<ChannelKey>, BackendError>;
 
-    /// Rotates the scope key when a member leaves a channel.
-    async fn rotate_scope_key(&self, scope: i64);
+    /// Rotates the scope key when a member leaves a channel. Returns `false` when
+    /// that failed and must be tried again.
+    async fn rotate_scope_key(&self, scope: i64) -> bool;
 }
 
 /// Shared policy lease returned by [`RoleAuthorityBackend::acquire_shared_policy_lease`].

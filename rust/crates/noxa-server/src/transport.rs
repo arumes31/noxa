@@ -1066,6 +1066,7 @@ impl TcpServer {
                 }
                 None => self.dispatch(&client, &frame).await,
             };
+            client.flush_replies().await;
             client.note_read_wait();
 
             if let Err(err) = dispatch_res {
