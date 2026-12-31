@@ -318,6 +318,7 @@ impl ClientUiBridge {
                     && self.ui_state.admin_panel.invite_channel_id == channel_id
                 {
                     if !res.access.is_empty() {
+                        self.ui_state.admin_panel.invite_link_access = res.access.clone();
                         self.ui_state.admin_panel.invite_access_kind = res.access;
                     }
                     self.ui_state.admin_panel.invite_active = res.active || !res.token.is_empty();
@@ -329,6 +330,7 @@ impl ClientUiBridge {
                             .unwrap_or_default();
                     } else {
                         self.ui_state.admin_panel.invite_url.clear();
+                        self.ui_state.admin_panel.invite_link_access.clear();
                     }
                 }
                 if notify_on_success {
@@ -405,6 +407,7 @@ impl ClientUiBridge {
             self.ui_state.admin_panel.invite_active =
                 !self.ui_state.admin_panel.invite_url.is_empty();
             self.ui_state.admin_panel.invite_access_kind.clear();
+            self.ui_state.admin_panel.invite_link_access.clear();
         }
         self.ui_state.admin_panel.active_tab = tab;
         self.ui_state.dialog = DialogState::Admin;
@@ -848,6 +851,7 @@ impl ClientUiBridge {
         ap.invite_url.clear();
         ap.invite_active = false;
         ap.invite_access_kind.clear();
+        ap.invite_link_access.clear();
         ap.invite_channel_id = 0;
         ap.status_message = None;
     }
@@ -949,6 +953,7 @@ impl ClientUiBridge {
                         self.ui_state.admin_panel.invite_active =
                             !self.ui_state.admin_panel.invite_url.is_empty();
                         self.ui_state.admin_panel.invite_access_kind.clear();
+                        self.ui_state.admin_panel.invite_link_access.clear();
                     }
                     let app = Arc::clone(&self.app);
                     let tx = self.event_tx.clone();

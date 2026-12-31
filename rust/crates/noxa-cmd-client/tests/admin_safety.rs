@@ -28,6 +28,7 @@ fn show_ban_and_invite(client: &mut TestClient) {
     panel.invite_channel_id = CHANNEL;
     panel.invite_url = INVITE_URL.to_owned();
     panel.invite_active = true;
+    panel.invite_link_access = "guest".to_owned();
 }
 
 fn revoke_both(client: &mut TestClient) {
@@ -179,6 +180,14 @@ async fn confirmed_changes_are_shown() {
             panel.bans.is_empty() && panel.invite_url.is_empty() && !panel.invite_active
         })
         .await;
+    assert!(
+        client
+            .bridge
+            .ui_state()
+            .admin_panel
+            .invite_link_access
+            .is_empty()
+    );
     client.close().await;
     server.stop().await;
 }

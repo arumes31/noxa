@@ -83,7 +83,11 @@ pub struct AdminPanelState {
     pub webhooks: Vec<WebhookEntry>,
     pub new_webhook_name: String,
     pub invite_channel_id: i64,
+    /// Kind chosen for the next invite.
     pub invite_access_kind: String,
+    /// Kind of the invite that is live on the server; empty when unknown.
+    #[serde(default)]
+    pub invite_link_access: String,
     pub invite_url: String,
     pub invite_active: bool,
     pub status_message: Option<String>,
