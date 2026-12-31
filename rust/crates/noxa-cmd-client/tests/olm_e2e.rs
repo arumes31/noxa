@@ -231,14 +231,11 @@ async fn private_messages_reach_the_other_side_through_the_real_server() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn private_messages_get_through_while_eight_people_join_voice() {
     const PEOPLE: [&str; 8] = ["Ada", "Ben", "Cleo", "Dan", "Eve", "Finn", "Gina", "Hugo"];
-    let Some(world) = World::new().await else {
+    let Some(world) = World::with_people(&PEOPLE).await else {
         return;
     };
     let mut clients = Vec::new();
     for (i, name) in PEOPLE.into_iter().enumerate() {
-        if i > 1 {
-            world.add_person(name);
-        }
         clients.push(world.client(name, name));
         login(&world.server, &mut clients, i).await;
         secure(&world.server, &mut clients, i).await;

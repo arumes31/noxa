@@ -392,7 +392,14 @@ impl Drop for Scratch {
 
 impl World {
     /// `None` without `NOXA_TEST_DATABASE_URL`.
+    #[allow(dead_code)] // Not every test that includes this file needs it.
     pub async fn new() -> Option<Self> {
+        Self::with_people(&["Ada", "Ben"]).await
+    }
+
+    /// `people` start with Ada and Ben in the order of the alphabet. They are
+    /// created here because a running server keeps the database to itself.
+    pub async fn with_people(people: &[&str]) -> Option<Self> {
         let base = std::env::var("NOXA_TEST_DATABASE_URL").unwrap_or_default();
         if base.trim().is_empty() {
             assert!(
@@ -421,7 +428,7 @@ impl World {
 
         let mut server = Server::new(&dir, url.as_str());
         server.tool("noxa-migrate", &["-timeout", "10m"]);
-        for name in ["Ada", "Ben"] {
+        for &name in people {
             server.tool("noxa-adduser", &["-nickname", name, "-password-stdin"]);
         }
         let store = open_store(url.as_str()).await;
@@ -455,13 +462,6 @@ impl World {
             ben,
             _scratch: scratch,
         })
-    }
-
-    /// Creates an account; its name comes after Ada and Ben.
-    #[allow(dead_code)] // Not every test that includes this file needs it.
-    pub fn add_person(&self, name: &str) {
-        let args = ["-nickname", name, "-password-stdin"];
-        self.server.tool("noxa-adduser", &args);
     }
 
     pub fn client(&self, folder: &'static str, nickname: &'static str) -> Client {
