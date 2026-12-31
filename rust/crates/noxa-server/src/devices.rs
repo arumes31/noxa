@@ -74,6 +74,10 @@ pub const DEVICE_IDLE_WARN: Duration = Duration::from_secs((180 - 14) * 24 * 60 
 /// Frequency of the background idle-device, history, and Olm expiry sweep.
 pub const DEVICE_EXPIRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// How often useless voice and call keys are cleared: 64 of them block their
+/// sender's new ones.
+const OLM_CONTROL_EXPIRY_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Integration bus event type for device changes (`eventbus.DeviceChangedType`).
 pub const EVENTBUS_DEVICE_CHANGED_TYPE: &str = "device.changed";
 
@@ -1885,11 +1889,38 @@ impl TcpServer {
             tokio::time::Instant::now() + DEVICE_EXPIRY_INTERVAL,
             DEVICE_EXPIRY_INTERVAL,
         );
+        let mut controls = tokio::time::interval_at(
+            tokio::time::Instant::now() + OLM_CONTROL_EXPIRY_INTERVAL,
+            OLM_CONTROL_EXPIRY_INTERVAL,
+        );
         loop {
             self.run_device_expiry_pass(OffsetDateTime::now_utc()).await;
-            tokio::select! {
-                _ = stop_rx.wait_for(|&stopped| stopped) => return,
-                _ = ticker.tick() => {}
+            loop {
+                tokio::select! {
+                    _ = stop_rx.wait_for(|&stopped| stopped) => return,
+                    _ = ticker.tick() => break,
+                    _ = controls.tick() => self.expire_stale_olm_controls().await,
+                }
+            }
+        }
+    }
+
+    /// Clears voice and call keys that nobody can use any more.
+    async fn expire_stale_olm_controls(&self) {
+        let Some(adm) = self.deps.olm_admission.as_ref() else {
+            return;
+        };
+        for _ in 0..100 {
+            match tokio::time::timeout(Duration::from_secs(5), adm.expire_pending_olm_controls())
+                .await
+            {
+                Ok(Ok(cleared)) if cleared < 200 => break,
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "Olm pending control sweep failed");
+                    break;
+                }
+                Err(_) => break,
             }
         }
     }
@@ -1926,22 +1957,7 @@ impl TcpServer {
                         Err(_) => break,
                     }
                 }
-                for _ in 0..100 {
-                    match tokio::time::timeout(
-                        Duration::from_secs(5),
-                        adm.expire_pending_olm_controls(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(cleared)) if cleared < 200 => break,
-                        Ok(Ok(_)) => {}
-                        Ok(Err(err)) => {
-                            tracing::warn!(error = %err, "Olm pending control sweep failed");
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
+                self.expire_stale_olm_controls().await;
             }
             for _ in 0..100 {
                 match tokio::time::timeout(Duration::from_secs(5), olm_dir.expire_olm_directory())
