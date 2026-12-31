@@ -37,6 +37,7 @@ const COLLISION_WAIT: Duration = Duration::from_millis(500);
 const COLLISION_RETRIES: u8 = 2;
 const ANSWER_RETRIES: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
 const NET_QUEUE: usize = 1024;
+const MAX_CANDIDATES: usize = 256;
 
 /// The voice signalling of a server connection.
 pub trait VoiceLink: MediaLink {
@@ -552,7 +553,12 @@ impl<L: VoiceLink> Voice<L> {
                 }
             }
             Command::ServerOffer(sdp) => self.server_offer = Some(sdp),
-            Command::Candidate(candidate) => self.server_candidates.push_back(candidate),
+            // They pile up while the server owes us its first description.
+            Command::Candidate(candidate) => {
+                if self.server_candidates.len() < MAX_CANDIDATES {
+                    self.server_candidates.push_back(candidate);
+                }
+            }
             Command::Move(channel, roster) => self.move_channel(channel, roster, clock),
             Command::Speakers(speaking) => self.speaking = speaking,
             Command::LimitsChanged => {
@@ -1066,5 +1072,67 @@ impl<L: VoiceLink> Voice<L> {
         .flatten()
         .chain([self.sample_at])
         .fold(self.tick_at, Instant::min)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use noxa_client::e2ee::MediaKeyRequest;
+
+    use super::*;
+
+    struct Silent;
+
+    impl MediaLink for Silent {
+        async fn identity(&self) -> Result<Identity, MediaReason> {
+            std::future::pending().await
+        }
+        fn current(&self) -> bool {
+            true
+        }
+        async fn ice_servers(&self) -> Vec<IceServer> {
+            Vec::new()
+        }
+        async fn relay_generation(&self) -> Result<u64, String> {
+            Ok(0)
+        }
+        async fn send_key(&self, _: MediaKeyRequest) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl VoiceLink for Silent {
+        async fn offer(&self, _: WebRTCOffer) -> Result<String, String> {
+            std::future::pending().await
+        }
+        async fn answer(&self, _: String) -> Result<(), String> {
+            Ok(())
+        }
+        async fn candidate(&self, _: IceCandidate) -> Result<(), String> {
+            Ok(())
+        }
+        fn limits(&self) -> MediaLimits {
+            MediaLimits::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn early_server_candidates_are_limited() {
+        let config = VoiceConfig {
+            channel: 1,
+            connection: "early-candidates".to_owned(),
+            roster: Vec::new(),
+            publish: Vec::new(),
+            relay_only: false,
+        };
+        let (events, _out) = mpsc::unbounded_channel();
+        let (played, _frames) = mpsc::channel(1);
+        let (stats, _) = watch::channel(TransportStats::default());
+        let mut voice = Voice::new(Arc::new(Silent), config, events, played, stats);
+        for _ in 0..MAX_CANDIDATES * 4 {
+            voice.command(Command::Candidate(IceCandidate::default()), Clock::now());
+        }
+        assert_eq!(voice.server_candidates.len(), MAX_CANDIDATES);
+        assert!(voice.closed.is_none());
     }
 }

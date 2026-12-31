@@ -12,8 +12,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use noxa_client::e2ee::MediaKeyEvent;
-use noxa_client::runtime::private_calls::{CALL_SUB_SCREEN, PrivateCallDescription};
-use noxa_netproto::{CallSession, CallSignal, IceServer, MEDIA_E2EE_VERSION};
+use noxa_client::runtime::private_calls::{
+    CALL_SUB_SCREEN, MAX_CALL_SIGNAL_BODY, PrivateCallDescription,
+};
+use noxa_netproto::{
+    CallSession, CallSignal, IceServer, MAX_CONVERSATION_MEMBERS, MEDIA_E2EE_VERSION,
+};
 use rtc::peer_connection::transport::RTCIceCandidateInit;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
@@ -37,6 +41,12 @@ const CANDIDATE_DELAY: Duration = Duration::from_millis(150);
 const CANDIDATE_BATCH: usize = 16;
 const MAX_CANDIDATES: usize = 64;
 const MAX_SIGNALS: usize = 256;
+/// One participant may send this many signals at once and then one per
+/// interval. An offer costs us an answer, and we may send about 18 a second.
+const SIGNAL_BURST: u32 = 32;
+const SIGNAL_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a signal may wait for the acceptance of its sender.
+const HOLD: Duration = Duration::from_secs(30);
 const NET_QUEUE: usize = 1024;
 const CHANNEL_LABEL: &str = "call-media";
 const AUDIO_SLOTS: [Slot; 2] = [Slot::Mic, Slot::ScreenAudio];
@@ -285,6 +295,14 @@ struct Connection {
     connect_by: Option<Instant>,
     state: LinkState,
     was_connected: bool,
+    /// The participant's camera and screen, as last reported.
+    shares: Option<(bool, bool)>,
+}
+
+struct Held {
+    from: String,
+    description: PrivateCallDescription,
+    until: Instant,
 }
 
 struct Call<L> {
@@ -303,7 +321,9 @@ struct Call<L> {
     connections: BTreeMap<u64, Connection>,
     next_id: u64,
     /// Signals that wait for keys or for the sender's acceptance.
-    held: VecDeque<(String, PrivateCallDescription)>,
+    held: VecDeque<Held>,
+    /// When each participant's signal allowance is full again.
+    allowance: HashMap<String, Instant>,
 
     tick_at: Instant,
     net_tx: mpsc::Sender<NetMsg>,
@@ -333,7 +353,8 @@ impl<L: CallLink> Call<L> {
         let (net_tx, net) = mpsc::channel(NET_QUEUE);
         let (note_tx, notes) = mpsc::unbounded_channel();
         let (key_tx, key_results) = mpsc::unbounded_channel();
-        let (incoming, mut signals) = mpsc::channel::<CallSignal>(MAX_SIGNALS);
+        let (incoming, mut signals) =
+            mpsc::channel::<CallSignal>(MAX_CONVERSATION_MEMBERS * SIGNAL_BURST as usize);
         let (outgoing, mut sends) = mpsc::channel::<Outgoing>(MAX_SIGNALS);
         let mut tasks = JoinSet::new();
         // One worker each way: an offer never overtakes its candidates, and
@@ -372,6 +393,7 @@ impl<L: CallLink> Call<L> {
             connections: BTreeMap::new(),
             next_id: 0,
             held: VecDeque::new(),
+            allowance: HashMap::new(),
             tick_at: Instant::now() + TICK,
             net_tx,
             net,
@@ -510,6 +532,20 @@ impl<L: CallLink> Call<L> {
         for id in gone {
             self.connections.remove(&id);
         }
+        // What somebody sent before leaving is not for their next connection.
+        let mut held = std::mem::take(&mut self.held);
+        held.retain(|h| {
+            let was = before.iter().find(|m| m.unique_id == h.from);
+            !self.blocked.contains(&h.from)
+                && self.call.participant(&h.from).is_some()
+                && was.is_none_or(|m| {
+                    self.accepted(&h.from) && self.client_of(&h.from) == m.client_id
+                })
+        });
+        self.held = held;
+        let call = &self.call;
+        self.allowance
+            .retain(|uid, _| call.participant(uid).is_some());
         // The slowest path may be gone.
         self.report_bitrate();
     }
@@ -542,9 +578,13 @@ impl<L: CallLink> Call<L> {
                 self.offer(id, false).map_err(failed)?;
             }
         }
-        let held = std::mem::take(&mut self.held);
-        for (from, description) in held {
-            self.description(from, description, now).await;
+        self.held.retain(|h| h.until > now);
+        let (ready, waiting) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition::<VecDeque<Held>, _>(|h| self.accepted(&h.from));
+        self.held = waiting;
+        for h in ready {
+            self.description(h.from, h.description, now).await;
         }
         Ok(())
     }
@@ -587,6 +627,7 @@ impl<L: CallLink> Call<L> {
                 connect_by: (!screen).then_some(now + CONNECT_TIMEOUT),
                 state: LinkState::Connecting,
                 was_connected: false,
+                shares: None,
             },
         );
         if !screen {
@@ -634,11 +675,41 @@ impl<L: CallLink> Call<L> {
         }
     }
 
+    fn may_signal(&self, uid: &str) -> bool {
+        !self.blocked.contains(uid) && self.call.participant(uid).is_some()
+    }
+
+    /// Takes a received signal. What a participant sends too much is dropped:
+    /// nobody may end the call for the others or fill our queues.
+    fn signal(&mut self, signal: CallSignal, now: Instant) {
+        if signal.call_id != self.call.id
+            || !self.may_signal(&signal.from)
+            || signal.body.len() > MAX_CALL_SIGNAL_BODY
+        {
+            return;
+        }
+        let full = self.allowance.entry(signal.from.clone()).or_insert(now);
+        let next = (*full).max(now) + SIGNAL_INTERVAL;
+        if next > now + SIGNAL_INTERVAL * SIGNAL_BURST {
+            tracing::debug!("a call participant sends too many signals");
+            return;
+        }
+        *full = next;
+        if self.incoming.try_send(signal).is_err() {
+            tracing::debug!("too many call signals wait");
+        }
+    }
+
     async fn description(&mut self, from: String, d: PrivateCallDescription, now: Instant) {
         if self.keys.is_none() || !self.accepted(&from) {
             // It can overtake the call state that accepts its sender.
-            if self.held.len() < MAX_SIGNALS && !self.blocked.contains(&from) {
-                self.held.push_back((from, d));
+            let theirs = self.held.iter().filter(|h| h.from == from).count();
+            if theirs < SIGNAL_BURST as usize && self.may_signal(&from) {
+                self.held.push_back(Held {
+                    from,
+                    description: d,
+                    until: now + HOLD,
+                });
             }
             return;
         }
@@ -757,14 +828,7 @@ impl<L: CallLink> Call<L> {
         match command {
             Command::Close => self.close(CallEnd::Left),
             Command::Call(call, blocked) => self.call_changed(call, blocked, clock),
-            Command::Signal(signal) => {
-                if signal.call_id == self.call.id
-                    && !self.blocked.contains(&signal.from)
-                    && self.incoming.try_send(signal).is_err()
-                {
-                    self.close(CallEnd::Signaling("too many call signals".to_owned()));
-                }
-            }
+            Command::Signal(signal) => self.signal(signal, clock.mono),
             Command::MediaKey(event) => {
                 let result = match &mut self.keys {
                     Some(keys) => keys.receive(event, clock).map(|_| ()),
@@ -991,6 +1055,10 @@ impl<L: CallLink> Call<L> {
                     if state.e2ee != MEDIA_E2EE_VERSION {
                         return self.close(CallEnd::PeerOutdated(uid));
                     }
+                    let shares = Some((state.camera, state.screen));
+                    if std::mem::replace(&mut c.shares, shares) == shares {
+                        continue;
+                    }
                     self.emit(CallEvent::PeerMedia {
                         uid,
                         camera: state.camera,
@@ -1152,7 +1220,7 @@ fn add_sends(peer: &mut Peer, published: &[Option<Codec>; 4]) -> Result<(), Stri
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
-mod common;
+pub(crate) mod common;
 
 /// Partners that only other apps are: the raw transport plays them.
 #[cfg(test)]
@@ -1504,5 +1572,115 @@ mod tests {
         session.call_changed(all, HashSet::new(), Clock::now());
         let fast = reported().expect("a new target");
         assert!(fast > slow * 5, "{slow} {fast}");
+    }
+
+    /// The session of "b", driven by hand: nothing runs between two awaits.
+    fn by_hand(call: CallSession) -> (Call<Link>, mpsc::UnboundedReceiver<CallEvent>) {
+        let link = Arc::new(Link {
+            servers: Vec::new(),
+            said: Mutex::default(),
+            keys: Mutex::default(),
+        });
+        let config = CallConfig {
+            connection: call.id.clone(),
+            call,
+            uid: "b".to_owned(),
+            blocked: HashSet::new(),
+            publish: Vec::new(),
+        };
+        let (events, out) = mpsc::unbounded_channel();
+        let (played, _) = mpsc::channel(1);
+        let (stats, _) = watch::channel(BTreeMap::new());
+        (Call::new(link, config, events, played, stats), out)
+    }
+
+    fn with_c(id: &str, state: &str) -> CallSession {
+        let mut call = call(id);
+        call.participants.push(CallParticipant {
+            unique_id: "c".to_owned(),
+            client_id: who("c").client_id,
+            state: state.to_owned(),
+            device_id: who("c").device,
+            ..CallParticipant::default()
+        });
+        call
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_signals_neither_ends_the_call_nor_silences_the_others() {
+        let (mut session, _out) = by_hand(with_c("flood", "ringing"));
+        let mut clock = Clock::now();
+        let say = |session: &mut Call<Link>, from: &str, size: usize, clock: Clock| {
+            let before = session.incoming.capacity();
+            let signal = CallSignal {
+                call_id: "flood".to_owned(),
+                from: from.to_owned(),
+                to: "b".to_owned(),
+                body: "x".repeat(size),
+            };
+            session.command(Command::Signal(signal), clock);
+            before - session.incoming.capacity()
+        };
+        let taken = |session: &mut Call<Link>, from: &str, clock| -> usize {
+            (0..1_000).map(|_| say(session, from, 1, clock)).sum()
+        };
+        assert_eq!(taken(&mut session, "stranger", clock), 0);
+        assert_eq!(taken(&mut session, "a", clock), SIGNAL_BURST as usize);
+        assert_eq!(taken(&mut session, "c", clock), SIGNAL_BURST as usize);
+        clock.mono += SIGNAL_INTERVAL * 3;
+        assert_eq!(taken(&mut session, "a", clock), 3);
+        clock.mono += HOLD;
+        assert_eq!(say(&mut session, "a", MAX_CALL_SIGNAL_BODY + 1, clock), 0);
+        assert_eq!(say(&mut session, "a", 1, clock), 1);
+        assert_eq!(session.closed, None);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_signal_ends_with_its_time_or_its_sender() {
+        let (mut session, _out) = by_hand(with_c("held", "accepted"));
+        let start = Clock::now();
+        let offer = || PrivateCallDescription {
+            kind: "offer".to_owned(),
+            ..PrivateCallDescription::default()
+        };
+        for from in ["stranger", "a", "c"] {
+            for _ in 0..100 {
+                session
+                    .description(from.to_owned(), offer(), start.mono)
+                    .await;
+            }
+        }
+        let of = |session: &Call<Link>, uid: &str| {
+            let held = session.held.iter();
+            held.filter(|h| h.from == uid).count()
+        };
+        let burst = SIGNAL_BURST as usize;
+        assert_eq!(of(&session, "stranger"), 0);
+        assert_eq!((of(&session, "a"), of(&session, "c")), (burst, burst));
+
+        let mut call = with_c("held", "left");
+        call.revision = 2;
+        session.call_changed(call.clone(), HashSet::new(), start);
+        assert_eq!((of(&session, "a"), of(&session, "c")), (burst, 0));
+        call.revision = 3;
+        session.call_changed(call.clone(), HashSet::from(["a".to_owned()]), start);
+        assert_eq!(of(&session, "a"), 0);
+
+        // Waiting for an acceptance does not renew the time.
+        call.participants[2].state = "ringing".to_owned();
+        call.revision = 4;
+        let blocked = HashSet::from(["a".to_owned()]);
+        session.call_changed(call, blocked, start);
+        let scope = MediaScope::Call("held".to_owned());
+        let keys = KeyEngine::start(who("b"), scope, "held", session.roster(), start);
+        session.keys = Some(keys.unwrap());
+        session
+            .description("c".to_owned(), offer(), start.mono)
+            .await;
+        session.connect(start.mono + HOLD / 2).await.unwrap();
+        assert_eq!(of(&session, "c"), 1);
+        session.connect(start.mono + HOLD).await.unwrap();
+        assert_eq!(of(&session, "c"), 0);
+        assert!(session.connections.is_empty());
     }
 }

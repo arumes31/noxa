@@ -690,3 +690,90 @@ fn a_late_result_of_the_old_channel_does_not_count_in_the_new_one() {
     e.handle_timeout(later);
     assert_eq!(e.poll_send().unwrap().request.device, "d3");
 }
+
+#[test]
+fn one_account_cannot_take_the_waiting_places_of_the_others() {
+    let mut w = World::new("queue");
+    w.join(1);
+    w.advance(1_000);
+    let clock = w.clock;
+    let mut body = vectors()["body"].clone();
+    body["expires_at"] = json!(clock.wall_ms / 1000 + 100);
+    let mut inbox = KeyInbox::default();
+    let e = w.engines.get_mut(&1).unwrap();
+    for n in 0..200 {
+        body["data"]["client"] = json!(format!("x{n}"));
+        let device = format!("x{}", n % 100);
+        let _ = inbox.receive(event(&body, "mallory", &device), &CHANNEL, clock);
+        let _ = e.receive(event(&body, "mallory", &device), clock);
+    }
+    body["data"]["client"] = json!("c2");
+    let early = || event(&body, "queue-u2", "d2");
+    assert_eq!(inbox.receive(early(), &CHANNEL, clock), Ok(()));
+    assert_eq!(e.receive(early(), clock), Err("pending"));
+    assert_eq!(e.receive(early(), clock), Err("stale"), "it already waits");
+    assert_eq!(inbox.drain(clock).len(), 9);
+    w.ghost(2);
+    assert_eq!(w.engines[&1].verified_publisher("c2"), Some("queue-u2"));
+}
+
+#[test]
+fn a_key_counts_only_for_a_visible_member_with_that_device() {
+    let mut w = World::new("bound");
+    w.join(1);
+    let clock = w.clock;
+    let e = w.engines.get_mut(&1).unwrap();
+    let mut body = vectors()["body"].clone();
+    body["data"]["client"] = json!("c2");
+    let mut roster = vec![member(1, "bound"), member(2, "bound")];
+    roster[1].media_device.clear();
+    e.set_roster(roster.clone(), clock);
+    let sender = |uid: &str, device: &str| event(&body, uid, device);
+    assert_eq!(e.receive(sender("bound-u2", ""), clock), Err("sender"));
+    assert_eq!(e.receive(sender("", "d2"), clock), Err("sender"));
+    assert_eq!(e.receive(sender("bound u2", "d2"), clock), Err("sender"));
+    roster[1] = member(2, "bound");
+    roster[1].invisible = true;
+    e.set_roster(roster.clone(), clock);
+    assert_eq!(e.receive(sender("bound-u2", "d2"), clock), Err("pending"));
+    roster[1].invisible = false;
+    e.set_roster(roster, clock);
+    assert_eq!(e.verified_publisher("c2"), Some("bound-u2"));
+}
+
+#[test]
+fn a_device_that_comes_back_as_another_session_gets_keys_at_once() {
+    let mut w = World::new("again");
+    w.join(1);
+    w.join(2);
+    w.advance(20_000);
+    let (old, sent) = (w.status(1).epoch, w.sends.len());
+    // The server keeps the lost session for a while.
+    let mut roster = w.members();
+    let mut back = member(2, "again");
+    back.client_id = "c2-again".to_owned();
+    let device = std::mem::take(&mut back.media_device);
+    roster.push(back);
+    let clock = w.clock;
+    // Its device is known a moment later.
+    let e = w.engines.get_mut(&1).unwrap();
+    e.set_roster(roster.clone(), clock);
+    roster.last_mut().unwrap().media_device = device;
+    let e = w.engines.get_mut(&1).unwrap();
+    e.set_roster(roster.clone(), clock);
+    w.collect();
+    w.advance(5_000);
+    let new: Vec<_> = w.sends[sent..].iter().filter(|s| s.1 == 1).collect();
+    assert_eq!(new.len(), 1);
+    assert!(new[0].2 == 2 && new[0].3 > old);
+    assert!(w.encrypt(1).is_some());
+    // The old one ending changes nothing.
+    let sent = w.sends.len();
+    roster.remove(1);
+    let clock = w.clock;
+    w.engines.get_mut(&1).unwrap().set_roster(roster, clock);
+    w.collect();
+    w.advance(5_000);
+    assert!(w.sends[sent..].iter().all(|s| s.1 != 1));
+    assert_eq!(w.status(1).key_holders[0].client_id, "c2-again");
+}

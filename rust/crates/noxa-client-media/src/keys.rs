@@ -28,6 +28,7 @@ use noxa_client::e2ee::{
     CALL_MEDIA_SCOPE_TYPE, MEDIA_KEY_CONTROL_KIND, MediaControlScope, MediaKeyEvent,
     MediaKeyRequest,
 };
+use noxa_framecrypt::MAX_EPOCHS;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -41,6 +42,8 @@ const DATA_VERSION: i64 = 1;
 const RATCHET_FEATURE: &str = "r1";
 const RATCHET_INFO: &str = "noxa-media-ratchet-v1";
 const MAX_PENDING: usize = 64;
+/// So that one account cannot take the places of the others.
+const MAX_PENDING_PER_SENDER: usize = 8;
 const CONCURRENCY: usize = 6;
 
 const fn ms(n: u64) -> Duration {
@@ -172,26 +175,34 @@ pub fn recipients_of(
     own: &Identity,
     scope: &MediaScope,
 ) -> Vec<Recipient> {
-    let mut seen = BTreeMap::new();
-    for m in roster {
-        if m.scope == *scope
-            && !m.invisible
-            && !m.client_id.is_empty()
-            && m.client_id != own.client_id
-            && m.media_device != own.device
-            && valid_id(&m.media_device)
-            && valid_id(&m.unique_id)
-        {
-            let r = Recipient {
-                principal: m.unique_id.clone(),
-                device: m.media_device.clone(),
-                client_id: m.client_id.clone(),
-                nickname: m.nickname.clone(),
-            };
-            seen.insert(r.id(), r);
-        }
-    }
+    let each = recipients_of_each(roster, own, scope);
+    let seen: BTreeMap<Id, Recipient> = each.map(|r| (r.id(), r)).collect();
     seen.into_values().collect()
+}
+
+/// The same, one entry per session.
+fn recipients_of_each<'a>(
+    roster: &'a [RosterMember],
+    own: &'a Identity,
+    scope: &'a MediaScope,
+) -> impl Iterator<Item = Recipient> + 'a {
+    roster
+        .iter()
+        .filter(move |m| {
+            m.scope == *scope
+                && !m.invisible
+                && !m.client_id.is_empty()
+                && m.client_id != own.client_id
+                && m.media_device != own.device
+                && valid_id(&m.media_device)
+                && valid_id(&m.unique_id)
+        })
+        .map(|m| Recipient {
+            principal: m.unique_id.clone(),
+            device: m.media_device.clone(),
+            client_id: m.client_id.clone(),
+            nickname: m.nickname.clone(),
+        })
 }
 
 /// Whether `scope` has a member that was not in it before.
@@ -384,7 +395,12 @@ impl KeyInbox {
         );
         match self.pending.get(&key) {
             Some((_, old)) if old.epoch >= event.epoch => return Err("stale"),
-            None if self.pending.len() >= MAX_PENDING => return Err("pending-full"),
+            None if self.pending.len() >= MAX_PENDING
+                || self.pending.keys().filter(|k| k.0 == key.0).count()
+                    >= MAX_PENDING_PER_SENDER =>
+            {
+                return Err("pending-full");
+            }
             _ => {}
         }
         self.pending.insert(key, (clock.mono, event));
@@ -777,7 +793,7 @@ impl KeyEngine {
 
     pub fn set_roster(&mut self, roster: Vec<RosterMember>, clock: Clock) {
         let now = clock.mono;
-        self.roster = roster;
+        let old = std::mem::replace(&mut self.roster, roster);
         if self.is_invisible() {
             return;
         }
@@ -799,6 +815,20 @@ impl KeyEngine {
         let recipients = self.current_recipients();
         let ids: BTreeSet<Id> = recipients.iter().map(Recipient::id).collect();
         let before: BTreeSet<Id> = self.recipients.iter().map(Recipient::id).collect();
+        // The new session of a device that is still listed has none of the
+        // keys its old one got.
+        let was_here = |r: &Recipient| {
+            recipients_of_each(&old, &self.own, &self.scope)
+                .any(|o| o.id() == r.id() && o.client_id == r.client_id)
+        };
+        let restarted = recipients_of_each(&self.roster, &self.own, &self.scope)
+            .any(|r| before.contains(&r.id()) && !was_here(&r));
+        if ids == before {
+            self.recipients.clone_from(&recipients);
+        }
+        if restarted {
+            self.schedule(Reason::Renewal, DEBOUNCE, now);
+        }
         if ids != before {
             let removal = !before.is_subset(&ids);
             if removal {
@@ -1351,6 +1381,9 @@ impl KeyEngine {
             Ok(control) => control,
             Err(reason) => return self.ignore(reason),
         };
+        if !valid_id(&event.sender) || !valid_id(&event.sender_device) {
+            return self.ignore("sender");
+        }
         if event.sender_device == self.own.device {
             return self.ignore("own");
         }
@@ -1360,14 +1393,35 @@ impl KeyEngine {
         } else {
             self.pending
                 .retain(|p| now.saturating_duration_since(p.at) < PENDING);
-            if self.pending.len() >= MAX_PENDING {
-                return self.ignore("pending-full");
-            }
-            self.pending.push(PendingControl {
+            let line = |p: &PendingControl| {
+                let e = &p.event;
+                (
+                    e.sender.clone(),
+                    e.sender_device.clone(),
+                    p.control.client.clone(),
+                )
+            };
+            let new = PendingControl {
                 event,
                 control,
                 at: now,
-            });
+            };
+            // Not only the newest: its publisher still sends under the one
+            // before until everybody has it.
+            let same =
+                |p: &PendingControl| line(p) == line(&new) && p.event.epoch == new.event.epoch;
+            if self.pending.iter().any(same) {
+                return self.ignore("stale");
+            }
+            let theirs = |p: &PendingControl| p.event.sender == new.event.sender;
+            if self.pending.iter().filter(|p| theirs(p)).count() >= MAX_PENDING_PER_SENDER {
+                let oldest = self.pending.iter().position(theirs).expect("counted");
+                self.pending.remove(oldest);
+            }
+            if self.pending.len() >= MAX_PENDING {
+                return self.ignore("pending-full");
+            }
+            self.pending.push(new);
             Err("pending")
         };
         self.advance(clock);
@@ -1380,7 +1434,11 @@ impl KeyEngine {
             .iter()
             .find(|m| m.client_id == client)
             .is_some_and(|m| {
-                m.scope == self.scope && m.unique_id == principal && m.media_device == device
+                m.scope == self.scope
+                    && !m.invisible
+                    && !device.is_empty()
+                    && m.unique_id == principal
+                    && m.media_device == device
             })
     }
 
@@ -1450,6 +1508,12 @@ impl KeyEngine {
         }
         state.installed = epoch;
         if previous != 0 {
+            // Installing already retired what is older than MAX_EPOCHS keys.
+            let mut theirs = self.grace.iter().filter(|g| g.1 == client);
+            if theirs.clone().count() >= MAX_EPOCHS {
+                let oldest = theirs.next().map(|g| g.2);
+                self.grace.retain(|g| g.1 != client || Some(g.2) != oldest);
+            }
             self.grace
                 .push((now + SWITCH_GRACE, client.clone(), previous));
         }
@@ -1554,10 +1618,7 @@ impl KeyEngine {
             delivered: holders.len(),
             waiting: current.len() - holders.len() - failed.len(),
             // Keys go to devices; rows and tiles are per client.
-            participants: self
-                .roster
-                .iter()
-                .flat_map(|m| recipients_of(std::slice::from_ref(m), &self.own, &self.scope))
+            participants: recipients_of_each(&self.roster, &self.own, &self.scope)
                 .map(|r| KeyParticipant {
                     sent: holds(&r.id()),
                     received: ready(&r.client_id),
@@ -1656,5 +1717,59 @@ impl KeyEngine {
             self.run(clock);
         }
         self.pump(clock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_publisher_cannot_pile_up_key_changes() {
+        let scope = MediaScope::Channel(5);
+        let member = |n: u8| RosterMember {
+            client_id: format!("c{n}"),
+            unique_id: format!("grace-u{n}"),
+            media_device: format!("d{n}"),
+            scope: scope.clone(),
+            invisible: false,
+            nickname: String::new(),
+        };
+        let own = Identity {
+            client_id: "c1".to_owned(),
+            principal: "grace-u1".to_owned(),
+            device: "d1".to_owned(),
+        };
+        let mut clock = Clock::now();
+        let roster = vec![member(1), member(2), member(3)];
+        let mut e = KeyEngine::start(own, scope.clone(), "grace", roster, clock).unwrap();
+        let text = STANDARD.encode([7; 32]);
+        let install = |e: &mut KeyEngine, n: u8, epoch: i64| {
+            let event = json!({
+                "sender": format!("grace-u{n}"), "sender_device": format!("d{n}"),
+                "kind": MEDIA_KEY_CONTROL_KIND, "scope": scope.wire(),
+                "epoch": epoch, "expires_at": 0,
+                "data": {
+                    "v": 1, "client": format!("c{n}"), "session": "s", "kid": epoch % 16,
+                    "members": "", "n": 1,
+                    "keys": { "mic": text, "cam": text, "screen": text, "screenaudio": text },
+                },
+            });
+            let event = serde_json::from_value(event).unwrap();
+            assert_eq!(e.receive(event, clock), Ok(epoch.unsigned_abs()));
+        };
+        install(&mut e, 3, 1);
+        install(&mut e, 3, 2);
+        for epoch in 1..200 {
+            install(&mut e, 2, epoch);
+        }
+        assert_eq!(e.grace.len(), MAX_EPOCHS + 1);
+        let last = e.grace.iter().filter(|g| g.1 == "c2").map(|g| g.2).max();
+        assert_eq!(last, Some(198));
+        clock.mono += SWITCH_GRACE;
+        e.handle_timeout(clock);
+        assert!(e.grace.is_empty());
     }
 }
