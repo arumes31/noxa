@@ -13,9 +13,9 @@ use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_ui::{
     AttachmentContent, AttachmentView, CenterViewMode, ChannelTreeItem, ChatToolAction,
-    ComposerPanel, ComposerScope, ConversationKey, DialogState, DmConversationItem, PictureState,
-    Pictures, PollItem, PollOptionItem, SaveState, ServerTabState, SettingsTab, ToastTone,
-    UiAction, UiState,
+    ComposerPanel, ComposerScope, ConversationKey, DialogState, DmConversationItem, Picture,
+    PictureState, Pictures, PollItem, PollOptionItem, SaveState, ServerTabState, SettingsTab,
+    ToastTone, UiAction, UiState,
 };
 use serde_json::json;
 
@@ -485,9 +485,26 @@ async fn a_picture_in_a_message_loads_when_it_is_drawn() {
     app.click(place.center());
     assert_eq!(app.srv().attachment_view.as_ref().unwrap().name, "cat.png");
 
+    // The same stored file with another key is not the picture that was loaded.
+    let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+    let shown = Picture::new(vec![(image, Duration::ZERO)]);
+    let here = app.srv().pictures.place.clone();
+    app.srv().pictures.finish(&here, &id, shown);
+    app.message(2, 2, &FILE.replace("c2VjcmV0", "b3RoZXI"));
+    let other = app.srv().messages[1].attachments[0].id.clone();
+    assert!(matches!(
+        app.srv().pictures.show(&id),
+        Some(PictureState::Ready(_))
+    ));
+    assert_eq!(app.srv().pictures.show(&other), None);
+    app.bridge
+        .dispatch_ui_action(UiAction::OpenAttachment(other.clone()));
+    assert_eq!(app.srv().attachment_view.as_ref().unwrap().id, other);
+
     // What is not shown, such as messages of blocked people, never loads.
     app.srv().messages.clear();
     app.srv().pictures = Pictures::default();
+    app.srv().pictures.place = here;
     assert!(app.srv().pictures.begin_load(&id));
     app.bridge
         .dispatch_ui_action(UiAction::LoadPicture(id.clone()));

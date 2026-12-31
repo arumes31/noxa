@@ -127,7 +127,7 @@ pub(super) fn render_picture(
                     .paint_at(ui, place);
                 None
             }
-            Some(PictureState::Failed) => Some("Picture not available"),
+            Some(PictureState::Failed) => Some("Picture not shown. Click to open."),
             Some(PictureState::Loading) | None => Some("Loading picture…"),
         };
         if let Some(note) = note {

@@ -364,6 +364,7 @@ pub(super) fn render_chat_body_and_composer(
     let private = bubble_mode || srv.center_mode == CenterViewMode::DirectMessages;
     let mut previews = std::mem::take(&mut srv.link_previews);
     let mut pictures = std::mem::take(&mut srv.pictures);
+    pictures.place = srv.visible_conversation();
     let show_previews = previews.enabled && !private;
     let playing = previews.player.as_ref().map(|p| p.message_id);
     let mut no_previews = LinkPreviews::default();

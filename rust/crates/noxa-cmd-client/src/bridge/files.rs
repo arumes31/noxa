@@ -19,6 +19,7 @@ use noxa_ui::{
     sanitize_display_text,
 };
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use super::chat::current_view_scope;
 use super::chat_tools::{ChatOutcome, Reporter, decode_peaks};
@@ -74,6 +75,8 @@ const IN_MESSAGE: PictureLimits = PictureLimits {
     moving_side: 360,
     moving_bytes: 48 << 20,
 };
+/// Encryption adds a little to [`MAX_INLINE_PICTURE_BYTES`].
+const MAX_INLINE_TRANSFER: i64 = (MAX_INLINE_PICTURE_BYTES + (64 << 10)) as i64;
 const MAX_MOVING_PIXELS: u64 = 4096 * 4096;
 const MAX_MOVING_FRAMES: usize = 2000;
 
@@ -94,7 +97,9 @@ fn color_image((width, height, pixels): (u32, u32, Vec<u8>)) -> ColorImage {
 fn decode_moving(bytes: &[u8], limits: &PictureLimits) -> Option<Vec<(ColorImage, Duration)>> {
     use image::{AnimationDecoder as _, ImageDecoder as _, ImageFormat, codecs};
     let data = std::io::Cursor::new(bytes);
-    let fits = |(w, h): (u32, u32)| u64::from(w) * u64::from(h) <= MAX_MOVING_PIXELS;
+    let fits = |(w, h): (u32, u32)| {
+        w.max(h) <= limits.source && u64::from(w) * u64::from(h) <= MAX_MOVING_PIXELS
+    };
     let source = match image::guess_format(bytes).ok()? {
         ImageFormat::Gif => {
             let gif = codecs::gif::GifDecoder::new(data).ok()?;
@@ -257,7 +262,12 @@ pub(super) fn extract_file_attachments(body: &str) -> (String, Vec<AttachmentIte
         if !storage.is_empty() && !name.is_empty() && !storage.contains('#') {
             let is_voice = meta.duration_ms > 0;
             attachments.push(AttachmentItem {
-                id: storage.to_owned(),
+                // Hashed, because it holds the key.
+                id: Sha256::digest(capture)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+                storage: storage.to_owned(),
                 file_name: sanitize_display_text(name),
                 size_bytes: u64::try_from(meta.size.max(0)).unwrap_or(0),
                 is_voice_note: is_voice,
@@ -300,7 +310,7 @@ impl ClientUiBridge {
             self.upload_progress(&tab_id, id, pct);
             let update_att = |msg: &mut ChatMessageItem| {
                 for att in &mut msg.attachments {
-                    if att.id == id {
+                    if att.storage == id {
                         if direction == "download" {
                             att.download_progress = pct;
                         } else {
@@ -363,7 +373,7 @@ impl ClientUiBridge {
             tab_id: tab_id.to_owned(),
             id: id.to_owned(),
             location,
-            storage: item.id,
+            storage: item.storage,
             key: item.key.0,
         })
     }
@@ -442,6 +452,7 @@ impl ClientUiBridge {
             return;
         };
         let tab_id = srv.tab_id.clone();
+        let place = srv.pictures.place.clone();
         let mut shown = srv.messages.iter().flat_map(|m| &m.attachments);
         let fetch = shown
             .any(|a| a.id == id && a.shows_picture())
@@ -449,14 +460,24 @@ impl ClientUiBridge {
             .flatten();
         let Some(fetch) = fetch else {
             if let Some(srv) = self.chat_tab_mut(&tab_id) {
-                srv.pictures.finish(&id, None);
+                srv.pictures.finish(&place, &id, None);
             }
             return;
         };
         let (app, report) = (Arc::clone(&self.app), self.reporter());
         self.spawn_task(async move {
-            let picture = match fetch.run(&app, "show", &|_| {}).await {
-                // The message can lie about the size.
+            // The message can lie about the size, or not name it.
+            let too_large = tokio::sync::Notify::new();
+            let watch = |received: i64| {
+                if received > MAX_INLINE_TRANSFER {
+                    too_large.notify_one();
+                }
+            };
+            let fetched = tokio::select! {
+                fetched = fetch.run(&app, "show", &watch) => fetched,
+                () = too_large.notified() => Err("larger than announced".to_owned()),
+            };
+            let picture = match fetched {
                 Ok(bytes) if bytes.len() as u64 <= MAX_INLINE_PICTURE_BYTES => {
                     tokio::task::spawn_blocking(move || decode_picture(&bytes, &IN_MESSAGE))
                         .await
@@ -471,6 +492,7 @@ impl ClientUiBridge {
             report
                 .send(ChatOutcome::PictureLoaded {
                     tab_id,
+                    place,
                     id,
                     picture,
                 })
@@ -702,6 +724,10 @@ mod tests {
             assert!(text.starts_with("a [file]"), "{text}");
             assert!(!text.contains(KEY) && files.is_empty(), "{text} {files:?}");
         }
+        let (_, files) = extract_file_attachments(&format!("[file:a#{KEY}#x.png][file:a#b#x.png]"));
+        assert_eq!(files[0].storage, files[1].storage);
+        assert_ne!(files[0].id, files[1].id, "another key is another file");
+        assert!(!files[0].id.contains(KEY));
         let (text, _) = extract_file_attachments("plain [file: see below");
         assert_eq!(text, "plain [file: see below");
     }
@@ -857,6 +883,13 @@ mod tests {
             ..IN_MESSAGE
         };
         assert_eq!(decode_moving(&gif(9, 4, 50), &small).unwrap().len(), 2);
+
+        let flat = PictureLimits {
+            source: 7,
+            ..IN_MESSAGE
+        };
+        assert!(decode_moving(&gif(2, 8, 50), &flat).is_none(), "one side");
+        assert!(decode_picture(&gif(2, 8, 50), &flat).is_none());
 
         assert!(decode_moving(&gif(1, 4, 50), &IN_DIALOG).is_none());
         let still = decode_picture(&gif(1, 4, 50), &IN_DIALOG).unwrap();

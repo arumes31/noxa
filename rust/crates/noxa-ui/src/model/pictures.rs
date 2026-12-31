@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
-use super::AttachmentItem;
+use super::{AttachmentItem, ConversationKey};
 
 /// Seconds without the keyboard focus after which moving pictures stop.
 const STOP_AFTER: f64 = 60.0;
@@ -145,13 +145,15 @@ pub enum PictureState {
 /// Pictures in the messages of one server. Memory only.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Pictures {
-    entries: HashMap<String, (PictureState, Instant)>,
+    /// The conversation on screen. A picture belongs to the one it was loaded for.
+    pub place: ConversationKey,
+    entries: HashMap<(ConversationKey, String), (PictureState, Instant)>,
 }
 
 impl Pictures {
     /// The picture of an attachment on screen; `None` while others load first.
     pub fn show(&mut self, id: &str) -> Option<&PictureState> {
-        let (state, used) = self.entries.get_mut(id)?;
+        let (state, used) = self.entries.get_mut(&(self.place.clone(), id.to_owned()))?;
         *used = Instant::now();
         Some(state)
     }
@@ -160,19 +162,21 @@ impl Pictures {
     #[must_use]
     pub fn begin_load(&mut self, id: &str) -> bool {
         let loading = |(state, _): &&(PictureState, Instant)| *state == PictureState::Loading;
-        if self.entries.contains_key(id)
+        let key = (self.place.clone(), id.to_owned());
+        if self.entries.contains_key(&key)
             || self.entries.values().filter(loading).count() >= MAX_LOADING
         {
             return false;
         }
         self.entries
-            .insert(id.to_owned(), (PictureState::Loading, Instant::now()));
+            .insert(key, (PictureState::Loading, Instant::now()));
         true
     }
 
     /// Stores the result, and forgets the pictures nobody saw for the longest time.
-    pub fn finish(&mut self, id: &str, picture: Option<Picture>) {
-        let Some((state, _)) = self.entries.get_mut(id) else {
+    pub fn finish(&mut self, place: &ConversationKey, id: &str, picture: Option<Picture>) {
+        let loaded = (place.clone(), id.to_owned());
+        let Some((state, _)) = self.entries.get_mut(&loaded) else {
             return;
         };
         *state = picture.map_or(PictureState::Failed, PictureState::Ready);
@@ -186,7 +190,7 @@ impl Pictures {
                 .entries
                 .iter()
                 .filter(|(key, (state, used))| {
-                    *key != id && bytes(state) > 0 && used.elapsed() > ON_SCREEN
+                    **key != loaded && bytes(state) > 0 && used.elapsed() > ON_SCREEN
                 })
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(key, (state, _))| (key.clone(), bytes(state)));
@@ -242,30 +246,41 @@ mod tests {
     #[test]
     fn only_a_few_load_at_once_and_the_oldest_make_room() {
         let mut pictures = Pictures::default();
+        let here = ConversationKey::Nowhere;
         for id in ["a", "b", "c"] {
             assert!(pictures.begin_load(id));
         }
         assert!(!pictures.begin_load("a"), "loads already");
         assert!(!pictures.begin_load("d"), "three are enough");
-        pictures.finish("a", None);
+        pictures.finish(&here, "a", None);
         assert!(pictures.begin_load("d"));
         assert!(!pictures.begin_load("a"), "failed");
         pictures.forget_failures();
-        pictures.finish("gone", Some(picture(1, 1)));
+        pictures.finish(&here, "gone", Some(picture(1, 1)));
         assert_eq!(pictures.entries.len(), 3);
 
         // 80 MB each: there is room for two.
         let large = || Some(picture(4500, 1));
-        pictures.finish("b", large());
-        pictures.finish("c", large());
-        pictures.finish("d", large());
+        pictures.finish(&here, "b", large());
+        pictures.finish(&here, "c", large());
+        pictures.finish(&here, "d", large());
         assert_eq!(pictures.entries.len(), 3, "all are on screen");
         let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
-        pictures.entries.get_mut("b").unwrap().1 = ago(5).unwrap();
-        pictures.entries.get_mut("c").unwrap().1 = ago(9).unwrap();
-        pictures.finish("d", large());
+        pictures
+            .entries
+            .get_mut(&(here.clone(), "b".to_owned()))
+            .unwrap()
+            .1 = ago(5).unwrap();
+        pictures
+            .entries
+            .get_mut(&(here.clone(), "c".to_owned()))
+            .unwrap()
+            .1 = ago(9).unwrap();
+        pictures.finish(&here, "d", large());
         assert!(pictures.show("c").is_none(), "seen the longest time ago");
         assert!(pictures.show("b").is_some() && pictures.show("d").is_some());
+        pictures.place = ConversationKey::Channel(2);
+        assert!(pictures.show("b").is_none(), "another conversation");
     }
 
     #[test]
