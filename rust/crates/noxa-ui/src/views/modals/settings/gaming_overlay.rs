@@ -821,23 +821,18 @@ fn render_gaming_overlay_preview_and_anchors(
                         );
                     }
 
-                    // Active overlay sample badge positioned with `placement_rect`
+                    // Active overlay sample badge positioned at the exact percentage
+                    // footprint used by `zones_hit` / `nearest_free_anchor` so the
+                    // visual preview never disagrees with HUD safe-zone enforcement.
                     let (px_pct, py_pct, pw_pct, ph_pct) =
                         placement_rect(&current_pos, cur_x, cur_y, box_wh);
                     let opacity = (s.gaming_overlay_opacity.clamp(20, 100) as f32) / 100.0;
-                    let pill_w = (stage_w * (pw_pct / 100.0)).clamp(72.0, stage_w - 16.0);
-                    let pill_h = (stage_h * (ph_pct / 100.0)).clamp(
-                        if s.gaming_overlay_only_speaking {
-                            22.0
-                        } else {
-                            36.0
-                        },
-                        stage_h * 0.55,
-                    );
+                    let pill_w = (stage_w * (pw_pct / 100.0)).clamp(1.0, stage_w);
+                    let pill_h = (stage_h * (ph_pct / 100.0)).clamp(1.0, stage_h);
                     let px = (stage_r.left() + stage_w * (px_pct / 100.0))
-                        .clamp(stage_r.left() + 6.0, stage_r.right() - pill_w - 6.0);
+                        .clamp(stage_r.left(), stage_r.right() - pill_w);
                     let py = (stage_r.top() + stage_h * (py_pct / 100.0))
-                        .clamp(stage_r.top() + 6.0, stage_r.bottom() - pill_h - 6.0);
+                        .clamp(stage_r.top(), stage_r.bottom() - pill_h);
                     let pill_r = Rect::from_min_size(pos2(px, py), vec2(pill_w, pill_h));
                     let self_accent =
                         parse_hex_color(&s.gaming_overlay_self_color).unwrap_or(c.accent);
@@ -848,17 +843,18 @@ fn render_gaming_overlay_preview_and_anchors(
                         Stroke::new(1.2, self_accent.gamma_multiply(opacity)),
                         StrokeKind::Inside,
                     );
+                    let content_painter = ui.painter().with_clip_rect(pill_r.shrink(2.0));
                     let row1_y = if s.gaming_overlay_only_speaking {
                         pill_r.center().y
                     } else {
-                        pill_r.top() + pill_r.height() * 0.34
+                        (pill_r.top() + 13.0).min(pill_r.top() + pill_r.height() * 0.34)
                     };
-                    ui.painter().circle_filled(
+                    content_painter.circle_filled(
                         pos2(pill_r.left() + 12.0, row1_y),
                         4.0,
                         self_accent.gamma_multiply(opacity),
                     );
-                    ui.painter().text(
+                    content_painter.text(
                         pos2(pill_r.left() + 22.0, row1_y),
                         Align2::LEFT_CENTER,
                         "Speaking",
@@ -866,13 +862,13 @@ fn render_gaming_overlay_preview_and_anchors(
                         Color32::WHITE.gamma_multiply(opacity),
                     );
                     if !s.gaming_overlay_only_speaking {
-                        let row2_y = pill_r.top() + pill_r.height() * 0.72;
-                        ui.painter().circle_filled(
+                        let row2_y = (row1_y + 15.0).min(pill_r.bottom() - 8.0);
+                        content_painter.circle_filled(
                             pos2(pill_r.left() + 12.0, row2_y),
                             3.5,
                             c.text_faint.gamma_multiply(opacity),
                         );
-                        ui.painter().text(
+                        content_painter.text(
                             pos2(pill_r.left() + 22.0, row2_y),
                             Align2::LEFT_CENTER,
                             "Quiet",

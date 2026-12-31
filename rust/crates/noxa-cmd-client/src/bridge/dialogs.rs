@@ -24,6 +24,7 @@ impl ClientUiBridge {
             if self.ui_state.settings_draft.hotkeys_suspended {
                 self.action_set_hotkey_recording(false);
             }
+            self.recorded_ptt_guard_spec = None;
             self.ui_state.settings_draft.cancel_edit();
         } else if self.ui_state.dialog == DialogState::Notifications {
             for n in &mut self.ui_state.notifications {

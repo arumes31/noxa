@@ -300,9 +300,10 @@ impl ClientUiBridge {
                         self.show_push_to_talk(true);
                     }
                     "ptt_up" => {
-                        if !self.hotkeys_reapplying.load(Ordering::Acquire) {
-                            self.ptt_awaiting_release.store(false, Ordering::Release);
-                        }
+                        // `ptt_awaiting_release` is cleared strictly in the synchronous
+                        // `HotkeyManager` callback (inline with `hotkeys_reapplying`)
+                        // and in `sync_hotkey_recording_suspension` so a queued synthetic
+                        // `ptt_up` emitted during teardown can never clear the guard.
                         self.show_push_to_talk(false);
                     }
                     "mute_toggle" => self.dispatch_ui_action(UiAction::ToggleMicMute),
@@ -535,9 +536,14 @@ impl ClientUiBridge {
     fn should_guard_ptt_release(&self, effective: &Settings, ui_awaiting_release: bool) -> bool {
         match self.hotkeys.action_chord_pressed(effective, "ptt") {
             Some(pressed) => pressed,
-            // Non-passive backend or Windows physical scan key: fall back to
-            // whether the UI just captured a key that has not been released yet.
-            None => ui_awaiting_release || self.ptt_awaiting_release.load(Ordering::Acquire),
+            // Non-passive backend or unmapped physical scan key: fall back to
+            // whether the UI just captured a key that has not been released yet
+            // or a pending recorded draft chord was still held.
+            None => {
+                ui_awaiting_release
+                    || self.recorded_ptt_guard_spec.is_some()
+                    || self.ptt_awaiting_release.load(Ordering::Acquire)
+            }
         }
     }
 
@@ -548,24 +554,50 @@ impl ClientUiBridge {
     pub(super) fn restore_hotkeys_after_recording(&mut self, settings: &Settings) {
         let effective = supported_hotkey_settings(settings);
         let ui_awaiting = self.ui_state.settings_draft.awaiting_hotkey_release;
-        let guard_ptt = self.should_guard_ptt_release(&effective, ui_awaiting);
-        self.hotkeys_reapplying.store(true, Ordering::Release);
-        if guard_ptt {
-            self.ptt_awaiting_release.store(true, Ordering::Release);
+        // If the user recorded a new draft PTT binding (e.g. `Space` over committed
+        // `F8`), keeps it held, and leaves the Hotkeys tab before saving, remember
+        // that draft spec so a subsequent Save/Apply still guards the held chord.
+        let draft_ptt = self
+            .ui_state
+            .settings_draft
+            .settings
+            .hotkey_ptt
+            .trim()
+            .to_owned();
+        if !draft_ptt.is_empty() && draft_ptt != effective.hotkey_ptt.trim() {
+            let draft_held = match self.hotkeys.spec_chord_pressed(&draft_ptt) {
+                Some(pressed) => pressed,
+                None => ui_awaiting,
+            };
+            if draft_held {
+                self.recorded_ptt_guard_spec = Some(draft_ptt);
+            }
         }
-        self.hotkeys.apply_settings_hotkeys(&effective);
-        self.hotkeys_reapplying.store(false, Ordering::Release);
-        self.ui_state.settings_draft.hotkeys_suspended = false;
-        self.ui_state.settings_draft.awaiting_hotkey_release = false;
-        self.hotkeys_suspended.store(false, Ordering::Release);
-        if guard_ptt && self.hotkeys.action_chord_pressed(&effective, "ptt") == Some(false) {
-            self.ptt_awaiting_release.store(false, Ordering::Release);
+        let guard_ptt = self.should_guard_ptt_release(&effective, ui_awaiting);
+        {
+            let _apply_guard = self
+                .hotkey_apply_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.hotkeys_reapplying.store(true, Ordering::Release);
+            self.ptt_awaiting_release
+                .store(guard_ptt, Ordering::Release);
+            self.hotkeys.apply_settings_hotkeys(&effective);
+            self.hotkeys_reapplying.store(false, Ordering::Release);
+            self.ui_state.settings_draft.hotkeys_suspended = false;
+            self.ui_state.settings_draft.awaiting_hotkey_release = false;
+            self.hotkeys_suspended.store(false, Ordering::Release);
+            if guard_ptt && self.hotkeys.action_chord_pressed(&effective, "ptt") == Some(false) {
+                self.ptt_awaiting_release.store(false, Ordering::Release);
+            }
         }
     }
 
     pub(super) fn action_set_hotkey_recording(&mut self, active: bool) {
         if active {
             if !self.ui_state.settings_draft.hotkeys_suspended {
+                let apply_lock = Arc::clone(&self.hotkey_apply_lock);
+                let _apply_guard = apply_lock.lock().unwrap_or_else(|e| e.into_inner());
                 // Arm the shared atomic guard BEFORE clearing registrations so
                 // an in-flight background `ptt_down` callback cannot open the
                 // microphone, and release any currently held PTT immediately.
@@ -606,6 +638,14 @@ impl ClientUiBridge {
         if !still_recording_visible {
             self.ui_state.settings_draft.recording_hotkey_id = None;
             self.ui_state.settings_draft.awaiting_hotkey_release = false;
+        }
+        // Clear pending draft PTT chord tracking once the user releases it
+        // (or leaves the Settings dialog completely).
+        if let Some(ref spec) = self.recorded_ptt_guard_spec
+            && (self.ui_state.dialog != DialogState::Settings
+                || self.hotkeys.spec_chord_pressed(spec) == Some(false))
+        {
+            self.recorded_ptt_guard_spec = None;
         }
         // Disarm the post-recording PTT release guard once the OS backend
         // confirms the bound PTT chord is no longer pressed (covers the case
@@ -1068,13 +1108,23 @@ impl ClientUiBridge {
                     .settings_snapshot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = saved.clone();
+                let pending_recorded_held = self
+                    .recorded_ptt_guard_spec
+                    .as_deref()
+                    .is_some_and(|spec| self.hotkeys.spec_chord_pressed(spec) != Some(false));
                 let was_recording = self.ui_state.settings_draft.hotkeys_suspended
                     || self.ui_state.settings_draft.recording_hotkey_id.is_some()
                     || self.ui_state.settings_draft.awaiting_hotkey_release
-                    || self.ptt_awaiting_release.load(Ordering::Acquire);
+                    || self.ptt_awaiting_release.load(Ordering::Acquire)
+                    || pending_recorded_held;
                 if was_recording {
                     self.restore_hotkeys_after_recording(&saved);
+                    self.recorded_ptt_guard_spec = None;
                 } else {
+                    let _apply_guard = self
+                        .hotkey_apply_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     self.hotkeys
                         .apply_settings_hotkeys(&supported_hotkey_settings(&saved));
                 }
@@ -2550,6 +2600,7 @@ mod tests {
             // Simulate recording Space and keeping it physically held.
             backend.set_key(VK_SPACE, true);
             b.ui_state_mut().settings_draft.settings.hotkey_ptt = "Space".to_owned();
+            b.ui_state_mut().settings_draft.dirty = true;
             b.ui_state_mut().settings_draft.recording_hotkey_id = None;
             b.ui_state_mut().settings_draft.awaiting_hotkey_release = true;
             b.drain_events();
@@ -2612,6 +2663,27 @@ mod tests {
         bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
         verify_blocked_until_release(&mut bridge, &backend, "tab switch");
 
+        // Exit 4b: Committed PTT is F8, user records Space, keeps Space held,
+        // switches tab (restoring committed F8 while Space stays held), and then
+        // clicks Apply to persist Space -> Space must remain blocked until released!
+        let mut f8_base = bridge.app().get_settings();
+        f8_base.hotkey_ptt = "F8".to_owned();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(f8_base)));
+        bridge.drain_events();
+        arm_and_hold_space(&mut bridge, &backend);
+        bridge.ui_state_mut().settings_draft.active_tab = SettingsTab::AudioVoice;
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AudioVoice));
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
+        bridge.drain_events();
+        let apply_payload = bridge.ui_state().settings_draft.settings.clone();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(apply_payload)));
+        assert_eq!(
+            bridge.app().get_settings().hotkey_ptt,
+            "Space",
+            "tab switch + apply must persist the newly recorded Space binding"
+        );
+        verify_blocked_until_release(&mut bridge, &backend, "tab switch + apply new chord");
+
         // Exit 5a: Focus lost (UI emits SetHotkeyRecording(false)) while Space is still held.
         arm_and_hold_space(&mut bridge, &backend);
         bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
@@ -2639,7 +2711,23 @@ mod tests {
         bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
 
         // Exit 6b: Profile switch right AFTER recording ends while Space is STILL held
-        // must not let the teardown's synthetic `ptt_up` disarm the release guard!
+        // must not let the teardown's synthetic `ptt_up` disarm the release guard —
+        // even after `drain_events()` drains the queued synthetic `ptt_up` and a
+        // second profile switch re-registers Space!
+        bridge.desktop_hooks.apply_hotkey_profile("default");
+        backend.poll_all();
+        bridge.drain_events();
+        assert!(
+            bridge.ptt_awaiting_release.load(Ordering::Acquire),
+            "queued synthetic ptt_up from profile switch teardown must NOT clear ptt_awaiting_release"
+        );
+        bridge.desktop_hooks.apply_hotkey_profile("same-key");
+        backend.poll_all();
+        bridge.drain_events();
+        assert!(
+            !ptt_active(&bridge),
+            "second profile switch while Space stays held must keep microphone closed"
+        );
         bridge.desktop_hooks.apply_hotkey_profile("default");
         backend.poll_all();
         bridge.drain_events();

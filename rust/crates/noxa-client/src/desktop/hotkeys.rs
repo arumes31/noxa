@@ -478,26 +478,26 @@ impl HotkeyManager {
         changed
     }
 
-    /// Reports whether the effective chord bound to `action` under `settings`
-    /// and the active profile is physically pressed right now.
+    /// Reports whether the hotkey chord described by `spec` is physically
+    /// pressed right now.
     ///
-    /// Returns `Some(false)` when `action` is unbound, invalid, or any required
+    /// Returns `Some(false)` when `spec` is empty, invalid, or any required
     /// modifier is up; `Some(true)` when the backend confirms all chord keys are
     /// down; and `None` when the backend cannot query live key state (non-passive
-    /// platforms or layout-dependent physical scan keys without scan mapping).
-    pub fn action_chord_pressed(&self, settings: &Settings, action: &str) -> Option<bool> {
-        let (profile, windows_keys) = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.profile.clone(), guard.windows_keys)
-        };
-        let specs = hotkey_profile_specs(settings, &profile);
-        let spec = specs.get(action).map(String::as_str).unwrap_or("").trim();
+    /// platforms or unmapped physical scan keys).
+    pub fn spec_chord_pressed(&self, spec: &str) -> Option<bool> {
+        let spec = spec.trim();
         if spec.is_empty() {
             return Some(false);
         }
         if !self.backend.passive_available() {
             return None;
         }
+        let windows_keys = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows_keys;
         let Ok(parsed) = self.parse_spec(spec, windows_keys) else {
             return Some(false);
         };
@@ -506,6 +506,15 @@ impl HotkeyManager {
         }
         windows_virtual_key(parsed.key, |sc| self.backend.map_scan_code(sc))
             .map(|vk| self.backend.key_down(vk))
+    }
+
+    /// Reports whether the effective chord bound to `action` under `settings`
+    /// and the active profile is physically pressed right now.
+    pub fn action_chord_pressed(&self, settings: &Settings, action: &str) -> Option<bool> {
+        let profile = self.active_profile();
+        let specs = hotkey_profile_specs(settings, &profile);
+        let spec = specs.get(action).map(String::as_str).unwrap_or("");
+        self.spec_chord_pressed(spec)
     }
 
     /// Applies every bindable action from `settings` merged with the active profile.

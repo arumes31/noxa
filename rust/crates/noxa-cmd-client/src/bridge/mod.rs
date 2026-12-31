@@ -373,6 +373,14 @@ pub struct ClientUiBridge {
     /// registrations so a teardown's synthetic `"ptt_up"` does not prematurely
     /// clear `ptt_awaiting_release`.
     hotkeys_reapplying: Arc<AtomicBool>,
+    /// Serializes hotkey suspension/restoration on the UI thread with
+    /// `BridgeDesktopHooks::apply_hotkey_profile` on `App` worker threads so
+    /// neither can clobber `hotkeys_reapplying` or re-register while suspended.
+    hotkey_apply_lock: Arc<Mutex<()>>,
+    /// Draft PTT spec recorded while still held when exiting the Hotkeys tab
+    /// before saving (e.g. recorded `Space` over committed `F8`, switched tabs,
+    /// then clicked Apply while `Space` remained held).
+    recorded_ptt_guard_spec: Option<String>,
 }
 
 impl Drop for ClientUiBridge {
@@ -480,6 +488,7 @@ impl ClientUiBridge {
         let hk_ptt_wait = Arc::clone(&ptt_awaiting_release);
         let hotkeys_reapplying = Arc::new(AtomicBool::new(false));
         let hk_reapplying = Arc::clone(&hotkeys_reapplying);
+        let hotkey_apply_lock = Arc::new(Mutex::new(()));
         let hk_tx = event_tx.clone();
         let hk_repaint = Arc::clone(&repaint_ctx);
         let hk_backend = cfg
@@ -610,6 +619,7 @@ impl ClientUiBridge {
             Arc::clone(&hotkeys_suspended),
             Arc::clone(&ptt_awaiting_release),
             Arc::clone(&hotkeys_reapplying),
+            Arc::clone(&hotkey_apply_lock),
         );
 
         cfg.app_config.event_sink = Some(Arc::clone(&event_sink) as Arc<dyn EventSink>);
@@ -808,6 +818,8 @@ impl ClientUiBridge {
             hotkeys_suspended,
             ptt_awaiting_release,
             hotkeys_reapplying,
+            hotkey_apply_lock,
+            recorded_ptt_guard_spec: None,
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();

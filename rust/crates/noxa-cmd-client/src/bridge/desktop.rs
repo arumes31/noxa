@@ -127,6 +127,7 @@ pub struct BridgeDesktopHooks {
     hotkeys_suspended: Arc<AtomicBool>,
     ptt_awaiting_release: Arc<AtomicBool>,
     hotkeys_reapplying: Arc<AtomicBool>,
+    hotkey_apply_lock: Arc<Mutex<()>>,
 }
 
 impl BridgeDesktopHooks {
@@ -145,9 +146,11 @@ impl BridgeDesktopHooks {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(())),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn with_hotkey_guards(
         host: Arc<dyn DesktopWindowHost>,
@@ -157,6 +160,7 @@ impl BridgeDesktopHooks {
         hotkeys_suspended: Arc<AtomicBool>,
         ptt_awaiting_release: Arc<AtomicBool>,
         hotkeys_reapplying: Arc<AtomicBool>,
+        hotkey_apply_lock: Arc<Mutex<()>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             host,
@@ -166,6 +170,7 @@ impl BridgeDesktopHooks {
             hotkeys_suspended,
             ptt_awaiting_release,
             hotkeys_reapplying,
+            hotkey_apply_lock,
         })
     }
 }
@@ -188,6 +193,10 @@ impl DesktopHooks for BridgeDesktopHooks {
     }
 
     fn apply_hotkey_profile(&self, profile: &str) {
+        let _apply_guard = self
+            .hotkey_apply_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.hotkeys_suspended.load(Ordering::Acquire) {
             // While recording a shortcut, record the profile change without
             // re-registering global hotkeys until recording finishes.
