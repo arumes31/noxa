@@ -134,3 +134,26 @@ test("a record that cannot be read is reported and never replaced", async () => 
     await assert.rejects(open().hiddenDevices(server.list));
     assert.deepEqual(await run(db, Stores.pins, "readonly", store => store.get(key)), broken);
 });
+
+test("a contact's new device, or a known one with another key, is told until the user dismisses it", async () => {
+    const { session, open } = account(), ask = session.conn.request;
+    const bob = generateIdentity(), pem = publicKeyPEM(bob.edPublic), x = toBase64(bob.xPublic);
+    const web = id => {
+        const key = generateIdentity(), ed = publicKeyPEM(key.edPublic), kx = toBase64(key.xPublic);
+        return { device_id: id, kind: "web", ed25519_public_key: ed, x25519_public_key: kx, approved_by: "bob-desk",
+            approval_signature: toBase64(sign(approvalTranscript("bob", "bob-desk", ed, kx), bob.edSecret)) };
+    };
+    let extra = [web("bob-web")];
+    session.conn.request = async (type, request) => request.unique_id !== "bob" ? ask(type, request) : { unique_id: "bob",
+        public_key: signKeyRecord("bob", bob.xPublic, bob.edSecret),
+        devices: [{ device_id: "bob-desk", kind: "desktop", ed25519_public_key: pem, x25519_public_key: x, first_device: true }, ...extra] };
+    const dm = open(), told = async () => (await dm.devicesOf("bob", { refresh: true })).newDevices.map(d => d.deviceID);
+    assert.deepEqual(await told(), [], "the first list is taken as it is");
+    extra = [web("bob-web")];
+    assert.deepEqual(await told(), ["bob-web"], "same ID, another key");
+    const shown = await dm.devicesOf("bob");
+    extra = [...extra, web("bob-phone")];
+    assert.deepEqual(await told(), ["bob-web", "bob-phone"]);
+    await dm.acknowledgeDevices("bob", shown);
+    assert.deepEqual(await told(), ["bob-phone"], "only what was shown is dismissed");
+});

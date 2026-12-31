@@ -227,6 +227,7 @@ controls! {
     UiAction::OpenAddServer, UiAction::OpenAddServer, none, Changes("ui.show_login");
     UiAction::OpenNotifications, UiAction::OpenNotifications, none, Changes("ui.dialog");
     UiAction::ClearNotifications, UiAction::ClearNotifications, |c| ui(c).unread_notifications = 3, Changes("ui.unread_notifications");
+    UiAction::DismissNewDevices(_), UiAction::DismissNewDevices(text("uid-other")), |c| { tab(c).contact_new_devices.insert(text("uid-other"), Vec::new()); }, Changes("ui.servers.0.contact_new_devices");
     UiAction::DismissAnnouncement, UiAction::DismissAnnouncement, |c| tab(c).announcement = Some(text("news")), Changes("disk.settings.json");
     UiAction::OpenQuickSwitcher, UiAction::OpenQuickSwitcher, none, Changes("ui.dialog");
     UiAction::OpenUnifiedSearch, UiAction::OpenUnifiedSearch, none, Changes("ui.dialog");

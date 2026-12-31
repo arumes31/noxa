@@ -1811,6 +1811,34 @@ fn pokes_collect_in_one_popup_above_other_dialogs() {
 }
 
 #[test]
+fn a_new_device_of_a_contact_shows_only_in_the_chat_with_them() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    let srv = &mut state.servers[state.active_server_idx];
+    srv.center_mode = CenterViewMode::DirectMessages;
+    srv.active_call = None;
+    srv.dm_conversations = vec![DmConversationItem {
+        id: "uid-bob".to_owned(),
+        peer_uid: "uid-bob".to_owned(),
+        title: "Bob".to_owned(),
+        ..Default::default()
+    }];
+    srv.active_dm_id = Some("uid-bob".to_owned());
+    let text = "Bob added a new device. It receives your new messages. If you doubt it, ask them in another way.";
+    for (uid, shown) in [("uid-eve", false), ("uid-bob", true)] {
+        let srv = &mut state.servers[state.active_server_idx];
+        srv.contact_new_devices.insert(uid.to_owned(), Vec::new());
+        let input = raw_input_sized(1400.0, 900.0);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+        assert_eq!(find_ak_node_rect(&out, text).is_some(), shown, "{uid}");
+    }
+    let actions = click_label(&ctx, &mut shell, &mut state, "Dismiss");
+    assert!(actions.contains(&UiAction::DismissNewDevices("uid-bob".to_owned())));
+}
+
+#[test]
 fn announcement_banner_shows_the_full_text_until_dismissed() {
     let text = format!("Maintenance {}", "tonight ".repeat(40).trim_end());
     for mode in [

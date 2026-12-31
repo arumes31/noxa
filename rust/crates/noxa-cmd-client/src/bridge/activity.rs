@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use noxa_client::e2ee::DmTrustedDevice;
 use noxa_client::{AUTO_AWAY_SENTINEL, Settings};
 use noxa_client_win32::local_offset_minutes;
 use noxa_ui::{
@@ -1144,6 +1145,41 @@ impl ClientUiBridge {
         };
         let hash = announcement_hash(&text);
         self.change_settings(|s| s.dismissed_announcement.clone_from(&hash));
+    }
+
+    /// The private chat with this contact says so until the user dismisses it.
+    pub(super) fn event_contact_new_devices(&mut self, tab_id: Option<&str>, payload: &Value) {
+        let data = parse_json_payload(payload);
+        let uid = str_of(&data, "unique_id");
+        let devices = data.get("devices").cloned().unwrap_or_default();
+        let Ok(devices) = serde_json::from_value::<Vec<DmTrustedDevice>>(devices) else {
+            return;
+        };
+        let Some(tab_id) = self.target_tab_id(tab_id) else {
+            return;
+        };
+        if let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == tab_id)
+        {
+            srv.contact_new_devices.insert(uid.to_owned(), devices);
+        }
+    }
+
+    pub(super) fn action_dismiss_new_devices(&mut self, uid: &str) {
+        let Some(srv) = self.ui_state.active_server_mut() else {
+            return;
+        };
+        let Some(devices) = srv.contact_new_devices.remove(uid) else {
+            return;
+        };
+        let tab_id = srv.tab_id.clone();
+        let app = Arc::clone(&self.app);
+        if let Err(err) = app.acknowledge_contact_devices_for_tab(&tab_id, uid, &devices) {
+            self.push_toast("New device", &err, ToastTone::Error);
+        }
     }
 
     pub(super) fn event_device_revoked(&mut self, tab_id: Option<&str>, payload: &Value) {

@@ -286,12 +286,13 @@ pub trait E2eeAppHook: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
         Box::pin(async { Err(crate::e2ee::ERR_DM_DEVICES_UNVERIFIED.to_owned()) })
     }
-    /// Keeps a device of the own account `principal` for good, before it is signed.
-    fn remember_own_device(
+    /// Keeps devices of an account for good: an own one before it is signed, or
+    /// those of a contact that the user was told about.
+    fn remember_devices(
         &self,
         _cm: &ConnManager,
-        _principal: &str,
-        _device: &DmTrustedDevice,
+        _uid: &str,
+        _devices: &[DmTrustedDevice],
     ) -> Result<(), String> {
         Ok(())
     }
@@ -1044,7 +1045,7 @@ impl App {
                 signing,
                 first: false,
             };
-            h.remember_own_device(&cm, &snap.unique_id, &device)?;
+            h.remember_devices(&cm, &snap.unique_id, &[device])?;
         }
         let frame = cm
             .request(
@@ -1164,6 +1165,21 @@ impl App {
             self.forget_dm_devices(&cm, &own, &own);
         }
         Some(processed.view)
+    }
+
+    /// Takes the new `devices` of the contact `uid`, which the user was told
+    /// about, as known.
+    pub fn acknowledge_contact_devices_for_tab(
+        &self,
+        tab_id: &str,
+        uid: &str,
+        devices: &[DmTrustedDevice],
+    ) -> Result<(), String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        match self.e2ee_hook {
+            Some(ref h) => h.remember_devices(&cm, uid, devices),
+            None => Ok(()),
+        }
     }
 
     async fn device_list(&self, cm: &ConnManager) -> Result<Vec<DeviceInfo>, String> {

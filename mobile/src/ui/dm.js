@@ -192,7 +192,7 @@ export function renderDM(root, peer) {
         deviceNotice.replaceChildren(h("div", { class: "device-notice", role: "status" },
             h("span", {}, t("dm.newDevice", { name })),
             h("button", { class: "btn btn-small", type: "button", onclick: async () => {
-                await dm.acknowledgeDevices(peer).catch(() => {});
+                await dm.acknowledgeDevices(peer, contact).catch(() => {});
                 deviceNotice.replaceChildren();
             } }, t("call.dismiss"))));
     }

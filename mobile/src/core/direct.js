@@ -24,6 +24,8 @@ const MAX_HISTORY_TRANSFERS = 1024;
 const knownDevicesKey = uid => `${uid}\nknown-devices`;
 const HISTORY_PROVENANCE = new Set(["authenticated", "transferred"]);
 
+/** ID and keys of devices: one that returns with another key is a new one. */
+const deviceKeys = devices => devices.map(d => `${d.deviceID} ${toBase64(d.signingKey)} ${d.x25519B64}`);
 const sameDevice = (a, b) => a.device_id === b.device_id && a.signing === b.signing && a.x25519 === b.x25519;
 
 async function chunkDigest(data) {
@@ -597,11 +599,14 @@ export class DirectMessages extends EventTarget {
                 const ids = entry.devices.map(d => d.deviceID);
                 if (!pinned || !Array.isArray(pinned.devices)) {
                     // First contact (or a pin from before device tracking): remember the list.
-                    await this.#put(Stores.pins, uid, { ...pinned, signingKey: signingB64, at: pinned?.at || Date.now(), devices: ids }).catch(() => {});
+                    await this.#put(Stores.pins, uid, { ...pinned, signingKey: signingB64, at: pinned?.at || Date.now(), devices: ids, deviceKeys: deviceKeys(entry.devices) }).catch(() => {});
                     entry.verified = !!pinned?.verified;
                 } else {
                     entry.verified = !!pinned.verified;
-                    entry.newDevices = entry.devices.filter(d => !pinned.devices.includes(d.deviceID));
+                    // A pin from before device keys were kept takes those it knows by ID now.
+                    const keys = pinned.deviceKeys || deviceKeys(entry.devices.filter(d => pinned.devices.includes(d.deviceID)));
+                    if (!pinned.deviceKeys) await this.#put(Stores.pins, uid, { ...pinned, deviceKeys: keys }).catch(() => {});
+                    entry.newDevices = entry.devices.filter(d => !keys.includes(deviceKeys([d])[0]));
                 }
             }
             entry.fingerprint = fingerprint;
@@ -761,13 +766,13 @@ export class DirectMessages extends EventTarget {
         if (cached && (cached.trust === Trust.ok || !verified)) cached.verified = !!verified;
     }
 
-    /** Remembers a contact's current devices, so the new-device notice goes away. */
-    async acknowledgeDevices(uid) {
+    /** Remembers the devices of a contact that the user was told about (an entry of devicesOf). */
+    async acknowledgeDevices(uid, shown) {
         const cached = this.directory.get(uid);
         const pinned = await this.#pin(uid);
         if (!cached || cached.trust !== Trust.ok || !pinned?.signingKey) return;
-        await this.#put(Stores.pins, uid, { ...pinned, devices: cached.devices.map(d => d.deviceID) });
-        cached.newDevices = [];
+        await this.#put(Stores.pins, uid, { ...pinned, devices: shown.devices.map(d => d.deviceID), deviceKeys: deviceKeys(shown.devices) });
+        this.directory.delete(uid);
     }
 
     /** Accepts a contact's new identity after the user compared it. */

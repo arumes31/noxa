@@ -320,6 +320,9 @@ revoke the device or one of your devices signed its removal. After half a year
 without use the server removes a device without such a signature, so that warning
 can also be harmless: revoke the device to finish it.
 
+When a contact adds a device, or one of their devices returns with another key, the
+private chat with them says so until you dismiss it.
+
 #### Safety codes (QR)
 
 Next to the safety number, the desktop's encryption details and the phone's

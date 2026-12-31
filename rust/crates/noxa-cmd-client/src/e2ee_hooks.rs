@@ -812,7 +812,46 @@ impl HostE2eeHooks {
             }
             Ok(devices)
         } else {
+            let new = self.new_contact_devices(&identity, &snap.addr, uid, &devices);
+            if !new.is_empty() {
+                let event = serde_json::json!({"unique_id": uid, "devices": new});
+                cm.emit("contact_new_devices", event);
+            }
             Ok(devices)
+        }
+    }
+
+    /// The verified `devices` of a contact that this desktop has not seen before.
+    /// The first list is taken as it is, like the contact's key.
+    fn new_contact_devices(
+        &self,
+        identity: &Identity,
+        addr: &str,
+        uid: &str,
+        devices: &[DmTrustedDevice],
+    ) -> Vec<DmTrustedDevice> {
+        let known = self.known_devices.load(&self.trust, identity, addr, uid);
+        let recorded = known.and_then(|known| match known {
+            Some(known) => Ok(known),
+            None => self
+                .known_devices
+                .remember(&self.trust, identity, addr, uid, devices)
+                .map(|()| devices.to_vec()),
+        });
+        match recorded {
+            Ok(known) => devices
+                .iter()
+                .filter(|d| {
+                    !known.iter().any(|k| {
+                        k.device_id == d.device_id && k.signing == d.signing && k.x25519 == d.x25519
+                    })
+                })
+                .cloned()
+                .collect(),
+            Err(err) => {
+                warn!(error = %err, "devices: the record of a contact's devices failed");
+                Vec::new()
+            }
         }
     }
 
@@ -1453,19 +1492,19 @@ impl E2eeAppHook for HostE2eeHooks {
         Box::pin(async move { self.fetch_verified_dm_devices(cm, epoch, uid, force).await })
     }
 
-    fn remember_own_device(
+    fn remember_devices(
         &self,
         cm: &ConnManager,
-        principal: &str,
-        device: &DmTrustedDevice,
+        uid: &str,
+        devices: &[DmTrustedDevice],
     ) -> Result<(), String> {
         self.known_devices
             .remember(
                 &self.trust,
                 &cm.identity()?,
                 &cm.session_snapshot().addr,
-                principal,
-                std::slice::from_ref(device),
+                uid,
+                devices,
             )
             .map_err(|e| format!("this desktop could not record the device: {e}"))
     }
@@ -2360,6 +2399,41 @@ mod tests {
         assert!(!is_loopback_addr("127.0.0.1:99999"));
         assert!(!is_loopback_addr("127.0.0.1:+80"));
         assert!(!is_loopback_addr(""));
+    }
+
+    #[test]
+    fn a_contact_with_a_new_device_or_a_new_key_is_noticed_until_acknowledged() {
+        let dir = std::env::temp_dir().join(format!("noxa-new-device-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hooks = HostE2eeHooks::new(&dir, Arc::new(DeletionFence::new()));
+        let me = Identity::generate("me").unwrap();
+        let addr = "127.0.0.1:9987";
+        let device = |id: &str, key: u8| DmTrustedDevice {
+            device_id: id.to_owned(),
+            kind: String::new(),
+            x25519: [key; 32],
+            signing: [key; 32],
+            first: false,
+        };
+        let new =
+            |devices: &[DmTrustedDevice]| hooks.new_contact_devices(&me, addr, "ben", devices);
+        let first = [device("desktop", 1), device("phone", 2)];
+        assert!(new(&first).is_empty());
+        // Another device, and a known ID with another key, until acknowledged.
+        let later = [device("desktop", 1), device("phone", 3), device("web", 4)];
+        for _ in 0..2 {
+            assert_eq!(new(&later), later[1..]);
+        }
+        assert!(
+            hooks
+                .new_contact_devices(&me, addr, "ada", &later)
+                .is_empty()
+        );
+        let seen = &later[1..2];
+        let (trust, known) = (&hooks.trust, &hooks.known_devices);
+        known.remember(trust, &me, addr, "ben", seen).unwrap();
+        assert_eq!(new(&later), later[2..]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Both sides see the same number, only that number counts as compared,

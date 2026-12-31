@@ -85,6 +85,7 @@ impl ClientUiBridge {
             "app_closing" => self.event_app_closing(),
             "device_event" => self.event_device_event(origin_tab_id, payload),
             "device_revoked" => self.event_device_revoked(origin_tab_id, payload),
+            "contact_new_devices" => self.event_contact_new_devices(origin_tab_id, payload),
             "olm_pending" => self.event_olm_pending(origin_tab_id),
             _ => {
                 // Other informational events (`tab_replay_done`,
@@ -646,6 +647,7 @@ impl ClientUiBridge {
             } => self.action_delete_channel_prompt(channel_id, channel_name),
             UiAction::CopyText(text) => self.action_copy_text(text),
             UiAction::DismissAnnouncement => self.action_dismiss_announcement(),
+            UiAction::DismissNewDevices(uid) => self.action_dismiss_new_devices(&uid),
             UiAction::DismissPokes => self.action_dismiss_pokes(),
             UiAction::SetStatus {
                 status,

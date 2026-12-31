@@ -9,6 +9,7 @@ use super::chat_tools::{AttachmentView, ComposerPanel, ServerEmoji, UploadItem, 
 use super::draft::{ComposerDraft, ConversationKey, FailedSend, PendingAttachment};
 use super::pictures::Pictures;
 use super::previews::LinkPreviews;
+use noxa_client::e2ee::DmTrustedDevice;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -330,6 +331,9 @@ pub struct ServerTabState {
     /// Server announcement shown as a banner until dismissed.
     #[serde(default)]
     pub announcement: Option<String>,
+    /// Devices a contact added, by unique ID, until the user dismisses the notice.
+    #[serde(default)]
+    pub contact_new_devices: BTreeMap<String, Vec<DmTrustedDevice>>,
     /// Encoded avatar images by unique ID.
     #[serde(skip)]
     pub avatars: BTreeMap<String, Arc<[u8]>>,
