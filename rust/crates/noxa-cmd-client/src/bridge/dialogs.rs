@@ -34,6 +34,7 @@ impl ClientUiBridge {
         // so always disarm any pending auto-install countdown here.
         self.ui_state.updater.auto_install_secs = None;
         self.auto_install_download_active = false;
+        self.cancel_update_countdown();
         self.ui_state.dialog = DialogState::None;
     }
 

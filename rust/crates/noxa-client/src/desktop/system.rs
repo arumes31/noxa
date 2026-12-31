@@ -269,17 +269,12 @@ impl DeepLinkInbox {
     }
 }
 
-/// Platform backend for Windows desktop integration (HKCU Run, `noxa://`
-/// protocol registration, and single-instance lock adoption).
+/// Platform backend for Windows desktop integration (HKCU Run and
+/// `noxa://` protocol registration).
 pub trait DesktopIntegrationBackend: Send + Sync {
     fn start_with_windows_enabled(&self) -> bool;
     fn set_start_with_windows(&self, enabled: bool) -> Result<(), String>;
     fn register_desktop_integration(&self, exe: &str) -> Result<(), String>;
-    fn try_adopt_single_instance(
-        &self,
-        unique_id: &str,
-        on_second_instance: Arc<dyn Fn(SecondInstanceData) + Send + Sync>,
-    ) -> bool;
 }
 
 /// Portable non-Windows backend matching `client/desktop_other.go`.
@@ -297,14 +292,6 @@ impl DesktopIntegrationBackend for NoopDesktopIntegrationBackend {
 
     fn register_desktop_integration(&self, _exe: &str) -> Result<(), String> {
         Ok(())
-    }
-
-    fn try_adopt_single_instance(
-        &self,
-        _unique_id: &str,
-        _on_second_instance: Arc<dyn Fn(SecondInstanceData) + Send + Sync>,
-    ) -> bool {
-        true
     }
 }
 

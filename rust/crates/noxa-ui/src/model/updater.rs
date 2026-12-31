@@ -112,6 +112,9 @@ pub struct UpdaterBannerState {
     pub patch_size_bytes: u64,
     pub cancelling: bool,
     pub countdown_secs: Option<f32>,
+    /// The automatic restart waits until the user leaves voice or a call.
+    #[serde(default)]
+    pub restart_waits_for_call: bool,
     pub auto_install_secs: Option<f32>,
     pub release_notes: String,
     pub error_message: Option<String>,

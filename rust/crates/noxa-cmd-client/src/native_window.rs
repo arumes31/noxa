@@ -668,26 +668,7 @@ pub fn run_eframe_host_with_ready_hook(
 /// `\\?\C:\...` -> `C:\...`), leaving non-verbatim paths unchanged.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn normalize_windows_explorer_path(path: &Path) -> PathBuf {
-    let Some(s) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest
-            .as_bytes()
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
-        {
-            return PathBuf::from(format!(r"\\{}", &rest[4..]));
-        }
-        if rest.len() >= 3
-            && rest.as_bytes()[0].is_ascii_alphabetic()
-            && rest.as_bytes()[1] == b':'
-            && rest.as_bytes()[2] == b'\\'
-        {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
+    noxa_client_updater::plain_windows_path(path)
 }
 
 /// Frameless windows have no OS resize border in winit; trigger edge resize

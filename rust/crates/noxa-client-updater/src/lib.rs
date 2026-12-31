@@ -40,13 +40,14 @@ pub mod startup;
 pub mod url_policy;
 pub mod window;
 
+pub use cleanup::{canonical_executable, plain_windows_path};
 pub use commit::FileIdentity;
 pub use engine::{RestartHooks, UpdateInfo, UpdaterConfig, UpdaterEngine};
 pub use error::{Error, UPDATE_RESTORED_MESSAGE};
 pub use handover::{
     HandoverLaunchOutcome, HandoverPlatform, HandoverSignal, HandoverSilence,
     IncomingHandoverHooks, IncomingUpdateHandover, ParentWatchFuture, UPDATE_HANDOVER_ENV,
-    UpdateHandoverConfig,
+    UpdateHandoverConfig, decline_incoming_handover,
 };
 pub use http_client::{
     HttpsUpdateTransport, MAX_CLIENT_ASSET_SIZE, MAX_RELEASE_METADATA_SIZE, METADATA_TIMEOUT,
@@ -76,7 +77,7 @@ pub use reconnect::{
 pub use recovery::{
     AppliedClientUpdate, ChildProcess, OsProcessLauncher, ProcessLauncher, RecoveryManager,
     StartupVerificationConfig, hash_update_executable, restore_failed_client_update,
-    restore_failed_client_update_with,
+    restore_failed_client_update_with, try_lock_target_install,
 };
 pub use restore_rename::{DefaultExclusiveRename, ExclusiveRename};
 pub use startup::{

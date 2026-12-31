@@ -2,7 +2,6 @@
 //! (process A) and its verified replacement (process B) before A exits
 //! (port of `client/updater_handover*.go`).
 
-use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -18,14 +17,14 @@ use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::Error;
-use crate::cleanup::{capture_update_backup, finish_update_backup_cleanup};
+use crate::cleanup::{canonical_executable, capture_update_backup, finish_update_backup_cleanup};
 use crate::operation::CancelToken;
 use crate::recovery::{
     ProcessLauncher, RecoveryManager, hash_update_executable, spawn_child_exit_watcher,
 };
 use crate::startup::{
     UPDATE_READY_ADDRESS_ENV, UPDATE_READY_IO_TIMEOUT, UPDATE_READY_NONCE_ENV, UpdateReadiness,
-    parse_readiness_endpoint, update_child_environment,
+    confirm_update_readiness, parse_readiness_endpoint, update_child_environment,
 };
 
 /// Environment variable carrying the handover-v1 JSON config from A to B.
@@ -227,7 +226,7 @@ where
             error: Some(Error::msg("no verified update is waiting to restart")),
         };
     }
-    let resolved = match fs::canonicalize(exe) {
+    let resolved = match canonical_executable(exe) {
         Ok(p) => p,
         Err(e) => {
             return HandoverLaunchOutcome {
@@ -237,7 +236,7 @@ where
             };
         }
     };
-    let resolved_target = match fs::canonicalize(&pending.target) {
+    let resolved_target = match canonical_executable(&pending.target) {
         Ok(p) if p == resolved => p,
         _ => {
             return HandoverLaunchOutcome {
@@ -586,6 +585,43 @@ pub async fn send_update_handover_signal(
     Ok(())
 }
 
+/// Answers a live handover this build does not take over and reports whether
+/// the caller must exit.
+///
+/// The Go client (process A) starts its replacement beside itself and expects
+/// readiness first, then a handover signal within 30 seconds; without one it
+/// stops the replacement. `Abandoned` makes it fall back at once to its normal
+/// restart, which starts this executable again after A has closed. Readiness
+/// must come first: A would treat the exit of an unconfirmed process as a failed
+/// update. When A does not answer it is gone, so the caller starts normally.
+pub async fn decline_incoming_handover<F>(mut getenv: F, process_id: u64) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut var = |name: &str| getenv(name).unwrap_or_default();
+    let (config, address, nonce) = (
+        var(UPDATE_HANDOVER_ENV),
+        var(UPDATE_READY_ADDRESS_ENV),
+        var(UPDATE_READY_NONCE_ENV),
+    );
+    if config.is_empty() || address.is_empty() || nonce.is_empty() {
+        return false;
+    }
+    if let Err(err) = confirm_update_readiness(&address, &nonce, process_id).await {
+        tracing::warn!(error = %err, "update handover: readiness was not accepted");
+        return false;
+    }
+    for _ in 0..3 {
+        match send_update_handover_signal(&address, &nonce, process_id, HandoverSignal::Abandoned)
+            .await
+        {
+            Ok(()) => return true,
+            Err(err) => tracing::warn!(error = %err, "update handover: abandon signal failed"),
+        }
+    }
+    false
+}
+
 /// Callbacks invoked by [`IncomingUpdateHandover`] in replacement process B.
 pub trait IncomingHandoverHooks: Send + Sync {
     /// Shows B's hidden window (restoring window placement first).
@@ -832,7 +868,7 @@ impl IncomingUpdateHandover {
     pub fn remove_previous(&self, hooks: &dyn IncomingHandoverHooks) {
         let Some(exe) = hooks
             .current_executable()
-            .and_then(|p| fs::canonicalize(p).ok())
+            .and_then(|p| canonical_executable(&p).ok())
         else {
             tracing::warn!("update handover: previous executable retained (unknown current exe)");
             return;

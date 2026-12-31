@@ -212,6 +212,8 @@ impl ClientUiBridge {
                     self.dispatch_ui_action(UiAction::CloseServerTab(idx));
                 }
             }
+            // The previous version still owns the data of this one.
+            "tray_reconnect" if self.update_startup_pending() => {}
             "tray_reconnect" => {
                 if self.ui_state.active_server().is_some() {
                     self.dispatch_ui_action(UiAction::RetryTabConnection);

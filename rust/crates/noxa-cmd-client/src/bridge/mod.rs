@@ -9,6 +9,7 @@ mod chat;
 mod chat_tools;
 mod connection;
 mod cues;
+mod deep_link;
 mod desktop;
 mod dialogs;
 mod direct_messages;
@@ -22,6 +23,7 @@ mod notifications;
 mod polls;
 mod presence;
 mod privacy;
+mod reconnect;
 mod settings;
 mod speech;
 mod tabs;
@@ -58,6 +60,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::audio_cues::{AudioCueResolver, AudioPlaybackBackend, NullAudioPlayback};
 use crate::e2ee_hooks::{HostE2eeHooks, HostRatchetHook};
 use crate::host::DesktopWindowHost;
+use crate::instance::LaunchInbox;
 
 pub use connection::known_server_status;
 pub use desktop::{BridgeDesktopHooks, BridgeTrayBackend, OsTrayBackendFactory, TraySnapshot};
@@ -68,7 +71,9 @@ pub use events::{
 
 use events::wake_repaint;
 use helpers::{redact_deep_link_target, shorten_uid};
+pub use reconnect::UpdateSession;
 use settings::supported_hotkey_settings;
+use updater::UpdateRestart;
 
 // The names say what the user confirms; it is chance that all of them delete.
 #[allow(clippy::enum_variant_names)]
@@ -97,6 +102,9 @@ pub struct BridgeConfig {
     pub audio_playback: Arc<dyn AudioPlaybackBackend>,
     pub updater: Option<Arc<UpdaterEngine>>,
     pub update_restored: bool,
+    /// Protected session handed over by the previous version.
+    pub update_launch_envelope: Option<String>,
+    pub launch_inbox: Option<Arc<LaunchInbox>>,
     pub launch_hidden: bool,
     pub initial_server_addr: Option<String>,
     pub deep_link_url: Option<String>,
@@ -126,6 +134,8 @@ impl BridgeConfig {
             audio_playback: Arc::new(NullAudioPlayback),
             updater: None,
             update_restored: false,
+            update_launch_envelope: None,
+            launch_inbox: None,
             launch_hidden: false,
             initial_server_addr: None,
             deep_link_url: None,
@@ -199,6 +209,7 @@ struct BridgeRestartHooks {
 
 impl RestartHooks for BridgeRestartHooks {
     fn quit(&self) {
+        noxa_client::runtime::set_quit_for_update(true);
         self.app.quit();
     }
 }
@@ -228,6 +239,10 @@ pub struct ClientUiBridge {
     updater: Option<Arc<UpdaterEngine>>,
     update_restored: bool,
     reconnect_coordinator: Arc<ReconnectCoordinator>,
+    update_session: Option<Arc<dyn UpdateSession>>,
+    update_session_restored: bool,
+    update_restart: UpdateRestart,
+    launch_inbox: Option<Arc<LaunchInbox>>,
     last_update_info: Option<UpdateInfo>,
     startup_update_checked: bool,
     quiet_update_check_in_flight: bool,
@@ -585,7 +600,14 @@ impl ClientUiBridge {
             audio_playback: cfg.audio_playback,
             updater: cfg.updater,
             update_restored: cfg.update_restored,
-            reconnect_coordinator: Arc::new(ReconnectCoordinator::new(None, false)),
+            reconnect_coordinator: Arc::new(ReconnectCoordinator::new(
+                cfg.update_launch_envelope.clone(),
+                cfg.update_launch_envelope.is_some(),
+            )),
+            update_session: None,
+            update_session_restored: false,
+            update_restart: UpdateRestart::default(),
+            launch_inbox: cfg.launch_inbox,
             last_update_info: None,
             startup_update_checked: false,
             quiet_update_check_in_flight: false,
@@ -844,6 +866,9 @@ impl ClientUiBridge {
     pub fn drain_events(&mut self) -> usize {
         self.in_flight_tasks.retain(|h| !h.is_finished());
         self.poll_periodic_update_check();
+        self.poll_update_startup();
+        self.poll_update_restart();
+        self.poll_forwarded_launches();
         let mut count = 0usize;
         let mut bounded_drained = 0usize;
         // Drain bounded server/UI events (and resync on overflow) BEFORE local

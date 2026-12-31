@@ -17,7 +17,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, MutexGuard, oneshot};
 
 use crate::Error;
-use crate::cleanup::{capture_update_backup, finish_update_backup_cleanup};
+use crate::cleanup::{canonical_executable, capture_update_backup, finish_update_backup_cleanup};
 use crate::commit::{
     CommitOptions, FileIdentity, apply_staged_binary, capture_reservation_identity,
     remove_client_update_reservation, retry_client_update_commit,
@@ -239,6 +239,17 @@ impl RecoveryManager {
         self.pending.try_lock().ok().and_then(|g| g.clone())
     }
 
+    /// Removes updater-owned leftovers (`.noxa-previous-*.exe` and its `.failed`
+    /// twin) beside `target` and returns how many were deleted. The backup of an
+    /// update that still waits for its restart stays: a rollback needs it.
+    pub fn sweep_stale_backups(&self, target: &Path) -> usize {
+        // Held throughout, so no update is staged meanwhile.
+        let Ok(pending) = self.pending.try_lock() else {
+            return 0;
+        };
+        crate::cleanup::sweep_stale_backups(target, pending.as_ref().map(|p| p.previous.as_path()))
+    }
+
     /// Installs a pre-seeded pending update (primarily for recovery tests).
     pub fn set_pending_for_test(&self, pending: Option<AppliedClientUpdate>) {
         if let Ok(mut guard) = self.pending.try_lock() {
@@ -271,7 +282,7 @@ impl RecoveryManager {
             ));
         }
 
-        let exe = fs::canonicalize(target_exe)?;
+        let exe = canonical_executable(target_exe)?;
         let old_hash = hash_update_executable(&exe)
             .map_err(|e| Error::msg(format!("read previous executable: {e}")))?;
 
@@ -355,8 +366,8 @@ impl RecoveryManager {
         if pending.handoff {
             return Err(Error::msg("no verified update is waiting to restart"));
         }
-        let resolved = fs::canonicalize(exe)?;
-        let resolved_target = fs::canonicalize(&pending.target)?;
+        let resolved = canonical_executable(exe)?;
+        let resolved_target = canonical_executable(&pending.target)?;
         if resolved != resolved_target {
             return Err(Error::msg("no verified update is waiting to restart"));
         }
@@ -670,7 +681,23 @@ fn create_unique_backup_reservation(dir: &Path) -> io::Result<(PathBuf, FileIden
 /// `<parent>/.noxa-update-install.lock` for the full stage-and-commit
 /// transaction.
 fn lock_target_install(parent: &Path) -> io::Result<fs::File> {
-    let lock_path = parent.join(".noxa-update-install.lock");
+    let file = open_install_lock(parent)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Non-blocking variant of the install lock; `None` while another process
+/// installs or supervises an update in `parent`.
+pub fn try_lock_target_install(parent: &Path) -> io::Result<Option<fs::File>> {
+    let file = open_install_lock(parent)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+fn open_install_lock(parent: &Path) -> io::Result<fs::File> {
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -678,9 +705,7 @@ fn lock_target_install(parent: &Path) -> io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(&lock_path)?;
-    file.lock()?;
-    Ok(file)
+    opts.open(parent.join(".noxa-update-install.lock"))
 }
 
 /// Result of attempting to stop a supervised replacement child; returns the

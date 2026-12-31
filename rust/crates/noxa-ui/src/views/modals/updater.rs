@@ -538,9 +538,14 @@ pub(super) fn render_updater_modal(
                                     "Verifying cryptographic signature…".to_owned()
                                 }
                                 UpdaterPhase::Installing => "Installing update package…".to_owned(),
-                                UpdaterPhase::ReadyToRestart => {
-                                    "Update installed. Restart noXa to finish.".to_owned()
-                                }
+                                UpdaterPhase::ReadyToRestart => match &upd.error_message {
+                                    Some(err) => sanitize_display_text(err),
+                                    None if upd.restart_waits_for_call => {
+                                        "Update installed. noXa restarts after you leave the call."
+                                            .to_owned()
+                                    }
+                                    None => "Update installed. Restart noXa to finish.".to_owned(),
+                                },
                                 UpdaterPhase::Error => upd
                                     .error_message
                                     .as_deref()

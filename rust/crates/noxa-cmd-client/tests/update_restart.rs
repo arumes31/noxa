@@ -1,0 +1,385 @@
+#![forbid(unsafe_code)]
+//! When the client restarts into an update, and what it carries over.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use noxa_client::desktop::SecondInstanceData;
+use noxa_client_updater::{
+    AppliedClientUpdate, AudioPrivacyState, ChildProcess, ConnectOutcome, Error, HandoverBeginFn,
+    ProcessLauncher, ReconnectBackend, RestoreConnectionResult, SecretProtector, UpdateInfo,
+    UpdatePhase, UpdateReconnectEnvelope, UpdaterConfig, UpdaterEngine, hash_update_executable,
+};
+use noxa_cmd_client::bridge::{
+    BridgeAsyncOutcome, BridgeConfig, BridgeEvent, ClientUiBridge, UpdateSession,
+};
+use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
+use noxa_cmd_client::instance::LaunchInbox;
+use noxa_ui::{DialogState, ServerTabState, UiAction, UpdaterPhase};
+
+/// Records each start and fails it, so the updater rolls back.
+struct FailingLauncher(Arc<AtomicUsize>);
+
+impl ProcessLauncher for FailingLauncher {
+    fn spawn(&self, _: &Path, _: &[(String, String)]) -> Result<Box<dyn ChildProcess>, Error> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(Error::msg("start refused"))
+    }
+}
+
+struct Fixture {
+    bridge: ClientUiBridge,
+    updater: Arc<UpdaterEngine>,
+    host: Arc<HeadlessWindowHost>,
+    starts: Arc<AtomicUsize>,
+    dir: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A client with a verified, staged update.
+fn staged(name: &str, cfg: impl FnOnce(&mut BridgeConfig)) -> Fixture {
+    let dir = std::env::temp_dir().join(format!("noxa-restart-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("noxa-client.exe");
+    let previous = dir.join(".noxa-previous-ab12.exe");
+    std::fs::write(&target, b"new").unwrap();
+    std::fs::write(&previous, b"old").unwrap();
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let updater = Arc::new(
+        UpdaterEngine::new(UpdaterConfig {
+            repo: "invalid-repo-without-slash".to_owned(),
+            current_executable: target.clone(),
+            ..UpdaterConfig::default()
+        })
+        .with_launcher(Arc::new(FailingLauncher(Arc::clone(&starts))))
+        .with_exclusive_rename(noxa_client_win32::default_exclusive_rename()),
+    );
+    updater
+        .recovery()
+        .set_pending_for_test(Some(AppliedClientUpdate {
+            old_hash: hash_update_executable(&previous).unwrap(),
+            new_hash: hash_update_executable(&target).unwrap(),
+            target,
+            previous,
+            handoff: false,
+            retain_failed_image: false,
+        }));
+    updater.operation().force_phase(UpdatePhase::Ready);
+
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut config = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    config.updater = Some(Arc::clone(&updater));
+    cfg(&mut config);
+    let mut bridge = ClientUiBridge::new(config);
+    // The restart waits for its announcement; only one test listens to it.
+    let _ = bridge.app().update_settings(|s| s.spoken_messages = false);
+    bridge.drain_events();
+    bridge.ui_state_mut().servers = vec![ServerTabState {
+        tab_id: "tab-a".to_owned(),
+        connected: true,
+        ..Default::default()
+    }];
+    bridge.ui_state_mut().show_login = false;
+    Fixture {
+        bridge,
+        updater,
+        host,
+        starts,
+        dir,
+    }
+}
+
+impl Fixture {
+    async fn send(&mut self, outcome: BridgeAsyncOutcome) {
+        self.bridge
+            .event_sender()
+            .send(BridgeEvent::AsyncOutcome(outcome))
+            .await
+            .unwrap();
+        self.bridge.drain_events();
+    }
+
+    async fn download_finished(&mut self) {
+        self.bridge.ui_state_mut().dialog = DialogState::Updater;
+        self.send(BridgeAsyncOutcome::UpdateDownloadCompleted { result: Ok(()) })
+            .await;
+    }
+
+    async fn run_for(&mut self, time: Duration) {
+        let end = tokio::time::Instant::now() + time;
+        while tokio::time::Instant::now() < end {
+            self.bridge.drain_events();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+}
+
+const PAST_COUNTDOWN: Duration = Duration::from_millis(3_600);
+
+#[tokio::test]
+async fn update_waits_until_the_user_leaves_voice() {
+    let mut f = staged("voice", |_| {});
+    f.bridge.ui_state_mut().servers[0].voice_channel_id = 7;
+    f.download_finished().await;
+    assert!(f.bridge.ui_state().updater.restart_waits_for_call);
+    // Closing the notice does not lose the restart.
+    f.bridge.dispatch_ui_action(UiAction::CloseDialog);
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 0, "must not restart while the user talks");
+
+    f.bridge.ui_state_mut().servers[0].voice_channel_id = 0;
+    f.bridge.drain_events();
+    let ui = f.bridge.ui_state();
+    assert_eq!(ui.dialog, DialogState::Updater);
+    assert!(ui.updater.countdown_secs.is_some());
+    assert!(!ui.updater.restart_waits_for_call);
+    assert_eq!(f.starts(), 0, "the countdown must be visible first");
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 1);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn countdown_waits_until_the_window_is_visible() {
+    let mut f = staged("tray", |_| {});
+    f.host.hide_to_tray();
+    f.download_finished().await;
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 0, "nobody could see or cancel the countdown");
+
+    f.host.show_from_tray();
+    f.bridge.drain_events();
+    assert!(f.bridge.ui_state().updater.countdown_secs.is_some());
+    f.host.hide_to_tray();
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 0, "hidden again during the countdown");
+
+    f.host.show_from_tray();
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 1);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn joining_voice_stops_a_running_countdown() {
+    let mut f = staged("join", |_| {});
+    f.download_finished().await;
+    assert!(f.bridge.ui_state().updater.countdown_secs.is_some());
+    f.bridge.ui_state_mut().servers[0].voice_channel_id = 7;
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 0);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn update_now_restarts_during_a_call() {
+    let mut f = staged("now", |_| {});
+    f.bridge.ui_state_mut().servers[0].voice_channel_id = 7;
+    f.download_finished().await;
+    f.bridge.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+    f.run_for(Duration::from_millis(500)).await;
+    assert_eq!(f.starts(), 1);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_restart_waits_for_its_announcement() {
+    let mut f = staged("speech", |_| {});
+    let _ = f.bridge.app().update_settings(|s| s.spoken_messages = true);
+    f.download_finished().await;
+    f.bridge.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+    f.run_for(Duration::from_millis(500)).await;
+    assert_eq!(f.starts(), 0, "the announcement must not be cut off");
+    f.run_for(Duration::from_secs(8)).await;
+    assert_eq!(f.starts(), 1);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn closing_the_dialog_cancels_the_countdown() {
+    let mut f = staged("cancel", |_| {});
+    f.download_finished().await;
+    f.bridge.dispatch_ui_action(UiAction::CloseDialog);
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 0);
+    assert_eq!(
+        f.bridge.ui_state().updater.phase,
+        UpdaterPhase::ReadyToRestart,
+        "the staged update stays available"
+    );
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn rolled_back_update_is_offered_but_not_installed_again_by_itself() {
+    let mut f = staged("rollback", |_| {});
+    f.download_finished().await;
+    f.bridge.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+    f.run_for(Duration::from_millis(500)).await;
+    assert_eq!(f.updater.phase(), UpdatePhase::Restored);
+    assert_eq!(f.bridge.ui_state().updater.phase, UpdaterPhase::Error);
+
+    f.bridge.dispatch_ui_action(UiAction::CloseDialog);
+    f.bridge.ui_state_mut().updater.phase = UpdaterPhase::Idle;
+    let seq = f.bridge.update_check_seq();
+    f.send(BridgeAsyncOutcome::UpdateCheckCompleted {
+        seq,
+        result: Ok(UpdateInfo {
+            available: true,
+            version: "v9.9.9".to_owned(),
+            ..Default::default()
+        }),
+        quiet: true,
+    })
+    .await;
+    assert_eq!(f.bridge.ui_state().dialog, DialogState::Updater);
+    assert_eq!(f.bridge.ui_state().updater.auto_install_secs, None);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_restart_keeps_a_staged_update() {
+    let mut f = staged("staged", |_| {});
+    // Changed after staging: refused without a rollback.
+    std::fs::write(f.dir.join("noxa-client.exe"), b"tampered").unwrap();
+    f.download_finished().await;
+    f.bridge.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+    f.run_for(Duration::from_millis(500)).await;
+    let updater = &f.bridge.ui_state().updater;
+    assert_eq!(updater.phase, UpdaterPhase::ReadyToRestart);
+    assert!(updater.error_message.is_some());
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn forwarded_launch_raises_the_window_and_fills_the_server() {
+    let inbox = Arc::new(LaunchInbox::default());
+    let mut f = staged("link", |cfg| cfg.launch_inbox = Some(Arc::clone(&inbox)));
+    f.host.hide_to_tray();
+    inbox.push(SecondInstanceData {
+        args: vec!["noxa://voice.example.org:9000/x".to_owned()],
+        ..Default::default()
+    });
+    f.bridge.drain_events();
+    assert!(!f.host.is_hidden());
+    assert!(f.bridge.ui_state().show_login);
+    assert_eq!(f.bridge.ui_state().login.addr, "voice.example.org:9000");
+    f.bridge.shutdown().await;
+}
+
+#[derive(Default)]
+struct FakeSession {
+    muted: Mutex<Vec<UpdateReconnectEnvelope>>,
+    restored: AtomicUsize,
+}
+
+impl SecretProtector for FakeSession {
+    fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        self.muted
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(plaintext).unwrap());
+        Ok(plaintext.to_vec())
+    }
+    fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
+        Ok(ciphertext.to_vec())
+    }
+}
+
+impl ReconnectBackend for FakeSession {
+    fn snapshot_active_connection(&self) -> Option<(UpdateReconnectEnvelope, String)> {
+        Some((UpdateReconnectEnvelope::default(), "session".to_owned()))
+    }
+    fn tab_count(&self) -> usize {
+        0
+    }
+    fn emit_restoring(&self, _: AudioPrivacyState) {}
+    fn connect<'a>(
+        &'a self,
+        _: &'a UpdateReconnectEnvelope,
+        _: Option<HandoverBeginFn>,
+    ) -> Pin<Box<dyn Future<Output = ConnectOutcome> + Send + 'a>> {
+        unreachable!("no valid envelope in these tests")
+    }
+    fn join_channel<'a>(
+        &'a self,
+        _: &'a str,
+        _: i64,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        unreachable!("no valid envelope in these tests")
+    }
+    fn is_connected(&self, _: &str) -> bool {
+        false
+    }
+    fn can_activate_restored_tab(&self, _: &str) -> bool {
+        false
+    }
+    fn activate_restored_tab(&self, _: &str, _: &UpdateReconnectEnvelope, _: bool) -> bool {
+        false
+    }
+    fn close_tab(&self, _: &str) {}
+    fn emit_voice_restored(&self, _: &str, _: &str, _: i64) {}
+    fn emit_disconnected(&self, _: &str) {}
+}
+
+impl UpdateSession for FakeSession {
+    fn backend(&self) -> &dyn ReconnectBackend {
+        self
+    }
+    fn protector(&self) -> &dyn SecretProtector {
+        self
+    }
+    fn restored(&self, result: RestoreConnectionResult) {
+        assert!(result.attempted);
+        self.restored.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn session_is_captured_before_the_restart() {
+    let mut f = staged("capture", |_| {});
+    let session = Arc::new(FakeSession::default());
+    f.bridge
+        .set_update_session(Arc::clone(&session) as Arc<dyn UpdateSession>);
+    f.download_finished().await;
+    f.bridge.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+    assert_eq!(session.muted.lock().unwrap().len(), 1);
+    f.run_for(Duration::from_millis(300)).await;
+    assert_eq!(f.starts(), 1);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_is_restored_once_after_the_previous_version_closed() {
+    let mut f = staged("restore", |cfg| {
+        cfg.update_launch_envelope = Some("not an envelope".to_owned());
+    });
+    let session = Arc::new(FakeSession::default());
+    f.bridge
+        .set_update_session(Arc::clone(&session) as Arc<dyn UpdateSession>);
+    f.updater.transition().set_startup_pending(true);
+    f.run_for(Duration::from_millis(200)).await;
+    assert!(f.bridge.ui_state().update_transition_blocking);
+    assert_eq!(session.restored.load(Ordering::SeqCst), 0);
+
+    f.updater.transition().set_startup_pending(false);
+    f.run_for(Duration::from_millis(200)).await;
+    assert!(!f.bridge.ui_state().update_transition_blocking);
+    assert_eq!(session.restored.load(Ordering::SeqCst), 1);
+    f.bridge.shutdown().await;
+}
