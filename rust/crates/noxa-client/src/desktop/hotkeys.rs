@@ -287,6 +287,8 @@ pub struct HotkeyCapture {
     keys: Vec<(&'static str, u16, bool)>,
     held: bool,
     pressed: Option<String>,
+    /// Whether the window was in front at the last look.
+    in_front: bool,
 }
 
 impl HotkeyCapture {
@@ -303,12 +305,16 @@ impl HotkeyCapture {
             keys,
             held: true,
             pressed: None,
+            in_front: true,
         }
     }
 
     /// Notes the first shortcut that is pressed. The keys that cancel and
     /// clear the recording and those that switch windows are left alone.
-    fn poll(&mut self, key_down: impl Fn(u16) -> bool) {
+    /// Keys for another window do not count, but one that opens it does.
+    // A tap shorter than one look is lost, as it is for the shortcuts in use.
+    fn poll(&mut self, in_front: bool, key_down: impl Fn(u16) -> bool) {
+        let counts = std::mem::replace(&mut self.in_front, in_front);
         let [ctrl, alt, shift] = [VK_CONTROL, VK_MENU, VK_SHIFT].map(&key_down);
         let win = key_down(VK_LWIN) || key_down(VK_RWIN);
         let mut held = ctrl || alt || shift || win;
@@ -323,7 +329,7 @@ impl HotkeyCapture {
                 "Backspace" | "Delete" => plain,
                 _ => false,
             };
-            if down && !*was_down && !reserved && found.is_none() {
+            if down && !*was_down && !reserved && counts && found.is_none() {
                 found = Some(*name);
             }
             *was_down = down;
@@ -435,6 +441,11 @@ pub trait HotkeyBackend: Send + Sync {
     /// Whether the key with this Windows virtual-key code is down now.
     fn key_down(&self, _vk: u16) -> bool {
         false
+    }
+
+    /// Whether keys go to a window of this client now.
+    fn window_in_front(&self) -> bool {
+        true
     }
 }
 
@@ -596,7 +607,7 @@ impl HotkeyManager {
         std::thread::spawn(move || {
             while let Some(capture) = watched.upgrade() {
                 let mut keys = capture.lock().unwrap_or_else(|e| e.into_inner());
-                keys.poll(|vk| backend.key_down(vk));
+                keys.poll(backend.window_in_front(), |vk| backend.key_down(vk));
                 drop(keys);
                 drop(capture);
                 std::thread::sleep(PASSIVE_HOTKEY_POLL_INTERVAL);
@@ -608,7 +619,9 @@ impl HotkeyManager {
     /// Takes the shortcut that was pressed and tells whether keys are down now.
     pub fn poll_capture(&self, capture: &Mutex<HotkeyCapture>) -> (Option<String>, bool) {
         let mut keys = capture.lock().unwrap_or_else(|e| e.into_inner());
-        keys.poll(|vk| self.backend.key_down(vk));
+        keys.poll(self.backend.window_in_front(), |vk| {
+            self.backend.key_down(vk)
+        });
         (keys.pressed.take(), keys.held)
     }
 
@@ -1018,6 +1031,7 @@ mod tests {
     #[derive(Default)]
     struct FakeKeys {
         down: Mutex<Vec<u16>>,
+        behind: AtomicBool,
         press: Mutex<HashMap<String, HotkeyPressCallback>>,
     }
 
@@ -1040,6 +1054,9 @@ mod tests {
         }
         fn key_down(&self, vk: u16) -> bool {
             self.down.lock().unwrap().contains(&vk)
+        }
+        fn window_in_front(&self) -> bool {
+            !self.behind.load(Ordering::Relaxed)
         }
     }
 
@@ -1117,7 +1134,7 @@ mod tests {
         // Enter pressed the "Record" button and is still down.
         let mut capture = HotkeyCapture::new(map_scan, |vk| vk == 0x0D);
         let mut hold = |down: &[u16]| {
-            capture.poll(|vk| down.contains(&vk));
+            capture.poll(true, |vk| down.contains(&vk));
             (capture.pressed.take(), capture.held)
         };
         assert_eq!(hold(&[0x0D]), (None, true));
@@ -1167,6 +1184,33 @@ mod tests {
         let numpad = Some("Numpad1".to_owned());
         assert_eq!(manager.poll_capture(&capture), (numpad, false));
         assert_eq!(manager.poll_capture(&capture), (None, false));
+    }
+
+    #[test]
+    fn keys_for_another_window_are_not_recorded() {
+        let mut capture = HotkeyCapture::new(|_| 0, |_| false);
+        // Win+E opens the other window itself.
+        capture.poll(false, |vk| [VK_LWIN, 0x45].contains(&vk));
+        assert_eq!(capture.pressed.take().as_deref(), Some("Win+E"));
+        capture.poll(false, |_| false);
+        capture.poll(false, |vk| vk == 0x41);
+        // Still down when the user comes back.
+        capture.poll(true, |vk| vk == 0x41);
+        assert_eq!(capture.pressed, None);
+        capture.poll(true, |_| false);
+        capture.poll(true, |vk| vk == 0x41);
+        assert_eq!(capture.pressed.as_deref(), Some("A"));
+
+        let keys = Arc::new(FakeKeys::default());
+        let backend = Arc::clone(&keys) as Arc<dyn HotkeyBackend>;
+        let manager = HotkeyManager::new(backend, Arc::new(|_| {}));
+        let capture = manager.start_capture().unwrap();
+        keys.behind.store(true, Ordering::Relaxed);
+        manager.poll_capture(&capture);
+        *keys.down.lock().unwrap() = vec![0x41];
+        assert_eq!(manager.poll_capture(&capture), (None, true));
+        std::thread::sleep(PASSIVE_HOTKEY_POLL_INTERVAL * 5);
+        assert_eq!(manager.poll_capture(&capture), (None, true));
     }
 
     #[test]

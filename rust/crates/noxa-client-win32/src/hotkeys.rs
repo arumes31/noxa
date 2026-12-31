@@ -65,6 +65,11 @@ impl HotkeyBackend for Win32HotkeyBackend {
     fn key_down(&self, vk: u16) -> bool {
         win32_impl::key_pressed(vk)
     }
+
+    #[cfg(target_os = "windows")]
+    fn window_in_front(&self) -> bool {
+        win32_impl::window_in_front()
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -113,6 +118,14 @@ mod win32_impl {
         // SAFETY: `GetAsyncKeyState` is observational and does not consume input.
         let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
         (state as u16) & 0x8000 != 0
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn window_in_front() -> bool {
+        let mut process = 0;
+        // SAFETY: read-only queries; a null or closed window leaves `process` at 0.
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+        process == std::process::id()
     }
 
     #[allow(unsafe_code)]

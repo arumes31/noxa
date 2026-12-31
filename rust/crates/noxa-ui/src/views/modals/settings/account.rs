@@ -196,6 +196,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                     && button(ui, theme, "Clear", ButtonVariant::Ghost).clicked()
                 {
                     s.download_folder.clear();
+                    draft.folder_request = None;
                     draft.dirty = true;
                 }
             });

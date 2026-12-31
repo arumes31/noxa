@@ -1170,6 +1170,9 @@ pub(super) fn render_settings_modal(
                             );
                             state.settings_draft.recording_hotkey_id = None;
                             state.settings_draft.hotkey_capture_notice = None;
+                            if active_tab == SettingsTab::AccountIdentity {
+                                state.settings_draft.folder_request = None;
+                            }
                             if active_tab == SettingsTab::GamingOverlay {
                                 state.settings_draft.overlay_placement_notice = None;
                             }

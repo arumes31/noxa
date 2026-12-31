@@ -4081,6 +4081,17 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
         Settings::default().auto_away_minutes,
         "Reset Defaults on Account must reset auto_away_minutes"
     );
+    // A folder that is still being chosen does not undo a later Clear or reset.
+    for name in ["Clear", "Reset Defaults"] {
+        state.settings_draft.settings.download_folder = "C:/Downloads".to_owned();
+        state.settings_draft.folder_request = Some(7);
+        let input = raw_input_sized(1400.0, 900.0);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.016);
+        let place = find_ak_node_rect(&out, name).expect(name).center();
+        let _ = click_at(&ctx, &mut shell, &mut state, place, (1400.0, 900.0));
+        assert!(state.settings_draft.settings.download_folder.is_empty());
+        assert_eq!(state.settings_draft.folder_request, None, "{name}");
+    }
 
     // 3. Audio tab: System Default remains available even with other devices,
     //    and Output volume / VAD threshold sliders have accessible names.
