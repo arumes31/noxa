@@ -173,9 +173,11 @@ impl MediaCrypto {
         self.watched.get(client).is_some_and(|w| w.opened)
     }
 
-    pub(crate) fn watch_again(&mut self) {
-        let all = self.watched.values_mut();
-        all.for_each(|w| *w = Watch::default());
+    /// Starts the watch of `client` again.
+    pub(crate) fn watch_again(&mut self, client: &str) {
+        if let Some(watch) = self.watched.get_mut(client) {
+            *watch = Watch::default();
+        }
     }
 
     fn note_unreadable(&mut self, client: &str, now: Instant) {

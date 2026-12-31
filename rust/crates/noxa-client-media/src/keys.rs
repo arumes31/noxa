@@ -1492,8 +1492,8 @@ impl KeyEngine {
         let Ok(session) = new_session() else { return };
         tracing::debug!("asking again for the keys of {} members", lost.len());
         self.session = session;
-        self.crypto.watch_again();
         for client in lost {
+            self.crypto.watch_again(&client);
             let ask = self.asks.entry(client).or_insert((0, now));
             *ask = (ask.0 + 1, now);
         }

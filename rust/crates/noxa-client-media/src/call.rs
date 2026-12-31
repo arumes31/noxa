@@ -56,12 +56,15 @@ const VIDEO_SLOTS: [Slot; 2] = [Slot::Cam, Slot::Screen];
 pub trait CallLink: MediaLink {
     /// Seals and sends one description or candidate batch to `target`'s
     /// answering device. `reply` marks our side of its screen connection.
+    /// Once `peer` has ended, nothing may be sent any more: the account may
+    /// be back with a new connection.
     fn describe(
         &self,
         target: String,
         reply: bool,
         kind: &'static str,
         payload: String,
+        peer: Weak<()>,
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Opens a received signal; fails unless its sender sealed it for us.
     fn open(
@@ -381,7 +384,7 @@ impl<L: CallLink> Call<L> {
                     continue;
                 }
                 let description = m.kind != "candidates";
-                let result = sending.describe(m.target, m.reply, m.kind, m.payload);
+                let result = sending.describe(m.target, m.reply, m.kind, m.payload, m.alive);
                 let _ = sent.send(Note::Sent(m.peer, description, result.await));
             }
         });
@@ -1310,6 +1313,7 @@ mod tests {
             reply: bool,
             kind: &'static str,
             payload: String,
+            _: Weak<()>,
         ) -> Result<(), String> {
             let mut said = self.said.lock().unwrap();
             said.push((reply, kind.to_owned(), payload));

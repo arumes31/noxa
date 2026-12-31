@@ -1,7 +1,7 @@
 //! The sessions' link to a real server connection: `ConnManager` and the
 //! ratchet of its tab. A link is bound to the login it was made on.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use noxa_client::app::E2eeAppHook;
@@ -231,6 +231,7 @@ impl<R: CallPeerKeyResolver + 'static> CallLink for ConnCallLink<R> {
         reply: bool,
         kind: &'static str,
         payload: String,
+        peer: Weak<()>,
     ) -> Result<(), String> {
         self.link.session()?;
         let (link, keys, id) = (
@@ -242,11 +243,14 @@ impl<R: CallPeerKeyResolver + 'static> CallLink for ConnCallLink<R> {
             runtime.block_on(async {
                 let (cm, epoch, keys) = (&link.cm, link.epoch, &*keys);
                 if reply {
-                    send_private_call_screen_reply(cm, epoch, keys, &id, &target, kind, &payload)
-                        .await
+                    send_private_call_screen_reply(
+                        cm, epoch, keys, &id, &target, kind, &payload, &peer,
+                    )
+                    .await
                 } else {
                     let (to, sdp) = (&target, &payload);
-                    send_private_call_description(cm, epoch, keys, &id, to, "", kind, sdp).await
+                    send_private_call_description(cm, epoch, keys, &id, to, "", kind, sdp, &peer)
+                        .await
                 }
             })
         })
@@ -572,7 +576,9 @@ mod tests {
             );
             let link = ConnCallLink::new(conn_link(&cm), "call-1".to_owned(), Arc::new(keys));
             let sdp = "v=0\r\na=fingerprint:sha-256 01:02\r\n".to_owned();
-            let sent = link.describe(b_uid.clone(), false, "offer", sdp).await;
+            let peer = Arc::new(());
+            let to = Arc::downgrade(&peer);
+            let sent = link.describe(b_uid.clone(), false, "offer", sdp, to).await;
             let signal = std::iter::from_fn(|| requested.try_recv().ok())
                 .find(|request| request.action == "signal");
             if sent.is_ok() {
@@ -609,6 +615,67 @@ mod tests {
         }
         assert_eq!(result, [true, false, false, true, false]);
         assert!(asked.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The participant leaves while the key is looked up.
+    #[tokio::test]
+    async fn a_description_ends_with_its_connection_also_on_its_way() {
+        let dir = std::env::temp_dir().join(format!("noxa-gone-{}", std::process::id()));
+        let (a, b) = (
+            Account::generate("a").unwrap(),
+            Account::generate("b").unwrap(),
+        );
+        let (a_uid, b_uid) = (a.unique_id().unwrap(), b.unique_id().unwrap());
+        let person = |who: &Account, uid: &str, name: &str| CallParticipant {
+            unique_id: uid.to_owned(),
+            client_id: format!("client-{name}"),
+            state: "accepted".to_owned(),
+            public_key: signed_e2e_key_record(who, uid).unwrap(),
+            device_id: format!("device-{name}"),
+        };
+        let call = CallSession {
+            id: "call-1".to_owned(),
+            revision: 1,
+            key_binding: true,
+            participants: vec![person(&a, &a_uid, "a"), person(&b, &b_uid, "b")],
+            ..CallSession::default()
+        };
+        for leaves in [false, true] {
+            let (cm, stream) = login(&a, &a_uid);
+            let pins = Arc::new(DmTrustStore::new(&dir, Arc::new(DeletionFence::new())));
+            let contacts = Arc::new(Contacts::default());
+            let keys = PinnedCallKeys::new(Arc::clone(&cm), contacts, pins, None);
+            let link = ConnCallLink::new(conn_link(&cm), "call-1".to_owned(), Arc::new(keys));
+            let mut peer = Some(Arc::new(()));
+            let to = Arc::downgrade(peer.as_ref().unwrap());
+            let (asked, mut requested) = tokio::sync::mpsc::unbounded_channel();
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(call_server(far, call.clone(), asked));
+            // Everything the server says passes through here.
+            let relay = tokio::spawn(async move {
+                let ((mut from_us, mut to_us), (mut answers, mut server)) =
+                    (tokio::io::split(stream), tokio::io::split(near));
+                let first = read_frame_async(&mut from_us).await.unwrap();
+                if leaves {
+                    peer = None;
+                }
+                write_frame_async(&mut server, &first).await.unwrap();
+                let both = tokio::join!(
+                    tokio::io::copy(&mut from_us, &mut server),
+                    tokio::io::copy(&mut answers, &mut to_us),
+                );
+                drop((both, peer));
+            });
+            let sdp = "v=0\r\n".to_owned();
+            let sent = link.describe(b_uid.clone(), false, "offer", sdp, to).await;
+            assert_eq!(sent.is_err(), leaves, "{sent:?}");
+            let all = std::iter::from_fn(|| requested.try_recv().ok());
+            let actions: Vec<String> = all.map(|r| r.action).collect();
+            let want: &[&str] = if leaves { &["get"] } else { &["get", "signal"] };
+            assert_eq!(actions, want);
+            relay.abort();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -740,10 +807,11 @@ mod tests {
             };
             let sdp = "v=0\r\n".to_owned();
             let to = b_uid.clone();
+            let peer = Arc::new(());
             let waiting = tokio::spawn(async move {
                 tokio::join!(
                     link.send_key(key),
-                    link.describe(to, false, "offer", sdp),
+                    link.describe(to, false, "offer", sdp, Arc::downgrade(&peer)),
                     link.open(signal)
                 )
             });

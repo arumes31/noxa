@@ -2,6 +2,7 @@
 //! participant key binding, and call signal pacing (port of
 //! `client/private_calls.go`).
 
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use noxa_e2ee::parse_key_record;
@@ -428,7 +429,9 @@ pub fn verify_call_device_key(
 
 /// Seals and relays one private call description with pacing
 /// (`sendPrivateCallDescription`). It belongs to the connection `epoch`: after
-/// another login it fails instead of reaching the new server.
+/// another login it fails instead of reaching the new server. `peer` ends with
+/// the call connection the description is about: a participant who joined
+/// again must not get it for the next one.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_private_call_description(
     cm: &ConnManager,
@@ -439,6 +442,7 @@ pub async fn send_private_call_description(
     sub: &str,
     kind: &str,
     sdp: &str,
+    peer: &Weak<()>,
 ) -> Result<(), String> {
     let mut description = PrivateCallDescription {
         call_id: String::new(),
@@ -478,6 +482,11 @@ pub async fn send_private_call_description(
             tokio::time::sleep(deadline - now).await;
         }
     }
+    // shortcut: it can still wait for the answer to another call request; check
+    // in `ConnManager` behind its gate if that ever shows.
+    if peer.strong_count() == 0 {
+        return Err("the call connection has ended".to_owned());
+    }
     *next_slot = Some(Instant::now() + CALL_SIGNAL_SPACING);
     let res = private_call_request_on(
         cm,
@@ -497,6 +506,7 @@ pub async fn send_private_call_description(
 }
 
 /// Answers a peer's native screen sub-connection (`SendPrivateCallScreenReplyForTab`).
+#[allow(clippy::too_many_arguments)]
 pub async fn send_private_call_screen_reply(
     cm: &ConnManager,
     epoch: u64,
@@ -505,6 +515,7 @@ pub async fn send_private_call_screen_reply(
     target: &str,
     kind: &str,
     sdp: &str,
+    peer: &Weak<()>,
 ) -> Result<(), String> {
     send_private_call_description(
         cm,
@@ -515,6 +526,7 @@ pub async fn send_private_call_screen_reply(
         CALL_SUB_SCREEN_REPLY,
         kind,
         sdp,
+        peer,
     )
     .await
 }

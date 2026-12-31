@@ -2228,6 +2228,7 @@ async fn private_calls_authentication_subconnections_key_binding_and_stop() {
         peers: HashMap::new(),
         devices: HashMap::new(),
     };
+    let peer = Arc::new(());
     send_private_call_description(
         &cm,
         cm.current_epoch(),
@@ -2237,6 +2238,7 @@ async fn private_calls_authentication_subconnections_key_binding_and_stop() {
         "",
         "offer",
         "v=0\r\na=fingerprint:sha-256 01:02\r\n",
+        &Arc::downgrade(&peer),
     )
     .await
     .expect("send offer");
@@ -2252,6 +2254,7 @@ async fn private_calls_authentication_subconnections_key_binding_and_stop() {
         &b_uid,
         "answer",
         "v=0\r\na=fingerprint:sha-256 03:04\r\n",
+        &Arc::downgrade(&peer),
     )
     .await
     .expect("send screen reply");
