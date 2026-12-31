@@ -143,7 +143,7 @@ fn read_camera(id: &str, wanted: CameraFormat, shared: &Mutex<State>) -> Result<
     unsafe { options.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) }.map_err(&e)?;
     let reader = mf::source_reader(&source.0, &options).map_err(&e)?;
     select_format(&reader, wanted)?;
-    let (w, h, stride) = output_format(&reader)?;
+    let (mut w, mut h, mut stride) = output_format(&reader)?;
     {
         let mut state = lock(shared);
         if state.closed {
@@ -164,6 +164,9 @@ fn read_camera(id: &str, wanted: CameraFormat, shared: &Mutex<State>) -> Result<
         }
         if lock(shared).closed {
             return Ok(());
+        }
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            (w, h, stride) = output_format(&reader)?;
         }
         let Some(sample) = sample else { continue };
         let rows = mf::with_bytes(&sample, |bytes| bgra_rows(bytes, w, h, stride));
@@ -248,18 +251,29 @@ fn select_format(reader: &IMFSourceReader, wanted: CameraFormat) -> Result<(), C
     }
 }
 
-/// Size and stride of the delivered pictures; bottom-up ones have a negative stride.
 #[allow(unsafe_code)]
 fn output_format(reader: &IMFSourceReader) -> Result<(usize, usize, isize), CaptureError> {
+    // SAFETY: plain query.
+    let media = unsafe { reader.GetCurrentMediaType(VIDEO) }.map_err(failed("camera format"))?;
+    layout(&media)
+}
+
+/// Size and stride of the delivered pictures; bottom-up ones have a negative stride.
+#[allow(unsafe_code)]
+fn layout(media: &IMFMediaType) -> Result<(usize, usize, isize), CaptureError> {
     // SAFETY: plain queries.
-    let (media, stride) = unsafe {
-        let media = reader
-            .GetCurrentMediaType(VIDEO)
-            .map_err(failed("camera format"))?;
-        let stride = media.GetUINT32(&MF_MT_DEFAULT_STRIDE);
-        (media, stride)
+    let (format, stride) = unsafe {
+        (
+            media.GetGUID(&MF_MT_SUBTYPE),
+            media.GetUINT32(&MF_MT_DEFAULT_STRIDE),
+        )
     };
-    let (w, h) = mf::frame_size(&media);
+    if format != Ok(MFVideoFormat_RGB32) {
+        return Err(CaptureError::Backend(
+            "camera format is not supported".to_owned(),
+        ));
+    }
+    let (w, h) = mf::frame_size(media);
     if w == 0 || h == 0 || w > 8192 || h > 8192 {
         return Err(CaptureError::Backend(
             "camera reports no frame size".to_owned(),
@@ -303,6 +317,28 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_changed_format_is_read_again_or_refused() {
+        mf::startup().unwrap();
+        let media = mf::media_type().unwrap();
+        let set = |format, size: u64, stride: i32| {
+            // SAFETY: plain attribute writes.
+            unsafe {
+                media.SetGUID(&MF_MT_SUBTYPE, &format).unwrap();
+                media.SetUINT64(&MF_MT_FRAME_SIZE, size).unwrap();
+                media
+                    .SetUINT32(&MF_MT_DEFAULT_STRIDE, stride as u32)
+                    .unwrap();
+            }
+            layout(&media)
+        };
+        let size = (320 << 32) | 240;
+        assert_eq!(set(MFVideoFormat_RGB32, size, -1280), Ok((320, 240, -1280)));
+        assert!(set(MFVideoFormat_RGB32, 0, 1280).is_err());
+        assert!(set(MFVideoFormat_NV12, size, 320).is_err());
     }
 
     #[test]
