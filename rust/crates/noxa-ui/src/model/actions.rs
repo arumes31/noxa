@@ -170,6 +170,7 @@ pub enum UiAction {
         quality: StreamQuality,
     },
     SelectStageAudioSource(String),
+    Voice(crate::voice_model::VoiceAction),
     VerifyCallSafetyNumber,
     VerifyDeviceSafetyNumber {
         device_id: String,
@@ -484,6 +485,7 @@ impl fmt::Debug for UiAction {
             Self::SelectStageAudioSource(v) => {
                 f.debug_tuple("SelectStageAudioSource").field(v).finish()
             }
+            Self::Voice(action) => f.debug_tuple("Voice").field(action).finish(),
             Self::VerifyCallSafetyNumber => f.write_str("VerifyCallSafetyNumber"),
             Self::VerifyDeviceSafetyNumber {
                 device_id,

@@ -14,6 +14,7 @@ pub mod model;
 pub mod shell;
 pub mod theme;
 pub mod views;
+pub mod voice_model;
 pub mod widgets;
 
 pub use animations::{
@@ -69,6 +70,10 @@ pub use theme::{
 };
 pub use views::chat::poll_options;
 pub use views::login::redact_error_secrets;
+pub use voice_model::{
+    AudioDeviceItem, MicCheckPhase, MicCheckState, MicrophoneState, VoiceAction, VoiceNetwork,
+    VoiceUiState,
+};
 pub use widgets::{
     BadgeTone, ButtonVariant, ContextMenuItem, Icon, badge_pill, button, button_enabled,
     confirm_dialog, context_menu_items, dropdown, hold_button_enabled, icon_button,
