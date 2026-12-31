@@ -33,6 +33,7 @@ use super::encryption::EncryptionAnswer;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::files::{decode_image, friendly_file_error};
 use super::outbox::Delivery;
+use super::search::SearchPart;
 use super::{ClientUiBridge, PendingConfirmAction};
 use crate::picture_details::remove_picture_details;
 
@@ -135,6 +136,7 @@ pub(super) struct ChatTools {
 
 /// What background work of the chat reports back.
 pub enum ChatOutcome {
+    Search(SearchPart),
     MarkAnswered {
         tab_id: String,
         message_id: u64,
@@ -596,6 +598,7 @@ impl ClientUiBridge {
 
     pub(super) fn outcome_chat(&mut self, outcome: ChatOutcome) {
         match outcome {
+            ChatOutcome::Search(part) => self.outcome_search(part),
             ChatOutcome::Encryption { request, answer } => {
                 self.outcome_encryption(request, answer);
             }

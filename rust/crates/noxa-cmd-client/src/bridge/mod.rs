@@ -41,6 +41,7 @@ mod privacy;
 mod reconnect;
 mod roles;
 mod saved_messages;
+mod search;
 mod settings;
 mod share_picker;
 mod speech;
@@ -407,6 +408,9 @@ pub struct ClientUiBridge {
     saved: saved_messages::SavedMessages,
     /// Pages the open thread may still load to reach its first message.
     thread_pages: u32,
+    /// Number of the running search; an older one stops when it sees another.
+    search_run: Arc<AtomicU64>,
+    search_owner: Option<(String, String, String, Option<ChatScope>)>,
     /// Pinned messages of each channel whose history is loaded.
     pins: HashMap<(String, i64), HashSet<u64>>,
     channel_history_loaded: HashSet<(String, i64)>,
@@ -924,6 +928,8 @@ impl ClientUiBridge {
             older_messages: HashMap::new(),
             saved: Default::default(),
             thread_pages: 0,
+            search_run: Arc::default(),
+            search_owner: None,
             pins: HashMap::new(),
             channel_history_loaded: HashSet::new(),
             subscriptions_asked: HashSet::new(),
@@ -1267,6 +1273,7 @@ impl ClientUiBridge {
         // After the voice: it says whether a call still rings.
         self.pump_focus();
         self.watch_mic_check();
+        self.sync_search_owner();
         self.sync_admin_panel_active_tab();
         self.poll_info_dialogs();
         self.poll_device_link();
