@@ -364,7 +364,7 @@ fn render_stage_header(
                         if call.e2ee_verified {
                             BadgeTone::Accent
                         } else {
-                            BadgeTone::Success
+                            BadgeTone::Neutral
                         },
                     );
                     if !call.e2ee_verified

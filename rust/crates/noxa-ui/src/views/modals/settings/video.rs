@@ -2,7 +2,9 @@
 
 use egui::{CornerRadius, Ui};
 
-use super::{SETTINGS_FEATURES, device_dropdown, labeled_slider, setting_row_gated};
+use super::{
+    SETTINGS_FEATURES, SYSTEM_DEFAULT, device_dropdown, labeled_slider, setting_row_gated,
+};
 use crate::model::UiState;
 use crate::theme::Theme;
 use crate::widgets::{BadgeTone, badge_pill, dropdown, toggle_switch};
@@ -82,6 +84,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         ui.add_space(8.0);
     }
 
+    let named = |name: &String| crate::voice_model::AudioDeviceItem {
+        id: name.clone(),
+        name: name.clone(),
+    };
+    let listed = draft.camera_devices.iter();
+    let cameras: Vec<_> = listed.filter(|n| *n != SYSTEM_DEFAULT).map(named).collect();
     setting_row_gated(
         ui,
         theme,
@@ -89,12 +97,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Video capture device for camera streams.",
         avail,
         |ui| {
-            if device_dropdown(
-                ui,
-                "set-camera-device",
-                &mut s.camera_device_id,
-                &draft.camera_devices,
-            ) {
+            if device_dropdown(ui, "set-camera-device", &mut s.camera_device_id, &cameras) {
                 draft.dirty = true;
             }
         },

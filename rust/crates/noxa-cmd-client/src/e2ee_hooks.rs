@@ -18,9 +18,10 @@ use noxa_client::app::chat_tools::ChatOutboxEntry;
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
     DmDeviceCache, DmTrustStore, DmTrustedDevice, ERR_DM_DEVICES_UNVERIFIED,
-    ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, OwnDeviceRevocations,
-    OwnRevocationsStore, PubKeyCache, RevocationNoticeTracker, SignedRevocationsStore,
-    apply_device_revocations, build_dm_copies, open_device_copy_with, open_dm, seal_dm,
+    ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, MediaKeyEvent,
+    OwnDeviceRevocations, OwnRevocationsStore, PubKeyCache, RevocationNoticeTracker,
+    SignedRevocationsStore, apply_device_revocations, build_dm_copies,
+    media_key_event_from_control, open_device_copy_with, open_dm, seal_dm,
     sync_own_revocations_on_start, verify_dm_devices, without_own_revoked_devices,
     without_pinned_revocations, without_revoked_approvers,
 };
@@ -64,6 +65,8 @@ pub enum DmDecryptOutcome {
     /// [`HostE2eeHooks::decrypt_incoming_dm_async`] to verify via directory.
     NeedAsyncDeviceLookup,
 }
+
+type MediaKeyHandler = Arc<dyn Fn(String, MediaKeyEvent) + Send + Sync>;
 
 struct PerTabCaches {
     pub_keys: PubKeyCache,
@@ -113,6 +116,7 @@ pub struct HostE2eeHooks {
     tabs: Mutex<HashMap<String, Arc<PerTabCaches>>>,
     ratchets: Mutex<HashMap<String, TabRatchetEntry>>,
     olm_pending_count: AtomicU64,
+    on_media_key: Mutex<Option<MediaKeyHandler>>,
 }
 
 impl HostE2eeHooks {
@@ -152,6 +156,7 @@ impl HostE2eeHooks {
             tabs: Mutex::new(HashMap::new()),
             ratchets: Mutex::new(HashMap::new()),
             olm_pending_count: AtomicU64::new(0),
+            on_media_key: Mutex::new(None),
         })
     }
 
@@ -175,6 +180,14 @@ impl HostE2eeHooks {
             .local_sink
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(LocalBridgeSink { tx, repaint_ctx });
+    }
+
+    /// Takes the media keys every tab receives, together with the tab's ID.
+    pub fn on_media_key(&self, handler: MediaKeyHandler) {
+        *self
+            .on_media_key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(handler);
     }
 
     /// Number of `"olm_pending"` doorbells processed by this hook instance
@@ -336,6 +349,18 @@ impl HostE2eeHooks {
                     true,
                     Some(cfg),
                 ));
+                let (hooks, tab) = (Arc::downgrade(self), cm.tab_id().to_owned());
+                created.on_ratchet_control(Arc::new(move |control| {
+                    let handler = hooks.upgrade().and_then(|hooks| {
+                        let handler = hooks.on_media_key.lock();
+                        handler.unwrap_or_else(PoisonError::into_inner).clone()
+                    });
+                    if let (Some(handler), Some(event)) =
+                        (handler, media_key_event_from_control(&control))
+                    {
+                        handler(tab.clone(), event);
+                    }
+                }));
                 let old = map.insert(
                     tab_key,
                     TabRatchetEntry {

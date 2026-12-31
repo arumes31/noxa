@@ -15,6 +15,7 @@ use crate::model::{
 use crate::theme::{
     Theme, ThemeId, avatar_color_for_key, blend, parse_hex_color, readable_role_color, rgb,
 };
+use crate::voice_model::VoiceAction;
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button_sized, inline_icon,
     named_region, paint_avatar, paint_icon, paint_status_dot,
@@ -29,6 +30,9 @@ pub fn render(
     anim: &AnimationClock,
 ) {
     let c = &theme.colors;
+    // As saved; the slider reports what the user changes.
+    let volumes = state.settings_draft.settings.user_volumes.clone();
+    let muted_for_me = state.settings_draft.settings.muted_users.clone();
     let Some(srv) = state.active_server_mut() else {
         return;
     };
@@ -104,7 +108,11 @@ pub fn render(
             ui.separator();
 
             if let Some(member) = selected_member {
-                render_member_inspector(ui, theme, srv, &member, actions, anim);
+                let hearing = Hearing {
+                    percent: volumes.get(&member.unique_id).copied().unwrap_or(100),
+                    muted: muted_for_me.contains(&member.unique_id),
+                };
+                render_member_inspector(ui, theme, srv, &member, hearing, actions, anim);
             } else {
                 render_room_overview(ui, theme, srv, actions, anim);
             }
@@ -638,12 +646,60 @@ fn member_status_text(member: &MemberEntry) -> &'static str {
     }
 }
 
+/// How this user hears another person.
+#[derive(Clone, Copy)]
+struct Hearing {
+    percent: i32,
+    muted: bool,
+}
+
+fn render_hearing(
+    ui: &mut Ui,
+    theme: &Theme,
+    member: &MemberEntry,
+    mut hearing: Hearing,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.add_space(10.0);
+    ui.label(
+        egui::RichText::new("Volume for you")
+            .size(theme.typography.xs)
+            .color(theme.colors.text_dim),
+    );
+    // While dragging the new value is only kept here, it is saved once.
+    let id = egui::Id::unique(("user-volume", &member.unique_id));
+    if let Some(dragged) = ui.data(|d| d.get_temp::<i32>(id)) {
+        hearing.percent = dragged;
+    }
+    let slider = egui::Slider::new(&mut hearing.percent, 0..=200).suffix("%");
+    let response = ui.add_enabled(!hearing.muted, slider);
+    let percent = hearing.percent;
+    response
+        .widget_info(move || WidgetInfo::slider(true, f64::from(percent), "Volume of this person"));
+    if response.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, percent));
+    } else if response.changed() || response.drag_stopped() {
+        ui.data_mut(|d| d.remove_temp::<i32>(id));
+        actions.push(UiAction::Voice(VoiceAction::SetUserVolume {
+            unique_id: member.unique_id.clone(),
+            percent,
+        }));
+    }
+    if ui.checkbox(&mut hearing.muted, "Mute for me").changed() {
+        actions.push(UiAction::Voice(VoiceAction::SetUserMuted {
+            unique_id: member.unique_id.clone(),
+            muted: hearing.muted,
+        }));
+    }
+}
+
 /// Member Inspector card (`#client-card` + collapsible Server connection / Roles sections).
 fn render_member_inspector(
     ui: &mut Ui,
     theme: &Theme,
     srv: &mut ServerTabState,
     member: &MemberEntry,
+    hearing: Hearing,
     actions: &mut Vec<UiAction>,
     anim: &AnimationClock,
 ) {
@@ -732,6 +788,9 @@ fn render_member_inspector(
                         }
                         render_block_and_moderation(ui, theme, srv, member, actions);
                     });
+                    if !member.is_self && !member.unique_id.is_empty() {
+                        render_hearing(ui, theme, member, hearing, actions);
+                    }
 
                     ui.add_space(14.0);
                     ui.separator();

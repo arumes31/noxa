@@ -1,0 +1,1043 @@
+//! Voice from microphone to speaker: the real server with its TURN relay and
+//! PostgreSQL, and four complete clients without windows. Only the sound
+//! devices are pretend ones; every microphone hears its own tone, so what a
+//! speaker plays tells who is heard.
+//!
+//! Needs `NOXA_TEST_DATABASE_URL` (a PostgreSQL where databases can be
+//! created) and the binaries `noxa-server`, `noxa-migrate`, `noxa-adduser` and
+//! `noxa-role-setup`, next to the test's target directory or in
+//! `NOXA_TEST_BIN_DIR`; skipped without the first.
+#![forbid(unsafe_code)]
+
+use std::io::Write as _;
+use std::net::{TcpListener, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use noxa_client::app::AppConfig;
+use noxa_client::desktop::{
+    FlagRegistrationHandle, HotkeyBackend, HotkeyPressCallback, HotkeyRegistrationHandle,
+    HotkeySpec,
+};
+use noxa_client::identity::IdentityManager;
+use noxa_client::settings::{Settings, default_settings};
+use noxa_client::tofu::KnownServers;
+use noxa_client_audio::pretend::PretendDevices;
+use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
+use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
+use noxa_cmd_client::host::HeadlessWindowHost;
+use noxa_store::{Store, quote_identifier};
+use noxa_ui::{
+    ActiveCallState, CallConnectionPhase, DialogState, MicrophoneState, ServerTabState, UiAction,
+};
+
+const NAMES: [&str; 4] = ["Ada", "Ben", "Cleo", "Dan"];
+const PASSWORD: &str = "voice-e2e-password";
+const TONES: [f32; 4] = [500.0, 800.0, 1200.0, 1900.0];
+const LONG: u64 = 120;
+
+fn binary(name: &str) -> PathBuf {
+    let dir = std::env::var_os("NOXA_TEST_BIN_DIR").map_or_else(
+        || {
+            // target/<profile>, wherever cargo put this test below it.
+            let mut dir = std::env::current_exe().unwrap();
+            while !dir
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+                .is_file()
+            {
+                assert!(dir.pop(), "build {name} first, see the top of this file");
+            }
+            dir
+        },
+        PathBuf::from,
+    );
+    dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn free_port() -> u16 {
+    loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+struct Server {
+    dir: PathBuf,
+    env: Vec<(String, String)>,
+    address: String,
+    child: Option<Child>,
+}
+
+impl Server {
+    fn new(dir: &Path, database: &str) -> Self {
+        let [tcp, web, turn, file, health, query, grpc] = std::array::from_fn(|_| free_port());
+        let at = |port: u16| format!("127.0.0.1:{port}");
+        let path = |name: &str| dir.join(name).display().to_string();
+        let env = [
+            ("DATABASE_URL", database.to_owned()),
+            ("DEV_MODE", "true".to_owned()),
+            ("ALLOW_ANONYMOUS", "true".to_owned()),
+            ("LOG_LEVEL", "info".to_owned()),
+            ("TCP_ADDR", at(tcp)),
+            ("UDP_ADDR", at(free_port())),
+            ("FILE_ADDR", at(file)),
+            ("HEALTH_ADDR", at(health)),
+            ("QUERY_ADDR", at(query)),
+            ("GRPC_ADDR", at(grpc)),
+            ("FILE_ROOT", path("files")),
+            ("TLS_DIR", path("tls")),
+            ("PII_KEY_FILE", path("pii.key")),
+            ("CHAT_MASTER_KEY_FILE", path("chat.key")),
+            ("WEBRTC_UDP_ADDR", at(web)),
+            ("TURN_MANAGED", "true".to_owned()),
+            ("TURN_LISTEN_ADDR", at(turn)),
+            ("TURN_PUBLIC_IP", "127.0.0.1".to_owned()),
+            ("TURN_RELAY_MIN_PORT", "30000".to_owned()),
+            ("TURN_RELAY_MAX_PORT", "39999".to_owned()),
+            ("TURN_CREDENTIALS_TTL", "1h".to_owned()),
+            ("TURN_URIS", format!("turn:127.0.0.1:{turn}?transport=udp")),
+        ];
+        Self {
+            dir: dir.to_owned(),
+            env: env
+                .into_iter()
+                .map(|(k, v)| (format!("NOXA_{k}"), v))
+                .collect(),
+            address: at(tcp),
+            child: None,
+        }
+    }
+
+    fn command(&self, name: &str) -> Command {
+        let mut command = Command::new(binary(name));
+        command.current_dir(&self.dir).envs(self.env.clone());
+        command
+    }
+
+    fn tool(&self, name: &str, args: &[&str]) -> String {
+        let mut child = self
+            .command(name)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Only noxa-adduser reads it.
+        let _ = writeln!(child.stdin.take().unwrap(), "{PASSWORD}");
+        let output = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {text}{errors}");
+        text
+    }
+
+    async fn start(&mut self) {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("server.log"))
+            .unwrap();
+        let mut command = self.command("noxa-server");
+        command.stdout(log.try_clone().unwrap()).stderr(log);
+        self.child = Some(command.spawn().unwrap());
+        let end = Instant::now() + Duration::from_secs(LONG);
+        while tokio::net::TcpStream::connect(&self.address).await.is_err() {
+            let ended = self.child.as_mut().unwrap().try_wait().unwrap();
+            assert!(
+                ended.is_none() && Instant::now() < end,
+                "the server did not start: {}",
+                std::fs::read_to_string(self.dir.join("server.log")).unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Client {
+    name: &'static str,
+    bridge: ClientUiBridge,
+    devices: PretendDevices,
+}
+
+impl Client {
+    fn new(dir: &Path, index: usize, relay_only: bool, activation: &str) -> Self {
+        let name = NAMES[index];
+        let dir = dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = default_settings();
+        settings.disable_quic = true;
+        settings.activation_mode = activation.to_owned();
+        settings.ptt_release_delay_ms = 0;
+        // The pretend microphone hears nothing but a tone.
+        settings.noise_suppression = false;
+        settings.echo_cancellation = false;
+        let identity = IdentityManager::new(&dir, "default", "off", None);
+        let devices = PretendDevices::new(TONES[index]);
+        let start = devices.clone();
+        let mut config = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        config.e2ee_hooks = Some(HostE2eeHooks::new(&dir, identity.deletion_fence()));
+        config.app_config = AppConfig {
+            settings,
+            settings_path: Some(dir.join("settings.json")),
+            config_dir: Some(dir.clone()),
+            known_servers: Some(Arc::new(KnownServers::load_at(
+                dir.join("known_servers.json"),
+            ))),
+            identity_manager: Some(identity),
+            ..AppConfig::default()
+        };
+        config.voice_relay_only = relay_only;
+        config.audio_starter = Some(Arc::new(move |capture, playback, on_packet, on_event| {
+            start.start(capture, playback, on_packet, on_event)
+        }));
+        Self {
+            name,
+            bridge: ClientUiBridge::new(config),
+            devices,
+        }
+    }
+
+    fn act(&mut self, action: UiAction) {
+        self.bridge.dispatch_ui_action(action);
+    }
+
+    fn server(&self) -> &ServerTabState {
+        self.bridge
+            .ui_state()
+            .active_server()
+            .expect("a server tab")
+    }
+
+    fn call(&self) -> Option<&ActiveCallState> {
+        self.bridge.ui_state().active_server()?.active_call.as_ref()
+    }
+
+    fn live(&self) -> bool {
+        self.call()
+            .is_some_and(|c| c.connection_phase == CallConnectionPhase::Media)
+    }
+
+    fn channel(&self, name: &str) -> i64 {
+        let channels = &self.server().channels;
+        let channel = channels.iter().find(|c| c.name == name);
+        channel.unwrap_or_else(|| panic!("no channel {name}")).id
+    }
+
+    fn describe(&self) -> String {
+        let state = self.bridge.ui_state();
+        format!(
+            "{}: channel {:?} call {:?}\n  voice {:?}\n  login error {:?} toasts {:?}",
+            self.name,
+            state.active_server().map(|s| s.voice_channel_id),
+            self.call(),
+            state.voice,
+            state.login.error,
+            state
+                .toasts
+                .iter()
+                .map(|t| (&t.title, &t.body))
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+/// How much of `tone` is in the sound (Goertzel).
+fn level(sound: &[f32], tone: f32) -> f32 {
+    let factor = 2.0 * (std::f32::consts::TAU * tone / 48_000.0).cos();
+    let (mut one, mut two) = (0.0_f32, 0.0_f32);
+    for sample in sound {
+        (one, two) = (sample + factor * one - two, one);
+    }
+    let power = one * one + two * two - factor * one * two;
+    power.max(0.0).sqrt() * 2.0 / sound.len() as f32
+}
+
+async fn until(what: &str, clients: &mut [Client], mut done: impl FnMut(&mut [Client]) -> bool) {
+    let end = Instant::now() + Duration::from_secs(LONG);
+    loop {
+        for client in clients.iter_mut() {
+            client.bridge.drain_events();
+        }
+        if done(clients) {
+            return;
+        }
+        if Instant::now() > end {
+            let all: Vec<_> = clients.iter().map(Client::describe).collect();
+            panic!("timed out: {what}\n{}", all.join("\n"));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Runs the clients for a while.
+async fn rest(clients: &mut [Client], time: Duration) {
+    let end = Instant::now() + time;
+    until("rest", clients, |_| Instant::now() >= end).await;
+}
+
+/// Waits until everyone hears exactly the listed others.
+async fn hears(what: &str, clients: &mut [Client], expected: [&[usize]; 4]) {
+    let end = Instant::now() + Duration::from_secs(LONG);
+    loop {
+        // What still plays from before does not count.
+        rest(clients, Duration::from_millis(400)).await;
+        for client in clients.iter() {
+            client.devices.forget_heard();
+        }
+        rest(clients, Duration::from_millis(1000)).await;
+        let heard: Vec<Vec<usize>> = clients
+            .iter()
+            .map(|client| {
+                let sound = client.devices.heard();
+                let loud = |i: &usize| !sound.is_empty() && level(&sound, TONES[*i]) > 0.01;
+                (0..TONES.len()).filter(loud).collect()
+            })
+            .collect();
+        if heard.iter().zip(expected).all(|(a, b)| a == b) {
+            return;
+        }
+        if Instant::now() > end {
+            let all: Vec<_> = clients.iter().map(Client::describe).collect();
+            panic!(
+                "{what}: heard {heard:?}, not {expected:?}\n{}",
+                all.join("\n")
+            );
+        }
+    }
+}
+
+/// Whether the display of `who` says that the microphone is open. Checks that
+/// this is what `listener` gets.
+async fn agree(what: &str, clients: &mut [Client], who: usize, listener: usize) -> bool {
+    let end = Instant::now() + Duration::from_secs(LONG);
+    loop {
+        rest(clients, Duration::from_millis(500)).await;
+        clients[listener].devices.forget_heard();
+        rest(clients, Duration::from_millis(500)).await;
+        let call = clients[who].call();
+        let ready = matches!(
+            clients[who].bridge.ui_state().voice.microphone,
+            MicrophoneState::Ready { .. }
+        );
+        let shown = clients[who].live()
+            && ready
+            && call.is_some_and(|c| c.ptt_active && !c.mic_muted && !c.deafened);
+        let sound = clients[listener].devices.heard();
+        let heard = !sound.is_empty() && level(&sound, TONES[who]) > 0.01;
+        if shown == heard {
+            return shown;
+        }
+        // Only sound that is still on its way may be missing.
+        assert!(
+            shown && Instant::now() < end,
+            "{what}: shown {shown}, heard {heard}\n{}\n{}",
+            clients[who].describe(),
+            clients[listener].describe()
+        );
+    }
+}
+
+/// Every combination of mute, deafen and push-to-talk; ends with all off.
+async fn all_combinations(what: &str, clients: &mut [Client], who: usize, listener: usize) {
+    for bits in 0..8 {
+        let (muted, deafened, pressed) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        clients[who].act(UiAction::SetPttActive(pressed));
+        if muted {
+            clients[who].act(UiAction::ToggleMicMute);
+        }
+        if deafened {
+            clients[who].act(UiAction::ToggleDeafen);
+        }
+        let what = format!("{what}: muted {muted}, deafened {deafened}, pressed {pressed}");
+        let open = agree(&what, clients, who, listener).await;
+        assert_eq!(open, pressed && !muted && !deafened, "{what}");
+        if deafened {
+            clients[who].act(UiAction::ToggleDeafen);
+        }
+        if muted {
+            clients[who].act(UiAction::ToggleMicMute);
+        }
+    }
+    clients[who].act(UiAction::SetPttActive(false));
+    assert!(!agree(what, clients, who, listener).await, "{what}");
+}
+
+async fn log_in(clients: &mut [Client], i: usize, address: String) {
+    let name = clients[i].name.to_owned();
+    let submit = UiAction::ConnectSubmit {
+        addr: address,
+        nickname: name.clone(),
+        display_name: name,
+        password: PASSWORD.to_owned(),
+        server_password: String::new(),
+        remember_password: false,
+        guest_mode: false,
+    };
+    let tabs = clients[i].bridge.ui_state().servers.len();
+    clients[i].act(submit.clone());
+    until("login", clients, |clients| {
+        let client = &mut clients[i];
+        if let Some(prompt) = client.bridge.ui_state().login.tofu_prompt.clone() {
+            client.act(UiAction::TofuAccept {
+                server_addr: prompt.server_addr,
+                fingerprint: prompt.fingerprint,
+            });
+        }
+        // A busy machine may answer too late.
+        let error = client.bridge.ui_state().login.error.clone();
+        if error.is_some_and(|e| e.contains("timeout")) {
+            client.act(submit.clone());
+        }
+        let state = client.bridge.ui_state();
+        state.servers.len() > tabs
+            && state
+                .active_server()
+                .is_some_and(|s| s.connected && s.channels.iter().any(|c| c.name == "Public2"))
+    })
+    .await;
+}
+
+fn unique_id(clients: &[Client], name: &str) -> String {
+    let members = &clients[0].server().members;
+    let member = members.iter().find(|m| m.nickname == name);
+    member.unwrap().unique_id.clone()
+}
+
+/// The first client moves another one into its channel.
+async fn move_along(clients: &mut [Client], who: usize) {
+    let to = clients[0].server().voice_channel_id;
+    let members = &clients[who].server().members;
+    let id = members
+        .iter()
+        .find(|m| m.is_self)
+        .unwrap()
+        .client_id
+        .clone();
+    clients[0].act(UiAction::MoveMemberToMyChannel { client_id: id });
+    until("moved along", clients, |all| {
+        all[who].live() && all[who].server().voice_channel_id == to
+    })
+    .await;
+}
+
+async fn restart(server: &mut Server, clients: &mut [Client]) {
+    server.stop();
+    until("lost", clients, |all| all.iter().all(|c| !c.live())).await;
+    server.start().await;
+}
+
+fn confirm(client: &mut Client) {
+    let DialogState::Confirm(dialog) = client.bridge.ui_state().dialog.clone() else {
+        panic!("{} was not asked: {}", client.name, client.describe());
+    };
+    client.act(UiAction::ConfirmDialogResult {
+        id: dialog.id,
+        confirmed: true,
+    });
+}
+
+/// A keyboard whose push-to-talk key the test presses.
+#[derive(Default)]
+struct Keyboard(Mutex<Option<HotkeyPressCallback>>);
+
+impl HotkeyBackend for Keyboard {
+    fn passive_available(&self) -> bool {
+        true
+    }
+    fn register(
+        &self,
+        action: &str,
+        _: &HotkeySpec,
+        on_press: HotkeyPressCallback,
+    ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String> {
+        if action == "ptt" {
+            *self.0.lock().unwrap() = Some(on_press);
+        }
+        Ok(FlagRegistrationHandle::new())
+    }
+}
+
+/// Without a runtime no voice runs; this is about what counts as pressed.
+#[test]
+fn typing_never_presses_push_to_talk_and_nothing_keeps_it_pressed() {
+    let keyboard = Arc::new(Keyboard::default());
+    let mut config = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+    config.app_config.settings = default_settings();
+    config.app_config.settings.hotkey_ptt = "F13".to_owned();
+    config.hotkeys_backend = Some(Arc::clone(&keyboard) as Arc<dyn HotkeyBackend>);
+    let mut bridge = ClientUiBridge::new(config);
+    bridge.ui_state_mut().servers.push(ServerTabState {
+        active_call: Some(ActiveCallState::default()),
+        ..ServerTabState::default()
+    });
+    let ctx = egui::Context::default();
+    bridge.attach_repaint_context(ctx.clone());
+    let key = |down: bool| keyboard.0.lock().unwrap().as_ref().unwrap()(down);
+    let mut mouse_down = false;
+    // One frame of the window; tells whether push-to-talk is pressed.
+    let mut frame = |bridge: &mut ClientUiBridge, focused: bool, typing: bool, mouse: bool| {
+        let mut input = egui::RawInput {
+            focused,
+            ..Default::default()
+        };
+        if mouse != std::mem::replace(&mut mouse_down, mouse) {
+            input.events.push(egui::Event::PointerButton {
+                pos: egui::pos2(5.0, 500.0),
+                button: egui::PointerButton::Primary,
+                pressed: mouse,
+                modifiers: egui::Modifiers::default(),
+            });
+        }
+        let mut text = String::new();
+        let mut output = ctx.run_ui(input, |ui| {
+            let field = ui.text_edit_singleline(&mut text);
+            if typing {
+                field.request_focus();
+            } else {
+                field.surrender_focus();
+            }
+            bridge.drain_events();
+        });
+        output.textures_delta.clear();
+        let server = &bridge.ui_state().servers[0];
+        server.active_call.as_ref().unwrap().ptt_active
+    };
+
+    frame(&mut bridge, true, true, false);
+    frame(&mut bridge, true, true, false);
+    key(true);
+    assert!(!frame(&mut bridge, true, true, false), "typing");
+    key(false);
+    frame(&mut bridge, true, false, false);
+    key(true);
+    assert!(frame(&mut bridge, true, false, false), "not typing");
+    // A click into a field while talking: letting go still counts.
+    assert!(frame(&mut bridge, true, true, false));
+    key(false);
+    assert!(!frame(&mut bridge, true, true, false), "let go");
+    // In another program the fields of this window do not matter.
+    frame(&mut bridge, false, true, false);
+    key(true);
+    assert!(frame(&mut bridge, false, true, false), "in the background");
+    key(false);
+    frame(&mut bridge, true, false, false);
+
+    // The button on the screen: the mouse, the window or a dialog lets go.
+    for lost in ["mouse", "window", "dialog"] {
+        frame(&mut bridge, true, false, true);
+        bridge.dispatch_ui_action(UiAction::SetPttActive(true));
+        assert!(frame(&mut bridge, true, false, true), "{lost}: held");
+        if lost == "dialog" {
+            bridge.ui_state_mut().dialog = DialogState::Settings;
+        }
+        assert!(
+            !frame(&mut bridge, lost != "window", false, lost != "mouse"),
+            "{lost}"
+        );
+        bridge.ui_state_mut().dialog = DialogState::None;
+        frame(&mut bridge, true, false, false);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voice_works_from_microphone_to_speaker() {
+    let base = std::env::var("NOXA_TEST_DATABASE_URL").unwrap_or_default();
+    if base.trim().is_empty() {
+        eprintln!("NOXA_TEST_DATABASE_URL not set; skipping the voice end-to-end test");
+        return;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let database = format!("noxa_rs_voice_{stamp}");
+    let admin = Store::new(&base, 2, 1, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let sql = admin.pool().get().await.unwrap();
+    let quoted = quote_identifier(&database);
+    sql.batch_execute(&format!("CREATE DATABASE {quoted}"))
+        .await
+        .unwrap();
+    let mut url = url::Url::parse(&base).unwrap();
+    url.set_path(&format!("/{database}"));
+    let dir = std::env::temp_dir().join(&database);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut server = Server::new(&dir, url.as_str());
+    server.tool("noxa-migrate", &["-timeout", "2m"]);
+    // Guests get no relay, which a private call needs.
+    for name in NAMES {
+        server.tool("noxa-adduser", &["-nickname", name, "-password-stdin"]);
+    }
+    let owner: String = {
+        let store = Store::new(url.as_str(), 1, 1, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let sql = store.pool().get().await.unwrap();
+        let row = sql
+            .query_one("SELECT unique_id FROM users WHERE nickname = 'Ada'", &[])
+            .await
+            .unwrap();
+        row.get(0)
+    };
+    let confirm_roles = ["-activate", "-confirm", "ACTIVATE-ROLES-V1"];
+    let key = dir.join("chat.key").display().to_string();
+    let mut args = vec!["-owner-uid", &*owner];
+    args.extend(confirm_roles);
+    args.extend(["-chat-master-key-file", &*key]);
+    server.tool("noxa-role-setup", &args);
+    {
+        // Without a role that may connect everywhere nobody can be called.
+        let store = Store::new(url.as_str(), 1, 1, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let sql = store.pool().get().await.unwrap();
+        sql.execute(
+            "INSERT INTO auth_member_roles (user_id, role_id)
+             SELECT u.id, r.id FROM users u, auth_roles r WHERE r.name = 'Member'",
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+    server.start().await;
+
+    // Ada owns the server, Ben talks by push-to-talk, Dan has only the relay.
+    let mut clients = vec![
+        Client::new(&dir, 0, false, "continuous"),
+        Client::new(&dir, 1, false, "ptt"),
+        Client::new(&dir, 2, false, "continuous"),
+        Client::new(&dir, 3, true, "continuous"),
+    ];
+    for i in 0..clients.len() {
+        // One after the other: the server limits logins per address.
+        log_in(&mut clients, i, server.address.clone()).await;
+    }
+    let (first, second) = (clients[0].channel("Public1"), clients[0].channel("Public2"));
+
+    // Join: connected is only said once the media is, keys included.
+    for client in &mut clients {
+        client.act(UiAction::JoinVoiceChannel(first));
+        assert!(!client.live());
+    }
+    until("voice active", &mut clients, |all| {
+        all.iter().all(Client::live)
+    })
+    .await;
+    hears(
+        "everyone hears the others, but push-to-talk is not pressed",
+        &mut clients,
+        [&[2, 3], &[0, 2, 3], &[0, 3], &[0, 2]],
+    )
+    .await;
+    assert!(clients[3].bridge.ui_state().voice.network.relayed);
+    assert!(!clients[0].bridge.ui_state().voice.network.relayed);
+    let ada = clients[0].server();
+    let speaking = |name: &str| ada.members.iter().any(|m| m.nickname == name && m.speaking);
+    assert!(speaking("Cleo") && speaking("Dan") && !speaking("Ben"));
+
+    // Push-to-talk.
+    clients[1].act(UiAction::SetPttActive(true));
+    hears(
+        "push-to-talk is pressed",
+        &mut clients,
+        [&[1, 2, 3], &[0, 2, 3], &[0, 1, 3], &[0, 1, 2]],
+    )
+    .await;
+    clients[1].act(UiAction::SetPttActive(false));
+
+    // After sleep voice connects anew: the server gets another offer.
+    let offers = || {
+        let log = std::fs::read_to_string(dir.join("server.log")).unwrap();
+        log.matches("webrtc offer handled").count()
+    };
+    let before = offers();
+    clients[0].bridge.voice_waker()();
+    until("a new offer", &mut clients, |_| offers() > before).await;
+    hears(
+        "after sleep",
+        &mut clients,
+        [&[2, 3], &[0, 2, 3], &[0, 3], &[0, 2]],
+    )
+    .await;
+
+    // Invisible people have no encrypted voice; visible again starts it once.
+    let show_as = |status: &str| UiAction::SetStatus {
+        status: status.to_owned(),
+        message: String::new(),
+    };
+    clients[0].act(show_as("invisible"));
+    until("no voice while invisible", &mut clients, |all| {
+        all[0].bridge.ui_state().voice.error.is_some()
+    })
+    .await;
+    clients[0].act(show_as("online"));
+    until("visible again", &mut clients, |all| all[0].live()).await;
+    let before = offers();
+    for _ in 0..2 {
+        clients[0].act(UiAction::ToggleMicMute);
+        rest(&mut clients, Duration::from_secs(1)).await;
+    }
+    assert_eq!(offers(), before, "muting started another session");
+    hears(
+        "visible again",
+        &mut clients,
+        [&[2, 3], &[0, 2, 3], &[0, 3], &[0, 2]],
+    )
+    .await;
+
+    // Mute and deafen.
+    clients[2].act(UiAction::ToggleMicMute);
+    clients[3].act(UiAction::ToggleDeafen);
+    hears("muted and deafened", &mut clients, [&[], &[0], &[0], &[]]).await;
+    until("the others see it", &mut clients, |all| {
+        let members = &all[0].server().members;
+        let is = |name: &str| members.iter().find(|m| m.nickname == name).unwrap();
+        is("Cleo").muted && is("Dan").deafened
+    })
+    .await;
+    clients[2].act(UiAction::ToggleMicMute);
+
+    // Volume of one person, only for the one who set it.
+    let cleo = clients[0]
+        .server()
+        .members
+        .iter()
+        .find(|m| m.nickname == "Cleo")
+        .unwrap()
+        .unique_id
+        .clone();
+    clients[0].act(UiAction::Voice(noxa_ui::VoiceAction::SetUserMuted {
+        unique_id: cleo.clone(),
+        muted: true,
+    }));
+    hears(
+        "one person muted locally",
+        &mut clients,
+        [&[], &[0, 2], &[0], &[]],
+    )
+    .await;
+    clients[0].act(UiAction::Voice(noxa_ui::VoiceAction::SetUserMuted {
+        unique_id: cleo,
+        muted: false,
+    }));
+
+    // Saved settings work at once: Ada hears nothing, Cleo needs a key.
+    let save = |client: &mut Client, change: &dyn Fn(&mut Settings)| {
+        let mut settings = client.bridge.app().get_settings();
+        change(&mut settings);
+        client.act(UiAction::SaveSettings(Box::new(settings)));
+    };
+    save(&mut clients[0], &|s| s.volume = 0);
+    save(&mut clients[2], &|s| s.activation_mode = "ptt".to_owned());
+    hears(
+        "volume and activation mode",
+        &mut clients,
+        [&[], &[0], &[0], &[]],
+    )
+    .await;
+    save(&mut clients[0], &|s| s.volume = 100);
+    save(&mut clients[2], &|s| {
+        s.activation_mode = "vad".to_owned();
+        s.vad_threshold = 1.0;
+    });
+    hears("voice activation", &mut clients, [&[2], &[0, 2], &[0], &[]]).await;
+    save(&mut clients[2], &|s| {
+        s.activation_mode = "continuous".to_owned();
+    });
+
+    // The owner moves Cleo along: a move that the client did not ask for.
+    clients[0].act(UiAction::JoinVoiceChannel(second));
+    until("moved", &mut clients, |all| {
+        all[0].live() && all[0].server().voice_channel_id == second
+    })
+    .await;
+    move_along(&mut clients, 2).await;
+    hears(
+        "two channels do not hear each other",
+        &mut clients,
+        [&[2], &[], &[0], &[]],
+    )
+    .await;
+
+    // Leaving stops the microphone; joining again does not end deafening.
+    clients[3].act(UiAction::DisconnectVoice);
+    clients[0].act(UiAction::DisconnectVoice);
+    until("left", &mut clients, |all| {
+        [0, 3]
+            .iter()
+            .all(|i| all[*i].call().is_none() && all[*i].server().voice_channel_id == 0)
+    })
+    .await;
+    hears("left", &mut clients, [&[], &[], &[], &[]]).await;
+    clients[0].act(UiAction::JoinVoiceChannel(second));
+    clients[3].act(UiAction::JoinVoiceChannel(second));
+    hears(
+        "joined again, still deafened",
+        &mut clients,
+        [&[2], &[], &[0], &[]],
+    )
+    .await;
+    assert!(clients[3].call().unwrap().deafened);
+    clients[3].act(UiAction::ToggleDeafen);
+    hears(
+        "no longer deafened",
+        &mut clients,
+        [&[2, 3], &[], &[0, 3], &[0, 2]],
+    )
+    .await;
+
+    // The server restarts: channel and mute state come back by themselves.
+    clients[2].act(UiAction::ToggleMicMute);
+    rest(&mut clients, Duration::from_millis(500)).await;
+    restart(&mut server, &mut clients).await;
+    until("back in the channel", &mut clients, |all| {
+        [0, 2, 3]
+            .iter()
+            .all(|i| all[*i].live() && all[*i].server().voice_channel_id == second)
+    })
+    .await;
+    hears(
+        "after the reconnect",
+        &mut clients,
+        [&[3], &[], &[0, 3], &[0]],
+    )
+    .await;
+    assert!(clients[2].call().unwrap().mic_muted);
+    clients[2].act(UiAction::ToggleMicMute);
+
+    // A private call takes both out of their channels, after a question.
+    let cleo = unique_id(&clients, "Cleo");
+    clients[0].act(UiAction::StartPrivateCall {
+        peer_uid: cleo,
+        video: false,
+    });
+    confirm(&mut clients[0]);
+    until("it rings", &mut clients, |all| {
+        all[2].call().is_some_and(|c| c.incoming_ringing)
+    })
+    .await;
+    let call = clients[2].call().unwrap().call_id.clone();
+    clients[2].act(UiAction::AcceptPrivateCall(call));
+    confirm(&mut clients[2]);
+    until("the call is live", &mut clients, |all| {
+        [0, 2].iter().all(|i| {
+            let call = all[*i].call();
+            all[*i].live() && call.is_some_and(|c| c.is_private_call && c.safety_number.is_some())
+        })
+    })
+    .await;
+    hears("in the call", &mut clients, [&[2], &[], &[0], &[]]).await;
+    let (ada, cleo) = (clients[0].call().unwrap(), clients[2].call().unwrap());
+    assert_eq!(ada.safety_number, cleo.safety_number);
+
+    // The number is shown first and only then confirmed.
+    clients[0].act(UiAction::VerifyCallSafetyNumber);
+    rest(&mut clients, Duration::from_millis(100)).await;
+    assert!(!clients[0].call().unwrap().e2ee_verified);
+    assert!(matches!(
+        clients[0].bridge.ui_state().dialog,
+        DialogState::SafetyNumber { .. }
+    ));
+    clients[0].act(UiAction::VerifyCallSafetyNumber);
+    rest(&mut clients, Duration::from_millis(100)).await;
+    assert!(clients[0].call().unwrap().e2ee_verified);
+    assert!(!clients[2].call().unwrap().e2ee_verified);
+
+    clients[2].act(UiAction::DisconnectVoice);
+    until("hung up", &mut clients, |all| {
+        all[0].call().is_none() && all[2].call().is_none()
+    })
+    .await;
+    hears("after the call", &mut clients, [&[], &[], &[], &[]]).await;
+
+    // Whatever happens: the microphone is open exactly when the display says
+    // so. Ben talks, by push-to-talk.
+    let press = || UiAction::SetPttActive(true);
+    clients[2].act(UiAction::JoinVoiceChannel(first));
+    until("in one channel", &mut clients, |all| {
+        all[1].live() && all[2].live() && all[2].server().voice_channel_id == first
+    })
+    .await;
+    all_combinations("in the channel", &mut clients, 1, 2).await;
+
+    // The microphone goes away while Ben talks. No other one opens by itself.
+    let microphone = |what: &'static str, wanted: MicrophoneState| {
+        (what, move |all: &mut [Client]| {
+            all[1].bridge.ui_state().voice.microphone == wanted
+        })
+    };
+    let ready = |device: &str| MicrophoneState::Ready {
+        device: device.to_owned(),
+    };
+    let retry = || UiAction::Voice(noxa_ui::VoiceAction::Retry);
+    clients[1].act(press());
+    assert!(agree("before the loss", &mut clients, 1, 2).await);
+    clients[1].devices.set_microphones(&["headset"]);
+    let lost = MicrophoneState::Disconnected {
+        device: "microphone".to_owned(),
+    };
+    let (what, seen) = microphone("unplugged", lost);
+    until(what, &mut clients, seen).await;
+    assert!(!agree("unplugged", &mut clients, 1, 2).await);
+    hears(
+        "without a microphone Ben still listens",
+        &mut clients,
+        [&[], &[2], &[], &[]],
+    )
+    .await;
+
+    // Windows refuses it, then there is none at all.
+    clients[1].devices.deny_microphones(true);
+    clients[1].act(retry());
+    let (what, seen) = microphone("denied", MicrophoneState::Denied);
+    until(what, &mut clients, seen).await;
+    assert!(!agree("denied", &mut clients, 1, 2).await);
+    clients[1].devices.deny_microphones(false);
+    clients[1].devices.set_microphones(&[]);
+    clients[1].act(retry());
+    let (what, seen) = microphone("missing", MicrophoneState::Missing);
+    until(what, &mut clients, seen).await;
+    assert!(!agree("missing", &mut clients, 1, 2).await);
+    clients[1].act(UiAction::SetPttActive(false));
+
+    // The user chooses another one, which then really is the one in use.
+    clients[1]
+        .devices
+        .set_microphones(&["microphone", "headset"]);
+    save(&mut clients[1], &|s| {
+        s.capture_device_id = "headset".to_owned();
+    });
+    let (what, seen) = microphone("another one", ready("headset"));
+    until(what, &mut clients, seen).await;
+    all_combinations("with the headset", &mut clients, 1, 2).await;
+    clients[1].act(press());
+    assert!(agree("talking into the headset", &mut clients, 1, 2).await);
+    save(&mut clients[1], &|s| s.capture_device_id = String::new());
+    let (what, seen) = microphone("the default one again", ready("microphone"));
+    until(what, &mut clients, seen).await;
+    agree("changed while talking", &mut clients, 1, 2).await;
+    clients[1].act(UiAction::SetPttActive(false));
+
+    let ben = unique_id(&clients, "Ben");
+    let ring = |uid: &str| UiAction::StartPrivateCall {
+        peer_uid: uid.to_owned(),
+        video: false,
+    };
+    let ringing = |all: &mut [Client]| all[1].call().is_some_and(|c| c.incoming_ringing);
+    clients[1].act(press());
+    clients[0].act(ring(&ben));
+    until("it rings", &mut clients, ringing).await;
+    assert!(agree("held while it rings", &mut clients, 1, 2).await);
+    clients[1].act(UiAction::SetPttActive(false));
+    all_combinations("while it rings", &mut clients, 1, 2).await;
+    let call = clients[1].call().unwrap().call_id.clone();
+    clients[1].act(UiAction::DeclinePrivateCall(call));
+    until("declined", &mut clients, |all| {
+        all[0].call().is_none() && all[1].live() && !all[1].call().unwrap().is_private_call
+    })
+    .await;
+    clients[1].act(press());
+    assert!(agree("after the ringing", &mut clients, 1, 2).await);
+
+    // Muted before the call, muted in the call.
+    clients[1].act(UiAction::ToggleMicMute);
+    clients[0].act(ring(&ben));
+    until("it rings again", &mut clients, ringing).await;
+    let call = clients[1].call().unwrap().call_id.clone();
+    clients[1].act(UiAction::AcceptPrivateCall(call));
+    confirm(&mut clients[1]);
+    until("the second call is live", &mut clients, |all| {
+        all[..2]
+            .iter()
+            .all(|c| c.live() && c.call().unwrap().is_private_call)
+    })
+    .await;
+    let call = clients[1].call().unwrap();
+    assert!(call.mic_muted && !call.ptt_active);
+    assert!(!agree("a call of a muted user", &mut clients, 1, 0).await);
+    clients[1].act(UiAction::SetPttActive(false));
+    clients[1].act(UiAction::ToggleMicMute);
+    all_combinations("in the call", &mut clients, 1, 0).await;
+    clients[1].act(UiAction::DisconnectVoice);
+    until("hung up again", &mut clients, |all| {
+        all[0].call().is_none() && all[1].call().is_none()
+    })
+    .await;
+
+    // What was pressed for one channel is not open in the next.
+    clients[0].act(UiAction::JoinVoiceChannel(second));
+    clients[2].act(UiAction::JoinVoiceChannel(second));
+    clients[1].act(UiAction::JoinVoiceChannel(first));
+    until("in two channels", &mut clients, |all| {
+        all[..3].iter().all(Client::live) && all[2].server().voice_channel_id == second
+    })
+    .await;
+    clients[1].act(press());
+    rest(&mut clients, Duration::from_millis(300)).await;
+    assert!(clients[1].call().unwrap().ptt_active);
+    move_along(&mut clients, 1).await;
+    assert!(!agree("moved while talking", &mut clients, 1, 2).await);
+    clients[1].act(UiAction::SetPttActive(false));
+    all_combinations("after the move", &mut clients, 1, 2).await;
+
+    // Another tab in front: voice belongs to the tab that is shown.
+    clients[1].act(press());
+    assert!(agree("before the other tab", &mut clients, 1, 2).await);
+    let other = server.address.replace("127.0.0.1", "localhost");
+    clients[1].act(UiAction::OpenAddServer);
+    log_in(&mut clients, 1, other).await;
+    assert!(!agree("in the other tab", &mut clients, 1, 2).await);
+    clients[1].act(UiAction::SelectServerTab(0));
+    until("back in the first tab", &mut clients, |all| {
+        all[1].live() && all[1].server().voice_channel_id == second
+    })
+    .await;
+    assert!(!agree("back from the other tab", &mut clients, 1, 2).await);
+    clients[1].act(UiAction::SetPttActive(false));
+    all_combinations("after the tab change", &mut clients, 1, 2).await;
+    clients[1].act(UiAction::CloseServerTab(1));
+
+    clients[1].act(press());
+    clients[1].act(UiAction::ToggleMicMute);
+    rest(&mut clients, Duration::from_millis(500)).await;
+    restart(&mut server, &mut clients).await;
+    until("back after the second restart", &mut clients, |all| {
+        all[1].live() && all[2].live()
+    })
+    .await;
+    assert!(clients[1].call().unwrap().mic_muted);
+    assert!(!agree("after the restart", &mut clients, 1, 2).await);
+    clients[1].act(UiAction::SetPttActive(false));
+    clients[1].act(UiAction::ToggleMicMute);
+    all_combinations("after the restart", &mut clients, 1, 2).await;
+
+    for client in &mut clients {
+        client.bridge.shutdown().await;
+    }
+    server.stop();
+    let _ = sql
+        .batch_execute(&format!("DROP DATABASE {quoted} WITH (FORCE)"))
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

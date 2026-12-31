@@ -1127,7 +1127,12 @@ where
         let _ = bridge.toasts().init(exe_str, "");
     }
     if !cfg.headless {
-        watch_wake_up(connection_checker(Arc::clone(bridge.app())));
+        let check_connections = connection_checker(Arc::clone(bridge.app()));
+        let wake_voice = bridge.voice_waker();
+        watch_wake_up(move || {
+            check_connections();
+            wake_voice();
+        });
     }
     let _ = host.set_opacity(settings.window_opacity);
     host.set_always_on_top(settings.always_on_top);

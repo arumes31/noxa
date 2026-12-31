@@ -138,3 +138,5 @@ jobs:
           if (-not (& target\release\noxa-client.exe --licenses | Select-String "^aws-lc-sys-.*: LICENSE")) {
             throw "noxa-client.exe --licenses lacks the crate notices"
           }
+      - name: Check that the binary contains the Opus library
+        run: python -c "import sys; d=open('../client/internal/nativecapture/libopus/opus.dll','rb').read(); sys.exit(d not in open('target/release/noxa-client.exe','rb').read())"

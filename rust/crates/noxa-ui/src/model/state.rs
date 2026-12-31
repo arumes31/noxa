@@ -52,6 +52,8 @@ pub struct UiState {
     /// opened from Settings so unsaved edits and live previews are not orphaned.
     #[serde(skip)]
     pub blocked_people_return_to_settings: bool,
+    #[serde(default)]
+    pub voice: crate::voice_model::VoiceUiState,
 }
 
 impl Default for UiState {
@@ -81,6 +83,7 @@ impl Default for UiState {
             toasts: Vec::new(),
             blocked_people: Vec::new(),
             blocked_people_return_to_settings: false,
+            voice: crate::voice_model::VoiceUiState::default(),
         }
     }
 }

@@ -312,12 +312,14 @@ async fn joining_a_protected_channel_asks_for_its_password() {
     client
         .bridge
         .dispatch_ui_action(UiAction::SubmitChannelForm);
+    let script = Arc::clone(&server.script);
     client
-        .until("the call", 10, |b| {
-            b.ui_state()
-                .active_server()
-                .and_then(|s| s.active_call.as_ref())
-                .is_some_and(|c| c.connection_phase == noxa_ui::CallConnectionPhase::Connected)
+        .until("the second try", 10, move |b| {
+            script.count(MSG_JOIN_CHANNEL) == 2
+                && b.ui_state().dialog == DialogState::None
+                && b.ui_state()
+                    .active_server()
+                    .is_some_and(|s| s.voice_channel_id == LOCKED && s.active_call.is_some())
         })
         .await;
     client.own_client_moved(&tab, LOCKED);

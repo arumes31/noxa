@@ -3835,8 +3835,10 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
     let mut state = sample_workspace_state(2);
     state.dialog = DialogState::Settings;
     state.settings_draft.active_tab = SettingsTab::AppearanceThemes;
-    state.settings_draft.capture_devices = vec!["USB Studio Mic".to_owned()];
-    state.settings_draft.playback_devices = vec!["Headphones".to_owned()];
+    state.voice.input_devices = vec![noxa_ui::AudioDeviceItem {
+        id: "{0.0.1}.{mic}".to_owned(),
+        name: "USB Studio Mic".to_owned(),
+    }];
     state.settings_draft.camera_devices = vec!["HD Webcam".to_owned()];
 
     // 1. Appearance tab: Window opacity slider, UI font size slider (accessible names),
@@ -3997,10 +3999,10 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
         "Reset Defaults on Account must reset auto_away_minutes"
     );
 
-    // 3. Audio tab: System Default remains available even when capture_devices is non-empty,
+    // 3. Audio tab: System Default remains available even with other devices,
     //    and Output volume / VAD threshold sliders have accessible names.
     state.settings_draft.active_tab = SettingsTab::AudioVoice;
-    state.settings_draft.settings.capture_device_id = "USB Studio Mic".to_owned();
+    state.settings_draft.settings.capture_device_id = "{0.0.1}.{mic}".to_owned();
     let (audio_out, _) = run_shell_frame(
         &ctx,
         &mut shell,
@@ -4014,12 +4016,13 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
         "audio sliders must have accessible names"
     );
     assert!(
-        find_ak_node_rect(&audio_out, "Not available yet").is_some(),
-        "audio controls without active engine wiring must show Not available yet"
+        find_ak_node_rect(&audio_out, "Not available yet").is_none()
+            && find_ak_node_rect(&audio_out, "Test microphone").is_some(),
+        "the audio controls work"
     );
     assert!(
         find_ak_node_rect(&audio_out, "USB Studio Mic").is_some(),
-        "capture device dropdown must still display saved device even while disabled"
+        "capture device dropdown must display the saved device"
     );
 
     // ArrowDown while an enabled ComboBox popup (UI font on Appearance) is open must NOT switch Settings tabs.
@@ -5665,6 +5668,59 @@ fn a_new_webhook_shows_its_address_and_token_to_copy() {
     click(&mut state, "Token saved");
     assert!(state.admin_panel.new_webhook.is_none());
     assert!(click(&mut state, "Create Webhook").contains(&next));
+}
+
+#[test]
+fn a_lost_microphone_stays_visible_until_it_works_again() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.voice.microphone = noxa_ui::MicrophoneState::Disconnected {
+        device: "Headset".to_owned(),
+    };
+    let retry = UiAction::Voice(noxa_ui::VoiceAction::Retry);
+    assert!(click_label(&ctx, &mut shell, &mut state, "Retry").contains(&retry));
+    let notice = "Microphone disconnected: Headset. You can still listen.";
+    let input = || raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input(), 0.5);
+    assert!(find_ak_node_rect(&out, notice).is_some());
+    let mute = find_ak_node_rect(&out, "Mute microphone").expect("the buttons below still fit");
+    assert!(mute.bottom() <= 900.0, "{mute:?}");
+
+    state.voice.microphone = noxa_ui::MicrophoneState::Off;
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, input(), 0.5);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input(), 0.5);
+    assert!(find_ak_node_rect(&out, notice).is_none());
+}
+
+#[test]
+fn a_person_can_be_made_quieter_or_silent_for_this_user_only() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    let srv = &mut state.servers[0];
+    srv.details_open = true;
+    srv.selected_member_uid = Some("u-alice".to_owned());
+    for member in &mut srv.members {
+        member.is_self = false;
+    }
+    let actions = click_label(&ctx, &mut shell, &mut state, "Volume of this person");
+    let volume = actions.iter().find_map(|action| match action {
+        UiAction::Voice(noxa_ui::VoiceAction::SetUserVolume { unique_id, percent }) => {
+            Some((unique_id.as_str(), *percent))
+        }
+        _ => None,
+    });
+    let (who, percent) = volume.unwrap_or_else(|| panic!("no volume in {actions:?}"));
+    assert_eq!(who, "u-alice");
+    assert!((0..=200).contains(&percent));
+    let mute = UiAction::Voice(noxa_ui::VoiceAction::SetUserMuted {
+        unique_id: "u-alice".to_owned(),
+        muted: true,
+    });
+    assert!(click_label(&ctx, &mut shell, &mut state, "Mute for me").contains(&mute));
 }
 
 /// Numbers of the sample messages that can be seen, from top to bottom.

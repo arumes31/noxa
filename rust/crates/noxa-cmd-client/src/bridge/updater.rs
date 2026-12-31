@@ -316,8 +316,8 @@ impl ClientUiBridge {
 
     fn in_voice_or_call(&self) -> bool {
         self.ui_state.servers.iter().any(|srv| {
-            (srv.connected || srv.reconnecting)
-                && (srv.voice_channel_id > 0 || srv.active_call.is_some())
+            let private = srv.active_call.as_ref().is_some_and(|c| c.is_private_call);
+            (srv.connected || srv.reconnecting) && (srv.voice_channel_id > 0 || private)
         })
     }
 

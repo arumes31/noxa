@@ -328,6 +328,9 @@ jobs:
           # Migrate the shared test database before running service suites.
           NOXA_DATABASE_URL="$NOXA_TEST_DATABASE_URL" ./target/debug/noxa-migrate -timeout 2m
           cargo test --locked -p noxa-auth -p noxa-channels -p noxa-filetransfer -p noxa-server
+          # Voice from microphone to speaker, with four clients.
+          cargo build --locked -p noxa-cmd-server -p noxa-cmd-migrate -p noxa-cmd-adduser -p noxa-cmd-role-setup
+          cargo test --locked -p noxa-cmd-client --test voice_e2e
 
       # Real clients against the real server: login, private messages, voice keys.
       - name: Rust client and server tests
@@ -652,6 +655,7 @@ jobs:
         run: |
           cp rust/target/release/noxa-client.exe noxa-client-windows-amd64.exe
           test "$(./noxa-client-windows-amd64.exe --version | tr -d '\r')" = "$NOXA_VERSION"
+          python -c "import sys; d=open('client/internal/nativecapture/libopus/opus.dll','rb').read(); sys.exit(d not in open('noxa-client-windows-amd64.exe','rb').read())"
 
       - name: attest release binary build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2

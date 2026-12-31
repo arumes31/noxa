@@ -218,7 +218,7 @@ impl MicCheck {
         self.start_on(Wasapi, mode, settings, output_device)
     }
 
-    fn start_on<D: Devices>(
+    pub(crate) fn start_on<D: Devices>(
         &mut self,
         devices: D,
         mode: MicCheckMode,
