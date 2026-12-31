@@ -521,7 +521,6 @@ impl ClientUiBridge {
             UiAction::RefreshSavedPasswordHint { addr, nickname } => {
                 self.sync_saved_password_hint(&addr, &nickname, true);
             }
-            UiAction::TriggerPasskeyAuth => self.action_trigger_passkey_auth(),
             UiAction::TofuAccept {
                 server_addr,
                 fingerprint,

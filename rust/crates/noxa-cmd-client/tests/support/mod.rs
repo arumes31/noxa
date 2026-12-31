@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +16,7 @@ use noxa_client::app::AppConfig;
 use noxa_client::identity::IdentityManager;
 use noxa_client::settings::default_settings;
 use noxa_client::tofu::KnownServers;
+use noxa_client_win32::{FileDialogs, FileKind};
 use noxa_cmd_client::audio_cues::RecordingAudioPlayback;
 use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
@@ -206,11 +207,40 @@ impl TestServer {
     }
 }
 
+/// File dialogs in which nobody chooses a file.
+#[derive(Default)]
+pub struct Dialogs(AtomicUsize);
+
+impl Dialogs {
+    /// How often one was opened.
+    pub fn asked(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl FileDialogs for Dialogs {
+    fn pick_files(&self, _: &str, _: FileKind) -> Result<Vec<PathBuf>, String> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(Vec::new())
+    }
+
+    fn save_file(&self, _: &str, _: &str) -> Result<Option<PathBuf>, String> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
+    }
+
+    fn open_file(&self, _: &Path) -> Result<(), String> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 /// A headless client whose identity owns every server it starts.
 pub struct TestClient {
     pub bridge: ClientUiBridge,
     pub host: Arc<HeadlessWindowHost>,
     pub audio: Arc<RecordingAudioPlayback>,
+    pub dialogs: Arc<Dialogs>,
     pub dir: PathBuf,
     user: User,
     public_key: String,
@@ -254,6 +284,8 @@ impl TestClient {
         let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
         let audio = Arc::new(RecordingAudioPlayback::new());
         cfg.audio_playback = Arc::clone(&audio) as _;
+        let dialogs = Arc::new(Dialogs::default());
+        cfg.file_dialogs = Some(Arc::clone(&dialogs) as Arc<dyn FileDialogs>);
         cfg.app_config = AppConfig {
             settings,
             settings_path: Some(dir.join("settings.json")),
@@ -270,6 +302,7 @@ impl TestClient {
             bridge: ClientUiBridge::new(cfg),
             host,
             audio,
+            dialogs,
             public_key: identity.public_key.clone(),
             dir,
             user,

@@ -962,14 +962,6 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_trigger_passkey_auth(&mut self) {
-        self.pending_connect = None;
-        self.ui_state.login.password.zeroize();
-        self.ui_state.login.server_password.zeroize();
-        self.ui_state.login.passkey_prompt =
-            Some("Waiting for passkey / security key verification...".to_owned());
-    }
-
     pub(super) fn action_tofu_accept(&mut self, server_addr: String, fingerprint: String) {
         match self
             .app

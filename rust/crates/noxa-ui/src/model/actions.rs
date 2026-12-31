@@ -62,7 +62,6 @@ pub enum UiAction {
         addr: String,
         nickname: String,
     },
-    TriggerPasskeyAuth,
     TofuAccept {
         server_addr: String,
         fingerprint: String,
@@ -357,7 +356,6 @@ impl fmt::Debug for UiAction {
                 .field("addr", &without_invite_token(addr))
                 .field("nickname", nickname)
                 .finish(),
-            Self::TriggerPasskeyAuth => f.write_str("TriggerPasskeyAuth"),
             Self::TofuAccept {
                 server_addr,
                 fingerprint,
