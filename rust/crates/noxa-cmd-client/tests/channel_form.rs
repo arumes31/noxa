@@ -293,6 +293,7 @@ async fn joining_a_protected_channel_asks_for_its_password() {
         .await;
     let srv = client.bridge.ui_state().active_server().unwrap();
     assert_eq!(srv.voice_channel_id, 0);
+    assert_eq!(TestClient::own_joins_heard(&client.audio), 0);
 
     server.script.on(
         MSG_JOIN_CHANNEL,
@@ -319,6 +320,8 @@ async fn joining_a_protected_channel_asks_for_its_password() {
                 .is_some_and(|c| c.connection_phase == noxa_ui::CallConnectionPhase::Connected)
         })
         .await;
+    client.own_client_moved(&tab, LOCKED);
+    client.until_own_join_is_heard().await;
     let joins = sent(&server, MSG_JOIN_CHANNEL);
     let given: Vec<_> = joins.iter().map(|j| j["password"].as_str()).collect();
     assert_eq!(given, [Some("wrong"), Some(SECRET)]);

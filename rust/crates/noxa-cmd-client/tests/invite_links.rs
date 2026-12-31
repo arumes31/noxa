@@ -95,6 +95,16 @@ async fn a_link_from_the_system_joins_after_the_question() {
     }
     assert_eq!(client.bridge.ui_state().servers.len(), 2);
     assert_token_hidden(&client);
+    let tab = client
+        .bridge
+        .ui_state()
+        .active_server()
+        .unwrap()
+        .tab_id
+        .clone();
+    assert_eq!(TestClient::own_joins_heard(&client.audio), 0);
+    client.own_client_moved(&tab, CHANNEL);
+    client.until_own_join_is_heard().await;
     client.close().await;
     server.stop().await;
 }
