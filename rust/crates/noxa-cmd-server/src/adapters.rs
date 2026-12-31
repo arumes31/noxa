@@ -33,23 +33,23 @@ use noxa_health::{
 };
 use noxa_metrics::{METRICS_HANDLER_TIMEOUT, Metrics, Sink as MetricsSink};
 use noxa_netproto::{
-    AvatarGet, ChannelKey, ConversationMember, ConversationRequest, FileLink, MSG_AVATAR_GET,
-    MSG_CHAT_SEND, MSG_CONVERSATION_REQUEST, MSG_FILE_LINK, MediaLimits, MediaLimitsChanged,
-    MessageType, PasskeyCertificate, ReadMarker, VoiceDiagnostics, encode,
+    AvatarGet, ConversationMember, ConversationRequest, FileLink, MSG_AVATAR_GET, MSG_CHAT_SEND,
+    MSG_CONVERSATION_REQUEST, MSG_FILE_LINK, MediaLimits, MediaLimitsChanged, MessageType,
+    PasskeyCertificate, ReadMarker, VoiceDiagnostics, encode,
 };
 use noxa_recorder::{CancelToken, ChannelRecorder, TapRouter};
 use noxa_rules::{Acceptance, Pending as RulesPending, Service as RulesService, Settings};
 use noxa_server::{
     AssetError, AssetStorage, AvatarReadHook, BackendError, CallPushNotice,
-    ChannelLifecycleBackend, ChannelLifecycleStartFn, ChatContentExtension, ChatKeyManager,
-    ChatKeySealer, Client, ContentServerHooks, ContentStoreError, ConversationMembersBackend,
-    DeviceProofHook, DiagnosticHttpResponse, DispatchError, EventBusHook,
-    FileTransferServerAdapter, FileTransferService, FileTransferTicket, FilesAssetsExtension,
-    IncomingWebhookProcessor, IncomingWebhookRequest, MediaExtension, MediaLimitsBackend,
-    MediaLimitsCommitter, MediaRecorderBackend, PgContentStore, PrivateCallStore, PushNotice,
-    PushNotifyHook, ReconcileMediaHooks, RecordingBackend, RoleFileTransferOps,
-    RolePolicyAuthority, RulesBackend, RulesInspectBackend, StartedRecording, TcpServer,
-    VoiceDiagnosticsHook, WebRtcMediaLimitsCommitter, handle_stream_operator_diagnostics_http,
+    ChannelLifecycleBackend, ChannelLifecycleStartFn, ChatContentExtension, Client,
+    ContentServerHooks, ContentStoreError, ConversationMembersBackend, DeviceProofHook,
+    DiagnosticHttpResponse, DispatchError, EventBusHook, FileTransferServerAdapter,
+    FileTransferService, FileTransferTicket, FilesAssetsExtension, IncomingWebhookProcessor,
+    IncomingWebhookRequest, MediaExtension, MediaLimitsBackend, MediaLimitsCommitter,
+    MediaRecorderBackend, PgContentStore, PrivateCallStore, PushNotice, PushNotifyHook,
+    ReconcileMediaHooks, RecordingBackend, RoleFileTransferOps, RolePolicyAuthority, RulesBackend,
+    RulesInspectBackend, StartedRecording, TcpServer, VoiceDiagnosticsHook,
+    WebRtcMediaLimitsCommitter, handle_stream_operator_diagnostics_http,
     handle_stream_route_diagnostics_http, handle_stream_timing_diagnostics_http,
     handle_voice_diagnostics_http, refresh_role_publishers,
 };
@@ -319,49 +319,6 @@ impl AuthFailureRecorder for MetricsAuthFailureRecorder {
 }
 
 // --- ChatKeySealer & ConversationMembersBackend Adapters ---
-
-/// Bridges Wave 6C-1's [`ChatKeyManager`] into Wave 6A's [`ChatKeySealer`].
-pub struct ChatKeySealerAdapter {
-    manager: Arc<ChatKeyManager>,
-}
-
-impl ChatKeySealerAdapter {
-    #[must_use]
-    pub fn new(manager: Arc<ChatKeyManager>) -> Self {
-        Self { manager }
-    }
-}
-
-#[async_trait]
-impl ChatKeySealer for ChatKeySealerAdapter {
-    fn configured(&self) -> bool {
-        self.manager.configured()
-    }
-
-    async fn seal_current_for(
-        &self,
-        scope: i64,
-        x25519_public_key: &str,
-    ) -> Result<Option<ChannelKey>, BackendError> {
-        let (key_id, _key) = self
-            .manager
-            .current(scope)
-            .await
-            .map_err(|e| BackendError::Internal(e.to_string()))?;
-        let sealed = self
-            .manager
-            .seal_for(scope, key_id, x25519_public_key)
-            .await
-            .map_err(|e| BackendError::Internal(e.to_string()))?;
-        Ok(Some(sealed))
-    }
-
-    async fn rotate_scope_key(&self, scope: i64) {
-        if let Err(err) = self.manager.rotate(scope).await {
-            tracing::warn!(scope, error = %err, "rotating scope key failed");
-        }
-    }
-}
 
 /// Bridges `Arc<PgContentStore>` to Wave 6B's [`ConversationMembersBackend`].
 pub struct PgConversationMembersAdapter {
