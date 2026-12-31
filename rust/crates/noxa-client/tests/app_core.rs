@@ -4260,3 +4260,22 @@ async fn tab_id_allocation_avoids_collisions_and_cancel_repairs_active_tab() {
             .any(|(n, v)| n == "tab_reset" && v == &Value::String(id2.clone()))
     );
 }
+
+/// Without a runtime nothing can register, but a known device still starts.
+#[test]
+fn a_login_outside_the_runtime_still_reaches_the_ratchet_hook() {
+    #[derive(Default)]
+    struct Hook(std::sync::atomic::AtomicUsize);
+    impl RatchetAppHook for Hook {
+        fn on_authenticated(&self, _cm: &Arc<ConnManager>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let hook = Arc::new(Hook::default());
+    let app = App::with_config(AppConfig {
+        ratchet_hook: Some(hook.clone()),
+        ..Default::default()
+    });
+    app.notify_authenticated(&ConnManager::new(ConnConfig::default()));
+    assert_eq!(hook.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

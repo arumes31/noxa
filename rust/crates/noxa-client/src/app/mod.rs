@@ -807,9 +807,43 @@ impl App {
     /// Notifies the configured [`RatchetAppHook`] that `cm` authenticated so
     /// an Olm-capable session initializes immediately (before any inbox
     /// doorbell arrives).
-    pub fn notify_authenticated(&self, cm: &Arc<ConnManager>) {
-        if let Some(ref h) = self.ratchet_hook {
-            h.on_authenticated(cm);
+    pub fn notify_authenticated(self: &Arc<Self>, cm: &Arc<ConnManager>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!("devices: a new device cannot register outside the async runtime");
+            if let Some(ref h) = self.ratchet_hook {
+                h.on_authenticated(cm);
+            }
+            return;
+        };
+        let (app, cm) = (Arc::clone(self), Arc::clone(cm));
+        runtime.spawn(async move {
+            app.register_device(&cm).await;
+            if let Some(ref h) = app.ratchet_hook {
+                h.on_authenticated(&cm);
+            }
+        });
+    }
+
+    /// Registers a device the server does not know yet; secure messaging
+    /// needs its id (`ensureDeviceRegistered`). Asks again until it has one or
+    /// the connection ends.
+    async fn register_device(&self, cm: &ConnManager) {
+        let snap = cm.session_snapshot();
+        if snap.keyless || !cm.capabilities().devices {
+            return;
+        }
+        let missing =
+            || cm.is_epoch_active(snap.epoch) && cm.session_snapshot().device_id.is_empty();
+        let mut wait = Duration::from_secs(1);
+        while missing() {
+            // Listing the devices is what registers this one.
+            if let Err(err) = self.device_list(cm).await {
+                tracing::warn!(error = %err, "devices: registering this device failed");
+            }
+            if missing() {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
         }
     }
 
@@ -824,12 +858,18 @@ impl App {
     /// `MSG_DEVICE_REQUEST` (`DEVICE_ACTION_LIST`).
     pub async fn list_devices_for_tab(&self, tab_id: &str) -> Result<Vec<DeviceInfo>, String> {
         let cm = self.require_tab_cm(tab_id)?;
+        self.device_list(&cm).await
+    }
+
+    async fn device_list(&self, cm: &ConnManager) -> Result<Vec<DeviceInfo>, String> {
         if !cm.capabilities().devices {
             return Err(ERR_DEVICES_UNSUPPORTED.to_owned());
         }
         let req = build_list_devices_request();
+        let epoch = cm.current_epoch();
         let frame = cm
-            .request(
+            .request_on(
+                epoch,
                 MSG_DEVICE_REQUEST,
                 MSG_DEVICE_RESULT,
                 &req,
@@ -841,6 +881,7 @@ impl App {
         if res.action != DEVICE_ACTION_LIST {
             return Err("invalid device list response".to_owned());
         }
+        cm.remember_current_device(epoch, &res.devices);
         Ok(res.devices)
     }
 

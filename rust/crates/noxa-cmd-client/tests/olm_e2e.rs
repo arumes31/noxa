@@ -1,0 +1,220 @@
+//! Private messages and voice keys with the current protocol, through the real
+//! server.
+#![forbid(unsafe_code)]
+
+mod real_server;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use noxa_client::e2ee::{
+    MEDIA_KEY_CONTROL_KIND, MediaControlScope, MediaKeyEvent, MediaKeyFailureLimiter,
+    MediaKeyRequest, media_key_event_from_control, send_media_key_with,
+};
+use noxa_client::ratchet::new_client_msg_id;
+use real_server::{Client, LONG, Server, World, login, secure, until};
+
+/// Sends and waits until everyone listed shows the text exactly once.
+async fn exchange(server: &Server, clients: &mut [Client], from: usize, peer: &str, text: &str) {
+    clients[from].send(peer, text);
+    until(text, server, clients, |all| {
+        all.iter()
+            .all(|c| c.texts().iter().filter(|t| **t == text).count() == 1)
+    })
+    .await;
+}
+
+/// Media keys travel over the same requests.
+async fn media_key(from: &Client, to: &Client, principal: &str) {
+    let heard: Arc<Mutex<Vec<MediaKeyEvent>>> = Arc::default();
+    let store = Arc::clone(&heard);
+    to.ratchet()
+        .await
+        .on_ratchet_control(Arc::new(move |control| {
+            let event = media_key_event_from_control(&control);
+            store.lock().unwrap().extend(event);
+        }));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let request = MediaKeyRequest {
+        logical_id: new_client_msg_id(),
+        principal: principal.to_owned(),
+        device: to.cm().session_snapshot().device_id,
+        kind: MEDIA_KEY_CONTROL_KIND.to_owned(),
+        scope: MediaControlScope {
+            scope_type: "channel-media".to_owned(),
+            id: "1".to_owned(),
+        },
+        epoch: 7,
+        expires_at: now.as_secs() as i64 + 120,
+        data: br#"{"key":"test"}"#.to_vec(),
+    };
+    let ratchet = from.ratchet().await;
+    let (result, sent) = tokio::task::spawn_blocking(move || {
+        send_media_key_with(
+            &request,
+            &MediaKeyFailureLimiter::new(),
+            Instant::now(),
+            |_| Ok(()),
+            |intent| ratchet.send_ratchet_control(intent),
+        )
+    })
+    .await
+    .unwrap();
+    sent.unwrap_or_else(|err| panic!("media key: {err} {result:?}"));
+    let end = Instant::now() + LONG;
+    while heard.lock().unwrap().is_empty() {
+        assert!(Instant::now() < end, "the media key did not arrive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let heard = heard.lock().unwrap();
+    assert_eq!(
+        heard[0].sender_device,
+        from.cm().session_snapshot().device_id
+    );
+    assert_eq!((heard.len(), heard[0].epoch), (1, 7));
+    assert_eq!(heard[0].data.as_ref().unwrap().get(), r#"{"key":"test"}"#);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_messages_reach_the_other_side_through_the_real_server() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    // Two identities the server has never seen.
+    let mut clients = vec![world.client("ada", "Ada"), world.client("ben", "Ben")];
+    for i in 0..2 {
+        login(&world.server, &mut clients, i).await;
+        secure(&world.server, &mut clients, i).await;
+    }
+    clients[0].open(&world.ben.0);
+    clients[1].open(&world.ada.0);
+
+    // Both directions, twice: a first message sets up the session, the next uses it.
+    exchange(&world.server, &mut clients, 0, &world.ben.0, "one from Ada").await;
+    exchange(&world.server, &mut clients, 1, &world.ada.0, "one from Ben").await;
+    exchange(&world.server, &mut clients, 0, &world.ben.0, "two from Ada").await;
+    exchange(&world.server, &mut clients, 1, &world.ada.0, "two from Ben").await;
+    media_key(&clients[0], &clients[1], &world.ben.0).await;
+    media_key(&clients[1], &clients[0], &world.ada.0).await;
+
+    // The server keeps no text, as text or as bytes, in any table.
+    let database_client = world.store.pool().get().await.unwrap();
+    let tables = database_client
+        .query(
+            "SELECT format('%I', tablename) FROM pg_tables WHERE schemaname = 'public'",
+            &[],
+        )
+        .await
+        .unwrap();
+    for table in tables {
+        let table: String = table.get(0);
+        let mut found = format!("SELECT count(*) FROM {table} t WHERE false");
+        for text in ["from Ada", "from Ben"] {
+            let bytes: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+            found += &format!(" OR t::text LIKE '%{text}%' OR t::text LIKE '%{bytes}%'");
+        }
+        let found: i64 = database_client.query_one(&found, &[]).await.unwrap().get(0);
+        assert_eq!(found, 0, "{table} has the text of a private message");
+    }
+    drop(database_client);
+
+    // Restart one side: what was read is still there and the session goes on.
+    let ben_client = clients.pop().unwrap();
+    ben_client.hooks.close_all();
+    drop(ben_client);
+    clients.push(world.client("ben", "Ben"));
+    login(&world.server, &mut clients, 1).await;
+    secure(&world.server, &mut clients, 1).await;
+    clients[1].open(&world.ada.0);
+    until("the history is back", &world.server, &mut clients, |all| {
+        let texts = all[1].texts();
+        [
+            "one from Ada",
+            "one from Ben",
+            "two from Ada",
+            "two from Ben",
+        ]
+        .iter()
+        .all(|t| texts.iter().filter(|shown| *shown == t).count() == 1)
+    })
+    .await;
+    exchange(
+        &world.server,
+        &mut clients,
+        0,
+        &world.ben.0,
+        "after the restart, Ada",
+    )
+    .await;
+    exchange(
+        &world.server,
+        &mut clients,
+        1,
+        &world.ada.0,
+        "after the restart, Ben",
+    )
+    .await;
+
+    media_key(&clients[0], &clients[1], &world.ben.0).await;
+    media_key(&clients[1], &clients[0], &world.ada.0).await;
+
+    // A second device of Ada, approved by the first one. A linked phone leaves
+    // the account's key alone; this test has none and puts the key back.
+    clients.push(world.client("ada-second", "Ada"));
+    let first = clients[0].cm().session_snapshot().device_id;
+    world.approve_second_device(first, "ada-second").await;
+    let sql = world.store.pool().get().await.unwrap();
+    let get = "SELECT e2e_public_key FROM users WHERE id = $1";
+    let set = "UPDATE users SET e2e_public_key = $1 WHERE id = $2";
+    let id = world.ada.1;
+    let key: String = sql.query_one(get, &[&id]).await.unwrap().get(0);
+    login(&world.server, &mut clients, 2).await;
+    secure(&world.server, &mut clients, 2).await;
+    let other: String = sql.query_one(get, &[&id]).await.unwrap().get(0);
+    assert_ne!(key, other);
+    sql.execute(set, &[&key, &id]).await.unwrap();
+    clients[2].open(&world.ben.0);
+    let (ada, ben) = (world.ada.0.clone(), world.ben.0.clone());
+    exchange(&world.server, &mut clients, 1, &ada, "to both devices").await;
+    media_key(&clients[1], &clients[2], &ada).await;
+
+    // The first device still sends. The second cannot prove that it belongs to
+    // the account key, which is not its own, so it sends nothing.
+    clients[0].send(&ben, "from the first");
+    clients[2].send(&ben, "from the second");
+    until(
+        "one sent, one refused",
+        &world.server,
+        &mut clients,
+        |all| {
+            let refused = &all[2].bridge.ui_state().toasts;
+            all[..2]
+                .iter()
+                .all(|c| c.texts().contains(&"from the first"))
+                && refused.iter().any(|t| t.body.contains("untrusted_device"))
+        },
+    )
+    .await;
+    assert!(!clients[1].texts().contains(&"from the second"));
+
+    // The account gets another key. Ben trusts the old one: nothing is sent.
+    sql.execute(set, &[&other, &id]).await.unwrap();
+    drop(sql);
+    clients[1] = world.client("ben", "Ben");
+    login(&world.server, &mut clients, 1).await;
+    secure(&world.server, &mut clients, 1).await;
+    clients[1].open(&ada);
+    clients[1].send(&ada, "to a changed key");
+    until(
+        "the changed key is refused",
+        &world.server,
+        &mut clients,
+        |all| {
+            let toasts = &all[1].bridge.ui_state().toasts;
+            toasts.iter().any(|t| t.body.contains("identity_changed"))
+        },
+    )
+    .await;
+    assert!(!clients[0].texts().contains(&"to a changed key"));
+    assert!(!clients[2].texts().contains(&"to a changed key"));
+}

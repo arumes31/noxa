@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use noxa_netproto::DeviceInfo;
 use noxa_netproto::{
     AUTH_CHALLENGE_SCHEME_V2, AUTHORIZATION_MODEL_ROLES_V1, AuthChallenge, AuthResponse,
     AuthSignature, Authenticate, CAPABILITY_AUDIO_STATE, CAPABILITY_CONVERSATION_ACTIVITY,
@@ -1474,6 +1475,18 @@ impl ConnManager {
     pub fn uses_role_authorization(&self) -> bool {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.authorization_model == AUTHORIZATION_MODEL_ROLES_V1
+    }
+
+    /// Records this session's device from a device list: a device the server
+    /// did not know at login learns its id only there (`rememberCurrentDevice`).
+    pub(crate) fn remember_current_device(&self, epoch: u64, devices: &[DeviceInfo]) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.epoch == epoch
+            && st.device_id.is_empty()
+            && let Some(device) = devices.iter().find(|d| d.current)
+        {
+            st.device_id = device.device_id.clone();
+        }
     }
 
     #[must_use]
