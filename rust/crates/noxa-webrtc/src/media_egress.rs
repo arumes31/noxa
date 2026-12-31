@@ -15,7 +15,7 @@ use crate::media_pacer::{MEDIA_AUDIO_PACKETS, MEDIA_PACER_LIFETIME, MEDIA_PACER_
 use crate::media_timing::{EgressTiming, SourceTimingTable};
 use crate::rtp::{
     MEDIA_SOCKET_WRITE_TIMEOUT, MICROSECOND, MILLISECOND, RtpHeader, RtpPacket, SECOND, SLOT_CAM,
-    SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, is_video_padding,
+    SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, SenderReport, is_video_padding,
 };
 
 /// Bounded ticket ring size for video tracks (`media_egress.go`).
@@ -622,6 +622,8 @@ pub struct MediaEgressStream {
     tickets: Mutex<TicketRing>,
     video_diagnostic: Mutex<VideoForwardDiagnostic>,
     timing: EgressTiming,
+    /// The last packet that left: who is heard here, and who may allow it.
+    last_sent: Mutex<Option<Arc<TicketEntry>>>,
 }
 
 impl MediaEgressStream {
@@ -639,6 +641,7 @@ impl MediaEgressStream {
             tickets: Mutex::new(TicketRing::default()),
             video_diagnostic: Mutex::new(VideoForwardDiagnostic::default()),
             timing: EgressTiming::new(),
+            last_sent: Mutex::new(None),
         }
     }
 
@@ -667,6 +670,49 @@ impl MediaEgressStream {
 
     pub fn timing(&self) -> &EgressTiming {
         &self.timing
+    }
+
+    /// The report for this stream on the capture clock of its source, so that
+    /// a receiver can play sound and picture of one person together
+    /// (`media_timing.go:mediaEgressStream.senderReport`). `None` while the
+    /// stream is idle, has just changed its source or may no longer be heard.
+    pub fn sender_report(&self, clock_rate: u32, now: Time) -> Option<SenderReport> {
+        if !self.active() {
+            return None;
+        }
+        let entry = self
+            .last_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let ticket = &entry.ticket;
+        if let Some(ref live) = ticket.delivery.source_live
+            && !live.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let mut allowed = false;
+        let mut scoped = || match ticket.scope_check {
+            Some(ref check) => {
+                check(&ticket.delivery, EgressScopeMode::Try, &mut || {
+                    allowed = true
+                });
+            }
+            None => allowed = true,
+        };
+        match ticket.guard {
+            Some(ref guard) => guard(&ticket.delivery, &mut scoped),
+            None => scoped(),
+        }
+        if !allowed {
+            return None;
+        }
+        let (report, generation) =
+            self.timing
+                .build_sender_report(ticket.source_timing.as_deref()?, clock_rate, now)?;
+        self.timing
+            .commit_report(&report, generation, now)
+            .then_some(report)
     }
 
     pub fn video_stage_snapshot(&self, now: Time) -> VideoStageSnapshot {
@@ -926,6 +972,8 @@ impl MediaEgressStream {
                                 if kind == MediaPacketKind::Primary
                                     && out.ssrc == self.output_ssrc()
                                 {
+                                    *self.last_sent.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(Arc::clone(&entry));
                                     self.timing.observe_sent(
                                         &out,
                                         payload.len(),

@@ -1255,6 +1255,7 @@ impl Router {
 
         let router_for_rtcp = Arc::downgrade(self);
         let cid_for_rtcp = client_id.to_owned();
+        let connection = pc.inner.peer_instance_id;
         pc.set_on_rtcp(Arc::new(move |rtcp: InboundRtcp| {
             let Some(router) = router_for_rtcp.upgrade() else {
                 return;
@@ -1267,6 +1268,15 @@ impl Router {
                     for ssrc in media_ssrcs {
                         router.relay_keyframe_by_ssrc(&cid_for_rtcp, ssrc);
                     }
+                }
+                InboundRtcp::SenderReport { report, clock_rate } => {
+                    router.source_timing.observe_from(
+                        &cid_for_rtcp,
+                        connection,
+                        &report,
+                        clock_rate,
+                        now_time(),
+                    );
                 }
                 InboundRtcp::ReceiverReports(_) => {}
             }

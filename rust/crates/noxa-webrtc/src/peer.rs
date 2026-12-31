@@ -208,9 +208,18 @@ pub struct ReceiverReportStats {
 /// Inbound RTCP event surfaced by [`PeerConnectionWrapper`].
 #[derive(Debug, Clone)]
 pub enum InboundRtcp {
-    Pli { media_ssrc: u32 },
-    Fir { media_ssrcs: Vec<u32> },
+    Pli {
+        media_ssrc: u32,
+    },
+    Fir {
+        media_ssrcs: Vec<u32>,
+    },
     ReceiverReports(Vec<ReceptionReport>),
+    /// Pairs the capture clock of a received track with its RTP time.
+    SenderReport {
+        report: SenderReport,
+        clock_rate: u32,
+    },
 }
 
 /// Marks inbound RTCP with `Attribute::DeliverToApplication` so viewer PLI/FIR
@@ -692,6 +701,7 @@ struct EgressGuardInterceptor {
     next_held_try: Option<Instant>,
     late: LateWrites,
     audio_ssrcs: HashSet<u32>,
+    clock_rates: HashMap<u32, u32>,
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
 }
@@ -717,6 +727,7 @@ impl EgressGuardInterceptor {
             next_held_try: None,
             late,
             audio_ssrcs: HashSet::new(),
+            clock_rates: HashMap::new(),
             read: VecDeque::new(),
             write: VecDeque::new(),
         }
@@ -740,6 +751,16 @@ impl EgressGuardInterceptor {
 
     fn lookup_seq_ticket(&self, ssrc: u32, seq: u16) -> Option<(u32, u32)> {
         self.seq_tickets.get(&ssrc)?.0.get(&seq).copied()
+    }
+}
+
+fn from_rtc_sender_report(sr: &RtcSenderReport) -> SenderReport {
+    SenderReport {
+        ssrc: sr.ssrc,
+        ntp_time: sr.ntp_time,
+        rtp_time: sr.rtp_time,
+        packet_count: sr.packet_count,
+        octet_count: sr.octet_count,
     }
 }
 
@@ -1058,28 +1079,33 @@ impl EgressGuardInterceptor {
                 }
                 self.write.push_back(msg);
             }
-            Packet::Rtcp(ref pkts) => {
+            Packet::Rtcp(ref mut pkts) => {
+                // The library reports on the clock of this server. A stream of
+                // the router reports on the clock of the person it carries.
                 if let Some(ref reg) = self.egress {
                     let now = now_time();
-                    for pkt in pkts {
-                        if let Some(sr) = pkt.as_any().downcast_ref::<RtcSenderReport>()
-                            && let Some(stream) = reg.stream(&self.binding_id(sr.ssrc))
-                        {
-                            let timing_gen = stream.timing().generation();
-                            if timing_gen > 0 {
-                                let _ = stream.timing().commit_report(
-                                    &SenderReport {
-                                        ssrc: sr.ssrc,
-                                        ntp_time: sr.ntp_time,
-                                        rtp_time: sr.rtp_time,
-                                        packet_count: sr.packet_count,
-                                        octet_count: sr.octet_count,
-                                    },
-                                    timing_gen,
-                                    now,
-                                );
-                            }
-                        }
+                    pkts.retain_mut(|pkt| {
+                        let Some(sr) = pkt.as_any().downcast_ref::<RtcSenderReport>() else {
+                            return true;
+                        };
+                        let Some(stream) = reg.stream(&self.binding_id(sr.ssrc)) else {
+                            return true;
+                        };
+                        let clock_rate = self.clock_rates.get(&sr.ssrc).copied().unwrap_or(0);
+                        let Some(report) = stream.sender_report(clock_rate, now) else {
+                            return false;
+                        };
+                        *pkt = Box::new(RtcSenderReport {
+                            ntp_time: report.ntp_time,
+                            rtp_time: report.rtp_time,
+                            packet_count: report.packet_count,
+                            octet_count: report.octet_count,
+                            ..sr.clone()
+                        });
+                        true
+                    });
+                    if pkts.is_empty() {
+                        return None;
                     }
                 }
                 self.write.push_back(msg);
@@ -1094,6 +1120,7 @@ impl EgressGuardInterceptor {
 
 impl Interceptor for EgressGuardInterceptor {
     fn bind_local_stream(&mut self, info: &StreamInfo) {
+        self.clock_rates.insert(info.ssrc, info.clock_rate);
         if info.mime_type.to_ascii_lowercase().starts_with("audio/") {
             // Voice is sparse and not paced: it says nothing about the capacity
             // for video, so it carries no transport-wide sequence either.
@@ -1112,6 +1139,7 @@ impl Interceptor for EgressGuardInterceptor {
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
         self.twcc_ext_by_ssrc.remove(&info.ssrc);
         self.audio_ssrcs.remove(&info.ssrc);
+        self.clock_rates.remove(&info.ssrc);
         self.late
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1606,7 +1634,7 @@ impl RemoteTrack {
 ///
 /// Implements [`TrackWriter`] for zero-copy SFU fanout and direct loopback sending.
 pub struct LocalTrack {
-    inner: Arc<PeerInner>,
+    pub(crate) inner: Arc<PeerInner>,
     sender_id: RTCRtpSenderId,
     ssrc: u32,
     track_id: String,
@@ -2294,8 +2322,21 @@ impl PeerInner {
                                 rtcp_events.push(InboundRtcp::ReceiverReports(reports));
                             } else if let Some(sr) =
                                 packet.as_any().downcast_ref::<RtcSenderReport>()
-                                && !sr.reports.is_empty()
                             {
+                                if let Some(track) = st
+                                    .receivers
+                                    .values()
+                                    .map(|meta| &meta.track)
+                                    .find(|track| track.ssrc() == sr.ssrc)
+                                {
+                                    rtcp_events.push(InboundRtcp::SenderReport {
+                                        report: from_rtc_sender_report(sr),
+                                        clock_rate: track.codec().capability.clock_rate,
+                                    });
+                                }
+                                if sr.reports.is_empty() {
+                                    continue;
+                                }
                                 let reports = sr
                                     .reports
                                     .iter()

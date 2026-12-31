@@ -17,9 +17,10 @@ use noxa_webrtc::{
     MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaCommit, MediaDelivery, MediaEgressStream, MediaPolicy,
     MediaTicket, MediaWriteError, NetworkConfig, PeerConnectionWrapper, PeerError,
     ReceiverRecoveryError, RemoteIcePolicy, RemoteTrack, Router, RtpCodecCapability,
-    RtpCodecParameters, RtpHeader, RtpPacket, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO,
-    ScopedTrackWriter, SignalingState, TIMING_TRANSPORT_URI, TrackReader, TrackWriter, VideoBounds,
-    VideoTrackReader, Voice, extract_sdp_ufrag, now_time, offer_restarts_ice,
+    RtpCodecParameters, RtpHeader, RtpPacket, SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN,
+    SLOT_SCREEN_AUDIO, ScopedTrackWriter, SenderReport, SignalingState, TIMING_TRANSPORT_URI,
+    TrackReader, TrackWriter, VideoBounds, VideoTrackReader, Voice, extract_sdp_ufrag, now_time,
+    ntp_duration, offer_restarts_ice, server_ntp,
 };
 
 struct RecordingTap {
@@ -2311,4 +2312,68 @@ fn voice_is_not_counted_in_the_video_estimate() {
     alice.close();
     bob.close();
     voice.close();
+}
+
+#[test]
+fn listeners_get_the_capture_clock_of_the_speaker() {
+    let (voice, alice, bob) = connected_clients();
+    let sources = voice.router().source_timing();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reports);
+    bob.pc.set_on_rtcp(Arc::new(move |rtcp| {
+        if let InboundRtcp::SenderReport { report, .. } = rtcp {
+            seen.lock().unwrap().push(report);
+        }
+    }));
+    let ssrc = microphone_ssrc(&alice);
+    let mut arrived = false;
+    let mut shifted = false;
+    let start = Instant::now();
+    // A speaker whose clock is one hour ahead of the server.
+    let hour = 3_600u64 << 32;
+    for seq in 1..600u16 {
+        let packet = make_opus_packet(seq, u32::from(seq) * 960, &[0xf8, 0xff, 0xfe], None);
+        let _ = alice.audio_tx.write_rtp_packet(&packet);
+        std::thread::sleep(Duration::from_millis(20));
+        if !arrived {
+            arrived = sources.mapping("alice", ssrc, now_time()).is_some();
+            continue;
+        }
+        let now = now_time();
+        let report = SenderReport {
+            ssrc,
+            ntp_time: server_ntp(now) + hour,
+            rtp_time: u32::from(seq) * 960,
+            packet_count: 0,
+            octet_count: 0,
+        };
+        sources.observe_from("alice", u64::MAX, &report, 48_000, now);
+        shifted = reports.lock().unwrap().iter().any(|report: &SenderReport| {
+            ntp_duration(report.ntp_time, server_ntp(now) + hour).abs() < 5 * SECOND
+                && report.packet_count > 0
+        });
+        if shifted {
+            break;
+        }
+    }
+    assert!(arrived, "the report of the speaker never arrived");
+    assert!(
+        shifted,
+        "no report on the speaker's clock in {:?}",
+        start.elapsed()
+    );
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+/// The SSRC of the microphone track that `client` sends.
+fn microphone_ssrc(client: &LoopbackClient) -> u32 {
+    let sdp = client.pc.local_description().expect("local description");
+    let audio = sdp.split("m=").find(|m| m.starts_with("audio")).unwrap();
+    let line = audio
+        .lines()
+        .find_map(|l| l.strip_prefix("a=ssrc:"))
+        .unwrap();
+    line.split(' ').next().unwrap().parse().unwrap()
 }
