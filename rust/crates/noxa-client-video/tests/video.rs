@@ -577,33 +577,35 @@ fn a_slow_decoder_still_shows_pictures() {
 }
 
 #[test]
-fn a_camera_with_a_border_stays_within_the_limits() {
-    let limits = MediaLimits {
-        video_max_width: 128,
-        video_max_height: 72,
-        ..MediaLimits::default()
-    };
-    let mut settings = CameraSettings::from_settings(&Settings::default(), limits);
-    settings.effect = CameraEffect::None;
-    let probe = Arc::new(Probe::default());
-    let cameras = TestCamera {
-        size: (640, 480),
-        start: Instant::now(),
-        unplugged: Arc::default(),
-    };
-    let codec = Some(VideoCodec::H264);
-    let sink = Box::new(|_| {});
-    let _session = start_camera(
-        Arc::new(cameras),
-        probe.clone(),
-        settings,
-        codec,
-        500_000,
-        sink,
-    )
-    .unwrap();
-    let config = probe.opened.lock().unwrap()[0];
-    assert_eq!((config.width, config.height), (128, 72));
+fn a_camera_gets_a_border_only_within_the_server_limits() {
+    // Both limits make a 128x72 picture; the encoder wants 146 pixels.
+    for (max_width, width) in [(128, 128), (160, 146)] {
+        let limits = MediaLimits {
+            video_max_width: max_width,
+            video_max_height: 72,
+            ..MediaLimits::default()
+        };
+        let mut settings = CameraSettings::from_settings(&Settings::default(), limits);
+        settings.effect = CameraEffect::None;
+        assert_eq!((settings.format.width, settings.format.height), (128, 72));
+        let probe = Arc::new(Probe::default());
+        let cameras = TestCamera {
+            size: (640, 480),
+            start: Instant::now(),
+            unplugged: Arc::default(),
+        };
+        let _session = start_camera(
+            Arc::new(cameras),
+            probe.clone(),
+            settings,
+            Some(VideoCodec::H264),
+            500_000,
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        let config = probe.opened.lock().unwrap()[0];
+        assert_eq!((config.width, config.height), (width, 72));
+    }
 }
 
 #[test]
