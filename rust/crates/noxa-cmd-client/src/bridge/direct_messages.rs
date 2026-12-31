@@ -211,6 +211,11 @@ impl ClientUiBridge {
             ..Default::default()
         };
         let msg_scope = ChatScope::Dm(dm_id.clone());
+        if !is_group && !rec.logical_id.is_empty() {
+            self.saved
+                .client_ids
+                .insert((tab_id.clone(), id), rec.logical_id.clone());
+        }
         if editable {
             self.chat_tools
                 .logical_ids
@@ -976,6 +981,11 @@ impl ClientUiBridge {
                             && m.text == clean_text)
                 }) {
                     continue;
+                }
+                if !entry.client_msg_id.is_empty() {
+                    self.saved
+                        .client_ids
+                        .insert((tab_id.to_owned(), msg_id), entry.client_msg_id);
                 }
                 scoped.push(ChatMessageItem {
                     id: msg_id,

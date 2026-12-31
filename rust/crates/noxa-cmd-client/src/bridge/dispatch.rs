@@ -654,6 +654,10 @@ impl ClientUiBridge {
             UiAction::OpenThread(msg_id) => self.action_open_thread(msg_id),
             UiAction::TogglePinMessage(msg_id) => self.action_toggle_pin_message(msg_id),
             UiAction::ToggleSaveMessage(msg_id) => self.action_toggle_save_message(msg_id),
+            UiAction::OpenSavedMessages => self.action_open_saved_messages(),
+            UiAction::OpenSavedMessage(to) => self.jump_to_message(to),
+            UiAction::MoveSavedMessage(to) => self.action_edit_saved_message("move", to),
+            UiAction::RemoveSavedMessage(to) => self.action_edit_saved_message("remove", to),
             UiAction::EditMessage {
                 message_id,
                 new_text,
@@ -676,8 +680,8 @@ impl ClientUiBridge {
             } => self.action_load_link_preview(tab_id, message_id, key),
             UiAction::JumpToSearchHit {
                 channel_id,
-                message_id: _,
-            } => self.action_jump_to_search_hit(channel_id),
+                message_id,
+            } => self.action_jump_to_search_hit(channel_id, message_id),
 
             // Settings
             UiAction::ApplyTheme(theme_id) => self.action_apply_theme(theme_id),

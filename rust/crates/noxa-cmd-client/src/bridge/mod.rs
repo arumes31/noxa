@@ -27,6 +27,7 @@ mod presence;
 mod previews;
 mod privacy;
 mod reconnect;
+mod saved_messages;
 mod settings;
 mod speech;
 mod subscriptions;
@@ -302,6 +303,7 @@ pub struct ClientUiBridge {
     scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
     /// What lies before the loaded messages; 1:1 messages are always complete.
     older_messages: HashMap<(String, ChatScope), OlderMessages>,
+    saved: saved_messages::SavedMessages,
     channel_history_loaded: HashSet<(String, i64)>,
     subscriptions_asked: HashSet<(String, i64)>,
     channel_history_in_flight: HashSet<(String, i64)>,
@@ -722,6 +724,7 @@ impl ClientUiBridge {
             tab_muted_fallback: HashMap::new(),
             scoped_messages: HashMap::new(),
             older_messages: HashMap::new(),
+            saved: Default::default(),
             channel_history_loaded: HashSet::new(),
             subscriptions_asked: HashSet::new(),
             channel_history_in_flight: HashSet::new(),

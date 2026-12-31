@@ -163,25 +163,17 @@ pub(super) fn render_channel_header(
                                 {
                                     srv.pinned_only = !srv.pinned_only;
                                 }
-                                if ui
-                                    .button(if srv.saved_only {
-                                        "Hide saved filter"
-                                    } else {
-                                        "Saved messages"
-                                    })
-                                    .clicked()
-                                {
-                                    srv.saved_only = !srv.saved_only;
+                                if ui.button("Saved messages").clicked() {
+                                    actions.push(UiAction::OpenSavedMessages);
                                 }
                                 if ui.button("Copy channel name").clicked() {
                                     ui.ctx().copy_text(raw_name.clone());
                                     actions.push(UiAction::CopyText(raw_name));
                                 }
-                                if (srv.pinned_only || srv.saved_only || srv.chat_search_open)
+                                if (srv.pinned_only || srv.chat_search_open)
                                     && ui.button("Clear message filters").clicked()
                                 {
                                     srv.pinned_only = false;
-                                    srv.saved_only = false;
                                     srv.chat_search_open = false;
                                     srv.chat_search_query.clear();
                                 }

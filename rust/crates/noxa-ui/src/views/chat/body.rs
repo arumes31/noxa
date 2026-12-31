@@ -31,6 +31,8 @@ struct ChatHeightCache {
     /// Scroll offset, and the first visible message with its place, while the
     /// log is not at its end.
     offset: f32,
+    /// The message just jumped to, marked until this time.
+    marked: Option<(u64, f64)>,
     anchor: Option<(u64, f32)>,
 }
 
@@ -271,8 +273,7 @@ pub(super) fn render_chat_body_and_composer(
         String::new()
     };
     let apply_pin_save_filters = !embedded && !bubble_mode;
-    let needs_filter =
-        (apply_pin_save_filters && (srv.pinned_only || srv.saved_only)) || !active_query.is_empty();
+    let needs_filter = (apply_pin_save_filters && srv.pinned_only) || !active_query.is_empty();
 
     let filtered_indices: Option<Vec<usize>> = if needs_filter {
         Some(
@@ -281,9 +282,6 @@ pub(super) fn render_chat_body_and_composer(
                 .enumerate()
                 .filter(|(_, m)| {
                     if apply_pin_save_filters && srv.pinned_only && !m.pinned {
-                        return false;
-                    }
-                    if apply_pin_save_filters && srv.saved_only && !m.saved {
                         return false;
                     }
                     if !active_query.is_empty()
@@ -400,6 +398,16 @@ pub(super) fn render_chat_body_and_composer(
     });
     let moved = anchor.map(|(_, by)| by).filter(|by| by.abs() > 0.5);
 
+    let jump = srv
+        .highlighted_msg_id
+        .and_then(|id| (0..visible_count).find(|&pos| id_at(pos) == id));
+    let scroll_to = match jump {
+        Some(pos) => Some(offsets[pos] - log_height / 3.0),
+        None => moved.map(|by| cache.offset + by),
+    };
+    let now = ui.input(|i| i.time);
+    let marked = cache.marked.filter(|&(_, until)| now < until);
+
     let list_builder = egui::UiBuilder::new()
         .id_salt(if embedded {
             "embedded-chat-log"
@@ -415,17 +423,18 @@ pub(super) fn render_chat_body_and_composer(
     let mut retry_older = false;
     let scrolled = ui.scope_builder(list_builder, |ui| {
         let mut area = ScrollArea::vertical();
-        if let Some(by) = moved {
+        if let Some(y) = scroll_to {
             // The new place can lie past the end of the old content; without this
             // the area takes it for a pull over the edge and springs back.
             ui.spacing_mut().scroll.kinetic.rubber_band = false;
-            area = area.vertical_scroll_offset((cache.offset + by).max(0.0));
+            area = area.vertical_scroll_offset(y.max(0.0));
         }
         // Every conversation has its own place; a new one starts at the end.
         area.id_salt(cache_id)
             .max_height(log_height)
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
+            // At the end the area would ignore the place to jump to.
+            .stick_to_bottom(jump.is_none())
             .show_viewport(ui, |ui, viewport| {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(h_margin, LOG_MARGIN as i8))
@@ -519,6 +528,15 @@ pub(super) fn render_chat_body_and_composer(
                                 ui.add_space(if grouped { 2.0 } else { theme.spacing.row_gap });
                             }
                             let measured = (ui.cursor().min.y - y0).max(18.0);
+                            if marked.is_some_and(|(id, _)| id == msg.id) {
+                                let left = ui.max_rect().left();
+                                let row = egui::Rect::from_min_size(
+                                    egui::pos2(left, y0),
+                                    egui::vec2(row_width, measured),
+                                );
+                                let tint = c.accent.gamma_multiply(0.18);
+                                ui.painter().rect_filled(row, 6, tint);
+                            }
                             let fp = message_layout_fingerprint(
                                 msg,
                                 grouped,
@@ -554,6 +572,16 @@ pub(super) fn render_chat_body_and_composer(
             .map_or(first, |(pos, _)| pos);
         (id_at(pos), offsets[pos])
     });
+    if let Some((_, until)) = marked {
+        let left = std::time::Duration::from_secs_f64(until - now);
+        ui.ctx().request_repaint_after(left);
+    }
+    if jump.is_none() {
+        srv.highlighted_msg_id = None;
+    } else if !height_changed {
+        cache.marked = srv.highlighted_msg_id.take().map(|id| (id, now + 2.5));
+        ui.ctx().request_repaint();
+    }
     if history_line
         && visible_count > 0
         && (retry_older || older == OlderMessages::More && cache.offset < LOAD_OLDER_AT)
@@ -580,9 +608,10 @@ pub(super) fn render_chat_body_and_composer(
 
     ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
     if height_changed {
-        if moved.is_some() {
-            // Do not show older messages before their rows are measured.
-            ui.ctx().request_discard("older messages were measured");
+        if scroll_to.is_some() {
+            // Do not show other messages before their rows are measured.
+            ui.ctx()
+                .request_discard("new rows of the chat were measured");
         }
         ui.ctx().request_repaint();
     }

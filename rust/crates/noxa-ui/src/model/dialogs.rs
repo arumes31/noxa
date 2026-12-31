@@ -175,6 +175,10 @@ pub enum DialogState {
     Confirm(ConfirmDialogState),
     Moderation(ModerationDialog),
     BlockedPeople,
+    /// Bookmarks, of one collection or of all.
+    SavedMessages {
+        collection: Option<String>,
+    },
     About,
     /// Contents in `UiState::channel_form`.
     ChannelForm,

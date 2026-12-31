@@ -264,6 +264,7 @@ impl ClientUiBridge {
             self.release_capture_lease_for_tab(tid);
             self.record_committed_voice(tid, 0, None);
             self.channel_history_loaded.retain(|(t, _)| t != tid);
+            self.saved.forget_refs(tid);
             self.subscriptions_asked.retain(|(t, _)| t != tid);
             self.conversation_history_loaded.retain(|(t, _)| t != tid);
             self.conversations_loaded_tabs.remove(tid);
