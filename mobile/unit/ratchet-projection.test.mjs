@@ -111,6 +111,32 @@ test("P2-7: quarantined copies show as locked placeholders, never unread, and cl
     assert.equal(groups.messages.get("c1").length, 0);
 });
 
+test("a placeholder removed while its save still runs does not come back", async () => {
+    const peer = "erin" + ++n;
+    const dm = new DirectMessages(session("alice"), {});
+    const consumer = consumerStub();
+    await dm.attachRatchet(consumer);
+    await consumer.projector(record({ sender: peer, peer, logicalID: "hello", key: "k0", body: { text: "hi" } }), { isNew: true });
+    await dm.showQuarantined([{ id: "d1", sender: peer, peer, scope: "direct", code: "lost_key", seenAt: 5 }]);
+    // The save with the placeholder starts now and is held while it encrypts.
+    const { encrypt } = crypto.subtle;
+    let release, held;
+    const gate = new Promise(r => { release = r; }), started = new Promise(r => { held = r; });
+    crypto.subtle.encrypt = async function (...args) { held(); await gate; return encrypt.apply(this, args); };
+    try {
+        dm.flush();
+        await started;
+        await dm.showQuarantined([]);
+    } finally {
+        delete crypto.subtle.encrypt;
+        release();
+    }
+    // This save waits for both of the others.
+    await consumer.projector(record({ sender: peer, peer, logicalID: "next", key: "k1", body: { text: "next" } }), { isNew: true });
+    assert.deepEqual((await getSealed(Stores.dm, peer)).messages.map(m => m.body), ["hi", "next"]);
+    assert.deepEqual(dm.conversations.get(peer).messages.map(m => m.body), ["hi", "next"]);
+});
+
 test("P2-7: explicit changed-identity confirmation resets the consumer trust record", async () => {
     const dm = new DirectMessages(session("alice"), {});
     dm.conn.request = async () => ({ unique_id: "bob", public_key: "", devices: [] });
