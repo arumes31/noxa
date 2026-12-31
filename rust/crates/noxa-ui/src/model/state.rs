@@ -39,6 +39,10 @@ pub struct UiState {
     pub dialog: DialogState,
     pub toasts: Vec<ToastItem>,
     pub blocked_people: Vec<BlockedPerson>,
+    /// Restores `DialogState::Settings` when closing `DialogState::BlockedPeople`
+    /// opened from Settings so unsaved edits and live previews are not orphaned.
+    #[serde(skip)]
+    pub blocked_people_return_to_settings: bool,
 }
 
 impl Default for UiState {
@@ -64,6 +68,7 @@ impl Default for UiState {
             dialog: DialogState::None,
             toasts: Vec::new(),
             blocked_people: Vec::new(),
+            blocked_people_return_to_settings: false,
         }
     }
 }

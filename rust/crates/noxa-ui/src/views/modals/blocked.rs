@@ -67,7 +67,11 @@ pub(super) fn render_blocked_people_modal(
         },
     );
     if closed {
-        state.dialog = DialogState::None;
-        actions.push(UiAction::CloseDialog);
+        if std::mem::take(&mut state.blocked_people_return_to_settings) {
+            state.dialog = DialogState::Settings;
+        } else {
+            state.dialog = DialogState::None;
+            actions.push(UiAction::CloseDialog);
+        }
     }
 }

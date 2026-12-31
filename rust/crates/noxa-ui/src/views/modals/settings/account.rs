@@ -31,6 +31,7 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
 
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &mut Vec<UiAction>) {
     let c = &theme.colors;
+    let mut open_blocked_people = false;
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
 
@@ -127,7 +128,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         "Hide messages and mute voice locally from people you block.",
         |ui| {
             if button(ui, theme, "Blocked people", ButtonVariant::Secondary).clicked() {
-                actions.push(UiAction::OpenBlockedPeople);
+                open_blocked_people = true;
             }
             if !s.blocked_users.is_empty() {
                 badge_pill(
@@ -523,4 +524,8 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             }
         }
     });
+    if open_blocked_people {
+        state.blocked_people_return_to_settings = true;
+        actions.push(UiAction::OpenBlockedPeople);
+    }
 }
