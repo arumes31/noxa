@@ -751,6 +751,30 @@ async fn liveness_probe_closes_silent_peer_and_keeps_live_peer() {
     live_task.abort();
 }
 
+#[tokio::test]
+async fn a_dead_connection_does_not_hold_up_the_check_of_the_others() {
+    let config = || ConnConfig {
+        heartbeat_interval: Duration::ZERO,
+        write_timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    // Nobody reads and nothing more fits in: the ping waits.
+    let cm_dead = ConnManager::new(config());
+    let (client_end, _dead_server) = duplex(1);
+    cm_dead.attach_stream(DialedStream {
+        stream: Box::new(client_end),
+        transport: TransportKind::TcpTls,
+        remote_addr: None,
+    });
+    let cm_live = ConnManager::new(config());
+    let (_epoch, mut live_server) = attach_duplex(&cm_live);
+    let check = tokio::spawn(async move { probe_connections(&[cm_dead, cm_live]).await });
+    let ping = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut live_server));
+    let ping = ping.await.expect("checked at once").unwrap();
+    assert_eq!(MessageType(ping.msg_type), MSG_PING);
+    check.abort();
+}
+
 // --- 5. Request Correlation, Drain Abandonment, Legacy Errors & Debug Redaction ---
 
 #[tokio::test]

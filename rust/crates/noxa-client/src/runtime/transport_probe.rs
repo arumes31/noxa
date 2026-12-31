@@ -566,13 +566,14 @@ pub fn read_failure_summary(transport: TransportKind, err: &io::Error) -> String
 /// Probes every provided connection after sleep resume and returns how many
 /// connections were actively probed (`ProbeConnections` in `client/conn_probe.go`).
 pub async fn probe_connections(managers: &[Arc<ConnManager>]) -> usize {
-    let mut probed = 0usize;
+    // All at once: a dead connection must not hold up the check of the others.
+    let mut probes = tokio::task::JoinSet::new();
     for cm in managers {
-        if cm.probe_liveness(RESUME_PROBE_TIMEOUT).await {
-            probed += 1;
-        }
+        let cm = Arc::clone(cm);
+        probes.spawn(async move { cm.probe_liveness(RESUME_PROBE_TIMEOUT).await });
     }
-    probed
+    let results = probes.join_all().await;
+    results.into_iter().filter(|probed| *probed).count()
 }
 
 // --- Connection benchmark lifecycle (port of client/connection_benchmark.go) ---
