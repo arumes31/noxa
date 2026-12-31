@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -711,19 +712,8 @@ impl ClientUiBridge {
     // --- Settings ---
 
     pub(super) fn change_settings(&mut self, change: impl Fn(&mut Settings)) {
-        match self.app.update_settings(&change) {
-            Ok(updated) => {
-                *self
-                    .settings_snapshot
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = updated;
-                // A settings page that is open must not save the old value back.
-                change(&mut self.ui_state.settings_draft.settings);
-                if let Some(committed) = &mut self.ui_state.settings_draft.committed_snapshot {
-                    change(committed);
-                }
-            }
-            Err(error) => self.push_toast("Settings not saved", &error, ToastTone::Error),
+        if let Err(error) = self.try_change_settings(change) {
+            self.push_toast("Settings not saved", &error, ToastTone::Error);
         }
     }
 

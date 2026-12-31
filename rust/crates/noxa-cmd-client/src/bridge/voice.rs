@@ -819,6 +819,7 @@ impl ClientUiBridge {
                     .to_owned(),
                 confirm_label: "Leave and call".to_owned(),
                 danger: false,
+                dont_ask_again: None,
             });
         } else {
             self.action_confirm_dialog_result(id, true);
@@ -933,7 +934,7 @@ impl ClientUiBridge {
         };
         if compared.as_deref() == Some(number.as_str()) {
             self.ui_state.dialog = DialogState::None;
-            let saved = self.change_settings(|s| {
+            let saved = self.try_change_settings(|s| {
                 s.e2ee_verified.insert(peer.clone(), number.clone());
             });
             match saved {
@@ -958,7 +959,10 @@ impl ClientUiBridge {
 
     /// Saves a change made outside the settings page, without touching what
     /// is being edited there.
-    fn change_settings(&mut self, change: impl Fn(&mut Settings)) -> Result<(), String> {
+    pub(super) fn try_change_settings(
+        &mut self,
+        change: impl Fn(&mut Settings),
+    ) -> Result<(), String> {
         let saved = self.app.update_settings(&change)?;
         *lock(&self.settings_snapshot) = saved.clone();
         let draft = &mut self.ui_state.settings_draft;
@@ -1019,7 +1023,7 @@ impl ClientUiBridge {
     }
 
     fn change_user(&mut self, change: impl Fn(&mut Settings)) {
-        if let Err(error) = self.change_settings(change) {
+        if let Err(error) = self.try_change_settings(change) {
             self.push_toast("Settings error", &error, ToastTone::Error);
         }
     }
@@ -1278,11 +1282,11 @@ impl ClientUiBridge {
                 let (which, saved) = match flow {
                     AudioFlow::Capture => (
                         "microphone",
-                        self.change_settings(|s| s.capture_device_id.clear()),
+                        self.try_change_settings(|s| s.capture_device_id.clear()),
                     ),
                     AudioFlow::Render => (
                         "output",
-                        self.change_settings(|s| s.playback_device_id.clear()),
+                        self.try_change_settings(|s| s.playback_device_id.clear()),
                     ),
                 };
                 if let Err(error) = saved {
