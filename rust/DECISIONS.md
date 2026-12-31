@@ -821,3 +821,13 @@ Decision:
   (all MIT OR Apache-2.0). Other systems do not build them.
 - If both fail, or the client cannot start for another reason, a message box
   says why. Not after an update: the updater then restores the old version.
+
+## ADR-021: Accepted network limits of the Rust media stack
+
+Decided 2026-12-31. Both differ from the Go version and stay as they are.
+
+- With `webrtc.udp_addr` empty (dynamic ports) the server offers no IPv6
+  addresses, and on Windows and macOS only the address of the default route.
+- The voice part of the connection benchmark uses direct addresses only, no STUN
+  or TURN, so it can fail behind a strict NAT. It runs only on servers without
+  media E2EE.
