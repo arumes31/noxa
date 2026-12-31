@@ -75,6 +75,8 @@ pub struct ComposerDraft {
     pub send_error: Option<String>,
     pub failed_sends: Vec<FailedSend>,
     pub editing: Option<(u64, String)>,
+    /// `sent_recall`: without it the text before the arrow keys would be lost.
+    pub recall: Option<(usize, String)>,
 }
 
 impl ServerTabState {
@@ -116,10 +118,10 @@ impl ServerTabState {
                 .editing_msg_id
                 .take()
                 .map(|id| (id, std::mem::take(&mut self.editing_msg_text))),
+            recall: self.sent_recall.take(),
         };
         self.last_submitted_draft = None;
         self.active_thread_msg_id = None;
-        self.sent_recall = None;
         self.composer_insert = None;
         self.composer_panel = ComposerPanel::None;
         if draft != ComposerDraft::default() {
@@ -131,6 +133,7 @@ impl ServerTabState {
         self.pending_attachments = next.attachments;
         self.send_error = next.send_error;
         self.failed_sends = next.failed_sends;
+        self.sent_recall = next.recall;
         if let Some((id, text)) = next.editing {
             self.editing_msg_id = Some(id);
             self.editing_msg_text = text;
@@ -204,6 +207,7 @@ impl ServerTabState {
             send_error: self.send_error.take(),
             failed_sends: std::mem::take(&mut self.failed_sends),
             editing: None,
+            recall: None,
         };
         let result = f(&mut draft);
         self.composer_text = draft.text;
@@ -308,6 +312,22 @@ mod tests {
             assert_eq!(srv.reply_to, Some(reply(7)), "{name}");
             assert_eq!(srv.pending_attachments.len(), 1, "{name}");
         }
+    }
+
+    #[test]
+    fn unsent_text_survives_a_switch_during_recall() {
+        let mut srv = tab();
+        srv.remember_sent("sent before");
+        srv.composer_text = "unsent".to_owned();
+        assert!(srv.recall_sent(true));
+        srv.active_dm_id = Some("bob".to_owned());
+        srv.sync_composer();
+        assert_eq!(srv.sent_recall, None);
+        srv.active_dm_id = Some("alice".to_owned());
+        srv.sync_composer();
+        assert_eq!(srv.composer_text, "sent before");
+        assert!(srv.recall_sent(false));
+        assert_eq!(srv.composer_text, "unsent");
     }
 
     #[test]

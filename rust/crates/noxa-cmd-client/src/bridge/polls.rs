@@ -91,6 +91,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn create_poll(&mut self) {
+        let submission = self.next_tool_id();
         let Some(srv) = self.ui_state.active_server_mut() else {
             return;
         };
@@ -111,6 +112,7 @@ impl ClientUiBridge {
             }
         };
         form.busy = true;
+        form.submission = submission;
         form.error = None;
         let poll = PollDefinition {
             question: form.question.trim().to_owned(),
@@ -124,7 +126,11 @@ impl ClientUiBridge {
                 .create_poll_for_tab(&tab_id, scope, &target, &poll)
                 .await;
             report
-                .send(ChatOutcome::PollCreated { tab_id, result })
+                .send(ChatOutcome::PollCreated {
+                    tab_id,
+                    submission,
+                    result,
+                })
                 .await;
         });
     }

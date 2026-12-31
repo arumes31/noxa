@@ -877,6 +877,7 @@ impl ClientUiBridge {
             self.project_local_ratchet_message(Some(&ev.tab_id), *ev.record, ev.is_new);
         }
         self.sync_admin_panel_active_tab();
+        self.drain_audio_ends();
         self.end_left_recording();
         count
     }

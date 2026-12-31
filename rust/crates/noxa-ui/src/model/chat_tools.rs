@@ -152,6 +152,8 @@ impl PollDuration {
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PollForm {
+    /// The last try to create this poll; its answer names it.
+    pub submission: u64,
     pub question: String,
     /// One option per line.
     pub options: String,

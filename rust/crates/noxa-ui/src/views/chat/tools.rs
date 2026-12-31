@@ -825,7 +825,7 @@ fn render_attachment_view(
     });
     let escape = ctx.input(|i| i.key_pressed(Key::Escape));
     if closed || escape {
-        srv.attachment_view = None;
+        // The bridge clears the view, because it has to cancel the download first.
         tool(actions, ChatToolAction::CloseAttachment);
     }
 }

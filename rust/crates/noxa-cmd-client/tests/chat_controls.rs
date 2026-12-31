@@ -456,6 +456,39 @@ async fn a_file_opens_and_dangerous_types_ask_first() {
 }
 
 #[tokio::test]
+async fn closing_a_preview_leaves_the_download_to_cancel() {
+    let mut app = App::new(FakeDialogs::default());
+    let view = AttachmentView {
+        id: "file".to_owned(),
+        content: AttachmentContent::Loading(None),
+        ..Default::default()
+    };
+    app.srv().attachment_view = Some(view.clone());
+    app.settle();
+    let raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SIZE.0, SIZE.1))),
+        events: vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let mut actions = Vec::new();
+    let _ = app
+        .ctx
+        .run_ui(raw, |ui| actions = app.bridge.render_ui(ui, 0.02));
+    // The bridge finds the running download in the view, so it must still be there.
+    let close = UiAction::ChatTool(ChatToolAction::CloseAttachment);
+    assert!(actions.contains(&close), "{actions:?}");
+    assert_eq!(app.srv().attachment_view, Some(view));
+    app.bridge.dispatch_ui_action(close);
+    assert_eq!(app.srv().attachment_view, None);
+}
+
+#[tokio::test]
 async fn composer_buttons_open_their_tools() {
     let mut app = App::new(FakeDialogs::default());
     app.settle();
