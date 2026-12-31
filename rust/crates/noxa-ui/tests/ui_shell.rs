@@ -5666,3 +5666,135 @@ fn a_new_webhook_shows_its_address_and_token_to_copy() {
     assert!(state.admin_panel.new_webhook.is_none());
     assert!(click(&mut state, "Create Webhook").contains(&next));
 }
+
+/// Numbers of the sample messages that can be seen, from top to bottom.
+fn visible_messages(out: &egui::FullOutput) -> Vec<usize> {
+    fn collect(shape: &egui::Shape, clip: Rect, found: &mut Vec<(f32, usize)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, found)),
+            egui::Shape::Text(text) => {
+                let number = text
+                    .galley
+                    .job
+                    .text
+                    .strip_prefix("Message #")
+                    .and_then(|rest| rest.split_once(": testing"))
+                    .and_then(|(n, _)| n.parse().ok());
+                if let Some(n) = number
+                    && clip.y_range().contains(text.pos.y + 6.0)
+                {
+                    found.push((text.pos.y, n));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for clipped in &out.shapes {
+        collect(&clipped.shape, clipped.clip_rect, &mut found);
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().map(|(_, n)| n).collect()
+}
+
+#[test]
+fn chat_opens_at_the_newest_message_and_scrolls() {
+    let ctx = egui::Context::default();
+    let mut shell = NoxaUiShell::default();
+    let size = (1280.0, 800.0);
+    let mut state = sample_workspace_state(200);
+    let mut all = std::mem::take(&mut state.active_server_mut().unwrap().messages);
+    for msg in all.iter_mut().skip(1).step_by(3) {
+        msg.text.push_str(&"\nmore text".repeat(6));
+    }
+    let mut last = Vec::new();
+    let mut frames = |state: &mut UiState, n: usize, wheel: f32, what: &str| {
+        for _ in 0..n {
+            let mut raw = raw_input_sized(size.0, size.1);
+            raw.events
+                .push(Event::PointerMoved(Pos2::new(700.0, 400.0)));
+            if wheel != 0.0 {
+                raw.events.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, wheel),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let (out, _) = run_shell_frame(&ctx, &mut shell, state, raw, 0.016);
+            last = visible_messages(&out);
+        }
+        println!(
+            "{what}: {:?}..{:?} ({})",
+            last.first(),
+            last.last(),
+            last.len()
+        );
+        last.clone()
+    };
+    let newest = |seen: &[usize]| seen.last().copied();
+    frames(&mut state, 5, 0.0, "empty");
+    state.active_server_mut().unwrap().messages = all[..50].to_vec();
+    let open = frames(&mut state, 5, 0.0, "history arrived");
+    assert_eq!(
+        newest(&open),
+        Some(49),
+        "a chat opens at its newest message"
+    );
+
+    let mut before = open;
+    for _ in 0..12 {
+        frames(&mut state, 1, 3.0, "three notches up");
+        let now = frames(&mut state, 20, 0.0, "  settled");
+        assert!(
+            now[0] <= before[0] && before[0] - now[0] <= 3,
+            "{before:?} -> {now:?}"
+        );
+        before = now;
+    }
+    assert!(
+        before[0] < 40,
+        "the wheel must reach older messages: {before:?}"
+    );
+    let still = frames(&mut state, 30, 0.0, "resting");
+    assert_eq!(still, before, "the log must not move by itself");
+    state.active_server_mut().unwrap().messages = all[..51].to_vec();
+    let still = frames(&mut state, 20, 0.0, "a message arrives");
+    assert_eq!(still, before, "a new message must not pull the reader away");
+
+    // Another conversation starts at its end, the first one keeps its place.
+    let srv = state.active_server_mut().unwrap();
+    srv.active_channel_id = 2;
+    srv.messages = all[100..180].to_vec();
+    let other = frames(&mut state, 20, 0.0, "another channel");
+    assert_eq!(newest(&other), Some(179));
+    let srv = state.active_server_mut().unwrap();
+    srv.active_channel_id = 1;
+    srv.messages = all[..51].to_vec();
+    let back = frames(&mut state, 20, 0.0, "back again");
+    assert_eq!(back, before);
+
+    // The chat of the whole server is its own conversation; a selected direct
+    // message does not change the channel that is on screen.
+    let srv = state.active_server_mut().unwrap();
+    srv.composer_scope = ComposerScope::Server;
+    srv.messages = all[100..180].to_vec();
+    let server = frames(&mut state, 20, 0.0, "server chat");
+    assert_eq!(newest(&server), Some(179));
+    let srv = state.active_server_mut().unwrap();
+    srv.composer_scope = ComposerScope::Channel;
+    srv.active_dm_id = Some("dm-other".to_owned());
+    srv.messages = all[..51].to_vec();
+    let back = frames(&mut state, 20, 0.0, "back to the channel");
+    assert_eq!(back, before);
+
+    frames(&mut state, 100, 5.0, "to the top");
+    assert_eq!(frames(&mut state, 20, 0.0, "  settled").first(), Some(&0));
+    frames(&mut state, 150, -5.0, "to the end");
+    let end = frames(&mut state, 20, 0.0, "  settled");
+    assert_eq!(newest(&end), Some(50));
+    state.active_server_mut().unwrap().messages = all[..52].to_vec();
+    let end = frames(&mut state, 20, 0.0, "a message arrives at the end");
+    assert_eq!(newest(&end), Some(51), "the end follows new messages");
+}
