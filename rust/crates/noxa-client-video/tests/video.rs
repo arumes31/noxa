@@ -422,11 +422,12 @@ fn damaged_vp8_never_stops_a_viewer() {
     damage::attack(Arc::new(Vp8Backend), VideoCodec::Vp8, 100);
 }
 
-/// Notes how encoders are opened, and decodes the words "panic", "large" and "stuck".
+/// Notes how encoders are opened, and decodes a few words, each with its own fault.
 #[derive(Default)]
 struct Probe {
     opened: Mutex<Vec<EncoderConfig>>,
     stuck: bool,
+    before: Option<i64>,
 }
 
 impl CodecBackend for Probe {
@@ -449,7 +450,7 @@ impl VideoDecoder for Probe {
         Default::default()
     }
 
-    fn decode(&mut self, data: &[u8], pts: i64) -> Result<Option<DecodedPicture>, CodecError> {
+    fn decode(&mut self, data: &[u8], mut pts: i64) -> Result<Option<DecodedPicture>, CodecError> {
         let (w, h) = match data {
             b"panic" => panic!("a decoder bug"),
             b"large" => (4096, 2306),
@@ -459,6 +460,18 @@ impl VideoDecoder for Probe {
                 return Ok(None);
             }
             _ if self.stuck => return Ok(None),
+            b"slow" => {
+                std::thread::sleep(Duration::from_millis(20));
+                (2, 2)
+            }
+            // Gives the picture before this one.
+            b"late" => match self.before.replace(pts) {
+                Some(before) => {
+                    pts = before;
+                    (2, 2)
+                }
+                None => return Ok(None),
+            },
             _ => (2, 2),
         };
         let data = vec![128; w * h * 3 / 2];
@@ -514,19 +527,83 @@ fn a_decoder_failure_stays_in_its_stream() {
     // next keyframe, or by an error when none comes.
     push(b"fine", 10);
     send(b"stuck", 11, false);
-    send(b"fine", 12, false);
-    std::thread::sleep(Duration::from_millis(50));
-    push(b"fine", 13);
+    for i in 0..4 {
+        send(b"fine", 12 + i, false);
+    }
+    std::thread::sleep(Duration::from_millis(1200));
+    push(b"fine", 20);
     wait("picture of a new decoder", || {
-        viewer.latest().is_some_and(|p| p.rtp_timestamp == 13)
+        viewer.latest().is_some_and(|p| p.rtp_timestamp == 20)
     });
     assert_eq!(viewer.stats().errors, 2);
-    send(b"stuck", 14, false);
-    for i in 0..29 {
-        send(b"fine", 15 + i, false);
-        std::thread::sleep(Duration::from_millis(2));
+    send(b"stuck", 21, false);
+    let mut next = 22;
+    wait("silence is an error", || {
+        send(b"fine", next, false);
+        next += 1;
+        std::thread::sleep(Duration::from_millis(20));
+        viewer.stats().errors == 3
+    });
+    // One that is a frame late is left alone, also when all are keyframes.
+    let mut next = 1000;
+    wait("pictures of a late decoder", || {
+        push(b"late", next);
+        next += 1;
+        std::thread::sleep(Duration::from_millis(20));
+        viewer.latest().is_some_and(|p| p.rtp_timestamp > 1010)
+    });
+}
+
+#[test]
+fn a_slow_decoder_still_shows_pictures() {
+    let viewer =
+        VideoReceiver::start(Arc::new(Probe::default()), Box::new(|| {}), Box::new(|| {})).unwrap();
+    for i in 0..25 {
+        viewer.push(EncodedFrame {
+            codec: VideoCodec::Vp8,
+            rtp_timestamp: i,
+            data: b"slow".to_vec(),
+            keyframe: i == 0,
+            captured: Instant::now(),
+            width: 2,
+            height: 2,
+        });
     }
-    wait("silence is an error", || viewer.stats().errors == 3);
+    wait("last picture", || {
+        viewer.latest().is_some_and(|p| p.rtp_timestamp == 24)
+    });
+    // 500 ms of decoding with a newer frame waiting all the time.
+    assert!(viewer.latest().unwrap().seq >= 4, "{:?}", viewer.stats());
+}
+
+#[test]
+fn a_camera_with_a_border_stays_within_the_limits() {
+    let limits = MediaLimits {
+        video_max_width: 128,
+        video_max_height: 72,
+        ..MediaLimits::default()
+    };
+    let mut settings = CameraSettings::from_settings(&Settings::default(), limits);
+    settings.effect = CameraEffect::None;
+    let probe = Arc::new(Probe::default());
+    let cameras = TestCamera {
+        size: (640, 480),
+        start: Instant::now(),
+        unplugged: Arc::default(),
+    };
+    let codec = Some(VideoCodec::H264);
+    let sink = Box::new(|_| {});
+    let _session = start_camera(
+        Arc::new(cameras),
+        probe.clone(),
+        settings,
+        codec,
+        500_000,
+        sink,
+    )
+    .unwrap();
+    let config = probe.opened.lock().unwrap()[0];
+    assert_eq!((config.width, config.height), (128, 72));
 }
 
 #[test]

@@ -11,7 +11,9 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{Interface, factory};
@@ -40,6 +42,8 @@ const SETTLE: Duration = Duration::from_millis(150);
 /// One capture session. Its frame pool is polled, so no thread waits for frames.
 pub(super) struct Capturer {
     window: u64,
+    /// The captured monitor when there is no window.
+    pub monitor: HMONITOR,
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -55,15 +59,15 @@ impl Capturer {
     pub fn open(gpu: &Gpu, source: &Source) -> Result<Self, CaptureError> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(failed("screen capture"))?;
+        let monitor = source_monitor(source);
         let item: GraphicsCaptureItem = if source.window != 0 {
-            if !window_state(source.window).0 {
+            if !source_state(source.window, monitor).0 {
                 return Err(CaptureError::SourceClosed);
             }
             // SAFETY: Windows checks the handle.
             unsafe { interop.CreateForWindow(hwnd(source.window)) }
                 .map_err(failed("capture window"))?
         } else {
-            let monitor = source_monitor(source);
             if monitor.is_invalid() {
                 return Err(CaptureError::Backend("monitor not found".to_owned()));
             }
@@ -71,9 +75,11 @@ impl Capturer {
             unsafe { interop.CreateForMonitor(monitor) }.map_err(failed("capture monitor"))?
         };
         let size = item.Size().map_err(failed("start screen capture"))?;
-        let (pool, session) = begin(gpu, &item, size).map_err(|e| or_closed(source.window, e))?;
+        let (pool, session) =
+            begin(gpu, &item, size).map_err(|e| or_closed(source.window, monitor, e))?;
         Ok(Self {
             window: source.window,
+            monitor,
             item,
             pool,
             session,
@@ -97,13 +103,11 @@ impl Capturer {
         gpu: &Gpu,
         picture: &mut Option<Picture>,
     ) -> Result<bool, CaptureError> {
-        if self.window != 0 {
-            let (alive, minimized) = window_state(self.window);
-            if !alive {
-                return Err(CaptureError::SourceClosed);
-            }
-            self.minimized = minimized;
+        let (alive, minimized) = source_state(self.window, self.monitor);
+        if !alive {
+            return Err(CaptureError::SourceClosed);
         }
+        self.minimized = minimized;
         let mut last = None;
         loop {
             match self.pool.TryGetNextFrame() {
@@ -114,7 +118,13 @@ impl Capturer {
                 }
                 // "No frame" is an error with a success code.
                 Err(e) if e.code().is_ok() => break,
-                Err(e) => return Err(or_closed(self.window, failed("next screen picture")(e))),
+                Err(e) => {
+                    return Err(or_closed(
+                        self.window,
+                        self.monitor,
+                        failed("next screen picture")(e),
+                    ));
+                }
             }
         }
         let Some(frame) = last else {
@@ -172,15 +182,33 @@ impl Capturer {
         close(&self.session);
         close(&self.pool);
         (self.pool, self.session) =
-            begin(gpu, &self.item, content).map_err(|e| or_closed(self.window, e))?;
+            begin(gpu, &self.item, content).map_err(|e| or_closed(self.window, self.monitor, e))?;
         self.size = content;
         Ok(())
     }
 }
 
-/// A window can close between the check and its use: that is no failure.
-fn or_closed(window: u64, error: CaptureError) -> CaptureError {
-    if window != 0 && !window_state(window).0 {
+/// Whether the source still exists, and whether it is minimized.
+///
+/// The capture itself does not tell when a monitor is unplugged. Its `Closed`
+/// event stays silent on threads without a dispatcher queue, like ours.
+#[allow(unsafe_code)]
+fn source_state(window: u64, monitor: HMONITOR) -> (bool, bool) {
+    if window != 0 {
+        return window_state(window);
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Windows checks the handle and fills `info`, whose size is set.
+    let alive = unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool();
+    (alive, false)
+}
+
+/// A source can close between the check and its use: that is no failure.
+fn or_closed(window: u64, monitor: HMONITOR, error: CaptureError) -> CaptureError {
+    if !source_state(window, monitor).0 {
         return CaptureError::SourceClosed;
     }
     error

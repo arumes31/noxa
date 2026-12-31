@@ -23,8 +23,13 @@ const MAX_QUEUE: usize = 30;
 const MAX_QUEUE_BYTES: usize = 16 << 20;
 /// Largest single frame, far above a 4K keyframe at any allowed bitrate.
 const MAX_FRAME_BYTES: usize = 8 << 20;
-/// A decoder that shows nothing for this many frames has lost its way.
-const MAX_SILENT: usize = 30;
+/// After damaged frames Windows' decoder can hold healthy pictures back without
+/// an error. One that owes this many pictures for longer than `LOST` is replaced;
+/// a decoder that is only a frame or two late is not.
+const MAX_BEHIND: usize = 4;
+const LOST: Duration = Duration::from_secs(1);
+/// While newer frames wait, pictures are skipped, but never for longer than this.
+const MAX_SKIP: Duration = Duration::from_millis(100);
 /// Keyframes are asked for at most this often.
 const KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -229,14 +234,17 @@ impl Drop for VideoReceiver {
 struct OpenDecoder {
     codec: VideoCodec,
     decoder: Box<dyn VideoDecoder>,
-    /// Frames since the last picture.
-    silent: usize,
+    /// Frames without a picture so far, since the picture that came last.
+    owed: VecDeque<u32>,
+    /// Since when it owes too many.
+    behind: Option<Instant>,
 }
 
 fn decode_loop(shared: &Shared, codecs: &dyn CodecBackend, on_picture: &Callback) {
     let mut decoder: Option<OpenDecoder> = None;
     let mut seq = 0;
     let mut timestamp = 0;
+    let mut shown_at: Option<Instant> = None;
     loop {
         let mut state = shared.lock();
         while !state.stop && !state.refresh && state.queue.is_empty() {
@@ -302,7 +310,9 @@ fn decode_loop(shared: &Shared, codecs: &dyn CodecBackend, on_picture: &Callback
             continue;
         }
         let state = shared.lock();
-        let (hidden, more, (w, h)) = (state.hidden, !state.queue.is_empty(), state.max_size);
+        // A decoder slower than the stream always has a newer frame waiting.
+        let more = !state.queue.is_empty() && shown_at.is_some_and(|t| t.elapsed() < MAX_SKIP);
+        let (hidden, (w, h)) = (state.hidden, state.max_size);
         let picture = state.picture.clone();
         drop(state);
         let Some(picture) = picture else { continue };
@@ -324,6 +334,7 @@ fn decode_loop(shared: &Shared, codecs: &dyn CodecBackend, on_picture: &Callback
             rtp_timestamp: timestamp,
             rgba,
         }));
+        shown_at = Some(Instant::now());
         on_picture();
     }
 }
@@ -333,20 +344,14 @@ fn decode(
     codecs: &dyn CodecBackend,
     frame: &EncodedFrame,
 ) -> Result<Option<(Nv12Frame, u32)>, CodecError> {
-    let used = open.as_ref().is_some_and(|d| d.codec == frame.codec);
-    let mut result = decode_once(open, codecs, frame);
-    // After damaged frames Windows' decoder can hold healthy pictures back
-    // without an error. A keyframe needs nothing from before: start afresh.
-    if used
-        && frame.keyframe
-        && let Ok(out) = &result
-        && out
-            .as_ref()
-            .is_none_or(|(_, at)| *at != frame.rtp_timestamp)
-    {
+    let lost = |d: &OpenDecoder| d.behind.is_some_and(|since| since.elapsed() > LOST);
+    if open.as_ref().is_some_and(lost) {
         *open = None;
-        result = decode_once(open, codecs, frame);
+        if !frame.keyframe {
+            return Err(CodecError::Failed("the decoder fell behind".to_owned()));
+        }
     }
+    let result = decode_once(open, codecs, frame);
     if result.is_err() {
         *open = None; // a failed decoder may keep a broken state
     }
@@ -363,20 +368,28 @@ fn decode_once(
         _ => open.insert(OpenDecoder {
             codec: frame.codec,
             decoder: codecs.decoder(frame.codec)?,
-            silent: 0,
+            owed: VecDeque::new(),
+            behind: None,
         }),
     };
     let out = open
         .decoder
         .decode(&frame.data, i64::from(frame.rtp_timestamp))?;
+    open.owed.push_back(frame.rtp_timestamp);
+    if let Some(i) = out
+        .as_ref()
+        .and_then(|d| open.owed.iter().position(|at| *at == d.pts as u32))
+    {
+        open.owed.drain(..=i);
+    }
+    if open.owed.len() < MAX_BEHIND {
+        open.behind = None;
+    } else {
+        open.behind.get_or_insert_with(Instant::now);
+    }
     let Some(DecodedPicture { picture, pts }) = out else {
-        open.silent += 1;
-        if open.silent >= MAX_SILENT {
-            return Err(CodecError::Failed("no picture for many frames".to_owned()));
-        }
         return Ok(None);
     };
-    open.silent = 0;
     if u64::from(picture.width) * u64::from(picture.height) > MAX_PICTURE_PIXELS {
         return Err(CodecError::Failed("video picture is too large".to_owned()));
     }

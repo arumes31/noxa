@@ -587,6 +587,21 @@ fn a_window_share_follows_the_window() {
 }
 
 #[test]
+fn an_unplugged_monitor_ends_the_capture() {
+    let Some(_screen) = can_capture() else {
+        return;
+    };
+    let gpu = gpu::Gpu::new(Default::default()).unwrap();
+    let mut capturer = screen::Capturer::open(&gpu, &Source::default()).unwrap();
+    let mut picture = None;
+    wait("picture", || capturer.latest(&gpu, &mut picture).unwrap());
+    // Windows forgets the handle of a monitor that is gone.
+    capturer.monitor = windows::Win32::Graphics::Gdi::HMONITOR(0x7ff1 as *mut _);
+    let result = capturer.latest(&gpu, &mut picture);
+    assert_eq!(result, Err(CaptureError::SourceClosed));
+}
+
+#[test]
 fn the_last_of_many_quick_changes_is_shared() {
     let Some(_screen) = can_capture() else {
         return;
