@@ -17,11 +17,12 @@ use noxa_client::KeyProtector;
 use noxa_client::app::chat_tools::ChatOutboxEntry;
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
-    DmDeviceCache, DmTrustStore, DmTrustedDevice, ERR_DM_DEVICES_UNVERIFIED, ERR_PEER_NO_E2E_KEY,
-    LegacyDmReplay, OwnDeviceRevocations, OwnRevocationsStore, PubKeyCache,
-    RevocationNoticeTracker, SignedRevocationsStore, apply_device_revocations, build_dm_copies,
-    open_device_copy_with, open_dm, seal_dm, sync_own_revocations_on_start, verify_dm_devices,
-    without_own_revoked_devices, without_pinned_revocations, without_revoked_approvers,
+    DmDeviceCache, DmTrustStore, DmTrustedDevice, ERR_DM_DEVICES_UNVERIFIED,
+    ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, OwnDeviceRevocations,
+    OwnRevocationsStore, PubKeyCache, RevocationNoticeTracker, SignedRevocationsStore,
+    apply_device_revocations, build_dm_copies, open_device_copy_with, open_dm, seal_dm,
+    sync_own_revocations_on_start, verify_dm_devices, without_own_revoked_devices,
+    without_pinned_revocations, without_revoked_approvers,
 };
 use noxa_client::identity_local_data::DeletionFence;
 use noxa_client::ratchet::{
@@ -31,12 +32,13 @@ use noxa_client::ratchet::{
     RatchetSessionManager, new_client_msg_id, ratchet_body_disappearing, ratchet_failure,
     ratchet_semantic_key, rfail,
 };
-use noxa_client::runtime::{BoxFuture, ConnManager, SessionSnapshot};
+use noxa_client::runtime::{BoxFuture, ConnError, ConnManager, SessionSnapshot};
 use noxa_netproto::{
-    ChatBroadcast, ChatSend, DM_ACTION_DELETE, KeyRequest, KeyResponse, MSG_KEY_REQUEST,
+    ChatBroadcast, ChatSend, DM_ACTION_DELETE, Frame, KeyRequest, KeyResponse, MSG_KEY_REQUEST,
     MSG_KEY_RESPONSE, MSG_OLM_ADMISSION_REQUEST, MSG_OLM_ADMISSION_RESULT,
-    MSG_OLM_DIRECTORY_REQUEST, MSG_OLM_DIRECTORY_RESULT, OlmAdmissionRequest, OlmDirectoryRequest,
-    OlmDirectoryResult, decode,
+    MSG_OLM_DIRECTORY_REQUEST, MSG_OLM_DIRECTORY_RESULT, MessageType, OlmAdmissionRequest,
+    OlmAdmissionResult, OlmDirectoryRequest, OlmDirectoryResult, REQUEST_RATE_LIMIT_MESSAGE,
+    WireEncode, decode,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -1350,6 +1352,31 @@ struct ConnRatchetHost {
     runtime: tokio::runtime::Handle,
 }
 
+impl ConnRatchetHost {
+    /// Sends one Olm request on exactly the login `conn_id` belongs to.
+    fn olm_request(
+        &self,
+        conn_id: u64,
+        send: MessageType,
+        reply: MessageType,
+        req: &impl WireEncode,
+    ) -> Result<Frame, RatchetError> {
+        // The connection ID is its epoch: an old session never asks a new server.
+        self.runtime
+            .block_on(
+                self.cm
+                    .request_on(conn_id, send, reply, req, OLM_REQUEST_TIMEOUT),
+            )
+            .map_err(|err| match err {
+                ConnError::Server(e) if e.message == REQUEST_RATE_LIMIT_MESSAGE => {
+                    RatchetError::wrapped("rate-limit", e.message)
+                }
+                ConnError::Server(e) => RatchetError::wrapped("unavailable", e.message),
+                other => RatchetError::uncoded(other.to_string()),
+            })
+    }
+}
+
 impl RatchetSessionHost for ConnRatchetHost {
     fn key_protector(&self) -> Arc<dyn KeyProtector> {
         Arc::clone(&self.hooks.key_protector)
@@ -1358,47 +1385,50 @@ impl RatchetSessionHost for ConnRatchetHost {
     fn admission_request(
         &self,
         conn_id: u64,
-        req: OlmAdmissionRequest,
+        mut req: OlmAdmissionRequest,
     ) -> Result<Vec<u8>, RatchetError> {
-        let cm = Arc::clone(&self.cm);
-        // The connection ID is its epoch: an old session never asks a new server.
-        let frame = self
-            .runtime
-            .block_on(async move {
-                cm.request_on(
-                    conn_id,
-                    MSG_OLM_ADMISSION_REQUEST,
-                    MSG_OLM_ADMISSION_RESULT,
-                    &req,
-                    OLM_REQUEST_TIMEOUT,
-                )
-                .await
-            })
-            .map_err(|e| RatchetError::wrapped("transport", e.to_string()))?;
-        Ok(frame.payload)
+        if req.request_id.is_empty() {
+            req.request_id = new_client_msg_id();
+        }
+        let frame = self.olm_request(
+            conn_id,
+            MSG_OLM_ADMISSION_REQUEST,
+            MSG_OLM_ADMISSION_RESULT,
+            &req,
+        )?;
+        let out = decode::<OlmAdmissionResult>(Some(&frame))
+            .ok()
+            .filter(|out| out.request_id == req.request_id)
+            .ok_or_else(|| RatchetError::uncoded("uncorrelated Olm admission result"))?;
+        if !out.error.is_empty() {
+            return Err(rfail(&out.error));
+        }
+        Ok(out.data.unwrap_or_default())
     }
 
     fn directory_request(
         &self,
         conn_id: u64,
-        req: OlmDirectoryRequest,
+        mut req: OlmDirectoryRequest,
     ) -> Result<OlmDirectoryResult, RatchetError> {
-        let cm = Arc::clone(&self.cm);
-        let frame = self
-            .runtime
-            .block_on(async move {
-                cm.request_on(
-                    conn_id,
-                    MSG_OLM_DIRECTORY_REQUEST,
-                    MSG_OLM_DIRECTORY_RESULT,
-                    &req,
-                    OLM_REQUEST_TIMEOUT,
-                )
-                .await
-            })
-            .map_err(|e| RatchetError::wrapped("transport", e.to_string()))?;
-        decode::<OlmDirectoryResult>(Some(&frame))
-            .map_err(|e| RatchetError::wrapped("invalid", e.to_string()))
+        // Claims keep their reserved request ID: it is the admitted claim ID.
+        if req.request_id.is_empty() {
+            req.request_id = new_client_msg_id();
+        }
+        let frame = self.olm_request(
+            conn_id,
+            MSG_OLM_DIRECTORY_REQUEST,
+            MSG_OLM_DIRECTORY_RESULT,
+            &req,
+        )?;
+        let out = decode::<OlmDirectoryResult>(Some(&frame))
+            .ok()
+            .filter(|out| out.request_id == req.request_id)
+            .ok_or_else(|| RatchetError::uncoded("uncorrelated Olm directory result"))?;
+        if !out.error.is_empty() {
+            return Err(rfail(&out.error));
+        }
+        Ok(out)
     }
 
     fn device_key(
@@ -1408,22 +1438,31 @@ impl RatchetSessionHost for ConnRatchetHost {
         device: &str,
         fresh: bool,
     ) -> Result<[u8; 32], RatchetError> {
-        let cm = Arc::clone(&self.cm);
-        let hooks = Arc::clone(&self.hooks);
-        let principal_s = principal.to_owned();
-        let devices = self
-            .runtime
-            .block_on(async move {
-                hooks
-                    .fetch_verified_dm_devices(&cm, conn_id, &principal_s, fresh)
-                    .await
-            })
-            .map_err(|e| RatchetError::wrapped("device_unverified", e))?;
-        devices
-            .into_iter()
-            .find(|d| d.device_id == device)
-            .map(|d| d.signing)
-            .ok_or_else(|| rfail("device_unavailable"))
+        // A device missing from the cached list may be newly linked: ask once more.
+        let order: &[bool] = if fresh { &[true] } else { &[false, true] };
+        for force in order {
+            let devices = self
+                .runtime
+                .block_on(
+                    self.hooks
+                        .fetch_verified_dm_devices(&self.cm, conn_id, principal, *force),
+                )
+                .map_err(|e| {
+                    if e == ERR_DM_IDENTITY_CHANGED {
+                        RatchetError::wrapped("identity_changed", e)
+                    } else if e == ERR_DM_DEVICES_UNVERIFIED
+                        || e == noxa_e2ee::KeyRecordError.to_string()
+                    {
+                        RatchetError::wrapped("untrusted_device", e)
+                    } else {
+                        RatchetError::uncoded(e)
+                    }
+                })?;
+            if let Some(found) = devices.into_iter().find(|d| d.device_id == device) {
+                return Ok(found.signing);
+            }
+        }
+        Err(rfail("untrusted_device"))
     }
 
     fn on_sync_own_revocations(&self, consumer: &RatchetConsumer) {
@@ -1545,7 +1584,9 @@ pub(crate) fn is_loopback_addr(addr: &str) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use noxa_client::runtime::{ConnConfig, DialedStream, TransportKind, read_frame_async};
+    use noxa_client::runtime::{
+        ConnConfig, DialedStream, TransportKind, read_frame_async, write_frame_async,
+    };
 
     use super::*;
 
@@ -1602,6 +1643,130 @@ mod tests {
             MSG_OLM_ADMISSION_REQUEST.0
         );
         cm.close_now();
+    }
+
+    /// The answers of a server to one admission and one directory request.
+    async fn answers(
+        admission: impl FnOnce(String) -> Frame + Send + 'static,
+        directory: impl FnOnce(String) -> Frame + Send + 'static,
+    ) -> (Result<Vec<u8>, String>, Result<OlmDirectoryResult, String>) {
+        let cm = ConnManager::new(ConnConfig {
+            heartbeat_interval: Duration::ZERO,
+            ..ConnConfig::default()
+        });
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        let epoch = cm.attach_stream(DialedStream {
+            stream: Box::new(near),
+            transport: TransportKind::TcpTls,
+            remote_addr: None,
+        });
+        tokio::spawn(async move {
+            let frame = read_frame_async(&mut far).await.unwrap();
+            let asked = noxa_netproto::decode_olm_admission_request(Some(&frame)).unwrap();
+            let answer = admission(asked.request_id);
+            write_frame_async(&mut far, &answer).await.unwrap();
+            let frame = read_frame_async(&mut far).await.unwrap();
+            let asked = noxa_netproto::decode_olm_directory_request(Some(&frame)).unwrap();
+            let answer = directory(asked.request_id);
+            write_frame_async(&mut far, &answer).await.unwrap();
+            // Open until the client is done.
+            let _ = read_frame_async(&mut far).await;
+        });
+        let host = ConnRatchetHost {
+            cm: Arc::clone(&cm),
+            hooks: HostE2eeHooks::new(std::env::temp_dir(), Arc::new(DeletionFence::new())),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let results = tokio::task::spawn_blocking(move || {
+            // As the consumer sends them: without a request ID.
+            let admitted = host.admission_request(
+                epoch,
+                OlmAdmissionRequest {
+                    action: "deliveries".to_owned(),
+                    account_epoch: 1,
+                    ..OlmAdmissionRequest::default()
+                },
+            );
+            let listed = host.directory_request(
+                epoch,
+                OlmDirectoryRequest {
+                    action: "own_state".to_owned(),
+                    ..OlmDirectoryRequest::default()
+                },
+            );
+            (
+                admitted.map_err(|e| e.code().to_owned()),
+                listed.map_err(|e| e.code().to_owned()),
+            )
+        })
+        .await
+        .unwrap();
+        cm.close_now();
+        results
+    }
+
+    fn admission(request_id: String, error: &str) -> Frame {
+        let answer = OlmAdmissionResult {
+            request_id,
+            action: "deliveries".to_owned(),
+            error: error.to_owned(),
+            data: Some(br#"{"items":[]}"#.to_vec()),
+        };
+        noxa_netproto::encode(MSG_OLM_ADMISSION_RESULT, &answer).unwrap()
+    }
+
+    fn directory(request_id: String, error: &str) -> Frame {
+        let answer = OlmDirectoryResult {
+            request_id,
+            action: "own_state".to_owned(),
+            error: error.to_owned(),
+            key_id: "key".to_owned(),
+            ..OlmDirectoryResult::default()
+        };
+        noxa_netproto::encode(MSG_OLM_DIRECTORY_RESULT, &answer).unwrap()
+    }
+
+    fn refusal(origin: MessageType, message: &str) -> Frame {
+        let answer = noxa_netproto::Error {
+            message: message.to_owned(),
+            origin_type: origin.0,
+            ..noxa_netproto::Error::default()
+        };
+        noxa_netproto::encode(noxa_netproto::MSG_ERROR, &answer).unwrap()
+    }
+
+    #[tokio::test]
+    async fn olm_answers_are_unpacked_and_belong_to_their_request() {
+        let (admitted, listed) = answers(|id| admission(id, ""), |id| directory(id, "")).await;
+        assert_eq!(admitted.unwrap(), br#"{"items":[]}"#);
+        assert_eq!(listed.unwrap().key_id, "key");
+
+        // The answer to another request is not taken, whatever it says.
+        let other = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let (admitted, listed) = answers(
+            move |_| admission(other(), ""),
+            move |_| directory(other(), ""),
+        )
+        .await;
+        assert_eq!((admitted, listed), (Err(String::new()), Err(String::new())));
+
+        // The error inside an answer wins over its data.
+        let (admitted, listed) = answers(
+            |id| admission(id, "revoked"),
+            |id| directory(id, "exhausted"),
+        )
+        .await;
+        assert_eq!(admitted, Err("revoked".to_owned()));
+        assert_eq!(listed, Err("exhausted".to_owned()));
+
+        // Only the rate limit is worth another try.
+        let (admitted, listed) = answers(
+            |_| refusal(MSG_OLM_ADMISSION_REQUEST, REQUEST_RATE_LIMIT_MESSAGE),
+            |_| refusal(MSG_OLM_DIRECTORY_REQUEST, "no"),
+        )
+        .await;
+        assert_eq!(admitted, Err("rate-limit".to_owned()));
+        assert_eq!(listed, Err("unavailable".to_owned()));
     }
 
     #[test]
