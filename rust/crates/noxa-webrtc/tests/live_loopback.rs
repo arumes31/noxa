@@ -6,20 +6,20 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use noxa_traffic::Counter;
 use noxa_webrtc::{
-    AUDIO_LEVEL_URI, CancelFlag, ChannelAudio, ConnectionState, Engine, LocalTrack,
+    AUDIO_LEVEL_URI, CancelFlag, ChannelAudio, ConnectionState, Engine, InboundRtcp, LocalTrack,
     MAX_REMOTE_ICE_CANDIDATES, MEDIA_OPUS_PAYLOAD_TYPE, MIME_TYPE_H264, MIME_TYPE_H265,
     MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaCommit, MediaDelivery, MediaEgressStream, MediaPolicy,
     MediaTicket, MediaWriteError, NetworkConfig, PeerConnectionWrapper, PeerError,
     ReceiverRecoveryError, RemoteIcePolicy, RemoteTrack, Router, RtpCodecCapability,
     RtpCodecParameters, RtpHeader, RtpPacket, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO,
-    ScopedTrackWriter, SignalingState, TrackReader, TrackWriter, VideoBounds, VideoTrackReader,
-    Voice, extract_sdp_ufrag, now_time, offer_restarts_ice,
+    ScopedTrackWriter, SignalingState, TIMING_TRANSPORT_URI, TrackReader, TrackWriter, VideoBounds,
+    VideoTrackReader, Voice, extract_sdp_ufrag, now_time, offer_restarts_ice,
 };
 
 struct RecordingTap {
@@ -2210,5 +2210,105 @@ fn a_returned_permission_brings_the_voice_back_without_a_rejoin() {
     for peer in &peers {
         peer.close();
     }
+    voice.close();
+}
+
+/// A server with two clients that are connected in channel 1.
+fn connected_clients() -> (Arc<Voice>, LoopbackClient, LoopbackClient) {
+    let network = NetworkConfig {
+        udp_addr: "127.0.0.1:0".to_owned(),
+        ..NetworkConfig::default()
+    };
+    let engine = Engine::new_with_network(&[], false, network).expect("server engine");
+    let voice = Voice::new(Arc::clone(&engine), Router::new());
+    voice.set_renegotiation_timings(
+        Duration::from_millis(20),
+        Duration::from_millis(50),
+        Duration::from_secs(2),
+    );
+    let clients_map = Arc::new(Mutex::new(HashMap::new()));
+    wire_renegotiation(&voice, Arc::clone(&clients_map));
+    let (alice, bob) = (LoopbackClient::new("alice"), LoopbackClient::new("bob"));
+    for client in [&alice, &bob] {
+        clients_map
+            .lock()
+            .unwrap()
+            .insert(client.id.clone(), Arc::clone(&client.pc));
+        voice.join_channel(&client.id, 1);
+        client.connect_to(&voice);
+        assert!(client.wait_connected(Duration::from_secs(10)));
+        let peer = engine.peer_connection(&client.id).expect("server peer");
+        assert!(wait_until(Duration::from_secs(5), || {
+            peer.connection_state() == ConnectionState::Connected
+        }));
+    }
+    (voice, alice, bob)
+}
+
+#[test]
+fn a_watch_without_a_picture_asks_for_one_again() {
+    let (voice, alice, bob) = connected_clients();
+    let requests = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&requests);
+    alice.pc.set_on_rtcp(Arc::new(move |rtcp| {
+        if matches!(rtcp, InboundRtcp::Pli { .. } | InboundRtcp::Fir { .. }) {
+            seen.fetch_add(1, Ordering::AcqRel);
+        }
+    }));
+    let generation = voice.publish_video("alice", SLOT_CAM, 0, true).unwrap();
+    let send = |range: std::ops::Range<u16>| {
+        for seq in range {
+            let packet = make_vp8_keyframe(seq, u32::from(seq) * 1800, 640, 360, seq);
+            let _ = alice.video_tx.write_rtp_packet(&packet);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    send(1..20);
+    std::thread::sleep(Duration::from_millis(1_100));
+    requests.store(0, Ordering::Release);
+
+    // From here on the picture stands still: no packet asks for a keyframe.
+    let session = voice.video_watch_session("bob");
+    voice
+        .watch_video("bob", "alice", SLOT_CAM, generation, 1, session, true)
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(8), || requests.load(Ordering::Acquire)
+            >= 3),
+        "asked {} times",
+        requests.load(Ordering::Acquire)
+    );
+
+    // With a picture the requests end; the next one was due within 4 s.
+    send(20..60);
+    assert!(wait_until(Duration::from_secs(5), || bob.video_count() > 5));
+    std::thread::sleep(Duration::from_millis(1_100));
+    let asked = requests.load(Ordering::Acquire);
+    std::thread::sleep(Duration::from_millis(4_500));
+    assert_eq!(requests.load(Ordering::Acquire), asked);
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
+fn voice_is_not_counted_in_the_video_estimate() {
+    let (voice, alice, bob) = connected_clients();
+    let id = bob
+        .pc
+        .local_description()
+        .and_then(|sdp| find_ext_id(&sdp, TIMING_TRANSPORT_URI))
+        .expect("transport-wide feedback is negotiated");
+    for seq in 1..50u16 {
+        let packet = make_opus_packet(seq, u32::from(seq) * 960, &[0xf8, 0xff, 0xfe], None);
+        let _ = alice.audio_tx.write_rtp_packet(&packet);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(wait_until(Duration::from_secs(5), || bob.audio_count() > 5));
+    for packet in bob.received_audio.lock().unwrap().iter() {
+        assert!(packet.header.get_extension(id).is_none());
+    }
+    alice.close();
+    bob.close();
     voice.close();
 }

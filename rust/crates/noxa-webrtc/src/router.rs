@@ -1286,9 +1286,11 @@ impl Router {
     /// connection becomes ready (`video_watch_startup.go:flushWatchStartup`).
     pub fn flush_watch_startup_for(&self, subscriber_id: &str) {
         let now = now_time();
+        let peer;
         let startup_state = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             let pc = st.pub_peers.get(subscriber_id);
+            peer = pc.cloned();
             let managed_egress = pc.is_some_and(|p| p.egress().is_some());
             let peer_connected =
                 pc.is_some_and(|p| p.connection_state() == ConnectionState::Connected);
@@ -1347,6 +1349,20 @@ impl Router {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .flush_watch_startup(subscriber_id, &startup_state, now);
+        for key in &result.stuck {
+            info!(
+                subscriber = %key.subscriber,
+                publisher = %key.publisher,
+                slot = %key.slot,
+                "router: video watch has no picture after its last keyframe request"
+            );
+        }
+        if let Ok(retry) = u64::try_from(result.retry_ns)
+            && retry > 0
+            && let Some(pc) = peer
+        {
+            pc.schedule_video_startup(Duration::from_nanos(retry));
+        }
         for req in result.requests {
             self.request_keyframe_with_reason(
                 &req.publisher,
@@ -1976,6 +1992,10 @@ impl Router {
         } else {
             None
         };
+        if is_video {
+            // A watch may be waiting for this output.
+            pc.schedule_video_startup(Duration::ZERO);
+        }
         let pacer = Arc::clone(pc.pacer());
         let weak_track = Arc::downgrade(&local_track);
         let weak_egress = egress.as_ref().map(Arc::downgrade);
@@ -2845,6 +2865,9 @@ impl Router {
                 KeyframeRequestReason::ConsumerStart,
                 true,
             );
+            // That request or its keyframe can be lost, and a still picture
+            // sends nothing that would ask again.
+            self.flush_watch_startup_for(subscriber);
         }
         Ok(started)
     }

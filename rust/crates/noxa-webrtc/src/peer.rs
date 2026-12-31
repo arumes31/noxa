@@ -23,7 +23,7 @@ use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::certificate::RTCCertificate;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::interceptor_registry::{
-    configure_rtcp_reports, configure_twcc,
+    configure_rtcp_reports, configure_twcc_receiver_only,
 };
 use rtc::peer_connection::configuration::media_engine::{
     MIME_TYPE_AV1, MIME_TYPE_H264 as RTC_MIME_H264, MIME_TYPE_OPUS as RTC_MIME_OPUS,
@@ -272,6 +272,8 @@ type ReleasedRepairs = Arc<Mutex<VecDeque<rtc::rtp::Packet>>>;
 /// Packets that waited at a busy permission gate and are now on their way to
 /// the socket, by SSRC and sequence number.
 type LateWrites = Arc<Mutex<HashMap<(u32, u16), LateWrite>>>;
+
+const MAX_LATE_WRITES: usize = 1024;
 
 pub(crate) struct LateWrite {
     stream: std::sync::Weak<MediaEgressStream>,
@@ -934,7 +936,12 @@ impl EgressGuardInterceptor {
         if let Some(stream) = stream
             && self.write.len() > queued
         {
-            self.late.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+            if late.len() >= MAX_LATE_WRITES {
+                // Only packets that never reached the socket stay this long.
+                late.clear();
+            }
+            late.insert(
                 (ssrc, sequence_number),
                 LateWrite {
                     stream: Arc::downgrade(&stream),
@@ -1041,11 +1048,14 @@ impl EgressGuardInterceptor {
                     {
                         self.twcc_sent += 1;
                     }
+                    let cc_hdr = to_cc_header(&rtc_pkt.header);
+                    let _ = self.bwe.on_sent(
+                        now_time(),
+                        &cc_hdr,
+                        rtc_pkt.payload.len() as i64,
+                        twcc_id,
+                    );
                 }
-                let cc_hdr = to_cc_header(&rtc_pkt.header);
-                let _ =
-                    self.bwe
-                        .on_sent(now_time(), &cc_hdr, rtc_pkt.payload.len() as i64, twcc_id);
                 self.write.push_back(msg);
             }
             Packet::Rtcp(ref pkts) => {
@@ -1085,9 +1095,10 @@ impl EgressGuardInterceptor {
 impl Interceptor for EgressGuardInterceptor {
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         if info.mime_type.to_ascii_lowercase().starts_with("audio/") {
+            // Voice is sparse and not paced: it says nothing about the capacity
+            // for video, so it carries no transport-wide sequence either.
             self.audio_ssrcs.insert(info.ssrc);
-        }
-        if let Some(id) = twcc_extension_id(info) {
+        } else if let Some(id) = twcc_extension_id(info) {
             self.twcc_ext_by_ssrc.insert(info.ssrc, id);
             if let Some(rtx) = info.ssrc_rtx {
                 self.twcc_ext_by_ssrc.insert(rtx, id);
@@ -1287,7 +1298,7 @@ pub(crate) fn build_rtc_peer_connection(
             None,
         )
         .map_err(|e| PeerError::Other(format!("mid header extension: {e}")))?;
-    let registry = configure_twcc(registry, &mut media)
+    let registry = configure_twcc_receiver_only(registry, &mut media)
         .map_err(|e| PeerError::Other(format!("twcc interceptor: {e}")))?;
     let registry = configure_rtcp_reports(registry);
 
@@ -1888,6 +1899,8 @@ pub(crate) struct PeerInner {
     video_recovery: Mutex<VideoReceiverRecoveryState>,
     candidates: Mutex<CandidateState>,
     callbacks: Mutex<PeerCallbacks>,
+    /// When the router looks again at watches that have no picture yet.
+    video_startup_at: Mutex<Option<Instant>>,
     rtt_tracker: VideoRepairRttTracker,
     ice_pair_responses: Mutex<HashMap<(String, String), (u64, f64)>>,
     layer_tracks: AtomicI32,
@@ -2054,6 +2067,23 @@ impl PeerInner {
             }
         }
         self.pump_events_and_flush();
+        let due = self
+            .video_startup_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|at| *at <= now)
+            .is_some();
+        if due {
+            let startup = self
+                .callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .video_startup
+                .clone();
+            if let Some(startup) = startup {
+                startup();
+            }
+        }
     }
 
     pub(crate) fn pump_events_and_flush(&self) {
@@ -2545,7 +2575,6 @@ impl PeerConnectionWrapper {
         let pacer = Arc::new(MediaPacer::new(None));
         let bwe = Arc::new(SendSideBwe::new(SendSideBweConfig {
             initial_bitrate: MEDIA_INITIAL_BITRATE,
-            min_bitrate: 100_000,
             max_bitrate: 50_000_000,
             pacer: Some(Arc::new(NoOpPacer::new())),
             ..SendSideBweConfig::default()
@@ -2635,6 +2664,7 @@ impl PeerConnectionWrapper {
                 on_state: state_hook,
                 ..PeerCallbacks::default()
             }),
+            video_startup_at: Mutex::new(None),
             rtt_tracker: VideoRepairRttTracker::new(),
             ice_pair_responses: Mutex::new(HashMap::new()),
             layer_tracks: AtomicI32::new(0),
@@ -2789,6 +2819,18 @@ impl PeerConnectionWrapper {
         for cand in existing {
             cb(cand);
         }
+    }
+
+    /// Runs the video startup handler after `delay`, or earlier if it is
+    /// already due before that.
+    pub(crate) fn schedule_video_startup(&self, delay: Duration) {
+        let at = Instant::now() + delay;
+        let mut next = self
+            .inner
+            .video_startup_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *next = Some(next.map_or(at, |earlier| earlier.min(at)));
     }
 
     pub fn set_video_startup_handler(&self, cb: Arc<dyn Fn() + Send + Sync>) {

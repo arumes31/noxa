@@ -409,6 +409,19 @@ impl Engine {
             dtls_fingerprint = %fingerprint,
             "webrtc engine ready"
         );
+        if network.external_ips.is_empty() {
+            let offered = match parsed_udp_addr.map(|addr| addr.ip()) {
+                Some(IpAddr::V4(ip)) if !ip.is_unspecified() => vec![ip],
+                _ => enumerate_usable_ipv4_addrs(gather_loopback),
+            };
+            if offered.iter().all(|ip| !reachable_from_internet(*ip)) {
+                warn!(
+                    addresses = ?offered,
+                    "webrtc offers private addresses only: clients outside this network get no \
+                     voice without a relay, set webrtc.external_ips to the public address"
+                );
+            }
+        }
         Ok(engine)
     }
 
@@ -824,6 +837,12 @@ fn split_host_port(addr: &str) -> Option<(&str, &str)> {
     Some((&addr[..idx], &addr[idx + 1..]))
 }
 
+/// Reports whether clients on the internet can reach `ip`.
+fn reachable_from_internet(ip: Ipv4Addr) -> bool {
+    let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+    !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || shared)
+}
+
 /// Enumerates usable local IPv4 addresses filtered through
 /// [`usable_ice_interface`], optionally including loopback (`127.0.0.1`), and
 /// falling back cleanly when no non-loopback address exists.
@@ -1113,5 +1132,22 @@ mod tests {
         replacement.close();
         drop(retained_peer);
         drop(engine);
+    }
+
+    #[test]
+    fn tells_private_addresses_from_public_ones() {
+        for ip in [
+            "10.0.0.4",
+            "172.17.0.2",
+            "192.168.1.9",
+            "169.254.3.3",
+            "100.64.0.1",
+            "127.0.0.1",
+        ] {
+            assert!(!reachable_from_internet(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "100.128.0.1", "172.32.0.1"] {
+            assert!(reachable_from_internet(ip.parse().unwrap()), "{ip}");
+        }
     }
 }
