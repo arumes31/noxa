@@ -168,6 +168,9 @@ pub struct ServerTabState {
     pub reconnecting: bool,
     pub connection_overlay: Option<ConnectionOverlayState>,
     pub latency_ms: Option<u32>,
+    /// Bumped on every latency event, so equal readings still count as fresh.
+    #[serde(default)]
+    pub latency_sample_seq: u64,
     pub unread_count: u32,
     pub has_mention: bool,
     pub center_mode: CenterViewMode,

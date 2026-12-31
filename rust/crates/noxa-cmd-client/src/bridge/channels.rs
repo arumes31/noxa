@@ -1,6 +1,6 @@
 //! Server snapshot, channel tree, member presence, and member moderation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use noxa_netproto::MemberVoiceSet;
@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::parse_json_payload;
-use super::{ClientUiBridge, PendingConfirmAction};
+use super::{ChatScope, ClientUiBridge, PendingConfirmAction};
 
 fn presence_from_str(status: &str) -> PresenceStatus {
     match status.to_ascii_lowercase().as_str() {
@@ -36,6 +36,28 @@ pub(super) fn initials_of(name: &str) -> String {
         }
     }
     if out.is_empty() { "?".to_owned() } else { out }
+}
+
+/// Whether an event about `cid`/`uid` concerns this very client. Another device
+/// of the same account shares the unique ID, so the client ID decides if known.
+pub(super) fn is_own_client(self_cid: &str, self_uid: &str, cid: &str, uid: &str) -> bool {
+    if !self_cid.is_empty() && !cid.is_empty() {
+        cid == self_cid
+    } else {
+        !self_uid.is_empty() && uid == self_uid
+    }
+}
+
+/// The roster entry of one client; members without a client ID match by account.
+pub(super) fn member_index(members: &[MemberEntry], uid: &str, cid: Option<&str>) -> Option<usize> {
+    if let Some(cid) = cid
+        && let Some(pos) = members.iter().position(|m| m.client_id == cid)
+    {
+        return Some(pos);
+    }
+    members
+        .iter()
+        .position(|m| m.unique_id == uid && (cid.is_none() || m.client_id.is_empty()))
 }
 
 impl ClientUiBridge {
@@ -90,12 +112,92 @@ impl ClientUiBridge {
         if id > 0
             && let Some(idx) = self.resolve_target_tab_idx(origin_tab_id)
         {
-            let srv = &mut self.ui_state.servers[idx];
-            srv.channels.retain(|c| c.id != id);
-            if srv.active_channel_id == id {
-                srv.active_channel_id = srv.channels.first().map_or(0, |c| c.id);
+            self.remove_channels(idx, id, data);
+        }
+    }
+
+    /// Drops a deleted channel with everything below it: its messages, the open
+    /// view, and the voice channel of whoever was inside.
+    fn remove_channels(&mut self, idx: usize, id: i64, data: &Value) {
+        let mut removed: HashSet<i64> = data
+            .get("channel_ids")
+            .and_then(Value::as_array)
+            .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default();
+        removed.insert(id);
+        let srv = &mut self.ui_state.servers[idx];
+        loop {
+            let before = removed.len();
+            for c in &srv.channels {
+                if removed.contains(&c.parent_id) {
+                    removed.insert(c.id);
+                }
+            }
+            if removed.len() == before {
+                break;
             }
         }
+        let tab_id = srv.tab_id.clone();
+        srv.channels.retain(|c| {
+            let keep = !removed.contains(&c.id);
+            if !keep {
+                srv.unread_count = srv.unread_count.saturating_sub(c.unread_count);
+            }
+            keep
+        });
+        for m in &mut srv.members {
+            if removed.contains(&m.voice_channel_id) {
+                m.voice_channel_id = 0;
+            }
+        }
+        let left_voice = removed.contains(&srv.voice_channel_id);
+        if left_voice {
+            srv.voice_channel_id = 0;
+            if srv.active_call.as_ref().is_some_and(|c| !c.is_private_call) {
+                srv.active_call = None;
+            }
+        }
+        let committed_call = srv.active_call.clone();
+        let lost_view = removed.contains(&srv.active_channel_id);
+        if lost_view {
+            srv.active_channel_id = if srv.voice_channel_id > 0 {
+                srv.voice_channel_id
+            } else {
+                srv.channels.first().map_or(0, |c| c.id)
+            };
+            if srv.center_mode != CenterViewMode::DirectMessages {
+                srv.reply_to = None;
+                srv.editing_msg_id = None;
+                srv.active_thread_msg_id = None;
+                if !srv.composer_text.trim().is_empty() {
+                    srv.send_error = Some(
+                        "This channel was deleted. Check where your draft goes before you send it."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        let next_channel = srv.active_channel_id;
+        let gone = |ch: &i64| removed.contains(ch);
+        self.scoped_messages.retain(|(t, scope), _| {
+            t != &tab_id || !matches!(scope, ChatScope::Channel(c) if gone(c))
+        });
+        self.channel_history_loaded
+            .retain(|(t, c)| t != &tab_id || !gone(c));
+        if left_voice {
+            self.release_capture_lease_for_tab(&tab_id);
+            self.record_committed_voice(&tab_id, 0, committed_call);
+            self.sync_voice_controllers();
+        }
+        if lost_view {
+            if idx == self.ui_state.active_server_idx {
+                self.refresh_active_server_messages();
+            }
+            if next_channel > 0 && self.app.connected() {
+                self.ensure_channel_history_loaded(&tab_id, next_channel);
+            }
+        }
+        self.sync_unread_tray();
     }
 
     pub(super) fn server_event_kicked(&mut self, origin_tab_id: Option<&str>, data: &Value) {
@@ -275,8 +377,7 @@ impl ClientUiBridge {
             for ch in nodes {
                 let mut is_current_voice = false;
                 for m in &ch.clients {
-                    let is_self = (!self_cid.is_empty() && m.client_id == self_cid)
-                        || (!self_uid.is_empty() && m.unique_id == self_uid);
+                    let is_self = is_own_client(self_cid, self_uid, &m.client_id, &m.unique_id);
                     let cid_or_uid = if !m.unique_id.is_empty() {
                         m.unique_id.clone()
                     } else {
@@ -373,8 +474,7 @@ impl ClientUiBridge {
         );
 
         for m in &snap.unassigned_clients {
-            let is_self = (!self_cid.is_empty() && m.client_id == self_cid)
-                || (!self_uid.is_empty() && m.unique_id == self_uid);
+            let is_self = is_own_client(&self_cid, &self_uid, &m.client_id, &m.unique_id);
             let uid = if !m.unique_id.is_empty() {
                 m.unique_id.clone()
             } else {
@@ -577,12 +677,11 @@ impl ClientUiBridge {
             sanitize_display_text(obj.get("nickname").and_then(Value::as_str).unwrap_or(&uid));
         let channel_id = obj.get("channel_id").and_then(Value::as_i64).unwrap_or(0);
         let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
-        let is_self = (!self_uid.is_empty()
-            && (uid == self_uid || raw_uid == Some(self_uid.as_str())))
-            || (!self_cid.is_empty() && (uid == self_cid || raw_cid == Some(self_cid.as_str())));
+        let is_self = is_own_client(&self_cid, &self_uid, raw_cid.unwrap_or_default(), &uid);
 
         let srv = &mut self.ui_state.servers[target_idx];
-        if let Some(m) = srv.members.iter_mut().find(|m| m.unique_id == uid) {
+        if let Some(pos) = member_index(&srv.members, &uid, raw_cid) {
+            let m = &mut srv.members[pos];
             if let Some(cid) = raw_cid {
                 m.client_id = cid.to_owned();
             }
@@ -626,14 +725,20 @@ impl ClientUiBridge {
         if uid.is_empty() {
             return;
         }
-        self.ui_state.servers[idx]
-            .members
-            .retain(|m| m.unique_id != uid);
+        // Other clients of the same account stay listed until they leave too.
+        let members = &mut self.ui_state.servers[idx].members;
+        members.retain(|m| match raw_cid {
+            Some(cid) if !m.client_id.is_empty() => m.client_id != cid,
+            _ => m.unique_id != uid,
+        });
+        let account_left = !members.iter().any(|m| m.unique_id == uid);
         if let Some(map) = self.client_id_to_uid.get_mut(&tab_id) {
             if let Some(cid) = raw_cid {
                 map.remove(cid);
             }
-            map.retain(|_, v| v != &uid);
+            if account_left {
+                map.retain(|_, v| v != &uid);
+            }
         }
         self.play_sound_cue("user_leave");
         self.sync_voice_controllers();
@@ -656,9 +761,7 @@ impl ClientUiBridge {
         let uid = self.resolve_member_uid(&tab_id, raw_uid, raw_cid);
         let channel_id = obj.get("channel_id").and_then(Value::as_i64).unwrap_or(0);
         let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
-        let is_self = (!self_uid.is_empty()
-            && (uid == self_uid || raw_uid == Some(self_uid.as_str())))
-            || (!self_cid.is_empty() && (uid == self_cid || raw_cid == Some(self_cid.as_str())));
+        let is_self = is_own_client(&self_cid, &self_uid, raw_cid.unwrap_or_default(), &uid);
 
         let seeded_audio = self
             .tab_muted_fallback
@@ -668,7 +771,8 @@ impl ClientUiBridge {
         let mut prev_member_ch = 0i64;
         let self_moved = {
             let srv = &mut self.ui_state.servers[idx];
-            if let Some(m) = srv.members.iter_mut().find(|m| m.unique_id == uid) {
+            if let Some(pos) = member_index(&srv.members, &uid, raw_cid) {
+                let m = &mut srv.members[pos];
                 prev_member_ch = m.voice_channel_id;
                 m.voice_channel_id = channel_id;
             }

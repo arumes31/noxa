@@ -14,6 +14,7 @@ mod events;
 mod files;
 mod helpers;
 mod notifications;
+mod polls;
 mod settings;
 mod tabs;
 mod updater;
@@ -251,6 +252,8 @@ pub struct ClientUiBridge {
     conversations_loaded_tabs: HashSet<String>,
     conversation_history_loaded: HashSet<(String, String)>,
     replaying_tabs: HashSet<String>,
+    /// Running poll requests; `true` asks for another refresh afterwards.
+    poll_in_flight: HashMap<(String, u64), bool>,
     seen_ratchet_keys: HashMap<String, HashSet<String>>,
     ratchet_msg_lookup: HashMap<(String, String), (ChatScope, u64)>,
     pending_ratchet_changes: HashMap<(String, String), Vec<RatchetRecord>>,
@@ -275,6 +278,8 @@ pub struct ClientUiBridge {
     shutdown_jitter_by_tab: HashMap<String, u64>,
     pending_confirm: Option<(String, PendingConfirmAction)>,
     pending_connect: Option<PendingConnectContext>,
+    /// Server of the login form and the "remember" value last derived for it.
+    remember_hint: (String, bool),
     active_capture_lease: Option<(String, String)>,
     clipboard_last_copied: Option<String>,
     in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -591,6 +596,7 @@ impl ClientUiBridge {
             conversations_loaded_tabs: HashSet::new(),
             conversation_history_loaded: HashSet::new(),
             replaying_tabs: HashSet::new(),
+            poll_in_flight: HashMap::new(),
             seen_ratchet_keys: HashMap::new(),
             ratchet_msg_lookup: HashMap::new(),
             pending_ratchet_changes: HashMap::new(),
@@ -615,6 +621,7 @@ impl ClientUiBridge {
             shutdown_jitter_by_tab: HashMap::new(),
             pending_confirm: None,
             pending_connect: None,
+            remember_hint: (String::new(), false),
             active_capture_lease: None,
             clipboard_last_copied: None,
             in_flight_tasks: Vec::new(),
@@ -622,7 +629,7 @@ impl ClientUiBridge {
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();
         if !initial_addr.is_empty() {
-            bridge.sync_saved_password_hint(&initial_addr, &initial_nick);
+            bridge.sync_saved_password_hint(&initial_addr, &initial_nick, false);
         }
         if bridge.update_restored {
             bridge.push_toast(

@@ -279,6 +279,9 @@ impl ClientUiBridge {
         self.channel_history_in_flight
             .retain(|(tid, _)| tid != &removed.tab_id);
         self.dm_history_loaded_tabs.remove(&removed.tab_id);
+        self.conversations_loaded_tabs.remove(&removed.tab_id);
+        self.poll_in_flight
+            .retain(|(tid, _), _| tid != &removed.tab_id);
         self.conversation_history_loaded
             .retain(|(tid, _)| tid != &removed.tab_id);
         self.replaying_tabs.remove(&removed.tab_id);

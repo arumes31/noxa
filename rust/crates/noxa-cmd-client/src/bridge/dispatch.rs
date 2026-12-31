@@ -112,6 +112,7 @@ impl ClientUiBridge {
                 self.server_event_channel_created(origin_tab_id, data)
             }
             "channel_deleted" => self.server_event_channel_deleted(origin_tab_id, data),
+            "poll_changed" => self.server_event_poll_changed(origin_tab_id, data),
             "kicked" => self.server_event_kicked(origin_tab_id, data),
             "screenshare_changed" => self.server_event_screenshare_changed(origin_tab_id, data),
             "server_shutdown_scheduled" => {
@@ -277,6 +278,11 @@ impl ClientUiBridge {
                 new_revision,
                 result,
             } => self.outcome_channel_deleted(tab_id, new_revision, result),
+            BridgeAsyncOutcome::PollLoaded {
+                tab_id,
+                message_id,
+                result,
+            } => self.outcome_poll_loaded(&tab_id, message_id, &result),
         }
     }
 
@@ -352,7 +358,7 @@ impl ClientUiBridge {
                 self.action_toggle_bookmark(addr, nickname)
             }
             UiAction::RefreshSavedPasswordHint { addr, nickname } => {
-                self.sync_saved_password_hint(&addr, &nickname);
+                self.sync_saved_password_hint(&addr, &nickname, true);
             }
             UiAction::TriggerPasskeyAuth => self.action_trigger_passkey_auth(),
             UiAction::TofuAccept {
@@ -474,7 +480,9 @@ impl ClientUiBridge {
                 new_text,
             } => self.action_edit_message(message_id, new_text),
             UiAction::DeleteMessage(msg_id) => self.action_delete_message(msg_id),
-            UiAction::VotePoll { poll_id, option_id } => self.action_vote_poll(poll_id, option_id),
+            UiAction::VotePoll { poll_id, option_id } => {
+                self.action_vote_poll(&poll_id, &option_id)
+            }
             UiAction::OpenAttachment(att_id) => self.action_open_attachment(att_id),
             UiAction::TriggerAttachFiles => self.action_trigger_attach_files(),
             UiAction::TriggerVoiceNote => self.action_trigger_voice_note(),
