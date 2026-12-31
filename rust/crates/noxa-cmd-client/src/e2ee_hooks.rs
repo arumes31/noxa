@@ -261,7 +261,8 @@ impl HostE2eeHooks {
         None
     }
 
-    fn active_ratchet_consumer(&self, cm: &ConnManager) -> Option<Arc<RatchetConsumer>> {
+    /// The running session of `cm`; starts none.
+    pub fn active_ratchet_consumer(&self, cm: &ConnManager) -> Option<Arc<RatchetConsumer>> {
         let key = Self::tab_key(cm);
         let mgr = self
             .ratchets
