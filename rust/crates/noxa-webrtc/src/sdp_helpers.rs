@@ -42,6 +42,11 @@ pub enum PeerError {
     SdpTooManyMediaSections,
     NativeSlot,
     EngineClosed,
+    /// The media socket refused a datagram.
+    Send {
+        kind: std::io::ErrorKind,
+        os_error: Option<i32>,
+    },
     Other(String),
 }
 
@@ -78,6 +83,11 @@ impl fmt::Display for PeerError {
                 "webrtc: the native media peer may only send declared screen and screenaudio tracks"
             ),
             Self::EngineClosed => write!(f, "webrtc: engine is closed"),
+            Self::Send {
+                os_error: Some(code),
+                ..
+            } => write!(f, "send_to: {}", std::io::Error::from_raw_os_error(*code)),
+            Self::Send { kind, .. } => write!(f, "send_to: {kind}"),
             Self::Other(msg) => f.write_str(msg),
         }
     }

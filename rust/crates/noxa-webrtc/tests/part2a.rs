@@ -20,8 +20,8 @@ use noxa_webrtc::{
     MAX_VIDEO_STARTUP_DEMAND_BPS, MILLISECOND, MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8,
     MediaDelivery, MediaScopeMode, MeteredMediaUdp, PREVIEW_ATTEMPT_INTERVAL,
     PREVIEW_CAPTURE_INTERVAL, REPAIR_RECEIPT_STREAMS, REPAIR_RECEIPT_WINDOW, ReceiverRecoveryError,
-    ReceptionReport, RemoteIcePolicy, RepairNackFilter, RtcpGoodbye, RtpCodecCapability, RtpError,
-    RtpHeader, RtpPacket, SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SelectedStreamRoute,
+    ReceptionReport, RemoteIcePolicy, RepairNackFilter, Router, RtcpGoodbye, RtpCodecCapability,
+    RtpError, RtpHeader, RtpPacket, SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SelectedStreamRoute,
     StreamRouteRequest, StreamRouteUnavailableError, StreamTimingCoordinator, StreamTimingRequest,
     Time, VIDEO_RECEIVER_RECOVERY_GROWTH_LIMIT, VIDEO_RECEIVER_RECOVERY_INTERVAL, VideoBounds,
     VideoDispatchLimits, VideoIngressDiagnostic, VideoIngressDispatch, VideoLimitsState,
@@ -975,4 +975,47 @@ fn unix_milli_far_dates_and_empty_ufrag_rejected() {
         evaluate_stream_route(&req, 1, "f", 1000, far, || Ok(empty_remote.clone())),
         Err(StreamRouteUnavailableError)
     );
+}
+
+#[test]
+fn the_preview_of_an_ended_stream_is_forgotten() {
+    let router = Router::new();
+    router.join_channel(1, "pub");
+    router.join_channel(1, "sub");
+    let jpeg = make_jpeg(320, 180);
+    let publish = |active, generation| {
+        router
+            .publish_video("pub", SLOT_SCREEN, generation, active)
+            .unwrap()
+    };
+    let ends: [&dyn Fn(u64); 3] = [
+        &|generation| {
+            publish(false, generation);
+        },
+        &|_| router.revoke_video("pub", SLOT_SCREEN),
+        &|_| router.leave_channel(1, "pub"),
+    ];
+    for end in ends {
+        router.join_channel(1, "pub");
+        let generation = publish(true, 0);
+        // The upload budget (2 s) outlives the stream, so start it afresh.
+        router.video_previews().remove_publisher("pub");
+        router
+            .set_video_preview("pub", SLOT_SCREEN, generation, &jpeg)
+            .unwrap();
+        assert!(router.video_publications("sub")[0].preview_at > 0);
+        let cached = || {
+            router
+                .video_previews()
+                .video_preview("pub", SLOT_SCREEN, generation, true)
+                .is_ok_and(|found| found.is_some())
+        };
+        assert!(cached());
+        end(generation);
+        assert!(!cached());
+        assert_eq!(
+            router.set_video_preview("pub", SLOT_SCREEN, generation, &jpeg),
+            Err(VideoPreviewError::PublicationUnavailable)
+        );
+    }
 }

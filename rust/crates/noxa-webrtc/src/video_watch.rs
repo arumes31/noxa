@@ -222,7 +222,6 @@ pub struct StartupFlushResult {
 }
 
 type PublisherGuardFn = Box<dyn Fn(PublisherAccess) -> bool + Send + Sync>;
-type RecordingCheckFn = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// Deterministic state machine for video publications, viewer watch consent,
 /// quality/codec negotiation, and watch-startup keyframe sequencing
@@ -245,7 +244,6 @@ pub struct VideoWatchManager {
     video_bounds: VideoBounds,
     e2ee: bool,
     publisher_guard: Option<PublisherGuardFn>,
-    recording_consumer: Option<RecordingCheckFn>,
 }
 
 impl VideoWatchManager {
@@ -286,13 +284,6 @@ impl VideoWatchManager {
         self.publisher_guard = guard.map(|f| Box::new(f) as PublisherGuardFn);
     }
 
-    pub fn set_recording_consumer<F>(&mut self, check: Option<F>)
-    where
-        F: Fn(&str, &str) -> bool + Send + Sync + 'static,
-    {
-        self.recording_consumer = check.map(|f| Box::new(f) as RecordingCheckFn);
-    }
-
     pub fn set_preview_timestamp_ms(
         &mut self,
         publisher: &str,
@@ -323,10 +314,29 @@ impl VideoWatchManager {
         })
     }
 
-    fn recording_consumer_active(&self, key: &PublicationKey) -> bool {
-        self.recording_consumer
-            .as_ref()
-            .is_some_and(|f| f(&key.publisher, &key.slot))
+    /// Whether `generation` is the running publication of this slot.
+    pub fn publication_current(&self, publisher: &str, slot: &str, generation: u64) -> bool {
+        let key = PublicationKey {
+            publisher: publisher.to_owned(),
+            slot: slot.to_owned(),
+        };
+        generation != 0 && self.publications.get(&key) == Some(&generation)
+    }
+
+    /// Whether an active watch matches `denied(subscriber, publisher)`.
+    pub fn has_active_watch(&self, denied: impl Fn(&str, &str) -> bool) -> bool {
+        self.watches
+            .iter()
+            .any(|(key, watch)| watch.active && denied(&key.subscriber, &key.publisher))
+    }
+
+    /// Deactivates every watch that matches `denied(subscriber, publisher)`.
+    pub fn end_watches(&mut self, denied: impl Fn(&str, &str) -> bool) {
+        for (key, watch) in &mut self.watches {
+            if denied(&key.subscriber, &key.publisher) {
+                watch.active = false;
+            }
+        }
     }
 
     /// Announces, updates, or stops a video publication (`PublishVideoWithFormats`).
@@ -595,12 +605,18 @@ impl VideoWatchManager {
     }
 
     /// Computes the negotiated codec for a publication (`publicationCodecLocked`).
-    pub fn publication_codec(&self, publisher: &str, slot: &str, generation: u64) -> &'static str {
+    fn publication_codec(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        recorded: bool,
+    ) -> &'static str {
         let key = PublicationKey {
             publisher: publisher.to_owned(),
             slot: slot.to_owned(),
         };
-        if (!self.video_bounds.is_zero() && !self.e2ee) || self.recording_consumer_active(&key) {
+        if (!self.video_bounds.is_zero() && !self.e2ee) || recorded {
             return "vp8";
         }
         let mut common = self.publication_codec_caps.get(&key).copied().unwrap_or(0);
@@ -640,6 +656,16 @@ impl VideoWatchManager {
 
     /// Lists video publications visible to `subscriber` (`VideoPublications`).
     pub fn video_publications(&self, subscriber: &str) -> Vec<VideoPublication> {
+        self.recorded_video_publications(subscriber, |_, _| false)
+    }
+
+    /// [`Self::video_publications`] with `recorded(publisher, slot)`: a recording
+    /// consumes video like a viewer, but is not counted as one.
+    pub fn recorded_video_publications(
+        &self,
+        subscriber: &str,
+        recorded: impl Fn(&str, &str) -> bool,
+    ) -> Vec<VideoPublication> {
         let sub_chan = self.client_chan.get(subscriber).copied().unwrap_or(0);
         if sub_chan <= 0 {
             return Vec::new();
@@ -700,8 +726,9 @@ impl VideoWatchManager {
             if subscriber == key.publisher {
                 let count = stream.viewers.len();
                 stream.viewer_count = Some(count);
-                stream.upload_active = Some(count > 0 || self.recording_consumer_active(key));
-                let codec = self.publication_codec(&key.publisher, &key.slot, generation);
+                let recorded = recorded(&key.publisher, &key.slot);
+                stream.upload_active = Some(count > 0 || recorded);
+                let codec = self.publication_codec(&key.publisher, &key.slot, generation, recorded);
                 stream.codec = codec.to_owned();
                 stream.codec_revision = self
                     .publication_codec_revisions

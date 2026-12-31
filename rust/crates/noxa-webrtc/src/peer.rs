@@ -13,15 +13,17 @@ use bytes::{Bytes, BytesMut};
 use noxa_mediacc_gcc::{
     NoOpPacer, RtcpPacket as GccRtcpPacket, SendSideBwe, SendSideBweConfig, TRANSPORT_CC_URI,
 };
+use rtc::dtls::extension::extension_use_srtp::SrtpProtectionProfile;
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::interceptor::{
-    Attribute, AttributedPacket, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket,
+    Attribute, AttributedPacket, Interceptor, NackResponderBuilder, Packet, Registry, Slot,
+    StreamInfo, TaggedPacket,
 };
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::certificate::RTCCertificate;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::interceptor_registry::{
-    configure_nack, configure_rtcp_reports, configure_twcc,
+    configure_rtcp_reports, configure_twcc,
 };
 use rtc::peer_connection::configuration::media_engine::{
     MIME_TYPE_AV1, MIME_TYPE_H264 as RTC_MIME_H264, MIME_TYPE_OPUS as RTC_MIME_OPUS,
@@ -47,8 +49,8 @@ use rtc::rtcp::transport_feedbacks::transport_layer_nack::{
     NackPair as RtcNackPair, TransportLayerNack as RtcTransportLayerNack,
 };
 use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-    RTCRtpHeaderExtensionCapability, RtpCodecKind,
+    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
+    RTCRtpEncodingParameters, RTCRtpHeaderExtensionCapability, RtpCodecKind,
 };
 use rtc::rtp_transceiver::{
     RTCRtpReceiverId, RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverId,
@@ -63,7 +65,9 @@ use tracing::{debug, info, warn};
 
 use crate::codec::{VideoBounds, admitted_video_formats};
 use crate::media_delivery::{MediaWriteError, TrackWriter};
-use crate::media_egress::{EgressLookup, MediaEgressRegistry, MediaPacketKind};
+use crate::media_egress::{
+    EgressLookup, MediaEgressRegistry, MediaPacketKind, MediaTerminalDropReason,
+};
 use crate::media_feedback::{
     RepairNackFilter, RepairReceiptToken, bounded_transport_feedback, observe_repair_receipt,
 };
@@ -85,7 +89,10 @@ use crate::sdp_helpers::{
 };
 
 use crate::video_startup::VideoReceiverRecoveryState;
-use noxa_webrtc_nackgen::{NackPair, TransportLayerNack};
+use noxa_webrtc_nackgen::{
+    Config as NackConfig, Generator, NackPair, RtcpFeedback, TransportLayerNack,
+    stream_supports_nack,
+};
 
 /// Monotonic per-instance peer ID used to namespace egress registry bindings.
 static NEXT_PEER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -106,7 +113,17 @@ const MAX_LOCAL_EMITTED_CANDIDATES: usize = 128;
 /// Receive buffer size for per-peer UDP sockets (large enough for DTLS chains).
 const PEER_UDP_RECV_BUF_SIZE: usize = 16384;
 /// Maximum per-SSRC sequence-to-ticket entries retained for RFC 4588 RTX authorization.
-const MAX_RTX_TICKET_MAP_PER_SSRC: usize = 2048;
+const MAX_RTX_TICKET_MAP_PER_SSRC: usize = VIDEO_RESEND_PACKETS as usize;
+/// Sent video packets kept per output for a resend (`engine_video_runtime.go`).
+const VIDEO_RESEND_PACKETS: u16 = 4096;
+/// Longest wait of a packet whose permission gate is locked (`mediaAudioLifetime`).
+const BUSY_GATE_WAIT: Duration = Duration::from_millis(100);
+/// Pause between two tries at a locked permission gate (`mediaAudioBusyRetry`).
+const BUSY_GATE_RETRY: Duration = Duration::from_millis(1);
+/// Packets that may wait at locked permission gates per peer.
+const BUSY_GATE_PACKETS: usize = 512;
+/// Cadence of the timers of a peer with its own socket.
+const PEER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// RFC 6464 client-to-mixer audio level RTP header extension URI.
 pub const AUDIO_LEVEL_URI: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
@@ -465,18 +482,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RepairReceipts {
                 let Some(wanted) = self.filter.filter_nack(&asked) else {
                     return false;
                 };
-                *packet = Box::new(RtcTransportLayerNack {
-                    sender_ssrc: wanted.sender_ssrc,
-                    media_ssrc: wanted.media_ssrc,
-                    nacks: wanted
-                        .nacks
-                        .iter()
-                        .map(|pair| RtcNackPair {
-                            packet_id: pair.packet_id,
-                            lost_packets: pair.lost_packets,
-                        })
-                        .collect(),
-                });
+                *packet = Box::new(rtc_nack(&wanted));
                 true
             });
             if packets.is_empty() {
@@ -527,6 +533,131 @@ impl Interceptor for RepairReceipts {
     }
 }
 
+/// Asks senders for missing packets. rtc's own generator searches its whole
+/// log per missing packet, so it cannot have this window (`nackgen`).
+struct BoundedNacks {
+    generator: Generator,
+    sender_ssrc: u32,
+    streams: HashSet<u32>,
+    next: Option<Instant>,
+    read: VecDeque<TaggedPacket>,
+    write: VecDeque<TaggedPacket>,
+}
+
+impl BoundedNacks {
+    fn new() -> Self {
+        let mut ssrc = [0u8; 4];
+        let _ = getrandom::fill(&mut ssrc);
+        Self {
+            // `engine_video_runtime.go`: 26 requests cover the reorder wait.
+            generator: Generator::new(NackConfig {
+                size: 16_384,
+                max_nacks_per_packet: 26,
+                ..NackConfig::default()
+            })
+            .expect("16384 is a valid log size"),
+            sender_ssrc: u32::from_ne_bytes(ssrc),
+            streams: HashSet::new(),
+            next: None,
+            read: VecDeque::new(),
+            write: VecDeque::new(),
+        }
+    }
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for BoundedNacks {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = RtcError;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), RtcError> {
+        if let Packet::Rtp(ref packet) = msg.message.packet
+            && self.streams.contains(&packet.header.ssrc)
+        {
+            self.generator
+                .record_seq(packet.header.ssrc, packet.header.sequence_number);
+            self.next.get_or_insert(msg.now + self.generator.interval());
+        }
+        self.read.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.read.pop_front()
+    }
+
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), RtcError> {
+        self.write.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.write.pop_front()
+    }
+
+    fn handle_timeout(&mut self, now: Instant) -> Result<(), RtcError> {
+        if self.next.is_none_or(|at| at > now) {
+            return Ok(());
+        }
+        self.next = Some(now + self.generator.interval());
+        for nack in self.generator.collect(self.sender_ssrc) {
+            self.write.push_back(TaggedPacket {
+                now,
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(rtc_nack(&nack))])),
+            });
+        }
+        Ok(())
+    }
+
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        self.next
+    }
+}
+
+impl Interceptor for BoundedNacks {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+
+    fn bind_remote_stream(&mut self, info: &StreamInfo) {
+        let feedback: Vec<_> = info
+            .rtcp_feedback
+            .iter()
+            .map(|f| RtcpFeedback {
+                feedback_type: f.typ.clone(),
+                parameter: f.parameter.clone(),
+            })
+            .collect();
+        if !stream_supports_nack(&feedback) {
+            self.unbind_remote_stream(info);
+        } else if self.streams.insert(info.ssrc) {
+            self.generator.bind_remote_stream(info.ssrc, &feedback);
+        }
+    }
+
+    fn unbind_remote_stream(&mut self, info: &StreamInfo) {
+        self.streams.remove(&info.ssrc);
+        self.generator.unbind_remote_stream(info.ssrc);
+    }
+}
+
+fn rtc_nack(nack: &TransportLayerNack) -> RtcTransportLayerNack {
+    RtcTransportLayerNack {
+        sender_ssrc: nack.sender_ssrc,
+        media_ssrc: nack.media_ssrc,
+        nacks: nack
+            .nacks
+            .iter()
+            .map(|pair| RtcNackPair {
+                packet_id: pair.packet_id,
+                lost_packets: pair.lost_packets,
+            })
+            .collect(),
+    }
+}
+
 type SeqTicketEntry = (HashMap<u16, (u32, u32)>, VecDeque<u16>);
 
 /// Wire-most interceptor (`Slot::from(500)`, below `NackResponder` and
@@ -543,6 +674,9 @@ struct EgressGuardInterceptor {
     /// Packets numbered for transport-wide feedback so far.
     twcc_sent: u64,
     seq_tickets: HashMap<u32, SeqTicketEntry>,
+    /// Packets whose permission gate was locked, with the time they are dropped.
+    held: VecDeque<(Instant, TaggedPacket)>,
+    next_held_try: Option<Instant>,
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
 }
@@ -563,6 +697,8 @@ impl EgressGuardInterceptor {
             twcc_ext_by_ssrc: HashMap::new(),
             twcc_sent: 0,
             seq_tickets: HashMap::new(),
+            held: VecDeque::new(),
+            next_held_try: None,
             read: VecDeque::new(),
             write: VecDeque::new(),
         }
@@ -705,7 +841,68 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
         self.read.pop_front()
     }
 
-    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), RtcError> {
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), RtcError> {
+        let ssrc = rtp_ssrc(&msg);
+        // A packet must not overtake one of its stream that still waits.
+        let busy = if ssrc.is_some() && self.held.iter().any(|(_, m)| rtp_ssrc(m) == ssrc) {
+            Some(msg)
+        } else {
+            self.send(msg)
+        };
+        if let Some(msg) = busy
+            && self.held.len() < BUSY_GATE_PACKETS
+        {
+            let now = Instant::now();
+            self.held.push_back((now + BUSY_GATE_WAIT, msg));
+            self.next_held_try.get_or_insert(now + BUSY_GATE_RETRY);
+        }
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.write.pop_front()
+    }
+
+    fn handle_timeout(&mut self, now: Instant) -> Result<(), RtcError> {
+        if self.next_held_try.is_none_or(|at| at > now) {
+            return Ok(());
+        }
+        let mut blocked = HashSet::new();
+        for (expires, msg) in std::mem::take(&mut self.held) {
+            if now >= expires {
+                continue;
+            }
+            let ssrc = rtp_ssrc(&msg);
+            let busy = if blocked.contains(&ssrc) {
+                Some(msg)
+            } else {
+                self.send(msg)
+            };
+            if let Some(msg) = busy {
+                blocked.insert(ssrc);
+                self.held.push_back((expires, msg));
+            }
+        }
+        self.next_held_try = (!self.held.is_empty()).then(|| now + BUSY_GATE_RETRY);
+        Ok(())
+    }
+
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        self.next_held_try
+    }
+}
+
+fn rtp_ssrc(msg: &TaggedPacket) -> Option<u32> {
+    match msg.message.packet {
+        Packet::Rtp(ref packet) => Some(packet.header.ssrc),
+        _ => None,
+    }
+}
+
+impl EgressGuardInterceptor {
+    /// Checks and sends one packet. Returns it when only a locked permission
+    /// gate stopped it.
+    fn send(&mut self, mut msg: TaggedPacket) -> Option<TaggedPacket> {
         let is_retransmit = msg.message.has(&Attribute::Retransmission);
         match msg.message.packet {
             Packet::Rtp(ref mut rtc_pkt) => {
@@ -722,7 +919,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
                         // Managed egress stream was retired while transport
                         // sender removal is still pending: fail closed so no
                         // cached NACK/RTX retransmission can leak.
-                        return Ok(());
+                        return None;
                     }
                     Some(EgressLookup::Active(stream)) => {
                         let kind = if rtc_pkt.header.padding && rtc_pkt.payload.is_empty() {
@@ -757,7 +954,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
                         let mut allowed = false;
                         let mut restored_csrc: Vec<u32> = Vec::new();
                         let payload_bytes = rtc_pkt.payload.to_vec();
-                        let _ = stream.write_result_kind_with_clock(
+                        let result = stream.write_result_kind_with_clock(
                             &crate_hdr,
                             &payload_bytes,
                             kind,
@@ -769,7 +966,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
                             },
                         );
                         if !allowed {
-                            return Ok(());
+                            return matches!(
+                                result.reason,
+                                MediaTerminalDropReason::ScopeBusy
+                                    | MediaTerminalDropReason::PolicyBusy
+                            )
+                            .then_some(msg);
                         }
                         // Strip internal ticket CSRCs before SRTP encryption.
                         rtc_pkt.header.csrc = if rtx_primary.is_some() {
@@ -830,18 +1032,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
                 self.write.push_back(msg);
             }
         }
-        Ok(())
-    }
-
-    fn poll_write(&mut self) -> Option<TaggedPacket> {
-        self.write.pop_front()
-    }
-
-    fn handle_timeout(&mut self, _now: Instant) -> Result<(), RtcError> {
-        Ok(())
-    }
-
-    fn poll_timeout(&mut self) -> Option<Instant> {
         None
     }
 }
@@ -862,6 +1052,10 @@ impl Interceptor for EgressGuardInterceptor {
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
         self.twcc_ext_by_ssrc.remove(&info.ssrc);
         self.seq_tickets.remove(&info.ssrc);
+        self.held.retain(|(_, msg)| {
+            let ssrc = rtp_ssrc(msg);
+            ssrc != Some(info.ssrc) && (ssrc.is_none() || ssrc != info.ssrc_rtx)
+        });
         if let Some(rtx) = info.ssrc_rtx {
             self.twcc_ext_by_ssrc.remove(&rtx);
             self.rtx_to_primary.remove(&rtx);
@@ -1006,8 +1200,23 @@ pub(crate) fn build_rtc_peer_connection(
         .with(Slot::Pacer, RepairPacer::new(pacer, released_repairs))
         // Between the wire and the NACK generator on both legs.
         .with(Slot::from(6_500), RepairReceipts::default())
-        .with(Slot::from(14_000), DeliverRtcp::default());
-    let registry = configure_nack(registry, &mut media);
+        .with(Slot::from(14_000), DeliverRtcp::default())
+        .with(
+            Slot::NackResponder,
+            NackResponderBuilder::new()
+                .with_size(VIDEO_RESEND_PACKETS)
+                .build(),
+        )
+        .with(Slot::NackGenerator, BoundedNacks::new());
+    for parameter in ["", "pli"] {
+        media.register_feedback(
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: parameter.to_owned(),
+            },
+            RtpCodecKind::Video,
+        );
+    }
     media
         .register_header_extension(
             RTCRtpHeaderExtensionCapability {
@@ -1031,6 +1240,12 @@ pub(crate) fn build_rtc_peer_connection(
         .with_setting_engine(
             SettingEngineBuilder::new()
                 .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+                // The list Pion offers; the rtc default adds a 32 bit tag.
+                .with_srtp_protection_profiles(vec![
+                    SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm,
+                    SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
+                    SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
+                ])
                 .build(),
         )
         .with_media_engine(media)
@@ -1627,7 +1842,10 @@ impl PeerInner {
             if let Err(e) = self.socket.send_to(&data, to)
                 && first_err.is_none()
             {
-                first_err = Some(PeerError::Other(format!("send_to: {e}")));
+                first_err = Some(PeerError::Send {
+                    kind: e.kind(),
+                    os_error: e.raw_os_error(),
+                });
             }
         }
         match first_err {
@@ -2325,14 +2543,17 @@ impl PeerConnectionWrapper {
             let worker_inner = Arc::clone(&inner);
             Some(thread::spawn(move || {
                 let mut buf = [0u8; PEER_UDP_RECV_BUF_SIZE];
+                let mut last_poll = Instant::now();
                 while !worker_inner.closed.load(Ordering::Acquire) {
-                    match worker_inner.socket.recv_from(&mut buf) {
-                        Ok((n, from)) => {
-                            worker_inner.handle_datagram(&buf[..n], from);
-                        }
-                        Err(_) => {
-                            worker_inner.poll_timeout_and_pump(Instant::now());
-                        }
+                    let datagram = worker_inner.socket.recv_from(&mut buf);
+                    if let Ok((n, from)) = datagram {
+                        worker_inner.handle_datagram(&buf[..n], from);
+                    }
+                    // Steady traffic must not starve the timers.
+                    let now = Instant::now();
+                    if datagram.is_err() || now.duration_since(last_poll) >= PEER_POLL_INTERVAL {
+                        last_poll = now;
+                        worker_inner.poll_timeout_and_pump(now);
                     }
                 }
             }))
@@ -3165,7 +3386,7 @@ impl Drop for PeerConnectionWrapper {
 mod tests {
     use super::*;
     use crate::engine::{Engine, NetworkConfig};
-    use crate::media_egress::{MediaDelivery, MediaEgressStream, MediaTicket};
+    use crate::media_egress::{MediaDelivery, MediaEgressStream, MediaTicket, ScopeCheckFn};
     use crate::media_pacer::PacedStreamConfig;
     use crate::rtp::{MIME_TYPE_VP8, SLOT_CAM};
     use rtc::rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
@@ -3183,11 +3404,19 @@ mod tests {
     /// Connects a server and a client peer, delivers video packet 500 and
     /// loses packet 501.
     fn connected_video_pair() -> VideoPair {
+        observed_video_pair(None, "127.0.0.1:0")
+    }
+
+    fn observed_video_pair(
+        observer: Option<crate::media_socket::MediaSocketFaultFn>,
+        udp_addr: &str,
+    ) -> VideoPair {
         let srv_engine = Engine::new_with_network(
             &[],
             false,
             NetworkConfig {
-                udp_addr: "127.0.0.1:0".to_owned(),
+                udp_addr: udp_addr.to_owned(),
+                allowed_remote_cidrs: vec!["127.0.0.0/8".to_owned()],
                 ..NetworkConfig::default()
             },
         )
@@ -3196,7 +3425,8 @@ mod tests {
             &[],
             false,
             NetworkConfig {
-                udp_addr: "127.0.0.1:0".to_owned(),
+                udp_addr: udp_addr.to_owned(),
+                allowed_remote_cidrs: vec!["127.0.0.0/8".to_owned()],
                 ..NetworkConfig::default()
             },
         )
@@ -3204,6 +3434,9 @@ mod tests {
 
         let srv_pc = srv_engine.new_peer_connection("srv").expect("srv pc");
         let cli_pc = cli_engine.new_peer_connection("cli").expect("cli pc");
+
+        srv_pc.inner.socket.set_fault(observer.clone());
+        cli_pc.inner.socket.set_fault(observer);
 
         let received = Arc::new(Mutex::new(Vec::<RtpPacket>::new()));
         let recv_clone = Arc::clone(&received);
@@ -3342,6 +3575,56 @@ mod tests {
                 .expect("send NACK datagram");
         }
 
+        fn video_packet(&self, sequence_number: u16) -> RtpPacket {
+            RtpPacket {
+                header: RtpHeader {
+                    version: 2,
+                    marker: true,
+                    payload_type: 96,
+                    sequence_number,
+                    timestamp: u32::from(sequence_number) * 3000,
+                    ssrc: self.video.ssrc(),
+                    ..RtpHeader::default()
+                },
+                payload: vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xe0, 0x00],
+                padding_size: 0,
+            }
+        }
+
+        fn send(&self, sequence_number: u16, scope_check: Option<ScopeCheckFn>) {
+            let ticket = MediaTicket {
+                id: self.srv_pc.egress().unwrap().ticket_id(),
+                delivery: MediaDelivery {
+                    slot: SLOT_CAM.to_owned(),
+                    ..MediaDelivery::default()
+                },
+                scope_check,
+                ..MediaTicket::default()
+            };
+            let packet = self
+                .egress
+                .prepare(&self.video_packet(sequence_number), ticket, now_time())
+                .expect("prepare");
+            self.video.write_rtp_packet(&packet).expect("write");
+        }
+
+        fn wait_received(&self, sequence_number: u16) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if self
+                    .received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.header.sequence_number == sequence_number)
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
         fn close(&self) {
             self.cli_pc.close();
             self.srv_pc.close();
@@ -3381,6 +3664,160 @@ mod tests {
         assert_eq!(received[1].payload, received[0].payload);
         drop(received);
         pair.close();
+    }
+
+    #[test]
+    fn dtls_offers_no_short_srtp_authentication_tag() {
+        // use_srtp extension of the ClientHello: GCM 256, GCM 128, SHA1_80.
+        let wanted = [0, 14, 0, 9, 0, 6, 0, 8, 0, 7, 0, 1, 0];
+        let offered = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&offered);
+        observed_video_pair(
+            Some(Arc::new(move |data: &[u8]| {
+                if data.windows(wanted.len()).any(|w| w == wanted) {
+                    seen.store(true, Ordering::Release);
+                }
+                Ok(())
+            })),
+            "127.0.0.1:0",
+        )
+        .close();
+        assert!(offered.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_briefly_locked_permission_gate_delays_a_packet_but_keeps_it_in_order() {
+        let pair = connected_video_pair();
+        let tries = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&tries);
+        pair.send(
+            502,
+            Some(Arc::new(move |_, _, commit| {
+                let busy = seen.fetch_add(1, Ordering::AcqRel) < 2;
+                if !busy {
+                    commit();
+                }
+                busy
+            })),
+        );
+        pair.send(503, None);
+        assert!(pair.wait_received(503));
+        let order: Vec<u16> = pair
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.header.sequence_number)
+            .collect();
+        let at = |seq| order.iter().position(|&s| s == seq);
+        assert!(at(502).is_some() && at(502) < at(503), "{order:?}");
+
+        // A gate that stays locked loses the packet instead of blocking.
+        pair.send(504, Some(Arc::new(|_, _, _| true)));
+        std::thread::sleep(BUSY_GATE_WAIT * 2);
+        pair.send(505, None);
+        assert!(pair.wait_received(505));
+        assert!(
+            pair.received
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|p| p.header.sequence_number != 504)
+        );
+        pair.close();
+    }
+
+    #[test]
+    fn steady_traffic_does_not_starve_the_timers() {
+        // Without an address each peer has its own socket and driver thread.
+        let pair = observed_video_pair(None, "");
+        let port = pair.cli_pc.inner.socket.local_addr().port();
+        let to = SocketAddr::from(([127, 0, 0, 1], port));
+        let stop = Arc::new(AtomicBool::new(false));
+        // Several senders, so that one of them sleeping late leaves no pause.
+        let flood: Vec<_> = (0..4)
+            .map(|_| {
+                let stopping = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let noise = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                    while !stopping.load(Ordering::Acquire) {
+                        let _ = noise.send_to(&[0xff; 20], to);
+                        std::thread::sleep(Duration::from_micros(500));
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(50));
+        // 501 is lost; the client asks for it when its timer runs.
+        pair.send(502, None);
+        assert!(pair.wait_received(501), "no NACK under steady traffic");
+        stop.store(true, Ordering::Release);
+        for thread in flood {
+            thread.join().unwrap();
+        }
+        pair.close();
+    }
+
+    #[test]
+    fn a_video_packet_can_be_resent_long_after_it_was_sent() {
+        let pair = connected_video_pair();
+        // The client must not ask by itself.
+        pair.cli_pc
+            .inner
+            .socket
+            .set_fault(Some(Arc::new(|_| Err(std::io::Error::other("muted")))));
+        for seq in 502..502 + 3_000 {
+            pair.send(seq, None);
+        }
+        pair.cli_pc.inner.socket.set_fault(None);
+        pair.nack_lost_packet();
+        assert!(pair.wait_received(501));
+        pair.close();
+    }
+
+    #[test]
+    fn missing_packets_are_requested_across_a_wide_window_but_not_forever() {
+        let mut nacks = BoundedNacks::new();
+        nacks.bind_remote_stream(&StreamInfo {
+            ssrc: 11,
+            rtcp_feedback: vec![rtc::interceptor::RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: String::new(),
+            }],
+            ..StreamInfo::default()
+        });
+        let start = Instant::now();
+        for sequence_number in (0..10_000u16).filter(|s| *s != 100) {
+            let mut packet = rtc::rtp::Packet::default();
+            packet.header.ssrc = 11;
+            packet.header.sequence_number = sequence_number;
+            nacks
+                .handle_read(TaggedPacket {
+                    now: start,
+                    transport: TransportContext::default(),
+                    message: AttributedPacket::new(Packet::Rtp(packet)),
+                })
+                .unwrap();
+            assert!(nacks.poll_read().is_some());
+        }
+        let mut requests = 0;
+        for tick in 1..=60 {
+            nacks
+                .handle_timeout(start + Duration::from_millis(100) * tick)
+                .unwrap();
+            while let Some(msg) = nacks.poll_write() {
+                let Packet::Rtcp(packets) = msg.message.packet else {
+                    panic!("not RTCP");
+                };
+                let nack = packets[0]
+                    .as_any()
+                    .downcast_ref::<TransportLayerNack>()
+                    .unwrap();
+                assert_eq!(nack.nacks[0].packet_id, 100);
+                requests += 1;
+            }
+        }
+        assert_eq!(requests, 26);
     }
 
     #[test]

@@ -2115,3 +2115,100 @@ fn coderabbit_retired_egress_fails_closed_while_sender_removal_deferred() {
     cli_engine.close();
     srv_engine.close();
 }
+
+#[test]
+fn a_returned_permission_brings_the_voice_back_without_a_rejoin() {
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("server engine");
+    let voice = Voice::new(Arc::clone(&engine), Router::new());
+    voice.set_renegotiation_timings(
+        Duration::from_millis(20),
+        Duration::from_millis(50),
+        Duration::from_secs(2),
+    );
+    let clients: Arc<Mutex<HashMap<String, Arc<PeerConnectionWrapper>>>> = Arc::default();
+    wire_renegotiation(&voice, Arc::clone(&clients));
+    let peers = ["alice", "bob", "carol"].map(LoopbackClient::new);
+    for peer in &peers {
+        clients
+            .lock()
+            .unwrap()
+            .insert(peer.id.clone(), Arc::clone(&peer.pc));
+    }
+    let [alice, bob, carol] = &peers;
+    // Carol is outside the channel and hears alice only by whisper.
+    for (peer, channel) in [(alice, 1), (bob, 1), (carol, 2)] {
+        voice.join_channel(&peer.id, channel);
+        peer.connect_to(&voice);
+        assert!(peer.wait_connected(Duration::from_secs(10)), "{}", peer.id);
+    }
+    let generation = voice.publish_video("alice", SLOT_CAM, 0, true).unwrap();
+    let session = voice.video_watch_session("bob");
+    voice
+        .watch_video("bob", "alice", SLOT_CAM, generation, 1, session, true)
+        .unwrap();
+
+    let mut seq = 0u16;
+    let mut talk = |hears: &dyn Fn() -> bool, timeout: Duration| {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end && !hears() {
+            seq += 1;
+            let _ = alice.audio_tx.write_rtp_packet(&make_opus_packet(
+                seq,
+                u32::from(seq) * 960,
+                &[0xf8, 0xff, 0xfe],
+                None,
+            ));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        hears()
+    };
+    let guard = |allowed: bool| {
+        voice
+            .router()
+            .set_publisher_guard(Some(Arc::new(move |_| allowed)));
+    };
+    for (listener, whisper) in [(bob, false), (carol, true)] {
+        voice
+            .router()
+            .set_whisper("alice", &["carol"], &[], whisper);
+        assert!(talk(&|| listener.audio_count() > 3, Duration::from_secs(8)));
+        guard(false);
+        std::thread::sleep(Duration::from_millis(200));
+        let silent = listener.audio_count();
+        assert!(
+            !talk(
+                &|| listener.audio_count() > silent,
+                Duration::from_millis(500)
+            ),
+            "{} hears a forbidden speaker",
+            listener.id
+        );
+        guard(true);
+        assert!(
+            talk(
+                &|| listener.audio_count() > silent + 3,
+                Duration::from_secs(8)
+            ),
+            "{} stays deaf after the permission is back",
+            listener.id
+        );
+    }
+    let (watching, _) = voice.router().video_watch_pairs("bob");
+    assert!(
+        watching.is_empty(),
+        "a forbidden watch must be asked for again"
+    );
+
+    for peer in &peers {
+        peer.close();
+    }
+    voice.close();
+}

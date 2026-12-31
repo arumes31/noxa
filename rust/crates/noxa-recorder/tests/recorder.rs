@@ -1625,3 +1625,63 @@ fn rfc3339_strict_parsing_and_far_timestamps() {
         assert_eq!(parse_rfc3339(bad), None, "should reject {bad:?}");
     }
 }
+
+/// The router hands a recorder permission scopes only when it registers it as
+/// a scoped writer; the plain path records nothing.
+#[test]
+fn audio_routed_by_the_real_router_reaches_a_recording_process() {
+    struct RealRouter(Arc<noxa_webrtc::Router>);
+    impl TapRouter for RealRouter {
+        fn add_tap(
+            &self,
+            channel_id: i64,
+            tap_id: &str,
+            audio: Option<Arc<dyn TrackWriter>>,
+            video: Option<Arc<dyn TrackWriter>>,
+        ) {
+            self.0.add_output(tap_id, audio.unwrap());
+            self.0.add_video_output(tap_id, video.unwrap());
+            self.0.join_channel(channel_id, tap_id);
+        }
+
+        fn remove_tap(&self, tap_id: &str) {
+            self.0.detach_peer(tap_id);
+        }
+    }
+
+    let dir = TempDir::new("routed");
+    let cr = Arc::new(ChannelRecorder::new(test_config(dir.path()), None));
+    cr.processes().set_exec(Some(Arc::new(|_, _, args| {
+        Some(FakeCommand::auto_exit(
+            args.last().cloned().unwrap_or_default(),
+        ))
+    })));
+    let router = noxa_webrtc::Router::new();
+    router.join_channel(1, "alice");
+    cr.start(
+        &CancelToken::new(),
+        1,
+        Arc::new(RealRouter(Arc::clone(&router))),
+    )
+    .unwrap();
+    for sequence_number in 0..5 {
+        router.forward_rtp(
+            "alice",
+            SLOT_MIC,
+            &RtpPacket {
+                header: RtpHeader {
+                    version: 2,
+                    ssrc: 7,
+                    sequence_number,
+                    ..RtpHeader::default()
+                },
+                payload: vec![0xf8, 0xff, 0xfe],
+                padding_size: 0,
+            },
+        );
+    }
+    assert!(wait_until(Duration::from_secs(2), || {
+        cr.processes().session_count() == 1
+    }));
+    cr.stop(1).unwrap();
+}

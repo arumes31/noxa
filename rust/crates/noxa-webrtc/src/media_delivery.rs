@@ -38,6 +38,12 @@ pub type MediaGuard = Arc<
 /// Implementations must not retain references to `pkt` beyond the call.
 pub trait TrackWriter: Send + Sync {
     fn write_rtp(&self, pkt: &RtpPacket) -> Result<(), MediaWriteError>;
+
+    /// A writer that needs the source of each packet returns itself here; the
+    /// router then calls [`ScopedTrackWriter::write_media`] instead.
+    fn as_scoped(self: Arc<Self>) -> Option<Arc<dyn ScopedTrackWriter>> {
+        None
+    }
 }
 
 /// Asynchronous scoped tap writer preserving source identity and rechecking

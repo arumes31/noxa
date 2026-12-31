@@ -785,6 +785,31 @@ impl MediaEgressStream {
         (failures, true)
     }
 
+    /// Transport write failures in a row.
+    pub fn failures(&self) -> u32 {
+        self.failures.load(Ordering::Relaxed)
+    }
+
+    /// Applies the backoff for a packet that passed the checks but was refused
+    /// by the socket; `earlier` is [`Self::failures`] from before the write.
+    /// Reports whether this is the first failure in a row, for one log line.
+    pub fn transport_failed(
+        &self,
+        earlier: u32,
+        kind: WriteErrorKind,
+        voice: bool,
+        now: Time,
+    ) -> bool {
+        self.failures.store(earlier, Ordering::Relaxed);
+        let is_timeout =
+            kind == WriteErrorKind::Timeout || (voice && kind == WriteErrorKind::TransientBuffer);
+        if is_timeout && voice {
+            return false;
+        }
+        let (failures, active) = self.back_off(is_timeout, now);
+        active && !is_timeout && failures == 1
+    }
+
     /// Performs terminal ticket/policy/scope/expiry recheck, restores original
     /// CSRCs, invokes `writer`, records diagnostics/timing, and applies backoff
     /// on write errors using a fixed timestamp `now` (`media_egress.go:writeResultKind`).
@@ -1020,6 +1045,25 @@ impl MediaEgressStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_datagrams_pause_the_output_and_are_reported_once() {
+        let now = Time::from_unix(1_000, 0);
+        let stream = MediaEgressStream::new(Arc::new(MediaEgressRegistry::new()));
+        let retry_after = || stream.lifecycle.read().unwrap().retry_after;
+        // A full socket buffer only skips a voice packet.
+        assert!(!stream.transport_failed(0, WriteErrorKind::TransientBuffer, true, now));
+        assert!(retry_after().is_zero());
+
+        assert!(stream.transport_failed(0, WriteErrorKind::Other, true, now));
+        let first = retry_after();
+        assert!(first > now);
+        // The guard counted the next packet as sent; the outage still goes on.
+        let earlier = stream.failures();
+        stream.failures.store(0, Ordering::Relaxed);
+        assert!(!stream.transport_failed(earlier, WriteErrorKind::Other, true, now));
+        assert!(retry_after() > first);
+    }
 
     #[test]
     fn back_off_saturates_at_u32_max_without_wrapping() {

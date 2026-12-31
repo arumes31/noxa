@@ -64,7 +64,7 @@ use crate::video_gop_cache::{
 };
 use crate::video_ingress_dispatch::VideoIngressDispatch;
 use crate::video_limits::{VideoLimitsState, VideoPolicySnapshot};
-use crate::video_preview::VideoPreviewCache;
+use crate::video_preview::{VideoPreviewCache, VideoPreviewError};
 use crate::video_reorder::{VIDEO_REPAIR_POLL, VideoReorder, adaptive_video_repair_wait};
 use crate::video_startup::{ReceiverRecoveryError, clamp_startup_demand};
 use crate::video_watch::{
@@ -470,7 +470,7 @@ pub struct Router {
     whisper_scope: Arc<RwLock<WhisperScopeTable>>,
     watch_mgr: Arc<RwLock<VideoWatchManager>>,
     video_limits: Arc<VideoLimitsState>,
-    video_previews: Mutex<VideoPreviewCache>,
+    video_previews: VideoPreviewCache,
     source_timing: Arc<SourceTimingTable>,
     timing_diagnostic: Mutex<Option<UpstreamTimingSession>>,
     keyframe_mu: Mutex<HashMap<u32, Time>>,
@@ -489,7 +489,7 @@ impl Router {
             whisper_scope: Arc::new(RwLock::new(WhisperScopeTable::new())),
             watch_mgr: Arc::new(RwLock::new(VideoWatchManager::new())),
             video_limits: Arc::new(VideoLimitsState::new()),
-            video_previews: Mutex::new(VideoPreviewCache::new()),
+            video_previews: VideoPreviewCache::new(),
             source_timing: Arc::new(SourceTimingTable::new()),
             timing_diagnostic: Mutex::new(None),
             keyframe_mu: Mutex::new(HashMap::new()),
@@ -589,16 +589,106 @@ impl Router {
             .clear();
     }
 
+    /// Installs a permission snapshot, removes the pairs it forbids and restores
+    /// those it allows again (`publisher_access.go:SetPublisherGuard`).
     pub fn set_publisher_guard(&self, guard: Option<PublisherGuardFn>) {
-        self.state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .publisher_guard = guard.clone();
-        let mut wm = self.watch_mgr.write().unwrap_or_else(|e| e.into_inner());
-        match guard {
-            Some(g) => wm.set_publisher_guard(Some(move |access| g(access))),
-            None => wm.set_publisher_guard(None::<fn(PublisherAccess) -> bool>),
+        let (renegotiate, hook, removals) = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.defer_track_removals = true;
+            st.publisher_guard = guard.clone();
+            {
+                let mut wm = self.watch_mgr.write().unwrap_or_else(|e| e.into_inner());
+                match guard {
+                    Some(g) => wm.set_publisher_guard(Some(move |access| g(access))),
+                    None => wm.set_publisher_guard(None::<fn(PublisherAccess) -> bool>),
+                }
+            }
+            let mut reneg = self.prune_publishers_locked(&mut st);
+            let subs: Vec<String> = st.pub_peers.keys().cloned().collect();
+            for sub in subs {
+                if self.restore_subscriber_locked(&mut st, &sub) {
+                    reneg.insert(sub);
+                }
+            }
+            let removals = std::mem::take(&mut st.track_removals);
+            st.defer_track_removals = false;
+            (reneg, st.on_renegotiate.clone(), removals)
+        };
+        self.invalidate_voice_fanouts();
+        flush_track_removals(removals);
+        if let Some(hook) = hook {
+            for sub in renegotiate {
+                hook(&sub);
+            }
         }
+    }
+
+    /// Adds every allowed but missing pair for one subscriber
+    /// (`publisher_access.go:restoreSubscriberLocked`).
+    fn restore_subscriber_locked(&self, st: &mut RouterState, subscriber: &str) -> bool {
+        let Some(&channel_id) = st.client_chan.get(subscriber) else {
+            return false;
+        };
+        let echo = channel_id == self.echo_channel();
+        let mut changed = false;
+        for publisher in st.members.get(&channel_id).cloned().unwrap_or_default() {
+            if (publisher != subscriber || echo)
+                && self.add_publisher_locked(st, subscriber, &publisher)
+            {
+                changed = true;
+            }
+        }
+        let whisperers: Vec<String> = st
+            .whispers
+            .iter()
+            .filter(|(id, cfg)| {
+                cfg.active
+                    && self
+                        .whisper_targets_locked(st, id, cfg)
+                        .contains(subscriber)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for publisher in whisperers {
+            if self.add_publisher_locked(st, subscriber, &publisher) {
+                st.whisper_pairs
+                    .entry(publisher)
+                    .or_default()
+                    .insert(subscriber.to_owned());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Rebuilds audio outputs whose egress stream was stopped; they would stay
+    /// announced and silent (`publisher_access.go:repairSubscriberLocked`).
+    fn repair_subscriber_locked(&self, st: &mut RouterState, subscriber: &str) -> bool {
+        let stopped: Vec<(String, String)> = st
+            .pub_tracks
+            .get(subscriber)
+            .into_iter()
+            .flatten()
+            .flat_map(|(publisher, tracks)| {
+                tracks
+                    .audio
+                    .iter()
+                    .filter(|(_, slot)| slot.egress.as_ref().is_some_and(|e| !e.active()))
+                    .map(|(name, _)| (publisher.clone(), name.clone()))
+            })
+            .collect();
+        let mut changed = false;
+        for (publisher, slot) in stopped {
+            warn!(
+                subscriber_id = subscriber,
+                publisher_id = %publisher,
+                slot = %slot,
+                "router: rebuilding stopped audio output"
+            );
+            self.remove_slot_locked(st, subscriber, &publisher, &slot);
+            changed |= self.add_slot_locked(st, subscriber, &publisher, &slot);
+        }
+        changed
     }
 
     pub fn set_channel_audio_lookup(&self, lookup: Option<ChannelAudioLookupFn>) {
@@ -673,7 +763,7 @@ impl Router {
     /// Joins `client_id` to `channel_id`, moving it from any previous channel
     /// (`router.go:JoinChannel`).
     pub fn join_channel(&self, channel_id: i64, client_id: &str) {
-        let (renegotiate, hook, removals, members_len) = {
+        let (renegotiate, hook, removals, members_len, video_sources) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.defer_track_removals = true;
 
@@ -728,10 +818,12 @@ impl Router {
             let hook = st.on_renegotiate.clone();
             let removals = std::mem::take(&mut st.track_removals);
             st.defer_track_removals = false;
-            (reneg, hook, removals, members_len)
+            let video_sources = self.video_startup_sources_locked(&st, channel_id, client_id);
+            (reneg, hook, removals, members_len, video_sources)
         };
         self.invalidate_voice_fanouts();
         flush_track_removals(removals);
+        self.request_startup_keyframes(&video_sources);
         if let Some(hook) = hook {
             for sub in renegotiate {
                 hook(&sub);
@@ -766,6 +858,57 @@ impl Router {
         }
     }
 
+    /// Video sources in `channel_id` that `client_id` consumes, as a recorder tap
+    /// or through its watches, with the wanted layer
+    /// (`video_startup.go:videoStartupPublishersLocked`).
+    fn video_startup_sources_locked(
+        &self,
+        st: &RouterState,
+        channel_id: i64,
+        client_id: &str,
+    ) -> Vec<(String, String, String)> {
+        let consumed = if st.video_outputs.contains_key(client_id) {
+            st.members
+                .get(&channel_id)
+                .into_iter()
+                .flatten()
+                .flat_map(|publisher| {
+                    [SLOT_CAM, SLOT_SCREEN]
+                        .into_iter()
+                        .filter(|slot| self.video_recording_consumer_locked(st, publisher, slot))
+                        .map(|slot| (publisher.clone(), slot.to_owned(), "h".to_owned()))
+                })
+                .collect()
+        } else {
+            self.watch_mgr
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .watched_streams(client_id)
+        };
+        consumed
+            .into_iter()
+            .filter(|(publisher, slot, _)| {
+                publisher != client_id
+                    && st
+                        .video_sources
+                        .get(publisher)
+                        .is_some_and(|slots| slots.contains_key(slot))
+            })
+            .collect()
+    }
+
+    fn request_startup_keyframes(&self, sources: &[(String, String, String)]) {
+        for (publisher, slot, layer) in sources {
+            self.request_keyframe_with_reason(
+                publisher,
+                slot,
+                layer,
+                KeyframeRequestReason::ConsumerStart,
+                false,
+            );
+        }
+    }
+
     fn leave_channel_locked(&self, st: &mut RouterState, channel_id: i64, client_id: &str) {
         if let Some(set) = st.members.get_mut(&channel_id) {
             set.remove(client_id);
@@ -778,6 +921,7 @@ impl Router {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .leave_channel(client_id);
+            self.video_previews.remove(client_id, SLOT_SCREEN);
             self.forget_voice_fanout(client_id);
             st.client_chan.remove(client_id);
         }
@@ -838,7 +982,7 @@ impl Router {
     /// Creates missing publisher output tracks for `client_id` and its channel
     /// peers (`router_peers.go:EnsurePublishers`).
     pub fn ensure_publishers(&self, client_id: &str) {
-        let (renegotiate, hook) = {
+        let (renegotiate, hook, video_sources) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             let Some(&channel_id) = st.client_chan.get(client_id) else {
                 return;
@@ -881,8 +1025,10 @@ impl Router {
                     }
                 }
             }
-            (reneg, st.on_renegotiate.clone())
+            let video_sources = self.video_startup_sources_locked(&st, channel_id, client_id);
+            (reneg, st.on_renegotiate.clone(), video_sources)
         };
+        self.request_startup_keyframes(&video_sources);
         if let Some(hook) = hook {
             for sub in renegotiate {
                 hook(&sub);
@@ -1026,6 +1172,9 @@ impl Router {
 
     /// Registers an audio recorder tap writer (`router_peers.go:AddOutput`).
     pub fn add_output(&self, tap_id: &str, writer: Arc<dyn TrackWriter>) {
+        if let Some(scoped) = Arc::clone(&writer).as_scoped() {
+            return self.add_scoped_output(tap_id, scoped);
+        }
         self.state
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1051,6 +1200,9 @@ impl Router {
 
     /// Registers a video recorder tap writer (`router_video_read.go:addVideoOutput`).
     pub fn add_video_output(&self, tap_id: &str, writer: Arc<dyn TrackWriter>) {
+        if let Some(scoped) = Arc::clone(&writer).as_scoped() {
+            return self.add_scoped_video_output(tap_id, scoped);
+        }
         self.state
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1332,11 +1484,9 @@ impl Router {
                 st.whispers.remove(client_id);
                 self.refresh_whisper_scopes_locked(&mut st);
                 st.layer_prefs.remove(client_id);
-                self.video_previews
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove_publisher(client_id);
+                self.video_previews.remove_publisher(client_id);
             }
+            self.video_previews.remove(client_id, SLOT_SCREEN);
             st.whisper_pairs.remove(client_id);
             st.whisper_pairs.retain(|_, subs| {
                 subs.remove(client_id);
@@ -1606,8 +1756,9 @@ impl Router {
         sanitize_offer(&allowed, offer_sdp)
     }
 
-    /// Re-evaluates publisher visibility for `subscriber_id`, pruning any
-    /// tracks no longer permitted (`publisher_access.go:PrepareSubscriber`).
+    /// Re-evaluates publisher visibility for `subscriber_id`: prunes what is no
+    /// longer permitted, repairs stopped outputs and restores missing pairs
+    /// (`publisher_access.go:PrepareSubscriber`).
     pub fn prepare_subscriber(&self, subscriber_id: &str) -> bool {
         let (changed, removals) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -1618,19 +1769,57 @@ impl Router {
                 .map(|m| m.keys().cloned().collect())
                 .unwrap_or_default();
             let mut changed = false;
+            self.end_forbidden_watches_locked(&st);
             for pub_id in pubs {
                 if !self.publisher_allowed_locked(&st, subscriber_id, &pub_id)
-                    && self.remove_publisher_locked(&mut st, subscriber_id, &pub_id)
+                    && self.remove_forbidden_locked(&mut st, subscriber_id, &pub_id)
                 {
                     changed = true;
                 }
             }
+            changed |= self.repair_subscriber_locked(&mut st, subscriber_id);
+            changed |= self.restore_subscriber_locked(&mut st, subscriber_id);
             let removals = std::mem::take(&mut st.track_removals);
             st.defer_track_removals = false;
             (changed, removals)
         };
+        if changed {
+            self.invalidate_voice_fanouts();
+        }
         flush_track_removals(removals);
         changed
+    }
+
+    /// Ends watches the permissions no longer allow, so a permission that comes
+    /// back does not restart video by itself.
+    fn end_forbidden_watches_locked(&self, st: &RouterState) {
+        let forbidden = |subscriber: &str, publisher: &str| {
+            !self.publisher_allowed_locked(st, subscriber, publisher)
+        };
+        // A needless writer would make final packet checks fail meanwhile.
+        let any = self
+            .watch_mgr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_active_watch(forbidden);
+        if any {
+            self.watch_mgr
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .end_watches(forbidden);
+        }
+    }
+
+    fn remove_forbidden_locked(
+        &self,
+        st: &mut RouterState,
+        subscriber: &str,
+        publisher: &str,
+    ) -> bool {
+        if let Some(subs) = st.whisper_pairs.get_mut(publisher) {
+            subs.remove(subscriber);
+        }
+        self.remove_publisher_locked(st, subscriber, publisher)
     }
 
     fn publisher_allowed_locked(
@@ -1665,9 +1854,10 @@ impl Router {
             .iter()
             .flat_map(|(sub, pubs)| pubs.keys().map(move |p| (sub.clone(), p.clone())))
             .collect();
+        self.end_forbidden_watches_locked(st);
         for (sub, pub_id) in pairs {
             if !self.publisher_allowed_locked(st, &sub, &pub_id)
-                && self.remove_publisher_locked(st, &sub, &pub_id)
+                && self.remove_forbidden_locked(st, &sub, &pub_id)
             {
                 reneg.insert(sub);
             }
@@ -1788,6 +1978,8 @@ impl Router {
         };
         let pacer = Arc::clone(pc.pacer());
         let weak_track = Arc::downgrade(&local_track);
+        let weak_egress = egress.as_ref().map(Arc::downgrade);
+        let out_slot = slot.to_owned();
         pacer.add_stream(
             ssrc,
             PacedStreamConfig {
@@ -1800,6 +1992,8 @@ impl Router {
                 let Some(track) = weak_track.upgrade() else {
                     return Err(WriteErrorKind::Other);
                 };
+                let egress = weak_egress.as_ref().and_then(std::sync::Weak::upgrade);
+                let earlier = egress.as_ref().map_or(0, |e| e.failures());
                 let written = if hdr.ssrc == track.ssrc() {
                     track.write_rtp_packet(&RtpPacket {
                         header: hdr.clone(),
@@ -1812,12 +2006,18 @@ impl Router {
                 written
                     .map(|()| hdr.marshal_size() + payload.len())
                     .map_err(|e| {
-                        let msg = e.to_string();
-                        if msg.contains("timed out") || msg.contains("i/o timeout") {
-                            WriteErrorKind::Timeout
-                        } else {
-                            WriteErrorKind::Other
+                        let PeerError::Send { kind, os_error } = e else {
+                            return WriteErrorKind::Other;
+                        };
+                        let kind = send_error_kind(kind, os_error);
+                        // The egress guard has already counted this packet as sent.
+                        if let Some(egress) = egress
+                            && egress.transport_failed(earlier, kind, !is_video, now_time())
+                        {
+                            warn!(slot = %out_slot, error = %e,
+                                "router: media output write failed; backing off and retrying");
                         }
+                        kind
                     })
             }),
         );
@@ -2523,6 +2723,9 @@ impl Router {
                 hevc_level,
                 codec_revision,
             );
+        if res.is_ok() && !active {
+            self.video_previews.remove(publisher, slot);
+        }
         if res.is_ok() {
             self.invalidate_voice_fanouts();
         }
@@ -2541,6 +2744,9 @@ impl Router {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .publish_video(publisher, slot, generation, active);
+        if res.is_ok() && !active {
+            self.video_previews.remove(publisher, slot);
+        }
         if res.is_ok() {
             self.invalidate_voice_fanouts();
         }
@@ -2560,6 +2766,9 @@ impl Router {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .publish_video_with_mode(publisher, slot, generation, active, mode);
+        if res.is_ok() && !active {
+            self.video_previews.remove(publisher, slot);
+        }
         if res.is_ok() {
             self.invalidate_voice_fanouts();
         }
@@ -2638,10 +2847,13 @@ impl Router {
     }
 
     pub fn video_publications(&self, subscriber: &str) -> Vec<VideoPublication> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         self.watch_mgr
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .video_publications(subscriber)
+            .recorded_video_publications(subscriber, |publisher, slot| {
+                self.video_recording_consumer_locked(&st, publisher, slot)
+            })
     }
 
     pub fn revoke_video(&self, publisher: &str, slot: &str) {
@@ -2649,6 +2861,7 @@ impl Router {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .revoke_video(publisher, slot);
+        self.video_previews.remove(publisher, slot);
         self.invalidate_voice_fanouts();
     }
 
@@ -2719,8 +2932,39 @@ impl Router {
         )
     }
 
-    pub fn video_previews(&self) -> &Mutex<VideoPreviewCache> {
+    pub fn video_previews(&self) -> &VideoPreviewCache {
         &self.video_previews
+    }
+
+    /// Stores a preview of an active screen share (`video_preview.go:SetVideoPreview`).
+    pub fn set_video_preview(
+        &self,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        jpeg: &[u8],
+    ) -> Result<(), VideoPreviewError> {
+        let active = |publisher: &str, slot: &str, generation: u64| {
+            self.watch_mgr
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .publication_current(publisher, slot, generation)
+        };
+        let now = now_time();
+        self.video_previews
+            .set_video_preview(publisher, slot, generation, jpeg, now, active)?;
+        self.set_video_preview_timestamp_ms(
+            publisher,
+            slot,
+            generation,
+            crate::rtp::unix_milli(now),
+        );
+        // The stream may have ended after the last check inside the cache.
+        if !active(publisher, slot, generation) {
+            self.video_previews.remove(publisher, slot);
+            return Err(VideoPreviewError::PublicationUnavailable);
+        }
+        Ok(())
     }
 
     /// Publishes the capture timestamp for a committed screen-share preview so
@@ -5267,14 +5511,18 @@ impl Router {
 
     /// Reports whether a recorder tap is currently consuming `publisher`'s `slot`
     /// (`video_audience.go:videoRecordingConsumer`).
-    pub fn video_recording_consumer(&self, publisher: &str, slot: &str) -> bool {
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let tap_id = sender_video_tap_id_locked(&st, publisher);
+    fn video_recording_consumer_locked(
+        &self,
+        st: &RouterState,
+        publisher: &str,
+        slot: &str,
+    ) -> bool {
+        let tap_id = sender_video_tap_id_locked(st, publisher);
         let echo = self.echo_scope.read().unwrap_or_else(|e| e.into_inner());
         let echo_allowed = !echo.in_echo(publisher, &st.client_chan);
         let has_video_output = st.video_outputs.contains_key(&tap_id);
         let scoped = st.scoped_video_outputs.contains_key(&tap_id);
-        let rec_slot = recording_video_slot_locked(&st, publisher);
+        let rec_slot = recording_video_slot_locked(st, publisher);
         video_recording_consumer(
             &tap_id,
             slot,
@@ -5283,6 +5531,18 @@ impl Router {
             scoped,
             rec_slot,
         )
+    }
+}
+
+fn send_error_kind(kind: std::io::ErrorKind, os_error: Option<i32>) -> WriteErrorKind {
+    use std::io::ErrorKind;
+    match (kind, os_error) {
+        (ErrorKind::TimedOut, _) => WriteErrorKind::Timeout,
+        // ENOBUFS on Linux; WSAENOBUFS and WSAEWOULDBLOCK on Windows.
+        (ErrorKind::WouldBlock, _) | (_, Some(105 | 10_055 | 10_035)) => {
+            WriteErrorKind::TransientBuffer
+        }
+        _ => WriteErrorKind::Other,
     }
 }
 

@@ -2494,3 +2494,75 @@ fn router_set_stream_video_quality_and_live_subscriber_channel_guard() {
         "stale cross-channel watch must be rejected"
     );
 }
+
+#[derive(Default)]
+struct PliLog(Mutex<Vec<u32>>);
+
+impl noxa_webrtc::RtcpWriter for PliLog {
+    fn write_pli(&self, media_ssrc: u32) -> Result<(), noxa_webrtc::MediaWriteError> {
+        self.0.lock().unwrap().push(media_ssrc);
+        Ok(())
+    }
+}
+
+/// A camera that stays idle until the test ends.
+struct IdleCamera(AtomicBool);
+
+impl noxa_webrtc::TrackReader for IdleCamera {
+    fn read_rtp(&self) -> Option<RtpPacket> {
+        while !self.0.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        None
+    }
+    fn track_id(&self) -> &str {
+        "cam"
+    }
+}
+
+impl noxa_webrtc::VideoTrackReader for IdleCamera {
+    fn rid(&self) -> &str {
+        ""
+    }
+    fn ssrc(&self) -> u32 {
+        42
+    }
+}
+
+struct NullTap;
+
+impl noxa_webrtc::TrackWriter for NullTap {
+    fn write_rtp(&self, _: &RtpPacket) -> Result<(), noxa_webrtc::MediaWriteError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_recording_keeps_the_upload_running_and_starts_with_a_keyframe() {
+    let router = noxa_webrtc::Router::new();
+    let requests = Arc::new(PliLog::default());
+    router.set_rtcp_writer("pub", Arc::clone(&requests) as _);
+    router.join_channel(1, "pub");
+    let generation = router.publish_video("pub", SLOT_CAM, 0, true).unwrap();
+    let camera = Arc::new(IdleCamera(AtomicBool::new(false)));
+    let (reader, source) = (Arc::clone(&router), Arc::clone(&camera));
+    let reading = thread::spawn(move || reader.read_video_loop("pub", SLOT_CAM, source.as_ref()));
+    thread::sleep(Duration::from_millis(200));
+    let upload = || router.video_publications("pub")[0].upload_active;
+    assert_eq!(upload(), Some(false));
+    assert!(requests.0.lock().unwrap().is_empty());
+
+    router.add_video_output("tap", Arc::new(NullTap));
+    router.join_channel(1, "tap");
+    assert_eq!(upload(), Some(true));
+    assert_eq!(router.video_publications("pub")[0].viewer_count, Some(0));
+    assert_eq!(*requests.0.lock().unwrap(), [42]);
+
+    router.detach_peer("tap");
+    assert_eq!(upload(), Some(false));
+    router
+        .publish_video("pub", SLOT_CAM, generation, false)
+        .unwrap();
+    camera.0.store(true, Ordering::Release);
+    reading.join().unwrap();
+}
