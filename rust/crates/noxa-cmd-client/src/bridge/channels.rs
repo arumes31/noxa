@@ -7,8 +7,8 @@ use noxa_client::settings::valid_overlay_color;
 use noxa_netproto::MemberVoiceSet;
 use noxa_ui::{
     ActiveCallState, CenterViewMode, ChannelKind, ChannelTreeItem, ComposerScope,
-    ConfirmDialogState, DialogState, MemberEntry, PresenceStatus, ServerTabState, ToastTone,
-    sanitize_display_text,
+    ConfirmDialogState, DialogState, MemberEntry, PokeDialog, PresenceStatus, ServerTabState,
+    ToastTone, sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -494,6 +494,8 @@ impl ClientUiBridge {
             server_name: String,
             #[serde(default)]
             server_version: String,
+            #[serde(default)]
+            can_set_invisible: bool,
             #[serde(default, deserialize_with = "null_default")]
             root_channels: Vec<SnapChannel>,
             #[serde(default, deserialize_with = "null_default")]
@@ -545,6 +547,7 @@ impl ClientUiBridge {
                 .min(self.ui_state.servers.len() - 1)
         };
 
+        self.ui_state.servers[target_idx].can_set_invisible = snap.can_set_invisible;
         let tab_id = self.ui_state.servers[target_idx].tab_id.clone();
         let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
         let is_active_tab = target_idx == self.ui_state.active_server_idx;
@@ -1206,30 +1209,41 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_poke_member(&mut self, client_id: String, nickname: String) {
-        if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+    pub(super) fn action_open_poke(&mut self, client_id: String, nickname: String) {
+        if let Some(srv) = self.ui_state.active_server()
             && !client_id.is_empty()
-            && self.app.connected()
         {
-            let app = Arc::clone(&self.app);
-            let tx = self.event_tx.clone();
-            let repaint = Arc::clone(&self.repaint_ctx);
-            let _ = self.spawn_task(async move {
-                let result = app
-                    .poke_for_tab(&tab_id, &client_id, "Poke!")
-                    .await
-                    .map(|_| format!("Poked {nickname}"));
-                let _ = tx
-                    .send(BridgeEvent::AsyncOutcome(
-                        BridgeAsyncOutcome::MutationNotice {
-                            title: "Poke".to_owned(),
-                            result,
-                        },
-                    ))
-                    .await;
-                wake_repaint(&repaint);
+            self.ui_state.dialog = DialogState::Poke(PokeDialog {
+                tab_id: srv.tab_id.clone(),
+                client_id,
+                nickname,
+                message: String::new(),
             });
         }
+    }
+
+    pub(super) fn action_poke_member(&mut self, dialog: PokeDialog) {
+        let PokeDialog {
+            tab_id,
+            client_id,
+            nickname,
+            message,
+        } = dialog;
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let result = app
+                .poke_for_tab(&tab_id, &client_id, &message)
+                .await
+                .map(|_| format!("Poked {nickname}"));
+            let outcome = BridgeAsyncOutcome::MutationNotice {
+                title: "Poke".to_owned(),
+                result,
+            };
+            let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
+            wake_repaint(&repaint);
+        });
     }
 
     pub(super) fn action_move_member_to_my_channel(&mut self, client_id: String) {

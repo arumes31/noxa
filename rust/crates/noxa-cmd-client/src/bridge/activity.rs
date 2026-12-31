@@ -23,6 +23,7 @@ use super::events::{
 };
 use super::files::extract_file_attachments;
 use super::helpers::{current_unix_ms, format_unix_ms_timestamp, parse_json_payload, shorten_uid};
+use super::own_status::StatusChange;
 use super::{ChatScope, ClientUiBridge};
 
 const TYPING_TTL_MS: u64 = 4500;
@@ -138,11 +139,13 @@ pub(super) struct Activity {
     pub(super) seen_group_news: VecDeque<(String, String, i64)>,
     pub(super) caught_up: HashMap<(String, String), i64>,
     pub(super) group_reads: HashMap<(String, String), GroupRead>,
+    pub(super) group_removals: HashMap<(String, String), u32>,
+    pub(super) status_retry_at: u64,
     avatars_asked: HashSet<(String, String)>,
     pub(super) discussions_in_flight: HashSet<(String, i64)>,
     last_input: u64,
     idle_handled: bool,
-    auto_away: HashSet<String>,
+    pub(super) auto_away: HashSet<String>,
     nick_history_due: Option<u64>,
 }
 
@@ -1193,59 +1196,7 @@ impl ClientUiBridge {
 
     // --- Own status -----------------------------------------------------------------------------
 
-    pub(super) fn action_set_status(&mut self, status: &str, message: String) {
-        let tab_id = self.active_tab_id();
-        self.activity.auto_away.remove(&tab_id);
-        self.send_status(tab_id, status, message, false);
-    }
-
-    fn send_status(&mut self, tab_id: String, status: &str, message: String, automatic: bool) {
-        // The protocol calls "online" the empty status.
-        let status = if status == "online" { "" } else { status }.to_owned();
-        let app = Arc::clone(&self.app);
-        let tx = self.event_tx.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.spawn_task(async move {
-            let result = app.set_status_for_tab(&tab_id, &status, &message).await;
-            let outcome = BridgeAsyncOutcome::StatusSet {
-                tab_id,
-                status,
-                automatic,
-                result,
-            };
-            let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
-            wake_repaint(&repaint);
-        });
-    }
-
-    pub(super) fn outcome_status_set(
-        &mut self,
-        tab_id: &str,
-        status: &str,
-        automatic: bool,
-        result: Result<(), String>,
-    ) {
-        if let Err(err) = result {
-            self.activity.auto_away.remove(tab_id);
-            self.push_toast("Status", &format!("Status failed: {err}"), ToastTone::Warn);
-            return;
-        }
-        if let Some(me) = self
-            .ui_state
-            .servers
-            .iter_mut()
-            .find(|s| s.tab_id == tab_id)
-            .and_then(|s| s.members.iter_mut().find(|m| m.is_self))
-        {
-            me.presence = presence_from_str(status);
-        }
-        if automatic && status == "away" {
-            let minutes = self.app.get_settings().auto_away_minutes;
-            self.push_system_line(tab_id, &format!("auto-away after {minutes} min idle"));
-        }
-    }
-
-    fn own_presence(&self) -> Option<PresenceStatus> {
+    pub(super) fn own_presence(&self) -> Option<PresenceStatus> {
         let srv = self.ui_state.active_server().filter(|s| s.connected)?;
         let me = srv.members.iter().find(|m| m.is_self)?;
         Some(me.presence)
@@ -1259,7 +1210,7 @@ impl ClientUiBridge {
         if self.own_presence() == Some(PresenceStatus::Away)
             && self.activity.auto_away.remove(&tab_id)
         {
-            self.send_status(tab_id, "online", String::new(), true);
+            self.send_status(tab_id, "online", String::new(), StatusChange::Automatic);
         }
     }
 
@@ -1282,7 +1233,8 @@ impl ClientUiBridge {
         if self.own_presence() == Some(PresenceStatus::Online) {
             let tab_id = self.active_tab_id();
             self.activity.auto_away.insert(tab_id.clone());
-            self.send_status(tab_id, "away", AUTO_AWAY_SENTINEL.to_owned(), true);
+            let message = AUTO_AWAY_SENTINEL.to_owned();
+            self.send_status(tab_id, "away", message, StatusChange::Automatic);
         }
     }
 
@@ -1299,6 +1251,7 @@ impl ClientUiBridge {
         self.pump_reads(now);
         self.pump_offline_batches(now);
         self.pump_auto_away(now);
+        self.pump_status_expiry(now, current_unix_ms());
         if self.activity.nick_history_due.is_some_and(|due| due <= now) {
             self.activity.nick_history_due = None;
             self.save_contact_names();
@@ -1384,14 +1337,18 @@ mod tests {
         assert!(bridge.activity.auto_away.is_empty());
         bridge.pump_auto_away(start + 5 * 60_000);
         assert!(bridge.activity.auto_away.contains("t"));
-        bridge.outcome_status_set("t", "away", true, Ok(()));
+        bridge.outcome_status_set("t", "away", StatusChange::Automatic, Ok(()));
         assert_eq!(bridge.own_presence(), Some(PresenceStatus::Away));
         bridge.note_activity();
         assert!(bridge.activity.auto_away.is_empty());
 
         // An absence the user chose is not undone by input.
-        bridge.action_set_status("away", String::new());
-        bridge.outcome_status_set("t", "away", false, Ok(()));
+        bridge.action_set_status("away", String::new(), 0);
+        let manual = StatusChange::Manual {
+            message: String::new(),
+            expires_at: 0,
+        };
+        bridge.outcome_status_set("t", "away", manual, Ok(()));
         bridge.note_activity();
         assert_eq!(bridge.own_presence(), Some(PresenceStatus::Away));
         bridge.shutdown().await;

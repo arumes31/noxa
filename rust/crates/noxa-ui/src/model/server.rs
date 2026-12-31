@@ -322,6 +322,9 @@ pub struct ServerTabState {
     /// Channels in which the user may delete the messages of others.
     #[serde(default)]
     pub moderated_channels: BTreeSet<i64>,
+    /// The server lets the user appear offline.
+    #[serde(default)]
+    pub can_set_invisible: bool,
 }
 
 impl ServerTabState {

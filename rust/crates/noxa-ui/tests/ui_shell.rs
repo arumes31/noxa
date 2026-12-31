@@ -11,12 +11,13 @@ use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus, validate_settin
 use noxa_ui::{
     ANIMATION_FPS, ActiveCallState, AdminRoleEntry, AdminTab, AnimationClock, AttachmentItem,
     AuditLogEntry, BanEntry, BlockedPerson, ButtonVariant, CenterViewMode, ChannelKind,
-    ChannelTreeItem, ChatMessageItem, ComposerScope, ConfirmDialogState, ConnectionQuality,
-    DeliveryReceipt, DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkedDeviceEntry,
-    LocalIdentityItem, MAX_TOASTS, MemberEntry, ModerationDialog, ModerationKind, ModerationRights,
-    NativeHotkeyCapture, NoxaUiShell, PollItem, PollOptionItem, PresenceStatus, ReactionChip,
-    ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit,
-    ServerTabState, SettingsTab, SoundCategory, SpeakingRingState, SpeechLocale, StageLayout,
+    ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ComposerScope, ConfirmDialogState,
+    ConnectionQuality, DeliveryReceipt, DialogState, DmConversationItem, E2eeBadgeState, Icon,
+    LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS, MemberEntry, ModerationDialog,
+    ModerationKind, ModerationRights, NativeHotkeyCapture, NoxaUiShell, OwnStatus, PokeDialog,
+    PollItem, PollOptionItem, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt,
+    SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab,
+    SoundCategory, SpeakingRingState, SpeechLocale, StageLayout, StatusDialog, StatusExpiry,
     StreamQuality, Theme, ThemeId, ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState,
     UpdateCountdownAnim, UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary,
     WebhookEntry, alternate_ease_in_out, build_font_definitions, button,
@@ -5208,6 +5209,197 @@ fn moderation_dialog_returns_reason_and_duration_and_the_block_list_removes_peop
         unique_id: "u-eve".to_owned(),
         blocked: false,
     }));
+}
+
+#[test]
+fn status_dialog_offers_only_what_is_allowed_and_sends_text_and_end() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    let dialog = StatusDialog {
+        tab_id: state.active_server().unwrap().tab_id.clone(),
+        status: OwnStatus::Busy,
+        message: " in a meeting ".to_owned(),
+        expiry: StatusExpiry::Custom,
+        custom_minutes: "soon".to_owned(),
+    };
+    state.dialog = DialogState::Status(dialog.clone());
+    let sent = |actions: Vec<UiAction>| {
+        actions.into_iter().find_map(|a| match a {
+            UiAction::SetStatus {
+                status,
+                message,
+                expires_at,
+            } => Some((status, message, expires_at)),
+            _ => None,
+        })
+    };
+    // Not a number of minutes: nothing to set yet.
+    assert_eq!(sent(click_label(&ctx, &mut shell, &mut state, "Set")), None);
+    assert!(matches!(state.dialog, DialogState::Status(_)));
+
+    state.dialog = DialogState::Status(StatusDialog {
+        expiry: StatusExpiry::Never,
+        ..dialog.clone()
+    });
+    let set = sent(click_label(&ctx, &mut shell, &mut state, "Set"));
+    let expected = ("busy".to_owned(), "in a meeting".to_owned(), 0);
+    assert_eq!(set, Some(expected));
+    assert_eq!(state.dialog, DialogState::None);
+
+    for allowed in [false, true] {
+        state.active_server_mut().unwrap().can_set_invisible = allowed;
+        state.dialog = DialogState::Status(dialog.clone());
+        let _ = click_label(&ctx, &mut shell, &mut state, "Busy");
+        let input = raw_input_sized(1400.0, 900.0);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+        let offered = find_ak_node_rect(&out, "Invisible (admin only)").is_some();
+        assert_eq!(offered, allowed);
+        let _ = click_label(&ctx, &mut shell, &mut state, "Away");
+    }
+}
+
+#[test]
+fn status_ends_after_the_chosen_time_in_local_time() {
+    const HOUR: i64 = 60 * 60_000;
+    let at = |expiry: StatusExpiry, custom: &str| expiry.expires_at(22 * HOUR, 60, custom);
+    assert_eq!(at(StatusExpiry::Never, ""), Some(0));
+    assert_eq!(at(StatusExpiry::FourHours, ""), Some(26 * HOUR));
+    // 23:00 local time: one hour is left of today.
+    assert_eq!(at(StatusExpiry::Today, ""), Some(23 * HOUR - 1));
+    assert_eq!(
+        at(StatusExpiry::Custom, " 90 "),
+        Some(22 * HOUR + 90 * 60_000)
+    );
+    assert_eq!(
+        at(StatusExpiry::Custom, "999999"),
+        Some((22 + 7 * 24) * HOUR)
+    );
+    for bad in ["", "0", "-5", "x"] {
+        assert_eq!(at(StatusExpiry::Custom, bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn poke_dialog_takes_a_message_and_enter_sends_it() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    let poke = PokeDialog {
+        tab_id: state.active_server().unwrap().tab_id.clone(),
+        client_id: "c-bob".to_owned(),
+        nickname: "Bob".to_owned(),
+        message: String::new(),
+    };
+    state.dialog = DialogState::Poke(poke.clone());
+    let mut frame = |state: &mut UiState, events: Vec<egui::Event>| {
+        let mut input = raw_input_sized(1400.0, 900.0);
+        input.events = events;
+        run_shell_frame(&ctx, &mut shell, state, input, 0.5).1
+    };
+    // The field has the focus without a click.
+    let _ = frame(&mut state, vec![]);
+    let _ = frame(&mut state, vec![egui::Event::Text("coffee?".to_owned())]);
+    let enter = egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let actions = frame(&mut state, vec![enter]);
+    let sent = PokeDialog {
+        message: "coffee?".to_owned(),
+        ..poke.clone()
+    };
+    assert!(actions.contains(&UiAction::PokeMember(sent)), "{actions:?}");
+    assert_eq!(state.dialog, DialogState::None);
+
+    // The dialog of a server that is no longer in view goes away.
+    state.dialog = DialogState::Poke(PokeDialog {
+        tab_id: "another".to_owned(),
+        ..poke
+    });
+    let _ = frame(&mut state, vec![]);
+    assert_eq!(state.dialog, DialogState::None);
+}
+
+#[test]
+fn channel_notifications_open_from_the_menu_and_a_muted_channel_is_marked() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    let srv = state.active_server_mut().unwrap();
+    srv.addr = "a.example:1".to_owned();
+    let tab_id = srv.tab_id.clone();
+    let channel = srv
+        .channels
+        .iter()
+        .find(|c| c.kind == ChannelKind::Text)
+        .unwrap();
+    let (id, name) = (channel.id, channel.name.clone());
+    let size = (1400.0, 900.0);
+    let mut row = format!("Text channel {name}");
+    for muted in [false, true] {
+        if muted {
+            let over = noxa_client::settings::ChannelOverride {
+                muted: true,
+                ..Default::default()
+            };
+            let map = &mut state.settings_draft.settings.channel_notify;
+            map.insert(format!("a.example:1#{id}"), over);
+            row.push_str(", notifications off");
+            let font = egui::FontId::proportional(14.0);
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "🔕")));
+        }
+        let input = raw_input_sized(size.0, size.1);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+        assert!(find_ak_node_rect(&out, &row).is_some(), "{row}");
+    }
+    let input = raw_input_sized(size.0, size.1);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    let pos = find_ak_node_rect(&out, &row).unwrap().center();
+    for pressed in [true, false] {
+        let mut input = raw_input_sized(size.0, size.1);
+        input.events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    }
+    let actions = click_label(&ctx, &mut shell, &mut state, "Notifications");
+    assert!(
+        actions.contains(&UiAction::OpenChannelNotify(id)),
+        "{actions:?}"
+    );
+
+    let dialog = ChannelNotifyDialog {
+        tab_id,
+        channel_id: id,
+        channel_name: name,
+        joins: "off".to_owned(),
+        watch_threshold: 4,
+        ..Default::default()
+    };
+    state.dialog = DialogState::ChannelNotify(dialog.clone());
+    let _ = click_label(&ctx, &mut shell, &mut state, "Mute channel entirely");
+    let actions = click_label(&ctx, &mut shell, &mut state, "Save");
+    let saved = ChannelNotifyDialog {
+        muted: true,
+        ..dialog
+    };
+    assert!(
+        actions.contains(&UiAction::SaveChannelNotify(saved)),
+        "{actions:?}"
+    );
 }
 
 #[test]

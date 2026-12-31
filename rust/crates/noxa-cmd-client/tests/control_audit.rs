@@ -264,7 +264,8 @@ controls! {
     UiAction::ToggleDetailsPanel, UiAction::ToggleDetailsPanel, none, Changes("ui.servers.0.details_open");
     UiAction::SelectMember(_), UiAction::SelectMember(Some(text("uid-other"))), none, Changes("ui.servers.0.selected_member_uid");
     UiAction::OpenMemberDm(_), UiAction::OpenMemberDm(text("uid-other")), none, Changes("ui.servers.0.active_dm_id");
-    UiAction::PokeMember { .. }, UiAction::PokeMember { client_id: text(OTHER), nickname: text("Other") }, none, ServerSays("not");
+    UiAction::OpenPoke { .. }, UiAction::OpenPoke { client_id: text(OTHER), nickname: text("Other") }, none, Changes("ui.dialog");
+    UiAction::PokeMember(_), UiAction::PokeMember(PokeDialog { tab_id: text("tab-1"), client_id: text(OTHER), nickname: text("Other"), message: text("hi") }), none, ServerSays("not");
     UiAction::DismissPokes, UiAction::DismissPokes, |c| ui(c).incoming_pokes = vec![PokeEntry::default()], Changes("ui.incoming_pokes");
     UiAction::MoveMemberToMyChannel { .. }, UiAction::MoveMemberToMyChannel { client_id: text(OTHER) }, none, Sends(MSG_MOVE_CLIENT);
     UiAction::KickMemberFromChannel { .. }, UiAction::KickMemberFromChannel { client_id: text(OTHER) }, none, Changes("ui.dialog");
@@ -281,7 +282,11 @@ controls! {
     UiAction::ToggleCompactMode, UiAction::ToggleCompactMode, none, Changes("disk.settings.json");
     UiAction::ToggleDnd, UiAction::ToggleDnd, none, Changes("disk.settings.json");
     // The member entry changes only after the server has confirmed it.
-    UiAction::SetStatus { .. }, UiAction::SetStatus { status: text("busy"), message: String::new() }, none, Changes("ui.servers.0.members");
+    UiAction::SetStatus { .. }, UiAction::SetStatus { status: text("busy"), message: String::new(), expires_at: 0 }, none, Changes("ui.servers.0.members");
+    UiAction::OpenStatusDialog, UiAction::OpenStatusDialog, none, Changes("ui.dialog");
+    UiAction::OpenChannelNotify(_), UiAction::OpenChannelNotify(CHANNEL), none, Changes("ui.dialog");
+    UiAction::SaveChannelNotify(_), UiAction::SaveChannelNotify(ChannelNotifyDialog { tab_id: text("tab-1"), channel_id: CHANNEL, muted: true, ..Default::default() }),
+        |c| c.bridge.dispatch_ui_action(UiAction::OpenChannelNotify(CHANNEL)), Changes("disk.settings.json");
     UiAction::ToggleAlwaysOnTop, UiAction::ToggleAlwaysOnTop, none, Changes("host.always_on_top");
     UiAction::DisconnectCurrentTab, UiAction::DisconnectCurrentTab, none, Elsewhere("last_actions");
 

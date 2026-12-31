@@ -733,6 +733,7 @@ async fn voice_works_from_microphone_to_speaker() {
 
     // Invisible people have no encrypted voice; visible again starts it once.
     let show_as = |status: &str| UiAction::SetStatus {
+        expires_at: 0,
         status: status.to_owned(),
         message: String::new(),
     };

@@ -8,7 +8,7 @@ use noxa_client::app::SavedMessageReference;
 use super::admin::AdminTab;
 use super::call::{StageLayout, StreamQuality};
 use super::chat_tools::ChatToolAction;
-use super::dialogs::ModerationDialog;
+use super::dialogs::{ChannelNotifyDialog, ModerationDialog, PokeDialog};
 use super::links::PreviewKey;
 use super::server::ComposerScope;
 use super::settings::SettingsTab;
@@ -92,10 +92,14 @@ pub enum UiAction {
     ToggleDetailsPanel,
     SelectMember(Option<String>),
     OpenMemberDm(String),
-    PokeMember {
+    OpenPoke {
         client_id: String,
         nickname: String,
     },
+    PokeMember(PokeDialog),
+    OpenStatusDialog,
+    OpenChannelNotify(i64),
+    SaveChannelNotify(ChannelNotifyDialog),
     MoveMemberToMyChannel {
         client_id: String,
     },
@@ -134,6 +138,8 @@ pub enum UiAction {
     SetStatus {
         status: String,
         message: String,
+        /// Unix milliseconds, 0 for never.
+        expires_at: i64,
     },
     ClosePoll(u64),
     ToggleAlwaysOnTop,
@@ -395,14 +401,20 @@ impl fmt::Debug for UiAction {
             Self::ToggleDetailsPanel => f.write_str("ToggleDetailsPanel"),
             Self::SelectMember(v) => f.debug_tuple("SelectMember").field(v).finish(),
             Self::OpenMemberDm(v) => f.debug_tuple("OpenMemberDm").field(v).finish(),
-            Self::PokeMember {
+            Self::OpenPoke {
                 client_id,
                 nickname,
             } => f
-                .debug_struct("PokeMember")
+                .debug_struct("OpenPoke")
                 .field("client_id", client_id)
                 .field("nickname", nickname)
                 .finish(),
+            Self::PokeMember(dialog) => f.debug_tuple("PokeMember").field(dialog).finish(),
+            Self::OpenStatusDialog => f.write_str("OpenStatusDialog"),
+            Self::OpenChannelNotify(v) => f.debug_tuple("OpenChannelNotify").field(v).finish(),
+            Self::SaveChannelNotify(dialog) => {
+                f.debug_tuple("SaveChannelNotify").field(dialog).finish()
+            }
             Self::MoveMemberToMyChannel { client_id } => f
                 .debug_struct("MoveMemberToMyChannel")
                 .field("client_id", client_id)
@@ -454,10 +466,15 @@ impl fmt::Debug for UiAction {
             Self::ToggleDnd => f.write_str("ToggleDnd"),
             Self::DismissAnnouncement => f.write_str("DismissAnnouncement"),
             Self::DismissPokes => f.write_str("DismissPokes"),
-            Self::SetStatus { status, message } => f
+            Self::SetStatus {
+                status,
+                message,
+                expires_at,
+            } => f
                 .debug_struct("SetStatus")
                 .field("status", status)
                 .field("message", message)
+                .field("expires_at", expires_at)
                 .finish(),
             Self::ClosePoll(v) => f.debug_tuple("ClosePoll").field(v).finish(),
             Self::ToggleAlwaysOnTop => f.write_str("ToggleAlwaysOnTop"),

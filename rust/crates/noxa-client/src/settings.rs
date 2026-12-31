@@ -135,6 +135,14 @@ pub struct ChannelOverride {
     pub watch_threshold: i32,
 }
 
+/// A status of the user that ends at `expires_at` (Unix milliseconds).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusExpiryRecord {
+    pub unique_id: String,
+    pub server: String,
+    pub expires_at: i64,
+}
+
 /// One entry of the connect history (max 10, no passwords).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentServer {
@@ -428,6 +436,9 @@ pub struct Settings {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub channel_notify: BTreeMap<String, ChannelOverride>,
+    /// When the own status clears by itself. The server has no such field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_expiry: Option<StatusExpiryRecord>,
     #[serde(
         default,
         deserialize_with = "deserialize_null_values",
@@ -650,6 +661,7 @@ pub fn default_settings() -> Settings {
 
         notify_matrix: BTreeMap::new(),
         channel_notify: BTreeMap::new(),
+        status_expiry: None,
         keywords: BTreeMap::new(),
         alpha_dismissed: String::new(),
         mobile_hint: String::new(),
