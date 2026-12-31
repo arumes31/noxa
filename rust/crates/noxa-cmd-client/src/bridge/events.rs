@@ -24,6 +24,7 @@ use noxa_ui::{
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use super::channel_access::ChannelAccessOutcome;
 use super::cues::NameRequest;
 use super::own_status::StatusChange;
 use super::tabs::extract_payload_tab_id;
@@ -303,6 +304,10 @@ pub enum BridgeAsyncOutcome {
     ChannelFormLoaded {
         seq: u64,
         result: Result<Box<RoleChannelState>, String>,
+    },
+    ChannelAccess {
+        serial: u64,
+        outcome: ChannelAccessOutcome,
     },
     ChannelFormSaved {
         seq: u64,

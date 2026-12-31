@@ -4,6 +4,7 @@
 mod account;
 mod activity;
 mod admin;
+mod channel_access;
 mod channel_form;
 mod channel_notify;
 mod channels;
@@ -388,6 +389,7 @@ pub struct ClientUiBridge {
     shutdown_jitter_by_tab: HashMap<String, u64>,
     pending_confirm: Option<(String, PendingConfirmAction)>,
     channel_form: channel_form::ChannelFormContext,
+    channel_access: channel_access::ChannelAccessContext,
     pending_invite: Option<invite_links::PendingInvite>,
     pending_connect: Option<PendingConnectContext>,
     /// Server of the login form and the "remember" value last derived for it.
@@ -867,6 +869,7 @@ impl ClientUiBridge {
             shutdown_jitter_by_tab: HashMap::new(),
             pending_confirm: None,
             channel_form: channel_form::ChannelFormContext::default(),
+            channel_access: channel_access::ChannelAccessContext::default(),
             pending_invite: None,
             pending_connect: None,
             remember_hint: (String::new(), false),

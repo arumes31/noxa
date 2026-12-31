@@ -392,6 +392,9 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::ChannelFormLoaded { seq, result } => {
                 self.outcome_channel_form_loaded(seq, result);
             }
+            BridgeAsyncOutcome::ChannelAccess { serial, outcome } => {
+                self.outcome_channel_access(serial, outcome);
+            }
             BridgeAsyncOutcome::ChannelFormSaved {
                 seq,
                 tab_id,
@@ -579,6 +582,8 @@ impl ClientUiBridge {
                 self.action_open_channel_editor(noxa_ui::ChannelFormKind::Edit, channel_id);
             }
             UiAction::SubmitChannelForm => self.action_submit_channel_form(),
+            UiAction::OpenChannelAccess(channel_id) => self.action_open_channel_access(channel_id),
+            UiAction::ChannelAccess(action) => self.action_channel_access(action),
             UiAction::OpenDirectMessages => self.action_open_direct_messages(),
             UiAction::SelectDmConversation(dm_id) => self.action_select_dm_conversation(dm_id),
             UiAction::StartNewDm => self.action_start_new_dm(),

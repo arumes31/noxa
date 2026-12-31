@@ -6,7 +6,9 @@ use std::time::Duration;
 use egui::{Id, Key, Modifiers, Ui};
 
 use crate::animations::{AnimationClock, PACED_FRAME_INTERVAL_SECS};
-use crate::model::{CenterViewMode, ComposerPanel, DialogState, SettingsTab, UiAction, UiState};
+use crate::model::{
+    AccessAction, CenterViewMode, ComposerPanel, DialogState, SettingsTab, UiAction, UiState,
+};
 use crate::theme::{Theme, install_fonts};
 use crate::views;
 use crate::widgets::{ButtonVariant, button, toast_overlay};
@@ -516,6 +518,11 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
     if state.dialog != DialogState::None && take_escape() {
         // Updater modal cannot be dismissed while actively downloading/verifying/installing (`updater.js`).
         if state.dialog == DialogState::Updater && state.updater.phase.locks_modal_close() {
+            return;
+        }
+        // Unsaved access rules are not dropped without a question.
+        if state.dialog == DialogState::ChannelAccess {
+            actions.push(UiAction::ChannelAccess(AccessAction::Close));
             return;
         }
         let prev = std::mem::replace(&mut state.dialog, DialogState::None);

@@ -6583,8 +6583,9 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
     // Win+Delete is a shortcut: egui does not see the Win key.
     for (key, spec, expected) in [
         (Key::Escape, "F9", "Win+E"),
+        (Key::Escape, "Win+Delete", "Win+E"),
         (Key::Delete, "Win+Delete", "Win+Delete"),
-        (Key::Delete, "F9", ""),
+        (Key::Delete, "Win+E", ""),
     ] {
         let mut all_up = raw_input_sized(sz.0, sz.1);
         all_up.events.push(Event::WindowFocused(false));
@@ -7489,4 +7490,103 @@ fn server_info_client_info_and_server_deafen_ui() {
         ),
         "Connection info button must emit OpenClientInfo: {conn_acts:?}"
     );
+}
+
+#[test]
+fn the_access_editor_saves_only_what_was_shown() {
+    use noxa_ui::{
+        AccessAction, AccessCell, AccessPreset, AccessRole, AccessRow, ChannelAccessState,
+    };
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    let size = (1400.0, 900.0);
+    let mut click = |state: &mut UiState, label: &str| {
+        let mut out = None;
+        for _ in 0..3 {
+            let input = raw_input_sized(size.0, size.1);
+            out = Some(run_shell_frame(&ctx, &mut shell, state, input, 0.2).0);
+        }
+        let button = find_ak_node_rect(&out.unwrap(), label)
+            .unwrap_or_else(|| panic!("no control \"{label}\""));
+        click_at(&ctx, &mut shell, state, button.center(), size).1
+    };
+    state.dialog = DialogState::ChannelAccess;
+    state.channel_access = ChannelAccessState {
+        channel_name: "Lobby".to_owned(),
+        loaded: true,
+        dirty: true,
+        roles: vec![AccessRole {
+            id: 1,
+            name: "Everyone".to_owned(),
+            hint: String::new(),
+        }],
+        rows: vec![AccessRow {
+            label: "Voice".to_owned(),
+            cells: vec![AccessCell {
+                allowed: true,
+                custom: false,
+                enabled: true,
+            }],
+        }],
+        presets: vec![noxa_ui::AccessChoice {
+            value: AccessPreset::Private,
+            label: "Private".to_owned(),
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+    let save = UiAction::ChannelAccess(AccessAction::Save);
+    assert!(!click(&mut state, "Save").contains(&save));
+    state.channel_access.reviewed = true;
+    assert!(click(&mut state, "Save").contains(&save));
+
+    let toggle = UiAction::ChannelAccess(AccessAction::Toggle { row: 0, role_id: 1 });
+    assert!(click(&mut state, "Voice for Everyone").contains(&toggle));
+    let preset = UiAction::ChannelAccess(AccessAction::Preset(AccessPreset::Private));
+    assert!(click(&mut state, "Private").contains(&preset));
+}
+
+#[test]
+fn channel_menus_offer_access_only_to_those_who_may_change_it() {
+    let size = (1400.0, 900.0);
+    for (channel, may_change) in [(0, true), (0, false), (1, true), (1, false)] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut shell = NoxaUiShell::default();
+        let mut state = sample_workspace_state(1);
+        state.servers[0].channels[channel].can_manage_access = may_change;
+        let name = state.servers[0].channels[channel].name.clone();
+        let mut frame = |events: Vec<Event>| {
+            let mut input = raw_input_sized(size.0, size.1);
+            input.events = events;
+            run_shell_frame(&ctx, &mut shell, &mut state, input, 0.2).0
+        };
+        frame(Vec::new());
+        let out = frame(Vec::new());
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let row = nodes.iter().find_map(|(_, node)| {
+            let label = node.label().or(node.value()).unwrap_or_default();
+            let bounds = node.bounds().filter(|b| b.x1 < 400.0)?;
+            (label.contains(" channel ") && label.contains(&name)).then_some(bounds)
+        });
+        let row = row.unwrap_or_else(|| panic!("no row for {name}"));
+        let pos = Pos2::new(row.x0 as f32 + 40.0, ((row.y0 + row.y1) / 2.0) as f32);
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        let menu = frame(Vec::new());
+        assert!(find_ak_node_rect(&menu, "Copy channel ID").is_some());
+        let offered = find_ak_node_rect(&menu, "Channel access…").is_some();
+        assert_eq!(offered, may_change, "{name}");
+    }
 }

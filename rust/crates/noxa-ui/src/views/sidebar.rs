@@ -1003,6 +1003,12 @@ pub fn render(
                                                     enabled: true,
                                                 },
                                                 ContextMenuItem {
+                                                    id: "access_ch".to_owned(),
+                                                    label: "Channel access…".to_owned(),
+                                                    danger: false,
+                                                    enabled: true,
+                                                },
+                                                ContextMenuItem {
                                                     id: "delete_ch".to_owned(),
                                                     label: "Delete channel…".to_owned(),
                                                     danger: true,
@@ -1014,8 +1020,14 @@ pub fn render(
                                             }
                                             if ch_id <= 0 || !ch.system_kind.is_empty() {
                                                 items.retain(|it| {
-                                                    it.id != "delete_ch" && it.id != "edit_ch"
+                                                    !matches!(
+                                                        it.id.as_str(),
+                                                        "delete_ch" | "edit_ch" | "access_ch"
+                                                    )
                                                 });
+                                            }
+                                            if !ch.can_manage_access {
+                                                items.retain(|it| it.id != "access_ch");
                                             }
                                             if let Some(act) = context_menu_items(ui, theme, &items)
                                             {
@@ -1041,6 +1053,8 @@ pub fn render(
                                                         .push(UiAction::CopyText(srv.addr.clone())),
                                                     "edit_ch" => deferred_actions
                                                         .push(UiAction::EditChannelPrompt(ch_id)),
+                                                    "access_ch" => deferred_actions
+                                                        .push(UiAction::OpenChannelAccess(ch_id)),
                                                     "delete_ch" => deferred_actions.push(
                                                         UiAction::DeleteChannelPrompt {
                                                             channel_id: ch_id,
@@ -1748,6 +1762,14 @@ pub fn render(
                                                     danger: false,
                                                     enabled: true,
                                                 });
+                                                if ch.can_manage_access {
+                                                    items.push(ContextMenuItem {
+                                                        id: "access_ch".to_owned(),
+                                                        label: "Channel access…".to_owned(),
+                                                        danger: false,
+                                                        enabled: true,
+                                                    });
+                                                }
                                                 items.push(ContextMenuItem {
                                                     id: "delete_ch".to_owned(),
                                                     label: "Delete channel…".to_owned(),
@@ -1776,6 +1798,8 @@ pub fn render(
                                                         .push(UiAction::CopyText(srv.addr.clone())),
                                                     "edit_ch" => deferred_actions
                                                         .push(UiAction::EditChannelPrompt(ch_id)),
+                                                    "access_ch" => deferred_actions
+                                                        .push(UiAction::OpenChannelAccess(ch_id)),
                                                     "delete_ch" => deferred_actions.push(
                                                         UiAction::DeleteChannelPrompt {
                                                             channel_id: ch_id,

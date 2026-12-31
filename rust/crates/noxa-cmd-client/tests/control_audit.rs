@@ -257,6 +257,8 @@ controls! {
     UiAction::CollapseAllChannels(_), UiAction::CollapseAllChannels(true), none, Changes("ui.servers.0.channels");
     UiAction::CreateChannelPrompt, UiAction::CreateChannelPrompt, none, Sends(MSG_ROLE_CHANNEL_QUERY);
     UiAction::EditChannelPrompt(_), UiAction::EditChannelPrompt(CHANNEL), none, Sends(MSG_ROLE_CHANNEL_QUERY);
+    UiAction::OpenChannelAccess(_), UiAction::OpenChannelAccess(CHANNEL), none, Sends(MSG_ROLE_QUERY);
+    UiAction::ChannelAccess(_), UiAction::ChannelAccess(AccessAction::Check), none, Elsewhere("channel_access.rs");
     UiAction::SubmitChannelForm, UiAction::SubmitChannelForm, none, Elsewhere("channel_form.rs");
     UiAction::OpenDirectMessages, UiAction::OpenDirectMessages, none, Elsewhere("client_host_e2e.rs: wave_c1_e2ee_dm_send_receive");
     UiAction::SelectDmConversation(_), UiAction::SelectDmConversation(text("dm")), none, Changes("ui.servers.0.active_dm_id");

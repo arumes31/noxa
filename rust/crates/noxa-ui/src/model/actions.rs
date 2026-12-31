@@ -86,6 +86,9 @@ pub enum UiAction {
     EditChannelPrompt(i64),
     /// Sends what the channel dialog (`UiState::channel_form`) holds.
     SubmitChannelForm,
+    OpenChannelAccess(i64),
+    /// Something done in the open access editor.
+    ChannelAccess(super::AccessAction),
     OpenDirectMessages,
     SelectDmConversation(String),
     StartNewDm,
@@ -407,6 +410,8 @@ impl fmt::Debug for UiAction {
             Self::CreateChannelPrompt => f.write_str("CreateChannelPrompt"),
             Self::EditChannelPrompt(v) => f.debug_tuple("EditChannelPrompt").field(v).finish(),
             Self::SubmitChannelForm => f.write_str("SubmitChannelForm"),
+            Self::OpenChannelAccess(v) => f.debug_tuple("OpenChannelAccess").field(v).finish(),
+            Self::ChannelAccess(v) => f.debug_tuple("ChannelAccess").field(v).finish(),
             Self::OpenDirectMessages => f.write_str("OpenDirectMessages"),
             Self::SelectDmConversation(v) => {
                 f.debug_tuple("SelectDmConversation").field(v).finish()

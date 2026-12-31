@@ -312,6 +312,8 @@ pub enum DialogState {
     ServerInfo,
     /// Contents in `UiState::client_info`.
     ClientInfo,
+    /// Contents in `UiState::channel_access`.
+    ChannelAccess,
 }
 
 /// Visual tone for toast notifications.

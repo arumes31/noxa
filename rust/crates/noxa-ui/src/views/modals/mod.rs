@@ -4,6 +4,7 @@
 mod about;
 mod admin;
 mod blocked;
+mod channel_access;
 mod channel_form;
 mod channel_notify;
 mod client_info;
@@ -35,6 +36,7 @@ use crate::widgets::{ButtonVariant, button, confirm_dialog, modal_frame};
 use about::render_about_modal;
 use admin::render_admin_modal;
 use blocked::render_blocked_people_modal;
+use channel_access::render_channel_access_modal;
 use channel_form::render_channel_form_modal;
 use channel_notify::render_channel_notify_modal;
 use client_info::render_client_info_modal;
@@ -164,6 +166,7 @@ pub fn render(
         DialogState::ChannelForm => render_channel_form_modal(ctx, theme, state, actions),
         DialogState::ServerInfo => render_server_info_modal(ctx, theme, state, actions),
         DialogState::ClientInfo => render_client_info_modal(ctx, theme, state, actions),
+        DialogState::ChannelAccess => render_channel_access_modal(ctx, theme, state, actions),
     }
 }
 
