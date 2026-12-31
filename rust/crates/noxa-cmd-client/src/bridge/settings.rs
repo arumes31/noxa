@@ -548,7 +548,7 @@ impl ClientUiBridge {
         let active_ptt_spec =
             noxa_client::desktop::hotkey_profile_specs(&effective, &active_profile)
                 .get("ptt")
-                .cloned()
+                .map(|s| s.trim().to_owned())
                 .unwrap_or_default();
         // If the user recorded a new draft PTT binding (e.g. `Space` over committed
         // `F8`), keeps it held, and leaves the Hotkeys tab before saving, remember
@@ -574,21 +574,23 @@ impl ClientUiBridge {
         let guard_ptt = self.should_guard_ptt_release(&effective, ui_awaiting);
         {
             let mut suppressed = self
-                .suppressed_ptt_spec
+                .suppressed_ptt_specs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if guard_ptt && !active_ptt_spec.trim().is_empty() {
-                *suppressed = Some(active_ptt_spec.clone());
-            } else if let Some(held_draft) = held_draft_ptt {
-                // Active profile currently overrides PTT with an unheld key (e.g.
-                // F8), while the recorded default PTT key (Space) is still held:
-                // keep Space in shared suppression so switching to default before
-                // releasing Space still suppresses it.
-                *suppressed = Some(held_draft);
-            } else if let Some(ref spec) = *suppressed
-                && self.hotkeys.spec_chord_pressed(spec) == Some(false)
+            suppressed.retain(|spec| self.hotkeys.spec_chord_pressed(spec) != Some(false));
+            if guard_ptt
+                && !active_ptt_spec.trim().is_empty()
+                && !suppressed.iter().any(|s| s == &active_ptt_spec)
             {
-                *suppressed = None;
+                suppressed.push(active_ptt_spec.clone());
+            }
+            if let Some(held_draft) = held_draft_ptt
+                && !suppressed.iter().any(|s| s == &held_draft)
+            {
+                // Keep the newly recorded default PTT chord tracked independently
+                // even when the active profile overrides PTT with another held key
+                // (e.g. both F8 and Space held simultaneously).
+                suppressed.push(held_draft);
             }
         }
         self.hotkeys_reapplying.store(true, Ordering::Release);
@@ -602,12 +604,10 @@ impl ClientUiBridge {
         if guard_ptt && self.hotkeys.action_chord_pressed(&effective, "ptt") == Some(false) {
             self.ptt_awaiting_release.store(false, Ordering::Release);
             let mut suppressed = self
-                .suppressed_ptt_spec
+                .suppressed_ptt_specs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if suppressed.as_deref() == Some(active_ptt_spec.as_str()) {
-                *suppressed = None;
-            }
+            suppressed.retain(|s| s != &active_ptt_spec);
         }
     }
 
@@ -666,17 +666,30 @@ impl ClientUiBridge {
         {
             self.recorded_ptt_guard_spec = None;
         }
-        // Clear tracked suppressed PTT chord once the OS confirms release.
+        // Clear tracked suppressed PTT chords once the OS confirms release.
+        // On non-passive backends where `spec_chord_pressed` returns `None`,
+        // only evict the currently active profile's PTT spec once its own real
+        // `ptt_up` cleared `ptt_awaiting_release`, preserving any other profile's
+        // independently held chord until that profile's PTT is released.
         {
+            let awaiting = self.ptt_awaiting_release.load(Ordering::Acquire);
+            let suspended = self.ui_state.settings_draft.hotkeys_suspended;
+            let effective = supported_hotkey_settings(&self.app.get_settings());
+            let active_profile = self.hotkeys.active_profile();
+            let active_ptt_spec =
+                noxa_client::desktop::hotkey_profile_specs(&effective, &active_profile)
+                    .get("ptt")
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default();
             let mut suppressed = self
-                .suppressed_ptt_spec
+                .suppressed_ptt_specs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref spec) = *suppressed
-                && self.hotkeys.spec_chord_pressed(spec) == Some(false)
-            {
-                *suppressed = None;
-            }
+            suppressed.retain(|spec| match self.hotkeys.spec_chord_pressed(spec) {
+                Some(false) => false,
+                Some(true) => true,
+                None => awaiting || suspended || spec != &active_ptt_spec,
+            });
         }
         // Disarm the post-recording PTT release guard once the OS backend
         // confirms the bound PTT chord is no longer pressed (covers the case
@@ -2834,6 +2847,25 @@ mod tests {
             &mut bridge,
             &backend,
             "apply Space under F8 profile then switch to default while Space held",
+        );
+
+        // Exit 6d: Both F8 (active profile PTT) AND Space (recorded default PTT)
+        // are held simultaneously when clicking Apply; releasing F8 and switching
+        // to `default` while Space remains held must still keep Space suppressed!
+        bridge.desktop_hooks.apply_hotkey_profile("alt-key");
+        backend.set_key(VK_F8, true);
+        arm_and_hold_space(&mut bridge, &backend);
+        let apply_both_held = bridge.ui_state().settings_draft.settings.clone();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(apply_both_held)));
+        bridge.drain_events();
+        backend.set_key(VK_F8, false);
+        backend.poll_all();
+        bridge.drain_events();
+        bridge.desktop_hooks.apply_hotkey_profile("default");
+        verify_blocked_until_release(
+            &mut bridge,
+            &backend,
+            "both F8 and Space held on Apply, release F8 then switch to default",
         );
     }
 

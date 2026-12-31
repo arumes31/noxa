@@ -6233,6 +6233,41 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         );
     }
 
+    // Unsupported egui keys (e.g. BrowserBack / F25) must also disarm the
+    // recorder with feedback instead of staying armed and stealing the next key.
+    {
+        let (hk_out_unsup, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        );
+        let rec_rect = find_topmost_rect(&hk_out_unsup, "Record").expect("Record before unsup");
+        let _ = click_at(&ctx, &mut shell, &mut ws, rec_rect.center(), sz);
+        let mut unsup_in = raw_input_sized(sz.0, sz.1);
+        unsup_in.events.push(Event::Key {
+            key: Key::BrowserBack,
+            physical_key: Some(Key::BrowserBack),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_shell_frame(&ctx, &mut shell, &mut ws, unsup_in, 0.016);
+        assert!(
+            ws.settings_draft.recording_hotkey_id.is_none(),
+            "unsupported key must disarm hotkey recorder"
+        );
+        assert!(
+            ws.settings_draft
+                .hotkey_capture_notice
+                .as_ref()
+                .is_some_and(|(slot, msg)| slot == "hk-ptt" && msg.contains("cannot be captured")),
+            "unsupported key must show capture notice: {:?}",
+            ws.settings_draft.hotkey_capture_notice
+        );
+    }
+
     // Tab and Shift+Tab must be captured by the recorder even though egui's
     // focus traversal inspects Tab during `begin_pass`.
     for (mods, expected) in [
@@ -6692,4 +6727,187 @@ fn chat_opens_at_the_newest_message_and_scrolls() {
     state.active_server_mut().unwrap().messages = all[..52].to_vec();
     let end = frames(&mut state, 20, 0.0, "a message arrives at the end");
     assert_eq!(newest(&end), Some(51), "the end follows new messages");
+}
+
+#[test]
+fn mic_check_ui_controls_loopback_record_play_and_auto_calibrate() {
+    use noxa_ui::{MicCheckPhase, VoiceAction};
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let sz = (1280.0, 800.0);
+    let mut ws = sample_workspace_state(2);
+    ws.dialog = DialogState::Settings;
+    ws.settings_draft.active_tab = SettingsTab::AudioVoice;
+    ws.settings_draft.settings.vad_threshold = 45.0;
+    ws.settings_draft.dirty = false;
+
+    let find_control_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
+        let ak = out.platform_output.accesskit_update.as_ref()?;
+        for (_, node) in &ak.nodes {
+            if matches!(
+                node.role(),
+                Role::Button | Role::Switch | Role::CheckBox | Role::RadioButton
+            ) && (node.label() == Some(label) || node.value() == Some(label))
+                && let Some(b) = node.bounds()
+            {
+                return Some(Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                ));
+            }
+        }
+        None
+    };
+
+    // Scroll down slightly so the "Test your microphone" section is centered in the viewport.
+    let mut move_in = raw_input_sized(sz.0, sz.1);
+    move_in
+        .events
+        .push(Event::PointerMoved(Pos2::new(sz.0 * 0.6, sz.1 * 0.5)));
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, move_in, 0.016);
+    let mut wheel = raw_input_sized(sz.0, sz.1);
+    wheel.events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -240.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, wheel, 0.016);
+    let mut out = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    )
+    .0;
+    for _ in 0..12 {
+        out = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        )
+        .0;
+    }
+
+    // 1. Clicking "Test microphone" emits StartMicTest { loopback: false }.
+    let test_rect =
+        find_control_rect(&out, "Test microphone").expect("Test microphone button must exist");
+    let (_, acts) = click_at(&ctx, &mut shell, &mut ws, test_rect.center(), sz);
+    assert!(
+        acts.contains(&UiAction::Voice(VoiceAction::StartMicTest {
+            loopback: false
+        })),
+        "Test microphone must emit StartMicTest: {acts:?}"
+    );
+
+    // 2. While Testing, Loopback toggle is enabled and emits SetMicLoopback(true),
+    //    and Stop emits StopMicCheck.
+    ws.voice.mic_check.phase = MicCheckPhase::Testing;
+    ws.voice.mic_check.device = "USB Mic".to_owned();
+    ws.voice.mic_check.level = 0.4;
+    ws.voice.mic_check.level_db = -18.5;
+    ws.voice.mic_check.quality = "Good".to_owned();
+    let (test_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let loop_rect = find_control_rect(&test_out, "Loopback test (hear yourself — use headphones!)")
+        .expect("Loopback switch must be rendered");
+    let (_, loop_acts) = click_at(&ctx, &mut shell, &mut ws, loop_rect.center(), sz);
+    assert!(
+        loop_acts.contains(&UiAction::Voice(VoiceAction::SetMicLoopback(true))),
+        "toggling loopback during live mic test must emit SetMicLoopback(true): {loop_acts:?}"
+    );
+    let stop_rect = find_control_rect(&test_out, "Stop").expect("Stop button during mic test");
+    let (_, stop_acts) = click_at(&ctx, &mut shell, &mut ws, stop_rect.center(), sz);
+    assert!(
+        stop_acts.contains(&UiAction::Voice(VoiceAction::StopMicCheck)),
+        "Stop button must emit StopMicCheck: {stop_acts:?}"
+    );
+
+    // 3. Idle: "Record 5 seconds" emits RecordMicSample; once recorded,
+    //    "Listen to recording" emits PlayMicSample.
+    ws.voice.mic_check.phase = MicCheckPhase::Idle;
+    ws.voice.mic_check.has_recording = false;
+    let (idle_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let rec_rect =
+        find_control_rect(&idle_out, "Record 5 seconds").expect("Record 5 seconds button");
+    let (_, rec_acts) = click_at(&ctx, &mut shell, &mut ws, rec_rect.center(), sz);
+    assert!(
+        rec_acts.contains(&UiAction::Voice(VoiceAction::RecordMicSample)),
+        "Record 5 seconds must emit RecordMicSample: {rec_acts:?}"
+    );
+
+    ws.voice.mic_check.has_recording = true;
+    let (rec_done_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let play_rect = find_control_rect(&rec_done_out, "Listen to recording").expect("Listen button");
+    let (_, play_acts) = click_at(&ctx, &mut shell, &mut ws, play_rect.center(), sz);
+    assert!(
+        play_acts.contains(&UiAction::Voice(VoiceAction::PlayMicSample)),
+        "Listen to recording must emit PlayMicSample: {play_acts:?}"
+    );
+
+    // 4. "Auto-calibrate" emits CalibrateMic; once suggested_threshold arrives,
+    //    "Use suggested threshold" applies it to settings.vad_threshold and marks dirty.
+    let cal_rect = find_control_rect(&rec_done_out, "Auto-calibrate").expect("Auto-calibrate");
+    let (_, cal_acts) = click_at(&ctx, &mut shell, &mut ws, cal_rect.center(), sz);
+    assert!(
+        cal_acts.contains(&UiAction::Voice(VoiceAction::CalibrateMic)),
+        "Auto-calibrate must emit CalibrateMic: {cal_acts:?}"
+    );
+
+    ws.voice.mic_check.phase = MicCheckPhase::CalibratingSilence;
+    ws.voice.mic_check.seconds_left = 4;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    ws.voice.mic_check.phase = MicCheckPhase::CalibratingSpeech;
+    ws.voice.mic_check.seconds_left = 3;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+
+    ws.voice.mic_check.phase = MicCheckPhase::Idle;
+    ws.voice.mic_check.suggested_threshold = Some(18.5);
+    let (cal_done_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let apply_rect = find_control_rect(&cal_done_out, "Use suggested threshold")
+        .expect("Use suggested threshold button");
+    let _ = click_at(&ctx, &mut shell, &mut ws, apply_rect.center(), sz);
+    assert!((ws.settings_draft.settings.vad_threshold - 18.5).abs() < 0.01);
+    assert!(ws.settings_draft.dirty);
 }
