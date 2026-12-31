@@ -489,18 +489,18 @@ pub fn message_links(text: &str) -> Vec<MessageLink> {
     // Code blocks come first and end inline code, as in the message view.
     let mut parts = text.split("```").peekable();
     while let Some(part) = parts.next() {
-        links_in(part, &mut links);
+        links_in(part, 0, &mut links);
         // The part after a closed fence is code; an unclosed fence is text.
         let code = parts.next();
         if let (Some(rest), None) = (code, parts.peek()) {
-            links_in(rest, &mut links);
+            links_in(rest, 0, &mut links);
         }
     }
     links
 }
 
-fn links_in(text: &str, links: &mut Vec<MessageLink>) {
-    let mut add = |run: &str| {
+fn links_in(text: &str, depth: usize, links: &mut Vec<MessageLink>) {
+    let add = |run: &str, links: &mut Vec<MessageLink>| {
         for span in parse_spans(run, Look::default()) {
             if let Kind::Link { url, image } = span.kind {
                 links.push(MessageLink {
@@ -511,10 +511,12 @@ fn links_in(text: &str, links: &mut Vec<MessageLink>) {
             }
         }
     };
-    for block in parse_blocks(text) {
+    for block in parse_blocks(text, depth) {
         match block {
-            Block::Text(run) | Block::Heading(_, run) => add(run),
-            Block::Table(rows) => rows.iter().flatten().for_each(|cell| add(cell)),
+            Block::Text(run) | Block::Heading(_, run) => add(run, links),
+            Block::Table(rows) => rows.iter().flatten().for_each(|cell| add(cell, links)),
+            Block::Quote(inside) | Block::Item(_, inside) => links_in(&inside, depth + 1, links),
+            Block::Rule => {}
         }
     }
 }

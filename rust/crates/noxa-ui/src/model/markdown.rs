@@ -10,6 +10,61 @@ pub(crate) enum Block<'a> {
     Heading(usize, &'a str),
     /// The first row is the header.
     Table(Vec<Vec<String>>),
+    /// A horizontal line.
+    Rule,
+    /// The text without its `>`; it can hold blocks again.
+    Quote(String),
+    /// One entry of a list: what stands before it, and its text, which can hold blocks again.
+    Item(String, String),
+}
+
+/// Quotes and lists inside each other; deeper ones stay text.
+const MAX_NESTING: usize = 8;
+
+/// `line` without up to three spaces in front; more are not a mark.
+fn unindented(line: &str) -> Option<&str> {
+    let text = line.trim_start_matches(' ');
+    (line.len() - text.len() <= 3).then_some(text)
+}
+
+/// `---`, `***` or `___`, also with spaces between.
+fn is_rule(line: &str) -> bool {
+    unindented(line).is_some_and(|line| {
+        let mut marks = line.chars().filter(|c| !c.is_whitespace());
+        marks.next().is_some_and(|first| {
+            matches!(first, '-' | '*' | '_')
+                && marks.clone().count() >= 2
+                && marks.all(|c| c == first)
+        })
+    })
+}
+
+/// `> text`: the text.
+fn quoted(line: &str) -> Option<&str> {
+    let text = unindented(line)?.strip_prefix('>')?;
+    Some(text.strip_prefix(' ').unwrap_or(text))
+}
+
+/// `- text` or `3. text`: the number, and how many bytes come before the text.
+fn list_mark(line: &str) -> Option<(Option<u32>, usize)> {
+    let text = unindented(line)?;
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, mark) = match digits {
+        0 => (None, text.starts_with(['-', '*', '+'])),
+        1..=9 => (
+            text[..digits].parse().ok(),
+            text[digits..].starts_with(['.', ')']),
+        ),
+        _ => return None,
+    };
+    let after = text.get(digits + 1..).filter(|_| mark)?;
+    let content = after.trim_start_matches([' ', '\t']);
+    if content.trim().is_empty() || content.len() == after.len() {
+        return None;
+    }
+    // Wide gaps belong to the text, or nothing below it could line up.
+    let gap = (after.len() - content.len()).min(4);
+    Some((number, line.len() - after.len() + gap))
 }
 
 /// The cells of a table row; `\|` is a bar inside a cell.
@@ -71,15 +126,68 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     (!text.is_empty()).then_some((level, text))
 }
 
-pub(crate) fn parse_blocks(text: &str) -> Vec<Block<'_>> {
+/// `depth` counts the quotes and list entries around `text`.
+pub(crate) fn parse_blocks(text: &str, depth: usize) -> Vec<Block<'_>> {
     let mut blocks = Vec::new();
     let mut lines = text.split_inclusive('\n').peekable();
     let (mut pos, mut plain_start) = (0usize, 0usize);
+    // The number of the list entry that ended just here.
+    let mut last_number = None;
+    // Whether only empty lines, or an empty line, came since the last block.
+    let (mut only_blank, mut after_blank) = (true, false);
     while let Some(line) = lines.next() {
         let start = pos;
         pos += line.len();
+        // An ordered list starts anywhere only with 1: "born in\n1985. Then" is a sentence.
+        let after_text = !only_blank && !after_blank;
+        let number_before = last_number.filter(|_| only_blank);
+        let mut number_here = None;
         let block = if let Some((level, title)) = heading(line) {
             Block::Heading(level, title)
+        } else if is_rule(line) {
+            Block::Rule
+        } else if depth < MAX_NESTING
+            && let Some(first) = quoted(line)
+        {
+            let mut inside = first.to_owned();
+            while let Some(line) = lines.next_if(|line| quoted(line).is_some()) {
+                pos += line.len();
+                inside.push_str(quoted(line).unwrap_or_default());
+            }
+            Block::Quote(inside)
+        } else if depth < MAX_NESTING
+            && let Some((number, indent)) = list_mark(line)
+            && (number.is_none_or(|n| n == 1) || !after_text || number_before.is_some())
+        {
+            let mut inside = line[indent..].to_owned();
+            let spaces = |line: &str| line.len() - line.trim_start_matches(' ').len();
+            // Two spaces more than the mark are enough to belong to the entry.
+            let needed = spaces(line) + 2;
+            while let Some(line) =
+                lines.next_if(|line| !line.trim().is_empty() && spaces(line) >= needed)
+            {
+                pos += line.len();
+                inside.push_str(&line[spaces(line).min(indent)..]);
+            }
+            let mark = match number {
+                Some(n) => {
+                    // Entries count on from the first one, whatever number they have.
+                    let n = number_before.map_or(n, |before: u32| before.saturating_add(1));
+                    number_here = Some(n);
+                    format!("{n}.")
+                }
+                None => "•".to_owned(),
+            };
+            let task = [("[ ] ", "☐"), ("[x] ", "☑"), ("[X] ", "☑")]
+                .into_iter()
+                .find(|(source, _)| number.is_none() && inside.starts_with(source));
+            match task {
+                Some((source, mark)) => {
+                    inside.drain(..source.len());
+                    Block::Item(mark.to_owned(), inside)
+                }
+                None => Block::Item(mark, inside),
+            }
         } else if line.contains('|')
             && let Some(columns) = lines.peek().and_then(|rule| table_rule_columns(rule))
             && let header = table_cells(line)
@@ -97,11 +205,15 @@ pub(crate) fn parse_blocks(text: &str) -> Vec<Block<'_>> {
             }
             Block::Table(rows)
         } else {
+            after_blank = line.trim().is_empty();
+            only_blank &= after_blank;
             continue;
         };
         blocks.push(Block::Text(&text[plain_start..start]));
         blocks.push(block);
         plain_start = pos;
+        last_number = number_here;
+        (only_blank, after_blank) = (true, false);
     }
     blocks.push(Block::Text(&text[plain_start..]));
     // The line break next to a heading or table is not an empty line.
@@ -127,7 +239,7 @@ pub(crate) struct Look {
 }
 
 /// Longer marks first: `**` is not two `*`.
-const MARKS: [&str; 4] = ["**", "__", "~~", "*"];
+const MARKS: [&str; 5] = ["**", "__", "~~", "*", "_"];
 
 impl Look {
     fn mark(&mut self, index: usize) -> &mut bool {
@@ -176,12 +288,10 @@ fn closing_mark(rest: &str, mark: &str) -> Option<usize> {
             len
         } else if let Some(after) = here.strip_prefix(mark) {
             // `*` must not take half of a `**`, and `a__b` is a word.
-            let double = mark == "*" && after.starts_with('*');
-            let closes = match mark {
-                "*" => !double && before != Some('*'),
-                "__" => !after.starts_with(|c: char| c.is_ascii_alphanumeric()),
-                _ => true,
-            };
+            let double = mark.len() == 1 && after.starts_with(mark);
+            let half = double || (mark.len() == 1 && before == mark.chars().next());
+            let in_word = mark.starts_with('_') && after.starts_with(char::is_alphanumeric);
+            let closes = !half && !in_word;
             if closes && before.is_some_and(|c: char| !c.is_whitespace()) {
                 return Some(i - mark.len());
             }
@@ -256,8 +366,8 @@ pub(crate) fn parse_spans(text: &str, look: Look) -> Vec<Span<'_>> {
                 .chars()
                 .next()
                 .is_some_and(|c| !c.is_whitespace())
-                // `snake__case__name` is a word, not underlined.
-                && (mark != "__" || i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+                // `snake_case_name` is a word.
+                && !(mark.starts_with('_') && text[..i].ends_with(char::is_alphanumeric));
             if opens && !unclosed[m] && !std::mem::replace(inner_look.mark(m), true) {
                 if let Some(end) = closing_mark(rest, mark) {
                     let inner = &rest[mark.len()..][..end];
@@ -370,10 +480,17 @@ mod tests {
             "****",
             "~~ é ~~",
             "__a__b",
+            "snake_case_name",
+            "über_groß_",
+            "_ a _",
             "*",
         ] {
             assert_eq!(runs(text), [format!(":{text}")], "{text}");
         }
+        assert_eq!(
+            runs("_it_ **b _c_** __u__ _a_b_"),
+            ["i:it", ": ", "b:b ", "bi:c", ": ", "u:u", ": ", "i:a_b"]
+        );
         // Marks inside code and links close nothing.
         assert_eq!(runs("*see `a*b` now*"), ["i:see ", "code i:a*b", "i: now"]);
         assert_eq!(
@@ -390,7 +507,10 @@ mod tests {
     fn headings_and_tables_are_blocks() {
         let row = |cells: &[&str]| cells.iter().map(|&c| c.to_owned()).collect::<Vec<_>>();
         assert_eq!(
-            parse_blocks("hi\n## C# ##\nx\n| a | b |\n|---|:-:|\n| 1 \\| 2 | |\n|3|\n\nend"),
+            parse_blocks(
+                "hi\n## C# ##\nx\n| a | b |\n|---|:-:|\n| 1 \\| 2 | |\n|3|\n\nend",
+                0
+            ),
             [
                 Block::Text("hi"),
                 Block::Heading(2, "C#"),
@@ -407,7 +527,84 @@ mod tests {
             "a | b",
             "    # x",
         ] {
-            assert_eq!(parse_blocks(text), [Block::Text(text)], "{text}");
+            assert_eq!(parse_blocks(text, 0), [Block::Text(text)], "{text}");
         }
+    }
+
+    #[test]
+    fn lists_quotes_and_lines_are_blocks() {
+        let item = |mark: &str, text: &str| Block::Item(mark.to_owned(), text.to_owned());
+        assert_eq!(
+            parse_blocks(
+                "see:\n- a\n  - b\n  more\n* [x] c\n\n4. d\n4) e\n---\nend",
+                0
+            ),
+            [
+                Block::Text("see:"),
+                item("•", "a\n- b\nmore\n"),
+                item("☑", "c\n"),
+                item("4.", "d\n"),
+                item("5.", "e\n"),
+                Block::Rule,
+                Block::Text("end"),
+            ]
+        );
+        assert_eq!(
+            parse_blocks("> one\n>> two\n>\n>three\nanswer", 0),
+            [
+                Block::Quote("one\n> two\n\nthree\n".to_owned()),
+                Block::Text("answer")
+            ]
+        );
+        for text in [
+            "born in\n1985. Then",
+            "-5 degrees",
+            "- ",
+            "2.5 GB",
+            "--",
+            "**b** c",
+            "    > x",
+        ] {
+            assert_eq!(parse_blocks(text, 0), [Block::Text(text)], "{text}");
+        }
+        // Entries that are all moved in stand next to each other.
+        assert_eq!(
+            parse_blocks("  - a\n  - b\n    - c\n - d", 0),
+            [item("•", "a\n"), item("•", "b\n- c\n"), item("•", "d")]
+        );
+        assert_eq!(
+            parse_blocks("  1. a\n  1. b\n\n  1. c", 0),
+            [item("1.", "a\n"), item("2.", "b\n"), item("3.", "c")]
+        );
+        // An empty line ends the sentence, also with spaces or a Windows line end.
+        for gap in ["\n", "  \n", "\r\n"] {
+            let text = format!("text\n{gap}4. d");
+            let blocks = parse_blocks(&text, 0);
+            assert_eq!(blocks.last(), Some(&item("4.", "d")), "{gap:?}");
+        }
+        // It runs for every frame, so its time must only grow with the length.
+        let started = std::time::Instant::now();
+        for text in [
+            "\n", " \r\n", "- \n", "1. a\n\n", "  - a\n", "> \n", "a|b\n",
+        ] {
+            parse_blocks(&text.repeat(40 << 10), 0);
+        }
+        assert!(started.elapsed().as_secs() < 5);
+        // Thousands of marks must not nest as deep.
+        fn depth(text: &str, level: usize) -> usize {
+            parse_blocks(text, level)
+                .iter()
+                .map(|block| match block {
+                    Block::Quote(inside) | Block::Item(_, inside) => depth(inside, level + 1),
+                    _ => level,
+                })
+                .max()
+                .unwrap_or(level)
+        }
+        assert_eq!(depth(&">".repeat(4000), 0), MAX_NESTING);
+        assert_eq!(
+            depth(&"- ".repeat(4000).replace("- - ", "- + "), 0),
+            MAX_NESTING
+        );
     }
 }
