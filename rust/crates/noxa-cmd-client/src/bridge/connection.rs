@@ -1021,7 +1021,18 @@ impl ClientUiBridge {
 
     pub(super) fn action_tofu_reject(&mut self, server_addr: String) {
         self.pending_connect = None;
-        self.pending_reconnect_tofu = None;
+        // The tab that asked would show "Checking" for ever.
+        if let Some(refused) = self.pending_reconnect_tofu.take() {
+            self.cancel_tab_reconnect(&refused.tab_id);
+            let mut servers = self.ui_state.servers.iter_mut();
+            if let Some(srv) = servers.find(|s| s.tab_id == refused.tab_id) {
+                srv.connected = false;
+                srv.reconnecting = false;
+                srv.connection_overlay = Some(ConnectionOverlayState::Disconnected {
+                    reason: Some("The certificate was not trusted.".to_owned()),
+                });
+            }
+        }
         self.ui_state.login.password.zeroize();
         self.ui_state.login.server_password.zeroize();
         self.ui_state.login.tofu_prompt = None;
