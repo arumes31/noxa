@@ -196,8 +196,9 @@ pub enum ChatOutcome {
         name: String,
         image: Arc<egui::ColorImage>,
     },
-    EmojiUploaded {
+    EmojiChanged {
         tab_id: String,
+        uploaded: bool,
         result: Result<(), String>,
     },
     PollCreated {
@@ -530,6 +531,10 @@ impl ClientUiBridge {
                 );
             }
             ChatToolAction::UploadServerEmoji(name) => self.upload_emoji(name),
+            ChatToolAction::RenameServerEmoji { name, new_name } => {
+                self.change_server_emoji(name, Some(new_name));
+            }
+            ChatToolAction::DeleteServerEmoji(name) => self.change_server_emoji(name, None),
             ChatToolAction::CreatePoll => self.create_poll(),
             ChatToolAction::StartRecording => self.start_recording(),
             ChatToolAction::StopRecording => self.chat_tools.voice.finish_recording(),
@@ -686,7 +691,11 @@ impl ClientUiBridge {
                     emoji.image = Some(image);
                 }
             }
-            ChatOutcome::EmojiUploaded { tab_id, result } => {
+            ChatOutcome::EmojiChanged {
+                tab_id,
+                uploaded,
+                result,
+            } => {
                 if result.is_ok() {
                     self.chat_tools.emoji_loaded.remove(&tab_id);
                     self.load_server_emoji(&tab_id);
@@ -694,8 +703,16 @@ impl ClientUiBridge {
                 if let Some(srv) = self.chat_tab_mut(&tab_id)
                     && let ComposerPanel::Emoji(panel) = &mut srv.composer_panel
                 {
-                    if result.is_ok() {
-                        panel.upload_name.clear();
+                    if uploaded {
+                        if result.is_ok() {
+                            panel.upload_name.clear();
+                        }
+                    } else {
+                        panel.busy = false;
+                        if result.is_ok() {
+                            panel.renaming = None;
+                            panel.deleting = None;
+                        }
                     }
                     panel.error = result.err();
                 }
@@ -1147,6 +1164,25 @@ impl ClientUiBridge {
         });
     }
 
+    /// Renames an emoji of the server, or deletes it without a new name.
+    fn change_server_emoji(&mut self, name: String, new_name: Option<String>) {
+        let tab_id = self.active_tab_id();
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
+        self.spawn_task(async move {
+            let result = match new_name {
+                Some(new) => app.emoji_rename_for_tab(&tab_id, &name, &new).await,
+                None => app.emoji_delete_for_tab(&tab_id, &name).await,
+            };
+            report
+                .send(ChatOutcome::EmojiChanged {
+                    tab_id,
+                    uploaded: false,
+                    result,
+                })
+                .await;
+        });
+    }
+
     fn upload_emoji(&mut self, name: String) {
         let Some(dialogs) = self.file_dialogs() else {
             return;
@@ -1179,7 +1215,11 @@ impl ClientUiBridge {
                 Err(error) => Err(error),
             };
             report
-                .send(ChatOutcome::EmojiUploaded { tab_id, result })
+                .send(ChatOutcome::EmojiChanged {
+                    tab_id,
+                    uploaded: true,
+                    result,
+                })
                 .await;
         });
     }

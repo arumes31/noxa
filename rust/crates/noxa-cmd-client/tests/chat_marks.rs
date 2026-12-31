@@ -6,9 +6,12 @@ mod support;
 
 use noxa_cmd_client::bridge::ClientUiBridge;
 use noxa_netproto::*;
-use noxa_ui::{CenterViewMode, ChatMessageItem, ComposerScope, DmConversationItem, UiAction};
+use noxa_ui::{
+    CenterViewMode, ChatMessageItem, ChatToolAction, ComposerPanel, ComposerScope,
+    DmConversationItem, EmojiPanel, UiAction,
+};
 use serde_json::{Value, json};
-use support::{CHANNEL, TestClient, TestServer};
+use support::{CHANNEL, Reply, TestClient, TestServer};
 
 async fn start(prefix: &str) -> (TestClient, TestServer, String) {
     let mut client = TestClient::new(prefix);
@@ -207,6 +210,93 @@ async fn two_refused_clicks_show_what_the_server_has() {
         })
         .await;
     assert!(shown(&client.bridge, 7).pinned);
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_emoji_are_renamed_and_deleted() {
+    fn panel(bridge: &ClientUiBridge) -> &EmojiPanel {
+        let srv = bridge.ui_state().active_server().unwrap();
+        let ComposerPanel::Emoji(panel) = &srv.composer_panel else {
+            panic!("the picker is closed");
+        };
+        panel
+    }
+    fn names(bridge: &ClientUiBridge) -> Vec<&str> {
+        let srv = bridge.ui_state().active_server().unwrap();
+        srv.server_emoji.iter().map(|e| e.name.as_str()).collect()
+    }
+    let (mut client, server, _) = start("emoji-manager").await;
+    let has = |names: &[&str]| {
+        let emojis = names.iter().map(|name| EmojiEntry {
+            name: (*name).to_owned(),
+            ..Default::default()
+        });
+        let list = EmojiListResponse {
+            emojis: emojis.collect(),
+        };
+        let frame = encode(MSG_EMOJI_LIST_RESPONSE, &list).unwrap();
+        server.script.on(MSG_EMOJI_LIST, Reply::Answer(frame));
+    };
+    let saved = |operation, name: &str, new_name: &str, client: &TestClient| {
+        let cm = client.bridge.app().cm_load().unwrap();
+        let answer = AssetMutationSaved {
+            operation,
+            client_id: cm.client_id_snapshot(),
+            name: name.to_owned(),
+            new_name: new_name.to_owned(),
+        };
+        let frame = encode(MSG_ASSET_MUTATION_SAVED, &answer).unwrap();
+        server.script.on(operation, Reply::Answer(frame));
+    };
+    let change = |client: &mut TestClient, action| {
+        let srv = &mut client.bridge.ui_state_mut().servers[0];
+        if let ComposerPanel::Emoji(panel) = &mut srv.composer_panel {
+            // As the view does on a click.
+            panel.busy = true;
+            panel.deleting = Some("fox".to_owned());
+        }
+        client.bridge.dispatch_ui_action(UiAction::ChatTool(action));
+    };
+    has(&["fox", "owl"]);
+    client.bridge.dispatch_ui_action(UiAction::OpenEmojiPicker);
+    client
+        .until("the emoji", 20, |b| names(b) == ["fox", "owl"])
+        .await;
+
+    // Refused: the reason is shown and the list stays.
+    change(&mut client, ChatToolAction::DeleteServerEmoji("fox".into()));
+    client
+        .until("the refusal", 20, |b| panel(b).error.is_some())
+        .await;
+    assert!(!panel(&client.bridge).busy && panel(&client.bridge).deleting.is_some());
+    assert_eq!(names(&client.bridge), ["fox", "owl"]);
+
+    saved(MSG_EMOJI_RENAME, "fox", "wolf", &client);
+    has(&["owl", "wolf"]);
+    let rename = ChatToolAction::RenameServerEmoji {
+        name: "fox".to_owned(),
+        new_name: "wolf".to_owned(),
+    };
+    change(&mut client, rename);
+    client
+        .until("the new name", 20, |b| names(b) == ["owl", "wolf"])
+        .await;
+    assert_eq!(panel(&client.bridge).error, None);
+
+    saved(MSG_EMOJI_DELETE, "owl", "", &client);
+    has(&["wolf"]);
+    change(&mut client, ChatToolAction::DeleteServerEmoji("owl".into()));
+    client
+        .until("the shorter list", 20, |b| names(b) == ["wolf"])
+        .await;
+    assert_eq!(panel(&client.bridge).deleting, None);
+    let asked = sent(&server, MSG_EMOJI_RENAME);
+    assert_eq!(
+        (&asked[0]["name"], &asked[0]["new_name"]),
+        (&json!("fox"), &json!("wolf"))
+    );
     client.close().await;
     server.stop().await;
 }
