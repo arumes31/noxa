@@ -66,7 +66,17 @@ pub fn current() -> Metadata {
         build_date: stamped_date.to_string(),
         dirty: stamped_dirty == "true",
     };
-    current_with(&stamped, !stamped_dirty.is_empty(), runtime_fallback())
+    let dirty_set = !stamped_dirty.is_empty();
+    // Hashing the executable takes most of a client start; a release never needs it.
+    if needs_fallback_version(normalize(stamped_version)) {
+        current_with(&stamped, dirty_set, runtime_fallback())
+    } else {
+        current_with(&stamped, dirty_set, &Metadata::default())
+    }
+}
+
+fn needs_fallback_version(version: &str) -> bool {
+    version.is_empty() || version == DEFAULT_VERSION || version.starts_with("0.0.0")
 }
 
 /// Merges stamped metadata with a fallback identity following Go's `Current`.
@@ -78,10 +88,7 @@ pub fn current_with(stamped: &Metadata, dirty_set: bool, fallback: &Metadata) ->
         build_date: stamped.build_date.clone(),
         dirty: stamped.dirty,
     };
-    let uses_fallback_version = result.version.is_empty()
-        || result.version == DEFAULT_VERSION
-        || result.version.starts_with("0.0.0");
-    if uses_fallback_version {
+    if needs_fallback_version(&result.version) {
         result.version = fallback.version.clone();
     }
     if result.commit.is_empty() {
@@ -834,6 +841,16 @@ fn to_slash(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_released_version_does_not_hash_the_executable() {
+        for version in ["0.7.71", "0.8.0-rc.1", "0.7.1-dev+gabc"] {
+            assert!(!needs_fallback_version(version), "{version}");
+        }
+        for version in ["", DEFAULT_VERSION, "0.0.0-2026"] {
+            assert!(needs_fallback_version(version), "{version}");
+        }
+    }
 
     #[test]
     fn clean_rel_slash_and_safety_checks() {

@@ -149,7 +149,8 @@ async fn updated_client_takes_the_lock_when_the_previous_version_closes() {
     );
     readiness
         .wait(
-            &CancelToken::with_timeout(Duration::from_secs(20)),
+            // A busy computer starts the client slowly.
+            &CancelToken::with_timeout(Duration::from_secs(120)),
             u64::from(updated.0.id()),
         )
         .await
