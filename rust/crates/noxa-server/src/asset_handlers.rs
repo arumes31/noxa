@@ -1090,10 +1090,11 @@ impl AssetStorage {
         }
         #[cfg(windows)]
         {
+            // Windows refuses to open "." like a file.
             let opened_file = root
-                .open(".")
+                .try_clone()
                 .map_err(|e| AssetError::Io(format!("opening asset root handle: {e}")))?;
-            let opened_handle = Handle::from_file(opened_file.into_std())
+            let opened_handle = Handle::from_file(opened_file.into_std_file())
                 .map_err(|e| AssetError::Io(format!("verifying asset root handle: {e}")))?;
             if before_handle != opened_handle {
                 return Err(AssetError::Unsafe(
