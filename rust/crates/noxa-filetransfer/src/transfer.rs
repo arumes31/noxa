@@ -1341,8 +1341,10 @@ impl<S: FileStore> Server<S> {
         if tr.revoked.load(Ordering::SeqCst) {
             return Err(Error::AccessRevoked);
         }
+        // Access is checked again for every chunk, so a user's transfer is not
+        // bound to the deadline of the whole connection.
         let write_deadline = if tr.principal.is_some() {
-            (tokio::time::Instant::now() + Duration::from_secs(5)).min(conn_deadline)
+            tokio::time::Instant::now() + Duration::from_secs(5)
         } else {
             conn_deadline
         };
