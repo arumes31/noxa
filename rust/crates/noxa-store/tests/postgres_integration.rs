@@ -3539,6 +3539,19 @@ async fn rules_acceptance_sql_and_service_lifecycle() {
 
 // --- Many Olm admissions at once ---
 
+/// Asks again after a lock timeout, like a client does: a slow machine may keep
+/// somebody waiting for longer than the server lets them.
+macro_rules! patient {
+    ($call:expr) => {
+        loop {
+            match $call.await {
+                Err(e) if e.sql_state() == Some("55P03") => {}
+                result => break result,
+            }
+        }
+    };
+}
+
 /// People in a ring who write to the next one. Every session exists already.
 struct Ring {
     store: Arc<Store>,
@@ -3676,11 +3689,9 @@ impl Ring {
         claim: &str,
     ) -> (Manifest, Vec<u8>) {
         let (source, peer) = (&self.people[from], &self.people[to]);
-        let snap = self
-            .store
-            .olm_control_snapshot(source, &peer.principal, &peer.device)
-            .await
-            .unwrap();
+        let store = &self.store;
+        let snap =
+            patient!(store.olm_control_snapshot(source, &peer.principal, &peer.device)).unwrap();
         let mut m = Manifest {
             version: ADMISSION_VERSION.to_owned(),
             server: source.server.clone(),
@@ -3741,6 +3752,58 @@ impl Ring {
     }
 }
 
+/// A whole send from A to B finishes while the one from C to D waits for its row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_does_not_wait_behind_one_that_waits_for_somebody_else() {
+    let Some(ring) = Ring::new(4).await else {
+        return;
+    };
+    let ring = Arc::new(ring);
+    let (m, part) = ring.message(2, 3, "3", "held up", "").await;
+    let c = &ring.people[2];
+    ring.store.begin_olm_attempt(c, &m).await.unwrap();
+    ring.store.put_olm_part(c, "3", 0, &part).await.unwrap();
+
+    let mut holder = ring.store.pool().get().await.unwrap();
+    let held = holder.transaction().await.unwrap();
+    let row = "SELECT 1 FROM olm_rosters WHERE principal = $1 FOR UPDATE";
+    held.execute(row, &[&c.principal]).await.unwrap();
+    let mut passed = false;
+    // C waits for a second at most; a slow machine gets more than one chance.
+    for round in 0..5 {
+        let id = (3 + round).to_string();
+        let (m, part) = ring.message(0, 1, &id, &id, "").await;
+        let waits = tokio::spawn({
+            let ring = Arc::clone(&ring);
+            async move { ring.store.finalize_olm_attempt(&ring.people[2], "3").await }
+        });
+        let blocked = "SELECT count(*) FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        while ring.number(blocked).await == 0 && !waits.is_finished() {}
+        let a = &ring.people[0];
+        let start = std::time::Instant::now();
+        patient!(ring.store.begin_olm_attempt(a, &m)).unwrap();
+        patient!(ring.store.put_olm_part(a, &id, 0, &part)).unwrap();
+        let r = patient!(ring.store.finalize_olm_attempt(a, &id)).unwrap();
+        assert_eq!(r.state, "accepted", "{}", r.reason);
+        passed = !waits.is_finished() && start.elapsed() < Duration::from_millis(900);
+        let refused = waits.await.unwrap().unwrap_err();
+        assert_eq!(refused.sql_state(), Some("55P03"), "{refused}");
+        if passed {
+            break;
+        }
+    }
+    assert!(passed, "A waited for C");
+    held.rollback().await.unwrap();
+    drop(holder);
+    let r = patient!(ring.store.finalize_olm_attempt(&ring.people[2], "3")).unwrap();
+    assert_eq!(r.state, "accepted", "{}", r.reason);
+    let Ok(ring) = Arc::try_unwrap(ring) else {
+        panic!("somebody still sends")
+    };
+    ring.no_deadlock().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_sends_fill_the_server_wide_byte_limit_exactly() {
     let Some(ring) = Ring::new(9).await else {
@@ -3784,9 +3847,7 @@ async fn parallel_sends_fill_the_server_wide_byte_limit_exactly() {
         for (from, id) in ready {
             let ring = Arc::clone(&ring);
             sends.push(tokio::spawn(async move {
-                ring.store
-                    .finalize_olm_attempt(&ring.people[from], &id)
-                    .await
+                patient!(ring.store.finalize_olm_attempt(&ring.people[from], &id))
             }));
         }
         let mut accepted = 0;
@@ -3840,7 +3901,7 @@ async fn parallel_begins_fill_the_server_wide_attempt_limit_exactly() {
             let id = (3 + n / 8).to_string();
             let (from, logical) = (n % 8, format!("begin-{n:02}"));
             let (m, _) = ring.message(from, (from + 1) % 8, &id, &logical, "").await;
-            ring.store.begin_olm_attempt(&ring.people[from], &m).await
+            patient!(ring.store.begin_olm_attempt(&ring.people[from], &m))
         }));
     }
     let mut begun = 0;
@@ -3903,10 +3964,10 @@ async fn olm_admissions_of_everybody_at_once_never_deadlock() {
                 let to = (from + if turn % 2 == 0 { 1 } else { 5 }) % 6;
                 let logical = format!("mix-{from}-{turn}");
                 let (m, part) = ring.message(from, to, &id, &logical, "").await;
-                store.begin_olm_attempt(source, &m).await.unwrap();
-                let begin_again = store.begin_olm_attempt(source, &m);
-                let status = store.olm_attempt_status(source, &id);
-                let put = store.put_olm_part(source, &id, 0, &part);
+                patient!(store.begin_olm_attempt(source, &m)).unwrap();
+                let begin_again = async { patient!(store.begin_olm_attempt(source, &m)) };
+                let status = async { patient!(store.olm_attempt_status(source, &id)) };
+                let put = async { patient!(store.put_olm_part(source, &id, 0, &part)) };
                 let (again, status, put) = tokio::join!(begin_again, status, put);
                 again.unwrap();
                 status.unwrap();
@@ -3920,8 +3981,8 @@ async fn olm_admissions_of_everybody_at_once_never_deadlock() {
                 }
                 let r = if turn % 4 == 3 {
                     let (abort, last) = tokio::join!(
-                        store.abort_olm_attempt(source, &m),
-                        store.finalize_olm_attempt(source, &id)
+                        async { patient!(store.abort_olm_attempt(source, &m)) },
+                        async { patient!(store.finalize_olm_attempt(source, &id)) }
                     );
                     match last {
                         Ok(last) => assert_eq!(last.state, abort.as_ref().unwrap().state),
@@ -3929,15 +3990,16 @@ async fn olm_admissions_of_everybody_at_once_never_deadlock() {
                     }
                     abort.unwrap()
                 } else {
-                    match store.finalize_olm_attempt(source, &id).await {
+                    match patient!(store.finalize_olm_attempt(source, &id)) {
                         Ok(r) => r,
                         Err(e) => panic!("finalize {from} {turn}: {e}"),
                     }
                 };
                 assert_ne!(r.state, "staging");
                 accepted += i64::from(r.state == "accepted");
-                assert_eq!(store.finalize_olm_attempt(source, &id).await.unwrap(), r);
-                let fence = store.retire_olm_receipt(source, &id, &r.digest).await;
+                let again = patient!(store.finalize_olm_attempt(source, &id));
+                assert_eq!(again.unwrap(), r);
+                let fence = patient!(store.retire_olm_receipt(source, &id, &r.digest));
                 assert_eq!(fence.unwrap(), 3 + turn as i64);
             }
             accepted

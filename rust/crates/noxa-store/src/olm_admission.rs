@@ -148,8 +148,9 @@ pub(crate) async fn admission_timeout(tx: &Transaction<'_>) -> Result<(), Error>
 /// what its former holders committed. Who only lowers a sum needs no lock.
 async fn admission_budget(tx: &Transaction<'_>) -> Result<(), Error> {
     // PostgreSQL does not notice when a request gives up after 5 seconds: end
-    // the wait before that, or it keeps its place and its connection.
-    tx.execute("SET LOCAL lock_timeout = '4s'", &[])
+    // the wait before that, also after waits for the rows, or it keeps its
+    // place, its rows and its connection.
+    tx.execute("SET LOCAL lock_timeout = '2s'", &[])
         .await
         .map_err(|e| Error::database("setting olm budget lock timeout", e))?;
     tx.execute(
@@ -838,6 +839,33 @@ impl Store {
         Ok((r, delivered))
     }
 
+    /// Whether `incoming` fits next to the pending bytes of everybody, of which
+    /// this transaction already wrote `own`. Exact under [`admission_budget`].
+    async fn check_global_bytes(
+        &self,
+        tx: &Transaction<'_>,
+        incoming: i64,
+        own: i64,
+        control: bool,
+    ) -> Result<(), Error> {
+        let pending: i64 = tx
+            .query_one(
+                "SELECT COALESCE(sum(copy_bytes), 0) FROM olm_deliveries WHERE state = 'pending'",
+                &[],
+            )
+            .await
+            .map_err(|e| Error::database("checking global pending olm bytes", e))?
+            .get(0);
+        let global = pending - own;
+        self.note_pending_usage(global);
+        let limit = self.olm_pending_budgets().global_bytes;
+        if global.saturating_add(incoming) > pending_limit(limit, control) {
+            self.note_pending_refusal("global", global);
+            return Err(Error::OlmLimit);
+        }
+        Ok(())
+    }
+
     async fn finalize_olm_attempt_inner(
         &self,
         a: &OlmSource,
@@ -1023,6 +1051,9 @@ impl Store {
                 let entry = per_account.entry(c.principal.clone()).or_insert(0);
                 *entry = entry.saturating_add(env_len);
             }
+
+            // Most refusals come from here, before anything is written.
+            self.check_global_bytes(&tx, incoming, 0, control).await?;
 
             if !control {
                 let sent: i64 = tx
@@ -1296,20 +1327,7 @@ impl Store {
             // The rosters of all people involved are locked, so the limits per
             // person and device above are exact. This one is about everybody.
             admission_budget(&tx).await?;
-            let global: i64 = tx
-                .query_one(
-                    "SELECT COALESCE(sum(copy_bytes), 0) FROM olm_deliveries WHERE state = 'pending'",
-                    &[],
-                )
-                .await
-                .map_err(|e| Error::database("checking global pending olm bytes", e))?
-                .get(0);
-            let global = global - own;
-            self.note_pending_usage(global);
-            if global.saturating_add(incoming) > pending_limit(budgets.global_bytes, control) {
-                self.note_pending_refusal("global", global);
-                return Err(Error::OlmLimit);
-            }
+            self.check_global_bytes(&tx, incoming, own, control).await?;
             Ok((r, delivered))
         }
         .await;
