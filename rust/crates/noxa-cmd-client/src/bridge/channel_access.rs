@@ -6,8 +6,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use noxa_authorization::{
-    AccessImpactChange, Capability, ChannelAccessImpact, ChannelPolicy, MemberPage, MemberQuery,
-    OverrideEffect, Reason, Role, RoleChange, RoleChangeKind, RoleOverride,
+    AccessImpactChange, Capability, ChannelAccessImpact, ChannelPolicy, MemberIdentity, MemberPage,
+    MemberQuery, OverrideEffect, Reason, Role, RoleChange, RoleChangeKind, RoleOverride,
 };
 use noxa_client::app::App;
 use noxa_netproto::{
@@ -16,11 +16,12 @@ use noxa_netproto::{
 use noxa_ui::{
     AccessAction, AccessCell, AccessChoice, AccessEffect, AccessImpact, AccessPreset,
     AccessQuestion, AccessRole, AccessRow, AccessRule, AccessSubject, ChannelAccessState,
-    DialogState, ToastTone,
+    DialogState, ToastTone, sanitize_display_text,
 };
 
 use super::ClientUiBridge;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
+use super::helpers::shorten_uid;
 
 /// The rows of the table with the rights each one switches.
 const ROWS: [(&str, &[Capability]); 6] = [
@@ -46,8 +47,8 @@ pub enum ChannelAccessOutcome {
     Reviewed(Result<ChannelAccessImpact, String>),
     /// The answer for this right.
     Checked(String, Result<AccessCheckResult, String>),
-    /// Whether the rules of this member may be changed.
-    Manageable(i64, Result<bool, String>),
+    /// The members that have rules here.
+    Known(Result<Vec<MemberIdentity>, String>),
     Saved(Result<RoleChangeResult, String>),
 }
 
@@ -61,10 +62,8 @@ pub(super) struct ChannelAccessContext {
     draft: ChannelPolicy,
     /// `serial` when the rules were loaded.
     loaded: u64,
-    /// Names of the members seen so far.
-    names: BTreeMap<i64, String>,
-    /// Whether the server lets the user change the rules of these members.
-    manageable: BTreeMap<i64, bool>,
+    /// The members seen since then.
+    members: BTreeMap<i64, MemberIdentity>,
     /// The members the shown search found.
     found: Vec<i64>,
     after_save: bool,
@@ -256,11 +255,9 @@ impl ChannelAccessContext {
     fn sync_question(&self, state: &RoleState) -> AccessQuestion {
         let changes = rule_changes(&self.draft.overrides, &state.parent_overrides);
         let lines = changes.iter().map(|(rule, from, to)| {
-            let role = state.policy.roles.iter().find(|r| r.id == rule.role_id);
-            let name =
-                role.map_or_else(|| self.member_name(rule.user_id), |role| role.name.clone());
             format!(
-                "{name} · {}: {} → {}",
+                "{} · {}: {} → {}",
+                self.subject_name(rule),
                 self.capability_label(&rule.capability),
                 from.label(),
                 to.label()
@@ -278,9 +275,43 @@ impl ChannelAccessContext {
         })
     }
 
+    /// The name of a member, with number and ID if another one looks the same.
     fn member_name(&self, id: i64) -> String {
-        let name = self.names.get(&id).cloned();
-        name.unwrap_or_else(|| format!("Member #{id}"))
+        let name_of = |member: &MemberIdentity| {
+            let name = if member.nickname.is_empty() {
+                &member.unique_id
+            } else {
+                &member.nickname
+            };
+            sanitize_display_text(name).trim().to_owned()
+        };
+        let Some(member) = self.members.get(&id) else {
+            return format!("Member #{id}");
+        };
+        let name = name_of(member);
+        let same = |other: &str| other.to_lowercase() == name.to_lowercase();
+        let others = self.members.values().filter(|m| m.user_id != id);
+        let mut roles = self.snapshot.iter().flat_map(|s| &s.policy.roles);
+        // A name with '#' could imitate what is added here.
+        if name.contains('#')
+            || others.map(name_of).any(|other| same(&other))
+            || roles.any(|role| same(role.name.trim()))
+        {
+            format!("{name} (#{id} · {})", shorten_uid(&member.unique_id))
+        } else {
+            name
+        }
+    }
+
+    fn subject_name(&self, rule: &RoleOverride) -> String {
+        let mut roles = self.snapshot.iter().flat_map(|s| &s.policy.roles);
+        let role = roles.find(|role| role.id == rule.role_id);
+        role.map_or_else(|| self.member_name(rule.user_id), |role| role.name.clone())
+    }
+
+    /// `None` until the server has said it.
+    fn may_manage(&self, id: i64) -> Option<bool> {
+        self.members.get(&id).map(|member| member.manageable)
     }
 
     fn capability_label(&self, key: &Capability) -> String {
@@ -340,7 +371,7 @@ impl ChannelAccessContext {
                 hint: if role.id == everyone {
                     "Guests and everyone".to_owned()
                 } else if role.id == policy.default_member_role_id {
-                    "All members".to_owned()
+                    "Default member role".to_owned()
                 } else {
                     String::new()
                 },
@@ -408,12 +439,15 @@ impl ChannelAccessContext {
             enabled: true,
         }));
         view.subjects = subjects;
+        for member in &mut view.found {
+            member.label = self.member_name(member.value);
+        }
         let subject_manageable = match subject {
             AccessSubject::Role(id) => manageable(id),
-            AccessSubject::Member(id) => self.manageable.get(&id) == Some(&true),
+            AccessSubject::Member(id) => self.may_manage(id) == Some(true),
         };
         view.subject_note = match subject {
-            AccessSubject::Member(id) if self.manageable.get(&id) == Some(&false) => {
+            AccessSubject::Member(id) if self.may_manage(id) == Some(false) => {
                 Some("You may not change the rules of this member.".to_owned())
             }
             _ => None,
@@ -621,6 +655,7 @@ impl ClientUiBridge {
                 let everyone = state.policy.everyone_id;
                 access.draft.overrides = with_preset(&access.draft.overrides, everyone, preset);
                 view.subject = Some(AccessSubject::Role(everyone));
+                view.check_result = None;
                 self.access_changed();
             }
             AccessAction::SelectSubject(subject) => {
@@ -628,9 +663,9 @@ impl ClientUiBridge {
                 view.check_result = None;
                 access.show(view);
                 if let AccessSubject::Member(id) = subject
-                    && !access.manageable.contains_key(&id)
+                    && !access.members.contains_key(&id)
                 {
-                    self.ask_whether_manageable(id);
+                    self.load_access_members(BTreeSet::from([id]));
                 }
             }
             AccessAction::SelectScope(scope) => {
@@ -679,14 +714,26 @@ impl ClientUiBridge {
                     view.question = Some(access.sync_question(state));
                     return;
                 }
-                // Rules of others stay: the server would refuse to remove them.
-                access.draft.overrides.retain(|rule| {
-                    rule.user_id > 0
-                        || !state.grantable_capabilities.contains(&rule.capability)
-                        || (rule.role_id != everyone
-                            && !state.manageable_role_ids.contains(&rule.role_id))
-                });
+                // The server would refuse to remove the rules of others.
+                let may_change = |rule: &RoleOverride| {
+                    state.grantable_capabilities.contains(&rule.capability)
+                        && if rule.user_id > 0 {
+                            access.may_manage(rule.user_id) == Some(true)
+                        } else {
+                            rule.role_id == everyone
+                                || state.manageable_role_ids.contains(&rule.role_id)
+                        }
+                };
+                let mut kept = access.draft.overrides.clone();
+                kept.retain(|rule| !may_change(rule));
+                let names: BTreeSet<_> = kept.iter().map(|r| access.subject_name(r)).collect();
+                access.draft.overrides = kept;
                 self.access_changed();
+                if !names.is_empty() {
+                    let names = Vec::from_iter(names).join(", ");
+                    self.ui_state.channel_access.notice =
+                        Some(format!("Kept, because you may not change them: {names}."));
+                }
             }
             AccessAction::Discard => {
                 access.draft = access.saved.clone();
@@ -760,18 +807,35 @@ impl ClientUiBridge {
         });
     }
 
-    /// The server knows it for members of a search. For the others that have
-    /// rules here it has to be asked; until then the rules cannot be changed.
-    fn ask_whether_manageable(&mut self, user_id: i64) {
-        let query = AccessCheck {
-            user_id,
-            channel_id: self.ui_state.channel_access.channel_id,
-            capability: Capability::VIEW_CHANNEL,
-            expected_revision: self.access_revision(),
-        };
+    /// Asks who these members are and whether the user may manage them. Their
+    /// rules cannot be changed before the answer.
+    fn load_access_members(&mut self, mut ids: BTreeSet<i64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let channel_id = self.ui_state.channel_access.channel_id;
+        let expected_revision = self.access_revision();
         self.send_access_request(self.channel_access.loaded, |app, tab_id| async move {
-            let answer = app.check_access_for_tab(&tab_id, &query).await;
-            ChannelAccessOutcome::Manageable(user_id, answer.map(|a| a.can_manage_member))
+            let mut known = Vec::new();
+            while let Some(first) = ids.pop_first() {
+                // The list is sorted by number, so this page begins with `first`.
+                let query = MemberQuery {
+                    channel_id,
+                    expected_revision,
+                    search: String::new(),
+                    after_id: first - 1,
+                };
+                let page = match app.role_members_for_tab(&tab_id, &query).await {
+                    Ok(page) => page,
+                    Err(error) => return ChannelAccessOutcome::Known(Err(error)),
+                };
+                let wanted = page.entries.into_iter();
+                known.extend(wanted.filter(|m| m.user_id == first || ids.remove(&m.user_id)));
+                if !page.more {
+                    break;
+                }
+            }
+            ChannelAccessOutcome::Known(Ok(known))
         });
     }
 
@@ -813,7 +877,7 @@ impl ClientUiBridge {
 
     pub(super) fn outcome_channel_access(&mut self, serial: u64, outcome: ChannelAccessOutcome) {
         let current = match &outcome {
-            ChannelAccessOutcome::Manageable(..) => self.channel_access.loaded,
+            ChannelAccessOutcome::Known(..) => self.channel_access.loaded,
             _ => self.channel_access.serial,
         };
         if serial != current || !self.access_is_open() {
@@ -859,12 +923,18 @@ impl ClientUiBridge {
                         view.found.clear();
                         view.search_note = None;
                         access.found.clear();
-                        access.manageable.clear();
+                        access.members.clear();
                         access.loaded = serial;
                         access.saved = policy.clone();
                         access.draft = policy;
+                        let rules = access.draft.overrides.iter();
+                        let rules = rules.chain(&state.effective_overrides);
+                        let rules = rules.chain(&state.parent_overrides);
+                        let ids = rules.map(|rule| rule.user_id).filter(|id| *id > 0);
+                        let ids = ids.collect();
                         access.snapshot = Some(state);
                         self.access_changed();
+                        self.load_access_members(ids);
                         if after_save {
                             self.ui_state.channel_access.notice = Some("Saved.".to_owned());
                         }
@@ -884,16 +954,10 @@ impl ClientUiBridge {
                 access.found.retain(|id| *id > 0);
                 view.found.clear();
                 for member in &page.entries {
-                    let name = if member.nickname.is_empty() {
-                        &member.unique_id
-                    } else {
-                        &member.nickname
-                    };
-                    access.names.insert(member.user_id, name.clone());
-                    access.manageable.insert(member.user_id, member.manageable);
+                    access.members.insert(member.user_id, member.clone());
                     view.found.push(AccessChoice {
                         value: member.user_id,
-                        label: name.clone(),
+                        label: String::new(),
                         enabled: member.manageable && member.user_id > 0,
                     });
                 }
@@ -929,12 +993,15 @@ impl ClientUiBridge {
                 view.reviewed = !impact.roles.is_empty();
             }
             ChannelAccessOutcome::Reviewed(Err(error)) => view.impact_note = Some(error),
-            ChannelAccessOutcome::Manageable(id, Ok(manageable)) => {
-                access.manageable.insert(id, manageable);
+            ChannelAccessOutcome::Known(Ok(members)) => {
+                let members = members.into_iter().map(|m| (m.user_id, m));
+                access.members.extend(members);
                 access.show(view);
             }
-            ChannelAccessOutcome::Manageable(id, Err(error)) => {
-                if view.subject == Some(AccessSubject::Member(id)) {
+            ChannelAccessOutcome::Known(Err(error)) => {
+                if let Some(AccessSubject::Member(id)) = view.subject
+                    && access.may_manage(id).is_none()
+                {
                     view.subject_note = Some(error);
                 }
             }

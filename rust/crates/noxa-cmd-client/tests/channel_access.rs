@@ -5,8 +5,8 @@
 mod support;
 
 use noxa_authorization::{
-    Background, Capability, ChannelPolicy, MemberIdentity, MemberPage, OverrideEffect, Role,
-    RoleChange, RoleEvaluator, RoleOverride, RolePolicy, apply_role_change, capabilities,
+    Background, Capability, ChannelPolicy, MemberIdentity, MemberPage, MemberQuery, OverrideEffect,
+    Role, RoleChange, RoleEvaluator, RoleOverride, RolePolicy, apply_role_change, capabilities,
     preview_channel_access_in_scope,
 };
 use noxa_netproto::*;
@@ -100,13 +100,48 @@ fn act(client: &mut TestClient, action: AccessAction) {
 }
 
 async fn start(prefix: &str) -> (TestClient, TestServer) {
-    start_with(prefix, &policy()).await
+    start_with(prefix, &policy(), vec![member(MEMBER, "Robin", true)]).await
 }
 
-async fn start_with(prefix: &str, policy: &RolePolicy) -> (TestClient, TestServer) {
+fn member(user_id: i64, nickname: &str, manageable: bool) -> MemberIdentity {
+    MemberIdentity {
+        user_id,
+        unique_id: format!("uid-{user_id}"),
+        nickname: nickname.to_owned(),
+        manageable,
+        ..Default::default()
+    }
+}
+
+/// The members of the server, sorted by number.
+async fn start_with(
+    prefix: &str,
+    policy: &RolePolicy,
+    members: Vec<MemberIdentity>,
+) -> (TestClient, TestServer) {
     let mut client = TestClient::new(prefix);
     let (server, _) = client.connect(|_| {}).await;
     show(&server, policy);
+    let answer = move |request: &Frame| {
+        let query: MemberQuery = serde_json::from_slice(&request.payload).unwrap();
+        let mut entries = members.clone();
+        entries.retain(|m| {
+            m.user_id > query.after_id
+                && m.nickname
+                    .to_lowercase()
+                    .contains(&query.search.to_lowercase())
+        });
+        let more = entries.len() > 100;
+        entries.truncate(100);
+        let page = MemberPage {
+            revision: 5,
+            entries,
+            more,
+        };
+        Frame::new(MSG_ROLE_MEMBERS.raw(), serde_json::to_vec(&page).unwrap())
+    };
+    let answer = Reply::With(Box::new(answer));
+    server.script.on(MSG_ROLE_MEMBER_QUERY, answer);
     client
         .bridge
         .dispatch_ui_action(UiAction::OpenChannelAccess(CHANNEL));
@@ -252,18 +287,6 @@ async fn a_refused_save_keeps_the_draft_and_closing_asks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_gets_an_own_rule_and_can_be_checked() {
     let (mut client, server) = start("access-member").await;
-    let page = MemberPage {
-        revision: 5,
-        entries: vec![MemberIdentity {
-            user_id: MEMBER,
-            nickname: "Robin".to_owned(),
-            manageable: true,
-            ..Default::default()
-        }],
-        more: false,
-    };
-    let page = Frame::new(MSG_ROLE_MEMBERS.raw(), serde_json::to_vec(&page).unwrap());
-    server.script.on(MSG_ROLE_MEMBER_QUERY, Reply::Answer(page));
     client.bridge.ui_state_mut().channel_access.search = "rob".to_owned();
     act(&mut client, AccessAction::SearchMembers);
     client
@@ -368,12 +391,12 @@ fn effect(client: &TestClient, capability: &Capability) -> AccessEffect {
     rule.unwrap().effect
 }
 
-/// Answers whether the member may be managed, and that they have the right.
-fn answer_check(server: &TestServer, can_manage_member: bool) {
+/// Answers that the member has the right.
+fn answer_check(server: &TestServer) {
     let evaluator = RoleEvaluator::new(policy()).unwrap();
     let answer = AccessCheckResult {
         decision: evaluator.evaluate(MEMBER, CHANNEL, &Capability::VIEW_CHANNEL),
-        can_manage_member,
+        can_manage_member: true,
     };
     let answer = encode(MSG_ACCESS_CHECK_RESULT, &answer).unwrap();
     server.script.on(MSG_ACCESS_CHECK, Reply::Answer(answer));
@@ -391,7 +414,7 @@ async fn resetting_a_cell_keeps_the_rules_of_what_it_needs() {
         rule(EVERYONE, 0, Capability::CONNECT, OverrideEffect::DENY),
         rule(EVERYONE, 0, Capability::SHARE_CAMERA, OverrideEffect::ALLOW),
     ]);
-    let (mut client, server) = start_with("access-reset-cell", &policy).await;
+    let (mut client, server) = start_with("access-reset-cell", &policy, Vec::new()).await;
     assert_eq!(view(&client).rows[1].label, "Camera");
     let reset = AccessAction::ResetCell {
         row: 1,
@@ -415,11 +438,13 @@ async fn resetting_a_cell_keeps_the_rules_of_what_it_needs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_review_shows_every_member_with_changed_rules() {
     // More than the server reviews at once, and none of them was searched for.
-    let members = 1000..1101;
-    let rules = members.map(|id| rule(0, id, Capability::SPEAK, OverrideEffect::DENY));
+    let ids = 1000..1101;
+    let people = ids
+        .clone()
+        .map(|id| member(id, &format!("Person {id}"), true));
+    let rules = ids.map(|id| rule(0, id, Capability::SPEAK, OverrideEffect::DENY));
     let policy = policy_with(rules.collect());
-    let (mut client, server) = start_with("access-review-all", &policy).await;
-    answer_check(&server, true);
+    let (mut client, server) = start_with("access-review-all", &policy, people.collect()).await;
     choose_member(&mut client, 1100);
     client
         .until("the right to change the member", 15, |b| {
@@ -436,7 +461,7 @@ async fn a_review_shows_every_member_with_changed_rules() {
     let shown = view(&client)
         .impact
         .iter()
-        .find(|i| i.name == "Member #1100");
+        .find(|i| i.name == "Person 1100");
     assert_eq!(shown.unwrap().changes, ["Speak: denied → allowed"]);
     assert_eq!(view(&client).impact_note, None);
 
@@ -469,7 +494,7 @@ async fn a_review_shows_every_member_with_changed_rules() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_for_another_person_or_right_is_dropped() {
     let (mut client, server) = start("access-late-check").await;
-    answer_check(&server, true);
+    answer_check(&server);
     let late = |client: &mut TestClient, change: fn(&mut TestClient)| {
         let before = server.script.count(MSG_ACCESS_CHECK);
         act(client, AccessAction::Check);
@@ -502,7 +527,7 @@ async fn an_answer_for_another_person_or_right_is_dropped() {
 async fn resetting_all_rules_asks_before_it_follows_the_parent() {
     let own = rule(0, MEMBER, Capability::CONNECT, OverrideEffect::DENY);
     let policy = policy_with(vec![own]);
-    let (mut client, server) = start_with("access-reset-all", &policy).await;
+    let (mut client, server) = start_with("access-reset-all", &policy, Vec::new()).await;
     act(&mut client, AccessAction::ResetAll);
     let shown = view(&client);
     assert!(!shown.synced && !shown.dirty);
@@ -522,7 +547,9 @@ async fn resetting_all_rules_asks_before_it_follows_the_parent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rules_of_a_member_above_the_user_cannot_be_changed() {
     let own = rule(0, MEMBER, Capability::SPEAK, OverrideEffect::DENY);
-    let (mut client, server) = start_with("access-manageable", &policy_with(vec![own])).await;
+    let policy = policy_with(vec![own]);
+    let robin = vec![member(MEMBER, "Robin", false)];
+    let (mut client, server) = start_with("access-manageable", &policy, robin).await;
     let try_it = |client: &mut TestClient| {
         let allow = AccessAction::SetRule {
             capability: Capability::SPEAK.as_str().to_owned(),
@@ -531,7 +558,6 @@ async fn rules_of_a_member_above_the_user_cannot_be_changed() {
         act(client, allow);
         view(client).dirty
     };
-    answer_check(&server, false);
     choose_member(&mut client, MEMBER);
     // Not before the server said so, and not after it said no.
     assert!(!try_it(&mut client));
@@ -543,6 +569,94 @@ async fn rules_of_a_member_above_the_user_cannot_be_changed() {
     assert_eq!(effect(&client, &Capability::SPEAK), AccessEffect::Deny);
     assert!(view(&client).rules.iter().all(|r| !r.enabled));
     assert!(!try_it(&mut client));
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preset_removes_the_check_of_another_subject() {
+    let (mut client, server) = start("access-preset-check").await;
+    answer_check(&server);
+    choose_member(&mut client, MEMBER);
+    act(&mut client, AccessAction::Check);
+    client
+        .until("the answer", 15, |b| {
+            let text = b.ui_state().channel_access.check_result.as_deref();
+            text.is_some_and(|text| text.starts_with("Allowed"))
+        })
+        .await;
+    act(&mut client, AccessAction::Preset(AccessPreset::Private));
+    assert_eq!(view(&client).subject, Some(AccessSubject::Role(EVERYONE)));
+    assert_eq!(view(&client).check_result, None);
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resetting_all_rules_removes_those_of_members_the_user_may_manage() {
+    const ADMIN: i64 = 900;
+    let mut policy = policy_with(vec![
+        rule(EVERYONE, 0, Capability::SPEAK, OverrideEffect::DENY),
+        rule(0, MEMBER, Capability::SPEAK, OverrideEffect::DENY),
+        rule(0, ADMIN, Capability::SPEAK, OverrideEffect::DENY),
+    ]);
+    policy.channels[1].parent_id = 0;
+    let people = vec![member(MEMBER, "Robin", true), member(ADMIN, "Ash", false)];
+    let (mut client, server) = start_with("access-reset-own", &policy, people).await;
+    client
+        .until("the names", 15, |b| {
+            let subjects = &b.ui_state().channel_access.subjects;
+            subjects.iter().any(|s| s.label == "Robin")
+        })
+        .await;
+    act(&mut client, AccessAction::ResetAll);
+    let shown = view(&client);
+    assert_eq!(shown.question, None);
+    let notice = shown.notice.as_deref();
+    assert_eq!(notice, Some("Kept, because you may not change them: Ash."));
+    let subjects: Vec<_> = shown.subjects.iter().map(|s| s.value).collect();
+    let kept = [AccessSubject::Role(EVERYONE), AccessSubject::Member(ADMIN)];
+    assert_eq!(subjects, kept);
+    assert_eq!(effect(&client, &Capability::SPEAK), AccessEffect::Inherit);
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_with_the_same_name_are_told_apart() {
+    const OTHER: i64 = 900;
+    let policy = policy_with(vec![rule(
+        0,
+        MEMBER,
+        Capability::SPEAK,
+        OverrideEffect::DENY,
+    )]);
+    let people = vec![
+        member(MEMBER, "Robin", true),
+        member(8, "Robina", true),
+        member(OTHER, "robin ", true),
+    ];
+    let (mut client, server) = start_with("access-same-name", &policy, people).await;
+    client.bridge.ui_state_mut().channel_access.search = "rob".to_owned();
+    act(&mut client, AccessAction::SearchMembers);
+    client
+        .until("the members", 15, |b| {
+            !b.ui_state().channel_access.found.is_empty()
+        })
+        .await;
+    let found: Vec<_> = view(&client).found.iter().map(|m| &m.label).collect();
+    let names = ["Robin (#7 · uid-7)", "Robina", "robin (#900 · uid-900)"];
+    assert_eq!(found, names);
+    choose_member(&mut client, OTHER);
+    let subjects: Vec<_> = view(&client).subjects.iter().map(|s| &s.label).collect();
+    assert_eq!(subjects, ["@everyone", names[0], names[2]]);
+    let deny = AccessAction::SetRule {
+        capability: Capability::CONNECT.as_str().to_owned(),
+        effect: AccessEffect::Deny,
+    };
+    act(&mut client, deny);
+    review_with(&mut client, &server, policy).await;
+    assert!(view(&client).impact.iter().any(|i| i.name == names[2]));
     client.close().await;
     server.stop().await;
 }
