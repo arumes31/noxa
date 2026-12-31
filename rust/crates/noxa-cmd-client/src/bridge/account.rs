@@ -152,10 +152,24 @@ impl ClientUiBridge {
         }
         let custom_path = self.ui_state.settings_draft.export_path.trim().to_owned();
         let dest = if !custom_path.is_empty() {
-            PathBuf::from(custom_path)
+            let candidate = PathBuf::from(custom_path);
+            if std::fs::symlink_metadata(&candidate).is_ok() {
+                let err = format!(
+                    "Refusing to overwrite existing backup file {} — choose a new file name.",
+                    candidate.display()
+                );
+                self.ui_state.settings_draft.save_status_is_error = true;
+                self.ui_state.settings_draft.save_status = Some(err.clone());
+                self.push_toast("Identity export refused", &err, ToastTone::Error);
+                return;
+            }
+            candidate
         } else {
             match self.app.config_dir() {
-                Ok(dir) => dir.join("identity-backup.noxaid"),
+                Ok(dir) => {
+                    let uid = self.app.identity_uid();
+                    super::settings::unique_identity_backup_path(&dir, &uid)
+                }
                 Err(err) => {
                     self.push_toast("Identity export failed", &err, ToastTone::Error);
                     return;
@@ -180,11 +194,23 @@ impl ClientUiBridge {
                 .await;
             wake_repaint(&repaint_ctx);
         }) {
+            self.ui_state.settings_draft.save_status_is_error = false;
             self.ui_state.settings_draft.save_status =
                 Some("Encrypting identity backup...".to_owned());
-        } else if let Err(err) = self.export_identity_encrypted(&dest, &passphrase) {
-            self.ui_state.settings_draft.save_status = Some(err.clone());
-            self.push_toast("Identity export failed", &err, ToastTone::Error);
+        } else {
+            match self.export_identity_encrypted(&dest, &passphrase) {
+                Ok(saved) => {
+                    self.ui_state.settings_draft.save_status_is_error = false;
+                    self.ui_state.settings_draft.last_exported_backup_path =
+                        Some(saved.to_string_lossy().into_owned());
+                    self.refresh_local_identities();
+                }
+                Err(err) => {
+                    self.ui_state.settings_draft.save_status_is_error = true;
+                    self.ui_state.settings_draft.save_status = Some(err.clone());
+                    self.push_toast("Identity export failed", &err, ToastTone::Error);
+                }
+            }
         }
     }
 

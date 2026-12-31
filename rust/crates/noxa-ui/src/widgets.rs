@@ -1447,20 +1447,18 @@ pub fn search_input(
 
 const REDUCE_MOTION_CTX_KEY: &str = "noxa-reduce-motion-flag";
 
-/// Sync the active `reduce_motion` preference into `egui::Context` temp memory
-/// and `egui::Style::animation_time` so stateless widgets (`toggle_switch`,
-/// `modal_frame`, popups, and menus) honor it automatically.
+/// Sync the active `reduce_motion` preference into `egui::Context` temp memory.
+///
+/// Always keeps `egui::Style::animation_time` at `0.0` so menus and popups open
+/// immediately without fade-in (matching the original client, `REVIEW-584-585.md` #12),
+/// while explicit noXa animations (`toggle_switch`, `modal_frame`, `toast_overlay`)
+/// read `context_reduce_motion(ctx)`.
 pub fn set_context_reduce_motion(ctx: &egui::Context, reduce_motion: bool) {
     let prev = ctx.data(|d| d.get_temp::<bool>(Id::unique(REDUCE_MOTION_CTX_KEY)));
     if prev != Some(reduce_motion) {
         ctx.data_mut(|d| d.insert_temp(Id::unique(REDUCE_MOTION_CTX_KEY), reduce_motion));
-        let anim_time = if reduce_motion {
-            0.0
-        } else {
-            egui::Style::default().animation_time
-        };
         ctx.all_styles_mut(|style| {
-            style.animation_time = anim_time;
+            style.animation_time = 0.0;
         });
     }
 }

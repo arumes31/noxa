@@ -1,11 +1,11 @@
 //! Settings page: camera and video.
 
-use egui::Ui;
+use egui::{CornerRadius, Ui};
 
-use super::{device_dropdown, labeled_slider, setting_row};
+use super::{SETTINGS_FEATURES, device_dropdown, labeled_slider, setting_row_gated};
 use crate::model::UiState;
 use crate::theme::Theme;
-use crate::widgets::{dropdown, toggle_switch};
+use crate::widgets::{BadgeTone, badge_pill, dropdown, toggle_switch};
 
 /// Supported discrete camera FPS values matching `noxa-client/src/settings.rs::validate_settings`.
 const SUPPORTED_CAMERA_FPS: &[i32] = &[0, 15, 30, 60];
@@ -56,14 +56,38 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
 }
 
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
+    let c = &theme.colors;
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
+    let avail = SETTINGS_FEATURES.video_capture;
 
-    setting_row(
+    if !avail {
+        egui::Frame::NONE
+            .fill(c.bg_panel)
+            .stroke(c.border_stroke())
+            .corner_radius(CornerRadius::same(theme.radius.md))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    badge_pill(ui, theme, "Not available yet", BadgeTone::Warn);
+                    ui.label(
+                        egui::RichText::new(
+                            "Camera & Video controls are disabled until native video capture wiring lands.",
+                        )
+                        .size(theme.typography.xs)
+                        .color(c.text_dim),
+                    );
+                });
+            });
+        ui.add_space(8.0);
+    }
+
+    setting_row_gated(
         ui,
         theme,
         "Camera device",
         "Video capture device for camera streams.",
+        avail,
         |ui| {
             if device_dropdown(
                 ui,
@@ -75,11 +99,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Camera FPS",
         "Supported capture frame rates (Auto, 15, 30, or 60 FPS).",
+        avail,
         |ui| {
             let mut fps = if SUPPORTED_CAMERA_FPS.contains(&s.camera_fps) {
                 s.camera_fps
@@ -99,11 +124,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Background effect",
         "Apply blur or a virtual backdrop behind your camera feed.",
+        avail,
         |ui| {
             let mut bg = match s.camera_background.as_str() {
                 "blur" => "blur",
@@ -124,11 +150,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         },
     );
     if s.camera_background == "replace" {
-        setting_row(
+        setting_row_gated(
             ui,
             theme,
             "Replacement scene",
             "Built-in backdrop used when Replace with scene is active.",
+            avail,
             |ui| {
                 let has_custom = s.camera_background_scene == "custom"
                     || !s.camera_background_image.trim().is_empty();
@@ -157,11 +184,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             },
         );
     }
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Mirror local camera preview",
         "Flip self-preview horizontally.",
+        avail,
         |ui| {
             if toggle_switch(
                 ui,
@@ -175,11 +203,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Background blur strength",
         "Virtual camera blur radius (2-30).",
+        avail,
         |ui| {
             if labeled_slider(
                 ui,
@@ -194,11 +223,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Low-bandwidth mode",
         "Reduce video bitrate on constrained links.",
+        avail,
         |ui| {
             if toggle_switch(ui, theme, &mut s.low_bandwidth, "Low bandwidth mode").changed() {
                 draft.dirty = true;

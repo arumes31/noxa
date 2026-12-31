@@ -5,7 +5,7 @@ use egui::{CornerRadius, Ui};
 use super::setting_row;
 use crate::model::{UiAction, UiState, safe_clamp_f32, sanitize_display_text};
 use crate::theme::Theme;
-use crate::widgets::{ButtonVariant, button, toggle_switch};
+use crate::widgets::{ButtonVariant, button, button_enabled, toggle_switch};
 
 /// Resets the settings owned by this page to their defaults.
 pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Settings) {
@@ -44,13 +44,58 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Connection benchmark",
-        "Measure RTT, jitter, and packet loss against the active server.",
+        "Measure control-plane RTT, jitter, and probe loss against the active server.",
         |ui| {
-            if button(ui, theme, "Run Benchmark", ButtonVariant::Secondary).clicked() {
+            let label = if draft.benchmark_running {
+                "Running…"
+            } else {
+                "Run Benchmark"
+            };
+            if button_enabled(
+                ui,
+                theme,
+                label,
+                ButtonVariant::Secondary,
+                !draft.benchmark_running,
+            )
+            .clicked()
+            {
+                draft.benchmark_running = true;
                 actions.push(UiAction::RunConnectionBenchmark);
             }
         },
     );
+    if let Some(summary) = draft.benchmark_summary.clone() {
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(c.bg_panel)
+            .stroke(c.accent_stroke())
+            .corner_radius(CornerRadius::same(theme.radius.md))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Latest Benchmark")
+                            .font(theme.typography.semibold_font(theme.typography.sm))
+                            .color(c.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, theme, "Copy", ButtonVariant::Ghost).clicked() {
+                            actions.push(UiAction::CopyText(summary.clone()));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(sanitize_display_text(&summary))
+                            .font(theme.typography.mono_font(theme.typography.xs))
+                            .color(c.text_dim),
+                    )
+                    .wrap(),
+                );
+            });
+    }
     if let Some(srv) = state.servers.get(state.active_server_idx)
         && let Some(call) = &srv.active_call
     {
@@ -90,10 +135,22 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                         });
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
+                            // Only display jitter/loss when real voice telemetry has been measured
+                            // (avoid showing fake `0.0 ms` / `0.00%` defaults — `REVIEW-584-585.md` #9).
+                            let jitter_label = if jitter > 0.0 {
+                                format!("{jitter:.1} ms")
+                            } else {
+                                "—".to_owned()
+                            };
+                            let loss_label = if jitter > 0.0 || loss > 0.0 {
+                                format!("{loss:.2}%")
+                            } else {
+                                "—".to_owned()
+                            };
                             for (k, v) in [
                                 ("RTT", format!("{} ms", d.rtt_ms)),
-                                ("Jitter", format!("{jitter:.1} ms")),
-                                ("Loss", format!("{loss:.2}%")),
+                                ("Jitter", jitter_label),
+                                ("Loss", loss_label),
                                 ("Codec", format!("{safe_codec} ({} kbps)", d.bitrate_kbps)),
                                 ("E2EE Epoch", d.e2ee_epoch.to_string()),
                             ] {

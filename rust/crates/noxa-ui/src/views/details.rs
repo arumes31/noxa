@@ -331,9 +331,9 @@ fn render_room_overview(
 
                     ui.add_space(14.0);
 
-                    // 3. 4-button `.room-actions` bar (Chat, Files, Pins, Channel Settings)
-                    let btn_w = ((ui.available_width() - 24.0) / 4.0).max(36.0);
-                    let mut open_channel_access = false;
+                    // 3. `.room-actions` bar (Chat, Files, Pins; the 4th channel-access tile stays
+                    //    hidden until `feat/client-channel-access` lands an Edit channel dialog).
+                    let btn_w = ((ui.available_width() - 16.0) / 3.0).max(36.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if room_action_tile(
@@ -382,23 +382,7 @@ fn render_room_overview(
                                 actions.push(UiAction::SelectChannel(active_ch_id));
                             }
                         }
-                        if room_action_tile(
-                            ui,
-                            theme,
-                            Icon::Settings,
-                            "Channel access & roles",
-                            btn_w,
-                            false,
-                            active_ch_id > 0,
-                        )
-                        .clicked()
-                        {
-                            open_channel_access = true;
-                        }
                     });
-                    if open_channel_access {
-                        actions.push(UiAction::OpenAdminPanel(AdminTab::ChannelInvites));
-                    }
 
                     ui.add_space(14.0);
                     ui.separator();
@@ -801,18 +785,8 @@ fn render_member_inspector(
                                     }),
                             );
                         }
-                        if !srv.server_version.is_empty() {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Version: {}",
-                                    sanitize_display_text(&srv.server_version)
-                                ))
-                                .font(theme.typography.mono_font(theme.typography.xs))
-                                .color(c.text_faint),
-                            );
-                        }
                         // Only show local RTT latency on the user's own card — never attribute
-                        // our own server ping to another member (`INTERFACE-GAPS.md` #152).
+                        // our own server ping or server version to another member (`INTERFACE-GAPS.md` #152).
                         if member.is_self
                             && srv.connected
                             && !srv.reconnecting

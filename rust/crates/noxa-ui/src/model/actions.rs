@@ -9,6 +9,7 @@ use super::call::{StageLayout, StreamQuality};
 use super::chat_tools::ChatToolAction;
 use super::server::ComposerScope;
 use super::settings::SettingsTab;
+use crate::audio_catalog::SpeechLocale;
 use crate::theme::ThemeId;
 
 /// Typed actions emitted by `NoxaUiShell::render` for the host runtime to handle.
@@ -196,8 +197,30 @@ pub enum UiAction {
     // Settings
     ApplyTheme(ThemeId),
     SaveSettings(Box<Settings>),
+    ReloadSettingsBaseline,
     RunConnectionBenchmark,
     ExportIdentity,
+    OpenIdentityBackupFolder,
+    RestoreIdentityEncrypted,
+    CreateIdentity(String),
+    SwitchIdentity(String),
+    RenameIdentity {
+        id: String,
+        name: String,
+    },
+    DeleteIdentity {
+        id: String,
+        confirm_unexported: bool,
+    },
+    SnoozeNotifications(i32),
+    PreviewSoundCue {
+        cue_id: String,
+        volume_pct: i32,
+    },
+    PreviewSpeechCue {
+        locale: SpeechLocale,
+        volume_pct: i32,
+    },
     RevokeDevice(String),
 
     // Admin
@@ -475,8 +498,37 @@ impl fmt::Debug for UiAction {
                 .finish(),
             Self::ApplyTheme(v) => f.debug_tuple("ApplyTheme").field(v).finish(),
             Self::SaveSettings(v) => f.debug_tuple("SaveSettings").field(v).finish(),
+            Self::ReloadSettingsBaseline => f.write_str("ReloadSettingsBaseline"),
             Self::RunConnectionBenchmark => f.write_str("RunConnectionBenchmark"),
             Self::ExportIdentity => f.write_str("ExportIdentity"),
+            Self::OpenIdentityBackupFolder => f.write_str("OpenIdentityBackupFolder"),
+            Self::RestoreIdentityEncrypted => f.write_str("RestoreIdentityEncrypted"),
+            Self::CreateIdentity(v) => f.debug_tuple("CreateIdentity").field(v).finish(),
+            Self::SwitchIdentity(v) => f.debug_tuple("SwitchIdentity").field(v).finish(),
+            Self::RenameIdentity { id, name } => f
+                .debug_struct("RenameIdentity")
+                .field("id", id)
+                .field("name", name)
+                .finish(),
+            Self::DeleteIdentity {
+                id,
+                confirm_unexported,
+            } => f
+                .debug_struct("DeleteIdentity")
+                .field("id", id)
+                .field("confirm_unexported", confirm_unexported)
+                .finish(),
+            Self::SnoozeNotifications(v) => f.debug_tuple("SnoozeNotifications").field(v).finish(),
+            Self::PreviewSoundCue { cue_id, volume_pct } => f
+                .debug_struct("PreviewSoundCue")
+                .field("cue_id", cue_id)
+                .field("volume_pct", volume_pct)
+                .finish(),
+            Self::PreviewSpeechCue { locale, volume_pct } => f
+                .debug_struct("PreviewSpeechCue")
+                .field("locale", locale)
+                .field("volume_pct", volume_pct)
+                .finish(),
             Self::RevokeDevice(v) => f.debug_tuple("RevokeDevice").field(v).finish(),
             Self::LoadAdminTab(v) => f.debug_tuple("LoadAdminTab").field(v).finish(),
             Self::SaveRolePermissions {

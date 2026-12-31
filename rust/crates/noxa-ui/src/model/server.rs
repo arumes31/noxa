@@ -176,6 +176,9 @@ pub struct ServerTabState {
     pub latency_sample_seq: u64,
     pub unread_count: u32,
     pub has_mention: bool,
+    /// Whether the local user holds permission to edit channel access & roles on this server.
+    #[serde(default)]
+    pub can_manage_access: bool,
     pub center_mode: CenterViewMode,
     pub active_channel_id: i64,
     pub voice_channel_id: i64,

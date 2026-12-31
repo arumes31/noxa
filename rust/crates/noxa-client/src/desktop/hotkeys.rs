@@ -144,9 +144,22 @@ where
     if trimmed.is_empty() {
         return Err("empty hotkey spec".to_string());
     }
-    let parts: Vec<&str> = trimmed.split('+').collect();
-    let mut mods = Vec::with_capacity(parts.len().saturating_sub(1));
-    for part in &parts[..parts.len() - 1] {
+    // Mirror `hotkeyspec::validate_hotkey_spec` for literal `"+"` and `"Ctrl++"`
+    // while still rejecting `"++"` (empty modifier before trailing `"+"`).
+    let (mod_parts, raw_key): (Vec<&str>, &str) = if trimmed == "+" {
+        (Vec::new(), "+")
+    } else if let Some(prefix) = trimmed.strip_suffix("++") {
+        if prefix.trim().is_empty() {
+            return Err("empty modifier".to_string());
+        }
+        (prefix.split('+').collect(), "+")
+    } else {
+        let parts: Vec<&str> = trimmed.split('+').collect();
+        let (mods_slice, key) = parts.split_at(parts.len() - 1);
+        (mods_slice.to_vec(), key[0])
+    };
+    let mut mods = Vec::with_capacity(mod_parts.len());
+    for part in mod_parts {
         let m = match part.trim().to_ascii_lowercase().as_str() {
             "ctrl" => Modifier::Ctrl,
             "alt" => Modifier::Alt,
@@ -156,7 +169,6 @@ where
         };
         mods.push(m);
     }
-    let raw_key = parts[parts.len() - 1];
     let lower = raw_key.trim().to_lowercase();
     let mut chars = lower.chars();
     let Some(ch) = chars.next() else {
@@ -766,5 +778,37 @@ impl FlagRegistrationHandle {
 impl HotkeyRegistrationHandle for FlagRegistrationHandle {
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hotkey_spec_with_char_scanner_handles_literal_plus() {
+        // Simulated VkKeyScanExW for '+' on a German layout (VK_OEM_PLUS = 0xBB, no shift).
+        let scanner = |ch: char| -> Option<u16> {
+            match ch {
+                '+' => Some(0xBB),
+                'ö' => Some(0xC0),
+                _ => None,
+            }
+        };
+
+        let bare_plus = parse_hotkey_spec_with_char_scanner("+", true, scanner)
+            .expect("bare '+' must parse for Windows char scanner");
+        assert!(bare_plus.modifiers.is_empty());
+        assert_eq!(bare_plus.key, Key::VirtualKey(0xBB));
+
+        let ctrl_plus = parse_hotkey_spec_with_char_scanner("Ctrl++", true, scanner)
+            .expect("Ctrl++ must parse for Windows char scanner");
+        assert_eq!(ctrl_plus.modifiers, vec![Modifier::Ctrl]);
+        assert_eq!(ctrl_plus.key, Key::VirtualKey(0xBB));
+
+        assert!(
+            parse_hotkey_spec_with_char_scanner("++", true, scanner).is_err(),
+            "empty modifier '++' must be rejected"
+        );
     }
 }

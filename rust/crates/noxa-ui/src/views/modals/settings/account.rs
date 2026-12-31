@@ -1,11 +1,13 @@
 //! Settings page: account and identity.
 
-use egui::Ui;
+use egui::{CornerRadius, Ui};
 
-use super::{labeled_slider, setting_row};
+use super::{SETTINGS_FEATURES, labeled_slider, setting_row, setting_row_gated};
 use crate::model::{UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
-use crate::widgets::{ButtonVariant, button, dropdown, text_input_with_width, toggle_switch};
+use crate::widgets::{
+    BadgeTone, ButtonVariant, badge_pill, button, dropdown, text_input_with_width, toggle_switch,
+};
 
 /// Supported identity key protection modes (`OPT-136`).
 const KEY_PROTECTION_MODES: &[&str] = &["auto", "off"];
@@ -76,7 +78,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Identity key protection",
-        "Protect private identity keys written after the next restart with your OS user account (applies to later identity writes).",
+        "Protect private identity keys on disk with your OS user account (applied immediately to local keys when saved).",
         |ui| {
             let mut mode = if s.identity_key_protection.eq_ignore_ascii_case("off") {
                 "off"
@@ -118,11 +120,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Auto-away (minutes)",
         "0 disables automatic away status (0-240 min).",
+        SETTINGS_FEATURES.auto_away,
         |ui| {
             if labeled_slider(
                 ui,
@@ -137,11 +140,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Auto-away status message",
         "Status line shown to others while automatically away.",
+        SETTINGS_FEATURES.auto_away,
         |ui| {
             if text_input_with_width(
                 ui,
@@ -163,19 +167,329 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Export identity backup",
-        "Enter a backup passphrase to save an encrypted identity file.",
+        "Enter a backup passphrase to save a unique, encrypted .noxaid backup file.",
         |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut draft.export_passphrase)
-                        .password(true)
-                        .desired_width(180.0)
-                        .hint_text("Backup passphrase"),
-                );
-                if button(ui, theme, "Export Identity", ButtonVariant::Secondary).clicked() {
-                    actions.push(UiAction::ExportIdentity);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.export_passphrase)
+                            .password(true)
+                            .desired_width(180.0)
+                            .hint_text("Backup passphrase"),
+                    );
+                    if button(ui, theme, "Export Identity", ButtonVariant::Secondary).clicked() {
+                        actions.push(UiAction::ExportIdentity);
+                    }
+                });
+                if let Some(exported_path) = draft.last_exported_backup_path.clone() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if button(ui, theme, "Show in folder", ButtonVariant::Ghost).clicked() {
+                            actions.push(UiAction::OpenIdentityBackupFolder);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(sanitize_display_text(&exported_path))
+                                    .font(theme.typography.mono_font(theme.typography.xs))
+                                    .color(c.text_dim),
+                            )
+                            .wrap(),
+                        );
+                    });
                 }
             });
         },
     );
+    setting_row(
+        ui,
+        theme,
+        "Restore encrypted backup",
+        "Pick a local .noxaid backup below or enter its path, then enter the passphrase.",
+        |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                if !draft.backup_files.is_empty() {
+                    for backup in draft.backup_files.iter().take(6) {
+                        let selected = draft.restore_path.trim() == backup.path;
+                        let label = if backup.modified.is_empty() {
+                            sanitize_display_text(&backup.filename)
+                        } else {
+                            format!(
+                                "{} ({})",
+                                sanitize_display_text(&backup.filename),
+                                sanitize_display_text(&backup.modified)
+                            )
+                        };
+                        if ui.selectable_label(selected, label).clicked() {
+                            draft.restore_path = backup.path.clone();
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.horizontal(|ui| {
+                    text_input_with_width(
+                        ui,
+                        theme,
+                        "set-restore-path",
+                        &mut draft.restore_path,
+                        "Path to .noxaid backup",
+                        false,
+                        "Encrypted backup path",
+                        190.0,
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.restore_passphrase)
+                            .password(true)
+                            .desired_width(160.0)
+                            .hint_text("Backup passphrase"),
+                    );
+                    if button(ui, theme, "Restore Backup", ButtonVariant::Secondary).clicked() {
+                        actions.push(UiAction::RestoreIdentityEncrypted);
+                    }
+                });
+            });
+        },
+    );
+
+    // Local identity profiles (`INTERFACE-GAPS.md` #58): list, switch, create, rename, delete.
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(format!("Local Identities ({})", draft.identities.len()))
+            .strong()
+            .color(c.text),
+    );
+    ui.label(
+        egui::RichText::new(
+            "Switch between multiple Ed25519 profiles stored locally. Switching applies on your next connection.",
+        )
+        .size(theme.typography.xs)
+        .color(c.text_faint),
+    );
+    ui.add_space(6.0);
+
+    let can_delete_any = draft.identities.len() > 1;
+    let mut pending_switch: Option<String> = None;
+    let mut pending_rename_open: Option<(String, String)> = None;
+    let mut pending_rename_save: Option<(String, String)> = None;
+    let mut pending_rename_cancel = false;
+    let mut pending_delete_prompt: Option<String> = None;
+    let mut pending_delete_confirm: Option<(String, bool)> = None;
+    let mut pending_delete_cancel = false;
+
+    for item in &draft.identities {
+        let is_renaming = draft.rename_identity_id.as_deref() == Some(item.id.as_str());
+        let is_confirming_delete =
+            draft.confirm_delete_identity_id.as_deref() == Some(item.id.as_str());
+        egui::Frame::NONE
+            .fill(if item.active {
+                c.bg_panel.blend(c.accent.gamma_multiply(0.08))
+            } else {
+                c.bg_panel
+            })
+            .stroke(if item.active {
+                c.accent_stroke()
+            } else {
+                c.border_stroke()
+            })
+            .corner_radius(CornerRadius::same(theme.radius.sm))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.push_id(("local-identity-card", &item.id), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(sanitize_display_text(&item.name))
+                                .strong()
+                                .color(c.text),
+                        );
+                        if item.active {
+                            badge_pill(ui, theme, "Active", BadgeTone::Accent);
+                        }
+                        if item.protection.eq_ignore_ascii_case("dpapi") {
+                            badge_pill(ui, theme, "OS Protected", BadgeTone::Success);
+                        } else {
+                            badge_pill(ui, theme, "Plaintext", BadgeTone::Neutral);
+                        }
+                        if item.exported_at.is_empty() {
+                            badge_pill(ui, theme, "Not backed up", BadgeTone::Warn);
+                        } else {
+                            badge_pill(ui, theme, "Backed up", BadgeTone::Success);
+                        }
+                    });
+                    if !item.unique_id.is_empty() {
+                        ui.label(
+                            egui::RichText::new(sanitize_display_text(&item.unique_id))
+                                .font(theme.typography.mono_font(theme.typography.xs))
+                                .color(c.text_dim),
+                        );
+                    }
+                    if !item.error.is_empty() {
+                        ui.label(
+                            egui::RichText::new(sanitize_display_text(&item.error))
+                                .size(theme.typography.xs)
+                                .color(c.danger),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    if is_renaming {
+                        ui.horizontal(|ui| {
+                            text_input_with_width(
+                                ui,
+                                theme,
+                                "rename-identity-input",
+                                &mut draft.rename_identity_draft,
+                                "Identity label",
+                                false,
+                                "Identity label",
+                                180.0,
+                            );
+                            if button(ui, theme, "Save", ButtonVariant::Primary).clicked() {
+                                pending_rename_save = Some((
+                                    item.id.clone(),
+                                    draft.rename_identity_draft.trim().to_owned(),
+                                ));
+                            }
+                            if button(ui, theme, "Cancel", ButtonVariant::Ghost).clicked() {
+                                pending_rename_cancel = true;
+                            }
+                        });
+                    } else if is_confirming_delete {
+                        let safe_name = sanitize_display_text(&item.name);
+                        let short_uid: String = item
+                            .unique_id
+                            .chars()
+                            .filter(char::is_ascii_alphanumeric)
+                            .take(10)
+                            .collect();
+                        let known_backup = (!short_uid.is_empty())
+                            .then(|| {
+                                draft
+                                    .backup_files
+                                    .iter()
+                                    .find(|b| b.filename.contains(&short_uid))
+                                    .map(|b| b.path.as_str())
+                            })
+                            .flatten();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "Delete '{safe_name}'? This permanently erases the identity key and its local data on this device (queued and saved messages, tab layouts, and contact pins). Encrypted messages and account access cannot be recovered without your backup file and its passphrase, and a backup does not restore erased local data."
+                                ))
+                                .size(theme.typography.xs)
+                                .color(c.danger),
+                            )
+                            .wrap(),
+                        );
+                        if item.exported_at.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Warning: this identity has never been exported.",
+                                )
+                                .size(theme.typography.xs)
+                                .strong()
+                                .color(c.danger),
+                            );
+                        } else if let Some(backup_path) = known_backup {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "Known backup file: {}",
+                                        sanitize_display_text(backup_path)
+                                    ))
+                                    .font(theme.typography.mono_font(theme.typography.xs))
+                                    .color(c.text_dim),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            if button(ui, theme, "Confirm Delete", ButtonVariant::Danger).clicked()
+                            {
+                                pending_delete_confirm =
+                                    Some((item.id.clone(), item.exported_at.is_empty()));
+                            }
+                            if button(ui, theme, "Cancel", ButtonVariant::Ghost).clicked() {
+                                pending_delete_cancel = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            if !item.active
+                                && item.error.is_empty()
+                                && button(ui, theme, "Use", ButtonVariant::Secondary).clicked()
+                            {
+                                pending_switch = Some(item.id.clone());
+                            }
+                            if item.error.is_empty()
+                                && button(ui, theme, "Rename", ButtonVariant::Ghost).clicked()
+                            {
+                                pending_rename_open = Some((item.id.clone(), item.name.clone()));
+                            }
+                            if can_delete_any
+                                && button(ui, theme, "Delete", ButtonVariant::Danger).clicked()
+                            {
+                                pending_delete_prompt = Some(item.id.clone());
+                            }
+                        });
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    if let Some(id) = pending_switch {
+        draft.confirm_delete_identity_id = None;
+        actions.push(UiAction::SwitchIdentity(id));
+    }
+    if let Some((id, name)) = pending_rename_open {
+        draft.rename_identity_id = Some(id);
+        draft.rename_identity_draft = name;
+        draft.confirm_delete_identity_id = None;
+    }
+    if let Some((id, name)) = pending_rename_save
+        && !name.is_empty()
+    {
+        actions.push(UiAction::RenameIdentity { id, name });
+        draft.rename_identity_id = None;
+        draft.rename_identity_draft.clear();
+    }
+    if pending_rename_cancel {
+        draft.rename_identity_id = None;
+        draft.rename_identity_draft.clear();
+    }
+    if let Some(id) = pending_delete_prompt {
+        draft.confirm_delete_identity_id = Some(id);
+        draft.rename_identity_id = None;
+    }
+    if let Some((id, confirm_unexported)) = pending_delete_confirm {
+        draft.confirm_delete_identity_id = None;
+        actions.push(UiAction::DeleteIdentity {
+            id,
+            confirm_unexported,
+        });
+    }
+    if pending_delete_cancel {
+        draft.confirm_delete_identity_id = None;
+    }
+
+    ui.horizontal(|ui| {
+        text_input_with_width(
+            ui,
+            theme,
+            "new-identity-name",
+            &mut draft.new_identity_name,
+            "New identity label (e.g. Work)",
+            false,
+            "New identity label",
+            220.0,
+        );
+        if button(ui, theme, "Create Identity", ButtonVariant::Secondary).clicked() {
+            let trimmed = draft.new_identity_name.trim().to_owned();
+            if !trimmed.is_empty() {
+                draft.new_identity_name.clear();
+                actions.push(UiAction::CreateIdentity(trimmed));
+            }
+        }
+    });
 }

@@ -1,15 +1,78 @@
 //! Settings page: notifications and sounds.
 
-use egui::Ui;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{labeled_slider, setting_row};
+use egui::{CornerRadius, Ui};
+
+use super::{SETTINGS_FEATURES, labeled_slider, setting_row, setting_row_gated};
 use crate::audio_catalog::{SOUND_CATALOG, SoundCategory, SpeechLocale, sound_cues_in_category};
-use crate::model::UiState;
+use crate::model::{UiAction, UiState};
 use crate::theme::Theme;
-use crate::widgets::{dropdown, text_input_with_width, toggle_switch};
+use crate::widgets::{
+    BadgeTone, ButtonVariant, badge_pill, button, dropdown, text_input_with_width, toggle_switch,
+};
 
 /// Supported announcement language values matching `noxa-client/src/settings.rs::validate_settings`.
 const SUPPORTED_SPEECH_LANGUAGES: &[&str] = &["interface", "en", "de"];
+
+/// Representative sound cue ID auditioned for each category's Listen button.
+fn preview_cue_for_category(cat: SoundCategory) -> &'static str {
+    sound_cues_in_category(cat)
+        .next()
+        .map_or("connection_connected", |cue| cue.id)
+}
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn current_utc_minute_of_day() -> u16 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| ((d.as_secs() / 60) % 1440) as u16)
+}
+
+/// Computes human-readable reasons why notification audio is currently silenced
+/// (`INTERFACE-GAPS.md` #167).
+pub(crate) fn compute_audio_silence_reasons(
+    s: &noxa_client::Settings,
+    now_ms: i64,
+    now_minute: u16,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if SETTINGS_FEATURES.notification_snooze && s.notification_snooze_until > now_ms {
+        let mins = s
+            .notification_snooze_until
+            .saturating_sub(now_ms)
+            .saturating_add(59_999)
+            / 60_000;
+        reasons.push(format!("Notifications are snoozed ({mins} min remaining)."));
+    }
+    if s.dnd_enabled {
+        reasons.push("Do Not Disturb is on — toasts and audio cues are silenced.".to_owned());
+    } else if noxa_client::is_in_dnd_quiet_hours(&s.dnd_from, &s.dnd_to, now_minute) {
+        reasons.push(format!(
+            "Quiet hours active ({}–{} UTC) — Windows desktop notifications are silenced.",
+            s.dnd_from.trim(),
+            s.dnd_to.trim()
+        ));
+    }
+    if !s.play_sounds {
+        reasons.push("Sound playback master switch is off.".to_owned());
+    } else if !s.effects_enabled {
+        reasons.push("Sound effects are disabled.".to_owned());
+    } else if s.sound_volume <= 0 {
+        reasons.push("Sound volume is set to 0%.".to_owned());
+    }
+    if !s.spoken_messages {
+        reasons.push("Spoken notifications are disabled.".to_owned());
+    } else if s.speech_volume <= 0 {
+        reasons.push("Speech volume is set to 0%.".to_owned());
+    }
+    reasons
+}
 
 fn speech_language_label(code: &str) -> &'static str {
     match code {
@@ -36,10 +99,63 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
     s.notify_connection = def.notify_connection;
 }
 
-pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
+pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &mut Vec<UiAction>) {
     let c = &theme.colors;
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
+
+    // Live audio / silence-reason banner (`INTERFACE-GAPS.md` #167)
+    let now_ms = current_unix_ms();
+    let now_minute = current_utc_minute_of_day();
+    let silence_reasons = compute_audio_silence_reasons(s, now_ms, now_minute);
+    let snooze_active = s.notification_snooze_until > now_ms;
+    egui::Frame::NONE
+        .fill(if silence_reasons.is_empty() {
+            c.bg_panel.blend(c.accent.gamma_multiply(0.06))
+        } else {
+            c.bg_panel
+        })
+        .stroke(if silence_reasons.is_empty() {
+            c.accent_stroke()
+        } else {
+            c.border_stroke()
+        })
+        .corner_radius(CornerRadius::same(theme.radius.md))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if silence_reasons.is_empty() {
+                    badge_pill(ui, theme, "Audio cues active", BadgeTone::Success);
+                    ui.label(
+                        egui::RichText::new("Sound effects and spoken announcements are ready.")
+                            .size(theme.typography.xs)
+                            .color(c.text_dim),
+                    );
+                } else {
+                    badge_pill(
+                        ui,
+                        theme,
+                        "Audio partially or fully silenced",
+                        BadgeTone::Warn,
+                    );
+                    if snooze_active {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if button(ui, theme, "End Snooze", ButtonVariant::Ghost).clicked() {
+                                actions.push(UiAction::SnoozeNotifications(0));
+                            }
+                        });
+                    }
+                }
+            });
+            for reason in &silence_reasons {
+                ui.label(
+                    egui::RichText::new(format!("• {reason}"))
+                        .size(theme.typography.xs)
+                        .color(c.text_dim),
+                );
+            }
+        });
+    ui.add_space(8.0);
 
     setting_row(
         ui,
@@ -118,23 +234,31 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Announcement language",
         "Follow interface language or pick English / Deutsch prompts.",
         |ui| {
-            let mut lang = match s.speech_language.as_str() {
-                "en" => "en",
-                "de" => "de",
-                _ => "interface",
-            };
-            if dropdown(
-                ui,
-                theme,
-                "set-speech-locale",
-                &mut lang,
-                SUPPORTED_SPEECH_LANGUAGES,
-                speech_language_label,
-            ) {
-                s.speech_language = lang.to_owned();
-                draft.speech_locale = SpeechLocale::from_code(lang);
-                draft.dirty = true;
-            }
+            ui.horizontal(|ui| {
+                if button(ui, theme, "Test Speech", ButtonVariant::Secondary).clicked() {
+                    actions.push(UiAction::PreviewSpeechCue {
+                        locale: draft.speech_locale,
+                        volume_pct: s.speech_volume,
+                    });
+                }
+                let mut lang = match s.speech_language.as_str() {
+                    "en" => "en",
+                    "de" => "de",
+                    _ => "interface",
+                };
+                if dropdown(
+                    ui,
+                    theme,
+                    "set-speech-locale",
+                    &mut lang,
+                    SUPPORTED_SPEECH_LANGUAGES,
+                    speech_language_label,
+                ) {
+                    s.speech_language = lang.to_owned();
+                    draft.speech_locale = SpeechLocale::from_code(lang);
+                    draft.dirty = true;
+                }
+            });
         },
     );
     setting_row(
@@ -234,11 +358,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             });
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Channel join & leave alerts",
         "Notify when members enter or leave your voice room.",
+        SETTINGS_FEATURES.join_leave_alerts,
         |ui| {
             if toggle_switch(
                 ui,
@@ -252,11 +377,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Connection state alerts",
         "Notify on server connect, disconnect, and reconnect.",
+        SETTINGS_FEATURES.connection_alerts,
         |ui| {
             if toggle_switch(
                 ui,
@@ -277,15 +403,33 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             SOUND_CATALOG.len(),
             SoundCategory::ALL.len()
         ))
-        .size(theme.typography.xs)
-        .color(c.text_faint),
+        .size(theme.typography.sm)
+        .strong()
+        .color(c.text),
     );
+    ui.add_space(4.0);
     for &cat in SoundCategory::ALL {
         let count = sound_cues_in_category(cat).count();
-        ui.label(
-            egui::RichText::new(format!("- {} ({count} cues)", cat.label()))
-                .size(theme.typography.xs)
-                .color(c.text_dim),
-        );
+        let cue_id = preview_cue_for_category(cat);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{} ({count} cues)", cat.label()))
+                    .size(theme.typography.xs)
+                    .color(c.text_dim),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .push_id(("preview-sound-cat", cat as usize), |ui| {
+                        button(ui, theme, "Listen", ButtonVariant::Ghost).clicked()
+                    })
+                    .inner
+                {
+                    actions.push(UiAction::PreviewSoundCue {
+                        cue_id: cue_id.to_owned(),
+                        volume_pct: s.sound_volume,
+                    });
+                }
+            });
+        });
     }
 }

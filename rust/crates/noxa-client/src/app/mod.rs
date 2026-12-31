@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::ThreadId;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
@@ -48,7 +48,7 @@ use crate::e2ee::{
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
-    Identity, IdentityManager, decode_identity, ensure_distinct_export_path,
+    Identity, IdentityEntry, IdentityManager, decode_identity, ensure_distinct_export_path,
     load_identity_at_strict, open_identity_backup, seal_identity_backup, stamp_identity_exported,
 };
 use crate::identity_local_data::DeletionFence;
@@ -286,6 +286,14 @@ pub struct IdentityInfo {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub created_at: String,
     pub path: String,
+}
+
+/// Summary of a live control-plane RTT benchmark against a connected server tab.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlBenchmarkReport {
+    pub samples_ms: Vec<u32>,
+    pub attempted: usize,
+    pub security: String,
 }
 
 #[derive(Default)]
@@ -1208,6 +1216,71 @@ impl App {
         connection_security(sec.tls_used, &sec.fingerprint, sec.new_server)
     }
 
+    /// Describes `tab_id`'s transport security, falling back to the active tab
+    /// when `tab_id` is empty.
+    #[must_use]
+    pub fn connection_security_for_tab(&self, tab_id: &str) -> String {
+        let cm = if tab_id.is_empty() {
+            self.cm_load()
+        } else {
+            self.require_tab_cm(tab_id).ok()
+        };
+        let Some(cm) = cm else {
+            return "offline".to_owned();
+        };
+        if !cm.connected() {
+            return "offline".to_owned();
+        }
+        let sec = cm.security_snapshot();
+        connection_security(sec.tls_used, &sec.fingerprint, sec.new_server)
+    }
+
+    /// Runs `count` (clamped to `1..=10`) sequential read-only control-plane
+    /// round-trip probes (`MSG_SERVER_INFO_QUERY`) against `tab_id` (or the
+    /// active tab when `tab_id` is empty) and returns measured RTT samples in ms.
+    pub async fn probe_tab_rtt_samples(
+        &self,
+        tab_id: &str,
+        count: usize,
+    ) -> Result<ControlBenchmarkReport, String> {
+        let cm = if tab_id.is_empty() {
+            self.require_cm()?
+        } else {
+            self.require_tab_cm(tab_id)?
+        };
+        if !cm.connected() {
+            return Err("not connected".to_owned());
+        }
+        let sec = cm.security_snapshot();
+        let security = connection_security(sec.tls_used, &sec.fingerprint, sec.new_server);
+        let attempted = count.clamp(1, 10);
+        let mut samples_ms = Vec::with_capacity(attempted);
+        let mut last_err: Option<String> = None;
+        for idx in 0..attempted {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let started = Instant::now();
+            match server_info_on(&cm).await {
+                Ok(_) => {
+                    let ms = started.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
+                    samples_ms.push(ms);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        if samples_ms.is_empty() {
+            return Err(last_err.unwrap_or_else(|| "all benchmark probes failed".to_owned()));
+        }
+        Ok(ControlBenchmarkReport {
+            samples_ms,
+            attempted,
+            security,
+        })
+    }
+
     /// Returns the active tab's MOTD (`MOTD`).
     #[must_use]
     pub fn motd(&self) -> String {
@@ -1531,6 +1604,124 @@ impl App {
         }
     }
 
+    /// Lists all local identities managed by this app (`ListIdentities`).
+    #[must_use]
+    pub fn list_identities(&self) -> Vec<IdentityEntry> {
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(ref mgr) = self.identity_manager else {
+            return Vec::new();
+        };
+        mgr.list_identities()
+    }
+
+    /// Creates a new local identity labelled `name` without switching to it (`CreateIdentity`).
+    pub fn create_identity(&self, name: &str) -> Result<String, String> {
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mgr = self
+            .identity_manager
+            .as_ref()
+            .ok_or_else(|| "identity manager not configured".to_owned())?;
+        mgr.create_identity(name)
+    }
+
+    /// Switches the active local identity to `id` and persists `active_identity` (`SwitchIdentity`).
+    pub fn switch_identity(&self, id: &str) -> Result<(), String> {
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mgr = self
+            .identity_manager
+            .as_ref()
+            .ok_or_else(|| "identity manager not configured".to_owned())?;
+        let prev_active = mgr.active_identity_id();
+        mgr.switch_identity(id)?;
+        if let Err(err) = self.update_settings(|s| {
+            s.active_identity = id.to_owned();
+        }) {
+            mgr.set_active_identity_id(prev_active);
+            return Err(err);
+        }
+        self.bump_identity_generation();
+        Ok(())
+    }
+
+    /// Renames a local identity's display label without changing its key (`RenameIdentity`).
+    pub fn rename_identity(&self, id: &str, name: &str) -> Result<(), String> {
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mgr = self
+            .identity_manager
+            .as_ref()
+            .ok_or_else(|| "identity manager not configured".to_owned())?;
+        mgr.rename_identity(id, name)
+    }
+
+    /// Deletes a local identity (requiring `confirm_unexported` if never backed up)
+    /// and keeps `settings.active_identity` aligned (`DeleteIdentity`).
+    pub fn delete_identity(&self, id: &str, confirm_unexported: bool) -> Result<(), String> {
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mgr = self
+            .identity_manager
+            .as_ref()
+            .ok_or_else(|| "identity manager not configured".to_owned())?;
+        let prev_active = mgr.active_identity_id();
+        mgr.delete_identity(id, confirm_unexported)?;
+        let next_active = mgr.active_identity_id();
+        if next_active != prev_active {
+            self.bump_identity_generation();
+            if let Err(err) = self.update_settings(|s| {
+                s.active_identity = next_active.clone();
+            }) {
+                // Keep in-memory settings aligned with the live active identity so
+                // UI/bridge never reflect the deleted key while still surfacing the
+                // disk persistence failure to the caller.
+                self.settings_mu
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .active_identity = next_active.clone();
+                return Err(format!(
+                    "identity deleted, but failed to persist replacement active identity '{next_active}': {err}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates the local identity protection mode (`""` / `"auto"` / `"off"`) and
+    /// immediately rewrites existing local identity files when the platform key
+    /// protector is available (`ApplyIdentityProtection`).
+    pub fn apply_identity_protection_mode(&self, mode: &str) -> Result<(), String> {
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(ref mgr) = self.identity_manager else {
+            return Ok(());
+        };
+        let normalized = if mode.eq_ignore_ascii_case("off") {
+            "off"
+        } else {
+            "auto"
+        };
+        mgr.set_protection_mode(normalized);
+        if mgr.protection_wanted() && !mgr.protector().available() {
+            return Ok(());
+        }
+        mgr.apply_identity_protection()
+    }
+
     /// Seals and atomically writes an Argon2id + XSalsa20-Poly1305 encrypted
     /// backup of `id` (or the active identity when empty) to `dest` (`0600`
     /// permissions), stamping `exported_at` on the source file. Never writes
@@ -1583,12 +1774,41 @@ impl App {
             .as_ref()
             .ok_or_else(|| "identity manager not configured".to_owned())?;
         // Re-check all managed identity paths under `identity_mu` right before
-        // writing so a concurrent import/restore cannot be overwritten.
+        // writing so a concurrent import/restore cannot be overwritten, and
+        // create the destination exclusively (`create_new`) so an existing
+        // backup file for another identity can never be silently replaced.
         ensure_distinct_export_path(dest, &src)?;
         for managed in mgr.managed_identity_paths() {
             ensure_distinct_export_path(dest, &managed)?;
         }
-        write_private_file_atomic(dest, &blob).map_err(|e| e.to_string())?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dir_all_mode(parent, 0o700).map_err(|e| e.to_string())?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(dest).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                format!(
+                    "refusing to overwrite existing backup file {} — choose a new file name",
+                    dest.display()
+                )
+            } else {
+                e.to_string()
+            }
+        })?;
+        if let Err(err) = file.write_all(&blob).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err(err.to_string());
+        }
+        drop(file);
         stamp_identity_exported(
             &src,
             &loaded,
