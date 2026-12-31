@@ -464,7 +464,6 @@ fn headless_renders_login_tofu_and_rules_flows() {
         ..Default::default()
     });
     state.login.options_expanded = true;
-    state.login.passkey_prompt = Some("Touch your security key...".to_owned());
 
     let (out, _) = run_shell_frame(
         &ctx,

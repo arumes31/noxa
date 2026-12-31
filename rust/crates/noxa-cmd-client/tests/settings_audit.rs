@@ -228,7 +228,7 @@ fn every_available_setting_is_read_somewhere() {
 const MIC_CHECK: &str = "agy; the microphone test page offers only start and stop";
 
 /// Actions the client can do but no view offers, each with its owner.
-const WITHOUT_CONTROL: [(&str, &str); 12] = [
+const WITHOUT_CONTROL: [(&str, &str); 11] = [
     (
         "ApplyTheme",
         "nobody; the settings page saves the theme instead",
@@ -246,7 +246,6 @@ const WITHOUT_CONTROL: [(&str, &str); 12] = [
         "StopScreenShare",
         "nobody; the button sends ToggleScreenShare",
     ),
-    ("TriggerPasskeyAuth", "nobody"),
 ];
 
 #[test]

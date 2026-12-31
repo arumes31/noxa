@@ -24,7 +24,6 @@ const OLD_TOAST: u64 = u64::MAX;
 const CHAT: &str = "feat/client-chat-parity";
 const VIDEO: &str = "feat/native-client-video";
 const CRYPTO: &str = "fix/client-encryption-parity";
-const NOBODY: &str = "nobody";
 
 const SETTINGS_TEST: &str = "bridge/settings.rs: bridge_snooze_audio_previews_identities";
 const WITH_DATABASE: &str = "voice_e2e.rs, which needs a database";
@@ -219,7 +218,6 @@ controls! {
     UiAction::ToggleBookmark { .. }, UiAction::ToggleBookmark { addr: text("a.test"), nickname: text("n") }, none, Changes("disk.settings.json");
     UiAction::RefreshSavedPasswordHint { .. }, UiAction::RefreshSavedPasswordHint { addr: text("a.test"), nickname: text("n") },
         |c| ui(c).login.has_saved_password = true, Changes("ui.login.has_saved_password");
-    UiAction::TriggerPasskeyAuth, UiAction::TriggerPasskeyAuth, none, Fake { owner: NOBODY, shows: &["ui.login"] };
     UiAction::TofuAccept { .. }, UiAction::TofuAccept { server_addr: text("voice.test:9987"), fingerprint: ["ab"; 32].join(":") }, tofu, Changes("disk.known_servers.json");
     UiAction::TofuReject { .. }, UiAction::TofuReject { server_addr: text("voice.test:9987") }, tofu, Changes("ui.login.tofu_prompt");
     UiAction::AcceptServerRules { .. }, UiAction::AcceptServerRules { version: text("v1") }, none, Elsewhere("rules_prompt.rs");

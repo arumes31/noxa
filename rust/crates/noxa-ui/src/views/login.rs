@@ -1,4 +1,4 @@
-//! Login, bookmarks, recents, guest/passkey auth, TOFU fingerprint verification,
+//! Login, bookmarks, recents, guest login, TOFU fingerprint verification,
 //! and server rules acceptance screen (`login.css` + `login-background.js`).
 
 use std::collections::HashSet;
@@ -1410,15 +1410,13 @@ fn render_connect_form(
         }
         ui.add_space(18.0);
 
-        // Auto-expand optional details ONCE when a password field error or passkey prompt arrives
+        // Auto-expand optional details ONCE when a password field error arrives
         // (never re-locking the accordion open on every frame if the user collapses it).
         let auto_expand_key = Id::unique("login-auto-expanded-reason");
         let current_reason = if state.login.error_field == Some(LoginErrorField::Password) {
             2u8
         } else if state.login.error_field == Some(LoginErrorField::ServerPassword) {
             3u8
-        } else if state.login.passkey_prompt.is_some() {
-            1u8
         } else {
             0u8
         };
@@ -1617,22 +1615,6 @@ fn render_connect_form(
                         .color(label_color),
                 );
             });
-        }
-
-        if let Some(prompt) = &state.login.passkey_prompt {
-            ui.add_space(12.0);
-            egui::Frame::NONE
-                .fill(c.accent_dim)
-                .stroke(c.accent_stroke())
-                .corner_radius(CornerRadius::same(theme.radius.md))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(prompt)
-                            .size(theme.typography.sm)
-                            .color(c.text),
-                    );
-                });
         }
 
         ui.add_space(23.0);

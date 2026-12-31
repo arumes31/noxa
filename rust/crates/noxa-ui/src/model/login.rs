@@ -99,7 +99,6 @@ pub struct LoginFormState {
     pub error_field: Option<LoginErrorField>,
     pub error_technical_details: Option<String>,
     pub error_details_expanded: bool,
-    pub passkey_prompt: Option<String>,
     pub tofu_prompt: Option<TofuPrompt>,
     pub rules_prompt: Option<RulesPrompt>,
     pub bookmarks: Vec<Bookmark>,
@@ -131,7 +130,6 @@ impl fmt::Debug for LoginFormState {
             .field("error_field", &self.error_field)
             .field("error_technical_details", &self.error_technical_details)
             .field("error_details_expanded", &self.error_details_expanded)
-            .field("passkey_prompt", &self.passkey_prompt)
             .field("tofu_prompt", &self.tofu_prompt)
             .field("rules_prompt", &self.rules_prompt)
             .field("bookmarks", &self.bookmarks)
