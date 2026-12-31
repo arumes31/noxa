@@ -44,7 +44,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Connection benchmark",
-        "Measure control-plane RTT, jitter, and probe loss against the active server.",
+        "Measure delay, jitter and loss to the active server. If the server allows it, a temporary guest also signs in and sends test sound for 20 seconds; others can see that guest.",
         |ui| {
             let label = if draft.benchmark_running {
                 "Running…"

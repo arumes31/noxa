@@ -79,15 +79,16 @@ pub use e2ee::{
 };
 
 pub mod runtime;
+pub use noxa_connectionbenchmark::{BenchmarkResult, Timing as BenchmarkTiming};
 pub use runtime::{
     AsyncStream, BoxFuture, CallPeerKeyResolver, CertificateValiditySnapshot, ChallengeSigner,
     ConnCapabilities, ConnConfig, ConnError, ConnManager, ConnectCredentials,
     ConnectionBenchmarkManager, ConnectionBenchmarkRunner, ConnectionBenchmarkStatus,
-    DefaultBenchmarkRunner, DialedStream, EventSink, FrameReadErr, FrameSummary, HandoverBeginFn,
-    LobbyPrivacyPrefFn, MediaRoster, NoopQuicDialer, OutboxServerBinding, PinnedDialResult,
-    PositionalInput, PrivateCallDescription, QuicDialer, QuicDisabledFn, SaveDiagnosticOutcome,
-    SecuritySnapshot, SessionInfo, SessionSnapshot, StreamDiagnosticExporter, TofuHandshakeState,
-    TransferTargetSnapshot, TransportKind,
+    DefaultBenchmarkRunner, DialedStream, ERR_CONNECTION_BENCHMARK_E2EE_RUNTIME, EventSink,
+    FrameReadErr, FrameSummary, HandoverBeginFn, LobbyPrivacyPrefFn, MediaRoster, NoopQuicDialer,
+    OutboxServerBinding, PinnedDialResult, PositionalInput, PrivateCallDescription, QuicDialer,
+    QuicDisabledFn, SaveDiagnosticOutcome, SecuritySnapshot, SessionInfo, SessionSnapshot,
+    StreamDiagnosticExporter, TofuHandshakeState, TransferTargetSnapshot, TransportKind,
 };
 
 pub mod app;

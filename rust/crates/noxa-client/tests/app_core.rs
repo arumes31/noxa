@@ -4295,3 +4295,97 @@ fn a_login_outside_the_runtime_still_reaches_the_ratchet_hook() {
     app.notify_authenticated(&ConnManager::new(ConnConfig::default()));
     assert_eq!(hook.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// A voice test that runs until it is cancelled.
+struct EndlessVoiceTest(Arc<AtomicUsize>);
+
+impl noxa_client::ConnectionBenchmarkRunner for EndlessVoiceTest {
+    fn run<'a>(
+        &'a self,
+        _: noxa_connectionbenchmark::Options,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        _: Arc<dyn Fn(noxa_connectionbenchmark::Progress) + Send + Sync>,
+    ) -> BoxFuture<'a, Result<noxa_connectionbenchmark::BenchmarkResult, String>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let _ = cancel.wait_for(|&stop| stop).await;
+            Err("cancelled".to_owned())
+        })
+    }
+}
+
+/// An app with one TLS tab, and how many voice tests it started.
+fn benchmark_app(cm: &Arc<ConnManager>) -> (Arc<App>, String, Arc<AtomicUsize>) {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let runner = Arc::new(EndlessVoiceTest(Arc::clone(&runs)));
+    let app = App::with_config(AppConfig {
+        benchmarks: noxa_client::ConnectionBenchmarkManager::new(runner),
+        ..Default::default()
+    });
+    cm.set_tls_metadata_for_test(true, &"ab".repeat(32), false);
+    let tab = app.register_tab_with_cm(Arc::clone(cm), "127.0.0.1:1", "alice", "", true);
+    (app, tab, runs)
+}
+
+fn server_info_reply(frame: &Frame) -> Option<Frame> {
+    (MessageType(frame.msg_type) == MSG_SERVER_INFO_QUERY)
+        .then(|| encode(MSG_SERVER_INFO_RESPONSE, &ServerInfoResponse::default()).unwrap())
+}
+
+#[tokio::test]
+async fn only_one_voice_test_runs_and_closing_the_app_ends_it() {
+    let (cm, srv) = make_connected_cm("tab-1", "127.0.0.1:1", "", Default::default(), None);
+    let (app, tab, runs) = benchmark_app(&cm);
+    spawn_mock_control_server(srv, |frame| server_info_reply(&frame));
+    let limit = Duration::from_secs(10);
+    let first = tokio::spawn({
+        let (app, tab) = (Arc::clone(&app), tab.clone());
+        async move { app.run_connection_benchmark(&tab, 1).await }
+    });
+    tokio::time::timeout(limit, async {
+        while runs.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the voice test starts");
+
+    let second = tokio::time::timeout(limit, app.run_connection_benchmark(&tab, 1));
+    let (_, voice) = second.await.expect("a second test is refused").unwrap();
+    assert!(voice.unwrap_err().contains("already running"));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    app.shutdown().await;
+    let first = tokio::time::timeout(limit, first).await;
+    let (_, voice) = first.expect("closing ends the test").unwrap().unwrap();
+    assert!(voice.is_err());
+}
+
+#[tokio::test]
+async fn the_voice_test_is_left_out_after_a_reconnect() {
+    let (cm, srv) = make_connected_cm("tab-1", "127.0.0.1:1", "", Default::default(), None);
+    let (app, tab, runs) = benchmark_app(&cm);
+    let asked = AtomicUsize::new(0);
+    spawn_mock_control_server(srv, move |frame| {
+        let reply = server_info_reply(&frame)?;
+        if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Some(reply);
+        }
+        // The connection is replaced while a measurement waits.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        spawn_mock_control_server(server_io, |frame| server_info_reply(&frame));
+        cm.attach_stream(DialedStream {
+            stream: Box::new(client_io),
+            transport: TransportKind::TcpTls,
+            remote_addr: Some("127.0.0.1:1".to_owned()),
+        });
+        cm.set_tls_metadata_for_test(true, &"ab".repeat(32), false);
+        None
+    });
+    let test = app.run_connection_benchmark(&tab, 3);
+    let test = tokio::time::timeout(Duration::from_secs(20), test).await;
+    let (report, voice) = test.expect("the test ends").unwrap();
+    assert!(!report.samples_ms.is_empty());
+    assert!(voice.unwrap_err().contains("connection changed"));
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}

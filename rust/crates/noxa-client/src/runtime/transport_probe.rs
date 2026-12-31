@@ -814,6 +814,26 @@ impl ConnectionBenchmarkManager {
         Ok(status)
     }
 
+    /// Runs one benchmark to its end; the error is a sentence for the user.
+    pub async fn run(
+        &self,
+        tab_id: &str,
+        cm: Arc<ConnManager>,
+        server_password: Zeroizing<String>,
+    ) -> Result<BenchmarkResult, String> {
+        let id = self.start(tab_id, cm, server_password)?.id;
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let status = self.status_for_tab(tab_id, &id)?;
+            match status.phase.as_str() {
+                "complete" => return Ok(status.result.unwrap_or_default()),
+                "failed" => return Err(status.error),
+                "cancelled" => return Err("The connection changed during the test.".to_owned()),
+                _ => {}
+            }
+        }
+    }
+
     /// Reads the status only if it belongs to `(tab_id, id)`
     /// (`ConnectionBenchmarkStatusForTab`).
     pub fn status_for_tab(

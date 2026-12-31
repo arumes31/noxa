@@ -48,7 +48,8 @@ use crate::peer_video_repair_rtt::VideoRepairRttHandle;
 use crate::rtp::{
     KEYFRAME_REQUEST_WINDOW, MILLISECOND, MIME_TYPE_H264, MIME_TYPE_H265, MIME_TYPE_OPUS,
     MIME_TYPE_VP8, ReceptionReport, RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket,
-    SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, is_video_padding, now_time,
+    SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, SenderReport, is_video_padding,
+    now_time,
 };
 use crate::scopes::{
     EchoScope, MediaScopeMode, WhisperConfig, WhisperScopeTable, gated_media_scope, sanitize_offer,
@@ -1274,13 +1275,7 @@ impl Router {
                     }
                 }
                 InboundRtcp::SenderReport { report, clock_rate } => {
-                    router.source_timing.observe_from(
-                        &cid_for_rtcp,
-                        connection,
-                        &report,
-                        clock_rate,
-                        now_time(),
-                    );
+                    router.keep_source_report(&cid_for_rtcp, connection, &report, clock_rate);
                 }
                 InboundRtcp::ReceiverReports(reports) => {
                     router.record_audio_reports(&cid_for_rtcp, &reports);
@@ -1401,6 +1396,8 @@ impl Router {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = st.native_peers.get(publisher_id) {
                 bump_wake(&prev.wake);
+                self.source_timing
+                    .forget_connection(publisher_id, prev.pc.inner.peer_instance_id);
             }
             st.native_peers.insert(
                 publisher_id.to_owned(),
@@ -1435,16 +1432,35 @@ impl Router {
             if let InboundRtcp::SenderReport { report, clock_rate } = rtcp
                 && let Some(router) = router_for_rtcp.upgrade()
             {
-                let now = now_time();
-                let sources = &router.source_timing;
-                sources.observe_from(&publisher, connection, &report, clock_rate, now);
+                router.keep_source_report(&publisher, connection, &report, clock_rate);
             }
         }));
     }
 
+    /// Keeps a sender report unless `connection` was detached meanwhile. The
+    /// lock is held over both steps, as in the clean-up when a peer is detached.
+    fn keep_source_report(
+        &self,
+        publisher_id: &str,
+        connection: u64,
+        report: &SenderReport,
+        clock_rate: u32,
+    ) {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let peer = st.pub_peers.get(publisher_id);
+        let native = st.native_peers.get(publisher_id).map(|e| &e.pc);
+        if peer
+            .into_iter()
+            .chain(native)
+            .any(|pc| pc.inner.peer_instance_id == connection)
+        {
+            let now = now_time();
+            self.source_timing
+                .observe_from(publisher_id, connection, report, clock_rate, now);
+        }
+    }
+
     pub fn detach_native_peer(&self, publisher_id: &str, pc: &Arc<PeerConnectionWrapper>) {
-        self.source_timing
-            .forget_connection(publisher_id, pc.inner.peer_instance_id);
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let matches = st
             .native_peers
@@ -1453,6 +1469,8 @@ impl Router {
         if !matches {
             return;
         }
+        self.source_timing
+            .forget_connection(publisher_id, pc.inner.peer_instance_id);
         if let Some(entry) = st.native_peers.remove(publisher_id) {
             bump_wake(&entry.wake);
         }
@@ -5696,5 +5714,44 @@ fn flush_track_removals(removals: Vec<PendingTrackRemoval>) {
         if let Some(ref pc) = r.pc {
             pc.remove_sender(r.slot.sender_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Engine;
+
+    #[test]
+    fn a_late_report_of_a_closed_share_changes_nothing() {
+        let engine = Engine::new(&[], false).expect("engine");
+        let peer = |id: &str| engine.new_peer_connection(id).expect("peer");
+        let (owner, old, new) = (peer("owner"), peer("old"), peer("new"));
+        let router = Router::new();
+        let report = |ntp_time| SenderReport {
+            ssrc: 7,
+            ntp_time,
+            ..SenderReport::default()
+        };
+        let keep = |pc: &PeerConnectionWrapper, ntp| {
+            router.keep_source_report("alice", pc.inner.peer_instance_id, &report(ntp), 90_000);
+        };
+        let known = || {
+            let mapping = router.source_timing.mapping("alice", 7, now_time());
+            mapping.map(|m| m.ntp)
+        };
+        router.attach_native_peer("alice", Arc::clone(&old), Arc::clone(&owner));
+        keep(&old, 1);
+        assert_eq!(known(), Some(1));
+        router.detach_native_peer("alice", &old);
+        keep(&old, 2);
+        assert_eq!(known(), None);
+        // The next share may use the same SSRC.
+        router.attach_native_peer("alice", Arc::clone(&new), owner);
+        keep(&new, 3);
+        keep(&old, 4);
+        router.detach_native_peer("alice", &old);
+        assert_eq!(known(), Some(3));
+        engine.close();
     }
 }

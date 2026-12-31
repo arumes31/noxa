@@ -966,6 +966,7 @@ fn enumerate_linux_usable_ipv4(include_loopback: bool) -> Vec<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rtp::{SECOND, now_time};
     use std::net::SocketAddrV4;
 
     #[test]
@@ -1159,6 +1160,29 @@ mod tests {
     }
 
     #[test]
+    fn drained_feedback_keeps_its_identity_when_another_thread_sends_first() {
+        let engine = Engine::new(&[], false).expect("engine");
+        let peer = engine.new_peer_connection("p1").expect("peer");
+        let upstream = &peer.inner.upstream;
+        let now = now_time();
+        let feedback = [&[0x8f, 205, 0, 4][..], &[1; 16]].concat();
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = sink.local_addr().unwrap();
+        let mut drained = Vec::new();
+        for age in [10 * SECOND, 0] {
+            upstream.begin(&[], now.add(-age));
+            drained.push((feedback.as_slice().into(), to, upstream.sending()));
+        }
+        let newer = drained.pop().unwrap();
+        peer.inner.send_datagrams(vec![newer]).unwrap();
+        let left = upstream.snapshot(now).in_flight_oldest_age_us;
+        assert_eq!(left, Some(10_000_000));
+        peer.inner.send_datagrams(drained).unwrap();
+        assert_eq!(upstream.snapshot(now).in_flight, 0);
+        engine.close();
+    }
+
+    #[test]
     fn slow_feedback_does_not_hold_up_the_shared_reader() {
         let network = NetworkConfig {
             udp_addr: "127.0.0.1:0".to_owned(),
@@ -1186,7 +1210,7 @@ mod tests {
         let feedback = [&[0x8f, 205, 0, 4][..], &[1; 16]].concat();
         let start = Instant::now();
         peer.inner
-            .send_datagrams(vec![(feedback.as_slice().into(), to)])
+            .send_datagrams(vec![(feedback.as_slice().into(), to, None)])
             .unwrap();
         assert!(start.elapsed() < slow, "blocked for {:?}", start.elapsed());
         let mut buf = [0u8; 64];
