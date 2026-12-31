@@ -21,7 +21,7 @@ use noxa_webrtc::{MediaDelivery, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AU
 use sha2::{Digest, Sha256};
 
 use crate::chat_keys::ChatKeyError;
-use crate::hub::{Client, METADATA_WRITE_CEILING, TcpServer, system_time_to_go};
+use crate::hub::{Client, METADATA_WRITE_CEILING, TcpServer};
 use crate::role_admin_ext::RolesAdminExtension;
 use crate::role_channel_api::{file_capability, role_transfer_client};
 
@@ -341,41 +341,6 @@ pub fn reconcile_relay(server: &TcpServer, evaluator: &RoleEvaluator) {
 }
 
 impl RolesAdminExtension {
-    /// Builds a role-filtered snapshot decorated with own-channel-move and
-    /// presence grace metadata (`roleSnapshotWithOwnMove` in
-    /// `role_own_channel_move.go`).
-    #[must_use]
-    pub fn role_snapshot_with_own_move(
-        &self,
-        server: &TcpServer,
-        client: &Client,
-        evaluator: &RoleEvaluator,
-    ) -> TreeSnapshot {
-        let mut snapshot =
-            server.build_role_snapshot(evaluator, client.user_id(), &client.unique_id());
-        self.own_moves
-            .decorate_own_channel_move(server, &mut snapshot, client, evaluator);
-        let user_id = client.user_id();
-        let show_stats = evaluator
-            .evaluate(user_id, 0, &Capability::VIEW_CONNECTION_INFO)
-            .allowed;
-        let (key, _) = client.presence_session_key();
-        server.presence.decorate(
-            &mut snapshot,
-            |channel_id| {
-                channel_id <= 0
-                    || evaluator
-                        .evaluate(user_id, channel_id, &Capability::VIEW_CHANNEL)
-                        .allowed
-            },
-            &key,
-            show_stats,
-            &client.unique_id(),
-            system_time_to_go(SystemTime::now()),
-        );
-        snapshot
-    }
-
     /// Revokes active file transfers whose principals no longer pass
     /// `role_transfer_client` + file capability (`reconcileRoleFiles` in
     /// `role_files.go`).
@@ -773,7 +738,7 @@ impl RolesAdminExtension {
                         .allowed
                 })
                 .collect();
-            let snapshot = self.role_snapshot_with_own_move(server, &client, after);
+            let snapshot = server.build_decorated_role_snapshot(&client, after);
             let digest = compute_snapshot_digest(&snapshot);
             let sub_frame = noxa_netproto::encode(
                 MSG_SUBSCRIPTION_STATE,

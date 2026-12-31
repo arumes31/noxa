@@ -1224,7 +1224,7 @@ impl RolesAdminExtension {
         };
 
         if prev_channel != msg.channel_id {
-            self.own_moves.remember_own_channel_move(
+            server.own_moves.remember_own_channel_move(
                 &target_id,
                 prev_channel,
                 msg.channel_id,
@@ -1491,7 +1491,7 @@ impl RolesAdminExtension {
         sm.set_speaking(&target_id, false);
         sm.set_priority_speaker(&target_id, false);
         sm.set_sharing(&target_id, false);
-        self.own_moves.remember_own_channel_move(
+        server.own_moves.remember_own_channel_move(
             &target_id,
             from_channel,
             0,

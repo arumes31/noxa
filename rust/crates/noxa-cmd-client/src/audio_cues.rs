@@ -607,43 +607,50 @@ mod tests {
     }
 
     #[test]
-    fn embedded_audio_archive_loads_sound_and_speech_cues_without_assets_dir() {
+    fn every_embedded_recording_decodes_without_an_assets_dir() {
         let resolver = AudioCueResolver { assets_root: None };
         assert!(
             AudioCueResolver::embedded_asset_count() >= SOUND_CATALOG.len(),
             "embedded archive must contain all catalog sound cues"
         );
-        for cue in SOUND_CATALOG {
-            let resolved = resolver
-                .resolve_sound(cue.id)
-                .unwrap_or_else(|| panic!("missing catalog sound {}", cue.id));
-            let wav = resolver
-                .load_wav_bytes(&resolved.relative_asset_path)
-                .unwrap_or_else(|e| panic!("load embedded {}: {e}", resolved.relative_asset_path));
-            assert!(is_valid_wav_header(&wav), "invalid wav for {}", cue.id);
+        let sounds = SOUND_CATALOG.iter().map(|c| {
+            (
+                resolver.resolve_sound(c.id),
+                c.id,
+                f64::from(c.duration_secs),
+            )
+        });
+        let speech = SPEECH_CATALOG_EN.iter().chain(SPEECH_CATALOG_DE).map(|c| {
+            (
+                resolver.resolve_speech(c.locale, c.id),
+                c.id,
+                c.duration_secs,
+            )
+        });
+        let mut checked = 0;
+        let mut broken = Vec::new();
+        for (cue, id, secs) in sounds.chain(speech) {
+            checked += 1;
+            let pcm = cue
+                .ok_or_else(|| "not in the catalog".to_owned())
+                .and_then(|cue| {
+                    let wav = resolver.load_wav_bytes(&cue.relative_asset_path)?;
+                    noxa_client_win32::parse_and_scale_wav_pcm(&wav, 1.0)
+                });
+            match pcm {
+                Ok(pcm) if pcm.pcm_i16_le.iter().all(|b| *b == 0) => {
+                    broken.push(format!("{id}: silent"));
+                }
+                // The queue waits as long as the catalog says.
+                Ok(pcm) if (pcm.duration_ms() as f64 - secs * 1000.0).abs() > 20.0 => {
+                    broken.push(format!("{id}: lasts {} ms", pcm.duration_ms()));
+                }
+                Ok(_) => {}
+                Err(err) => broken.push(format!("{id}: {err}")),
+            }
         }
-        let en_sample = SPEECH_CATALOG_EN
-            .first()
-            .expect("non-empty EN speech catalog");
-        let en = resolver
-            .resolve_speech(SpeechLocale::En, en_sample.id)
-            .expect("resolve EN speech cue");
-        assert!(is_valid_wav_header(
-            &resolver
-                .load_wav_bytes(&en.relative_asset_path)
-                .expect("load embedded EN speech")
-        ));
-        let de_sample = SPEECH_CATALOG_DE
-            .first()
-            .expect("non-empty DE speech catalog");
-        let de = resolver
-            .resolve_speech(SpeechLocale::De, de_sample.id)
-            .expect("resolve DE speech cue");
-        assert!(is_valid_wav_header(
-            &resolver
-                .load_wav_bytes(&de.relative_asset_path)
-                .expect("load embedded DE speech")
-        ));
+        assert!(broken.is_empty(), "{checked} checked, broken: {broken:#?}");
+        assert_eq!(checked, AudioCueResolver::embedded_asset_count());
         assert!(resolver.load_wav_bytes("../escape.wav").is_err());
     }
 }

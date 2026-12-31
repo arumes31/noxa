@@ -660,6 +660,22 @@ mod win32_impl {
         }
     }
 
+    /// Plays `wav` on the default device and returns how long it was busy.
+    #[cfg(test)]
+    pub(super) fn play_to_end(wav: &[u8], gain: f32) -> Result<std::time::Duration, String> {
+        let pcm = super::parse_and_scale_wav_pcm(wav, gain)?;
+        let limit = std::time::Duration::from_millis(pcm.duration_ms() + 3000);
+        let start = std::time::Instant::now();
+        let voice = ActiveVoice::start("test", pcm)?;
+        while !voice.is_done() {
+            if start.elapsed() > limit {
+                return Err("the device never reported the end of the clip".to_owned());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(start.elapsed())
+    }
+
     impl Drop for ActiveVoice {
         #[allow(unsafe_code)]
         fn drop(&mut self) {
@@ -894,7 +910,7 @@ mod win32_impl {
                         match ActiveVoice::start(tag, pcm) {
                             Ok(voice) => voices.push(voice),
                             Err(err) => {
-                                tracing::debug!(
+                                tracing::warn!(
                                     error = %err,
                                     "Win32 waveOut audio playback unavailable or failed"
                                 );
@@ -1256,5 +1272,21 @@ mod tests {
         // Muted cue short-circuits cleanly.
         player.play_wav_bytes(&wav, 0.0).expect("muted cue");
         drop(player);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "plays through the default audio device"]
+    fn default_device_plays_an_announcement_to_its_end() {
+        let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../client/frontend/src/assets/speech/en/channel_join.wav");
+        let wav = std::fs::read(asset).expect("recording");
+        let want = parse_and_scale_wav_pcm(&wav, 1.0).unwrap().duration_ms();
+        let took = win32_impl::play_to_end(&wav, 0.1).expect("playback");
+        println!("clip {want} ms, device busy {} ms", took.as_millis());
+        assert!(
+            took.as_millis() as u64 + 60 >= want,
+            "ended early: {took:?}"
+        );
     }
 }

@@ -534,6 +534,9 @@ impl ChatContentExtension {
             }
         };
 
+        server
+            .own_moves
+            .remember_own_channel_move(&cid, previous_channel_id, 0, false);
         server.park_media_seat(&cid);
         sm.set_priority_speaker(&cid, false);
         sm.set_sharing(&cid, false);
@@ -597,6 +600,12 @@ impl ChatContentExtension {
             prev
         };
 
+        server.own_moves.remember_own_channel_move(
+            client_id,
+            previous_channel_id,
+            channel_id,
+            !moved_by.is_empty() && moved_by != client_id,
+        );
         if previous_channel_id != channel_id {
             sm.set_sharing(client_id, false);
         }
