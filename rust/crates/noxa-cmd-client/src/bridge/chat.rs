@@ -12,8 +12,8 @@ use noxa_netproto::{
 };
 use noxa_ui::{
     CenterViewMode, ChatMessageItem, ComposerScope, ConfirmDialogState, ConversationKey,
-    DialogState, DmConversationItem, E2eeBadgeState, ReactionChip, ReplyPreview, ServerTabState,
-    ToastTone, sanitize_display_text,
+    DialogState, DmConversationItem, E2eeBadgeState, OlderMessages, ReactionChip, ReplyPreview,
+    ServerTabState, ToastTone, sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -90,11 +90,21 @@ fn recompute_thread_counts(messages: &mut [ChatMessageItem]) {
     }
 }
 
+/// Messages that one request for channel history returns at most.
+const CHANNEL_PAGE: usize = 50;
+
+fn oldest_server_id(messages: &[ChatMessageItem]) -> Option<i64> {
+    let ids = messages.iter().map(|m| m.id);
+    ids.filter(|&id| id > 0 && id < LOCAL_RATCHET_MSG_ID_BASE)
+        .min()
+        .and_then(|id| i64::try_from(id).ok())
+}
+
 /// Longest part of an answered message that travels along as a quote.
 const QUOTE_CHARS: usize = 80;
 
 /// Prefixes `text` with a short Markdown quote of the message it answers.
-fn quote_reply(reply: &ReplyPreview, text: &str) -> String {
+pub(super) fn quote_reply(reply: &ReplyPreview, text: &str) -> String {
     let excerpt = reply
         .excerpt
         .split_whitespace()
@@ -778,6 +788,7 @@ impl ClientUiBridge {
         &mut self,
         tab_id: String,
         channel_id: i64,
+        before_id: i64,
         result: Result<ChatHistoryResponse, String>,
     ) {
         self.channel_history_in_flight
@@ -789,9 +800,16 @@ impl ClientUiBridge {
             Ok(resp) => {
                 self.channel_history_loaded
                     .insert((tab_id.clone(), channel_id));
+                let scope = ChatScope::Channel(channel_id);
+                let ids: Vec<i64> = resp.messages.iter().map(|m| m.id).collect();
+                self.note_history_page(&tab_id, scope, before_id, &ids, CHANNEL_PAGE);
                 self.merge_channel_history(&tab_id, channel_id, resp.messages);
             }
             Err(err) => {
+                if before_id > 0 {
+                    let scope = ChatScope::Channel(channel_id);
+                    self.set_older_messages(&tab_id, scope, OlderMessages::Failed);
+                }
                 tracing::warn!(
                     tab_id = %tab_id,
                     channel_id,
@@ -826,13 +844,84 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_load_older_messages(&mut self, channel_id: i64, before_id: i64) {
-        if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
-            && !tab_id.is_empty()
-            && self.app.connected()
-        {
-            self.fetch_channel_history_for_tab(&tab_id, channel_id, before_id);
+    pub(super) fn action_load_older_messages(&mut self) {
+        let Some(srv) = self.ui_state.active_server().filter(|s| s.connected) else {
+            return;
+        };
+        let Some(scope) = current_view_scope(srv) else {
+            return;
+        };
+        let key = (srv.tab_id.clone(), scope);
+        if !matches!(
+            self.older_messages.get(&key),
+            Some(OlderMessages::More | OlderMessages::Failed)
+        ) {
+            return;
         }
+        let Some(before_id) = self
+            .scoped_messages
+            .get(&key)
+            .and_then(|m| oldest_server_id(m))
+        else {
+            return;
+        };
+        let (tab_id, scope) = key;
+        match &scope {
+            ChatScope::Channel(id) => {
+                if self
+                    .channel_history_in_flight
+                    .contains(&(tab_id.clone(), *id))
+                {
+                    return;
+                }
+                self.fetch_channel_history_for_tab(&tab_id, *id, before_id);
+            }
+            ChatScope::Dm(id) => self.fetch_conversation_history(&tab_id, id, before_id),
+        }
+        self.set_older_messages(&tab_id, scope, OlderMessages::Loading);
+    }
+
+    pub(super) fn set_older_messages(
+        &mut self,
+        tab_id: &str,
+        scope: ChatScope,
+        older: OlderMessages,
+    ) {
+        self.older_messages
+            .insert((tab_id.to_owned(), scope), older);
+        self.refresh_active_server_messages();
+    }
+
+    /// Notes what lies before a page that is about to be merged. The loaded
+    /// messages stay without a gap, because paging goes on from the oldest one.
+    pub(super) fn note_history_page(
+        &mut self,
+        tab_id: &str,
+        scope: ChatScope,
+        before_id: i64,
+        ids: &[i64],
+        page_size: usize,
+    ) {
+        let key = (tab_id.to_owned(), scope);
+        let full = ids.len() >= page_size;
+        let loaded = self.scoped_messages.entry(key.clone()).or_default();
+        let known = |id: &i64| loaded.iter().any(|m| i64::try_from(m.id) == Ok(*id));
+        let older = if before_id > 0 {
+            // A page without news would be asked for again and again.
+            full && !ids.iter().all(known)
+        } else if full && !ids.iter().any(known) {
+            // More than one page was missed: what was loaded is behind a gap.
+            loaded.retain(|m| m.id >= LOCAL_RATCHET_MSG_ID_BASE);
+            true
+        } else {
+            full && self.older_messages.get(&key) != Some(&OlderMessages::None)
+        };
+        let older = if older {
+            OlderMessages::More
+        } else {
+            OlderMessages::None
+        };
+        self.older_messages.insert(key, older);
     }
 
     pub(super) fn action_send_message(
@@ -1371,13 +1460,19 @@ impl ClientUiBridge {
             }
             return;
         };
-        let cached = self
-            .scoped_messages
-            .get(&(tab_id, scope))
-            .cloned()
-            .unwrap_or_default();
+        let key = (tab_id, scope);
+        let older = self.older_messages.get(&key).copied();
+        let cached = self.scoped_messages.get(&key).cloned().unwrap_or_default();
         if let Some(srv) = self.ui_state.active_server_mut() {
             srv.messages = cached;
+            // The log on this device is all there is of a 1:1 conversation.
+            let local =
+                matches!(key.1, ChatScope::Dm(_)) && srv.active_dm().is_some_and(|dm| !dm.is_group);
+            srv.older_messages = if local {
+                OlderMessages::None
+            } else {
+                older.unwrap_or_default()
+            };
         }
     }
 
@@ -1463,7 +1558,7 @@ impl ClientUiBridge {
         let tid = tab_id.to_owned();
         if !self.spawn_task(async move {
             let result = app
-                .chat_history_for_tab(&tid, channel_id, before_id, 50)
+                .chat_history_for_tab(&tid, channel_id, before_id, CHANNEL_PAGE as i64)
                 .await;
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(
@@ -1575,6 +1670,77 @@ impl ClientUiBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn older_pages_follow_each_other_without_a_gap() {
+        let host = Arc::new(crate::host::HeadlessWindowHost::default());
+        let mut bridge = ClientUiBridge::new(crate::bridge::BridgeConfig::with_host(host));
+        bridge.ui_state.servers = vec![ServerTabState {
+            tab_id: "a".to_owned(),
+            connected: true,
+            active_channel_id: 1,
+            center_mode: CenterViewMode::ChannelChat,
+            ..Default::default()
+        }];
+        bridge.ui_state.active_server_idx = 0;
+        let page = |bridge: &mut ClientUiBridge, before_id, ids: std::ops::Range<i64>| {
+            let messages = ids.rev().map(|id| ChatHistoryEntry {
+                id,
+                sent_at: id,
+                ..Default::default()
+            });
+            let page = ChatHistoryResponse {
+                messages: messages.collect(),
+                ..Default::default()
+            };
+            bridge.outcome_channel_history_loaded("a".to_owned(), 1, before_id, Ok(page));
+            let srv = bridge.ui_state.active_server().unwrap();
+            let ids: Vec<u64> = srv.messages.iter().map(|m| m.id).collect();
+            (ids[0], ids.len(), srv.older_messages)
+        };
+        assert_eq!(
+            page(&mut bridge, 0, 200..250),
+            (200, 50, OlderMessages::More)
+        );
+
+        // The tab has no connection behind it, so the request fails.
+        bridge.push_system_line("a", "Bob joined");
+        bridge.dispatch_ui_action(noxa_ui::UiAction::LoadOlderMessages);
+        let older = |b: &ClientUiBridge| b.ui_state.active_server().unwrap().older_messages;
+        assert_eq!(older(&bridge), OlderMessages::Loading);
+        for _ in 0..200 {
+            bridge.drain_events();
+            if older(&bridge) == OlderMessages::Failed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(older(&bridge), OlderMessages::Failed);
+
+        assert_eq!(
+            page(&mut bridge, 200, 150..200),
+            (150, 101, OlderMessages::More)
+        );
+        assert_eq!(
+            page(&mut bridge, 150, 140..150),
+            (140, 111, OlderMessages::None)
+        );
+        // The newest page again after a short disconnect: nothing is lost.
+        assert_eq!(
+            page(&mut bridge, 0, 210..260),
+            (140, 121, OlderMessages::None)
+        );
+        // More than a page was missed: paging starts anew behind the gap.
+        assert_eq!(
+            page(&mut bridge, 0, 400..450),
+            (400, 51, OlderMessages::More)
+        );
+        // A server that repeats a page does not start an endless loop.
+        assert_eq!(
+            page(&mut bridge, 400, 400..450),
+            (400, 51, OlderMessages::None)
+        );
+    }
 
     #[test]
     fn quoted_reply_keeps_author_and_stays_on_one_line() {
