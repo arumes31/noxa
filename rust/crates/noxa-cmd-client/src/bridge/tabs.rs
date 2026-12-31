@@ -249,7 +249,28 @@ impl ClientUiBridge {
         self.ui_state.login.error = None;
         self.ui_state.login.error_field = None;
         self.ui_state.login.tofu_prompt = None;
-        self.ui_state.login.rules_prompt = None;
+        if let Some(rules) = self.ui_state.login.rules_prompt.take() {
+            self.parked_rules = Some(rules);
+        }
+    }
+
+    /// Going back from the form for another server returns to the rules the
+    /// open server still waits for. Every other way there replays them.
+    pub(super) fn restore_parked_rules(&mut self) {
+        if self.ui_state.show_login {
+            return;
+        }
+        let Some(rules) = self.parked_rules.take() else {
+            return;
+        };
+        let waiting = self
+            .ui_state
+            .active_server()
+            .is_some_and(|s| s.connected && Some(&s.tab_id) == self.rules_prompt_tab_id.as_ref());
+        if waiting && self.ui_state.login.rules_prompt.is_none() {
+            self.ui_state.login.rules_prompt = Some(rules);
+            self.ui_state.show_login = true;
+        }
     }
 
     pub(super) fn tab_or_active_cm(&self, tab_id: &str) -> Option<Arc<noxa_client::ConnManager>> {

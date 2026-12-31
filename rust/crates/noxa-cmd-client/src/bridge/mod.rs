@@ -296,6 +296,8 @@ pub struct ClientUiBridge {
     closed_tab_ids: HashSet<String>,
     closed_tab_order: VecDeque<String>,
     rules_prompt_tab_id: Option<String>,
+    /// The unanswered prompt behind the form for another server.
+    parked_rules: Option<noxa_ui::RulesPrompt>,
     role_policy_revision: HashMap<String, i64>,
     server_roles_by_tab: HashMap<String, HashMap<i64, Role>>,
     admin_roles_tab_id: Option<String>,
@@ -671,6 +673,7 @@ impl ClientUiBridge {
             closed_tab_ids: HashSet::new(),
             closed_tab_order: VecDeque::new(),
             rules_prompt_tab_id: None,
+            parked_rules: None,
             role_policy_revision: HashMap::new(),
             server_roles_by_tab: HashMap::new(),
             admin_roles_tab_id: None,
@@ -891,6 +894,7 @@ impl ClientUiBridge {
         self.poll_periodic_update_check();
         self.poll_update_startup();
         self.poll_forwarded_launches();
+        self.restore_parked_rules();
         let mut count = 0usize;
         let mut bounded_drained = 0usize;
         // Drain bounded server/UI events (and resync on overflow) BEFORE local

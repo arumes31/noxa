@@ -3,9 +3,10 @@
 
 mod support;
 
+use noxa_netproto::{MSG_SERVER_RULES, MSG_VIDEO_QUALITY, ServerRules, encode};
 use noxa_ui::UiAction;
 use serde_json::json;
-use support::TestClient;
+use support::{Reply, TestClient, TestServer};
 
 fn ask_rules(client: &mut TestClient, tab: &str) {
     client.bridge.apply_app_event_for_tab(
@@ -85,4 +86,57 @@ async fn rules_are_not_accepted_without_the_server() {
     );
     client.close().await;
     first.stop().await;
+}
+
+/// The server of the open tab asks for its rules.
+async fn receive_rules(client: &mut TestClient, server: &TestServer, text: &'static str) {
+    let rules = ServerRules {
+        text: text.to_owned(),
+        hash: format!("hash of {text}"),
+    };
+    let rules = encode(MSG_SERVER_RULES, &rules).unwrap();
+    server.script.on(MSG_VIDEO_QUALITY, Reply::Answer(rules));
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::ToggleLowBandwidth);
+    until_asked(client, text).await;
+}
+
+async fn until_asked(client: &mut TestClient, text: &'static str) {
+    client
+        .until("the rules", 10, move |b| {
+            let ui = b.ui_state();
+            let shown = ui.login.rules_prompt.as_ref();
+            ui.show_login && shown.is_some_and(|p| p.rules_text == text)
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unanswered_rules_of_two_servers_come_back() {
+    let mut client = TestClient::new("rules-two");
+    let (first, _) = client.connect(|_| {}).await;
+    receive_rules(&mut client, &first, "one").await;
+    let (second, _) = client.connect(|_| {}).await;
+    receive_rules(&mut client, &second, "two").await;
+
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::SelectServerTab(0));
+    until_asked(&mut client, "one").await;
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::SelectServerTab(1));
+    until_asked(&mut client, "two").await;
+
+    // The form for another server hides them; "Back" only closes the form.
+    client.bridge.dispatch_ui_action(UiAction::OpenAddServer);
+    client.bridge.drain_events();
+    assert!(client.bridge.ui_state().login.rules_prompt.is_none());
+    client.bridge.ui_state_mut().show_login = false;
+    until_asked(&mut client, "two").await;
+
+    client.close().await;
+    first.stop().await;
+    second.stop().await;
 }
