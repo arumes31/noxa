@@ -5762,6 +5762,21 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         !esc_down_acts.contains(&UiAction::SetHotkeyRecording(false)),
         "global hotkeys must stay suspended until the captured key is released: {esc_down_acts:?}"
     );
+    // Holding Escape long enough to trigger OS key auto-repeat must NOT close Settings.
+    let mut esc_rep = raw_input_sized(sz.0, sz.1);
+    esc_rep.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: true,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, esc_rep, 0.016);
+    assert_eq!(
+        ws.dialog,
+        DialogState::Settings,
+        "Escape auto-repeat before key-up must not close Settings"
+    );
     let mut esc_up = raw_input_sized(sz.0, sz.1);
     esc_up.events.push(Event::Key {
         key: Key::Escape,

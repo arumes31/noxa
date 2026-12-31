@@ -1835,7 +1835,7 @@ mod tests {
 
         use noxa_client::desktop::{
             DesktopIntegrationBackend, GamingOverlayBackend, GamingOverlayController,
-            GamingOverlayMonitor, GamingOverlaySnapshot, GamingOverlayWindow, SecondInstanceData,
+            GamingOverlayMonitor, GamingOverlaySnapshot, GamingOverlayWindow,
         };
 
         use crate::bridge::{BridgeConfig, ClientUiBridge};
@@ -1858,13 +1858,6 @@ mod tests {
             }
             fn register_desktop_integration(&self, _exe: &str) -> Result<(), String> {
                 Ok(())
-            }
-            fn try_adopt_single_instance(
-                &self,
-                _unique_id: &str,
-                _on_second_instance: Arc<dyn Fn(SecondInstanceData) + Send + Sync>,
-            ) -> bool {
-                true
             }
         }
 

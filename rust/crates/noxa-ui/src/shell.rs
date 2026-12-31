@@ -478,9 +478,13 @@ fn release_orphaned_ptt(ctx: &egui::Context, state: &mut UiState, actions: &mut 
 }
 
 fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<UiAction>) {
-    // While capturing a hotkey in Settings -> Hotkeys & PTT, let the recorder
-    // consume all key presses (including Escape, Ctrl+K, Ctrl+,, Ctrl+F).
-    if state.dialog == DialogState::Settings && state.settings_draft.recording_hotkey_id.is_some() {
+    // While capturing a hotkey (or waiting for key release right after capture) in
+    // Settings -> Hotkeys & PTT, suppress workspace shortcuts so held key repeats
+    // (e.g. Escape auto-repeat) cannot close Settings or discard edits.
+    if state.dialog == DialogState::Settings
+        && (state.settings_draft.recording_hotkey_id.is_some()
+            || state.settings_draft.awaiting_hotkey_release)
+    {
         return;
     }
 

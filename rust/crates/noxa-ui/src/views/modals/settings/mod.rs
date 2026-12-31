@@ -825,7 +825,8 @@ pub(super) fn render_settings_modal(
                             let allow_rail_keys = (rail_focused
                                 || (focused.is_none() && !ui.ctx().egui_wants_keyboard_input()))
                                 && !egui::Popup::is_any_open(ui.ctx())
-                                && state.settings_draft.recording_hotkey_id.is_none();
+                                && state.settings_draft.recording_hotkey_id.is_none()
+                                && !state.settings_draft.awaiting_hotkey_release;
                             if !visible_tabs.is_empty() && allow_rail_keys {
                                 let (up, down, home, end) = ui.input_mut(|i| {
                                     (
