@@ -35,8 +35,11 @@ pub struct TransportStats {
     pub loss_in: f64,
     /// Our packets that the far side lost, 0 to 1.
     pub loss_out: f64,
-    pub bitrate_in: u64,
-    pub bitrate_out: u64,
+    /// The same for the microphone alone; `None` until the far side reported.
+    pub mic_loss_out: Option<f64>,
+    /// `None` until two readings give a rate.
+    pub bitrate_in: Option<u64>,
+    pub bitrate_out: Option<u64>,
     pub available_outgoing_bitrate: u64,
     /// "host", "srflx", "prflx" or "relay"; empty without a path.
     pub local_candidate: String,
@@ -77,14 +80,19 @@ fn milliseconds(seconds: f64) -> Option<f64> {
 }
 
 impl Meter {
-    pub(crate) fn read(&mut self, report: &RTCStatsReport, now: Instant) -> TransportStats {
+    pub(crate) fn read(
+        &mut self,
+        report: &RTCStatsReport,
+        mic: Option<u32>,
+        now: Instant,
+    ) -> TransportStats {
         let mut out = TransportStats::default();
         let seconds = self
             .last
             .replace(now)
             .map(|at| now.saturating_duration_since(at).as_secs_f64())
             .filter(|s| *s > 0.0);
-        let rate = |bytes: u64| seconds.map_or(0, |s| (bytes as f64 * 8.0 / s) as u64);
+        let rate = |bytes: u64| seconds.map(|s| (bytes as f64 * 8.0 / s) as u64);
         if let Some(transport) = report.transport() {
             let (sent, received) = (transport.bytes_sent, transport.bytes_received);
             out.bitrate_out = rate(sent.saturating_sub(self.sent));
@@ -123,13 +131,19 @@ impl Meter {
                         packets_received: received.packets_received,
                         packets_lost: received.packets_lost,
                         jitter_ms: received.jitter,
-                        bitrate: rate(s.bytes_received.saturating_sub(before)),
+                        bitrate: rate(s.bytes_received.saturating_sub(before)).unwrap_or(0),
                         ..TrackStats::default()
                     });
                 }
                 RTCStatsReportEntry::RemoteInboundRtp(s) => {
                     if s.fraction_lost.is_finite() {
-                        out.loss_out = out.loss_out.max(s.fraction_lost.clamp(0.0, 1.0));
+                        let lost = s.fraction_lost.clamp(0.0, 1.0);
+                        out.loss_out = out.loss_out.max(lost);
+                        let ssrc = s.received_rtp_stream_stats.rtp_stream_stats.ssrc;
+                        // The entry exists before the first report arrives.
+                        if mic == Some(ssrc) && s.round_trip_time_measurements > 0 {
+                            out.mic_loss_out = Some(lost);
+                        }
                     }
                     out.rtt_ms = out.rtt_ms.or_else(|| milliseconds(s.round_trip_time));
                 }

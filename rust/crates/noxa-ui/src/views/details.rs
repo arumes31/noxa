@@ -39,11 +39,7 @@ pub fn render(
         return;
     };
 
-    let selected_member = srv
-        .selected_member_uid
-        .as_deref()
-        .and_then(|uid| srv.members.iter().find(|m| m.unique_id == uid))
-        .cloned();
+    let selected_member = srv.selected_member().cloned();
     if srv.selected_member_uid.is_some() && selected_member.is_none() {
         srv.selected_member_uid = None;
     }
@@ -259,7 +255,7 @@ fn render_room_overview(
         .cloned()
         .collect();
 
-    let mut select_member: Option<String> = None;
+    let mut select_member: Option<(String, String)> = None;
 
     ScrollArea::vertical()
         .id_salt("details-room-scroll")
@@ -459,8 +455,9 @@ fn render_room_overview(
                 });
         });
 
-    if let Some(uid) = select_member {
+    if let Some((uid, client)) = select_member {
         srv.selected_member_uid = Some(uid.clone());
+        srv.selected_member_client = client;
         actions.push(UiAction::SelectMember(Some(uid)));
     }
 }
@@ -535,7 +532,7 @@ fn render_member_group(
     heading: &str,
     members: &[MemberEntry],
     anim: &AnimationClock,
-    select_member: &mut Option<String>,
+    select_member: &mut Option<(String, String)>,
 ) {
     let c = &theme.colors;
     ui.label(
@@ -659,7 +656,7 @@ fn render_member_group(
         }
 
         if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            *select_member = Some(member.unique_id.clone());
+            *select_member = Some((member.unique_id.clone(), member.client_id.clone()));
         }
     }
 }

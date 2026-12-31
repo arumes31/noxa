@@ -151,6 +151,7 @@ fn render_connection_grid(
         .map_or_else(|| copy::UNKNOWN.to_owned(), |ms| format!("{ms} ms"));
     let (addr_text, addr_muted) = match info.formatted_address() {
         Some(addr) => (sanitize_display_text(&addr), false),
+        None if info.loading || info.error.is_some() => (copy::UNKNOWN.to_owned(), true),
         None => (copy::ADDRESS_HIDDEN.to_owned(), true),
     };
     let transport = format_transport(&info.transport);

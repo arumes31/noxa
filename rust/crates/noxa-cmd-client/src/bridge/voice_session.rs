@@ -309,12 +309,17 @@ impl Target {
         match self {
             Self::Voice(handle) => Some(handle.stats().borrow().clone()),
             // The worst of several connections is the one that explains trouble.
-            Self::Call(handle) => handle
-                .stats()
-                .borrow()
-                .values()
-                .max_by(|a, b| a.loss_in.total_cmp(&b.loss_in))
-                .cloned(),
+            Self::Call(handle) => {
+                let all = handle.stats();
+                let all = all.borrow();
+                let mut worst = all
+                    .values()
+                    .max_by(|a, b| a.loss_in.total_cmp(&b.loss_in))?
+                    .clone();
+                let own = all.values().filter_map(|s| s.mic_loss_out);
+                worst.mic_loss_out = own.reduce(f64::max);
+                Some(worst)
+            }
             #[cfg(test)]
             Self::Test(_) => None,
         }
@@ -1864,12 +1869,13 @@ fn microphone(state: MicState) -> MicrophoneState {
 }
 
 fn network(stats: &TransportStats) -> VoiceNetwork {
-    let kbps = |bits: u64| u32::try_from(bits / 1000).unwrap_or(u32::MAX);
+    let kbps = |bits: Option<u64>| bits.map(|b| u32::try_from(b / 1000).unwrap_or(u32::MAX));
     VoiceNetwork {
         rtt_ms: stats.rtt_ms.map(|ms| ms as f32),
         jitter_ms: stats.jitter_ms as f32,
         loss_in_pct: (stats.loss_in * 100.0) as f32,
         loss_out_pct: (stats.loss_out * 100.0) as f32,
+        mic_loss_out_pct: stats.mic_loss_out.map(|loss| (loss * 100.0) as f32),
         kbps_in: kbps(stats.bitrate_in),
         kbps_out: kbps(stats.bitrate_out),
         path: stats.local_candidate.clone(),

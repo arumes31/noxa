@@ -39,6 +39,7 @@ enum TreeRowKind {
     },
     Member {
         uid: String,
+        client: String,
         channel_id: i64,
     },
     TextChannel {
@@ -607,6 +608,8 @@ pub fn render(
                                 let mut join_voice = None;
                                 let mut select_channel = None;
                                 let mut inspect_member = None;
+                                let inspected =
+                                    srv.selected_member().map(|m| (&m.unique_id, &m.client_id));
                                 let mut deferred_actions: Vec<UiAction> = Vec::new();
                                 let mut tree_rows: Vec<TreeRowNav> = Vec::new();
                                 let mut hide_below: Option<u8> = None;
@@ -1083,8 +1086,8 @@ pub fn render(
                                             } else {
                                                 safe_nick.clone()
                                             };
-                                            let is_inspected = srv.selected_member_uid.as_deref()
-                                                == Some(member.unique_id.as_str());
+                                            let is_inspected = inspected
+                                                == Some((&member.unique_id, &member.client_id));
                                             let m_avail = ui.available_width();
                                             let m_row_id = member_row_id(
                                                 &srv.tab_id,
@@ -1115,6 +1118,7 @@ pub fn render(
                                                 id: m_row_id,
                                                 kind: TreeRowKind::Member {
                                                     uid: member.unique_id.clone(),
+                                                    client: member.client_id.clone(),
                                                     channel_id: ch.id,
                                                 },
                                                 rect: m_rect,
@@ -1282,7 +1286,10 @@ pub fn render(
                                             let m_resp =
                                                 m_resp.on_hover_cursor(CursorIcon::PointingHand);
                                             if m_resp.clicked() {
-                                                inspect_member = Some(member.unique_id.clone());
+                                                inspect_member = Some((
+                                                    member.unique_id.clone(),
+                                                    member.client_id.clone(),
+                                                ));
                                             }
                                             let open_m_ctx_kbd = m_resp.has_focus()
                                                 && ui.input_mut(|i| {
@@ -1472,7 +1479,10 @@ pub fn render(
                                                 {
                                                     match act.as_str() {
                                                         "info" => {
-                                                            inspect_member = Some(uid_menu.clone());
+                                                            inspect_member = Some((
+                                                                uid_menu.clone(),
+                                                                cid_menu.clone(),
+                                                            ));
                                                         }
                                                         "client_info" => deferred_actions.push(
                                                             UiAction::OpenClientInfo {
@@ -1931,8 +1941,9 @@ pub fn render(
                                                     select_channel = Some(*id);
                                                 }
                                             }
-                                            TreeRowKind::Member { uid, .. } => {
-                                                inspect_member = Some(uid.clone());
+                                            TreeRowKind::Member { uid, client, .. } => {
+                                                inspect_member =
+                                                    Some((uid.clone(), client.clone()));
                                             }
                                             TreeRowKind::TextChannel { id } => {
                                                 select_channel = Some(*id);
@@ -1971,8 +1982,9 @@ pub fn render(
                                     }
                                     actions.push(UiAction::SelectChannel(id));
                                 }
-                                if let Some(uid) = inspect_member {
+                                if let Some((uid, client)) = inspect_member {
                                     srv.selected_member_uid = Some(uid.clone());
+                                    srv.selected_member_client = client;
                                     srv.details_open = true;
                                     actions.push(UiAction::SelectMember(Some(uid)));
                                 }

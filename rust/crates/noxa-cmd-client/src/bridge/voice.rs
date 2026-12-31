@@ -1323,7 +1323,7 @@ impl ClientUiBridge {
                     } else {
                         "Opus".to_owned()
                     },
-                    bitrate_kbps: network.kbps_in + network.kbps_out,
+                    bitrate_kbps: network.kbps_in.unwrap_or(0) + network.kbps_out.unwrap_or(0),
                     e2ee_epoch: status.key_epoch,
                 };
             }

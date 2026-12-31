@@ -467,8 +467,9 @@ async fn three_members_talk_and_share_video_and_one_leaves() {
     let relayed = three.handle.stats();
     until("statistics", 5, || relayed.borrow().rtt_ms.is_some()).await;
     assert_eq!(relayed.borrow().local_candidate, "relay");
-    until("rates", 5, || relayed.borrow().bitrate_in > 1_000).await;
+    until("rates", 5, || relayed.borrow().bitrate_in > Some(1_000)).await;
     assert_eq!(relayed.borrow().tracks.len(), 2);
+    until("own loss", 10, || relayed.borrow().mic_loss_out.is_some()).await;
     assert!(!one.handle.stats().borrow().relayed());
 
     // One shares a camera, the others watch it.

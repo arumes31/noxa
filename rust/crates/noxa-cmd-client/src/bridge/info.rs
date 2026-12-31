@@ -112,10 +112,7 @@ pub(super) fn build_client_voice_stats(
 
     if is_self {
         // Remote receiver reports about our own packets: outgoing by definition.
-        let loss_out = voice.network.loss_out_pct;
-        if loss_out.is_finite() && loss_out >= 0.0 {
-            stats.loss_percent = Some(f64::from(loss_out));
-        }
+        stats.loss_percent = voice.network.mic_loss_out_pct.map(f64::from);
         if let Some(diag) = server_diag
             && let Some(report) = &diag.client_report
             && let Some(sender) = report.report.senders.first()
@@ -139,13 +136,14 @@ pub(super) fn build_client_voice_stats(
     }
 
     // Another member: strictly use our own live received track stats for that publisher.
-    if let Some(peer) = voice.peer_stats.iter().find(|p| p.client_id == client_id) {
+    // A track without packets measured nothing yet.
+    if let Some(peer) = voice
+        .peer_stats
+        .iter()
+        .find(|p| p.client_id == client_id && p.packets_received.saturating_add(p.packets_lost) > 0)
+    {
         let total = peer.packets_received.saturating_add(peer.packets_lost);
-        stats.loss_percent = Some(if total > 0 {
-            (peer.packets_lost as f64 / total as f64) * 100.0
-        } else {
-            0.0
-        });
+        stats.loss_percent = Some(peer.packets_lost as f64 * 100.0 / total as f64);
         if peer.jitter_ms.is_finite() && peer.jitter_ms >= 0.0 {
             stats.jitter_ms = Some(peer.jitter_ms);
         }
@@ -238,6 +236,8 @@ impl ClientUiBridge {
         unique_id: String,
         nickname: String,
     ) {
+        // The dialog may still show somebody else.
+        self.save_typed_note();
         let Some(srv) = self.ui_state.active_server() else {
             return;
         };
@@ -335,6 +335,18 @@ impl ClientUiBridge {
         self.request_client_info_refresh();
     }
 
+    /// Keeps a note that was typed but not saved when its dialog goes away.
+    pub(super) fn save_typed_note(&mut self) {
+        let info = &mut self.ui_state.client_info;
+        if info.local_note.trim() == info.saved_note.trim() {
+            return;
+        }
+        // Tried once; a failure is shown.
+        info.saved_note.clone_from(&info.local_note);
+        let (uid, note) = (info.unique_id.clone(), info.local_note.clone());
+        self.action_save_user_note(uid, note);
+    }
+
     pub(super) fn action_save_user_note(&mut self, unique_id: String, note: String) {
         if unique_id.is_empty() {
             return;
@@ -397,7 +409,6 @@ impl ClientUiBridge {
             });
             if let Some(in_voice) = active {
                 if visible {
-                    self.ui_state.client_info.now_unix = now_unix;
                     // Refresh live role chip from roster snapshot if it changed.
                     let live_role = self.ui_state.active_server().and_then(|srv| {
                         srv.members
@@ -406,6 +417,8 @@ impl ClientUiBridge {
                             .map(|m| (m.role_name.clone(), m.role_color_hex.clone()))
                     });
                     if let Some((role_name, role_color_hex)) = live_role {
+                        // Stands still once the person has left.
+                        self.ui_state.client_info.now_unix = now_unix;
                         self.ui_state.client_info.role_name = role_name;
                         self.ui_state.client_info.role_color_hex = role_color_hex;
                     }
@@ -437,14 +450,16 @@ impl ClientUiBridge {
                 self.info_poll.client_in_flight = false;
             }
         }
+        if self.ui_state.dialog != DialogState::ClientInfo {
+            self.save_typed_note();
+        }
 
         // 3. Member Inspector card (`details.rs`) auto-fetch for selected member
         let inspector_target = self.ui_state.active_server().and_then(|srv| {
             if !srv.connected || !srv.details_open {
                 return None;
             }
-            let uid = srv.selected_member_uid.as_deref()?;
-            let member = srv.members.iter().find(|m| m.unique_id == uid)?;
+            let member = srv.selected_member()?;
             if member.client_id.is_empty() {
                 return None;
             }
@@ -687,10 +702,10 @@ impl ClientUiBridge {
         let level_uid = self.level_key(&tab_id, &client_id, &self.ui_state.client_info.unique_id);
         let info = &mut self.ui_state.client_info;
         info.loading = false;
-        info.now_unix = now_unix_secs();
 
         match result {
             Ok(resp) => {
+                info.now_unix = now_unix_secs();
                 let stats_disclosed = connection_stats_disclosed(&resp);
                 info.error = None;
                 if !resp.nickname.is_empty() {
@@ -1355,8 +1370,9 @@ mod tests {
 
         // Self outgoing voice stats must NOT pull inbound jitter_ms or total transport kbps_out.
         bridge.ui_state.voice.network.jitter_ms = 14.5;
-        bridge.ui_state.voice.network.kbps_out = 2500;
-        bridge.ui_state.voice.network.loss_out_pct = 1.5;
+        bridge.ui_state.voice.network.kbps_out = Some(2500);
+        bridge.ui_state.voice.network.loss_out_pct = 9.0; // the shared screen
+        bridge.ui_state.voice.network.mic_loss_out_pct = Some(1.5);
         let self_stats = super::build_client_voice_stats(
             &bridge.ui_state.voice,
             true,
@@ -1446,5 +1462,118 @@ mod tests {
         assert!(!me.self_deafened);
         assert!(me.server_deafened);
         assert!(me.deafened);
+    }
+    #[test]
+    fn moderation_counts_from_zero_in_a_new_session() {
+        let mut bridge = test_bridge();
+        let change = |bridge: &mut ClientUiBridge, muted: bool, revision: i64| {
+            bridge.project_member_voice_changed(
+                Some("tab-a"),
+                &json!({ "client_id": "cid-bob", "muted": muted, "deafened": false,
+                         "revision": revision }),
+            );
+            bridge.ui_state.servers[0].members[1].server_muted
+        };
+        assert!(change(&mut bridge, true, 5));
+        assert!(!change(&mut bridge, false, 6));
+        assert!(!change(&mut bridge, true, 1), "older");
+
+        // An older server forgets the count when Bob's session resumes.
+        let joined = json!({ "client_id": "cid-bob", "unique_id": "uid-bob",
+                             "nickname": "Bob", "resumed": true });
+        bridge.project_user_joined(Some("tab-a"), &joined);
+        assert!(change(&mut bridge, true, 1));
+
+        // A restarted server forgets all of them.
+        assert!(!change(&mut bridge, false, 6));
+        bridge.event_disconnected(Some("tab-a"), "tab_disconnected", &json!("tab-a"));
+        assert!(change(&mut bridge, true, 1));
+    }
+
+    #[test]
+    fn nothing_is_shown_as_measured_before_it_was() {
+        let mut bridge = test_bridge();
+        let voice = &mut bridge.ui_state.voice;
+        voice.peer_stats.push(PeerAudioStats {
+            client_id: "cid-bob".to_owned(),
+            ..PeerAudioStats::default()
+        });
+        for (client, is_self) in [("cid-alice", true), ("cid-bob", false)] {
+            let stats = super::build_client_voice_stats(voice, true, client, "", is_self, None);
+            assert_eq!(stats.loss_percent, None, "{client}");
+            assert!(stats.status_note.is_some(), "{client}");
+        }
+    }
+
+    #[test]
+    fn a_typed_note_is_kept_for_its_person_however_the_dialog_ends() {
+        let mut bridge = test_bridge();
+        let open = |bridge: &mut ClientUiBridge, who: &str| {
+            bridge.dispatch_ui_action(UiAction::OpenClientInfo {
+                client_id: format!("cid-{who}"),
+                unique_id: format!("uid-{who}"),
+                nickname: who.to_owned(),
+            });
+        };
+        let note = |bridge: &ClientUiBridge, who: &str| {
+            let notes = bridge.app.get_settings().user_notes;
+            notes.get(&format!("uid-{who}")).cloned()
+        };
+        // Close, X and Escape.
+        open(&mut bridge, "bob");
+        bridge.ui_state.client_info.local_note = "one".to_owned();
+        bridge.ui_state.dialog = DialogState::None;
+        bridge.dispatch_ui_action(UiAction::CloseDialog);
+        bridge.drain_events();
+        assert_eq!(note(&bridge, "bob").as_deref(), Some("one"));
+
+        // Another person's dialog replaces it.
+        open(&mut bridge, "bob");
+        bridge.ui_state.client_info.local_note = "two".to_owned();
+        open(&mut bridge, "alice");
+        assert_eq!(note(&bridge, "bob").as_deref(), Some("two"));
+        assert_eq!(note(&bridge, "alice"), None);
+
+        // The connection drops.
+        open(&mut bridge, "bob");
+        bridge.ui_state.client_info.local_note = "three".to_owned();
+        bridge.ui_state.servers[0].connected = false;
+        bridge.drain_events();
+        assert_eq!(bridge.ui_state.dialog, DialogState::None);
+        assert_eq!(note(&bridge, "bob").as_deref(), Some("three"));
+    }
+
+    #[test]
+    fn the_inspector_asks_for_the_chosen_session() {
+        let mut bridge = test_bridge();
+        let srv = &mut bridge.ui_state.servers[0];
+        let mut phone = srv.members[1].clone();
+        phone.client_id = "cid-bob-mobile".to_owned();
+        srv.members.push(phone);
+        srv.details_open = true;
+        srv.selected_member_uid = Some("uid-bob".to_owned());
+        srv.selected_member_client = "cid-bob-mobile".to_owned();
+        let asked = |bridge: &mut ClientUiBridge| {
+            bridge.drain_events();
+            bridge.info_poll.inspector_target.clone().unwrap().1
+        };
+        assert_eq!(asked(&mut bridge), "cid-bob-mobile");
+        // It leaves; the other session of the account is shown.
+        bridge.ui_state.servers[0].members.pop();
+        assert_eq!(asked(&mut bridge), "cid-bob");
+    }
+
+    #[test]
+    fn the_connection_time_stops_when_the_person_leaves() {
+        let mut bridge = test_bridge();
+        bridge.dispatch_ui_action(UiAction::OpenClientInfo {
+            client_id: "cid-bob".to_owned(),
+            unique_id: "uid-bob".to_owned(),
+            nickname: "Bob".to_owned(),
+        });
+        bridge.ui_state.client_info.now_unix = 1;
+        bridge.ui_state.servers[0].members.pop();
+        bridge.drain_events();
+        assert_eq!(bridge.ui_state.client_info.now_unix, 1);
     }
 }

@@ -1196,6 +1196,7 @@ impl ClientUiBridge {
         if let Some(hooks) = &self.e2ee_hooks {
             hooks.trust_store().confirmations().shut_down();
         }
+        self.save_typed_note();
         self.voice.stop().await;
         for handle in self.in_flight_tasks.drain(..) {
             handle.abort();

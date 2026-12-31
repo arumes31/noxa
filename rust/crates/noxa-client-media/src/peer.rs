@@ -1342,7 +1342,8 @@ impl Peer {
     pub(crate) fn stats(&mut self, now: Instant) -> TransportStats {
         self.release_old_relays(now);
         let report = self.pc.get_stats(now, rtc::statistics::StatsSelector::None);
-        let mut stats = self.meter.read(&report, now);
+        let mic = self.sends[Slot::Mic as usize].as_ref().map(|s| s.ssrc);
+        let mut stats = self.meter.read(&report, mic, now);
         stats.available_outgoing_bitrate = self.target.max(0) as u64;
         for (kind, receive) in self.receiving.values().map(|r| (r.ssrc, r)) {
             if let Some(track) = stats.tracks.iter_mut().find(|t| t.ssrc == kind) {
