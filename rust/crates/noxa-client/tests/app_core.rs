@@ -2372,7 +2372,8 @@ async fn admin_roles_moderation_invites_shield_social_polls_webhooks_and_preview
                     "action": req.action,
                     "message_id": req.message_id,
                     "counts": [2, 1],
-                    "choices": req.choices,
+                    // Rust servers up to 0.7.64 answer null before a vote.
+                    "choices": (!req.choices.is_empty()).then_some(req.choices),
                     "total_voters": 3,
                     "closed": req.action == "close",
                     "version": 1,
@@ -2720,6 +2721,13 @@ async fn admin_roles_moderation_invites_shield_social_polls_webhooks_and_preview
         .await
         .unwrap();
     assert_eq!(poll_state.total_voters, 3);
+    let unvoted = PollRequest {
+        message_id: 10,
+        action: "get".to_owned(),
+        choices: vec![],
+    };
+    let poll_state = app.poll_for_tab(&tab, unvoted).await.unwrap();
+    assert!(poll_state.choices.is_empty());
     assert!(
         validate_poll_state(
             &PollRequest {
