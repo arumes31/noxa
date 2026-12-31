@@ -109,6 +109,9 @@ pub(super) struct ChatTools {
     info_loaded: HashSet<String>,
     emoji_loaded: HashSet<String>,
     voice: VoiceNotes,
+    /// Ends of recordings and playbacks, which must arrive even when the event
+    /// queue is full.
+    audio_ends: Arc<Mutex<Vec<ChatOutcome>>>,
     /// Tells late events of an ended recording or playback from current ones.
     recording_run: u64,
     playback_run: u64,
@@ -171,6 +174,7 @@ pub enum ChatOutcome {
     },
     PollCreated {
         tab_id: String,
+        submission: u64,
         result: Result<(), String>,
     },
     Discussion {
@@ -230,6 +234,7 @@ impl std::fmt::Debug for ChatOutcome {
 #[derive(Clone)]
 pub(super) struct Reporter {
     tx: mpsc::Sender<BridgeEvent>,
+    audio_ends: Arc<Mutex<Vec<ChatOutcome>>>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
 }
 
@@ -245,6 +250,25 @@ impl Reporter {
     pub(super) fn try_send(&self, outcome: ChatOutcome) {
         let event = BridgeEvent::AsyncOutcome(BridgeAsyncOutcome::Chat(outcome));
         let _ = self.tx.try_send(event);
+        wake_repaint(&self.repaint);
+    }
+
+    /// Reports from an audio thread. Levels and positions may get lost, the end
+    /// of a recording or playback may not.
+    fn audio(&self, event: VoiceNoteEvent, outcome: impl Fn(VoiceNoteEvent) -> ChatOutcome) {
+        if matches!(
+            event,
+            VoiceNoteEvent::Level { .. } | VoiceNoteEvent::Position { .. }
+        ) {
+            self.try_send(outcome(event));
+            return;
+        }
+        let mut ends = self
+            .audio_ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ends.push(outcome(event));
+        drop(ends);
         wake_repaint(&self.repaint);
     }
 }
@@ -371,6 +395,7 @@ impl ClientUiBridge {
     pub(super) fn reporter(&self) -> Reporter {
         Reporter {
             tx: self.event_tx.clone(),
+            audio_ends: Arc::clone(&self.chat_tools.audio_ends),
             repaint: Arc::clone(&self.repaint_ctx),
         }
     }
@@ -596,9 +621,14 @@ impl ClientUiBridge {
                     panel.error = result.err();
                 }
             }
-            ChatOutcome::PollCreated { tab_id, result } => {
+            ChatOutcome::PollCreated {
+                tab_id,
+                submission,
+                result,
+            } => {
                 if let Some(srv) = self.chat_tab_mut(&tab_id)
                     && let ComposerPanel::Poll(form) = &mut srv.composer_panel
+                    && form.submission == submission
                 {
                     form.busy = false;
                     form.error = result.err();
@@ -726,7 +756,7 @@ impl ClientUiBridge {
 
     // --- Files ---
 
-    fn next_tool_id(&mut self) -> u64 {
+    pub(super) fn next_tool_id(&mut self) -> u64 {
         self.chat_tools.next_id += 1;
         self.chat_tools.next_id
     }
@@ -1141,6 +1171,19 @@ impl ClientUiBridge {
         );
     }
 
+    pub(super) fn drain_audio_ends(&mut self) {
+        let ends = std::mem::take(
+            &mut *self
+                .chat_tools
+                .audio_ends
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for outcome in ends {
+            self.outcome_chat(outcome);
+        }
+    }
+
     fn recorder_open(&self) -> bool {
         self.ui_state
             .active_server()
@@ -1158,7 +1201,7 @@ impl ClientUiBridge {
             CaptureSettings::from_settings(&self.app.get_settings(), ChannelAudio::default());
         let report = self.reporter();
         let started = self.chat_tools.voice.record(settings, move |event| {
-            report.try_send(ChatOutcome::Recording { run, event });
+            report.audio(event, |event| ChatOutcome::Recording { run, event });
         });
         self.chat_tools.recording_place = started.is_ok().then_some(place);
         if let Some(recorder) = self.recorder() {
@@ -1241,7 +1284,7 @@ impl ClientUiBridge {
                 .voice
                 .play(file, 0, &output.device_id, output.volume, move |event| {
                     if !matches!(event, VoiceNoteEvent::Position { .. }) {
-                        report.try_send(ChatOutcome::Recording { run, event });
+                        report.audio(event, |event| ChatOutcome::Recording { run, event });
                     }
                 });
         if let Some(recorder) = self.recorder() {
@@ -1384,8 +1427,11 @@ impl ClientUiBridge {
             &output.device_id,
             output.volume,
             move |event| {
-                let tab_id = tab.clone();
-                report.try_send(ChatOutcome::Playback { run, tab_id, event });
+                report.audio(event, |event| ChatOutcome::Playback {
+                    run,
+                    tab_id: tab.clone(),
+                    event,
+                });
             },
         );
         if let Some(playback) = self
@@ -1574,6 +1620,53 @@ mod tests {
             bridge.action_chat_tool(ChatToolAction::SendRecording);
             assert!(bridge.ui_state.servers.iter().all(|s| s.uploads.is_empty()));
         }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_recording_arrives_through_a_full_queue() {
+        let mut bridge = bridge_with_recording();
+        bridge.chat_tools.recording = None;
+        let report = bridge.reporter();
+        let run = bridge.chat_tools.recording_run;
+        let level = VoiceNoteEvent::Level {
+            elapsed_ms: 1,
+            db: -9.0,
+        };
+        for _ in 0..=super::super::BRIDGE_EVENT_CHANNEL_CAPACITY {
+            report.audio(level.clone(), |event| ChatOutcome::Recording { run, event });
+        }
+        let end = VoiceNoteEvent::RecordingFailed("unplugged".to_owned());
+        report.audio(end, |event| ChatOutcome::Recording { run, event });
+        bridge.drain_events();
+        let recorder = bridge.recorder().unwrap();
+        assert_eq!(recorder.phase, RecorderPhase::Idle);
+        assert!(recorder.error.as_ref().unwrap().contains("unplugged"));
+    }
+
+    #[tokio::test]
+    async fn a_late_poll_answer_leaves_a_newer_form_alone() {
+        let mut bridge = bridge_with_recording();
+        let form = |submission| {
+            ComposerPanel::Poll(noxa_ui::PollForm {
+                submission,
+                question: "newer".to_owned(),
+                ..Default::default()
+            })
+        };
+        let created = |submission, result| ChatOutcome::PollCreated {
+            tab_id: "a".to_owned(),
+            submission,
+            result,
+        };
+        bridge.ui_state.servers[0].composer_panel = form(2);
+        bridge.outcome_chat(created(1, Ok(())));
+        bridge.outcome_chat(created(1, Err("late".to_owned())));
+        assert_eq!(bridge.ui_state.servers[0].composer_panel, form(2));
+        bridge.outcome_chat(created(2, Ok(())));
+        assert_eq!(
+            bridge.ui_state.servers[0].composer_panel,
+            ComposerPanel::None
+        );
     }
 
     #[test]
