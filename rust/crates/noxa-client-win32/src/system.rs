@@ -141,6 +141,7 @@ pub(crate) fn is_excluded_window_class(class_name: &str) -> bool {
                 | "OleMainThreadWndClass"
                 | "CicMarshalWndClass"
                 | "MS_WebcheckMonitor"
+                | "Winit Thread Event Target"
         )
 }
 
@@ -1413,6 +1414,7 @@ mod tests {
         assert!(is_excluded_window_class("OleMainThreadWndClass"));
         assert!(is_excluded_window_class("CicMarshalWndClass"));
         assert!(is_excluded_window_class("MS_WebcheckMonitor"));
+        assert!(is_excluded_window_class("Winit Thread Event Target"));
         assert!(!is_excluded_window_class("Window Class"));
     }
 

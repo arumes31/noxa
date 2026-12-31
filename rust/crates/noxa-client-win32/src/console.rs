@@ -16,6 +16,30 @@ pub fn attach_parent_console() {
     }
 }
 
+/// Tells the user why the program ends; nobody sees the output of a GUI program.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn show_error(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_SETFOREGROUND, MessageBoxW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (title, text) = (wide(title), wide(text));
+    // SAFETY: both strings end with a zero and live until the box is closed.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+/// Elsewhere the error is in the terminal.
+#[cfg(not(target_os = "windows"))]
+pub fn show_error(_title: &str, _text: &str) {}
+
 /// Only Windows separates console and GUI programs.
 #[cfg(not(target_os = "windows"))]
 pub fn attach_parent_console() {}

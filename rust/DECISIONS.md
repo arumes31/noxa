@@ -798,3 +798,23 @@ Consequences:
 - The video is a window on top of the egui surface. `video_host` cuts out what
   lies above it and hides it behind dialogs.
 - While the pointer is over the video, the mouse wheel belongs to the player.
+
+## ADR-020: Direct3D where OpenGL does not work
+
+Decided 2026-12-31.
+
+Context: the client drew with OpenGL only. Remote desktops, virtual machines
+and broken graphics drivers offer no OpenGL 2.0; there the client closed at
+once and showed nothing.
+
+Decision:
+- OpenGL stays the first choice. Only if its window cannot be made, and before
+  the app was handed to a window, the client opens the window again with
+  eframe's `wgpu` renderer, on Windows and with Direct3D 12 only. Without a
+  graphics card that is WARP, the software renderer of Windows; the client then
+  behaves as with reduced motion, because every frame costs processor time.
+- `wgpu` 30 was already in the lock file; new there are `gpu-allocator`,
+  `presser`, `range-alloc`, `pollster`, `allocator-api2` and `hashbrown` 0.16
+  (all MIT OR Apache-2.0). Other systems do not build them.
+- If both fail, or the client cannot start for another reason, a message box
+  says why. Not after an update: the updater then restores the old version.

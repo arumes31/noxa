@@ -44,6 +44,11 @@ zeroize = "1"
 # Load libwayland dynamically so headless Linux CI builds without libwayland-dev.
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen"] }
 
+[target.'cfg(windows)'.dependencies]
+# Draws with Direct3D where OpenGL does not work: remote desktops, virtual machines.
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
+
 [build-dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 

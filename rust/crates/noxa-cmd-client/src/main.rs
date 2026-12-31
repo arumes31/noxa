@@ -6,6 +6,7 @@
 use std::io::Write as _;
 use std::process::ExitCode;
 
+use noxa_client_updater::UPDATE_READY_ADDRESS_ENV;
 use noxa_cmd_client::{
     AudioCueResolver, CliCommand, USAGE, default_native_audio_playback, dispatch_cli,
     parse_cli_args, run_native_client_app_on_runtime,
@@ -18,11 +19,8 @@ fn main() -> ExitCode {
 
     let parsed = parse_cli_args(&args);
     // The app itself stays away from the console: Ctrl+C there would end it.
-    let app = match &parsed {
-        Ok(CliCommand::Run(cfg)) => !cfg.headless,
-        Ok(CliCommand::UpdateSupervisor { .. }) => true,
-        _ => false,
-    };
+    let window = matches!(&parsed, Ok(CliCommand::Run(cfg)) if !cfg.headless);
+    let app = window || matches!(parsed, Ok(CliCommand::UpdateSupervisor { .. }));
     if !app {
         noxa_client_win32::console::attach_parent_console();
     }
@@ -78,6 +76,14 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(stderr, "noxa-client: {err}");
+            // After an update nobody may have to close a box first: the updater
+            // waits for this process and then brings the old version back.
+            if window && std::env::var_os(UPDATE_READY_ADDRESS_ENV).is_none() {
+                noxa_client_win32::console::show_error(
+                    "noXa",
+                    &format!("noXa could not start.\n\n{err}"),
+                );
+            }
             ExitCode::FAILURE
         }
     }
