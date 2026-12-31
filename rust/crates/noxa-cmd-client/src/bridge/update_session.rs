@@ -163,6 +163,15 @@ impl ClientUpdateSession {
         .await;
     }
 
+    async fn tab_event(&self, name: &str, tab_id: &str) {
+        let event = BridgeEvent::AppEvent {
+            origin_tab_id: Some(tab_id.to_owned()),
+            name: name.to_owned(),
+            payload: tab_id.into(),
+        };
+        let _ = self.tx.send(event).await;
+    }
+
     async fn signing_in(&self, attempt_id: u64, addr: &str, nickname: &str, display_name: &str) {
         self.send(BridgeAsyncOutcome::Session(SessionOutcome::SigningIn {
             attempt_id,
@@ -302,8 +311,12 @@ impl ClientUpdateSession {
                     self.completed(OTHER_ATTEMPT, &saved.addr, &saved.nickname, done)
                         .await;
                     if let Some(tab_id) = lost {
-                        // The window knows the tab only now; it connects it again.
-                        self.emit_disconnected(&tab_id);
+                        // The window knows the tab only now. It connects it
+                        // again, unless the server sent the user away.
+                        if self.app.tab_sent_away(&tab_id) {
+                            self.tab_event("tab_reconnect_disabled", &tab_id).await;
+                        }
+                        self.tab_event("tab_disconnected", &tab_id).await;
                         continue;
                     }
                     if let Some(warning) = warning {
@@ -470,15 +483,8 @@ impl ReconnectBackend for ClientUpdateSession {
     fn emit_voice_restored(&self, _tab_id: &str, _client_id: &str, _channel_id: i64) {}
 
     fn emit_disconnected(&self, tab_id: &str) {
-        let (tx, tab_id) = (self.tx.clone(), tab_id.to_owned());
-        tokio::spawn(async move {
-            let event = BridgeEvent::AppEvent {
-                origin_tab_id: Some(tab_id.clone()),
-                name: "tab_disconnected".to_owned(),
-                payload: tab_id.into(),
-            };
-            let _ = tx.send(event).await;
-        });
+        let (session, tab_id) = (self.clone(), tab_id.to_owned());
+        tokio::spawn(async move { session.tab_event("tab_disconnected", &tab_id).await });
     }
 }
 

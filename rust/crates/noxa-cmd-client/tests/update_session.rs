@@ -6,7 +6,6 @@ mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +19,7 @@ use noxa_client_updater::{
     UpdateReadiness, UpdaterConfig, UpdaterEngine, hash_update_executable,
 };
 use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
-use noxa_netproto::{Frame, MSG_AUDIO_STATE_SET, MSG_JOIN_CHANNEL, MessageType};
+use noxa_netproto::{Frame, MSG_AUDIO_STATE_SET, MSG_EVENT, MSG_JOIN_CHANNEL, MessageType};
 use noxa_server::{
     ChatContentExtension, Client, Deps, DispatchError, ExtensionDispatcher, TcpServer,
     handle_audio_state_set,
@@ -37,8 +36,16 @@ const TEXT_B: &str = "half written for the server";
 struct VoiceChannels {
     script: Arc<dyn ExtensionDispatcher>,
     content: ChatContentExtension,
-    /// Ends the connection of whoever joins.
-    hang_up: Arc<AtomicBool>,
+    on_join: Arc<Mutex<OnJoin>>,
+}
+
+/// What happens to somebody who joins a channel.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum OnJoin {
+    #[default]
+    LetIn,
+    HangUp,
+    Kick,
 }
 
 #[async_trait]
@@ -51,7 +58,21 @@ impl ExtensionDispatcher for VoiceChannels {
         frame: &Frame,
     ) -> Result<bool, DispatchError> {
         match msg_type {
-            MSG_JOIN_CHANNEL if self.hang_up.load(Ordering::SeqCst) => {
+            MSG_JOIN_CHANNEL if *self.on_join.lock().unwrap() == OnJoin::HangUp => {
+                client.close_connection();
+                Ok(true)
+            }
+            MSG_JOIN_CHANNEL if *self.on_join.lock().unwrap() == OnJoin::Kick => {
+                let kicked = serde_json::json!({
+                    "type": "kicked",
+                    "data": { "client_id": client.id(), "from_server": true },
+                });
+                let kicked = Frame::new(MSG_EVENT.raw(), kicked.to_string().into_bytes());
+                server
+                    .write_frame_with_ceiling(client, &kicked, Duration::from_secs(5))
+                    .await?;
+                // The client learns why before the connection ends.
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 client.close_connection();
                 Ok(true)
             }
@@ -73,14 +94,14 @@ fn with_voice_channels(deps: &mut Deps) {
     voice_channels(&Arc::default())(deps);
 }
 
-fn voice_channels(hang_up: &Arc<AtomicBool>) -> impl FnOnce(&mut Deps) {
-    let hang_up = Arc::clone(hang_up);
+fn voice_channels(on_join: &Arc<Mutex<OnJoin>>) -> impl FnOnce(&mut Deps) {
+    let on_join = Arc::clone(on_join);
     move |deps| {
         let script = deps.extension_dispatcher.take().unwrap();
         deps.extension_dispatcher = Some(Arc::new(VoiceChannels {
             script,
             content: ChatContentExtension::new(),
-            hang_up,
+            on_join,
         }));
     }
 }
@@ -167,8 +188,8 @@ struct Before {
     a: (TestServer, String),
     /// The visible tab, with a draft and a pasted picture for the whole server.
     b: (TestServer, String),
-    /// Makes the first server end the connection when somebody joins.
-    a_hangs_up: Arc<AtomicBool>,
+    /// What the first server does when somebody joins.
+    on_join_a: Arc<Mutex<OnJoin>>,
 }
 
 /// A client that is signed in to two servers restarts into an update.
@@ -178,8 +199,8 @@ async fn signed_in_twice(name: &str) -> Before {
     let mut client = start(&dir, &handed, None);
     // The account is still called "Owner"; only that name signs in.
     client.display_name = "Olivia".to_owned();
-    let a_hangs_up = Arc::default();
-    let (server_a, tab_a) = client.connect(voice_channels(&a_hangs_up)).await;
+    let on_join_a = Arc::default();
+    let (server_a, tab_a) = client.connect(voice_channels(&on_join_a)).await;
     client
         .bridge
         .dispatch_ui_action(UiAction::JoinVoiceChannel(CHANNEL));
@@ -232,7 +253,7 @@ async fn signed_in_twice(name: &str) -> Before {
         handed,
         a: (server_a, addr_a),
         b: (server_b, addr_b),
-        a_hangs_up,
+        on_join_a,
     }
 }
 
@@ -353,7 +374,7 @@ async fn an_unusable_handover_shows_the_normal_sign_in_and_keeps_the_drafts() {
 #[tokio::test]
 async fn a_background_tab_that_is_lost_while_joining_is_not_shown_as_connected() {
     let before = signed_in_twice("session-lost").await;
-    before.a_hangs_up.store(true, Ordering::SeqCst);
+    *before.on_join_a.lock().unwrap() = OnJoin::HangUp;
     let mut client = start(&before.dir, &Arc::default(), before.handed.envelope.clone());
     let addr_a = before.a.1.clone();
     client
@@ -362,6 +383,28 @@ async fn a_background_tab_that_is_lost_while_joining_is_not_shown_as_connected()
             tabs.iter().any(|s| s.addr == addr_a && s.reconnecting)
         })
         .await;
+    client.bridge.shutdown().await;
+    before.stop().await;
+}
+
+#[tokio::test]
+async fn a_background_tab_that_is_kicked_while_joining_stays_disconnected() {
+    let before = signed_in_twice("session-kicked").await;
+    *before.on_join_a.lock().unwrap() = OnJoin::Kick;
+    let mut client = start(&before.dir, &Arc::default(), before.handed.envelope.clone());
+    let addr_a = before.a.1.clone();
+    client
+        .until("the end of the kicked tab", 30, |b| {
+            let tabs = &b.ui_state().servers;
+            tabs.iter()
+                .any(|s| s.addr == addr_a && !s.connected && !s.reconnecting)
+        })
+        .await;
+    for _ in 0..100 {
+        client.bridge.drain_events();
+        assert!(!tab(&client, &addr_a).reconnecting, "it must not try again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     client.bridge.shutdown().await;
     before.stop().await;
 }

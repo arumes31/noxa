@@ -661,6 +661,13 @@ impl App {
         st.tabs.get(tab_id).map(|t| Arc::clone(&t.cm))
     }
 
+    /// Whether the server sent the user away, so the tab must stay disconnected.
+    #[must_use]
+    pub fn tab_sent_away(&self, tab_id: &str) -> bool {
+        let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        st.tabs.get(tab_id).is_some_and(|t| t.reconnect_suppressed)
+    }
+
     /// Returns all registered tab `ConnManager`s including pending reconnect
     /// replacements (detached snapshot).
     #[must_use]
