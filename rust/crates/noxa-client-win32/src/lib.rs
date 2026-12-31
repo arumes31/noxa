@@ -21,6 +21,7 @@ mod media;
 pub mod native_capture;
 pub mod opus_loader;
 pub mod opus_voice;
+pub mod power;
 pub mod process_watch;
 pub mod rename;
 pub mod system;
@@ -69,6 +70,7 @@ pub use opus_loader::{
     PINNED_OPUS_DLL_SHA256_RAW, parse_sha256_pin, pinned_opus_sha256, verify_opus_file_sha256,
     verify_sha256_bytes,
 };
+pub use power::PowerWatch;
 pub use process_watch::{ProcessIdentity, WatchedProcess, current_process_identity};
 pub use rename::{Win32ExclusiveRename, recovery_windows_extended_path};
 pub use system::{
