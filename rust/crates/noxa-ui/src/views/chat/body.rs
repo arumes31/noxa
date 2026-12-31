@@ -12,6 +12,7 @@ use super::message_row::{
     publish_editing, render_channel_message_row, render_dm_bubble_row, take_editing,
 };
 use super::tools::{render_file_strip, take_dropped_files};
+use super::rich_text::reset_link_menu;
 use crate::animations::AnimationClock;
 use crate::model::{
     CenterViewMode, ChatMessageItem, ComposerScope, ConversationKey, ServerTabState, UiAction,
@@ -184,6 +185,7 @@ pub(super) fn render_chat_body_and_composer(
     if srv.composer_key != Some(ConversationKey::Nowhere) {
         take_dropped_files(ui, theme, actions);
     }
+    reset_link_menu(ui);
 
     // Reserve composer at the bottom via stable Panel::bottom ID so toggling Reply
     // or send errors never drops TextEdit focus, cursor, or undo state.

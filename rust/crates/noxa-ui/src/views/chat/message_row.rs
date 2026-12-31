@@ -9,7 +9,7 @@ use super::attachments::{render_arctic_file_chip, render_attachment_card, render
 use super::composer::take_submit_key;
 use super::link_preview::render_link_preview;
 use super::poll::render_poll_card;
-use super::rich_text::render_rich_message_body;
+use super::rich_text::{link_menu_items, render_rich_message_body};
 use crate::animations::AnimationClock;
 use crate::model::{
     ChatMessageItem, DeliveryReceipt, E2eeBadgeState, ServerTabState, UiAction,
@@ -830,6 +830,7 @@ fn render_message_context_menu(
     open_thread_local: &mut Option<u64>,
 ) {
     ui.set_min_width(164.0);
+    link_menu_items(ui, actions);
     if ui.button("Reply").clicked() {
         actions.push(UiAction::ReplyToMessage(msg.id));
         ui.close();

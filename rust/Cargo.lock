@@ -4168,6 +4168,7 @@ dependencies = [
  "noxa-netproto",
  "serde",
  "serde_json",
+ "url",
  "zeroize",
 ]
 
