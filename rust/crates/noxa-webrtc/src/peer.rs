@@ -1830,6 +1830,7 @@ struct ReceiverMeta {
 }
 
 struct RtcPeerState {
+    upstream: Arc<UpstreamFeedback>,
     pc: RTCPeerConnection,
     signaling_state: SignalingState,
     connection_state: ConnectionState,
@@ -1854,10 +1855,13 @@ struct RtcPeerState {
 }
 
 impl RtcPeerState {
-    fn drain_writes(&mut self) -> Vec<(BytesMut, SocketAddr)> {
+    fn drain_writes(&mut self) -> Vec<OutboundDatagram> {
         let mut out = Vec::new();
         while let Some(msg) = self.pc.poll_write() {
-            out.push((msg.message, msg.transport.peer_addr));
+            let id = is_bandwidth_feedback(&msg.message)
+                .then(|| self.upstream.sending())
+                .flatten();
+            out.push((msg.message, msg.transport.peer_addr, id));
         }
         out
     }
@@ -2018,6 +2022,10 @@ fn feedback_outcome(sent: &std::io::Result<usize>) -> FeedbackOutcome {
 
 /// Whether an encrypted datagram starts with transport-wide feedback; SRTCP
 /// leaves the first header readable.
+/// A datagram with the identifier of its feedback write. It gets that under the
+/// lock of the connection, because several threads send what they drained.
+type OutboundDatagram = (BytesMut, SocketAddr, Option<u64>);
+
 fn is_bandwidth_feedback(data: &[u8]) -> bool {
     data.len() > 8 && data[0] >> 6 == 2 && data[0] & 0x1f == 15 && data[1] == 205
 }
@@ -2054,14 +2062,10 @@ pub(crate) struct PeerInner {
 }
 
 impl PeerInner {
-    pub(crate) fn send_datagrams(
-        &self,
-        datagrams: Vec<(BytesMut, SocketAddr)>,
-    ) -> Result<(), PeerError> {
+    pub(crate) fn send_datagrams(&self, datagrams: Vec<OutboundDatagram>) -> Result<(), PeerError> {
         let mut first_err: Option<PeerError> = None;
-        for (data, to) in datagrams {
+        for (data, to, id) in datagrams {
             let feedback = is_bandwidth_feedback(&data);
-            let id = feedback.then(|| self.upstream.sending()).flatten();
             if !self.remote_policy.permits(to.ip()) {
                 if feedback {
                     self.upstream.end(id, FeedbackOutcome::Failed, now_time());
@@ -2137,7 +2141,7 @@ impl PeerInner {
         true
     }
 
-    fn send_datagrams_best_effort(&self, datagrams: Vec<(BytesMut, SocketAddr)>) {
+    fn send_datagrams_best_effort(&self, datagrams: Vec<OutboundDatagram>) {
         let _ = self.send_datagrams(datagrams);
     }
 
@@ -2262,7 +2266,7 @@ impl PeerInner {
         let mut state_changes: Vec<ConnectionState> = Vec::new();
         let mut rtcp_events: Vec<InboundRtcp> = Vec::new();
         let mut ice_candidates: Vec<LocalIceCandidate> = Vec::new();
-        let outbound: Vec<(BytesMut, SocketAddr)>;
+        let outbound: Vec<OutboundDatagram>;
 
         {
             let mut st = self.pc.lock().unwrap_or_else(|e| e.into_inner());
@@ -2809,6 +2813,7 @@ impl PeerConnectionWrapper {
             peer_instance_id,
             client_id,
             pc: Mutex::new(RtcPeerState {
+                upstream: Arc::clone(&upstream),
                 pc,
                 signaling_state: SignalingState::Stable,
                 connection_state: ConnectionState::New,
