@@ -1966,6 +1966,15 @@ mod tests {
             ada.contact_verification(&shown),
             ContactVerification::Verified
         );
+        // Without the contact's key there is nothing to warn about.
+        let unknown = E2eeDiagnostics {
+            peer_unique_id: "ben".to_owned(),
+            ..E2eeDiagnostics::default()
+        };
+        assert_eq!(
+            ada.contact_verification(&unknown),
+            ContactVerification::Unavailable
+        );
 
         // Ben scans what Ada's window shows, first a forged one.
         let code = |digest: &str| {

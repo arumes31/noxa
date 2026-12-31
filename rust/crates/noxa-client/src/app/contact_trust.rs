@@ -19,6 +19,8 @@ pub enum ContactVerification {
     Verified,
     /// A number was compared, but it is not the current one.
     Changed,
+    /// The contact's key is not known right now, so nothing can be said.
+    Unavailable,
 }
 
 impl App {
@@ -39,6 +41,9 @@ impl App {
     /// Whether the user compared the number `diagnostics` shows.
     #[must_use]
     pub fn contact_verification(&self, diagnostics: &E2eeDiagnostics) -> ContactVerification {
+        if !diagnostics.peer_key_available || diagnostics.safety_number.is_empty() {
+            return ContactVerification::Unavailable;
+        }
         let settings = self.get_settings();
         match settings.e2ee_verified.get(&diagnostics.peer_unique_id) {
             None => ContactVerification::Unverified,
