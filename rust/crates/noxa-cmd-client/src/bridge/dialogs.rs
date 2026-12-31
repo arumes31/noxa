@@ -140,6 +140,9 @@ impl ClientUiBridge {
                 PendingConfirmAction::SecureRecovery { tab_id, cancel } => {
                     self.run_secure_recovery(tab_id, cancel);
                 }
+                PendingConfirmAction::SendWithDetails { upload } => {
+                    self.send_with_details(&upload);
+                }
                 PendingConfirmAction::DeleteDirectMessage { tab_id, msg_id } => {
                     self.change_direct_message(tab_id, msg_id, None);
                 }

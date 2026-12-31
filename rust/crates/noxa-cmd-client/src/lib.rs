@@ -15,6 +15,7 @@ pub mod e2ee_hooks;
 pub mod host;
 pub mod instance;
 pub mod native_window;
+mod picture_details;
 pub mod quic_dialer;
 mod video_host;
 
