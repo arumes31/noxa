@@ -318,13 +318,19 @@ impl DesktopWindowHost for EframeWindowHost {
             }
             history.push_back(validated.clone());
         }
-        if let Some(ctx) = self
+        // Without a window nobody clicked. egui's own `open_url` does nothing here: eframe is
+        // built without its `links` feature.
+        if self
             .egui_ctx
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+            .is_some()
         {
-            ctx.open_url(egui::OpenUrl::new_tab(validated));
+            std::thread::spawn(move || {
+                if let Err(err) = noxa_client_win32::open_web_page(&validated) {
+                    warn!(%err, "could not open a link in the browser");
+                }
+            });
         }
         Ok(())
     }

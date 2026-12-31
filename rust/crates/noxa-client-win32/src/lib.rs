@@ -52,7 +52,7 @@ pub use audio_playback::{
     Win32WaveOutPlayer, parse_and_scale_wav_pcm,
 };
 pub use dns::default_srv_lookup;
-pub use file_dialog::{FileDialogs, FileKind, SystemFileDialogs, is_dangerous_file};
+pub use file_dialog::{FileDialogs, FileKind, SystemFileDialogs, is_dangerous_file, open_web_page};
 pub use gaming_overlay::Win32GamingOverlayBackend;
 pub use hotkeys::Win32HotkeyBackend;
 pub use instance_link::{InstanceLink, SecondInstanceCallback};
