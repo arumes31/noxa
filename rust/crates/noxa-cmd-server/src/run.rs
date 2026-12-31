@@ -790,13 +790,27 @@ async fn run_with_store_inner(
             },
             vec![RetentionTask::new(
                 "file storage reconcile",
-                move |_batch, now| {
+                move |batch, now| {
                     let ft = Arc::clone(&ft);
-                    let rx = rx.clone();
+                    let mut shutdown = rx.clone();
                     async move {
-                        ft.prune_orphaned_files(now, Some(&rx))
-                            .await
-                            .map_err(|e| -> noxa_retention::TaskError { Box::new(e) })
+                        // A long sweep pauses when its time is up and goes on
+                        // in the next round.
+                        let (pause_tx, pause_rx) = watch::channel(false);
+                        let pause = async {
+                            tokio::select! {
+                                () = batch.wait() => {}
+                                _ = shutdown.wait_for(|&stop| stop) => {}
+                            }
+                            let _ = pause_tx.send(true);
+                        };
+                        let sweep = ft.prune_orphaned_files(now, Some(&pause_rx));
+                        tokio::pin!(sweep);
+                        tokio::select! {
+                            done = &mut sweep => done,
+                            () = pause => sweep.await,
+                        }
+                        .map_err(|e| -> noxa_retention::TaskError { Box::new(e) })
                     }
                 },
             )],
