@@ -183,10 +183,8 @@ pub enum UiAction {
 
     // Chat & messages
     SetComposerScope(ComposerScope),
-    LoadOlderMessages {
-        channel_id: i64,
-        before_id: i64,
-    },
+    /// Fetches the page before the oldest loaded message of the visible conversation.
+    LoadOlderMessages,
     SendMessage {
         channel_id: i64,
         dm_id: Option<String>,
@@ -502,14 +500,7 @@ impl fmt::Debug for UiAction {
                 .field("fingerprint", fingerprint)
                 .finish(),
             Self::SetComposerScope(v) => f.debug_tuple("SetComposerScope").field(v).finish(),
-            Self::LoadOlderMessages {
-                channel_id,
-                before_id,
-            } => f
-                .debug_struct("LoadOlderMessages")
-                .field("channel_id", channel_id)
-                .field("before_id", before_id)
-                .finish(),
+            Self::LoadOlderMessages => f.write_str("LoadOlderMessages"),
             Self::SendMessage {
                 channel_id,
                 dm_id,

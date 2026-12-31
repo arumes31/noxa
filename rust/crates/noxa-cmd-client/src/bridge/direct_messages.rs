@@ -11,7 +11,7 @@ use noxa_client::ratchet::{
 use noxa_netproto::{ConversationMessage, ConversationRequest, ConversationResult};
 use noxa_ui::{
     CenterViewMode, ChatMessageItem, ComposerScope, DialogState, DmConversationItem,
-    E2eeBadgeState, ToastTone, UiAction, sanitize_display_text,
+    E2eeBadgeState, OlderMessages, ToastTone, UiAction, sanitize_display_text,
 };
 use serde_json::Value;
 
@@ -30,6 +30,9 @@ use super::helpers::{
     shorten_uid,
 };
 use super::{ChatScope, ClientUiBridge};
+
+/// Messages that the server returns for one request of a group's history.
+const GROUP_PAGE: usize = 25;
 
 /// Text of a message in the list of conversations.
 pub(super) fn item_preview(item: &ChatMessageItem) -> String {
@@ -599,6 +602,7 @@ impl ClientUiBridge {
         &mut self,
         tab_id: String,
         conversation_id: String,
+        before_id: i64,
         result: Result<ConversationResult, String>,
     ) {
         if !self.ui_state.servers.iter().any(|s| s.tab_id == tab_id) {
@@ -608,9 +612,16 @@ impl ClientUiBridge {
             Ok(res) => {
                 self.conversation_history_loaded
                     .insert((tab_id.clone(), conversation_id.clone()));
+                let scope = ChatScope::Dm(conversation_id.clone());
+                let ids: Vec<i64> = res.messages.iter().map(|m| m.id).collect();
+                self.note_history_page(&tab_id, scope, before_id, &ids, GROUP_PAGE);
                 self.merge_conversation_history(&tab_id, &conversation_id, res.messages);
             }
             Err(err) => {
+                if before_id > 0 {
+                    let scope = ChatScope::Dm(conversation_id.clone());
+                    self.set_older_messages(&tab_id, scope, OlderMessages::Failed);
+                }
                 tracing::warn!(
                     tab_id = %tab_id,
                     conversation_id = %conversation_id,
@@ -828,6 +839,15 @@ impl ClientUiBridge {
         if self.conversation_history_loaded.contains(&key) {
             return;
         }
+        self.fetch_conversation_history(tab_id, conversation_id, 0);
+    }
+
+    pub(super) fn fetch_conversation_history(
+        &mut self,
+        tab_id: &str,
+        conversation_id: &str,
+        before_id: i64,
+    ) {
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -840,6 +860,7 @@ impl ClientUiBridge {
                     ConversationRequest {
                         action: "history".to_owned(),
                         id: cid.clone(),
+                        before_id,
                         ..Default::default()
                     },
                 )
@@ -849,6 +870,7 @@ impl ClientUiBridge {
                     BridgeAsyncOutcome::ConversationHistoryLoaded {
                         tab_id: tid,
                         conversation_id: cid,
+                        before_id,
                         result,
                     },
                 ))

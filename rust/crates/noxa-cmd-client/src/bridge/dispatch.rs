@@ -323,9 +323,9 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::ChannelHistoryLoaded {
                 tab_id,
                 channel_id,
-                before_id: _,
+                before_id,
                 result,
-            } => self.outcome_channel_history_loaded(tab_id, channel_id, result),
+            } => self.outcome_channel_history_loaded(tab_id, channel_id, before_id, result),
             BridgeAsyncOutcome::LocalDmHistoryLoaded { tab_id, result } => {
                 self.outcome_local_dm_history_loaded(tab_id, result)
             }
@@ -335,8 +335,11 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::ConversationHistoryLoaded {
                 tab_id,
                 conversation_id,
+                before_id,
                 result,
-            } => self.outcome_conversation_history_loaded(tab_id, conversation_id, result),
+            } => {
+                self.outcome_conversation_history_loaded(tab_id, conversation_id, before_id, result)
+            }
             BridgeAsyncOutcome::ScreenShareSourcesLoaded {
                 scan_gen,
                 sources,
@@ -635,10 +638,7 @@ impl ClientUiBridge {
 
             // Chat & messages
             UiAction::SetComposerScope(scope) => self.action_set_composer_scope(scope),
-            UiAction::LoadOlderMessages {
-                channel_id,
-                before_id,
-            } => self.action_load_older_messages(channel_id, before_id),
+            UiAction::LoadOlderMessages => self.action_load_older_messages(),
             UiAction::SendMessage {
                 channel_id,
                 dm_id,

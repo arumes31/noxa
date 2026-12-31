@@ -50,7 +50,7 @@ pub use model::{
     DmConversationItem, E2eeBadgeState, EmojiPanel, FailedSend, FileKey, FileSortColumn,
     IdentityBackupFile, LinkPreviews, LinkedDeviceEntry, LocalIdentityItem, LoginErrorField,
     LoginFormState, MAX_MODERATION_REASON_BYTES, MAX_TOASTS, MemberEntry, ModerationDialog,
-    ModerationKind, ModerationRights, NewWebhook, NotificationEntry, PasswordChange,
+    ModerationKind, ModerationRights, NewWebhook, NotificationEntry, OlderMessages, PasswordChange,
     PendingAttachment, PokeEntry, PollDuration, PollForm, PollItem, PollOptionItem, PresenceStatus,
     PreviewContent, PreviewEntry, PreviewKey, PreviewProvider, PreviewState, PreviewTarget,
     ReactionChip, RecorderPhase, ReplyPreview, RulesPrompt, SafetyNumberTarget, SaveState,

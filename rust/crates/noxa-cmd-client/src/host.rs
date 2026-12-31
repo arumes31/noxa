@@ -196,7 +196,7 @@ impl HeadlessWindowHost {
         let mut full_output = {
             let ctx = self.egui_ctx.lock().unwrap_or_else(|e| e.into_inner());
             ctx.run_ui(raw_input, |ui| {
-                actions_emitted = bridge.render_ui(ui, dt_secs);
+                actions_emitted.extend(bridge.render_ui(ui, dt_secs));
             })
         };
         // Headless mode has no GPU texture uploader; acknowledge font/atlas

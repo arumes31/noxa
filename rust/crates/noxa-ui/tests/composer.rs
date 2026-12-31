@@ -5,8 +5,9 @@ use egui::{
 };
 use noxa_client::Settings;
 use noxa_ui::{
-    CenterViewMode, ChannelTreeItem, ChatToolAction, ComposerPanel, ComposerScope,
-    DmConversationItem, NoxaUiShell, ServerTabState, Theme, UiAction, UiState, UploadItem,
+    CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel, ComposerScope,
+    DmConversationItem, NoxaUiShell, OlderMessages, ServerTabState, Theme, UiAction, UiState,
+    UploadItem,
 };
 
 const TOOLS: [&str; 6] = [
@@ -99,7 +100,7 @@ impl Screen {
             .native_pixels_per_point = Some(self.scale);
         let mut actions = Vec::new();
         let mut out = self.ctx.run_ui(raw, |ui| {
-            actions = self.shell.render_ui(ui, &mut self.state, 0.016);
+            actions.extend(self.shell.render_ui(ui, &mut self.state, 0.016));
         });
         out.textures_delta.clear();
         (out, actions)
@@ -366,5 +367,82 @@ fn direct_and_group_chats_keep_the_line_inside_the_window() {
             screen.typing("hi");
             assert_eq!(sent(&screen.key(Key::Enter, Modifiers::NONE)), ["hi"]);
         }
+    }
+}
+
+fn messages(ids: std::ops::Range<u64>) -> Vec<ChatMessageItem> {
+    ids.map(|id| ChatMessageItem {
+        id,
+        author_uid: format!("u{}", id % 3),
+        author_name: "Alice".to_owned(),
+        sent_at_ms: id as i64 * 60_000,
+        // Rows of very different height, most of them never measured yet.
+        text: format!("No. {id}{}", " and more words".repeat(id as usize * 7 % 90)),
+        ..Default::default()
+    })
+    .collect()
+}
+
+#[test]
+fn older_messages_load_at_the_top_and_keep_the_place() {
+    for direct in [false, true] {
+        let mut screen = Screen::new(1280.0, 800.0, 1.0);
+        if direct {
+            screen.srv().center_mode = CenterViewMode::DirectMessages;
+            screen.srv().active_dm_id = Some("group-1".to_owned());
+        }
+        let log = |screen: &mut Screen, ids, older| {
+            let srv = screen.state.active_server_mut().unwrap();
+            srv.messages = messages(ids);
+            srv.older_messages = older;
+        };
+        log(&mut screen, 100..150, OlderMessages::More);
+        let mut asked = Vec::new();
+        for _ in 0..4 {
+            asked.extend(screen.frame(vec![]).1);
+        }
+        assert!(!asked.contains(&UiAction::LoadOlderMessages), "at the end");
+        let wheel = |y: f32| {
+            vec![
+                Event::PointerMoved(Pos2::new(640.0, 300.0)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, y),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        for _ in 0..200 {
+            asked.extend(screen.frame(wheel(150.0)).1);
+            if asked.contains(&UiAction::LoadOlderMessages) {
+                break;
+            }
+        }
+        assert!(asked.contains(&UiAction::LoadOlderMessages), "at the top");
+        for _ in 0..60 {
+            screen.frame(vec![]);
+        }
+
+        let seen = messages(100..101)[0].text.clone();
+        let before = screen.rect(&seen);
+        log(&mut screen, 50..150, OlderMessages::More);
+        let after = screen.rect(&seen);
+        assert!((after.top() - before.top()).abs() < 1.0, "{before} {after}");
+
+        // Up through rows that were never measured: nothing jumps by itself.
+        for _ in 0..10 {
+            screen.frame(wheel(40.0));
+        }
+        log(&mut screen, 50..150, OlderMessages::None);
+        for _ in 0..300 {
+            screen.frame(wheel(150.0));
+        }
+        assert!(screen.rect("Beginning of the conversation").top() > 0.0);
+
+        log(&mut screen, 50..150, OlderMessages::Failed);
+        let retry = screen.click("Could not load older messages. Try again");
+        assert!(retry.contains(&UiAction::LoadOlderMessages));
     }
 }

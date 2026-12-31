@@ -1,6 +1,5 @@
 //! Attachments of messages: reading references, preview, save and open.
 
-use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -13,7 +12,7 @@ use noxa_client::app::chat_attachments::{
 };
 use noxa_client::app::conversations::conversation_attachment_location;
 use noxa_client::app::files::{ERR_TRANSFER_CANCELED, mark_downloaded};
-use noxa_client_win32::is_dangerous_file;
+use noxa_client_win32::{decode_bounded_image_rgba, is_dangerous_file};
 use noxa_ui::{
     AttachmentContent, AttachmentItem, AttachmentView, ChatMessageItem, FileKey, SaveState,
     ToastTone, sanitize_display_text,
@@ -55,23 +54,10 @@ fn preview_kind(item: &AttachmentItem) -> Option<PreviewKind> {
 /// shortcut: shows the first frame of an animation, replace with the shared
 /// decoder of the link previews once that is merged.
 pub(super) fn decode_image(bytes: &[u8], max_side: u32) -> Result<ColorImage, String> {
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let mut picture = reader
-        .decode()
-        .map_err(|_| "This picture is damaged or too large to show.".to_owned())?;
-    if picture.width().max(picture.height()) > max_side {
-        picture = picture.thumbnail(max_side, max_side);
-    }
-    let picture = picture.to_rgba8();
-    let size = [picture.width() as usize, picture.height() as usize];
-    Ok(ColorImage::from_rgba_unmultiplied(size, picture.as_raw()))
+    let (width, height, pixels) = decode_bounded_image_rgba(bytes, 16_384, max_side)
+        .ok_or("This picture is damaged or too large to show.")?;
+    let size = [width as usize, height as usize];
+    Ok(ColorImage::from_rgba_unmultiplied(size, &pixels))
 }
 
 /// Text for the preview; `None` for binary content (`decodeTextPreview`).
@@ -622,7 +608,7 @@ mod tests {
 
     #[test]
     fn pictures_are_shrunk_and_damage_is_reported() {
-        let mut png = Cursor::new(Vec::new());
+        let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(400, 100)
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();

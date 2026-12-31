@@ -186,6 +186,19 @@ pub enum FileSortColumn {
     Encrypted,
 }
 
+/// What lies before the oldest loaded message of a conversation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum OlderMessages {
+    /// Not even the newest page has arrived.
+    #[default]
+    Unknown,
+    More,
+    Loading,
+    Failed,
+    /// The first message is loaded.
+    None,
+}
+
 /// State of one connected (or connecting) server tab.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerTabState {
@@ -290,6 +303,8 @@ pub struct ServerTabState {
     pub channels: Vec<ChannelTreeItem>,
     pub members: Vec<MemberEntry>,
     pub messages: Vec<ChatMessageItem>,
+    #[serde(skip)]
+    pub older_messages: OlderMessages,
     #[serde(skip)]
     pub link_previews: LinkPreviews,
     pub dm_conversations: Vec<DmConversationItem>,
