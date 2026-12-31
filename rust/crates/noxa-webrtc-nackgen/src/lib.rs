@@ -317,8 +317,8 @@ impl Generator {
         (ring.seqs[idx] == seq && ring.counts[idx] > 0).then_some(ring.counts[idx])
     }
 
-    /// Builds one [`TransportLayerNack`] per SSRC with missing packets, sorted
-    /// by `media_ssrc`. Work is linear in each stream's missing packets.
+    /// Builds the [`TransportLayerNack`]s for all missing packets, sorted by
+    /// `media_ssrc`, each with at most [`MAX_NACK_PAIRS`] pairs. Work is linear in each stream's missing packets.
     pub fn collect(&mut self, sender_ssrc: u32) -> Vec<TransportLayerNack> {
         let mut to_send = Vec::new();
         let mask = self.size - 1;
@@ -360,15 +360,17 @@ impl Generator {
             } else {
                 &self.missing_buf
             };
-            let mut pairs = nack_pairs_from_sequence_numbers(requested);
-            if pairs.len() > MAX_NACK_PAIRS {
-                pairs.truncate(MAX_NACK_PAIRS);
-            }
-            to_send.push(TransportLayerNack {
-                sender_ssrc,
-                media_ssrc: ssrc,
-                nacks: pairs,
-            });
+            // Everything counted above must really be asked for.
+            let pairs = nack_pairs_from_sequence_numbers(requested);
+            to_send.extend(
+                pairs
+                    .chunks(MAX_NACK_PAIRS)
+                    .map(|nacks| TransportLayerNack {
+                        sender_ssrc,
+                        media_ssrc: ssrc,
+                        nacks: nacks.to_vec(),
+                    }),
+            );
         }
         to_send
     }

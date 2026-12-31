@@ -354,6 +354,11 @@ pub trait HotkeyBackend: Send + Sync {
         None
     }
 
+    /// The virtual-key code of a physical key in the current layout, 0 if none.
+    fn map_scan_code(&self, _scan_code: u16) -> u16 {
+        0
+    }
+
     /// Whether the key with this Windows virtual-key code is down now.
     fn key_down(&self, _vk: u16) -> bool {
         false
@@ -499,7 +504,8 @@ impl HotkeyManager {
         if !modifiers_pressed(&parsed.modifiers, |vk| self.backend.key_down(vk)) {
             return Some(false);
         }
-        windows_virtual_key(parsed.key, |_| 0).map(|vk| self.backend.key_down(vk))
+        windows_virtual_key(parsed.key, |sc| self.backend.map_scan_code(sc))
+            .map(|vk| self.backend.key_down(vk))
     }
 
     /// Applies every bindable action from `settings` merged with the active profile.
@@ -747,8 +753,15 @@ impl HotkeyManager {
         let Some(own) = guard.registrations.get(action).map(|reg| &reg.spec) else {
             return false;
         };
+        // One key can be bound under several names: `1` and, with Shift, `!`.
+        let key_of = |spec: &HotkeySpec| {
+            windows_virtual_key(spec.key, |scan| self.backend.map_scan_code(scan))
+        };
+        let Some(own_key) = key_of(own) else {
+            return false;
+        };
         guard.registrations.values().any(|other| {
-            other.spec.key == own.key
+            key_of(&other.spec) == Some(own_key)
                 && other.spec.modifiers.len() > own.modifiers.len()
                 && own
                     .modifiers
@@ -909,6 +922,9 @@ mod tests {
             press.insert(action.to_owned(), on_press);
             Ok(FlagRegistrationHandle::new())
         }
+        fn scan_character(&self, ch: char) -> Option<u16> {
+            (ch == '!').then_some(0x131)
+        }
         fn key_down(&self, vk: u16) -> bool {
             self.down.lock().unwrap().contains(&vk)
         }
@@ -956,6 +972,18 @@ mod tests {
         assert_eq!(
             press(&[VK_CONTROL, VK_SHIFT, m], &["ptt"]),
             ["ptt_down", "ptt_up"]
+        );
+
+        // `!` is Shift+1, so both shortcuts use the same key.
+        manager.set_windows_keys(true);
+        manager.apply_hotkey("mute_toggle", "Ctrl+1");
+        manager.apply_hotkey("deafen_toggle", "Ctrl+!");
+        assert_eq!(
+            press(
+                &[VK_CONTROL, VK_SHIFT, 0x31],
+                &["mute_toggle", "deafen_toggle"]
+            ),
+            ["deafen_toggle"]
         );
     }
 

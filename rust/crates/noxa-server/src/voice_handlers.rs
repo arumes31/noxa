@@ -725,30 +725,10 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
         generation: u64,
         jpeg: &[u8],
     ) -> Result<(), String> {
-        let pubs = self.voice.video_publications(publisher);
-        let active = |p: &str, s: &str, g: u64| {
-            pubs.iter()
-                .any(|item| item.publisher_id == p && item.slot == s && item.generation == g)
-        };
-        let now = now_time();
-        {
-            let cache = self
-                .voice
-                .router()
-                .video_previews()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache
-                .set_video_preview(publisher, slot, generation, jpeg, now, active)
-                .map_err(|e| e.to_string())?;
-        }
-        self.voice.router().set_video_preview_timestamp_ms(
-            publisher,
-            slot,
-            generation,
-            unix_milli(now),
-        );
-        Ok(())
+        self.voice
+            .router()
+            .set_video_preview(publisher, slot, generation, jpeg)
+            .map_err(|e| e.to_string())
     }
 
     fn supports_stream_diagnostics(&self) -> bool {
@@ -932,13 +912,10 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
             .any(|item| {
                 item.publisher_id == publisher && item.slot == slot && item.generation == generation
             });
-        let cache = self
+        match self
             .voice
             .router()
             .video_previews()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match cache
             .video_preview(publisher, slot, generation, authorized)
             .map_err(|e| e.to_string())?
         {
@@ -3171,7 +3148,7 @@ pub async fn handle_audio_state_set(
     };
     let saved = {
         let _meta = server.role_metadata_mu.lock().await;
-        let _action = client.lock_role_action().await;
+        let _action = client.lock_role_request().await;
         if server.deps.authority.is_some()
             && let Err(err) = server.require_role_session(client)
         {

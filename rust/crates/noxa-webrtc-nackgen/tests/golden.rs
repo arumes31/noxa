@@ -118,7 +118,10 @@ fn golden() {
             }
             "collect" => {
                 let sender: u32 = fields[1].parse().unwrap();
-                let pkts = generator.as_mut().unwrap().collect(sender);
+                let mut pkts = generator.as_mut().unwrap().collect(sender);
+                // Go counts but never sends what does not fit into the first
+                // request of a stream; here it follows in further ones.
+                pkts.dedup_by_key(|p| p.media_ssrc);
                 let summary: Vec<String> = pkts
                     .iter()
                     .map(|p| {

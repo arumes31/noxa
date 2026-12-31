@@ -2173,7 +2173,7 @@ impl FilesAssetsExtension {
             }
         };
         let _role_guard = if server.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             if let Err(err) = server.require_role_access(client, 0, &Capability::UPLOAD_AVATAR) {
                 drop(guard);
                 return server.send_role_error(client, origin, err).await;
@@ -2502,7 +2502,7 @@ impl FilesAssetsExtension {
         acknowledge: bool,
     ) -> Result<(), DispatchError> {
         let (_role_guard, evaluator) = if server.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             let eval = match server.require_role_access(
                 client,
                 msg.channel_id,
@@ -2742,7 +2742,7 @@ impl FilesAssetsExtension {
             }
         };
         let _role_guard = if server.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             if let Err(err) =
                 server.require_role_access(client, msg.channel_id, &Capability::VIEW_CHANNEL)
             {
@@ -2872,7 +2872,7 @@ impl FilesAssetsExtension {
         acknowledge: bool,
     ) -> Result<(), DispatchError> {
         let _role_guard = if server.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             if let Err(err) = server.require_role_access(client, 0, &Capability::MANAGE_SERVER) {
                 drop(guard);
                 return server.send_role_error(client, origin, err).await;

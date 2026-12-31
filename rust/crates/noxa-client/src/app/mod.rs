@@ -111,8 +111,10 @@ pub fn write_crash_log(dir: &Path, context: &str, message: &str) -> Result<(), S
     {
         return Ok(());
     }
-    f.write_all(&redact_log_secrets(line.as_bytes()))
-        .map_err(|e| e.to_string())
+    let mut record = redact_log_secrets(line.as_bytes());
+    // No more than is ever shown, and the start says what happened.
+    record.truncate(MAX_CRASH_TAIL_BYTES);
+    f.write_all(&record).map_err(|e| e.to_string())
 }
 
 /// Bundled offline what's-new notes (`whatsNewNotes`).

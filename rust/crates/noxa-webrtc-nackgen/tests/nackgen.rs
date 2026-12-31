@@ -99,6 +99,7 @@ fn collect_full_window_is_linear() {
         }
     }
     assert!(start.elapsed() < Duration::from_secs(5));
-    assert_eq!(first.len(), 1);
-    assert!(first[0].nacks.len() <= MAX_NACK_PAIRS);
+    assert!(first.iter().all(|nack| nack.nacks.len() <= MAX_NACK_PAIRS));
+    // A request that is counted is also sent.
+    assert_eq!(requested(&first), (1..16383).collect::<Vec<u16>>());
 }

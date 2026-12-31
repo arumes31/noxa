@@ -415,7 +415,7 @@ impl MediaLimitsManager {
             ));
         };
         if let Some(client) = client {
-            let _action = client.lock_role_action().await;
+            let _action = client.lock_role_request().await;
             server
                 .require_role_access(client, 0, &Capability::MANAGE_SERVER)
                 .map_err(MediaLimitsError::Role)?;
