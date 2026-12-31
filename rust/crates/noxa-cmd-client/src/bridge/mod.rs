@@ -21,6 +21,7 @@ mod events;
 mod files;
 mod groups;
 mod helpers;
+mod info;
 mod invite_links;
 #[cfg(test)]
 mod live_server_tests;
@@ -434,6 +435,8 @@ pub struct ClientUiBridge {
     recorded_ptt_guard_spec: Option<String>,
     /// Reads the keyboard while a shortcut is recorded and until it is released.
     hotkey_capture: Option<Arc<Mutex<noxa_client::desktop::HotkeyCapture>>>,
+    /// Polling & sequence state for `ServerInfo`, `ClientInfo`, and member inspector.
+    info_poll: info::InfoPollState,
 }
 
 impl Drop for ClientUiBridge {
@@ -886,6 +889,7 @@ impl ClientUiBridge {
             suppressed_ptt_specs,
             recorded_ptt_guard_spec: None,
             hotkey_capture: None,
+            info_poll: info::InfoPollState::default(),
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();
@@ -1142,6 +1146,7 @@ impl ClientUiBridge {
         self.pump_focus();
         self.watch_mic_check();
         self.sync_admin_panel_active_tab();
+        self.poll_info_dialogs();
         count += self.drain_audio_ends();
         self.forget_new_webhook();
         self.end_left_recording();

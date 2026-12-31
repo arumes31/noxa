@@ -197,6 +197,7 @@ impl ClientUiBridge {
         let muted = obj.get("muted").and_then(Value::as_bool);
         let server_muted = obj.get("server_muted").and_then(Value::as_bool);
         let deafened = obj.get("deafened").and_then(Value::as_bool);
+        let server_deafened = obj.get("server_deafened").and_then(Value::as_bool);
         let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
         let is_self = uid.is_empty()
             || is_own_client(&self_cid, &self_uid, raw_cid.unwrap_or_default(), &uid);
@@ -210,14 +211,19 @@ impl ClientUiBridge {
         {
             let m = &mut srv.members[pos];
             if let Some(v) = muted.filter(|_| !chosen) {
-                m.muted = v;
+                m.self_muted = v;
             }
             if let Some(v) = server_muted {
                 m.server_muted = v;
             }
             if let Some(v) = deafened.filter(|_| !chosen) {
-                m.deafened = v;
+                m.self_deafened = v;
             }
+            if let Some(v) = server_deafened {
+                m.server_deafened = v;
+            }
+            m.muted = m.self_muted || m.server_muted;
+            m.deafened = m.self_deafened || m.server_deafened;
         }
         if is_self && !chosen {
             let entry = self
@@ -476,7 +482,8 @@ impl ClientUiBridge {
                 now_deafened = entry.1;
             }
             if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
-                me.muted = now_muted;
+                me.self_muted = now_muted;
+                me.muted = me.self_muted || me.server_muted;
             }
         }
         self.app.set_muted(now_muted);
@@ -525,8 +532,10 @@ impl ClientUiBridge {
                 now_muted = entry.0;
             }
             if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
-                me.deafened = now_deafened;
-                me.muted = now_muted;
+                me.self_deafened = now_deafened;
+                me.self_muted = now_muted;
+                me.deafened = me.self_deafened || me.server_deafened;
+                me.muted = me.self_muted || me.server_muted;
             }
         }
         self.app.set_muted(now_muted);
@@ -1156,13 +1165,26 @@ impl ClientUiBridge {
             return;
         };
         let client_id = data.get("client_id").and_then(Value::as_str);
+        let revision = data.get("revision").and_then(Value::as_i64);
         let members = &mut self.ui_state.servers[idx].members;
         if let Some(member) = members
             .iter_mut()
             .find(|m| Some(m.client_id.as_str()) == client_id)
-            && let Some(muted) = data.get("muted").and_then(Value::as_bool)
         {
-            member.server_muted = muted;
+            if let Some(rev) = revision {
+                if rev < member.voice_revision {
+                    return;
+                }
+                member.voice_revision = rev;
+            }
+            if let Some(muted) = data.get("muted").and_then(Value::as_bool) {
+                member.server_muted = muted;
+            }
+            if let Some(deafened) = data.get("deafened").and_then(Value::as_bool) {
+                member.server_deafened = deafened;
+            }
+            member.muted = member.self_muted || member.server_muted;
+            member.deafened = member.self_deafened || member.server_deafened;
         }
     }
 
@@ -1189,7 +1211,9 @@ impl ClientUiBridge {
                 (call.mic_muted, call.deafened) = (muted, false);
             }
             if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
-                (me.muted, me.deafened) = (muted, false);
+                (me.self_muted, me.self_deafened) = (muted, false);
+                me.muted = me.self_muted || me.server_muted;
+                me.deafened = me.self_deafened || me.server_deafened;
             }
         }
         self.voice.send(Command::Audio {

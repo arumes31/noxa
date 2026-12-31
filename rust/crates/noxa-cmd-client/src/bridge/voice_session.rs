@@ -1743,6 +1743,22 @@ impl Actor {
             }
             if let Some(stats) = session.target.as_ref().and_then(Target::stats) {
                 ui.network = network(&stats);
+                ui.peer_stats = stats
+                    .tracks
+                    .iter()
+                    .filter(|t| {
+                        !t.client.is_empty()
+                            && (t.slot.is_none()
+                                || matches!(t.slot, Some(noxa_client_media::crypto::Slot::Mic)))
+                    })
+                    .map(|t| noxa_ui::PeerAudioStats {
+                        client_id: t.client.clone(),
+                        packets_received: t.packets_received,
+                        packets_lost: t.packets_lost.max(0) as u64,
+                        jitter_ms: t.jitter_ms,
+                        bitrate_bps: t.bitrate,
+                    })
+                    .collect();
             }
         }
         if let (Some(engine), Some(session)) = (&self.engine, &self.session) {

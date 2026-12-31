@@ -9,8 +9,9 @@ use egui::{
 
 use crate::animations::AnimationClock;
 use crate::model::{
-    AdminTab, CenterViewMode, ComposerScope, MemberEntry, PresenceStatus, ServerTabState, UiAction,
-    UiState, sanitize_display_text,
+    AdminTab, CenterViewMode, ClientInfoDialogState, ComposerScope, MemberEntry, PresenceStatus,
+    ServerTabState, UiAction, UiState, format_bytes, format_duration, format_transport,
+    sanitize_display_text,
 };
 use crate::theme::{
     Theme, ThemeId, avatar_color_for_key, blend, parse_hex_color, readable_role_color, rgb,
@@ -33,6 +34,7 @@ pub fn render(
     // As saved; the slider reports what the user changes.
     let volumes = state.settings_draft.settings.user_volumes.clone();
     let muted_for_me = state.settings_draft.settings.muted_users.clone();
+    let inspected_info = state.inspected_member_info.clone();
     let Some(srv) = state.active_server_mut() else {
         return;
     };
@@ -112,7 +114,21 @@ pub fn render(
                     percent: volumes.get(&member.unique_id).copied().unwrap_or(100),
                     muted: muted_for_me.contains(&member.unique_id),
                 };
-                render_member_inspector(ui, theme, srv, &member, hearing, actions, anim);
+                let matching_info = inspected_info.as_ref().filter(|info| {
+                    info.tab_id == srv.tab_id
+                        && ((!member.client_id.is_empty() && info.client_id == member.client_id)
+                            || (!member.unique_id.is_empty() && info.unique_id == member.unique_id))
+                });
+                render_member_inspector(
+                    ui,
+                    theme,
+                    srv,
+                    &member,
+                    hearing,
+                    matching_info,
+                    actions,
+                    anim,
+                );
             } else {
                 render_room_overview(ui, theme, srv, actions, anim);
             }
@@ -628,8 +644,12 @@ fn render_member_group(
 fn member_status_text(member: &MemberEntry) -> &'static str {
     if member.speaking {
         "Speaking"
+    } else if member.server_deafened {
+        "Server deafened"
     } else if member.deafened {
         "Deafened"
+    } else if member.server_muted {
+        "Server muted"
     } else if member.muted {
         "Microphone muted"
     } else if member.streaming {
@@ -694,12 +714,14 @@ fn render_hearing(
 }
 
 /// Member Inspector card (`#client-card` + collapsible Server connection / Roles sections).
+#[allow(clippy::too_many_arguments)]
 fn render_member_inspector(
     ui: &mut Ui,
     theme: &Theme,
     srv: &mut ServerTabState,
     member: &MemberEntry,
     hearing: Hearing,
+    client_info: Option<&ClientInfoDialogState>,
     actions: &mut Vec<UiAction>,
     anim: &AnimationClock,
 ) {
@@ -782,6 +804,16 @@ fn render_member_inspector(
                         {
                             actions.push(UiAction::OpenMemberDm(member.unique_id.clone()));
                         }
+                        if !member.client_id.is_empty()
+                            && button(ui, theme, "Connection info…", ButtonVariant::Secondary)
+                                .clicked()
+                        {
+                            actions.push(UiAction::OpenClientInfo {
+                                client_id: member.client_id.clone(),
+                                unique_id: member.unique_id.clone(),
+                                nickname: member.nickname.clone(),
+                            });
+                        }
                         if button(ui, theme, "Copy User ID", ButtonVariant::Secondary).clicked() {
                             ui.ctx().copy_text(uid.clone());
                             actions.push(UiAction::CopyText(uid.clone()));
@@ -827,8 +859,14 @@ fn render_member_inspector(
                                 .color(c.text_dim),
                             );
                         }
-                        if member.server_muted || member.muted || member.deafened {
-                            let audio_state = if member.deafened {
+                        if member.server_deafened
+                            || member.server_muted
+                            || member.muted
+                            || member.deafened
+                        {
+                            let audio_state = if member.server_deafened {
+                                "Server deafened"
+                            } else if member.deafened {
                                 "Deafened"
                             } else if member.server_muted {
                                 "Server muted"
@@ -838,20 +876,100 @@ fn render_member_inspector(
                             ui.label(
                                 egui::RichText::new(format!("Audio: {audio_state}"))
                                     .size(theme.typography.xs)
-                                    .color(if member.server_muted || member.deafened {
-                                        c.danger
-                                    } else {
-                                        c.text_dim
-                                    }),
+                                    .color(
+                                        if member.server_deafened
+                                            || member.server_muted
+                                            || member.deafened
+                                        {
+                                            c.danger
+                                        } else {
+                                            c.text_dim
+                                        },
+                                    ),
                             );
                         }
-                        // Only show local RTT latency on the user's own card — never attribute
-                        // our own server ping or server version to another member (`INTERFACE-GAPS.md` #152).
-                        if member.is_self
+                        if let Some(info) = client_info {
+                            if !info.client_version.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Client: {}",
+                                        sanitize_display_text(&info.client_version)
+                                    ))
+                                    .font(theme.typography.mono_font(theme.typography.xs))
+                                    .color(c.text_dim),
+                                );
+                            }
+                            if !info.transport.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Transport: {}",
+                                        format_transport(&info.transport)
+                                    ))
+                                    .size(theme.typography.xs)
+                                    .color(c.text_dim),
+                                );
+                            }
+                            if let Some(ping) = info.ping_ms.filter(|&v| v >= 0) {
+                                ui.label(
+                                    egui::RichText::new(format!("Ping: {ping} ms"))
+                                        .font(theme.typography.mono_font(theme.typography.xs))
+                                        .color(c.text_dim),
+                                );
+                            }
+                            if let Some(idle) = info.idle_seconds.filter(|&v| v >= 0) {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Idle: {}",
+                                        format_duration(Some(idle as u64))
+                                    ))
+                                    .font(theme.typography.mono_font(theme.typography.xs))
+                                    .color(c.text_dim),
+                                );
+                            }
+                            if let Some(addr) = info.formatted_address() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Address: {}",
+                                        sanitize_display_text(&addr)
+                                    ))
+                                    .font(theme.typography.mono_font(theme.typography.xs))
+                                    .color(c.text_dim),
+                                );
+                            }
+                            if info.bytes_in.is_some() || info.bytes_out.is_some() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Traffic: {} in / {} out",
+                                        format_bytes(info.bytes_in),
+                                        format_bytes(info.bytes_out)
+                                    ))
+                                    .font(theme.typography.mono_font(theme.typography.xs))
+                                    .color(c.text_dim),
+                                );
+                            }
+                            if let Some(loss) = info
+                                .voice_stats
+                                .loss_percent
+                                .filter(|v| v.is_finite() && *v >= 0.0)
+                            {
+                                let jitter = info
+                                    .voice_stats
+                                    .jitter_ms
+                                    .filter(|v| v.is_finite() && *v >= 0.0)
+                                    .map_or_else(String::new, |j| format!(" · jitter {j:.1} ms"));
+                                ui.label(
+                                    egui::RichText::new(format!("Voice loss: {loss:.1}%{jitter}"))
+                                        .font(theme.typography.mono_font(theme.typography.xs))
+                                        .color(c.text_dim),
+                                );
+                            }
+                        } else if member.is_self
                             && srv.connected
                             && !srv.reconnecting
                             && let Some(ms) = srv.latency_ms
                         {
+                            // Fallback for own card before `get_client_info_for_tab` responds;
+                            // never attribute our own ping to another member (`INTERFACE-GAPS.md` #152).
                             ui.label(
                                 egui::RichText::new(format!(
                                     "Latency: {ms} ms ({})",

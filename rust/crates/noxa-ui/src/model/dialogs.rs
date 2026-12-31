@@ -308,6 +308,10 @@ pub enum DialogState {
     About,
     /// Contents in `UiState::channel_form`.
     ChannelForm,
+    /// Contents in `UiState::server_info`.
+    ServerInfo,
+    /// Contents in `UiState::client_info`.
+    ClientInfo,
 }
 
 /// Visual tone for toast notifications.

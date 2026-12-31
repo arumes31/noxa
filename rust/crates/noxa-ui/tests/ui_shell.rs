@@ -7250,3 +7250,229 @@ fn mic_check_ui_controls_loopback_record_play_and_auto_calibrate() {
     assert!((ws.settings_draft.settings.vad_threshold - 18.5).abs() < 0.01);
     assert!(ws.settings_draft.dirty);
 }
+
+#[test]
+fn server_info_client_info_and_server_deafen_ui() {
+    use noxa_ui::{
+        ClientInfoDialogState, ClientVoiceStatsView, ConnectionHistorySample,
+        ServerInfoDialogState, ServerOverviewView, ServerTrafficSummaryView, TrafficCountsView,
+    };
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut ws = sample_workspace_state(2);
+    let sz = (1280.0, 820.0);
+    let srv_label = ws.servers[0].label.clone();
+
+    let find_node_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
+        let ak = out.platform_output.accesskit_update.as_ref()?;
+        let mut found = None;
+        for (_, node) in &ak.nodes {
+            if (node.label() == Some(label) || node.value() == Some(label))
+                && let Some(b) = node.bounds()
+            {
+                found = Some(Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                ));
+            }
+        }
+        found
+    };
+    let find_button_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
+        let ak = out.platform_output.accesskit_update.as_ref()?;
+        let mut found = None;
+        for (_, node) in &ak.nodes {
+            if node.role() == Role::Button
+                && (node.label() == Some(label) || node.value() == Some(label))
+                && let Some(b) = node.bounds()
+            {
+                found = Some(Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                ));
+            }
+        }
+        found
+    };
+
+    let has_painted_text = |out: &egui::FullOutput, needle: &str| -> bool {
+        fn walk(shape: &egui::epaint::Shape, needle: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(t) => t.galley.text().contains(needle),
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| walk(s, needle)),
+                _ => false,
+            }
+        }
+        out.shapes.iter().any(|cs| walk(&cs.shape, needle))
+    };
+    let settle_frame =
+        |ctx: &egui::Context, shell: &mut NoxaUiShell, ws: &mut UiState| -> egui::FullOutput {
+            let _ = run_shell_frame(ctx, shell, ws, raw_input_sized(sz.0, sz.1), 0.016);
+            run_shell_frame(ctx, shell, ws, raw_input_sized(sz.0, sz.1), 0.016).0
+        };
+
+    // 1. Clicking the server name in the sidebar header emits OpenServerInfo (#161).
+    let out = settle_frame(&ctx, &mut shell, &mut ws);
+    let srv_rect = find_node_rect(&out, &srv_label).expect("server header label");
+    let (_, srv_acts) = click_at(&ctx, &mut shell, &mut ws, srv_rect.center(), sz);
+    assert!(
+        srv_acts.contains(&UiAction::OpenServerInfo),
+        "clicking server header must emit OpenServerInfo: {srv_acts:?}"
+    );
+
+    // 2. Render DialogState::ServerInfo with overview, traffic, and history; Copy & Close work.
+    ws.server_info = ServerInfoDialogState {
+        tab_id: ws.servers[0].tab_id.clone(),
+        addr: "wowcraft.pw:9443".to_owned(),
+        loading: false,
+        name: "Wowcraft Voice".to_owned(),
+        version: "0.7.70".to_owned(),
+        platform: "linux/amd64".to_owned(),
+        uptime_seconds: Some(3661),
+        uptime_observed_unix: 1000,
+        now_unix: 1005,
+        clients_online: Some(8),
+        max_clients: Some(64),
+        channels_online: Some(6),
+        overview: Some(ServerOverviewView {
+            clients: 8,
+            latency_ms: Some(21.0),
+            latency_samples: 16,
+            loss_percent: Some(0.10),
+            loss_samples: 16,
+            jitter_ms: Some(1.8),
+            jitter_samples: 16,
+            traffic: Some(ServerTrafficSummaryView {
+                since_start: TrafficCountsView {
+                    in_bytes: 2048,
+                    out_bytes: 4096,
+                },
+                storage_ok: true,
+                ..ServerTrafficSummaryView::default()
+            }),
+        }),
+        self_ping_ms: Some(17),
+        self_connected_at: Some(900),
+        self_transport: "quic".to_owned(),
+        self_control_in_bytes: Some(1024),
+        self_control_out_bytes: Some(512),
+        history: vec![
+            ConnectionHistorySample {
+                ping_ms: Some(16.0),
+                loss_pct: Some(0.0),
+            },
+            ConnectionHistorySample {
+                ping_ms: Some(18.0),
+                loss_pct: Some(0.2),
+            },
+        ],
+        error: None,
+    };
+    ws.dialog = DialogState::ServerInfo;
+    let si_out = settle_frame(&ctx, &mut shell, &mut ws);
+    assert!(has_painted_text(&si_out, "Wowcraft Voice"));
+    assert!(has_painted_text(&si_out, "wowcraft.pw:9443"));
+    assert!(has_painted_text(&si_out, "1h 1m 6s"));
+    assert!(has_painted_text(&si_out, "8 / 64"));
+    let copy_rect = find_button_rect(&si_out, "Copy").expect("Copy server address button");
+    let (_, copy_acts) = click_at(&ctx, &mut shell, &mut ws, copy_rect.center(), sz);
+    assert!(
+        copy_acts.contains(&UiAction::CopyText("wowcraft.pw:9443".to_owned())),
+        "Copy button must emit CopyText with server address: {copy_acts:?}"
+    );
+    let close_rect = find_button_rect(&si_out, "Close").expect("ServerInfo Close button");
+    let _ = click_at(&ctx, &mut shell, &mut ws, close_rect.center(), sz);
+    assert_eq!(ws.dialog, DialogState::None);
+
+    // 3. Render DialogState::ClientInfo (#152) with connection stats, voice stats, and note save.
+    ws.client_info = ClientInfoDialogState {
+        tab_id: ws.servers[0].tab_id.clone(),
+        client_id: "cid-peer".to_owned(),
+        unique_id: "uid-peer".to_owned(),
+        nickname: "PeerOne".to_owned(),
+        is_self: false,
+        loading: false,
+        client_version: "0.7.70".to_owned(),
+        connected_at: Some(900),
+        idle_seconds: Some(45),
+        ping_ms: Some(29),
+        ip: String::new(),
+        port: 0,
+        transport: "quic".to_owned(),
+        bytes_in: Some(12_288),
+        bytes_out: Some(24_576),
+        role_name: "Member".to_owned(),
+        role_color_hex: "#55aaee".to_owned(),
+        local_note: "Edited note".to_owned(),
+        saved_note: String::new(),
+        voice_stats: ClientVoiceStatsView {
+            is_self: false,
+            has_voice: true,
+            loss_percent: Some(0.5),
+            jitter_ms: Some(2.2),
+            jitter_buffer_ms: Some(35.0),
+            jitter_buffer_target_ms: Some(30.0),
+            concealment_percent: Some(0.12),
+            concealment_events: Some(2),
+            packets_received: Some(400),
+            packets_lost: Some(2),
+            bitrate_bps: Some(32_000),
+            audio_level_pct: Some(55.0),
+            ..ClientVoiceStatsView::default()
+        },
+        now_unix: 1000,
+        error: None,
+    };
+    ws.dialog = DialogState::ClientInfo;
+    let ci_out = settle_frame(&ctx, &mut shell, &mut ws);
+    assert!(
+        has_painted_text(&ci_out, "Hidden (requires remote address permission)"),
+        "empty IP must show permission notice"
+    );
+    assert!(has_painted_text(&ci_out, "0.5 %"));
+    assert!(has_painted_text(&ci_out, "35 ms avg (target 30 ms)"));
+    let save_note_rect = find_button_rect(&ci_out, "Save").expect("Save local note button");
+    let (_, note_acts) = click_at(&ctx, &mut shell, &mut ws, save_note_rect.center(), sz);
+    assert!(
+        note_acts.contains(&UiAction::SaveUserNote {
+            unique_id: "uid-peer".to_owned(),
+            note: "Edited note".to_owned(),
+        }),
+        "clicking Save on local note must emit SaveUserNote: {note_acts:?}"
+    );
+    let ci_close = find_button_rect(&ci_out, "Close").expect("ClientInfo Close button");
+    let _ = click_at(&ctx, &mut shell, &mut ws, ci_close.center(), sz);
+    assert_eq!(ws.dialog, DialogState::None);
+
+    // 4. Member inspector (#152 + #160): shows "Server deafened" and fetched member stats
+    //    without showing our own latency on another member's card.
+    if let Some(peer) = ws.servers[0].members.iter_mut().find(|m| !m.is_self) {
+        peer.client_id = "cid-peer".to_owned();
+        peer.unique_id = "uid-peer".to_owned();
+        peer.server_deafened = true;
+        peer.deafened = true;
+    }
+    ws.servers[0].details_open = true;
+    ws.servers[0].selected_member_uid = Some("uid-peer".to_owned());
+    ws.inspected_member_info = Some(ws.client_info.clone());
+    let det_out = settle_frame(&ctx, &mut shell, &mut ws);
+    assert!(
+        has_painted_text(&det_out, "Audio: Server deafened"),
+        "member inspector must display Server deafened status"
+    );
+    assert!(
+        has_painted_text(&det_out, "Ping: 29 ms"),
+        "member inspector must display fetched member ping"
+    );
+    let conn_btn = find_button_rect(&det_out, "Connection info…")
+        .expect("Connection info button in member inspector");
+    let (_, conn_acts) = click_at(&ctx, &mut shell, &mut ws, conn_btn.center(), sz);
+    assert!(
+        conn_acts.iter().any(
+            |a| matches!(a, UiAction::OpenClientInfo { client_id, .. } if client_id == "cid-peer")
+        ),
+        "Connection info button must emit OpenClientInfo: {conn_acts:?}"
+    );
+}

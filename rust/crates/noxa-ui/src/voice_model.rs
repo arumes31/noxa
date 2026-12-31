@@ -92,6 +92,16 @@ pub struct VoiceNetwork {
     pub relayed: bool,
 }
 
+/// Per-publisher received audio statistics from the live media transport.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerAudioStats {
+    pub client_id: String,
+    pub packets_received: u64,
+    pub packets_lost: u64,
+    pub jitter_ms: f64,
+    pub bitrate_bps: u64,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceUiState {
     /// One line about the session as it is right now; empty without one.
@@ -109,6 +119,8 @@ pub struct VoiceUiState {
     /// Unique IDs of those whose encryption keys did not arrive.
     pub key_failures: Vec<String>,
     pub network: VoiceNetwork,
+    #[serde(default)]
+    pub peer_stats: Vec<PeerAudioStats>,
     pub input_devices: Vec<AudioDeviceItem>,
     pub output_devices: Vec<AudioDeviceItem>,
     pub mic_check: MicCheckState,
