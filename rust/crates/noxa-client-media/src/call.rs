@@ -839,6 +839,11 @@ impl<L: CallLink> Call<L> {
                 self.send(id, "answer", answer);
             }
             "answer" if c.offering => {
+                // Every later offer restarts ICE and is answered with new
+                // credentials: this is one more answer to a repeated offer.
+                if c.peer.remote_sdp().map(ice_identity) == Some(ice_identity(&d.sdp)) {
+                    return Ok(());
+                }
                 c.offering = false;
                 c.answer_by = None;
                 c.peer.accept_answer(&d.sdp)?;
@@ -1720,6 +1725,56 @@ mod tests {
         assert_eq!(say(&mut session, "a", MAX_CALL_SIGNAL_BODY + 1, clock), 0);
         assert_eq!(say(&mut session, "a", 1, clock), 1);
         assert_eq!(session.closed, None);
+    }
+
+    #[tokio::test]
+    async fn a_second_answer_is_not_taken_for_the_one_to_a_restart() {
+        let turn = Turn::start(Vec::new()).await;
+        let (mut session, _out) = by_hand(call("twice"));
+        session.servers = turn.servers("b", false);
+        let now = Instant::now();
+        let id = session.add_connection("a", false, now).await.unwrap();
+        let ours = &mut session.connections.get_mut(&id).unwrap().peer;
+        add_sends(ours, &[None; 4]).unwrap();
+        ours.create_channel(CHANNEL_LABEL).unwrap();
+        let (tx, _net) = mpsc::channel(256);
+        let config = PeerConfig {
+            id: 1,
+            ice_servers: turn.servers("a", false),
+            relay_only: true,
+        };
+        let mut far = Peer::new(config, tx).await.unwrap();
+        let mut answer = |session: &Call<Link>, restarted: bool| {
+            let offer = session.connections[&id].peer.local_sdp().unwrap();
+            far.accept_offer(&offer).unwrap();
+            PrivateCallDescription {
+                kind: "answer".to_owned(),
+                sdp: far.answer(restarted).unwrap(),
+                ..PrivateCallDescription::default()
+            }
+        };
+        let used = |session: &Call<Link>| {
+            session.connections[&id]
+                .peer
+                .remote_sdp()
+                .map(str::to_owned)
+        };
+
+        session.offer(id, false).unwrap();
+        let (first, second) = (answer(&session, false), answer(&session, false));
+        session.apply(id, "a", &first, now).unwrap();
+        session.offer(id, true).unwrap();
+        let restart = answer(&session, true);
+        session.apply(id, "a", &second, now).unwrap();
+        assert!(
+            session.connections[&id].offering,
+            "still waits for its answer"
+        );
+        session.apply(id, "a", &restart, now).unwrap();
+        assert!(!session.connections[&id].offering);
+        let used = used(&session).unwrap();
+        assert_eq!(ice_identity(&used), ice_identity(&restart.sdp));
+        assert_ne!(ice_identity(&used), ice_identity(&first.sdp));
     }
 
     #[tokio::test]
