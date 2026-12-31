@@ -30,8 +30,7 @@ use crate::role_management::{
     RolePolicyAuthority, VoiceDiagnosticsHook,
 };
 use crate::role_reconcile::{
-    ChannelManagerReconciler, OwnChannelMoveTracker, ReconcileMediaHooks,
-    RecordingOwnershipTracker, RoleChannelReconciler,
+    ChannelManagerReconciler, ReconcileMediaHooks, RecordingOwnershipTracker, RoleChannelReconciler,
 };
 use crate::sync_utils::ContextMutex;
 
@@ -61,7 +60,6 @@ pub struct RolesAdminExtension {
     pub voice_diagnostics: Option<Arc<dyn VoiceDiagnosticsHook>>,
 
     pub recordings: RecordingOwnershipTracker,
-    pub own_moves: OwnChannelMoveTracker,
     pub(crate) server_text_mu: ContextMutex,
 }
 
@@ -99,7 +97,6 @@ impl RolesAdminExtension {
             avatar_hook: None,
             voice_diagnostics: None,
             recordings: RecordingOwnershipTracker::new(),
-            own_moves: OwnChannelMoveTracker::new(),
             server_text_mu: ContextMutex::new(),
         }
     }
@@ -356,10 +353,5 @@ impl ExtensionDispatcher for RolesAdminExtension {
             }
             _ => Ok(false),
         }
-    }
-
-    async fn on_disconnect(&self, _server: &Arc<TcpServer>, client: &Arc<Client>) {
-        let cid = client.id();
-        self.own_moves.forget(&cid);
     }
 }

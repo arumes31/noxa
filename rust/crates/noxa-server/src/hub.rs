@@ -49,6 +49,7 @@ use crate::presence::{
     classify_departure_reason, updating_ghost,
 };
 use crate::push_extras::PushState;
+use crate::role_reconcile::OwnChannelMoveTracker;
 use crate::session_resume::{
     DEFAULT_HANDOVER_COMMIT_WINDOW, DEFAULT_HANDOVER_STANDBY_WINDOW, EVENT_STREAM_WATCH_RESUME,
     HandoverStandby, ResumeStore,
@@ -1467,6 +1468,7 @@ pub struct TcpServer {
     pub(crate) role_metadata_mu: Arc<tokio::sync::Mutex<()>>,
     pub(crate) shield: IngressShield,
     pub(crate) presence: PresenceTracker,
+    pub own_moves: OwnChannelMoveTracker,
     pub(crate) resume: ResumeStore,
     pub(crate) pokes: PokeTracker,
     pub(crate) login_limiter: Arc<LoginFailureLimiter>,
@@ -1534,6 +1536,7 @@ impl TcpServer {
             role_metadata_mu: Arc::new(tokio::sync::Mutex::new(())),
             shield: IngressShield::new(),
             presence: PresenceTracker::new(),
+            own_moves: OwnChannelMoveTracker::new(),
             resume: ResumeStore::new(),
             pokes: PokeTracker::new(),
             login_limiter,
@@ -2347,27 +2350,7 @@ impl TcpServer {
             let evaluator = self
                 .require_role_session(client)
                 .map_err(|e| DispatchError::Protocol(e.to_string()))?;
-            let mut snap =
-                self.build_role_snapshot(&evaluator, client.user_id(), &client.unique_id());
-            let (recipient_key, _) = client.presence_session_key();
-            let uid = client.user_id();
-            let show_stats = evaluator
-                .evaluate(uid, 0, &Capability::VIEW_CONNECTION_INFO)
-                .allowed;
-            self.presence.decorate(
-                &mut snap,
-                |ch_id| {
-                    ch_id <= 0
-                        || evaluator
-                            .evaluate(uid, ch_id, &Capability::VIEW_CHANNEL)
-                            .allowed
-                },
-                &recipient_key,
-                show_stats,
-                &client.unique_id(),
-                system_time_to_go(SystemTime::now()),
-            );
-            snap
+            self.build_decorated_role_snapshot(client, &evaluator)
         } else {
             build_snapshot(Some(sm), true, &client.unique_id())
         };
@@ -2661,12 +2644,14 @@ impl TcpServer {
         true
     }
 
-    fn build_decorated_role_snapshot(
+    pub(crate) fn build_decorated_role_snapshot(
         &self,
         client: &Client,
         evaluator: &RoleEvaluator,
     ) -> TreeSnapshot {
         let mut snap = self.build_role_snapshot(evaluator, client.user_id(), &client.unique_id());
+        self.own_moves
+            .decorate_own_channel_move(self, &mut snap, client, evaluator);
         let (recipient_key, _) = client.presence_session_key();
         let uid = client.user_id();
         let show_stats = evaluator
@@ -3160,6 +3145,7 @@ impl TcpServer {
         let cid = client.id();
         client.detach_device_index(&self.device_sessions);
         self.media_seats.remove_client(&cid);
+        self.own_moves.forget(&cid);
         if let Some(relay) = self.deps.relay.as_ref() {
             relay.remove(&cid);
         }

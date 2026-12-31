@@ -2924,7 +2924,10 @@ async fn integration_bridge_covers_all_22_query_backends_and_eventbus() {
     .await
     .unwrap();
     assert_eq!(sm.get_client(&target_cid).unwrap().channel_id, 2);
-    assert_eq!(ext.own_moves.last_move(&target_cid).unwrap().channel_id, 2);
+    assert_eq!(
+        server.own_moves.last_move(&target_cid).unwrap().channel_id,
+        2
+    );
 
     let disc = ext
         .disconnect_role_member(&server, &eval, 1, "uid-owner", "", &target_cid, 2, "bye")
@@ -4022,7 +4025,10 @@ async fn hidden_member_broadcast_routing_and_move_cleanup_with_scope_key_rotatio
     )
     .await
     .unwrap();
-    assert_eq!(ext.own_moves.last_move(&member.cid).unwrap().channel_id, 0);
+    assert_eq!(
+        server.own_moves.last_move(&member.cid).unwrap().channel_id,
+        0
+    );
     let home_ev = String::from_utf8(admin_rx.try_recv().unwrap()).unwrap();
     assert!(home_ev.contains("user_moved"));
     while admin_rx.try_recv().is_ok() {}
