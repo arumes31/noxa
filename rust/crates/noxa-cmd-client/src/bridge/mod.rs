@@ -252,6 +252,8 @@ struct SentText {
     /// The server and the recipients drop a second message with this number.
     operation_id: String,
     failed: bool,
+    /// Seen in the conversation, before the answer to the request.
+    arrived: bool,
 }
 
 struct BridgeRestartHooks {
@@ -324,6 +326,7 @@ pub struct ClientUiBridge {
     next_voice_seq: AtomicU64,
     next_connect_attempt_id: AtomicU64,
     sent_texts: HashMap<u64, SentText>,
+    open_marks: HashMap<(String, u64, chat::Mark), chat::OpenMark>,
     latest_send_seq_by_tab: HashMap<String, u64>,
     voice_seq_by_tab: HashMap<String, u64>,
     committed_voice: HashMap<String, (i64, Option<ActiveCallState>)>,
@@ -335,8 +338,7 @@ pub struct ClientUiBridge {
     saved: saved_messages::SavedMessages,
     channel_history_loaded: HashSet<(String, i64)>,
     subscriptions_asked: HashSet<(String, i64)>,
-    /// The channel opened last, and from when on its question may be repeated.
-    message_rights_asked: Option<(String, i64, u64)>,
+    message_rights_asked: Option<moderation::RightsQuestion>,
     /// What decides about the user's rights in each tab, as the last snapshot had it.
     own_roles: HashMap<String, String>,
     channel_history_in_flight: HashSet<(String, i64)>,
@@ -807,6 +809,7 @@ impl ClientUiBridge {
             next_voice_seq: AtomicU64::new(1),
             next_connect_attempt_id: AtomicU64::new(1),
             sent_texts: HashMap::new(),
+            open_marks: HashMap::new(),
             latest_send_seq_by_tab: HashMap::new(),
             voice_seq_by_tab: HashMap::new(),
             committed_voice: HashMap::new(),

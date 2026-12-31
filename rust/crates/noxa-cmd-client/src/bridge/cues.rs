@@ -636,9 +636,12 @@ impl ClientUiBridge {
     }
 
     /// A deleted message disappears from the notification history as well.
-    pub(super) fn forget_notification(&mut self, tab_id: &str, message_id: u64) {
+    /// Channels and private chats can use the same number.
+    pub(super) fn forget_notification(&mut self, tab_id: &str, message_id: u64, private: bool) {
         if message_id > 0 {
-            self.take_notifications(|n| n.tab_id == tab_id && n.message_id == message_id);
+            self.take_notifications(|n| {
+                n.tab_id == tab_id && n.message_id == message_id && (n.event == "dm") == private
+            });
         }
     }
 

@@ -137,10 +137,35 @@ struct RawChannelKey {
     sealed_key: String,
 }
 
-/// What to show again when the server refuses a reaction or a pin.
-pub enum MarkUndo {
-    Reaction(String, bool),
-    Pin(bool),
+/// What the user can switch on and off at a channel message.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum Mark {
+    Reaction(String),
+    Pin,
+}
+
+impl Mark {
+    fn is_on(&self, msg: &ChatMessageItem) -> bool {
+        match self {
+            Self::Reaction(emoji) => has_own_reaction(msg, emoji),
+            Self::Pin => msg.pinned,
+        }
+    }
+
+    fn set(&self, msg: &mut ChatMessageItem, on: bool) {
+        match self {
+            Self::Reaction(emoji) => set_own_reaction(msg, emoji, on),
+            Self::Pin => msg.pinned = on,
+        }
+    }
+}
+
+/// A mark the server has not answered yet.
+pub(super) struct OpenMark {
+    /// As the server last had it.
+    confirmed: bool,
+    /// Clicks without an answer.
+    open: u32,
 }
 
 fn has_own_reaction(msg: &ChatMessageItem, emoji: &str) -> bool {
@@ -278,6 +303,7 @@ impl ClientUiBridge {
             self.mutate_tab_message(&tab_id, ChatScope::is_channel, msg_id, |m| {
                 m.pinned = pinned;
             });
+            self.confirm_mark(&tab_id, msg_id, Mark::Pin, pinned);
         }
     }
 
@@ -300,6 +326,10 @@ impl ClientUiBridge {
 
         if reactions_map.is_none() && emoji.is_empty() {
             return;
+        }
+        if by_self && let Some(added) = added {
+            let mark = Mark::Reaction(emoji.to_owned());
+            self.confirm_mark(&tab_id, msg_id, mark, added);
         }
 
         self.mutate_tab_message(&tab_id, ChatScope::is_channel, msg_id, |m| {
@@ -698,10 +728,8 @@ impl ClientUiBridge {
             matches && is_active_tab
         };
 
-        // It arrived although sending it failed; the next one is a new message.
         if is_self && let Some(id) = obj.get("client_msg_id").and_then(Value::as_str) {
-            self.sent_texts
-                .retain(|_, s| !s.failed || s.operation_id != id);
+            self.text_arrived(id);
         }
 
         // Replayed / duplicate messages (e.g. tab-switch journal replay) must not
@@ -798,6 +826,11 @@ impl ClientUiBridge {
         error: String,
     ) {
         if let Some(sent) = self.sent_texts.get_mut(&send_seq) {
+            if sent.arrived {
+                // Only the answer got lost.
+                self.outcome_send_message_succeeded(tab_id, send_seq);
+                return;
+            }
             sent.failed = true;
         }
         let Some(srv) = self
@@ -1034,49 +1067,74 @@ impl ClientUiBridge {
         let Some((tab_id, _, id)) = self.channel_message(message_id) else {
             return;
         };
-        let mut was = false;
-        self.mutate_tab_message(&tab_id, ChatScope::is_channel, message_id, |msg| {
-            was = has_own_reaction(msg, &emoji);
-            set_own_reaction(msg, &emoji, !was);
-        });
+        let mark = Mark::Reaction(emoji.clone());
+        self.switch_mark(&tab_id, message_id, &mark);
         let (app, report) = (Arc::clone(&self.app), self.reporter());
         self.spawn_task(async move {
-            if let Err(error) = app.chat_react_for_tab(&tab_id, id, &emoji).await {
-                let undo = MarkUndo::Reaction(emoji, was);
-                report
-                    .send(ChatOutcome::MarkRefused {
-                        tab_id,
-                        message_id,
-                        undo,
-                        error,
-                    })
-                    .await;
-            }
+            let result = app.chat_react_for_tab(&tab_id, id, &emoji).await;
+            report
+                .send(ChatOutcome::MarkAnswered {
+                    tab_id,
+                    message_id,
+                    mark,
+                    result,
+                })
+                .await;
         });
     }
 
-    /// The server did not take a reaction or a pin, so it is not shown either.
-    pub(super) fn outcome_mark_refused(
+    /// Shows the other state at once and returns it.
+    fn switch_mark(&mut self, tab_id: &str, message_id: u64, mark: &Mark) -> bool {
+        let mut was = false;
+        self.mutate_tab_message(tab_id, ChatScope::is_channel, message_id, |msg| {
+            was = mark.is_on(msg);
+            mark.set(msg, !was);
+        });
+        let key = (tab_id.to_owned(), message_id, mark.clone());
+        let entry = self.open_marks.entry(key).or_insert(OpenMark {
+            confirmed: was,
+            open: 0,
+        });
+        entry.open += 1;
+        !was
+    }
+
+    /// The event of a change comes before the answer to the request.
+    fn confirm_mark(&mut self, tab_id: &str, message_id: u64, mark: Mark, on: bool) {
+        let key = (tab_id.to_owned(), message_id, mark);
+        if let Some(mark) = self.open_marks.get_mut(&key) {
+            mark.confirmed = on;
+        }
+    }
+
+    /// What the server did not take is not shown either.
+    pub(super) fn outcome_mark_answered(
         &mut self,
-        tab_id: &str,
+        tab_id: String,
         message_id: u64,
-        undo: &MarkUndo,
-        error: &str,
+        mark: Mark,
+        result: Result<(), String>,
     ) {
-        self.mutate_tab_message(
-            tab_id,
-            ChatScope::is_channel,
-            message_id,
-            |msg| match undo {
-                MarkUndo::Reaction(emoji, was) => set_own_reaction(msg, emoji, *was),
-                MarkUndo::Pin(was) => msg.pinned = *was,
-            },
-        );
-        let title = match undo {
-            MarkUndo::Reaction(..) => "Reaction not saved",
-            MarkUndo::Pin(_) => "Pin not saved",
+        let title = match mark {
+            Mark::Reaction(_) => "Reaction not saved",
+            Mark::Pin => "Pin not saved",
         };
-        self.push_toast(title, &sanitize_display_text(error), ToastTone::Error);
+        let key = (tab_id, message_id, mark);
+        let last = self.open_marks.get_mut(&key).is_some_and(|mark| {
+            mark.open -= 1;
+            mark.open == 0
+        });
+        let done = last.then(|| self.open_marks.remove(&key)).flatten();
+        let Err(error) = result else {
+            return;
+        };
+        if let Some(OpenMark { confirmed, .. }) = done {
+            let (tab_id, _, mark) = &key;
+            self.mutate_tab_message(tab_id, ChatScope::is_channel, message_id, |msg| {
+                mark.set(msg, confirmed);
+            });
+        }
+        self.push_toast(title, &sanitize_display_text(&error), ToastTone::Error);
     }
 
     pub(super) fn action_open_thread(&mut self, msg_id: u64) {
@@ -1094,25 +1152,20 @@ impl ClientUiBridge {
         let Some((tab_id, channel_id, id)) = self.channel_message(message_id) else {
             return;
         };
-        let mut was = false;
-        self.mutate_tab_message(&tab_id, ChatScope::is_channel, message_id, |msg| {
-            was = msg.pinned;
-            msg.pinned = !was;
-        });
+        let pinned = self.switch_mark(&tab_id, message_id, &Mark::Pin);
         let (app, report) = (Arc::clone(&self.app), self.reporter());
         self.spawn_task(async move {
-            let result = app.chat_pin_message_for_tab(&tab_id, channel_id, id, !was);
-            if let Err(error) = result.await {
-                let undo = MarkUndo::Pin(was);
-                report
-                    .send(ChatOutcome::MarkRefused {
-                        tab_id,
-                        message_id,
-                        undo,
-                        error,
-                    })
-                    .await;
-            }
+            let result = app
+                .chat_pin_message_for_tab(&tab_id, channel_id, id, pinned)
+                .await;
+            report
+                .send(ChatOutcome::MarkAnswered {
+                    tab_id,
+                    message_id,
+                    mark: Mark::Pin,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -1523,6 +1576,15 @@ impl ClientUiBridge {
         }
     }
 
+    /// The server has this text; the next one is a new message, even the same.
+    pub(super) fn text_arrived(&mut self, operation_id: &str) {
+        self.sent_texts.retain(|_, s| {
+            let this = s.operation_id == operation_id;
+            s.arrived |= this;
+            !(this && s.failed)
+        });
+    }
+
     /// Notes a text that is about to be sent and returns its number: the old one
     /// when the same text failed before, as the server may have got it.
     fn sent_text(
@@ -1548,6 +1610,7 @@ impl ClientUiBridge {
             reply_to_id,
             operation_id: operation_id.clone(),
             failed: false,
+            arrived: false,
         };
         self.sent_texts.insert(send_seq, sent);
         operation_id
@@ -1621,7 +1684,7 @@ impl ClientUiBridge {
     }
 
     fn delete_channel_message(&mut self, tab_id: &str, msg_id: u64) {
-        self.forget_notification(tab_id, msg_id);
+        self.forget_notification(tab_id, msg_id, false);
         if let Some(srv) =
             self.ui_state.servers.iter_mut().find(|s| {
                 s.tab_id == tab_id && current_view_scope(s).is_some_and(|c| c.is_channel())
@@ -1788,6 +1851,56 @@ impl ClientUiBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bridge() -> ClientUiBridge {
+        let host = Arc::new(crate::host::HeadlessWindowHost::default());
+        let mut bridge = ClientUiBridge::new(crate::bridge::BridgeConfig::with_host(host));
+        bridge.ui_state.servers = vec![ServerTabState {
+            tab_id: "a".to_owned(),
+            ..Default::default()
+        }];
+        bridge.ui_state.settings_draft.identity_uid = "me".to_owned();
+        bridge
+    }
+
+    #[test]
+    fn a_text_that_was_seen_is_neither_failed_nor_a_retry() {
+        let mut bridge = bridge();
+        let chat = ConversationKey::Channel(1);
+        let (_, me) = bridge.self_ids_for_tab("a", None);
+        let number = bridge.sent_text(1, "a", &chat, "Hello", 0);
+        let echo = serde_json::json!({ "type": "chat", "data": {
+            "id": 9, "channel_id": "1", "from": "Me", "from_unique_id": me,
+            "text": "Hello", "client_msg_id": number,
+        } });
+        bridge.apply_app_event_for_tab(Some("a"), "event", &echo);
+        // Only the answer to the request got lost.
+        let text = "Hello".to_owned();
+        let error = "timeout".to_owned();
+        bridge.outcome_send_message_failed("a".to_owned(), 1, chat.clone(), text, None, error);
+        let toasts = &bridge.ui_state.toasts;
+        assert!(
+            toasts.iter().all(|t| t.title != "Message not sent"),
+            "{toasts:?}"
+        );
+        assert_ne!(bridge.sent_text(2, "a", &chat, "Hello", 0), number);
+    }
+
+    #[test]
+    fn a_deleted_channel_message_keeps_the_private_notification_with_its_number() {
+        let mut bridge = bridge();
+        let notice = |id, event: &str| noxa_ui::NotificationEntry {
+            id,
+            tab_id: "a".to_owned(),
+            event: event.to_owned(),
+            message_id: 7,
+            ..Default::default()
+        };
+        bridge.ui_state.notifications = vec![notice(1, "dm"), notice(2, "channel_message")];
+        bridge.delete_channel_message("a", 7);
+        let left = bridge.ui_state.notifications.iter().map(|n| n.id);
+        assert_eq!(left.collect::<Vec<_>>(), [1]);
+    }
 
     #[tokio::test]
     async fn older_pages_follow_each_other_without_a_gap() {

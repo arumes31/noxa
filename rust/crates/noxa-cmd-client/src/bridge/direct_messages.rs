@@ -398,7 +398,7 @@ impl ClientUiBridge {
             {
                 msgs.retain(|m| m.id != msg_id);
             }
-            self.forget_notification(tab_id, msg_id);
+            self.forget_notification(tab_id, msg_id, true);
             let srv = &mut self.ui_state.servers[target_idx];
             srv.messages.retain(|m| m.id != msg_id);
             self.ratchet_msg_lookup
@@ -1093,6 +1093,9 @@ impl ClientUiBridge {
             .iter()
             .map(|m| (m.unique_id.clone(), m.nickname.clone()))
             .collect();
+        for msg in messages.iter().filter(|m| m.from_unique_id == self_uid) {
+            self.text_arrived(&msg.reference);
+        }
         let scoped = self
             .scoped_messages
             .entry((tab_id.to_owned(), ChatScope::Dm(conversation_id.to_owned())))
