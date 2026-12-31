@@ -189,6 +189,15 @@ pub fn render(
     });
 }
 
+/// Explicit user toggle of "Remember passwords" scoped to a `(addr, nickname)` pair
+/// so switching connections can never overwrite or delete another account's saved credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RememberOverride {
+    addr: String,
+    nickname: String,
+    remember: bool,
+}
+
 /// Human-readable classification for a raw server/transport login error (`CONN-015`, `CONN-016`, `START-010`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassifiedLoginError {
@@ -202,158 +211,614 @@ pub struct ClassifiedLoginError {
 /// Redact obvious inline secret values before displaying raw technical error details.
 pub(crate) fn redact_error_secrets(raw: &str) -> String {
     let mut out = sanitize_display_text(raw);
-    for key in [
-        "password=",
-        "token=",
-        "secret=",
-        "bearer ",
-        "authorization:",
-    ] {
+
+    // 1. Redact URL userinfo passwords (`scheme://user:secret@host`) and URL
+    //    fragments (`noxa://host/invite#secret`) across all occurrences.
+    let mut url_from = 0;
+    while let Some(scheme_rel) = out[url_from..].find("://") {
+        let after_scheme = url_from + scheme_rel + 3;
+        let auth_end = out[after_scheme..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .map_or(out.len(), |r| after_scheme + r);
+        let mut cursor = auth_end;
+        if let Some(at_rel) = out[after_scheme..auth_end].rfind('@') {
+            let at_idx = after_scheme + at_rel;
+            if let Some(colon_rel) = out[after_scheme..at_idx].find(':') {
+                let secret_start = after_scheme + colon_rel + 1;
+                if &out[secret_start..at_idx] != "[redacted]" {
+                    out.replace_range(secret_start..at_idx, "[redacted]");
+                    cursor = secret_start + "[redacted]".len() + 1;
+                }
+            }
+        }
+        // Also redact `#<secret>` fragment at the end of the same URL (e.g. invite secrets).
+        let url_end = out[cursor..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
+            })
+            .map_or(out.len(), |r| cursor + r);
+        if let Some(hash_rel) = out[cursor..url_end].find('#') {
+            let frag_start = cursor + hash_rel + 1;
+            if frag_start < url_end && &out[frag_start..url_end] != "[redacted]" {
+                out.replace_range(frag_start..url_end, "[redacted]");
+                url_from = frag_start + "[redacted]".len();
+                continue;
+            }
+        }
+        url_from = url_end.max(cursor);
+    }
+
+    // 1b. Redact standalone `invite...#<secret>` tokens without a URL scheme.
+    let mut inv_from = 0;
+    loop {
         let lower = out.to_ascii_lowercase();
-        if let Some(idx) = lower.find(key) {
-            let start = idx + key.len();
-            let end = out[start..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | ')' | ']'))
-                .map_or(out.len(), |rel| start + rel);
-            out.replace_range(start..end, "[redacted]");
+        let Some(rel) = lower[inv_from..].find("invite") else {
+            break;
+        };
+        let inv_idx = inv_from + rel;
+        let tok_end = out[inv_idx..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
+            })
+            .map_or(out.len(), |r| inv_idx + r);
+        if let Some(hash_rel) = out[inv_idx..tok_end].find('#') {
+            let frag_start = inv_idx + hash_rel + 1;
+            if frag_start < tok_end && &out[frag_start..tok_end] != "[redacted]" {
+                out.replace_range(frag_start..tok_end, "[redacted]");
+                inv_from = frag_start + "[redacted]".len();
+                continue;
+            }
+        }
+        inv_from = tok_end.max(inv_idx + 6);
+    }
+
+    // 2. Redact all occurrences of key=value, key: value, JSON "key": "value",
+    //    `Authorization: <scheme> <credentials>`, and `Bearer <token>`.
+    const MARKERS: &[(&str, bool)] = &[
+        ("authorization:", true),
+        ("authorization=", true),
+        ("\"authorization\":", true),
+        ("bearer ", false),
+        ("server_password=", false),
+        ("server_password:", false),
+        ("\"server_password\":", false),
+        ("password=", false),
+        ("password:", false),
+        ("\"password\":", false),
+        ("passwd=", false),
+        ("passwd:", false),
+        ("\"passwd\":", false),
+        ("access_token=", false),
+        ("access_token:", false),
+        ("\"access_token\":", false),
+        ("refresh_token=", false),
+        ("refresh_token:", false),
+        ("\"refresh_token\":", false),
+        ("token=", false),
+        ("token:", false),
+        ("\"token\":", false),
+        ("secret=", false),
+        ("secret:", false),
+        ("\"secret\":", false),
+        ("api_key=", false),
+        ("api_key:", false),
+        ("\"api_key\":", false),
+        ("apikey=", false),
+        ("apikey:", false),
+        ("\"apikey\":", false),
+    ];
+
+    const AUTH_SCHEMES: &[&str] = &[
+        "basic",
+        "bearer",
+        "digest",
+        "token",
+        "negotiate",
+        "ntlm",
+        "oauth",
+        "hoba",
+        "mutual",
+        "aws4-hmac-sha256",
+    ];
+
+    for &(marker, is_auth_header) in MARKERS {
+        let mut search_from = 0;
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel) = lower[search_from..].find(marker) else {
+                break;
+            };
+            let after_marker = search_from + rel + marker.len();
+            let bytes = out.as_bytes();
+            let mut val_start = after_marker;
+            while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                val_start += 1;
+            }
+            if val_start >= bytes.len() {
+                break;
+            }
+
+            let quote = match bytes[val_start] {
+                b'"' | b'\'' => {
+                    let q = bytes[val_start];
+                    val_start += 1;
+                    Some(q)
+                }
+                _ => None,
+            };
+
+            if out[val_start..].starts_with("[redacted]") {
+                search_from = val_start + "[redacted]".len();
+                continue;
+            }
+
+            let val_end = if let Some(q) = quote {
+                out[val_start..]
+                    .find(|c: char| c as u32 == u32::from(q) || matches!(c, '\n' | '\r'))
+                    .map_or(out.len(), |r| val_start + r)
+            } else {
+                let first_end = out[val_start..]
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\'')
+                    })
+                    .map_or(out.len(), |r| val_start + r);
+                if is_auth_header {
+                    let first_tok = out[val_start..first_end].to_ascii_lowercase();
+                    if AUTH_SCHEMES.contains(&first_tok.as_str()) {
+                        let mut cred_start = first_end;
+                        while cred_start < bytes.len() && matches!(bytes[cred_start], b' ' | b'\t')
+                        {
+                            cred_start += 1;
+                        }
+                        if cred_start < bytes.len() {
+                            out[cred_start..]
+                                .find(|c: char| {
+                                    c.is_whitespace()
+                                        || matches!(
+                                            c,
+                                            '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\''
+                                        )
+                                })
+                                .map_or(out.len(), |r| cred_start + r)
+                        } else {
+                            first_end
+                        }
+                    } else {
+                        first_end
+                    }
+                } else {
+                    first_end
+                }
+            };
+
+            if val_end > val_start {
+                out.replace_range(val_start..val_end, "[redacted]");
+                search_from = val_start + "[redacted]".len();
+            } else {
+                search_from = val_start.saturating_add(1).min(out.len());
+            }
         }
     }
+
     out
 }
 
+fn parse_minimum_version(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("client version rejected: installed ")?;
+    let (installed, after_inst) = rest.split_once("; required >=")?;
+    let (required, tail) = after_inst.split_once("; update noXa to connect")?;
+    if !tail.is_empty()
+        || installed.is_empty()
+        || installed.len() > 100
+        || required.is_empty()
+        || required.len() > 100
+        || !required
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+    {
+        return None;
+    }
+    Some((installed, required))
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn starts_with_word_prefix(haystack: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| {
+        haystack
+            .strip_prefix(p)
+            .is_some_and(|rest| rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric())
+    })
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !haystack.as_bytes()[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == haystack.len() || !haystack.as_bytes()[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+fn is_dns_reason(reason: &str) -> bool {
+    if contains_word(reason, "no such host")
+        || contains_word(reason, "server misbehaving")
+        || reason.contains("failed to lookup address information")
+        || reason.contains("name or service not known")
+    {
+        return true;
+    }
+    for seg in [reason].into_iter().chain(reason.split(": ").skip(1)) {
+        if let Some(rest) = seg.strip_prefix("lookup ")
+            && let Some(colon) = rest.find(": ")
+            && colon > 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_network_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "context deadline exceeded"
+            | "i/o timeout"
+            | "connection refused"
+            | "network is unreachable"
+    ) || [
+        "dial tcp",
+        "dial udp",
+        "read tcp",
+        "read udp",
+        "write tcp",
+        "write udp",
+        "lookup ",
+    ]
+    .iter()
+    .any(|p| reason.starts_with(p))
+        || reason.contains("connection refused")
+        || reason.contains("actively refused")
+        || reason.contains("i/o timeout")
+        || reason.contains("timed out")
+        || reason.contains("context deadline exceeded")
+        || reason.contains("network is unreachable")
+}
+
+fn is_certificate_reason(reason: &str) -> bool {
+    [
+        "tls:",
+        "tls ",
+        "x509:",
+        "certificate ",
+        "server certificate ",
+        "trust store ",
+    ]
+    .iter()
+    .any(|p| reason.starts_with(p))
+        || [
+            "x509:",
+            "tls: ",
+            "certificate has",
+            "certificate is",
+            "certificate signed",
+            "certificate verify",
+            "certificate expired",
+            "certificate unknown",
+            "fingerprint mismatch",
+            "trust store",
+        ]
+        .iter()
+        .any(|pat| {
+            reason.find(pat).is_some_and(|idx| {
+                idx == 0
+                    || matches!(
+                        reason.as_bytes()[idx - 1],
+                        b':' | b' ' | b'\t' | b'\n' | b'\r'
+                    )
+            })
+        })
+}
+
 /// Classify a raw backend/transport login error into a plain-English category,
-/// actionable next step, optional target input field, and collapsible technical details.
+/// actionable next step, optional target input field, and collapsible technical details,
+/// mirroring `client/frontend/src/login-errors.js` and `login-error-messages.js`.
 pub fn classify_login_error(raw: &str) -> ClassifiedLoginError {
     let clean = redact_error_secrets(raw.trim());
-    let low = clean.to_ascii_lowercase();
+    let text = clean.strip_prefix("Error: ").unwrap_or(&clean).trim();
+    let tech = (!text.is_empty()).then(|| text.to_owned());
 
-    if low.contains("client version")
-        || low.contains("minimum version")
-        || low.contains("version too old")
-        || low.contains("upgrade required")
-        || low.contains("update required")
-        || low.contains("outdated client")
-    {
+    // 1. Minimum client version (`minimumVersion`).
+    if let Some((installed, required)) = parse_minimum_version(text) {
         return ClassifiedLoginError {
-            category: "Update required",
-            summary: "This server requires a newer version of noXa. Update the client to connect."
-                .to_owned(),
+            category: "Version",
+            summary: format!(
+                "Your noXa version is {installed}. This server requires {required} or newer. Update noXa, then connect again."
+            ),
             field: None,
             offer_update: true,
-            technical_details: (!clean.is_empty()).then_some(clean),
+            technical_details: tech,
         };
     }
 
-    if low.contains("server password") || low.contains("wrong server pass") {
+    // Strip the native TLS dial wrapper before matching network/auth/ban/cert causes
+    // so an offline server (`TLS connection failed: dial tcp ...: connection refused`)
+    // never looks like a bad certificate.
+    let without_tls =
+        strip_prefix_ignore_ascii_case(text, "TLS connection failed: ").unwrap_or(text);
+    let reason = without_tls.to_ascii_lowercase();
+
+    // 2. Server password.
+    if reason == "invalid server password" {
         return ClassifiedLoginError {
-            category: "Server password",
-            summary: "This server requires a valid server password. Enter it under Optional details and try again."
+            category: "Authentication",
+            summary: "The server password was rejected. Enter this server’s password. It is separate from your account password."
                 .to_owned(),
             field: Some(LoginErrorField::ServerPassword),
             offer_update: false,
-            technical_details: (!clean.is_empty()).then_some(clean),
+            technical_details: tech,
         };
     }
 
-    if low.contains("invalid password")
-        || low.contains("wrong password")
-        || low.contains("bad password")
-        || low.contains("password required")
-        || low.contains("authentication failed")
-        || low.contains("invalid credentials")
-        || low.contains("unauthorized")
-    {
+    // 3. Account password / credentials.
+    if matches!(
+        reason.as_str(),
+        "invalid credentials" | "account password is incorrect"
+    ) {
         return ClassifiedLoginError {
-            category: "Sign-in failed",
-            summary: "Your account password was not accepted. Check your account login and password under Optional details."
+            category: "Authentication",
+            summary: "The account login or password was rejected. Check the account login above and enter the password for that account."
                 .to_owned(),
             field: Some(LoginErrorField::Password),
             offer_update: false,
-            technical_details: (!clean.is_empty()).then_some(clean),
+            technical_details: tech,
         };
     }
 
-    if low.contains("nickname")
-        || low.contains("account not found")
-        || low.contains("unknown account")
-        || low.contains("already in use")
-        || low.contains("name taken")
-        || low.contains("guest") && low.contains("disabled")
-    {
+    // 4. Generic authentication failure.
+    if reason == "authentication failed" {
         return ClassifiedLoginError {
-            category: "Account",
-            summary: "Check your account login or guest name — it may be invalid, taken, or disabled on this server."
+            category: "Authentication",
+            summary: "The server could not authenticate this connection. Check your account login and password, or use the identity registered on this server."
                 .to_owned(),
-            field: Some(LoginErrorField::Nickname),
+            field: Some(LoginErrorField::Password),
             offer_update: false,
-            technical_details: (!clean.is_empty()).then_some(clean),
+            technical_details: tech,
         };
     }
 
-    if low.contains("banned")
-        || low.contains("kicked")
-        || low.contains("rate limit")
-        || low.contains("too many")
-        || low.contains("server full")
-        || low.contains("server busy")
-        || low.contains("forbidden")
-    {
+    // 5. Banned (with or without original-case reason).
+    if reason == "banned" {
         return ClassifiedLoginError {
-            category: "Access denied",
-            summary: "The server declined this connection. Wait a moment or contact the server administrator."
+            category: "Authentication",
+            summary: "This server has denied access. Contact the server administrator about the ban. Changing the password will not remove it."
                 .to_owned(),
             field: None,
             offer_update: false,
-            technical_details: (!clean.is_empty()).then_some(clean),
+            technical_details: tech,
+        };
+    }
+    if let Some(ban_reason) = strip_prefix_ignore_ascii_case(without_tls, "banned: ") {
+        let ban_reason = ban_reason.trim();
+        let summary = if ban_reason.is_empty() {
+            "This server has denied access. Contact the server administrator about the ban. Changing the password will not remove it."
+                .to_owned()
+        } else {
+            format!(
+                "This server has denied access. Reason given: {ban_reason}\nContact the server administrator about the ban. Changing the password will not remove it."
+            )
+        };
+        return ClassifiedLoginError {
+            category: "Authentication",
+            summary,
+            field: None,
+            offer_update: false,
+            technical_details: tech,
         };
     }
 
-    if low.contains("tls")
-        || low.contains("certificate")
-        || low.contains("fingerprint")
-        || low.contains("tofu")
-        || low.contains("plaintext")
-        || low.contains("handshake")
-    {
+    // 6. Rate limit & busy.
+    if reason == "too many failed logins, try again later" {
         return ClassifiedLoginError {
-            category: "Security",
-            summary: "Could not verify a secure connection to this server. Review its certificate or TLS settings."
+            category: "Authentication",
+            summary: "Too many login attempts. Wait before trying again, then check your connection details."
                 .to_owned(),
             field: None,
             offer_update: false,
-            technical_details: (!clean.is_empty()).then_some(clean),
+            technical_details: tech,
+        };
+    }
+    if reason == "server is busy, try again in a moment" {
+        return ClassifiedLoginError {
+            category: "Network",
+            summary: "The server is busy checking other sign-ins. Try again in a moment."
+                .to_owned(),
+            field: None,
+            offer_update: false,
+            technical_details: tech,
         };
     }
 
-    if low.contains("dns")
-        || low.contains("no such host")
-        || low.contains("failed to lookup")
-        || low.contains("name or service not known")
-        || low.contains("connection refused")
-        || low.contains("actively refused")
-        || low.contains("timed out")
-        || low.contains("timeout")
-        || low.contains("unreachable")
-        || low.contains("missing port")
-        || low.contains("invalid address")
-        || low.contains("normalize server address")
-    {
+    // 7. Input validation (no category pill, no technical details for empty address/name).
+    if reason == "server address is required" {
         return ClassifiedLoginError {
-            category: "Connection failed",
-            summary: "Could not reach the server. Check the server address, port, and your network connection."
+            category: "",
+            summary: "Enter a server address. Enter the hostname or IP address provided by the server administrator."
                 .to_owned(),
             field: Some(LoginErrorField::Addr),
             offer_update: false,
-            technical_details: (!clean.is_empty()).then_some(clean),
+            technical_details: None,
+        };
+    }
+    if reason == "nickname is required" {
+        return ClassifiedLoginError {
+            category: "",
+            summary: "Enter an account login or guest name. Use your registered account login, or choose a guest name."
+                .to_owned(),
+            field: Some(LoginErrorField::Nickname),
+            offer_update: false,
+            technical_details: None,
+        };
+    }
+    if reason.starts_with("display name must ") {
+        return ClassifiedLoginError {
+            category: "",
+            summary:
+                "The public name was rejected. Use 1–64 characters without control characters."
+                    .to_owned(),
+            field: Some(LoginErrorField::Nickname),
+            offer_update: false,
+            technical_details: tech,
         };
     }
 
+    // 8. Saved password unavailable.
+    if matches!(
+        reason.as_str(),
+        "saved password is no longer available; enter it again"
+            | "saved passwords cannot be unlocked by this os account; enter them again"
+            | "password storage is unavailable"
+            | "os password protection is unavailable"
+    ) {
+        return ClassifiedLoginError {
+            category: "Authentication",
+            summary: "A saved password is no longer available. Re-enter the password for this connection. If both passwords were saved, check both fields."
+                .to_owned(),
+            field: Some(LoginErrorField::Password),
+            offer_update: false,
+            technical_details: tech,
+        };
+    }
+
+    // 9. DNS & Network checked BEFORE generic TLS/certificate so offline/timeout
+    //    errors (`TLS connection failed: dial tcp ...: connection refused`,
+    //    `TLS handshake timed out`) are classified as Network, not Certificate.
+    if is_dns_reason(&reason) {
+        return ClassifiedLoginError {
+            category: "Name resolution",
+            summary: "The server name could not be resolved. Check the spelling of the server address. If it is correct, your DNS or internet connection may be down; try an IP address from the administrator."
+                .to_owned(),
+            field: Some(LoginErrorField::Addr),
+            offer_update: false,
+            technical_details: tech,
+        };
+    }
+    if is_network_reason(&reason) {
+        return ClassifiedLoginError {
+            category: "Network",
+            summary: "The connection could not be established. Check the server address, port and network connection. The server may be offline; try again when it is available."
+                .to_owned(),
+            field: Some(LoginErrorField::Addr),
+            offer_update: false,
+            technical_details: tech,
+        };
+    }
+    if is_certificate_reason(&reason) {
+        return ClassifiedLoginError {
+            category: "Secure connection / certificate",
+            summary: "The secure connection could not be verified. Check your system clock and ask the server administrator to verify the certificate. Do not bypass an unexpected certificate change."
+                .to_owned(),
+            field: None,
+            offer_update: false,
+            technical_details: tech,
+        };
+    }
+
+    // 10. Version / serverOutdated.
+    if matches!(
+        reason.as_str(),
+        "unsupported server authorization model; upgrade noxa"
+            | "the server is under heavy load; update noxa to connect"
+    ) {
+        return ClassifiedLoginError {
+            category: "Version",
+            summary: "This client and server use incompatible authorization versions. Update noXa and ask the administrator to check the server version."
+                .to_owned(),
+            field: None,
+            offer_update: false,
+            technical_details: tech,
+        };
+    }
+    if reason.starts_with("this server needs an update: it does not support secure sign-in") {
+        return ClassifiedLoginError {
+            category: "Version",
+            summary: "This server needs an update: it does not support secure sign-in, so noXa did not sign in. Ask the server administrator to update the noXa server, then connect again."
+                .to_owned(),
+            field: None,
+            offer_update: false,
+            technical_details: tech,
+        };
+    }
+
+    // 11. Authorization / permission.
+    if starts_with_word_prefix(
+        &reason,
+        &[
+            "permission denied",
+            "forbidden",
+            "not authorized",
+            "unauthorized",
+            "access denied",
+            "insufficient permission",
+            "registration required",
+            "guests are not allowed",
+            "guest access is disabled",
+            "invite required",
+            "invitation required",
+        ],
+    ) {
+        return ClassifiedLoginError {
+            category: "Authorization",
+            summary: "The server knows this account but refused access. This is a permission problem, not a password problem. Ask the server administrator to grant access, register the account, or send an invitation."
+                .to_owned(),
+            field: None,
+            offer_update: false,
+            technical_details: tech,
+        };
+    }
+
+    // 12. Server restarting countdown.
+    if let Some(secs_str) = reason
+        .strip_prefix("server is restarting; try again in ")
+        .and_then(|r| r.strip_suffix(" seconds"))
+        && !secs_str.is_empty()
+        && secs_str.len() <= 6
+        && secs_str.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(secs) = secs_str.parse::<u32>()
+    {
+        let retry_after = secs.clamp(1, 3600);
+        return ClassifiedLoginError {
+            category: "Network",
+            summary: format!(
+                "The server is restarting. Connect again in about {retry_after} seconds. Open server tabs reconnect on their own."
+            ),
+            field: None,
+            offer_update: false,
+            technical_details: tech,
+        };
+    }
+
+    // 13. Unknown error: keep redacted text verbatim, no invented category or update CTA.
     ClassifiedLoginError {
-        category: "Connection error",
-        summary: if clean.is_empty() {
+        category: "",
+        summary: if text.is_empty() {
             "Could not connect to the server.".to_owned()
         } else {
-            clean.clone()
+            text.to_owned()
         },
         field: None,
         offer_update: false,
@@ -384,37 +849,53 @@ fn render_connect_form(
     };
 
     // Automatically classify raw unstructured backend login errors once per error string
-    // so users see readable explanations, highlighted fields, and an "Update now" CTA
-    // when minimum client version is required (`CONN-015`, `CONN-016`, `START-010`).
-    let offer_update_key = Id::unique("login-error-offer-update");
+    // (including raw backend event names like `"auth_error"` / `"servererror"` or stale
+    // categories left over from our own previous classification) while preserving
+    // pre-structured caller categories (e.g. `"Authentication"` with explicit details).
+    // Covers `CONN-015`, `CONN-016`, and `START-010`.
     let last_classified_key = Id::unique("login-error-last-raw");
+    let last_category_key = Id::unique("login-error-last-category");
+    let last_offer_update_key = Id::unique("login-error-last-offer-update");
     if let Some(raw_err) = state.login.error.clone() {
-        let already_classified = state.login.error_category.is_some();
         let last_seen = ui.ctx().data(|d| d.get_temp::<String>(last_classified_key));
-        if !already_classified && last_seen.as_deref() != Some(raw_err.as_str()) {
+        let last_cat = ui.ctx().data(|d| d.get_temp::<String>(last_category_key));
+        let is_raw_or_stale_cat = match state.login.error_category.as_deref() {
+            None => true,
+            Some(cat) => {
+                cat.eq_ignore_ascii_case("auth_error")
+                    || cat.eq_ignore_ascii_case("servererror")
+                    || last_cat.as_deref() == Some(cat)
+            }
+        };
+        if is_raw_or_stale_cat && last_seen.as_deref() != Some(raw_err.as_str()) {
             let classified = classify_login_error(&raw_err);
             state.login.error = Some(classified.summary.clone());
-            state.login.error_category = Some(classified.category.to_owned());
-            if state.login.error_field.is_none() {
-                state.login.error_field = classified.field;
-            }
-            if state.login.error_technical_details.is_none() {
-                state.login.error_technical_details = classified.technical_details;
-            }
+            state.login.error_category =
+                (!classified.category.is_empty()).then(|| classified.category.to_owned());
+            state.login.error_field = classified.field;
+            state.login.error_technical_details = classified.technical_details;
             ui.ctx().data_mut(|d| {
                 d.insert_temp(last_classified_key, classified.summary);
-                d.insert_temp(offer_update_key, classified.offer_update);
+                if classified.category.is_empty() {
+                    d.remove::<String>(last_category_key);
+                } else {
+                    d.insert_temp(last_category_key, classified.category.to_owned());
+                }
+                d.insert_temp(last_offer_update_key, classified.offer_update);
             });
         }
     } else {
+        state.login.error_category = None;
+        state.login.error_technical_details = None;
         ui.ctx().data_mut(|d| {
             d.remove::<String>(last_classified_key);
-            d.insert_temp(offer_update_key, false);
+            d.remove::<String>(last_category_key);
+            d.insert_temp(last_offer_update_key, false);
         });
     }
     let offer_update = ui
         .ctx()
-        .data(|d| d.get_temp::<bool>(offer_update_key).unwrap_or(false));
+        .data(|d| d.get_temp::<bool>(last_offer_update_key).unwrap_or(false));
 
     // Centered brand header: 58x58 circular logo + 15px gap + Sora 600 38px "noXa"
     ui.vertical_centered(|ui| {
@@ -472,15 +953,46 @@ fn render_connect_form(
             state.login.focus_addr_requested = false;
         }
         // Track saved-password hint lookup strictly on focus loss (never per keystroke)
-        // and preserve the user's explicit "Remember passwords" checkbox choice.
+        // and scope the user's explicit "Remember passwords" checkbox choice to the
+        // target connection so switching bookmarks/accounts can never overwrite or
+        // delete another account's stored credentials.
         let last_hint_pair_key = Id::unique("login-last-hint-pair");
+        let last_observed_pair_key = Id::unique("login-last-observed-pair");
         let remember_override_key = Id::unique("login-remember-user-override");
-        if let Some(override_val) = ui.ctx().data(|d| d.get_temp::<bool>(remember_override_key)) {
-            state.login.remember_password = override_val;
+        let hint_dirty_key = Id::unique("login-hint-dirty");
+        let pending_submit_pair_key = Id::unique("login-pending-submit-pair");
+
+        let pre_pair = (
+            state.login.addr.trim().to_owned(),
+            state.login.nickname.trim().to_owned(),
+        );
+        let prev_observed = ui
+            .ctx()
+            .data(|d| d.get_temp::<(String, String)>(last_observed_pair_key));
+        if prev_observed.as_ref() != Some(&pre_pair) {
+            // External change (initial load, bookmark/recent selection, or bridge update):
+            // drop any prior connection's override and pending submit.
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(last_observed_pair_key, pre_pair.clone());
+                d.remove::<RememberOverride>(remember_override_key);
+                d.remove::<(String, String)>(last_hint_pair_key);
+                d.remove::<bool>(hint_dirty_key);
+                d.remove::<(String, String)>(pending_submit_pair_key);
+            });
+        }
+        if let Some(ov) = ui
+            .ctx()
+            .data(|d| d.get_temp::<RememberOverride>(remember_override_key))
+            && ov.addr == pre_pair.0
+            && ov.nickname == pre_pair.1
+        {
+            state.login.remember_password = ov.remember;
         }
         let mut request_hint_refresh = false;
+        let mut field_edited = false;
 
         if addr_resp.changed() {
+            field_edited = true;
             state.login.has_saved_password = false;
             state.login.password_hint = None;
             if state.login.error_field == Some(LoginErrorField::Addr) {
@@ -525,6 +1037,7 @@ fn render_connect_form(
             card_w,
         );
         if nick_resp.changed() {
+            field_edited = true;
             state.login.has_saved_password = false;
             state.login.password_hint = None;
             if state.login.error_field == Some(LoginErrorField::Nickname) {
@@ -539,21 +1052,40 @@ fn render_connect_form(
         if nick_resp.lost_focus() {
             request_hint_refresh = true;
         }
+        let current_pair = (
+            state.login.addr.trim().to_owned(),
+            state.login.nickname.trim().to_owned(),
+        );
+        if field_edited {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(last_observed_pair_key, current_pair.clone());
+                // Invalidate lookup cache so editing and reverting still refreshes on blur.
+                d.remove::<(String, String)>(last_hint_pair_key);
+                d.insert_temp(hint_dirty_key, true);
+                d.remove::<(String, String)>(pending_submit_pair_key);
+                if let Some(ov) = d.get_temp::<RememberOverride>(remember_override_key)
+                    && (ov.addr != current_pair.0 || ov.nickname != current_pair.1)
+                {
+                    // Never carry a Remember-password choice across servers or accounts.
+                    d.remove::<RememberOverride>(remember_override_key);
+                }
+            });
+        }
+        let mut hint_refreshed_this_frame = false;
         if request_hint_refresh {
-            let pair = (
-                state.login.addr.trim().to_owned(),
-                state.login.nickname.trim().to_owned(),
-            );
             let last_pair = ui
                 .ctx()
                 .data(|d| d.get_temp::<(String, String)>(last_hint_pair_key));
-            if last_pair.as_ref() != Some(&pair) {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(last_hint_pair_key, pair.clone()));
-                actions.push(UiAction::RefreshSavedPasswordHint {
-                    addr: pair.0,
-                    nickname: pair.1,
+            if last_pair.as_ref() != Some(&current_pair) {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(last_hint_pair_key, current_pair.clone());
+                    d.insert_temp(hint_dirty_key, false);
                 });
+                actions.push(UiAction::RefreshSavedPasswordHint {
+                    addr: current_pair.0.clone(),
+                    nickname: current_pair.1.clone(),
+                });
+                hint_refreshed_this_frame = true;
             }
         }
         if nick_invalid && let Some(err) = &state.login.error {
@@ -710,8 +1242,16 @@ fn render_connect_form(
             );
             if state.login.remember_password != remember_before {
                 let chosen = state.login.remember_password;
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(remember_override_key, chosen));
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        remember_override_key,
+                        RememberOverride {
+                            addr: current_pair.0.clone(),
+                            nickname: current_pair.1.clone(),
+                            remember: chosen,
+                        },
+                    );
+                });
             }
             let hint_text = state.login.password_hint.as_deref().or(state
                 .login
@@ -764,19 +1304,65 @@ fn render_connect_form(
         let submitted_by_key = can_connect
             && (extra_submitted
                 || (enter_pressed && (addr_resp.lost_focus() || nick_resp.lost_focus())));
-
-        if login_primary_connect_button(ui, theme, connect_label, can_connect, card_w).clicked()
-            || submitted_by_key
-        {
-            actions.push(UiAction::ConnectSubmit {
-                addr: state.login.addr.trim().to_owned(),
-                nickname: state.login.nickname.trim().to_owned(),
-                display_name: state.login.display_name.trim().to_owned(),
-                password: state.login.password.clone(),
-                server_password: state.login.server_password.clone(),
-                remember_password: state.login.remember_password,
-                guest_mode: state.login.guest_mode,
+        let submitted_now =
+            login_primary_connect_button(ui, theme, connect_label, can_connect, card_w).clicked()
+                || submitted_by_key;
+        let deferred_ready = can_connect
+            && !field_edited
+            && ui.ctx().data(|d| {
+                d.get_temp::<(String, String)>(pending_submit_pair_key)
+                    .as_ref()
+                    == Some(&current_pair)
             });
+
+        if submitted_now || deferred_ready {
+            let hint_dirty = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(hint_dirty_key).unwrap_or(false));
+            let has_explicit_override = ui.ctx().data(|d| {
+                d.get_temp::<RememberOverride>(remember_override_key)
+                    .is_some_and(|ov| ov.addr == current_pair.0 && ov.nickname == current_pair.1)
+            });
+            let needs_saved_hint_before_submit = submitted_now
+                && !deferred_ready
+                && (hint_refreshed_this_frame || hint_dirty)
+                && !has_explicit_override
+                && !state.login.remember_password
+                && !state.login.guest_mode
+                && state.login.password.is_empty()
+                && state.login.server_password.is_empty();
+
+            if needs_saved_hint_before_submit {
+                if !hint_refreshed_this_frame {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(last_hint_pair_key, current_pair.clone());
+                        d.insert_temp(hint_dirty_key, false);
+                    });
+                    actions.push(UiAction::RefreshSavedPasswordHint {
+                        addr: current_pair.0.clone(),
+                        nickname: current_pair.1.clone(),
+                    });
+                }
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(pending_submit_pair_key, current_pair.clone());
+                });
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx().data_mut(|d| {
+                    d.remove::<RememberOverride>(remember_override_key);
+                    d.remove::<(String, String)>(pending_submit_pair_key);
+                    d.insert_temp(hint_dirty_key, false);
+                });
+                actions.push(UiAction::ConnectSubmit {
+                    addr: current_pair.0.clone(),
+                    nickname: current_pair.1.clone(),
+                    display_name: state.login.display_name.trim().to_owned(),
+                    password: state.login.password.clone(),
+                    server_password: state.login.server_password.clone(),
+                    remember_password: state.login.remember_password,
+                    guest_mode: state.login.guest_mode,
+                });
+            }
         }
 
         if !state.servers.is_empty() {
@@ -1278,6 +1864,12 @@ fn render_recent_servers_section(
     }
 
     if let Some((kind, addr, nickname, edit_mode)) = selected {
+        ui.ctx().data_mut(|d| {
+            d.remove::<RememberOverride>(Id::unique("login-remember-user-override"));
+            d.remove::<(String, String)>(Id::unique("login-last-hint-pair"));
+            d.remove::<bool>(Id::unique("login-hint-dirty"));
+            d.remove::<(String, String)>(Id::unique("login-pending-submit-pair"));
+        });
         state.login.password.zeroize();
         state.login.server_password.zeroize();
         state.login.addr = addr;

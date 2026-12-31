@@ -1454,10 +1454,13 @@ pub fn set_context_reduce_motion(ctx: &egui::Context, reduce_motion: bool) {
     let prev = ctx.data(|d| d.get_temp::<bool>(Id::unique(REDUCE_MOTION_CTX_KEY)));
     if prev != Some(reduce_motion) {
         ctx.data_mut(|d| d.insert_temp(Id::unique(REDUCE_MOTION_CTX_KEY), reduce_motion));
-        // Disable egui popup fade-in under reduced motion; keep popups crisp (0.0s)
-        // matching the Go desktop menus that open without fade animation.
+        let anim_time = if reduce_motion {
+            0.0
+        } else {
+            egui::Style::default().animation_time
+        };
         ctx.all_styles_mut(|style| {
-            style.animation_time = 0.0;
+            style.animation_time = anim_time;
         });
     }
 }
@@ -1840,20 +1843,22 @@ pub fn modal_frame_custom(
             offset: [0, 24],
             blur: 70,
             spread: 0,
-            color: Color32::from_black_alpha(if theme.id.is_dark() { 110 } else { 44 }),
+            color: Color32::from_black_alpha(if theme.id.is_dark() { 110 } else { 44 })
+                .gamma_multiply(opacity),
         })
         .inner_margin(egui::Margin::same(0));
 
-    let modal_resp = egui::Modal::new(Id::unique(id))
+    let modal_id = Id::unique(id);
+    let modal_area =
+        egui::Modal::default_area(modal_id).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, rise_y));
+    let modal_resp = egui::Modal::new(modal_id)
+        .area(modal_area)
         .backdrop_color(theme.colors.overlay_scrim.gamma_multiply(opacity))
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_min_width(dialog_w);
             ui.set_max_width(dialog_w);
             ui.set_max_height(dialog_h);
-            if rise_y > 0.01 {
-                ui.add_space(rise_y);
-            }
             if opacity < 0.999 {
                 ui.multiply_opacity(opacity.max(0.01));
             }

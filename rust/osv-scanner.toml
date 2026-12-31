@@ -1,0 +1,18 @@
+# Standalone zbus 5 crates merged into zbus 6.0.0; informational unmaintained
+# notices only (no security vulnerability), pulled transitively on Linux via
+# eframe accesskit -> accesskit_unix -> atspi -> zbus 5.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+ignoreUntil = 2027-03-31
+reason = "zvariant 5 merged into zbus 6; transitive via eframe accesskit_unix -> atspi"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+ignoreUntil = 2027-03-31
+reason = "zbus_names 4 merged into zbus 6; transitive via eframe accesskit_unix -> atspi"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+ignoreUntil = 2027-03-31
+reason = "zvariant_derive 5 merged into zbus 6; transitive via eframe accesskit_unix -> atspi"

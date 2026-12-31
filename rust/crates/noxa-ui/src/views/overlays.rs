@@ -330,36 +330,28 @@ pub fn render_connect_splash(
                     ui.painter()
                         .galley(pos2(center.x, quip_y), quip_galley.clone(), quip_col);
 
-                    // Connection stage indicator (`CONN-019` / `START-009`)
-                    let stage_text = if splash.settled {
-                        if splash.german {
+                    // Show real settled connection stage (never timer-faked progress).
+                    if splash.settled {
+                        let stage_text = if splash.german {
                             "Anmeldung abgeschlossen · Arbeitsbereich wird geladen…"
                         } else {
                             "Signed in · Loading workspace…"
-                        }
-                    } else if splash.elapsed_secs >= 0.8 {
-                        if splash.german {
-                            "Authentifizierung & verschlüsselte Sitzung werden vorbereitet…"
-                        } else {
-                            "Authenticating & preparing encrypted session…"
-                        }
-                    } else if splash.german {
-                        "Server wird aufgelöst & TLS/QUIC-Verbindung wird aufgebaut…"
-                    } else {
-                        "Resolving server & establishing secure transport…"
-                    };
-                    let stage_col = palette.hi.gamma_multiply(0.75 * alpha);
-                    let stage_galley = ui.painter().layout_no_wrap(
-                        stage_text.to_owned(),
-                        theme.typography.body_font(12.0),
-                        stage_col,
-                    );
-                    let stage_y = quip_y + quip_galley.size().y + 16.0;
-                    ui.painter().galley(
-                        pos2(center.x - stage_galley.size().x * 0.5, stage_y),
-                        stage_galley,
-                        stage_col,
-                    );
+                        };
+                        let stage_col = palette.hi.gamma_multiply(0.75 * alpha);
+                        let mut stage_job = egui::text::LayoutJob::single_section(
+                            stage_text.to_owned(),
+                            egui::TextFormat::simple(theme.typography.body_font(12.0), stage_col),
+                        );
+                        stage_job.halign = egui::Align::Center;
+                        stage_job.wrap.max_width = (screen.width() * 0.9).clamp(160.0, 520.0);
+                        let stage_galley = ui.painter().layout_job(stage_job);
+                        let stage_y = quip_y + quip_galley.size().y + 16.0;
+                        ui.painter().galley(
+                            pos2(center.x - stage_galley.size().x * 0.5, stage_y),
+                            stage_galley,
+                            stage_col,
+                        );
+                    }
                 },
             );
         });
@@ -695,39 +687,13 @@ pub fn render_connection_overlay(
                             }
                             if let Some(reason_text) = reason.filter(|r| !r.trim().is_empty()) {
                                 ui.add_space(6.0);
-                                let classified =
-                                    crate::views::login::classify_login_error(reason_text);
+                                let safe_reason =
+                                    crate::views::login::redact_error_secrets(reason_text);
                                 ui.label(
-                                    egui::RichText::new(&classified.summary)
+                                    egui::RichText::new(safe_reason)
                                         .size(theme.typography.sm)
                                         .color(c.text),
                                 );
-                                if let Some(tech) = classified
-                                    .technical_details
-                                    .filter(|t| t != &classified.summary)
-                                {
-                                    ui.add_space(4.0);
-                                    let exp_id = Id::unique("conn-overlay-tech-expanded");
-                                    let expanded = ui
-                                        .ctx()
-                                        .data(|d| d.get_temp::<bool>(exp_id).unwrap_or(false));
-                                    let toggle_lbl = if expanded {
-                                        "Hide technical details"
-                                    } else {
-                                        "Technical details"
-                                    };
-                                    if button(ui, theme, toggle_lbl, ButtonVariant::Ghost).clicked()
-                                    {
-                                        ui.ctx().data_mut(|d| d.insert_temp(exp_id, !expanded));
-                                    }
-                                    if expanded {
-                                        ui.label(
-                                            egui::RichText::new(tech)
-                                                .font(theme.typography.mono_font(theme.typography.xs))
-                                                .color(c.text_faint),
-                                        );
-                                    }
-                                }
                             }
 
                             ui.add_space(12.0);

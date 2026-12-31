@@ -137,6 +137,14 @@ pub fn render(
             let add_btn_reserve = 40.0;
             let min_tabs_w = if state.servers.is_empty() { 0.0 } else { 120.0 };
             let tools_gap = if narrow_bar { 5.0 } else { 9.0 };
+            // Clear cached latency sample timestamps for any disconnected/reconnecting
+            // tabs so reconnecting later never inherits an old stale timestamp.
+            for srv in &state.servers {
+                if !srv.connected || srv.reconnecting || srv.latency_ms.is_none() {
+                    clear_latency_stale(ui.ctx(), &srv.tab_id);
+                }
+            }
+
             let controls_w = 126.0;
             let core_right = controls_w + 13.0 + 28.0 + tools_gap; // controls + 13px + 28px bell
             let mut right_budget = core_right;
@@ -248,7 +256,14 @@ pub fn render(
 
                 // Notifications bell (`style.css:2405`: 28x28, constant `#13222c` fill,
                 // `#20313e` border, radius 4, numbered `9+` cyan badge + unread pulse)
-                if render_bell_button(ui, theme, state.unread_notifications, anim).clicked() {
+                let bell_resp = render_bell_button(ui, theme, state.unread_notifications, anim);
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::unique("noxa-workspace-focus-fallback"),
+                        bell_resp.id,
+                    );
+                });
+                if bell_resp.clicked() {
                     actions.push(UiAction::OpenNotifications);
                 }
 
@@ -262,12 +277,8 @@ pub fn render(
                     } else {
                         None
                     };
-                    let stale = track_latency_stale(
-                        ui.ctx(),
-                        &srv.tab_id,
-                        live_latency,
-                        anim.elapsed_secs(),
-                    );
+                    let now_secs = ui.ctx().input(|i| i.time);
+                    let stale = track_latency_stale(ui.ctx(), &srv.tab_id, live_latency, now_secs);
                     let quality = if live_latency.is_some() && !stale {
                         srv.quality()
                     } else {
@@ -737,7 +748,14 @@ fn render_bell_button(
         .on_hover_text(tip)
 }
 
-/// Track per-tab latency sample age against [`LATENCY_STALE_SECS`] (15 s).
+fn clear_latency_stale(ctx: &egui::Context, tab_id: &str) {
+    let key = egui::Id::unique(("latency-sample-ts", tab_id));
+    ctx.data_mut(|d| d.remove::<(u32, f64)>(key));
+}
+
+/// Track per-tab latency sample age against [`LATENCY_STALE_SECS`] (15 s) using
+/// monotonic real elapsed seconds from `egui::InputState::time`.
+// shortcut: refreshes timestamp on RTT value change until `ServerTabState::latency_sample_seq` lands from the parallel bridge split; upgrade once that field is added.
 fn track_latency_stale(
     ctx: &egui::Context,
     tab_id: &str,
@@ -757,7 +775,14 @@ fn track_latency_stale(
         }
         entry.1
     });
-    (now_secs - last_ts) >= LATENCY_STALE_SECS
+    let age = (now_secs - last_ts).max(0.0);
+    if age >= LATENCY_STALE_SECS {
+        true
+    } else {
+        let remaining = (LATENCY_STALE_SECS - age).max(0.05);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        false
+    }
 }
 
 /// `#voice-latency` top-bar pill (`midnight.css:282-286`):
