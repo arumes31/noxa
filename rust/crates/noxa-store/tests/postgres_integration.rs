@@ -3559,6 +3559,94 @@ async fn olm_full_lifecycle_directory_admission_delivery_reset_retirement_retent
     let retired_status = store.olm_attempt_status(&alice_src, "1").await.unwrap();
     assert_eq!(retired_status.state, "retired");
 
+    // Messages that wait come in the order in which they were accepted.
+    let sent: Vec<String> = (0..60).map(|i| format!("waiting-{i}")).collect();
+    for (i, logical_id) in sent.iter().enumerate() {
+        let attempt = (i + 10).to_string();
+        let mut m = manifest.clone();
+        m.attempt_id = attempt.clone();
+        m.logical_id = logical_id.clone();
+        m.parts = Vec::new();
+        let binding = expected_binding(&m, bob_target);
+        let envelope = serde_json::json!({
+            "version": RATCHET_VERSION,
+            "session_id": "sess-1",
+            "binding": {
+                "server": binding.server,
+                "conversation": binding.conversation,
+                "sender": binding.sender,
+                "sender_device": binding.sender_device,
+                "recipient": binding.recipient,
+                "recipient_device": binding.recipient_device,
+                "message_id": binding.message_id,
+                "purpose": binding.purpose,
+            },
+            "message": {"type": "normal", "body": "ciphertext"}
+        });
+        let copy = AdmissionCopy {
+            principal: bob_uid.to_owned(),
+            device: bob_dev.device_id.clone(),
+            account_epoch: 1,
+            session_id: "sess-1".to_owned(),
+            claim_id: String::new(),
+            envelope: Some(serde_json::to_vec(&envelope).unwrap()),
+        };
+        let parts = freeze(&mut m, &[copy]).unwrap();
+        store.begin_olm_attempt(&alice_src, &m).await.unwrap();
+        store
+            .put_olm_part(&alice_src, &attempt, 0, &parts[0])
+            .await
+            .unwrap();
+        let receipt = store
+            .finalize_olm_attempt(&alice_src, &attempt)
+            .await
+            .unwrap();
+        assert_eq!(receipt.state, "accepted");
+        if i == 0 {
+            // This one already waited before the update: any random ID.
+            let sql = store.pool().get().await.unwrap();
+            let renamed = sql
+                .execute(
+                    "UPDATE olm_deliveries SET id = 'ffffffff-ffff-4fff-bfff-ffffffffffff' \
+                     WHERE message_id = $1",
+                    &[&receipt.message_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(renamed, 1);
+        }
+    }
+    let mut waiting = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = Arc::new(std::sync::Mutex::new(None));
+        let read = Arc::clone(&page);
+        store
+            .with_olm_deliveries(&bob_src, &after, move |p| async move {
+                *read.lock().unwrap() = Some(p);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let page = page.lock().unwrap().take().unwrap();
+        waiting.extend(page.deliveries);
+        if !page.has_more {
+            break;
+        }
+        after = page.after;
+    }
+    let order: Vec<&str> = waiting
+        .iter()
+        .map(|d| d.manifest.logical_id.as_str())
+        .collect();
+    assert_eq!(order, sent);
+    for d in &waiting {
+        store
+            .ack_olm_delivery(&bob_src, &d.id, &d.digest)
+            .await
+            .unwrap();
+    }
+
     let mut m2 = manifest.clone();
     m2.attempt_id = "2".to_owned();
     m2.logical_id = "logical-msg-2".to_owned();

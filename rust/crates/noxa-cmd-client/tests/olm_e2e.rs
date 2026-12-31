@@ -12,7 +12,7 @@ use noxa_client::e2ee::{
     MediaKeyRequest, media_key_event_from_control, send_media_key_with,
 };
 use noxa_client::ratchet::{RatchetSessionManager, new_client_msg_id};
-use real_server::{Client, LONG, Server, World, login, secure, until};
+use real_server::{Client, LONG, Server, World, login, secure, started, until};
 
 /// Sends and waits until everyone listed shows the text exactly once.
 async fn exchange(server: &Server, clients: &mut [Client], from: usize, peer: &str, text: &str) {
@@ -283,4 +283,65 @@ async fn private_messages_get_through_while_eight_people_join_voice() {
         let refused = toasts.iter().find(|t| t.body.contains("unavailable"));
         assert!(refused.is_none(), "{refused:?}");
     }
+}
+
+/// A device keeps only 40 keys of messages it skipped, so more than that must
+/// come nearly in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn everything_sent_while_the_other_side_was_away_can_be_read() {
+    const COUNT: usize = 60;
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let mut clients = vec![world.client("ada", "Ada"), world.client("ben", "Ben")];
+    for i in 0..2 {
+        login(&world.server, &mut clients, i).await;
+        secure(&world.server, &mut clients, i).await;
+    }
+    clients[0].open(&world.ben.0);
+    clients[1].open(&world.ada.0);
+    exchange(&world.server, &mut clients, 0, &world.ben.0, "hello").await;
+
+    let ben_client = clients.pop().unwrap();
+    ben_client.hooks.close_all();
+    drop(ben_client);
+
+    let sql = world.store.pool().get().await.unwrap();
+    let waiting = "SELECT count(*) FROM olm_deliveries WHERE state = 'pending'";
+    for i in 0..COUNT {
+        clients[0].send(&world.ben.0, &format!("while away {i}"));
+        let end = Instant::now() + LONG;
+        loop {
+            let count: i64 = sql.query_one(waiting, &[]).await.unwrap().get(0);
+            if count > i as i64 {
+                break;
+            }
+            assert!(Instant::now() < end, "message {i} was not accepted");
+            clients[0].bridge.drain_events();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    drop(sql);
+
+    clients.push(world.client("ben", "Ben"));
+    login(&world.server, &mut clients, 1).await;
+    let consumer = started(&world.server, &mut clients, 1).await;
+    let (locked, records) = tokio::task::spawn_blocking(move || {
+        let locked = consumer.drain().unwrap();
+        (locked, consumer.history().unwrap())
+    })
+    .await
+    .unwrap();
+    assert!(locked.is_empty(), "{} cannot be read", locked.len());
+    let bodies: Vec<_> = records
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body))
+        .collect();
+    let missing: Vec<usize> = (0..COUNT)
+        .filter(|i| {
+            let text = format!("while away {i}\"");
+            !bodies.iter().any(|body| body.contains(&text))
+        })
+        .collect();
+    assert!(missing.is_empty(), "missing: {missing:?}");
 }
