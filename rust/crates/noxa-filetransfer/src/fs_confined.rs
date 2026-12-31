@@ -4,6 +4,7 @@
 //! detection, atomic exclusive temp files, and empty-directory pruning.
 
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::Path;
 use std::time::SystemTime;
@@ -329,6 +330,30 @@ impl FileIdentity {
     #[must_use]
     pub fn same_file(&self, other: &Self) -> bool {
         self.handle == other.handle
+    }
+}
+
+/// What a download link remembers of its file. Unlike [`FileIdentity`] it holds
+/// no open handle, so links neither use up descriptors nor keep the space of
+/// deleted files (`links.go:link.identity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileFacts {
+    /// Hash of device and file number, which is all a handle is hashed from.
+    object: u64,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl FileFacts {
+    pub(crate) fn from_file(file: &File) -> io::Result<Self> {
+        let identity = FileIdentity::from_file(file)?;
+        let mut hasher = DefaultHasher::new();
+        identity.handle.hash(&mut hasher);
+        Ok(Self {
+            object: hasher.finish(),
+            size: identity.size,
+            modified: identity.modified,
+        })
     }
 }
 

@@ -2713,7 +2713,40 @@ async fn cr_finalize_upload_is_cancel_safe_and_bounds_stalled_add_file() {
 }
 
 #[tokio::test]
-async fn cr_links_if_range_and_fd_budget_and_prune_before_open() {
+async fn links_to_many_files_hold_no_file_open() {
+    let dir = TempDir::new("links-many");
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    let reg = Arc::new(LinkRegistry::new(dir.path()));
+    let mut last = String::new();
+    for i in 0..300 {
+        let path = format!("7/{i}.txt");
+        fs::write(dir.path().join(&path), b"first").unwrap();
+        last = reg.create(&path, "x.txt").unwrap().0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let open = fs::read_dir("/proc/self/fd").unwrap().flatten();
+        let in_dir = open
+            .filter(|fd| fs::read_link(fd.path()).is_ok_and(|to| to.starts_with(dir.path())))
+            .count();
+        assert_eq!(in_dir, 0, "links keep files open");
+    }
+    // A link still belongs to the file it was made for, not to its name.
+    let get = Request::builder()
+        .uri(format!("/dl/{last}"))
+        .body(())
+        .unwrap();
+    assert_eq!(reg.serve_http_request(&get).await.status(), StatusCode::OK);
+    fs::write(dir.path().join("7/new.txt"), b"other").unwrap();
+    fs::rename(dir.path().join("7/new.txt"), dir.path().join("7/299.txt")).unwrap();
+    assert_eq!(
+        reg.serve_http_request(&get).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn cr_links_if_range_and_prune_before_open() {
     let dir = TempDir::new("links-cr");
     fs::create_dir_all(dir.path().join("7")).unwrap();
     fs::write(dir.path().join("7/a.txt"), b"abcdef").unwrap();
@@ -2724,13 +2757,12 @@ async fn cr_links_if_range_and_fd_budget_and_prune_before_open() {
     let clock = Arc::new(Mutex::new(SystemTime::now()));
     let clock_fn = Arc::clone(&clock);
     reg.set_clock(Arc::new(move || *clock_fn.lock().unwrap()));
-    reg.set_max_retained_fds(2);
+    reg.set_max_links(3);
 
-    // Multiple links to the same file share one retained FileIdentity FD.
     let (tok_a1, _) = reg.create("7/a.txt", "a.txt").unwrap();
     let (_tok_a2, _) = reg.create("7/a.txt", "a.txt").unwrap();
     let (_tok_b, _) = reg.create("7/b.txt", "b.txt").unwrap();
-    // Third distinct file exceeds the retained FD budget of 2.
+    // A fourth link exceeds the limit of 3.
     assert!(matches!(
         reg.create("7/c.txt", "c.txt"),
         Err(Error::TooManyLinks)
