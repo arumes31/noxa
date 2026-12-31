@@ -660,9 +660,9 @@ pub(super) fn render_channel_message_row(
                 StrokeKind::Inside,
             );
         }
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(bar_rect.shrink(2.0)),
-            |ui| {
+        // A child, not a scope: the bar must never add to the height of the row.
+        ui.new_child(egui::UiBuilder::new().max_rect(bar_rect.shrink(2.0)))
+            .scope(|ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let copy_r = icon_button_sized_visible(
@@ -805,8 +805,7 @@ pub(super) fn render_channel_message_row(
                         }
                     }
                 });
-            },
-        );
+            });
 
         frame_resp.container_context_menu(|ui| {
             render_message_context_menu(ui, msg, allow_thread_drawer, actions, open_thread_local);
