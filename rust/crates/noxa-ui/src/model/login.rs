@@ -6,10 +6,15 @@ use noxa_client::{Bookmark, RecentServer, TrustStatus};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
 
+use super::text::without_invite_token;
 use crate::animations::{
     CONNECT_QUIP_SWAP_SECS, CONNECT_SPLASH_MIN_VISIBLE_SECS, CONNECT_SPLASH_OUT_SECS,
     CONNECT_SPLASH_QUIP_SECS, connect_quip, shuffled_quip_indices,
 };
+
+fn serialize_addr<S: serde::Serializer>(addr: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(without_invite_token(addr))
+}
 
 mod trust_status_serde {
     use noxa_client::TrustStatus;
@@ -75,6 +80,8 @@ pub enum LoginErrorField {
 /// in `Debug` output so credentials cannot leak into logs, snapshots, or crash reports.
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginFormState {
+    /// May be a pasted invite with its token.
+    #[serde(serialize_with = "serialize_addr")]
     pub addr: String,
     pub nickname: String,
     pub display_name: String,
@@ -109,7 +116,7 @@ pub struct LoginFormState {
 impl fmt::Debug for LoginFormState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoginFormState")
-            .field("addr", &self.addr)
+            .field("addr", &without_invite_token(&self.addr))
             .field("nickname", &self.nickname)
             .field("display_name", &self.display_name)
             .field("password", &"[REDACTED]")

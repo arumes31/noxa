@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use noxa_client::settings::valid_overlay_color;
 use noxa_netproto::MemberVoiceSet;
 use noxa_ui::{
     ActiveCallState, CallConnectionPhase, CenterViewMode, ChannelKind, ChannelTreeItem,
@@ -60,6 +61,36 @@ pub(super) fn member_index(members: &[MemberEntry], uid: &str, cid: Option<&str>
     members
         .iter()
         .position(|m| m.unique_id == uid && (cid.is_none() || m.client_id.is_empty()))
+}
+
+/// The part of a role that the member list shows.
+#[derive(Deserialize, Default)]
+struct SnapRole {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    position: i64,
+    #[serde(default)]
+    color: String,
+}
+
+/// Name of the highest role a member has.
+fn highest_role_name(roles: &[SnapRole]) -> String {
+    roles
+        .iter()
+        .max_by_key(|r| r.position)
+        .map(|r| sanitize_display_text(&r.name))
+        .unwrap_or_default()
+}
+
+/// Colour of the highest role that has a valid one; the highest role may have none.
+fn role_color(roles: &[SnapRole]) -> String {
+    roles
+        .iter()
+        .filter(|r| valid_overlay_color(&r.color))
+        .max_by_key(|r| r.position)
+        .map(|r| r.color.clone())
+        .unwrap_or_default()
 }
 
 impl ClientUiBridge {
@@ -378,6 +409,8 @@ impl ClientUiBridge {
         }
         #[derive(Deserialize, Default)]
         struct SnapClient {
+            #[serde(default, deserialize_with = "null_default")]
+            roles: Vec<SnapRole>,
             #[serde(default)]
             client_id: String,
             #[serde(default)]
@@ -583,6 +616,8 @@ impl ClientUiBridge {
                         reconnecting: m.reconnecting,
                         on_mobile: m.on_mobile,
                         priority_speaker: m.priority_speaker,
+                        role_name: highest_role_name(&m.roles),
+                        role_color_hex: role_color(&m.roles),
                         ..Default::default()
                     });
                 }
@@ -669,6 +704,8 @@ impl ClientUiBridge {
                 reconnecting: m.reconnecting,
                 on_mobile: m.on_mobile,
                 priority_speaker: m.priority_speaker,
+                role_name: highest_role_name(&m.roles),
+                role_color_hex: role_color(&m.roles),
                 ..Default::default()
             });
         }
@@ -764,6 +801,7 @@ impl ClientUiBridge {
             }
             self.ensure_dm_and_conversations_loaded(&tab_id);
         }
+        self.invite_channels_known(&tab_id);
     }
 
     pub(super) fn project_channel_joined(&mut self, origin_tab_id: Option<&str>, payload: &Value) {
@@ -1094,8 +1132,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_create_channel_prompt(&mut self) {
-        self.ui_state.admin_panel.active_tab = noxa_ui::AdminTab::Roles;
-        self.ui_state.dialog = DialogState::Admin;
+        self.action_open_channel_editor(noxa_ui::ChannelFormKind::Create, 0);
     }
 
     pub(super) fn action_toggle_details_panel(&mut self, already_toggled: bool) {

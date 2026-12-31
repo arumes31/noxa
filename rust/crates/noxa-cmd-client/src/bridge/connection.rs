@@ -11,16 +11,28 @@ use noxa_client::settings::RecentServer;
 use noxa_client::tofu::{KnownServers, TrustStatus, normalize_fingerprint};
 use noxa_netproto::{KeyPublish, MSG_KEY_PUBLISH};
 use noxa_ui::{
-    ConnectSplashState, ConnectionOverlayState, RulesPrompt, ServerTabState, ToastTone, TofuPrompt,
-    sanitize_display_text,
+    ConnectSplashState, ConnectionOverlayState, LoginErrorField, RulesPrompt, ServerTabState,
+    ToastTone, TofuPrompt, sanitize_display_text,
 };
 use serde_json::Value;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::chat::extract_message_text;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
-use super::helpers::{current_unix_ms, parse_json_payload};
+use super::helpers::{current_unix_ms, parse_json_payload, redact_deep_link_target};
+use super::invite_links::Invite;
 use super::{ClientUiBridge, PendingConnectContext, PendingReconnectTofu};
+use crate::cli::parse_protocol_url;
+
+/// The server of a pasted invite; any other address stays as it is.
+fn server_of_invite(addr: &str) -> String {
+    let link = addr.trim();
+    if link.to_ascii_lowercase().starts_with("noxa://") {
+        redact_deep_link_target(link)
+    } else {
+        addr.to_owned()
+    }
+}
 
 /// Checks whether `addr` already has a pinned certificate in `known_servers`.
 pub fn known_server_status(
@@ -614,6 +626,9 @@ impl ClientUiBridge {
                 }
                 self.ensure_dm_and_conversations_loaded(&result.tab_id);
             }
+            if owns_login_form {
+                self.invite_connected(&addr, &result.tab_id);
+            }
             let now_sec = current_unix_ms().div_euclid(1000);
             if let Ok(updated) = self.app.update_settings(|s| {
                 let recent_display_name = completed_display_name.clone().unwrap_or_else(|| {
@@ -746,6 +761,7 @@ impl ClientUiBridge {
                     self.ui_state.show_login = false;
                 }
                 self.push_toast("Server rules", "Accepted server rules.", ToastTone::Success);
+                self.resolve_invite(&tab_id);
             }
             Err(err) => {
                 self.push_toast("Server rules", &err, ToastTone::Error);
@@ -795,7 +811,7 @@ impl ClientUiBridge {
         display_name: String,
         password: String,
         server_password: String,
-        remember_password: bool,
+        mut remember_password: bool,
         guest_mode: bool,
     ) {
         // Zeroize raw passwords from LoginFormState immediately after submission.
@@ -803,6 +819,28 @@ impl ClientUiBridge {
         self.ui_state.login.server_password.zeroize();
         let mut effective_password = Zeroizing::new(password);
         let mut effective_server_password = Zeroizing::new(server_password);
+        let addr = if addr.trim().to_ascii_lowercase().starts_with("noxa://") {
+            let invite = parse_protocol_url(addr.trim())
+                .ok()
+                .and_then(|link| Invite::from_link(&link));
+            let Some(invite) = invite else {
+                self.ui_state.login.error = Some("This invite link is not valid.".to_owned());
+                self.ui_state.login.error_field = Some(LoginErrorField::Addr);
+                return;
+            };
+            // From here on only the address: the token must not reach recents or messages.
+            let addr = invite.addr.clone();
+            self.ui_state.login.addr = addr.clone();
+            self.expect_invite(invite);
+            // An unticked box deletes saved passwords, but only if it was shown for this server.
+            if self.remember_hint.0 != addr.to_ascii_lowercase() {
+                self.sync_saved_password_hint(&addr, &nickname, false);
+                remember_password |= self.ui_state.login.has_saved_password;
+            }
+            addr
+        } else {
+            addr
+        };
         if !guest_mode {
             let remove_err = if let Some(ref store) = self.login_password_store {
                 if !remember_password {
@@ -880,6 +918,8 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_toggle_bookmark(&mut self, addr: String, nickname: String) {
+        // A pasted invite is saved as its server, without the secret token.
+        let addr = server_of_invite(&addr);
         let addr_norm = addr.trim().to_ascii_lowercase();
         let nick_trim = nickname.trim().to_owned();
         if let Ok(updated) = self.app.update_settings(|s| {
@@ -1110,6 +1150,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn sync_saved_password_hint(&mut self, addr: &str, nickname: &str, typing: bool) {
+        let addr = &server_of_invite(addr);
         let has_saved = self.login_password_store.as_ref().is_some_and(|store| {
             store.is_available()
                 && store

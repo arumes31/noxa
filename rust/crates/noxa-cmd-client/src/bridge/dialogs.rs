@@ -36,17 +36,28 @@ impl ClientUiBridge {
         self.auto_install_download_active = false;
         self.cancel_update_countdown();
         self.ui_state.dialog = DialogState::None;
+        self.forget_new_webhook();
     }
 
     pub(super) fn action_confirm_dialog_result(&mut self, id: String, confirmed: bool) {
         self.ui_state.dialog = DialogState::None;
-        let pending = self.pending_confirm.take();
+        let mut pending = self.pending_confirm.take();
+        if let Some((_, PendingConfirmAction::OpenInvite(invite))) = pending
+            .take_if(|(pid, p)| *pid == id && matches!(p, PendingConfirmAction::OpenInvite(_)))
+        {
+            if confirmed {
+                self.open_confirmed_invite(invite);
+            }
+            return;
+        }
         if confirmed
             && let Some((pid, action)) = pending
             && pid == id
             && self.app.connected()
         {
             match action {
+                // Handled above: it needs no connection.
+                PendingConfirmAction::OpenInvite(_) => {}
                 PendingConfirmAction::DeleteChannel {
                     tab_id,
                     channel_id,

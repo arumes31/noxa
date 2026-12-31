@@ -14,7 +14,8 @@ use noxa_client::runtime::EventSink;
 use noxa_client_updater::UpdateInfo;
 use noxa_netproto::{
     AuditLogResponse, BanListResponse, ChannelInviteResult, ChatHistoryResponse,
-    ConversationResult, DeviceInfo, PollState, RoleState, SpokenNameData, WebhookResult,
+    ConversationResult, DeviceInfo, PollState, RoleChannelResult, RoleChannelState, RoleState,
+    SpokenNameData, WebhookResult,
 };
 use noxa_ui::{
     ActiveCallState, ConversationKey, ReplyPreview, ScreenShareSourceItem, UpdaterPhase,
@@ -254,6 +255,11 @@ pub enum BridgeAsyncOutcome {
         tab_id: String,
         result: Result<AuditLogResponse, String>,
     },
+    WebhookCreated {
+        tab_id: String,
+        name: String,
+        result: Result<WebhookResult, String>,
+    },
     WebhooksLoaded {
         tab_id: String,
         channel_id: i64,
@@ -265,10 +271,30 @@ pub enum BridgeAsyncOutcome {
         notify_on_success: bool,
         result: Result<ChannelInviteResult, String>,
     },
+    BanRevoked {
+        tab_id: String,
+        ban_id: String,
+        result: Result<String, String>,
+    },
     WebhookRevoked {
         tab_id: String,
         hook_id: String,
         result: Result<String, String>,
+    },
+    InviteResolved {
+        tab_id: String,
+        result: Result<bool, String>,
+    },
+    ChannelFormLoaded {
+        seq: u64,
+        result: Result<Box<RoleChannelState>, String>,
+    },
+    ChannelFormSaved {
+        seq: u64,
+        tab_id: String,
+        name: String,
+        created: bool,
+        result: Result<RoleChannelResult, String>,
     },
     ChannelDeleted {
         tab_id: String,

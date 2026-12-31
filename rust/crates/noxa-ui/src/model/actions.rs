@@ -11,6 +11,7 @@ use super::dialogs::ModerationDialog;
 use super::links::PreviewKey;
 use super::server::ComposerScope;
 use super::settings::SettingsTab;
+use super::text::without_invite_token;
 use crate::audio_catalog::SpeechLocale;
 use crate::theme::ThemeId;
 
@@ -82,6 +83,9 @@ pub enum UiAction {
     ToggleChannelCollapse(i64),
     CollapseAllChannels(bool),
     CreateChannelPrompt,
+    EditChannelPrompt(i64),
+    /// Sends what the channel dialog (`UiState::channel_form`) holds.
+    SubmitChannelForm,
     OpenDirectMessages,
     SelectDmConversation(String),
     StartNewDm,
@@ -316,7 +320,7 @@ impl fmt::Debug for UiAction {
                 guest_mode,
             } => f
                 .debug_struct("ConnectSubmit")
-                .field("addr", addr)
+                .field("addr", &without_invite_token(addr))
                 .field("nickname", nickname)
                 .field("display_name", display_name)
                 .field("password", &"[REDACTED]")
@@ -328,12 +332,12 @@ impl fmt::Debug for UiAction {
             Self::SelectRecentServer(v) => f.debug_tuple("SelectRecentServer").field(v).finish(),
             Self::ToggleBookmark { addr, nickname } => f
                 .debug_struct("ToggleBookmark")
-                .field("addr", addr)
+                .field("addr", &without_invite_token(addr))
                 .field("nickname", nickname)
                 .finish(),
             Self::RefreshSavedPasswordHint { addr, nickname } => f
                 .debug_struct("RefreshSavedPasswordHint")
-                .field("addr", addr)
+                .field("addr", &without_invite_token(addr))
                 .field("nickname", nickname)
                 .finish(),
             Self::TriggerPasskeyAuth => f.write_str("TriggerPasskeyAuth"),
@@ -364,6 +368,8 @@ impl fmt::Debug for UiAction {
             }
             Self::CollapseAllChannels(v) => f.debug_tuple("CollapseAllChannels").field(v).finish(),
             Self::CreateChannelPrompt => f.write_str("CreateChannelPrompt"),
+            Self::EditChannelPrompt(v) => f.debug_tuple("EditChannelPrompt").field(v).finish(),
+            Self::SubmitChannelForm => f.write_str("SubmitChannelForm"),
             Self::OpenDirectMessages => f.write_str("OpenDirectMessages"),
             Self::SelectDmConversation(v) => {
                 f.debug_tuple("SelectDmConversation").field(v).finish()

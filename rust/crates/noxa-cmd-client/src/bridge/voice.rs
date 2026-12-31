@@ -266,8 +266,11 @@ impl ClientUiBridge {
                 ch.is_current_voice = prev_voice_channel_id > 0 && ch.id == prev_voice_channel_id;
             }
             self.committed_voice
-                .insert(tab_id, (prev_voice_channel_id, prev_active_call));
+                .insert(tab_id.clone(), (prev_voice_channel_id, prev_active_call));
             self.sync_voice_controllers();
+            if self.ask_join_password_again(&tab_id, channel_id, &error) {
+                return;
+            }
         }
         self.push_answer_toast(
             &format!("Cannot join channel #{channel_id}"),
@@ -306,6 +309,9 @@ impl ClientUiBridge {
 
     pub(super) fn action_join_voice_channel(&mut self, channel_id: i64, already_toggled: bool) {
         let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) else {
+            return;
+        };
+        let Some(password) = self.password_for_join(&tab_id, channel_id) else {
             return;
         };
         let (prev_voice_channel_id, prev_active_call) = self
@@ -367,7 +373,8 @@ impl ClientUiBridge {
             let prev_call_for_task = prev_active_call.clone();
             if !self.spawn_task(async move {
                 let res = if !tid.is_empty() {
-                    app.join_channel_for_tab(&tid, channel_id).await
+                    app.join_channel_with_password_for_tab(&tid, channel_id, &password)
+                        .await
                 } else {
                     app.join_channel(channel_id).await
                 };

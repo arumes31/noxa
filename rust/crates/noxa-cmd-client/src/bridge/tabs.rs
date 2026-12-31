@@ -242,6 +242,7 @@ impl ClientUiBridge {
 
     pub(super) fn action_open_add_server(&mut self) {
         self.pending_connect = None;
+        self.pending_invite = None;
         self.ui_state.login.password.zeroize();
         self.ui_state.login.server_password.zeroize();
         self.ui_state.show_login = true;

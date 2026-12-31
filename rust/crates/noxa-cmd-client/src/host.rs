@@ -1041,7 +1041,7 @@ where
     bridge_cfg.update_restored = confirmation.update_restored();
     bridge_cfg.launch_hidden = start_hidden;
     bridge_cfg.initial_server_addr = cfg.initial_server_addr().map(str::to_owned);
-    bridge_cfg.deep_link_url = cfg.protocol_url.as_ref().map(|u| u.server_addr.clone());
+    bridge_cfg.deep_link_url = cfg.protocol_url.as_ref().map(|u| u.raw.clone());
     bridge_cfg.login_password_store = Some(login_password_store);
 
     if !cfg.headless {

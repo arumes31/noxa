@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::admin::AdminPanelState;
 use super::call::{CallConnectionPhase, ScreenSharePickerState};
+use super::channel_form::ChannelFormState;
 use super::dialogs::{
     BlockedPerson, DialogState, NotificationEntry, PokeEntry, ToastItem, ToastTone,
     UnifiedSearchState,
@@ -44,6 +45,7 @@ pub struct UiState {
     pub update_intro: Option<UpdateIntroState>,
     pub update_transition_blocking: bool,
     pub dialog: DialogState,
+    pub channel_form: ChannelFormState,
     pub toasts: Vec<ToastItem>,
     pub blocked_people: Vec<BlockedPerson>,
     /// Restores `DialogState::Settings` when closing `DialogState::BlockedPeople`
@@ -75,6 +77,7 @@ impl Default for UiState {
             update_intro: None,
             update_transition_blocking: false,
             dialog: DialogState::None,
+            channel_form: ChannelFormState::default(),
             toasts: Vec::new(),
             blocked_people: Vec::new(),
             blocked_people_return_to_settings: false,

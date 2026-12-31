@@ -123,3 +123,8 @@ pub fn server_initial(name: &str) -> String {
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_default()
 }
+
+/// A typed address without the secret part of an invite link, for logs and saved state.
+pub(super) fn without_invite_token(addr: &str) -> &str {
+    addr.split_once('#').map_or(addr, |(before, _)| before)
+}

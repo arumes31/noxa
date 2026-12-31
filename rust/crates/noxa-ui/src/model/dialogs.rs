@@ -173,6 +173,8 @@ pub enum DialogState {
     Moderation(ModerationDialog),
     BlockedPeople,
     About,
+    /// Contents in `UiState::channel_form`.
+    ChannelForm,
 }
 
 /// Visual tone for toast notifications.

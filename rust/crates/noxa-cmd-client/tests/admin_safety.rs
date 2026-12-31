@@ -7,13 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use noxa_authorization::{Capability, Role, RolePolicy};
+use noxa_cmd_client::bridge::{BridgeAsyncOutcome, BridgeEvent};
 use noxa_netproto::{
-    ChannelInviteResult, MSG_CHANNEL_INVITE_REQUEST, MSG_CHANNEL_INVITE_RESULT,
-    MSG_ROLE_BAN_REMOVE, MSG_ROLE_BAN_REMOVED, MSG_ROLE_CHANGE, MSG_WEBHOOK_REQUEST,
-    MSG_WEBHOOK_RESULT, RoleBanRemoved, RoleState, WebhookResult, encode,
+    ChannelInviteResult, MSG_CHANNEL_INVITE_REQUEST, MSG_CHANNEL_INVITE_RESULT, MSG_ERROR,
+    MSG_ROLE_BAN_REMOVE, MSG_ROLE_BAN_REMOVED, MSG_ROLE_CHANGE, MSG_ROLE_CHANGE_RESULT,
+    MSG_WEBHOOK_REQUEST, MSG_WEBHOOK_RESULT, RoleBanRemoved, RoleChangeResult, RoleState,
+    WebhookEntry, WebhookResult, encode,
 };
 use noxa_server::{BackendError, BanAdminStore};
-use noxa_ui::{AdminTab, BanEntry, ToastTone, UiAction};
+use noxa_ui::{AdminTab, BanEntry, DialogState, ToastTone, UiAction};
 use support::{CHANNEL, Reply, TestClient};
 
 const INVITE_URL: &str = "noxa://server/invite/10#token";
@@ -195,7 +197,7 @@ async fn confirmed_changes_are_shown() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_webhook_belongs_to_the_channel_on_screen() {
     let mut client = TestClient::new("admin-webhook");
-    let (server, _) = client.connect(|_| {}).await;
+    let (server, tab) = client.connect(|_| {}).await;
     client
         .bridge
         .ui_state_mut()
@@ -231,6 +233,7 @@ async fn a_new_webhook_belongs_to_the_channel_on_screen() {
     client.bridge.dispatch_ui_action(UiAction::CreateWebhook {
         name: "ci".to_owned(),
     });
+    assert!(!client.bridge.ui_state().admin_panel.can_create_webhook());
     let script = Arc::clone(&server.script);
     client
         .until("the webhook to be created", 10, move |_| {
@@ -244,6 +247,92 @@ async fn a_new_webhook_belongs_to_the_channel_on_screen() {
     };
     assert_eq!(request["action"], "create");
     assert_eq!(request["channel_id"], CHANNEL);
+
+    // The refreshed list arrives while the other channel is open.
+    let list = WebhookResult {
+        action: "list".to_owned(),
+        channel_id: CHANNEL,
+        hooks: vec![WebhookEntry {
+            id: 3,
+            channel_id: CHANNEL,
+            name: "ci".to_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let loaded = BridgeAsyncOutcome::WebhooksLoaded {
+        tab_id: tab.clone(),
+        channel_id: CHANNEL,
+        result: Ok(list),
+    };
+    let sender = client.bridge.event_sender();
+    sender.try_send(BridgeEvent::AsyncOutcome(loaded)).unwrap();
+    client
+        .until("the new webhook", 10, |b| {
+            let hooks = &b.ui_state().admin_panel.webhooks;
+            hooks.iter().any(|h| h.name == "ci")
+        })
+        .await;
+
+    // The answer with the token can come after the refreshed list.
+    client
+        .until("the token", 20, |b| {
+            b.ui_state().admin_panel.new_webhook.is_some()
+        })
+        .await;
+
+    // A second one waits, so that it cannot replace this token.
+    let before = server.script.count(MSG_WEBHOOK_REQUEST);
+    client.bridge.dispatch_ui_action(UiAction::CreateWebhook {
+        name: "too early".to_owned(),
+    });
+    assert!(!client.bridge.ui_state().admin_panel.creating_webhook);
+    assert_eq!(server.script.count(MSG_WEBHOOK_REQUEST), before);
+
+    // The token is in its own field and nowhere else.
+    let token = "t".repeat(43);
+    let state = client.bridge.ui_state();
+    let hook = state.admin_panel.new_webhook.as_ref().unwrap();
+    assert_eq!((hook.id, hook.token.as_str()), (3, token.as_str()));
+    assert!(!format!("{state:?}").contains(&token));
+    assert!(!serde_json::to_string(state).unwrap().contains(&token));
+
+    client.bridge.dispatch_ui_action(UiAction::CloseDialog);
+    assert!(client.bridge.ui_state().admin_panel.new_webhook.is_none());
+
+    // An answer after the dialog was closed does not bring a token back.
+    let late = |tab_id: &str| {
+        BridgeEvent::AsyncOutcome(BridgeAsyncOutcome::WebhookCreated {
+            tab_id: tab_id.to_owned(),
+            name: "late".to_owned(),
+            result: Ok(WebhookResult {
+                action: "create".to_owned(),
+                channel_id: CHANNEL,
+                id: 4,
+                token: token.clone(),
+                ..Default::default()
+            }),
+        })
+    };
+    assert!(!format!("{:?}", late(&tab)).contains(&token));
+    sender.try_send(late(&tab)).unwrap();
+    client.bridge.drain_events();
+    let state = client.bridge.ui_state();
+    assert!(state.admin_panel.new_webhook.is_none());
+    assert!(!format!("{state:?}").contains(&token));
+
+    // Nor does one for another server tab; closing without an action erases too.
+    let b = &mut client.bridge;
+    b.dispatch_ui_action(UiAction::OpenAdminPanel(AdminTab::Webhooks));
+    sender.try_send(late("another")).unwrap();
+    b.drain_events();
+    assert!(b.ui_state().admin_panel.new_webhook.is_none());
+    sender.try_send(late(&tab)).unwrap();
+    b.drain_events();
+    assert!(b.ui_state().admin_panel.new_webhook.is_some());
+    b.ui_state_mut().dialog = DialogState::None;
+    b.drain_events();
+    assert!(b.ui_state().admin_panel.new_webhook.is_none());
     client.close().await;
     server.stop().await;
 }
@@ -304,4 +393,99 @@ async fn refused_role_permissions_go_back_to_what_the_server_has() {
     let shown = &client.bridge.ui_state().admin_panel.roles[0].capabilities;
     assert_eq!(shown, &before, "an offline save must not look saved");
     client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lifted_ban_goes_away_even_when_the_new_list_fails() {
+    let mut client = TestClient::new("admin-ban-list");
+    // Without a ban store the server refuses the list.
+    let (server, _) = client.connect(|_| {}).await;
+    let removed = encode(MSG_ROLE_BAN_REMOVED, &RoleBanRemoved { ban_id: 5 }).unwrap();
+    server
+        .script
+        .on(MSG_ROLE_BAN_REMOVE, Reply::Answer(removed));
+    show_ban_and_invite(&mut client);
+    client.bridge.ui_state_mut().admin_panel.status_message = None;
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::RevokeBan("5".to_owned()));
+    client
+        .until("the refused list", 10, |b| {
+            b.ui_state().admin_panel.status_message.is_some()
+        })
+        .await;
+    assert!(client.bridge.ui_state().admin_panel.bans.is_empty());
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_save_goes_back_to_the_save_before_it() {
+    let mut client = TestClient::new("admin-two-saves");
+    let (server, tab) = client.connect(|_| {}).await;
+    let state = RoleState {
+        policy: RolePolicy {
+            revision: 1,
+            owner_id: 42,
+            everyone_id: 1,
+            roles: vec![Role {
+                id: 2,
+                permissions: vec![Capability::CONNECT],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    client.bridge.apply_role_state(&tab, &state);
+    let row = |on| vec![("connect".to_owned(), on)];
+    let save = |client: &mut TestClient, on| {
+        client.bridge.ui_state_mut().admin_panel.roles[0].capabilities = row(on);
+        client
+            .bridge
+            .dispatch_ui_action(UiAction::SaveRolePermissions {
+                role_id: "2".to_owned(),
+                capabilities: row(on),
+            });
+    };
+    let applied = RoleChangeResult {
+        revision: 2,
+        ..Default::default()
+    };
+    server.script.on(
+        MSG_ROLE_CHANGE,
+        Reply::Answer(encode(MSG_ROLE_CHANGE_RESULT, &applied).unwrap()),
+    );
+    save(&mut client, false);
+    // The second save would carry the old revision, so it has to wait.
+    save(&mut client, true);
+    client
+        .until("the first save", 10, |b| {
+            let toasts = &b.ui_state().toasts;
+            toasts.iter().any(|t| t.tone == ToastTone::Success)
+        })
+        .await;
+    assert_eq!(server.script.count(MSG_ROLE_CHANGE), 1);
+
+    let refusal = noxa_netproto::Error {
+        code: 409,
+        message: "stale revision".to_owned(),
+        origin_type: MSG_ROLE_CHANGE.0,
+        ..Default::default()
+    };
+    server.script.on(
+        MSG_ROLE_CHANGE,
+        Reply::Answer(encode(MSG_ERROR, &refusal).unwrap()),
+    );
+    save(&mut client, true);
+    client
+        .until("the refusal", 10, |b| {
+            let toasts = &b.ui_state().toasts;
+            toasts.iter().any(|t| t.tone == ToastTone::Error)
+        })
+        .await;
+    let shown = &client.bridge.ui_state().admin_panel.roles[0].capabilities;
+    assert_eq!(shown, &row(false), "the server has the first save");
+    client.close().await;
+    server.stop().await;
 }

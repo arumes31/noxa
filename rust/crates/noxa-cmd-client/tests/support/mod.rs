@@ -16,6 +16,7 @@ use noxa_client::app::AppConfig;
 use noxa_client::identity::IdentityManager;
 use noxa_client::settings::default_settings;
 use noxa_client::tofu::KnownServers;
+use noxa_cmd_client::audio_cues::RecordingAudioPlayback;
 use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_config::Config;
@@ -53,7 +54,7 @@ pub enum Reply {
 #[derive(Default)]
 pub struct Script {
     pub seen: Mutex<Vec<(MessageType, Vec<u8>)>>,
-    replies: Mutex<HashMap<MessageType, Reply>>,
+    pub replies: Mutex<HashMap<MessageType, Reply>>,
 }
 
 impl Script {
@@ -201,6 +202,7 @@ impl TestServer {
 pub struct TestClient {
     pub bridge: ClientUiBridge,
     pub host: Arc<HeadlessWindowHost>,
+    pub audio: Arc<RecordingAudioPlayback>,
     pub dir: PathBuf,
     user: User,
     public_key: String,
@@ -230,6 +232,8 @@ impl TestClient {
         let mut settings = default_settings();
         settings.disable_quic = true;
         let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+        let audio = Arc::new(RecordingAudioPlayback::new());
+        cfg.audio_playback = Arc::clone(&audio) as _;
         cfg.app_config = AppConfig {
             settings,
             settings_path: Some(dir.join("settings.json")),
@@ -242,11 +246,44 @@ impl TestClient {
         Self {
             bridge: ClientUiBridge::new(cfg),
             host,
+            audio,
             public_key: identity.public_key.clone(),
             dir,
             user,
             known,
         }
+    }
+
+    /// Tells the tab, as the server does after a join, that its own client moved.
+    pub fn own_client_moved(&mut self, tab: &str, channel_id: i64) {
+        let me = self.bridge.app().tab_cm_by_id(tab).unwrap();
+        let data = serde_json::json!({
+            "client_id": me.client_id_snapshot(),
+            "channel_id": channel_id,
+        });
+        self.bridge.apply_app_event_for_tab(
+            Some(tab),
+            "event",
+            &serde_json::json!({"type": "user_moved", "data": data}),
+        );
+    }
+
+    /// How often the own arrival in a channel was spoken or played.
+    pub fn own_joins_heard(audio: &RecordingAudioPlayback) -> usize {
+        let played = audio.played();
+        let join = |s: &str| s.contains("channel_join");
+        played
+            .iter()
+            .filter(|(cue, _)| join(cue.id) || join(&cue.relative_asset_path))
+            .count()
+    }
+
+    pub async fn until_own_join_is_heard(&mut self) {
+        let audio = Arc::clone(&self.audio);
+        self.until("the announcement", 15, move |_| {
+            Self::own_joins_heard(&audio) == 1
+        })
+        .await;
     }
 
     /// Starts a server, connects a new tab to it and returns the tab's ID.
@@ -342,9 +379,12 @@ impl TestClient {
         });
         let want = addr.clone();
         self.until("the connection", 20, move |bridge| {
-            bridge.ui_state().active_server().is_some_and(|s| {
-                s.connected && s.addr == want && s.channels.iter().any(|c| c.id == CHANNEL)
-            })
+            // The channels can arrive before the login is reported as done.
+            let ui = bridge.ui_state();
+            !ui.login.connecting
+                && ui.active_server().is_some_and(|s| {
+                    s.connected && s.addr == want && s.channels.iter().any(|c| c.id == CHANNEL)
+                })
         })
         .await;
         let tab = self.bridge.ui_state().active_server().unwrap();

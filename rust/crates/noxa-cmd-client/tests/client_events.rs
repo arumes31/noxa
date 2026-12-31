@@ -296,6 +296,45 @@ async fn remember_choice_survives_typing_but_not_another_server() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The box to remember passwords was never shown for the server of the invite.
+#[tokio::test]
+async fn a_pasted_invite_keeps_the_saved_password() {
+    use noxa_client::login_passwords::{LoginPasswordStore, LoginPasswords};
+    let dir = std::env::temp_dir().join(format!("noxa-invite-pw-{}", std::process::id()));
+    let store = LoginPasswordStore::new(dir.clone(), Arc::new(PlainProtector));
+    let saved = LoginPasswords {
+        password: "pw".to_owned(),
+        server_password: String::new(),
+    };
+    store.save("127.0.0.1:1", "bob", &saved).unwrap();
+    let mut bridge = bridge_with(|c| c.login_password_store = Some(store.clone()));
+    let link = format!("noxa://127.0.0.1:1/invite/10#{}", "A".repeat(43));
+    let submit = UiAction::ConnectSubmit {
+        addr: link.clone(),
+        nickname: "bob".to_owned(),
+        display_name: String::new(),
+        password: String::new(),
+        server_password: String::new(),
+        remember_password: false,
+        guest_mode: false,
+    };
+    bridge.dispatch_ui_action(submit.clone());
+    let kept = || store.load("127.0.0.1:1", "bob").unwrap().password == "pw";
+    assert!(bridge.ui_state().login.connecting && kept());
+
+    // The form finds it by the link too; unticking the box then deletes it.
+    bridge.dispatch_ui_action(UiAction::RefreshSavedPasswordHint {
+        addr: link,
+        nickname: "bob".to_owned(),
+    });
+    assert!(bridge.ui_state().login.has_saved_password);
+    assert!(bridge.ui_state().login.remember_password);
+    bridge.dispatch_ui_action(submit);
+    assert!(!kept());
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[allow(dead_code)]
 fn member<'a>(bridge: &'a ClientUiBridge, client_id: &str) -> &'a MemberEntry {
     tab(bridge)

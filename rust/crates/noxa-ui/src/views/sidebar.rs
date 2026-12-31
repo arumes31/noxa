@@ -942,6 +942,12 @@ pub fn render(
                                                     enabled: true,
                                                 },
                                                 ContextMenuItem {
+                                                    id: "edit_ch".to_owned(),
+                                                    label: "Edit channel…".to_owned(),
+                                                    danger: false,
+                                                    enabled: true,
+                                                },
+                                                ContextMenuItem {
                                                     id: "delete_ch".to_owned(),
                                                     label: "Delete channel…".to_owned(),
                                                     danger: true,
@@ -949,7 +955,9 @@ pub fn render(
                                                 },
                                             ];
                                             if ch_id <= 0 || !ch.system_kind.is_empty() {
-                                                items.retain(|it| it.id != "delete_ch");
+                                                items.retain(|it| {
+                                                    it.id != "delete_ch" && it.id != "edit_ch"
+                                                });
                                             }
                                             if let Some(act) = context_menu_items(ui, theme, &items)
                                             {
@@ -971,6 +979,8 @@ pub fn render(
                                                     ),
                                                     "copy_addr" => deferred_actions
                                                         .push(UiAction::CopyText(srv.addr.clone())),
+                                                    "edit_ch" => deferred_actions
+                                                        .push(UiAction::EditChannelPrompt(ch_id)),
                                                     "delete_ch" => deferred_actions.push(
                                                         UiAction::DeleteChannelPrompt {
                                                             channel_id: ch_id,
@@ -1620,6 +1630,12 @@ pub fn render(
                                             ];
                                             if can_delete {
                                                 items.push(ContextMenuItem {
+                                                    id: "edit_ch".to_owned(),
+                                                    label: "Edit channel…".to_owned(),
+                                                    danger: false,
+                                                    enabled: true,
+                                                });
+                                                items.push(ContextMenuItem {
                                                     id: "delete_ch".to_owned(),
                                                     label: "Delete channel…".to_owned(),
                                                     danger: true,
@@ -1643,6 +1659,8 @@ pub fn render(
                                                     ),
                                                     "copy_addr" => deferred_actions
                                                         .push(UiAction::CopyText(srv.addr.clone())),
+                                                    "edit_ch" => deferred_actions
+                                                        .push(UiAction::EditChannelPrompt(ch_id)),
                                                     "delete_ch" => deferred_actions.push(
                                                         UiAction::DeleteChannelPrompt {
                                                             channel_id: ch_id,

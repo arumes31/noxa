@@ -4,6 +4,7 @@
 mod account;
 mod activity;
 mod admin;
+mod channel_form;
 mod channels;
 mod chat;
 mod chat_tools;
@@ -18,6 +19,7 @@ mod events;
 mod files;
 mod groups;
 mod helpers;
+mod invite_links;
 mod moderation;
 mod notifications;
 mod polls;
@@ -93,6 +95,7 @@ enum PendingConfirmAction {
         tab_id: String,
         msg_id: u64,
     },
+    OpenInvite(invite_links::Invite),
 }
 
 /// Optional dependency overrides for constructing a [`ClientUiBridge`].
@@ -298,6 +301,10 @@ pub struct ClientUiBridge {
     admin_roles_tab_id: Option<String>,
     admin_panel_tab_id: Option<String>,
     webhooks_channel_id: i64,
+    /// Role saves without an answer, as (tab, role).
+    role_saves: HashSet<(String, String)>,
+    /// Tabs whose server has not answered a webhook creation yet.
+    webhook_creations: HashSet<String>,
     webhook_channel_by_id: HashMap<String, i64>,
     invite_url_cache: HashMap<(String, i64), String>,
     reconnect_attempt_by_tab: HashMap<String, u32>,
@@ -307,6 +314,8 @@ pub struct ClientUiBridge {
     pending_reconnect_tofu: Option<PendingReconnectTofu>,
     shutdown_jitter_by_tab: HashMap<String, u64>,
     pending_confirm: Option<(String, PendingConfirmAction)>,
+    channel_form: channel_form::ChannelFormContext,
+    pending_invite: Option<invite_links::PendingInvite>,
     pending_connect: Option<PendingConnectContext>,
     /// Server of the login form and the "remember" value last derived for it.
     remember_hint: (String, bool),
@@ -567,6 +576,10 @@ impl ClientUiBridge {
                 ui_state.login.addr = recent.addr.clone();
             }
         }
+        let startup_link = cfg
+            .deep_link_url
+            .as_deref()
+            .and_then(|link| crate::cli::parse_protocol_url(link).ok());
         if let Some(link) = cfg.deep_link_url {
             let safe_target = redact_deep_link_target(&link);
             ui_state.push_toast(
@@ -663,6 +676,8 @@ impl ClientUiBridge {
             admin_roles_tab_id: None,
             admin_panel_tab_id: None,
             webhooks_channel_id: 0,
+            role_saves: HashSet::new(),
+            webhook_creations: HashSet::new(),
             webhook_channel_by_id: HashMap::new(),
             invite_url_cache: HashMap::new(),
             reconnect_attempt_by_tab: HashMap::new(),
@@ -672,6 +687,8 @@ impl ClientUiBridge {
             pending_reconnect_tofu: None,
             shutdown_jitter_by_tab: HashMap::new(),
             pending_confirm: None,
+            channel_form: channel_form::ChannelFormContext::default(),
+            pending_invite: None,
             pending_connect: None,
             remember_hint: (String::new(), false),
             identity_protection_apply_pending: false,
@@ -691,6 +708,9 @@ impl ClientUiBridge {
                 "Previous version was restored after the update failed to start cleanly.",
                 ToastTone::Warn,
             );
+        }
+        if let Some(link) = startup_link {
+            bridge.open_protocol_link(&link);
         }
         bridge
     }
@@ -918,6 +938,7 @@ impl ClientUiBridge {
         self.pump_cues();
         self.sync_admin_panel_active_tab();
         self.drain_audio_ends();
+        self.forget_new_webhook();
         self.end_left_recording();
         if count > 0 {
             self.apply_privacy_view();
