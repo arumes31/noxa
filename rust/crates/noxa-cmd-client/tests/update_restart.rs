@@ -82,6 +82,8 @@ fn staged(name: &str, cfg: impl FnOnce(&mut BridgeConfig)) -> Fixture {
     config.updater = Some(Arc::clone(&updater));
     cfg(&mut config);
     let mut bridge = ClientUiBridge::new(config);
+    // The restart waits for its announcement; only one test listens to it.
+    let _ = bridge.app().update_settings(|s| s.spoken_messages = false);
     bridge.drain_events();
     bridge.ui_state_mut().servers = vec![ServerTabState {
         tab_id: "tab-a".to_owned(),
@@ -191,6 +193,19 @@ async fn update_now_restarts_during_a_call() {
     f.download_finished().await;
     f.bridge.dispatch_ui_action(UiAction::RestartToApplyUpdate);
     f.run_for(Duration::from_millis(500)).await;
+    assert_eq!(f.starts(), 1);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_restart_waits_for_its_announcement() {
+    let mut f = staged("speech", |_| {});
+    let _ = f.bridge.app().update_settings(|s| s.spoken_messages = true);
+    f.download_finished().await;
+    f.bridge.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+    f.run_for(Duration::from_millis(500)).await;
+    assert_eq!(f.starts(), 0, "the announcement must not be cut off");
+    f.run_for(Duration::from_secs(8)).await;
     assert_eq!(f.starts(), 1);
     f.bridge.shutdown().await;
 }
