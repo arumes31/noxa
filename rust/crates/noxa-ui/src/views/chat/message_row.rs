@@ -367,6 +367,7 @@ pub(super) fn render_dm_bubble_row(
                     msg,
                     false,
                     msg.can_delete(),
+                    false,
                     actions,
                     &mut ignored_thread,
                 );
@@ -821,6 +822,7 @@ pub(super) fn render_channel_message_row(
                 msg,
                 allow_thread_drawer,
                 can_delete,
+                true,
                 actions,
                 open_thread_local,
             );
@@ -843,6 +845,7 @@ fn render_message_context_menu(
     msg: &ChatMessageItem,
     allow_thread_drawer: bool,
     can_delete: bool,
+    can_pin: bool,
     actions: &mut Vec<UiAction>,
     open_thread_local: &mut Option<u64>,
 ) {
@@ -862,13 +865,15 @@ fn render_message_context_menu(
         ui.close();
     }
     ui.separator();
-    if ui
-        .button(if msg.pinned {
-            "Unpin Message"
-        } else {
-            "Pin Message"
-        })
-        .clicked()
+    // Private messages cannot be pinned.
+    if can_pin
+        && ui
+            .button(if msg.pinned {
+                "Unpin Message"
+            } else {
+                "Pin Message"
+            })
+            .clicked()
     {
         actions.push(UiAction::TogglePinMessage(msg.id));
         ui.close();

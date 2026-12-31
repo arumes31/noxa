@@ -6,6 +6,7 @@ mod support;
 use std::sync::Arc;
 
 use noxa_authorization::{Capability, ChannelPolicy, Role, RolePolicy};
+use noxa_cmd_client::bridge::ClientUiBridge;
 use noxa_netproto::*;
 use noxa_server::StaticRoleAuthority;
 use noxa_state::Channel;
@@ -17,7 +18,7 @@ const NOTES: i64 = 11;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_moderator_is_always_asked_before_deleting_for_others() {
     let mut client = TestClient::new("message-moderation");
-    let (server, _) = client
+    let (server, tab) = client
         .connect(|deps| {
             deps.state.as_ref().unwrap().add_channel(Channel {
                 channel_id: NOTES,
@@ -62,6 +63,37 @@ async fn a_moderator_is_always_asked_before_deleting_for_others() {
             srv.moderated_channels.iter().eq([&NOTES])
         })
         .await;
+
+    // Both ways to learn of changed roles ask again.
+    let rights = |can_moderate| {
+        let answer = DiscussionResult {
+            can_moderate,
+            ..answer.clone()
+        };
+        let frame = encode(MSG_DISCUSSION_RESULT, &answer).unwrap();
+        let script = &server.script;
+        script.on(MSG_DISCUSSION_REQUEST, Reply::Answer(frame));
+    };
+    let moderates = |b: &ClientUiBridge| {
+        let srv = b.ui_state().active_server().unwrap();
+        srv.moderated_channels.contains(&NOTES)
+    };
+    rights(false);
+    for revision in [1, 2] {
+        let mut state = RoleState::default();
+        state.policy.revision = revision;
+        client.bridge.apply_role_state(&tab, &state);
+    }
+    client.until("the lost right", 20, |b| !moderates(b)).await;
+    rights(true);
+    let snapshot = serde_json::json!({
+        "own_authority": "administrator",
+        "root_channels": [{ "id": CHANNEL, "name": "Lobby" }, { "id": NOTES, "name": "Notes" }],
+    });
+    client
+        .bridge
+        .apply_app_event_for_tab(Some(&tab), "snapshot", &snapshot);
+    client.until("the new right", 20, moderates).await;
 
     let app = client.bridge.app();
     app.update_settings(|s| s.skip_own_delete_confirm = true)

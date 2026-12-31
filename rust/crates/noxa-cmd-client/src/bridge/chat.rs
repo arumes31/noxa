@@ -32,7 +32,7 @@ use super::helpers::{
 };
 use super::polls::poll_from_text;
 use super::subscriptions::subscribe;
-use super::{ChatScope, ClientUiBridge, PendingConfirmAction};
+use super::{ChatScope, ClientUiBridge, PendingConfirmAction, SentText};
 
 pub(super) fn extract_message_text(payload: &Value) -> String {
     match payload {
@@ -137,6 +137,36 @@ struct RawChannelKey {
     sealed_key: String,
 }
 
+/// What to show again when the server refuses a reaction or a pin.
+pub enum MarkUndo {
+    Reaction(String, bool),
+    Pin(bool),
+}
+
+fn has_own_reaction(msg: &ChatMessageItem, emoji: &str) -> bool {
+    let mut chips = msg.reactions.iter();
+    chips.any(|r| r.emoji == emoji && r.reacted_by_self)
+}
+
+/// Adds or takes back the user's own reaction; nothing happens when it is so already.
+fn set_own_reaction(msg: &mut ChatMessageItem, emoji: &str, on: bool) {
+    if has_own_reaction(msg, emoji) == on {
+        return;
+    }
+    match msg.reactions.iter_mut().find(|r| r.emoji == emoji) {
+        Some(chip) => {
+            chip.reacted_by_self = on;
+            chip.count = chip.count.saturating_add_signed(if on { 1 } else { -1 });
+        }
+        None => msg.reactions.push(ReactionChip {
+            emoji: emoji.to_owned(),
+            count: 1,
+            reacted_by_self: true,
+        }),
+    }
+    msg.reactions.retain(|r| r.count > 0);
+}
+
 impl ClientUiBridge {
     pub(super) fn server_event_chat(&mut self, origin_tab_id: Option<&str>, data: &Value) {
         let is_dm = data.get("direct").and_then(Value::as_bool).unwrap_or(false)
@@ -155,14 +185,9 @@ impl ClientUiBridge {
         let Some(tab_id) = self.target_tab_id(origin_tab_id) else {
             return;
         };
-        // Reject unauthenticated server mutations against authenticated
-        // E2EE messages (especially legacy/multi-device DMs that retain
-        // lower-range server IDs). Authenticated ratchet edits flow
-        // through `project_local_ratchet_message`.
-        if self.message_is_encrypted_dm(&tab_id, msg_id) {
-            return;
-        }
-        let is_existing_encrypted = self.message_is_encrypted(&tab_id, msg_id);
+        // Only channels: private messages, which can have the same number,
+        // change through `project_local_ratchet_message`.
+        let is_existing_encrypted = self.channel_message_is_encrypted(&tab_id, msg_id);
         let enc = data.get("enc").and_then(Value::as_bool).unwrap_or(false);
         if is_existing_encrypted && !enc {
             return;
@@ -201,11 +226,24 @@ impl ClientUiBridge {
             && let Some(new_text) = resolved_text
         {
             let (clean_text, attachments) = extract_file_attachments(&new_text);
-            self.mutate_tab_message(&tab_id, msg_id, |m| {
+            let version = data.get("version").and_then(Value::as_u64);
+            self.mutate_tab_message(&tab_id, ChatScope::is_channel, msg_id, |m| {
                 m.text = clean_text.clone();
                 m.attachments = attachments.clone();
                 m.edited = true;
+                m.version = version.unwrap_or(m.version + 1);
             });
+            let srv = self.ui_state.servers.iter().find(|s| s.tab_id == tab_id);
+            if srv.is_some_and(|s| {
+                s.editing_msg_id == Some(msg_id)
+                    && current_view_scope(s).is_some_and(|scope| scope.is_channel())
+            }) {
+                self.push_toast(
+                    "Edit message",
+                    "This message was just changed on another device. Saving replaces that text.",
+                    ToastTone::Warn,
+                );
+            }
         }
     }
 
@@ -215,14 +253,9 @@ impl ClientUiBridge {
             && msg_id < LOCAL_RATCHET_MSG_ID_BASE
             && let Some(tab_id) = self.target_tab_id(origin_tab_id)
         {
-            // Never allow untrusted server `chat_deleted` to delete an
-            // authenticated E2EE DM; ratchet deletes travel over the
-            // authenticated local ratchet channel. Encrypted channel
-            // and server-wide messages still delete via `chat_deleted`.
-            if self.message_is_encrypted_dm(&tab_id, msg_id) {
-                return;
-            }
-            self.delete_tab_message(&tab_id, msg_id);
+            // Only in channels: private messages are deleted over the
+            // authenticated ratchet channel.
+            self.delete_channel_message(&tab_id, msg_id);
         }
     }
 
@@ -242,7 +275,7 @@ impl ClientUiBridge {
             && msg_id < LOCAL_RATCHET_MSG_ID_BASE
             && let Some(tab_id) = self.target_tab_id(origin_tab_id)
         {
-            self.mutate_tab_message(&tab_id, msg_id, |m| {
+            self.mutate_tab_message(&tab_id, ChatScope::is_channel, msg_id, |m| {
                 m.pinned = pinned;
             });
         }
@@ -269,7 +302,7 @@ impl ClientUiBridge {
             return;
         }
 
-        self.mutate_tab_message(&tab_id, msg_id, |m| {
+        self.mutate_tab_message(&tab_id, ChatScope::is_channel, msg_id, |m| {
             if let Some(map) = reactions_map {
                 // Sync every reaction chip to the server's authoritative emoji->count map.
                 for chip in &mut m.reactions {
@@ -643,6 +676,7 @@ impl ClientUiBridge {
             attachments,
             poll,
             read_only: is_dm,
+            version: obj.get("version").and_then(Value::as_u64).unwrap_or(1),
             ..Default::default()
         };
 
@@ -663,6 +697,12 @@ impl ClientUiBridge {
             }
             matches && is_active_tab
         };
+
+        // It arrived although sending it failed; the next one is a new message.
+        if is_self && let Some(id) = obj.get("client_msg_id").and_then(Value::as_str) {
+            self.sent_texts
+                .retain(|_, s| !s.failed || s.operation_id != id);
+        }
 
         // Replayed / duplicate messages (e.g. tab-switch journal replay) must not
         // re-increment unread counters, show duplicate toasts, or replay sound cues.
@@ -757,6 +797,9 @@ impl ClientUiBridge {
         reply_to: Option<ReplyPreview>,
         error: String,
     ) {
+        if let Some(sent) = self.sent_texts.get_mut(&send_seq) {
+            sent.failed = true;
+        }
         let Some(srv) = self
             .ui_state
             .servers
@@ -773,6 +816,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn outcome_send_message_succeeded(&mut self, tab_id: String, send_seq: u64) {
+        self.sent_texts.remove(&send_seq);
         let Some(srv) = self
             .ui_state
             .servers
@@ -976,44 +1020,63 @@ impl ClientUiBridge {
         }
     }
 
+    /// Tab, channel and server-side number of a message in the open channel.
+    fn channel_message(&self, message_id: u64) -> Option<(String, i64, i64)> {
+        let srv = self.ui_state.active_server()?;
+        let ChatScope::Channel(channel_id) = current_view_scope(srv)? else {
+            return None;
+        };
+        let id = i64::try_from(message_id).ok()?;
+        Some((srv.tab_id.clone(), channel_id, id))
+    }
+
     pub(super) fn action_toggle_reaction(&mut self, message_id: u64, emoji: String) {
-        let tab_id = self
-            .ui_state
-            .active_server()
-            .map(|s| s.tab_id.clone())
-            .unwrap_or_default();
-        if !tab_id.is_empty() {
-            self.mutate_tab_message(&tab_id, message_id, |msg| {
-                if let Some(chip) = msg.reactions.iter_mut().find(|r| r.emoji == emoji) {
-                    if chip.reacted_by_self {
-                        chip.reacted_by_self = false;
-                        chip.count = chip.count.saturating_sub(1);
-                    } else {
-                        chip.reacted_by_self = true;
-                        chip.count = chip.count.saturating_add(1);
-                    }
-                } else {
-                    msg.reactions.push(ReactionChip {
-                        emoji: emoji.clone(),
-                        count: 1,
-                        reacted_by_self: true,
-                    });
-                }
-                msg.reactions.retain(|r| r.count > 0);
-            });
-        }
-        if self.app.connected()
-            && let Ok(id_i64) = i64::try_from(message_id)
-        {
-            let app = Arc::clone(&self.app);
-            let _ = self.spawn_task(async move {
-                if !tab_id.is_empty() {
-                    let _ = app.chat_react_for_tab(&tab_id, id_i64, &emoji).await;
-                } else {
-                    let _ = app.chat_react(id_i64, &emoji).await;
-                }
-            });
-        }
+        let Some((tab_id, _, id)) = self.channel_message(message_id) else {
+            return;
+        };
+        let mut was = false;
+        self.mutate_tab_message(&tab_id, ChatScope::is_channel, message_id, |msg| {
+            was = has_own_reaction(msg, &emoji);
+            set_own_reaction(msg, &emoji, !was);
+        });
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
+        self.spawn_task(async move {
+            if let Err(error) = app.chat_react_for_tab(&tab_id, id, &emoji).await {
+                let undo = MarkUndo::Reaction(emoji, was);
+                report
+                    .send(ChatOutcome::MarkRefused {
+                        tab_id,
+                        message_id,
+                        undo,
+                        error,
+                    })
+                    .await;
+            }
+        });
+    }
+
+    /// The server did not take a reaction or a pin, so it is not shown either.
+    pub(super) fn outcome_mark_refused(
+        &mut self,
+        tab_id: &str,
+        message_id: u64,
+        undo: &MarkUndo,
+        error: &str,
+    ) {
+        self.mutate_tab_message(
+            tab_id,
+            ChatScope::is_channel,
+            message_id,
+            |msg| match undo {
+                MarkUndo::Reaction(emoji, was) => set_own_reaction(msg, emoji, *was),
+                MarkUndo::Pin(was) => msg.pinned = *was,
+            },
+        );
+        let title = match undo {
+            MarkUndo::Reaction(..) => "Reaction not saved",
+            MarkUndo::Pin(_) => "Pin not saved",
+        };
+        self.push_toast(title, &sanitize_display_text(error), ToastTone::Error);
     }
 
     pub(super) fn action_open_thread(&mut self, msg_id: u64) {
@@ -1027,33 +1090,30 @@ impl ClientUiBridge {
         );
     }
 
-    pub(super) fn action_toggle_pin_message(&mut self, msg_id: u64) {
-        let mut now_pinned = true;
-        let (tab_id, channel_id) = self
-            .ui_state
-            .active_server()
-            .map(|s| (s.tab_id.clone(), s.active_channel_id))
-            .unwrap_or_default();
-        if !tab_id.is_empty() {
-            self.mutate_tab_message(&tab_id, msg_id, |msg| {
-                msg.pinned = !msg.pinned;
-                now_pinned = msg.pinned;
-            });
-        }
-        if self.app.connected()
-            && let Ok(id_i64) = i64::try_from(msg_id)
-        {
-            let app = Arc::clone(&self.app);
-            let _ = self.spawn_task(async move {
-                if !tab_id.is_empty() {
-                    let _ = app
-                        .chat_pin_message_for_tab(&tab_id, channel_id, id_i64, now_pinned)
-                        .await;
-                } else {
-                    let _ = app.chat_pin_message(channel_id, id_i64, now_pinned).await;
-                }
-            });
-        }
+    pub(super) fn action_toggle_pin_message(&mut self, message_id: u64) {
+        let Some((tab_id, channel_id, id)) = self.channel_message(message_id) else {
+            return;
+        };
+        let mut was = false;
+        self.mutate_tab_message(&tab_id, ChatScope::is_channel, message_id, |msg| {
+            was = msg.pinned;
+            msg.pinned = !was;
+        });
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
+        self.spawn_task(async move {
+            let result = app.chat_pin_message_for_tab(&tab_id, channel_id, id, !was);
+            if let Err(error) = result.await {
+                let undo = MarkUndo::Pin(was);
+                report
+                    .send(ChatOutcome::MarkRefused {
+                        tab_id,
+                        message_id,
+                        undo,
+                        error,
+                    })
+                    .await;
+            }
+        });
     }
 
     /// Peer and ratchet ID of an own direct message; `None` for messages whose
@@ -1130,6 +1190,9 @@ impl ClientUiBridge {
         };
         let tab_id = srv.tab_id.clone();
         let conversation = srv.visible_conversation();
+        let shown = srv.messages.iter().find(|m| m.id == message_id);
+        // 0 would replace whatever the server has.
+        let version = shown.map_or(1, |m| m.version.max(1));
         let channel_id = match &conversation {
             ConversationKey::Channel(id) => *id,
             ConversationKey::Server => 0,
@@ -1145,7 +1208,7 @@ impl ClientUiBridge {
         let (app, report) = (Arc::clone(&self.app), self.reporter());
         self.spawn_task(async move {
             let result = app
-                .chat_edit_message_for_tab(&tab_id, channel_id, id, &new_text, 0)
+                .chat_edit_message_for_tab(&tab_id, channel_id, id, &new_text, version)
                 .await
                 .map(|_| ());
             report
@@ -1388,8 +1451,6 @@ impl ClientUiBridge {
         let send_seq = self.next_send_seq.fetch_add(1, Ordering::Relaxed);
         self.latest_send_seq_by_tab.insert(tab_id.clone(), send_seq);
 
-        let app = Arc::clone(&self.app);
-        let tx = self.event_tx.clone();
         // Neither ratchet nor group messages have a reply field on the wire, so
         // the reference travels as a quote inside the encrypted text.
         let (body, reply_i64) = match (&reply_preview, scope) {
@@ -1399,19 +1460,28 @@ impl ClientUiBridge {
                 reply_to_id.and_then(|v| i64::try_from(v).ok()).unwrap_or(0),
             ),
         };
+        let operation_id = self.sent_text(send_seq, &tab_id, &conversation, &body, reply_i64);
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
         let draft = text.clone();
         let tab_for_task = tab_id.clone();
         let reply_for_task = reply_preview.clone();
         let conversation_for_task = conversation.clone();
         if !self.spawn_task(async move {
             let res = if is_group_conversation {
-                let reference = new_client_msg_id();
-                app.send_conversation_for_tab(&tab_for_task, &target, &body, &reference)
+                app.send_conversation_for_tab(&tab_for_task, &target, &body, &operation_id)
                     .await
                     .map(|_| ())
             } else {
-                app.send_chat_reply_for_tab(&tab_for_task, wire_scope, &target, &body, reply_i64)
-                    .await
+                app.send_chat_operation_for_tab(
+                    &tab_for_task,
+                    wire_scope,
+                    &target,
+                    &body,
+                    reply_i64,
+                    &operation_id,
+                )
+                .await
             };
             match res {
                 Ok(()) => {
@@ -1453,6 +1523,36 @@ impl ClientUiBridge {
         }
     }
 
+    /// Notes a text that is about to be sent and returns its number: the old one
+    /// when the same text failed before, as the server may have got it.
+    fn sent_text(
+        &mut self,
+        send_seq: u64,
+        tab_id: &str,
+        conversation: &ConversationKey,
+        body: &str,
+        reply_to_id: i64,
+    ) -> String {
+        let mut operation_id = new_client_msg_id();
+        self.sent_texts.retain(|_, s| {
+            let old = s.failed && s.tab_id == tab_id && s.conversation == *conversation;
+            if old && s.body == body && s.reply_to_id == reply_to_id {
+                operation_id.clone_from(&s.operation_id);
+            }
+            !old
+        });
+        let sent = SentText {
+            tab_id: tab_id.to_owned(),
+            conversation: conversation.clone(),
+            body: body.to_owned(),
+            reply_to_id,
+            operation_id: operation_id.clone(),
+            failed: false,
+        };
+        self.sent_texts.insert(send_seq, sent);
+        operation_id
+    }
+
     pub(super) fn refresh_active_server_messages(&mut self) {
         let Some((tab_id, scope)) = self
             .ui_state
@@ -1482,43 +1582,37 @@ impl ClientUiBridge {
         self.continue_jump();
     }
 
-    fn message_is_encrypted(&self, tab_id: &str, msg_id: u64) -> bool {
-        if self
-            .ui_state
-            .servers
-            .iter()
-            .find(|s| s.tab_id == tab_id)
-            .is_some_and(|srv| {
-                srv.messages
-                    .iter()
-                    .any(|m| m.id == msg_id && m.e2ee_state == E2eeBadgeState::Encrypted)
-            })
-        {
-            return true;
-        }
-        self.scoped_messages.iter().any(|((tid, _), msgs)| {
+    fn channel_message_is_encrypted(&self, tab_id: &str, msg_id: u64) -> bool {
+        self.scoped_messages.iter().any(|((tid, scope), msgs)| {
             tid == tab_id
+                && scope.is_channel()
                 && msgs
                     .iter()
                     .any(|m| m.id == msg_id && m.e2ee_state == E2eeBadgeState::Encrypted)
         })
     }
 
-    pub(super) fn mutate_tab_message<F>(&mut self, tab_id: &str, msg_id: u64, mut f: F)
-    where
-        F: FnMut(&mut ChatMessageItem),
-    {
+    /// Changes a message in the conversations `in_scope` accepts: channels,
+    /// private chats and groups each have a message with the same number.
+    pub(super) fn mutate_tab_message(
+        &mut self,
+        tab_id: &str,
+        in_scope: impl Fn(&ChatScope) -> bool,
+        msg_id: u64,
+        mut f: impl FnMut(&mut ChatMessageItem),
+    ) {
         if let Some(srv) = self
             .ui_state
             .servers
             .iter_mut()
-            .find(|s| s.tab_id == tab_id)
+            .find(|s| s.tab_id == tab_id && current_view_scope(s).is_some_and(|c| in_scope(&c)))
             && let Some(m) = srv.messages.iter_mut().find(|m| m.id == msg_id)
         {
             f(m);
         }
-        for ((tid, _), msgs) in &mut self.scoped_messages {
+        for ((tid, scope), msgs) in &mut self.scoped_messages {
             if tid == tab_id
+                && in_scope(scope)
                 && let Some(m) = msgs.iter_mut().find(|m| m.id == msg_id)
             {
                 f(m);
@@ -1526,18 +1620,17 @@ impl ClientUiBridge {
         }
     }
 
-    fn delete_tab_message(&mut self, tab_id: &str, msg_id: u64) {
+    fn delete_channel_message(&mut self, tab_id: &str, msg_id: u64) {
         self.forget_notification(tab_id, msg_id);
-        if let Some(srv) = self
-            .ui_state
-            .servers
-            .iter_mut()
-            .find(|s| s.tab_id == tab_id)
+        if let Some(srv) =
+            self.ui_state.servers.iter_mut().find(|s| {
+                s.tab_id == tab_id && current_view_scope(s).is_some_and(|c| c.is_channel())
+            })
         {
             srv.messages.retain(|m| m.id != msg_id);
         }
-        for ((tid, _), msgs) in &mut self.scoped_messages {
-            if tid == tab_id {
+        for ((tid, scope), msgs) in &mut self.scoped_messages {
+            if tid == tab_id && scope.is_channel() {
                 msgs.retain(|m| m.id != msg_id);
             }
         }
@@ -1604,9 +1697,18 @@ impl ClientUiBridge {
         let mut polls = Vec::new();
         for entry in entries {
             let msg_id = u64::try_from(entry.id).unwrap_or(0);
-            if msg_id == 0 || scoped.iter().any(|m| m.id == msg_id) {
+            if msg_id == 0 {
                 continue;
             }
+            // What was changed while this client was away replaces the old text.
+            let known = scoped.iter().position(|m| m.id == msg_id);
+            if known.is_some_and(|i| {
+                let m = &scoped[i];
+                m.version >= entry.version && (m.read_only || !entry.deleted)
+            }) {
+                continue;
+            }
+            let known = known.map(|i| scoped.remove(i)).unwrap_or_default();
             let sent_at_ms = normalize_unix_ms(entry.sent_at).unwrap_or(0);
             let timestamp = if sent_at_ms > 0 {
                 format_unix_ms_timestamp(sent_at_ms)
@@ -1668,6 +1770,9 @@ impl ClientUiBridge {
                 attachments,
                 poll,
                 read_only: entry.deleted,
+                version: entry.version,
+                pinned: known.pinned,
+                saved: known.saved,
                 ..Default::default()
             });
         }

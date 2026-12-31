@@ -771,16 +771,6 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn message_is_encrypted_dm(&self, tab_id: &str, msg_id: u64) -> bool {
-        self.scoped_messages.iter().any(|((tid, scope), msgs)| {
-            tid == tab_id
-                && matches!(scope, ChatScope::Dm(_))
-                && msgs
-                    .iter()
-                    .any(|m| m.id == msg_id && m.e2ee_state == E2eeBadgeState::Encrypted)
-        })
-    }
-
     pub(super) fn ensure_dm_and_conversations_loaded(&mut self, tab_id: &str) {
         // 1. Load persisted local encrypted `.vcxdm` 1:1 DM peers & history strictly
         //    under this tab's captured identity context so multi-tab identities never cross-contaminate.

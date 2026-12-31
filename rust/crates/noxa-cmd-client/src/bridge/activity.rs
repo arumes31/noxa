@@ -336,7 +336,7 @@ impl ClientUiBridge {
             let text = sanitize_display_text(&format!("{}{more} {verb}", line.names.join(", ")));
             let id = line.message_id;
             let mut found = false;
-            self.mutate_tab_message(tab_id, id, |m| {
+            self.mutate_tab_message(tab_id, ChatScope::is_channel, id, |m| {
                 m.text.clone_from(&text);
                 found = true;
             });
@@ -847,11 +847,16 @@ impl ClientUiBridge {
         };
         let key = (tab_id, str_of(data, "client_msg_id").to_owned());
         if let Some(id) = self.activity.own_dms.get(&key).copied() {
-            self.mutate_tab_message(&key.0, id, |m| {
-                if m.receipt != Some(DeliveryReceipt::Read) {
-                    m.receipt = Some(receipt);
-                }
-            });
+            self.mutate_tab_message(
+                &key.0,
+                |scope| !scope.is_channel(),
+                id,
+                |m| {
+                    if m.receipt != Some(DeliveryReceipt::Read) {
+                        m.receipt = Some(receipt);
+                    }
+                },
+            );
         }
     }
 

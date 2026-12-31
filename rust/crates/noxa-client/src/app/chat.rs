@@ -895,6 +895,10 @@ impl App {
         if scope != "direct" {
             msg.reply_to_id = reply_to_id;
         }
+        // The server stores a message with a number it already has only once.
+        if valid_operation_id(operation_id) {
+            msg.client_msg_id = operation_id.to_owned();
+        }
         self.send_chat_with_key_retry_on(cm, epoch, msg, text)
             .await
             .map_err(|e| (e, false))

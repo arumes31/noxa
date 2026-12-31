@@ -311,6 +311,7 @@ impl ClientUiBridge {
             .and_then(|hooks| hooks.detach_tab(&removed.tab_id));
         self.scoped_messages
             .retain(|(tid, _), _| tid != &removed.tab_id);
+        self.own_roles.remove(&removed.tab_id);
         self.subscriptions_asked
             .retain(|(tid, _)| tid != &removed.tab_id);
         self.older_messages

@@ -9,6 +9,7 @@ use noxa_ui::{
 };
 use serde_json::Value;
 
+use super::ChatScope;
 use super::ClientUiBridge;
 use super::chat_tools::ChatOutcome;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
@@ -169,13 +170,13 @@ impl ClientUiBridge {
     fn find_poll(&self, tab_id: &str, message_id: u64) -> Option<PollItem> {
         self.scoped_messages
             .iter()
-            .filter(|((tid, _), _)| tid == tab_id)
+            .filter(|((tid, scope), _)| tid == tab_id && scope.is_channel())
             .find_map(|(_, msgs)| msgs.iter().find(|m| m.id == message_id))
             .and_then(|m| m.poll.clone())
     }
 
     fn update_poll(&mut self, tab_id: &str, message_id: u64, f: impl Fn(&mut PollItem)) {
-        self.mutate_tab_message(tab_id, message_id, |m| {
+        self.mutate_tab_message(tab_id, ChatScope::is_channel, message_id, |m| {
             if let Some(poll) = m.poll.as_mut() {
                 f(poll);
             }
