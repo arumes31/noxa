@@ -20,11 +20,12 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
-use url::{Host, Url};
+use tokio_rustls::client::TlsStream;
+use url::Url;
 
 use crate::Error;
 use crate::operation::CancelToken;
@@ -248,79 +249,138 @@ async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, Error> {
         .map_err(|e| Error::Http(format!("connect {host}:{port}: {e}")))
 }
 
-/// Opens an HTTP `CONNECT` tunnel to `host:port`.
-///
-/// shortcut: no SOCKS and no TLS to the proxy itself, add them when someone needs them.
-async fn connect_through_proxy(
-    proxy: &Intercept,
-    from_system_settings: bool,
+trait Tunnel: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Tunnel for T {}
+
+/// Asks an HTTP proxy for a tunnel to `host:port`.
+async fn http_connect(
+    stream: &mut dyn Tunnel,
+    auth: Option<&http::HeaderValue>,
     host: &str,
     port: u16,
-) -> Result<TcpStream, Error> {
-    let uri = proxy.uri();
-    match uri.scheme_str() {
-        Some("http") => {}
-        // `https=host:port` in the Windows settings is a plain proxy for HTTPS.
-        Some("https") if from_system_settings => {}
-        // Refused before connecting: request and password would go out readable.
-        Some("https") => {
-            return Err(Error::Http(
-                "a proxy with an https:// address is not supported, use its http:// address".into(),
-            ));
-        }
-        _ => return Err(Error::Http("only HTTP proxies are supported".into())),
-    }
-    let proxy_host = uri
-        .host()
-        .unwrap_or_default()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let mut stream = connect_tcp(proxy_host, uri.port_u16().unwrap_or(80))
-        .await
-        .map_err(|e| Error::Http(format!("proxy: {e}")))?;
-
+) -> io::Result<()> {
     let target = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n").into_bytes();
-    if let Some(auth) = proxy.basic_auth() {
+    if let Some(auth) = auth {
         request.extend_from_slice(b"Proxy-Authorization: ");
         request.extend_from_slice(auth.as_bytes());
         request.extend_from_slice(b"\r\n");
     }
     request.extend_from_slice(b"\r\n");
+    stream.write_all(&request).await?;
+    stream.flush().await?;
 
-    let exchange = async {
-        stream.write_all(&request).await?;
-        let mut head = Vec::new();
-        // The server sends nothing before our TLS hello, so this ends at the head.
-        while !head.ends_with(b"\r\n\r\n") {
-            if head.len() >= MAX_PROXY_HEAD {
-                return Err(io::Error::other("answer is too long"));
-            }
-            head.push(stream.read_u8().await?);
+    let mut head = Vec::new();
+    // The server sends nothing before our TLS hello, so this ends at the head.
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= MAX_PROXY_HEAD {
+            return Err(io::Error::other("answer is too long"));
         }
-        Ok(head)
-    };
-    let head = tokio::time::timeout(DIAL_TIMEOUT, exchange)
-        .await
-        .map_err(|_| Error::Http("proxy timed out".into()))?
-        .map_err(|e| Error::Http(format!("proxy: {e}")))?;
+        head.push(stream.read_u8().await?);
+    }
     let head = String::from_utf8_lossy(&head);
     let status = head.split(' ').nth(1).unwrap_or_default();
     if !head.starts_with("HTTP/1.") || status.len() != 3 || !status.starts_with('2') {
-        let line: String = head
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(80)
-            .collect();
-        return Err(Error::Http(format!("proxy refused the connection: {line}")));
+        let line = head.lines().next().unwrap_or_default();
+        let line: String = line.chars().take(80).collect();
+        return Err(io::Error::other(format!("refused the connection: {line}")));
     }
-    Ok(stream)
+    Ok(())
+}
+
+/// Asks a SOCKS5 proxy for a connection to `host:port` (RFC 1928 and 1929).
+/// Like in Go the proxy looks the name up, for `socks5` and `socks5h` alike.
+async fn socks5_connect(
+    stream: &mut dyn Tunnel,
+    auth: Option<(&str, &str)>,
+    host: &str,
+    port: u16,
+) -> io::Result<()> {
+    // Every text has its length in one byte in front of it.
+    fn text(to: &mut Vec<u8>, value: &str, what: &str) -> io::Result<()> {
+        let len = u8::try_from(value.len());
+        to.push(len.map_err(|_| io::Error::other(format!("{what} is too long")))?);
+        to.extend_from_slice(value.as_bytes());
+        Ok(())
+    }
+    const NO_LOGIN: u8 = 0;
+    const PASSWORD: u8 = 2;
+
+    let methods: &[u8] = if auth.is_some() {
+        &[5, 2, NO_LOGIN, PASSWORD]
+    } else {
+        &[5, 1, NO_LOGIN]
+    };
+    stream.write_all(methods).await?;
+    stream.flush().await?;
+    let mut chosen = [0; 2];
+    stream.read_exact(&mut chosen).await?;
+    match (chosen, auth) {
+        ([5, NO_LOGIN], _) => {}
+        ([5, PASSWORD], Some((user, password))) => {
+            let mut login = vec![1];
+            text(&mut login, user, "the user name")?;
+            text(&mut login, password, "the password")?;
+            stream.write_all(&login).await?;
+            stream.flush().await?;
+            let mut answer = [0; 2];
+            stream.read_exact(&mut answer).await?;
+            if answer[1] != 0 {
+                return Err(io::Error::other("refused the user name or password"));
+            }
+        }
+        ([5, _], _) => return Err(io::Error::other("wants a login that is not supported")),
+        _ => return Err(io::Error::other("is no SOCKS5 proxy")),
+    }
+
+    let mut request = vec![5, 1, 0];
+    match host.parse() {
+        Ok(IpAddr::V4(ip)) => {
+            request.push(1);
+            request.extend_from_slice(&ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            request.push(4);
+            request.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            request.push(3);
+            text(&mut request, host, "the host name")?;
+        }
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await?;
+    stream.flush().await?;
+
+    let mut answer = [0; 4];
+    stream.read_exact(&mut answer).await?;
+    if answer[0] != 5 {
+        return Err(io::Error::other("is no SOCKS5 proxy"));
+    }
+    if answer[1] != 0 {
+        let reason = match answer[1] {
+            2 => "not allowed by its rules",
+            3 => "network unreachable",
+            4 => "host unreachable",
+            5 => "connection refused",
+            6 => "timed out",
+            _ => "general failure",
+        };
+        return Err(io::Error::other(format!("refused the connection: {reason}")));
+    }
+    // The address that the proxy uses, of no interest here.
+    let address = match answer[3] {
+        1 => 4,
+        4 => 16,
+        3 => usize::from(stream.read_u8().await?),
+        _ => return Err(io::Error::other("sent a broken answer")),
+    };
+    stream.read_exact(&mut vec![0; address + 2]).await?;
+    Ok(())
 }
 
 impl UpdateTransport for HttpsUpdateTransport {
@@ -330,6 +390,62 @@ impl UpdateTransport for HttpsUpdateTransport {
 }
 
 impl HttpsUpdateTransport {
+    async fn tls<S: Tunnel>(&self, host: &str, stream: S) -> Result<TlsStream<S>, Error> {
+        let name = ServerName::try_from(host.to_owned())
+            .map_err(|_| Error::Http("invalid TLS server name".into()))?;
+        let tls = self.tls.get_or_init(|| tls_connector(system_roots()));
+        tokio::time::timeout(DIAL_TIMEOUT, tls.connect(name, stream))
+            .await
+            .map_err(|_| Error::Http("TLS handshake timed out".into()))?
+            .map_err(|e| Error::Http(format!("TLS handshake: {e}")))
+    }
+
+    /// Opens a connection to `host:port` that `proxy` passes on.
+    async fn connect_through_proxy(
+        &self,
+        proxy: &Intercept,
+        from_system_settings: bool,
+        host: &str,
+        port: u16,
+    ) -> Result<Box<dyn Tunnel>, Error> {
+        let failed = |e: Error| Error::Http(format!("proxy: {e}"));
+        let uri = proxy.uri();
+        let (encrypted, socks, default_port) = match uri.scheme_str() {
+            Some("http") => (false, false, 80),
+            // `https=host:port` in the Windows settings is a plain proxy for HTTPS.
+            Some("https") if from_system_settings => (false, false, 80),
+            Some("https") => (true, false, 443),
+            Some("socks5" | "socks5h") => (false, true, 1080),
+            _ => {
+                return Err(Error::Http(
+                    "only HTTP, HTTPS and SOCKS5 proxies are supported".into(),
+                ));
+            }
+        };
+        let proxy_host = uri.host().unwrap_or_default();
+        let proxy_host = proxy_host.trim_start_matches('[').trim_end_matches(']');
+        let tcp = connect_tcp(proxy_host, uri.port_u16().unwrap_or(default_port))
+            .await
+            .map_err(failed)?;
+        let mut stream: Box<dyn Tunnel> = if encrypted {
+            Box::new(self.tls(proxy_host, tcp).await.map_err(failed)?)
+        } else {
+            Box::new(tcp)
+        };
+        let exchange = async {
+            if socks {
+                socks5_connect(&mut *stream, proxy.raw_auth(), host, port).await
+            } else {
+                http_connect(&mut *stream, proxy.basic_auth(), host, port).await
+            }
+        };
+        tokio::time::timeout(DIAL_TIMEOUT, exchange)
+            .await
+            .map_err(|_| Error::Http("proxy timed out".into()))?
+            .map_err(|e| Error::Http(format!("proxy: {e}")))?;
+        Ok(stream)
+    }
+
     async fn send_once(&self, req: UpdateRequest) -> Result<UpdateResponse, Error> {
         let scheme = req.url.scheme();
         let use_tls = match scheme {
@@ -341,10 +457,6 @@ impl HttpsUpdateTransport {
                 )));
             }
         };
-        let url_host = req
-            .url
-            .host()
-            .ok_or_else(|| Error::UrlPolicy("invalid update URL".into()))?;
         let host_str = req
             .url
             .host_str()
@@ -371,11 +483,12 @@ impl HttpsUpdateTransport {
         } else {
             None
         };
-        let tcp = match &proxy {
+        let stream: Box<dyn Tunnel> = match &proxy {
             Some((proxy, from_system_settings)) => {
-                connect_through_proxy(proxy, *from_system_settings, direct_host, port).await?
+                self.connect_through_proxy(proxy, *from_system_settings, direct_host, port)
+                    .await?
             }
-            None => connect_tcp(direct_host, port).await?,
+            None => Box::new(connect_tcp(direct_host, port).await?),
         };
 
         let path_and_query = match req.url.query() {
@@ -402,20 +515,9 @@ impl HttpsUpdateTransport {
             .map_err(|e| Error::Http(format!("create request: {e}")))?;
 
         if use_tls {
-            let server_name = match url_host {
-                Host::Ipv4(v4) => ServerName::IpAddress(v4.into()),
-                Host::Ipv6(v6) => ServerName::IpAddress(v6.into()),
-                Host::Domain(domain) => ServerName::try_from(domain.to_owned())
-                    .map_err(|_| Error::Http("invalid TLS server name".into()))?,
-            };
-            let tls = self.tls.get_or_init(|| tls_connector(system_roots()));
-            let tls_stream = tokio::time::timeout(DIAL_TIMEOUT, tls.connect(server_name, tcp))
-                .await
-                .map_err(|_| Error::Http("TLS handshake timed out".into()))?
-                .map_err(|e| Error::Http(format!("TLS handshake: {e}")))?;
-            drive_http1(tls_stream, http_req).await
+            drive_http1(self.tls(direct_host, stream).await?, http_req).await
         } else {
-            drive_http1(tcp, http_req).await
+            drive_http1(stream, http_req).await
         }
     }
 }
