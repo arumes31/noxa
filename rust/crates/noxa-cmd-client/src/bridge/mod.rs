@@ -96,6 +96,10 @@ enum PendingConfirmAction {
         msg_id: u64,
     },
     OpenInvite(invite_links::Invite),
+    SecureRecovery {
+        tab_id: String,
+        cancel: bool,
+    },
 }
 
 /// Optional dependency overrides for constructing a [`ClientUiBridge`].

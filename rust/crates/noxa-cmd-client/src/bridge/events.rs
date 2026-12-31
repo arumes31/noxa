@@ -206,6 +206,8 @@ pub enum BridgeAsyncOutcome {
         tab_id: String,
         result: Result<Vec<DeviceInfo>, String>,
     },
+    /// What a recovery of secure messaging did, or why it did not.
+    SecureRecovery(Result<&'static str, String>),
     DeviceRevokeCompleted {
         tab_id: String,
         device_id: String,

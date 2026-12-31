@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_client::app::AppConfig;
 use noxa_client::identity::IdentityManager;
-use noxa_client::ratchet::RatchetSessionManager;
+use noxa_client::ratchet::{RatchetConsumer, RatchetSessionManager};
 use noxa_client::runtime::ConnManager;
 use noxa_client::settings::default_settings;
 use noxa_client::tofu::KnownServers;
@@ -314,18 +314,27 @@ pub async fn login(server: &Server, clients: &mut [Client], i: usize) {
 
 /// Waits until client `i` can send and receive secure messages.
 pub async fn secure(server: &Server, clients: &mut [Client], i: usize) {
+    let consumer = started(server, clients, i).await;
+    // The first pass publishes the keys in the background; join it.
+    let ready = tokio::task::spawn_blocking(move || consumer.drain().map(drop));
+    if let Err(err) = ready.await.unwrap() {
+        panic!("the keys were not published: {err}\n{}", server.log());
+    }
+}
+
+/// Waits until the login of client `i` started secure messaging.
+pub async fn started(server: &Server, clients: &mut [Client], i: usize) -> Arc<RatchetConsumer> {
     // A new device registers itself after its first login.
     until("this device has an id", server, clients, |clients| {
         !clients[i].cm().session_snapshot().device_id.is_empty()
     })
     .await;
-    // Published keys are what lets the others write to this device.
     let end = Instant::now() + LONG;
     // Only look: `Client::ratchet` would start what the login must start.
-    let consumer = loop {
+    loop {
         let client = &clients[i];
         if let Some(consumer) = client.hooks.active_ratchet_consumer(&client.cm()) {
-            break consumer;
+            return consumer;
         }
         assert!(
             Instant::now() < end,
@@ -333,11 +342,6 @@ pub async fn secure(server: &Server, clients: &mut [Client], i: usize) {
             server.log()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    // The first pass publishes the keys in the background; join it.
-    let ready = tokio::task::spawn_blocking(move || consumer.drain().map(drop));
-    if let Err(err) = ready.await.unwrap() {
-        panic!("the keys were not published: {err}\n{}", server.log());
     }
 }
 
@@ -391,6 +395,10 @@ impl World {
     pub async fn new() -> Option<Self> {
         let base = std::env::var("NOXA_TEST_DATABASE_URL").unwrap_or_default();
         if base.trim().is_empty() {
+            assert!(
+                std::env::var_os("NOXA_TEST_REQUIRE_DATABASE").is_none(),
+                "NOXA_TEST_DATABASE_URL is required here"
+            );
             eprintln!("NOXA_TEST_DATABASE_URL not set; skipping the test with a real server");
             return None;
         }
@@ -451,6 +459,14 @@ impl World {
 
     pub fn client(&self, folder: &'static str, nickname: &'static str) -> Client {
         Client::new(&self.dir, folder, nickname)
+    }
+
+    /// Brings the identity of the client in `from` to the new one in `to`, as an
+    /// identity backup does.
+    pub fn restore_identity(&self, from: &str, to: &str) {
+        let (backup, _) = identity(&self.dir, from).active_identity().unwrap();
+        let there = identity(&self.dir, to);
+        there.adopt_imported_identity(backup, "Ada").unwrap();
     }
 
     /// A second device of Ada in `folder`, approved by the one in `ada`.
