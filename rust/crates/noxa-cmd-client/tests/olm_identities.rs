@@ -1,4 +1,5 @@
-//! The same account on another computer, through the real server.
+//! The same account on another computer, with its identity or with a new one,
+//! through the real server.
 #![forbid(unsafe_code)]
 
 mod real_server;
@@ -84,4 +85,40 @@ async fn a_restored_identity_writes_from_another_computer() {
     .await;
     exchange(&world.server, &mut clients, 0, &ben, "from the restored").await;
     exchange(&world.server, &mut clients, 1, &ada, "to the restored").await;
+}
+
+/// The contact stays blocked until the user compared the new key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_identity_of_a_contact_needs_consent() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let mut clients = two_who_talk(&world).await;
+    let device = clients[0].cm().session_snapshot().device_id;
+    // Ada signs this device out and starts again without a backup.
+    world.sign_out(&device).await;
+    clients[0] = world.client("ada-new", "Ada");
+    login(&world.server, &mut clients, 0).await;
+    secure(&world.server, &mut clients, 0).await;
+    assert_ne!(clients[0].cm().session_snapshot().device_id, device);
+
+    let (ada, ben) = (world.ada.0.clone(), world.ben.0.clone());
+    clients[0].open(&ben);
+    clients[1].send(&ada, "before the consent");
+    until("asked", &world.server, &mut clients, |all| {
+        matches!(all[1].bridge.ui_state().dialog, DialogState::Confirm(_))
+    })
+    .await;
+    // Time for anything that would go out anyway.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    until("nothing is sent", &world.server, &mut clients, |all| {
+        assert!(!all[0].texts().contains(&"before the consent"));
+        std::time::Instant::now() > end
+    })
+    .await;
+
+    confirm(&mut clients[1], "Security key of Ada changed");
+    exchange(&world.server, &mut clients, 1, &ada, "after the consent").await;
+    exchange(&world.server, &mut clients, 0, &ben, "from the new key").await;
+    assert!(!clients[0].texts().contains(&"before the consent"));
 }

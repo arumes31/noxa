@@ -38,9 +38,9 @@ pub use chat_e2ee::{
     RequestFailure, SCOPE_KEY_RETRY, SCOPE_KEY_WAIT, ScopeDecryptWork, ScopeKeyStore,
     TrustResetHook, contact_safety_number, dm_history_key, finish_event_field, json_int64,
     json_uint32, open_dm, open_file, open_file_limited, open_scope, opened_chat_text,
-    parse_dm_public_key, present_chat, rewrap_chat, scope_of, seal_channel_key_anonymous, seal_dm,
-    seal_file, seal_scope, sealed_attachment_size_for_plaintext, signed_e2e_key_record,
-    unseal_channel_key, verified_mode,
+    parse_dm_public_key, pinned_safety_number, present_chat, rewrap_chat, scope_of,
+    seal_channel_key_anonymous, seal_dm, seal_file, seal_scope,
+    sealed_attachment_size_for_plaintext, signed_e2e_key_record, unseal_channel_key, verified_mode,
 };
 pub use device_revocations::{
     OwnDeviceRevocations, OwnRevocationsStore, own_revocations_path, read_own_revocations,
@@ -52,9 +52,9 @@ pub use devices::{
     build_cancel_device_link_request, build_confirm_device_request, build_create_link_request,
     build_decide_device_link_request, build_device_link_view, build_list_devices_request,
     build_publish_key_claim_request, build_rename_device_request, build_report_read_request,
-    build_signed_revoke_request, compute_passkey_endorsements, connected_host, device_link_qr,
-    mark_trusted_devices, mark_unconfirmed_devices, own_device_listed, passkey_rp_host,
-    process_device_event, resolve_revoke_signing_key, same_host, valid_claimed_device_keys,
+    build_signed_revoke_request, connected_host, device_link_qr, mark_trusted_devices,
+    mark_unconfirmed_devices, own_device_listed, process_device_event, resolve_revoke_signing_key,
+    same_host, valid_claimed_device_keys,
 };
 pub use dm_binding::{
     ERR_DEVICE_UNCONFIRMED, encrypt_failure, is_recipient_devices_stale, is_recipient_key_stale,

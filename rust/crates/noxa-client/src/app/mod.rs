@@ -944,9 +944,10 @@ impl App {
                 mark_unconfirmed_devices(&mut views, &snap.device_id, &trusted);
             }
         }
+        let own_id = cm.session_snapshot().device_id;
         let listed: Vec<DeviceInfo> = views.iter().map(|v| v.info.clone()).collect();
         Ok(DeviceList {
-            own_key_differs: !own_device_listed(&listed, &own_key),
+            own_key_differs: !own_device_listed(&listed, &own_id, &own_key),
             own_fingerprint: key_fingerprint(&own_key),
             devices: views,
         })
@@ -963,10 +964,10 @@ impl App {
         x25519_public: &str,
     ) -> Result<DeviceInfo, String> {
         let cm = self.require_tab_cm(tab_id)?;
-        let snap = cm.session_snapshot();
         let identity = cm.identity()?;
         let devices = self.device_list(&cm).await?;
-        if !own_device_listed(&devices, &identity.public_key) {
+        let snap = cm.session_snapshot();
+        if !own_device_listed(&devices, &snap.device_id, &identity.public_key) {
             return Err(
                 "the server lists a wrong key for this device; nothing was confirmed".to_owned(),
             );
@@ -1017,11 +1018,17 @@ impl App {
             )
             .await
             .map_err(|e| e.to_string())?;
-        let res = decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string())?;
+        let mut res = decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string())?;
         if res.action != DEVICE_ACTION_LIST {
             return Err("invalid device list response".to_owned());
         }
         cm.remember_current_device(epoch, &res.devices);
+        // Which one is this device is known from the session, not from a flag
+        // that every list can set anew.
+        let own_id = cm.session_snapshot().device_id;
+        for device in &mut res.devices {
+            device.current = !own_id.is_empty() && device.device_id == own_id;
+        }
         Ok(res.devices)
     }
 

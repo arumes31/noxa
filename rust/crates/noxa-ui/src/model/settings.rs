@@ -310,6 +310,12 @@ impl Default for SettingsDraft {
 }
 
 impl SettingsDraft {
+    /// Forgets the devices of a server and the warning about them.
+    pub fn clear_linked_devices(&mut self) {
+        self.linked_devices.clear();
+        self.own_key_warning = None;
+    }
+
     pub fn from_settings(settings: Settings) -> Self {
         let speech_locale = SpeechLocale::from_code(&settings.speech_language);
         Self {

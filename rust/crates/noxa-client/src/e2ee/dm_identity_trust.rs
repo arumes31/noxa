@@ -44,6 +44,8 @@ pub const MAX_DECLINED_RECORDS: usize = 4096;
 
 /// Default timeout for waiting on a user confirmation dialog (`peerConfirmationTimeout`).
 pub const PEER_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a declined identity is not asked about again by itself.
+const DECLINE_QUIET: Duration = Duration::from_secs(10 * 60);
 
 /// Persisted trust pin for one `(local_identity, server, peer_uid)` triple
 /// (`dmIdentityPin`).
@@ -75,6 +77,12 @@ pub struct ContactIdentityChange {
     pub contact: String,
     pub old_fingerprint: String,
     pub new_fingerprint: String,
+    /// The safety number of both sides with the old key.
+    #[serde(default)]
+    pub old_number: String,
+    /// The number that both encryption dialogs show with the new key.
+    #[serde(default)]
+    pub new_number: String,
 }
 
 /// Callback asking the UI/user whether a contact's changed signing key should
@@ -94,6 +102,7 @@ struct PendingPeerConfirmation {
 
 struct RegistryState {
     serial: u64,
+    shut_down: bool,
     pending: HashMap<String, PendingPeerConfirmation>,
 }
 
@@ -116,6 +125,7 @@ impl PeerConfirmationRegistry {
         Self {
             state: Arc::new(Mutex::new(RegistryState {
                 serial: 0,
+                shut_down: false,
                 pending: HashMap::new(),
             })),
         }
@@ -130,7 +140,7 @@ impl PeerConfirmationRegistry {
         mut change: ContactIdentityChange,
     ) -> Option<(ContactIdentityChange, Receiver<bool>)> {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if st.pending.len() >= MAX_PENDING_CONFIRMATIONS {
+        if st.shut_down || st.pending.len() >= MAX_PENDING_CONFIRMATIONS {
             return None;
         }
         st.serial = st.serial.wrapping_add(1);
@@ -153,10 +163,30 @@ impl PeerConfirmationRegistry {
         st.pending.get(id).map(|p| p.change.clone())
     }
 
+    /// The oldest change that still waits for the user.
+    #[must_use]
+    pub fn first(&self) -> Option<ContactIdentityChange> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.pending
+            .values()
+            .map(|p| &p.change)
+            .min_by_key(|c| c.request_id.parse::<u64>().unwrap_or(u64::MAX))
+            .cloned()
+    }
+
     /// Removes a pending request without answering it.
     pub fn close(&self, id: &str) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.pending.remove(id);
+    }
+
+    /// Answers every open question with no and lets nobody ask again: a
+    /// waiting question would keep the closing program alive.
+    pub fn shut_down(&self) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.shut_down = true;
+        // Whoever waits sees the closed channel, which counts as no.
+        st.pending.clear();
     }
 
     /// Delivers a dialog decision. Returns `false` for unknown, expired, or
@@ -205,14 +235,32 @@ impl PeerConfirmationRegistry {
         emitter: ChangeEventEmitter,
         timeout: Duration,
     ) -> PeerChangeConfirmer {
+        self.numbered_confirmer(emitter, timeout, |_, _| Some(String::new()))
+    }
+
+    /// [`Self::frontend_confirmer`] that also shows the safety numbers with
+    /// the old and the new key. `number` gets the contact and the fingerprint
+    /// of a signing key; without both numbers nobody is asked: that is a no.
+    pub fn numbered_confirmer(
+        &self,
+        emitter: ChangeEventEmitter,
+        timeout: Duration,
+        number: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static,
+    ) -> PeerChangeConfirmer {
         let reg = self.clone();
         Arc::new(move |server, uid, old_fp, new_fp| {
+            let (Some(old_number), Some(new_number)) = (number(uid, old_fp), number(uid, new_fp))
+            else {
+                return false;
+            };
             let Some((change, rx)) = reg.open(ContactIdentityChange {
                 request_id: String::new(),
                 server: server.to_owned(),
                 contact: uid.to_owned(),
                 old_fingerprint: old_fp.to_owned(),
                 new_fingerprint: new_fp.to_owned(),
+                old_number,
+                new_number,
             }) else {
                 return false;
             };
@@ -382,6 +430,24 @@ impl DmTrustStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&key)
+    }
+
+    /// Whether the user declined the contact's waiting new identity within the
+    /// last ten minutes (`recentlyDeclined`).
+    #[must_use]
+    pub fn recently_declined(&self, target: &PinTarget, uid: &str) -> bool {
+        let Ok(pin) = self.read_pin(&target.path) else {
+            return false;
+        };
+        let Ok(record) = parse_key_record(&pin.pending, uid) else {
+            return false;
+        };
+        let key = format!("{}\x00{}", target.path.display(), record.fingerprint());
+        self.declined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < DECLINE_QUIET)
     }
 
     /// Verifies `encoded` against the persistent trust pin at `target`

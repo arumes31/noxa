@@ -9,6 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use noxa_client::{AUTO_AWAY_SENTINEL, Settings};
 use noxa_client_win32::local_offset_minutes;
+use noxa_netproto::DEVICE_EVENT_LINKED;
 use noxa_ui::{
     ChatMessageItem, ComposerScope, DeliveryReceipt, E2eeBadgeState, PokeEntry, PresenceStatus,
     ToastTone, sanitize_display_text,
@@ -1144,6 +1145,20 @@ impl ClientUiBridge {
         };
         let hash = announcement_hash(&text);
         self.change_settings(|s| s.dismissed_announcement.clone_from(&hash));
+    }
+
+    /// Nothing is confirmed here, whatever proof the server sends along: only
+    /// the user can, by comparing the device's number.
+    pub(super) fn event_device_event(&mut self, payload: &Value) {
+        if str_of(&parse_json_payload(payload), "event") == DEVICE_EVENT_LINKED {
+            self.push_toast(
+                "New device",
+                "A new device signed in to your account. It can read your private messages only \
+                 after you confirm it. Check it in Settings → Devices & E2EE Trust, and revoke it \
+                 there if it is not yours.",
+                ToastTone::Warn,
+            );
+        }
     }
 
     pub(super) fn event_device_revoked(&mut self, tab_id: Option<&str>, payload: &Value) {

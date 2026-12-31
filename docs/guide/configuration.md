@@ -420,10 +420,10 @@ a visible notification.
 **Direct messages, voice and calls.** Direct messages are end-to-end
 encrypted with Olm for every confirmed device of both people, so they reach
 the desktop and the phone (see [Encryption](security.md#encryption)). Contacts verify each device against the identity they pinned: the
-account's first desktop, and devices it approved. After passkey sign-in, a connected trusted desktop automatically confirms the
-new device for direct messages after verifying the server's passkey proof. The proof's relying party must match the server name the desktop connected to (a desktop connected by IP address never auto-confirms), and a revoked device cannot appear in its approval chain.
-If no trusted desktop is online, that endorsement waits until one connects;
-manual confirmation remains available in **Connections → PWA / Mobile login**. When you approve a phone, the desktop can copy
+account's first desktop, and devices it approved. A passkey only signs a new
+device in. It never gives the device your direct messages: confirm it yourself
+in **Settings → Devices & E2EE Trust** on the desktop or under **You** in the web
+app, after comparing its number. When you approve a phone, the desktop can copy
 recent direct-message history to it (90 days by default; up to 10,000
 messages and 50 MB, deleted from the server when the phone has it or after
 24 hours). Copied records are marked as copied history. Disappearing messages are never copied. Updated apps send
