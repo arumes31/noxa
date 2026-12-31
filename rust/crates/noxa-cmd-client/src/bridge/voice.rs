@@ -545,7 +545,7 @@ impl ClientUiBridge {
 
     /// Keeps the user's choice and passes it on. There is one for channels and
     /// private calls: whoever is muted stays muted when a call begins or ends.
-    fn choose_audio(&mut self, tab: String, muted: bool, deafened: bool) {
+    pub(super) fn choose_audio(&mut self, tab: String, muted: bool, deafened: bool) {
         self.tab_muted_fallback
             .insert(tab.clone(), (muted, deafened));
         self.voice.send(Command::Audio {

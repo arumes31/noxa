@@ -164,6 +164,7 @@ impl ClientUiBridge {
     pub(super) fn apply_async_outcome(&mut self, outcome: BridgeAsyncOutcome) {
         match outcome {
             BridgeAsyncOutcome::Chat(outcome) => self.outcome_chat(outcome),
+            BridgeAsyncOutcome::Session(outcome) => self.outcome_session(outcome),
             BridgeAsyncOutcome::ConnectCompleted {
                 attempt_id,
                 reconnect_tab_id,

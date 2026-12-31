@@ -124,6 +124,8 @@ impl fmt::Debug for BridgeEvent {
 pub enum BridgeAsyncOutcome {
     /// Composer tools and attachments.
     Chat(super::chat_tools::ChatOutcome),
+    /// Sign-ins restored after an update.
+    Session(super::update_session::SessionOutcome),
     ConnectCompleted {
         attempt_id: u64,
         reconnect_tab_id: Option<String>,

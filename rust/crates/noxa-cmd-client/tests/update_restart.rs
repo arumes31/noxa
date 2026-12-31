@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! When the client restarts into an update, and what it carries over.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -387,6 +388,9 @@ impl UpdateSession for FakeSession {
     }
     fn protector(&self) -> &dyn SecretProtector {
         self
+    }
+    fn capture_audio(&self, _: HashMap<String, AudioPrivacyState>) -> AudioPrivacyState {
+        AudioPrivacyState::default()
     }
     fn restored(&self, result: RestoreConnectionResult) {
         assert!(result.attempted);

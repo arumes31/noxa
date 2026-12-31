@@ -38,6 +38,7 @@ mod settings;
 mod speech;
 mod subscriptions;
 mod tabs;
+mod update_session;
 mod updater;
 mod voice;
 mod voice_call;
@@ -303,6 +304,8 @@ pub struct ClientUiBridge {
     reconnect_coordinator: Arc<ReconnectCoordinator>,
     update_session: Option<Arc<dyn UpdateSession>>,
     update_session_restored: bool,
+    /// Views and drafts of before the update whose sign-in is still to come.
+    update_views: Vec<update_session::SavedView>,
     update_restart: UpdateRestart,
     launch_inbox: Option<Arc<LaunchInbox>>,
     waiting_link: Option<deep_link::WaitingLink>,
@@ -789,6 +792,7 @@ impl ClientUiBridge {
             )),
             update_session: None,
             update_session_restored: false,
+            update_views: Vec::new(),
             update_restart: UpdateRestart::default(),
             launch_inbox: cfg.launch_inbox,
             waiting_link: None,

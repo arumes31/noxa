@@ -426,6 +426,7 @@ impl ClientUiBridge {
         } else {
             UpdaterPhase::Error
         };
+        self.reset_update_views();
         self.ui_state.updater.cancelling = false;
         self.ui_state.updater.error_message = Some(error.clone());
         self.push_toast("Update restart failed", &error, ToastTone::Error);

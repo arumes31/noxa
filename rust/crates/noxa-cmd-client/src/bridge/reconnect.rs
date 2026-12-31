@@ -4,9 +4,12 @@
 //! previous version has closed. What is captured and how it is restored belongs
 //! to the [`UpdateSession`] given to [`ClientUiBridge::set_update_session`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use noxa_client_updater::{ReconnectBackend, RestoreConnectionResult, SecretProtector};
+use noxa_client_updater::{
+    AudioPrivacyState, ReconnectBackend, RestoreConnectionResult, SecretProtector,
+};
 
 use super::ClientUiBridge;
 
@@ -18,6 +21,9 @@ pub trait UpdateSession: Send + Sync {
     fn protector(&self) -> &dyn SecretProtector;
     /// Receives the outcome of the restoration after an update start.
     fn restored(&self, result: RestoreConnectionResult);
+    /// Takes the mute of all tabs, right before the capture, and returns that of
+    /// the tab which signs in first.
+    fn capture_audio(&self, tabs: HashMap<String, AudioPrivacyState>) -> AudioPrivacyState;
 }
 
 impl ClientUiBridge {
@@ -67,28 +73,14 @@ impl ClientUiBridge {
         let (Some(updater), Some(session)) = (&self.updater, &self.update_session) else {
             return Ok(());
         };
-        let (muted, deafened, muted_before_deafen) =
-            self.ui_state
-                .active_server()
-                .map_or((false, false, false), |srv| {
-                    let (muted, deafened) = srv.active_call.as_ref().map_or_else(
-                        || {
-                            self.tab_muted_fallback
-                                .get(&srv.tab_id)
-                                .copied()
-                                .unwrap_or_default()
-                        },
-                        |call| (call.mic_muted, call.deafened),
-                    );
-                    let before = self.pre_deafen_muted.get(&srv.tab_id).copied();
-                    (muted, deafened, before.unwrap_or(muted))
-                });
+        self.save_update_views()?;
+        let audio = session.capture_audio(self.audio_by_tab());
         updater
             .prepare_update_reconnect(
                 &self.reconnect_coordinator,
-                muted,
-                deafened,
-                muted_before_deafen,
+                audio.muted,
+                audio.deafened,
+                audio.muted_before_deafen,
                 session.backend(),
                 session.protector(),
             )
