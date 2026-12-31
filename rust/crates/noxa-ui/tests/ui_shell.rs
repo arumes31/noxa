@@ -124,6 +124,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
                 total_votes: 6,
                 multi_select: false,
                 closed: false,
+                ..Default::default()
             }),
             link_preview: (i == 0).then(|| LinkPreviewCard {
                 kind: LinkPreviewKind::YouTube,

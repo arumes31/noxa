@@ -14,7 +14,7 @@ use noxa_client::runtime::EventSink;
 use noxa_client_updater::UpdateInfo;
 use noxa_netproto::{
     AuditLogResponse, BanListResponse, ChannelInviteResult, ChatHistoryResponse,
-    ConversationResult, DeviceInfo, RoleState, WebhookResult,
+    ConversationResult, DeviceInfo, PollState, RoleState, WebhookResult,
 };
 use noxa_ui::{ActiveCallState, ReplyPreview, ScreenShareSourceItem, UpdaterPhase};
 use serde_json::Value;
@@ -262,6 +262,11 @@ pub enum BridgeAsyncOutcome {
         tab_id: String,
         new_revision: Option<i64>,
         result: Result<String, String>,
+    },
+    PollLoaded {
+        tab_id: String,
+        message_id: u64,
+        result: Result<PollState, String>,
     },
 }
 

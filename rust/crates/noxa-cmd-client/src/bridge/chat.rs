@@ -8,7 +8,7 @@ use noxa_client::e2ee::{DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, open_scope, unsea
 use noxa_client::ratchet::new_client_msg_id;
 use noxa_client::security::external_url::external_url;
 use noxa_netproto::{
-    ChannelKey, ChatBroadcast, ChatHistoryEntry, ChatHistoryResponse, ChatKeyBundle, PollRequest,
+    ChannelKey, ChatBroadcast, ChatHistoryEntry, ChatHistoryResponse, ChatKeyBundle,
 };
 use noxa_ui::{
     CenterViewMode, ChatMessageItem, ComposerScope, ConfirmDialogState, DialogState,
@@ -28,6 +28,7 @@ use super::helpers::{
     current_unix_ms, format_unix_ms_timestamp, json_u64, normalize_unix_ms, parse_json_payload,
     shorten_uid,
 };
+use super::polls::poll_from_text;
 use super::{ChatScope, ClientUiBridge, PendingConfirmAction};
 
 pub(super) fn extract_message_text(payload: &Value) -> String {
@@ -85,6 +86,16 @@ fn recompute_thread_counts(messages: &mut [ChatMessageItem]) {
     for msg in messages.iter_mut() {
         msg.thread_count = counts.get(&msg.id).copied().unwrap_or(0);
     }
+}
+
+/// Prefixes `text` with a Markdown quote of the message it answers.
+fn quote_reply(reply: &ReplyPreview, text: &str) -> String {
+    let excerpt = reply
+        .excerpt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("> {}: {excerpt}\n\n{text}", reply.author_name)
 }
 
 impl ClientUiBridge {
@@ -583,7 +594,19 @@ impl ClientUiBridge {
             None
         };
 
-        let (clean_text, attachments) = extract_file_attachments(&text);
+        let poll = if is_dm {
+            None
+        } else {
+            poll_from_text(id, &text)
+        };
+        // The card replaces the raw definition, also in previews.
+        let text = poll.as_ref().map_or(text, |p| p.question.clone());
+        let (clean_text, attachments) = if poll.is_some() {
+            (String::new(), Vec::new())
+        } else {
+            extract_file_attachments(&text)
+        };
+        let has_poll = poll.is_some();
         let item = ChatMessageItem {
             id,
             author_uid: author_uid.to_owned(),
@@ -596,6 +619,7 @@ impl ClientUiBridge {
             e2ee_state,
             reply_to,
             attachments,
+            poll,
             ..Default::default()
         };
 
@@ -629,6 +653,9 @@ impl ClientUiBridge {
         scoped.push(item);
         if reply_to_id > 0 {
             recompute_thread_counts(scoped);
+        }
+        if has_poll {
+            self.request_poll(&tab_id, id, "get", Vec::new());
         }
 
         if let Some(dm_id) = dm_id_opt {
@@ -979,27 +1006,6 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_vote_poll(&mut self, poll_id: String, option_id: String) {
-        if let (Ok(msg_id), Ok(choice)) = (poll_id.parse::<i64>(), option_id.parse::<i64>())
-            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
-            && self.app.connected()
-        {
-            let app = Arc::clone(&self.app);
-            let _ = self.spawn_task(async move {
-                let _ = app
-                    .poll_for_tab(
-                        &tab_id,
-                        PollRequest {
-                            message_id: msg_id,
-                            action: "vote".to_owned(),
-                            choices: vec![choice],
-                        },
-                    )
-                    .await;
-            });
-        }
-    }
-
     pub(super) fn action_open_link_url(&mut self, raw_url: String) {
         match external_url(&raw_url) {
             Some(validated) => {
@@ -1030,6 +1036,53 @@ impl ClientUiBridge {
         }
     }
 
+    /// Resolves the wire scope, target, and message store of a composer send, or
+    /// the toast title and reason why it must not be sent.
+    fn resolve_send_target(
+        &self,
+        target_idx: usize,
+        channel_id: i64,
+        dm_id: Option<&str>,
+        scope: ComposerScope,
+    ) -> Result<(&'static str, String, ChatScope), (&'static str, &'static str)> {
+        let srv = &self.ui_state.servers[target_idx];
+        match scope {
+            ComposerScope::Server => Ok(("global", String::new(), ChatScope::Channel(0))),
+            ComposerScope::Channel => {
+                let ch = if channel_id > 0 {
+                    channel_id
+                } else {
+                    srv.active_channel_id
+                };
+                if ch <= 0 {
+                    return Err(("Channel required", "Select a channel first."));
+                }
+                Ok(("channel", ch.to_string(), ChatScope::Channel(ch)))
+            }
+            ComposerScope::Direct => {
+                // Privacy guard: never silently fall back to the last opened DM
+                // when no explicit recipient was passed by the caller.
+                let Some(dm_id) = dm_id.map(str::trim).filter(|id| !id.is_empty()) else {
+                    return Err((
+                        "Direct message recipient required",
+                        "Select a direct-message recipient first.",
+                    ));
+                };
+                let conv = srv
+                    .dm_conversations
+                    .iter()
+                    .find(|d| d.id == dm_id || (!d.peer_uid.is_empty() && d.peer_uid == dm_id));
+                let msg_scope =
+                    ChatScope::Dm(conv.map_or_else(|| dm_id.to_owned(), |c| c.id.clone()));
+                Ok(match conv {
+                    Some(c) if c.is_group => ("group", c.id.clone(), msg_scope),
+                    Some(c) if !c.peer_uid.is_empty() => ("direct", c.peer_uid.clone(), msg_scope),
+                    _ => ("direct", dm_id.to_owned(), msg_scope),
+                })
+            }
+        }
+    }
+
     pub(super) fn send_message_for_tab(
         &mut self,
         tab_id: String,
@@ -1043,139 +1096,91 @@ impl ClientUiBridge {
         if trimmed.is_empty() {
             return;
         }
-        let target_idx = self
+        // Never fall back to another server: the text was written for this tab.
+        let Some(target_idx) = self
             .ui_state
             .servers
             .iter()
-            .position(|s| s.tab_id == tab_id)
-            .or_else(|| {
-                (!self.ui_state.servers.is_empty()).then_some(
-                    self.ui_state
-                        .active_server_idx
-                        .min(self.ui_state.servers.len() - 1),
-                )
-            });
+            .position(|s| !tab_id.is_empty() && s.tab_id == tab_id)
+        else {
+            self.push_toast(
+                "Message not sent",
+                "The server tab for this message is no longer open.",
+                ToastTone::Error,
+            );
+            return;
+        };
         if scope == ComposerScope::Direct && !self.dm_e2ee_supported {
             let err = "E2EE direct-message encryption hooks are not configured in this headless host build.";
-            if let Some(idx) = target_idx {
-                self.ui_state.servers[idx].send_error = Some(err.to_owned());
-            }
+            self.ui_state.servers[target_idx].send_error = Some(err.to_owned());
             self.push_toast("Direct messages unavailable", err, ToastTone::Error);
             return;
         }
-        let mut scope_changed = false;
-        let reply_preview = if let Some(idx) = target_idx {
-            let srv = &mut self.ui_state.servers[idx];
-            if scope == ComposerScope::Server && srv.composer_scope != ComposerScope::Server {
-                srv.composer_scope = ComposerScope::Server;
-                scope_changed = true;
-            }
-            srv.last_submitted_draft
-                .take()
-                .and_then(|(_, r)| r)
-                .or_else(|| {
-                    reply_to_id.and_then(|rid| {
-                        srv.messages
-                            .iter()
-                            .find(|m| m.id == rid)
-                            .map(|m| ReplyPreview {
-                                message_id: m.id,
-                                author_name: m.author_name.clone(),
-                                excerpt: m.text.chars().take(120).collect(),
-                            })
-                    })
+        let (wire_scope, target, msg_scope) =
+            match self.resolve_send_target(target_idx, channel_id, dm_id.as_deref(), scope) {
+                Ok(resolved) => resolved,
+                Err((title, err)) => {
+                    let srv = &mut self.ui_state.servers[target_idx];
+                    srv.send_error = Some(err.to_owned());
+                    let reply = srv.last_submitted_draft.take().and_then(|(_, r)| r);
+                    srv.restore_failed_send(text, reply);
+                    self.push_toast(title, err, ToastTone::Warn);
+                    return;
+                }
+            };
+        let is_group_conversation = wire_scope == "group";
+
+        let srv = &mut self.ui_state.servers[target_idx];
+        let scope_changed =
+            scope == ComposerScope::Server && srv.composer_scope != ComposerScope::Server;
+        if scope_changed {
+            srv.composer_scope = ComposerScope::Server;
+        }
+        // The parent must belong to the conversation the message goes to, so a
+        // stale reply can never carry text of another chat along.
+        let draft_reply = srv.last_submitted_draft.take().and_then(|(_, r)| r);
+        let reply_preview = reply_to_id.and_then(|rid| {
+            self.scoped_messages
+                .get(&(tab_id.clone(), msg_scope))
+                .and_then(|msgs| msgs.iter().find(|m| m.id == rid))
+                .map(|m| ReplyPreview {
+                    message_id: m.id,
+                    author_name: m.author_name.clone(),
+                    excerpt: m.text.chars().take(120).collect(),
                 })
-        } else {
-            None
-        };
-        if scope_changed && target_idx == Some(self.ui_state.active_server_idx) {
+                .or_else(|| {
+                    draft_reply.filter(|r| r.message_id == rid && scope != ComposerScope::Direct)
+                })
+        });
+        if scope_changed && target_idx == self.ui_state.active_server_idx {
             self.refresh_active_server_messages();
         }
 
         let send_seq = self.next_send_seq.fetch_add(1, Ordering::Relaxed);
-        if !tab_id.is_empty() {
-            self.latest_send_seq_by_tab.insert(tab_id.clone(), send_seq);
-        }
-
-        let (wire_scope, target, is_group_conversation) = match scope {
-            ComposerScope::Server => ("global", String::new(), false),
-            ComposerScope::Direct => {
-                // Privacy guard: never silently fall back to the last opened DM
-                // when no explicit recipient was passed by the caller.
-                let Some(explicit_dm_id) = dm_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned)
-                else {
-                    let err = "Select a direct-message recipient first.";
-                    if let Some(idx) = target_idx {
-                        self.ui_state.servers[idx].send_error = Some(err.to_owned());
-                    }
-                    self.push_toast("Direct message recipient required", err, ToastTone::Warn);
-                    return;
-                };
-                let srv_opt = target_idx.and_then(|idx| self.ui_state.servers.get(idx));
-                let matched_conv = srv_opt.and_then(|s| {
-                    s.dm_conversations.iter().find(|d| {
-                        d.id == explicit_dm_id
-                            || (!d.peer_uid.is_empty() && d.peer_uid == explicit_dm_id)
-                    })
-                });
-                if let Some(conv) = matched_conv
-                    && conv.is_group
-                {
-                    ("group", conv.id.clone(), true)
-                } else {
-                    let peer = matched_conv
-                        .and_then(|d| (!d.peer_uid.is_empty()).then(|| d.peer_uid.clone()))
-                        .unwrap_or(explicit_dm_id);
-                    ("direct", peer, false)
-                }
-            }
-            ComposerScope::Channel => {
-                let ch = if channel_id > 0 {
-                    channel_id
-                } else {
-                    target_idx
-                        .and_then(|idx| self.ui_state.servers.get(idx))
-                        .map_or(0, |s| s.active_channel_id)
-                };
-                if ch > 0 {
-                    ("channel", ch.to_string(), false)
-                } else {
-                    ("global", String::new(), false)
-                }
-            }
-        };
+        self.latest_send_seq_by_tab.insert(tab_id.clone(), send_seq);
 
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
-        let body = text.clone();
-        let reply_i64 = reply_to_id.and_then(|v| i64::try_from(v).ok()).unwrap_or(0);
-        let scope_str = wire_scope.to_owned();
+        // Neither ratchet nor group messages have a reply field on the wire, so
+        // the reference travels as a quote inside the encrypted text.
+        let (body, reply_i64) = match (&reply_preview, scope) {
+            (Some(reply), ComposerScope::Direct) => (quote_reply(reply, &text), 0),
+            _ => (
+                text.clone(),
+                reply_to_id.and_then(|v| i64::try_from(v).ok()).unwrap_or(0),
+            ),
+        };
+        let draft = text.clone();
         let tab_for_task = tab_id.clone();
         let reply_for_task = reply_preview.clone();
         if !self.spawn_task(async move {
             let res = if is_group_conversation {
-                let effective_tab = if !tab_for_task.is_empty() {
-                    tab_for_task.clone()
-                } else {
-                    app.list_tabs()
-                        .into_iter()
-                        .find(|t| t.active)
-                        .map(|t| t.id)
-                        .unwrap_or_default()
-                };
                 let reference = new_client_msg_id();
-                app.send_conversation_for_tab(&effective_tab, &target, &body, &reference)
+                app.send_conversation_for_tab(&tab_for_task, &target, &body, &reference)
                     .await
                     .map(|_| ())
-            } else if !tab_for_task.is_empty() {
-                app.send_chat_reply_for_tab(&tab_for_task, &scope_str, &target, &body, reply_i64)
-                    .await
             } else {
-                app.send_chat_reply(&scope_str, &target, &body, reply_i64)
+                app.send_chat_reply_for_tab(&tab_for_task, wire_scope, &target, &body, reply_i64)
                     .await
             };
             match res {
@@ -1195,7 +1200,7 @@ impl ClientUiBridge {
                             BridgeAsyncOutcome::SendMessageFailed {
                                 tab_id: tab_for_task,
                                 send_seq,
-                                text: body,
+                                text: draft,
                                 reply_to: reply_for_task,
                                 error,
                             },
@@ -1261,7 +1266,7 @@ impl ClientUiBridge {
         })
     }
 
-    fn mutate_tab_message<F>(&mut self, tab_id: &str, msg_id: u64, mut f: F)
+    pub(super) fn mutate_tab_message<F>(&mut self, tab_id: &str, msg_id: u64, mut f: F)
     where
         F: FnMut(&mut ChatMessageItem),
     {
@@ -1350,6 +1355,7 @@ impl ClientUiBridge {
             .scoped_messages
             .entry((tab_id.to_owned(), scope.clone()))
             .or_default();
+        let mut polls = Vec::new();
         for entry in entries {
             let msg_id = u64::try_from(entry.id).unwrap_or(0);
             if msg_id == 0 || scoped.iter().any(|m| m.id == msg_id) {
@@ -1366,7 +1372,13 @@ impl ClientUiBridge {
             } else {
                 entry.body
             };
-            let (clean_text, attachments) = extract_file_attachments(&raw_body);
+            let poll = poll_from_text(msg_id, &raw_body);
+            let (clean_text, attachments) = if poll.is_some() {
+                polls.push(msg_id);
+                (String::new(), Vec::new())
+            } else {
+                extract_file_attachments(&raw_body)
+            };
             let author_name = if !entry.from_nickname.is_empty() {
                 sanitize_display_text(&entry.from_nickname)
             } else {
@@ -1408,11 +1420,30 @@ impl ClientUiBridge {
                 reply_to,
                 reactions,
                 attachments,
+                poll,
                 ..Default::default()
             });
         }
         scoped.sort_by_key(|m| (m.sent_at_ms, m.id));
         recompute_thread_counts(scoped);
         self.refresh_active_server_messages();
+        for id in polls {
+            self.request_poll(tab_id, id, "get", Vec::new());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_reply_keeps_author_and_stays_on_one_line() {
+        let reply = ReplyPreview {
+            message_id: LOCAL_RATCHET_MSG_ID_BASE | 7,
+            author_name: "Alice".to_owned(),
+            excerpt: "first\nsecond".to_owned(),
+        };
+        assert_eq!(quote_reply(&reply, "yes"), "> Alice: first second\n\nyes");
     }
 }

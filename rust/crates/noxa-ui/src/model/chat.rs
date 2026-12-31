@@ -64,6 +64,18 @@ pub struct PollItem {
     pub total_votes: u32,
     pub multi_select: bool,
     pub closed: bool,
+    /// Unix seconds; 0 when unknown.
+    #[serde(default)]
+    pub closes_at: i64,
+    /// Server state version; 0 until the first answer arrived.
+    #[serde(default)]
+    pub version: u64,
+    /// A request runs: voting is disabled until it finishes.
+    #[serde(default)]
+    pub busy: bool,
+    /// Why the last request failed, shown inside the card.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Provider kind for link preview cards (`midnight.css`).

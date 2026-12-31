@@ -169,6 +169,7 @@ impl ClientUiBridge {
             if let Some(idx) = self.resolve_target_tab_idx(origin_tab_id) {
                 let srv = &mut self.ui_state.servers[idx];
                 srv.latency_ms = Some(ms_u32);
+                srv.latency_sample_seq = srv.latency_sample_seq.wrapping_add(1);
                 if let Some(call) = srv.active_call.as_mut() {
                     call.diagnostics.rtt_ms = ms_u32;
                 }
@@ -197,20 +198,15 @@ impl ClientUiBridge {
             srv.latency_ms = None;
             srv.active_call = None;
             srv.voice_channel_id = 0;
-            if auto_reconnect {
-                srv.reconnecting = true;
-                srv.connection_overlay = Some(ConnectionOverlayState::Reconnecting {
-                    attempt: 1,
-                    next_retry_secs: Some(5.0),
-                });
-            } else {
-                srv.connection_overlay = Some(if srv.reconnecting {
-                    ConnectionOverlayState::Reconnecting {
-                        attempt: 1,
-                        next_retry_secs: Some(5.0),
-                    }
-                } else {
-                    ConnectionOverlayState::Disconnected { reason }
+            // `disconnected` follows `tab_disconnected`; the attempt counter and
+            // countdown already on screen must survive it.
+            if !auto_reconnect && !srv.reconnecting {
+                let known = match srv.connection_overlay.take() {
+                    Some(ConnectionOverlayState::Disconnected { reason }) => reason,
+                    _ => None,
+                };
+                srv.connection_overlay = Some(ConnectionOverlayState::Disconnected {
+                    reason: reason.or(known),
                 });
             }
             Some(tid)
@@ -223,7 +219,7 @@ impl ClientUiBridge {
             self.channel_history_loaded.retain(|(t, _)| t != tid);
             self.conversation_history_loaded.retain(|(t, _)| t != tid);
             self.conversations_loaded_tabs.remove(tid);
-            if auto_reconnect {
+            if auto_reconnect && !self.reconnect_attempt_by_tab.contains_key(tid) {
                 self.schedule_tab_reconnect(tid.clone(), 1);
             }
         }
@@ -770,7 +766,7 @@ impl ClientUiBridge {
                 self.ui_state.login.nickname = bm.nickname.clone();
             }
             self.ui_state.login.display_name = bm.nickname_override.clone();
-            self.sync_saved_password_hint(&bm.addr, &self.ui_state.login.nickname.clone());
+            self.sync_saved_password_hint(&bm.addr, &self.ui_state.login.nickname.clone(), false);
             self.ui_state.login.error = None;
             self.ui_state.login.error_field = None;
             self.ui_state.login.tofu_prompt = None;
@@ -788,7 +784,7 @@ impl ClientUiBridge {
                 self.ui_state.login.nickname = rec.nickname.clone();
             }
             self.ui_state.login.display_name = rec.display_name.clone();
-            self.sync_saved_password_hint(&rec.addr, &self.ui_state.login.nickname.clone());
+            self.sync_saved_password_hint(&rec.addr, &self.ui_state.login.nickname.clone(), false);
             self.ui_state.login.error = None;
             self.ui_state.login.error_field = None;
         }
@@ -953,7 +949,7 @@ impl ClientUiBridge {
         {
             self.ui_state.login.addr = addr.clone();
             self.ui_state.login.nickname = nick.clone();
-            self.sync_saved_password_hint(&addr, &nick);
+            self.sync_saved_password_hint(&addr, &nick, false);
             self.ui_state.login.focus_addr_requested = true;
         }
     }
@@ -1023,7 +1019,7 @@ impl ClientUiBridge {
         });
     }
 
-    pub(super) fn sync_saved_password_hint(&mut self, addr: &str, nickname: &str) {
+    pub(super) fn sync_saved_password_hint(&mut self, addr: &str, nickname: &str, typing: bool) {
         let has_saved = self.login_password_store.as_ref().is_some_and(|store| {
             store.is_available()
                 && store
@@ -1031,7 +1027,18 @@ impl ClientUiBridge {
                     .is_ok_and(|p| !p.password.is_empty() || !p.server_password.is_empty())
         });
         self.ui_state.login.has_saved_password = has_saved;
-        self.ui_state.login.remember_password = has_saved;
+        // The box differs from what this method last wrote only when the user
+        // ticked or unticked it. Typing passes through partial addresses, so
+        // that choice also survives them until a server with saved passwords
+        // is reached: an unticked box deletes saved passwords on connect.
+        let server = addr.trim().to_ascii_lowercase();
+        let chosen = self.ui_state.login.remember_password != self.remember_hint.1;
+        let same_server = server == self.remember_hint.0;
+        if !(chosen && (same_server || (typing && !has_saved))) {
+            self.ui_state.login.remember_password = has_saved;
+            self.remember_hint.1 = has_saved;
+        }
+        self.remember_hint.0 = server;
         self.ui_state.login.password_hint = if has_saved {
             Some("Saved passwords will be used automatically if left blank.".to_owned())
         } else {

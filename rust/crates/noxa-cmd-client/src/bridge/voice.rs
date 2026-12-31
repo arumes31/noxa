@@ -13,6 +13,7 @@ use noxa_ui::{
 use serde_json::Value;
 
 use super::ClientUiBridge;
+use super::channels::{is_own_client, member_index};
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::parse_json_payload;
 
@@ -140,12 +141,9 @@ impl ClientUiBridge {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !uid.is_empty()
-            && let Some(m) = self.ui_state.servers[idx]
-                .members
-                .iter_mut()
-                .find(|m| m.unique_id == uid)
+            && let Some(pos) = member_index(&self.ui_state.servers[idx].members, &uid, raw_cid)
         {
-            m.speaking = speaking;
+            self.ui_state.servers[idx].members[pos].speaking = speaking;
         }
         self.sync_voice_controllers();
     }
@@ -174,13 +172,13 @@ impl ClientUiBridge {
         let deafened = obj.get("deafened").and_then(Value::as_bool);
         let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
         let is_self = uid.is_empty()
-            || (!self_uid.is_empty() && (uid == self_uid || raw_uid == Some(self_uid.as_str())))
-            || (!self_cid.is_empty() && (uid == self_cid || raw_cid == Some(self_cid.as_str())));
+            || is_own_client(&self_cid, &self_uid, raw_cid.unwrap_or_default(), &uid);
 
         let srv = &mut self.ui_state.servers[idx];
         if !uid.is_empty()
-            && let Some(m) = srv.members.iter_mut().find(|m| m.unique_id == uid)
+            && let Some(pos) = member_index(&srv.members, &uid, raw_cid)
         {
+            let m = &mut srv.members[pos];
             if let Some(v) = muted {
                 m.muted = v;
             }
