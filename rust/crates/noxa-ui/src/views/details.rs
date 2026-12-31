@@ -339,9 +339,14 @@ fn render_room_overview(
 
                     ui.add_space(14.0);
 
-                    // 3. `.room-actions` bar (Chat, Files, Pins; the 4th channel-access tile stays
-                    //    hidden until `feat/client-channel-access` lands an Edit channel dialog).
-                    let btn_w = ((ui.available_width() - 16.0) / 3.0).max(36.0);
+                    // 3. `.room-actions` bar (Chat, Files, Pins, access for those who may edit it)
+                    let can_edit_access = active_ch_id > 0
+                        && srv
+                            .channels
+                            .iter()
+                            .any(|ch| ch.id == active_ch_id && ch.can_manage_access);
+                    let tiles = if can_edit_access { 4.0 } else { 3.0 };
+                    let btn_w = ((ui.available_width() - 8.0 * (tiles - 1.0)) / tiles).max(36.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if room_action_tile(
@@ -389,6 +394,20 @@ fn render_room_overview(
                                 srv.composer_scope = ComposerScope::Channel;
                                 actions.push(UiAction::SelectChannel(active_ch_id));
                             }
+                        }
+                        if can_edit_access
+                            && room_action_tile(
+                                ui,
+                                theme,
+                                Icon::Settings,
+                                "Channel access & roles",
+                                btn_w,
+                                false,
+                                true,
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenChannelAccess(active_ch_id));
                         }
                     });
 

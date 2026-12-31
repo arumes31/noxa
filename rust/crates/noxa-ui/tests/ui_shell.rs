@@ -7228,3 +7228,59 @@ fn mic_check_ui_controls_loopback_record_play_and_auto_calibrate() {
     assert!((ws.settings_draft.settings.vad_threshold - 18.5).abs() < 0.01);
     assert!(ws.settings_draft.dirty);
 }
+
+#[test]
+fn the_access_editor_saves_only_what_was_shown() {
+    use noxa_ui::{
+        AccessAction, AccessCell, AccessPreset, AccessRole, AccessRow, ChannelAccessState,
+    };
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    let size = (1400.0, 900.0);
+    let mut click = |state: &mut UiState, label: &str| {
+        let mut out = None;
+        for _ in 0..3 {
+            let input = raw_input_sized(size.0, size.1);
+            out = Some(run_shell_frame(&ctx, &mut shell, state, input, 0.2).0);
+        }
+        let button = find_ak_node_rect(&out.unwrap(), label)
+            .unwrap_or_else(|| panic!("no control \"{label}\""));
+        click_at(&ctx, &mut shell, state, button.center(), size).1
+    };
+    state.dialog = DialogState::ChannelAccess;
+    state.channel_access = ChannelAccessState {
+        channel_name: "Lobby".to_owned(),
+        loaded: true,
+        dirty: true,
+        roles: vec![AccessRole {
+            id: 1,
+            name: "Everyone".to_owned(),
+            hint: String::new(),
+        }],
+        rows: vec![AccessRow {
+            label: "Voice".to_owned(),
+            cells: vec![AccessCell {
+                allowed: true,
+                custom: false,
+                enabled: true,
+            }],
+        }],
+        presets: vec![noxa_ui::AccessChoice {
+            value: AccessPreset::Private,
+            label: "Private".to_owned(),
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+    let save = UiAction::ChannelAccess(AccessAction::Save);
+    assert!(!click(&mut state, "Save").contains(&save));
+    state.channel_access.reviewed = true;
+    assert!(click(&mut state, "Save").contains(&save));
+
+    let toggle = UiAction::ChannelAccess(AccessAction::Toggle { row: 0, role_id: 1 });
+    assert!(click(&mut state, "Voice for Everyone").contains(&toggle));
+    let preset = UiAction::ChannelAccess(AccessAction::Preset(AccessPreset::Private));
+    assert!(click(&mut state, "Private").contains(&preset));
+}

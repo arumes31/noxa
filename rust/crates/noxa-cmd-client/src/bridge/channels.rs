@@ -375,6 +375,8 @@ impl ClientUiBridge {
             restricted: bool,
             #[serde(default = "default_can_connect")]
             can_connect: bool,
+            #[serde(default)]
+            can_manage_access: bool,
         }
         fn default_can_connect() -> bool {
             true
@@ -646,6 +648,7 @@ impl ClientUiBridge {
                     user_limit: u32::try_from(ch.max_clients.max(0)).unwrap_or(0),
                     is_current_voice,
                     access_denied,
+                    can_manage_access: ch.access.as_ref().is_some_and(|a| a.can_manage_access),
                     slow_mode_secs: u32::try_from(ch.slow_mode_seconds.max(0)).unwrap_or(0),
                     system_kind: ch.system_kind.clone(),
                     ..Default::default()

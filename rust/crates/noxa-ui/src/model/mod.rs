@@ -6,6 +6,7 @@
 mod actions;
 mod admin;
 mod call;
+mod channel_access;
 mod channel_form;
 mod chat;
 mod chat_tools;
@@ -25,6 +26,7 @@ mod updater;
 pub use actions::*;
 pub use admin::*;
 pub use call::*;
+pub use channel_access::*;
 pub use channel_form::*;
 pub use chat::*;
 pub use chat_tools::*;
