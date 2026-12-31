@@ -7,7 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use noxa_cmd_migrate::{run_with_config, run_with_config_and_cancel};
 use noxa_config::Config;
-use noxa_store::{MIGRATION_ADVISORY_LOCK_ID, Store, acquire_role_process_lease, quote_identifier};
+use noxa_store::{
+    MIGRATION_ADVISORY_LOCK_ID, ROLE_PROCESS_LOCK_ID, Store, acquire_role_process_lease,
+    quote_identifier,
+};
 use tokio::sync::watch;
 
 #[tokio::test]
@@ -148,20 +151,35 @@ async fn migrate_cancellation_releases_role_process_lease() {
         run_with_config_and_cancel(&cfg, Duration::from_secs(60), cancel_rx).await
     });
 
-    // Wait until the migrating task has acquired the role process lease.
+    // Wait until the migrating task holds the role process lease. Only look at
+    // pg_locks: a probe that takes the lease makes the task fail with "busy".
+    let watcher = admin.pool().get().await.unwrap();
     let mut lease_observed = false;
-    for _ in 0..100 {
-        match acquire_role_process_lease(&scratch_dsn).await {
-            Err(err) if err.is_role_process_busy() => {
-                lease_observed = true;
-                break;
-            }
-            Ok(lease) => {
-                let _ = lease.close().await;
-            }
-            Err(err) => panic!("unexpected lease probe error: {err}"),
+    for _ in 0..400 {
+        lease_observed = watcher
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_locks l
+                    JOIN pg_catalog.pg_database d ON d.oid = l.database
+                    WHERE l.locktype = 'advisory' AND l.granted AND d.datname = $1
+                      AND l.objsubid = 1
+                      AND (l.classid::bigint << 32) | l.objid::bigint = $2)",
+                &[&dbname, &ROLE_PROCESS_LOCK_ID],
+            )
+            .await
+            .expect("read pg_locks")
+            .get(0);
+        if lease_observed || handle.is_finished() {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(watcher);
+    if !lease_observed && handle.is_finished() {
+        panic!(
+            "migrate task ended before it held the role process lease: {:?}",
+            handle.await
+        );
     }
     assert!(
         lease_observed,
