@@ -104,9 +104,11 @@ fn silenced_events(s: &noxa_client::Settings) -> usize {
 fn unsilence_events(s: &mut noxa_client::Settings) {
     let sounds = s.event_sounds.values_mut();
     let matrix = s.notify_matrix.values_mut().map(|row| &mut row.sound);
-    for on in sounds.chain(s.speech_events.values_mut()).chain(matrix) {
+    for on in sounds.chain(matrix) {
         *on = true;
     }
+    // An explicit `true` would outvote an event the user switches off later.
+    s.speech_events.clear();
 }
 
 fn speech_language_label(code: &str) -> &'static str {
@@ -631,6 +633,12 @@ mod tests {
                 "Announcements for channel joins and leaves are off.",
                 "3 events are silenced one by one.",
             ]
+        );
+        let mut undone = s.clone();
+        unsilence_events(&mut undone);
+        assert!(
+            undone.speech_events.is_empty(),
+            "no choice outvotes a later one"
         );
         reset_defaults(&mut s, noxa_client::default_settings());
         assert!(compute_audio_silence_reasons(&s, 0, 0).is_empty());
