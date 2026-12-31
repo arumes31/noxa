@@ -204,6 +204,31 @@ impl App {
         name: &str,
         data_base64: &str,
     ) -> Result<String, String> {
+        let (cm, location) = self.group_attachment_target(tab_id, group_id).await?;
+        self.upload_chat_attachment_to(&cm, location, name, data_base64)
+            .await
+    }
+
+    /// Like [`App::upload_conversation_attachment_for_tab`], with `"ft_progress"`
+    /// events and cancellation under `id`.
+    pub async fn upload_conversation_attachment_progress_for_tab(
+        &self,
+        tab_id: &str,
+        id: &str,
+        group_id: &str,
+        name: &str,
+        data_base64: &str,
+    ) -> Result<String, String> {
+        let (cm, location) = self.group_attachment_target(tab_id, group_id).await?;
+        self.upload_chat_attachment_progress_to(&cm, id, location, name, data_base64)
+            .await
+    }
+
+    async fn group_attachment_target(
+        &self,
+        tab_id: &str,
+        group_id: &str,
+    ) -> Result<(Arc<ConnManager>, AttachmentLocation), String> {
         let location = conversation_attachment_location(group_id)?;
         let cm = self.require_tab_cm(tab_id)?;
         let result = conversation_request_on(
@@ -226,8 +251,7 @@ impl App {
         if member.pending {
             return Err(ConversationError::Denied.to_string());
         }
-        self.upload_chat_attachment_to(&cm, location, name, data_base64)
-            .await
+        Ok((cm, location))
     }
 
     /// Downloads and unseals a bounded inline preview of a private-group
@@ -242,7 +266,7 @@ impl App {
         let location = conversation_attachment_location(group_id)?;
         let cm = self.require_tab_cm(tab_id)?;
         let plain = self
-            .chat_attachment_bytes_at(&cm, location, storage, key_b64)
+            .chat_attachment_bytes_at(&cm, location, storage, key_b64, &|_| {})
             .await?;
         inline_chat_attachment(plain)
     }

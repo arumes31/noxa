@@ -593,19 +593,35 @@ impl App {
         name: &str,
         data_base64: &str,
     ) -> Result<String, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        let location = AttachmentLocation {
+            channel_id,
+            folder: String::new(),
+        };
+        self.upload_chat_attachment_progress_to(&cm, id, location, name, data_base64)
+            .await
+    }
+
+    pub(crate) async fn upload_chat_attachment_progress_to(
+        &self,
+        cm: &Arc<ConnManager>,
+        id: &str,
+        location: AttachmentLocation,
+        name: &str,
+        data_base64: &str,
+    ) -> Result<String, String> {
         if id.is_empty() || id.len() > 128 {
             return Err("invalid upload identifier".to_owned());
         }
-        let cm = self.require_tab_cm(tab_id)?;
         let epoch = cm.transfer_epoch();
         let Some((cancel_rx, token)) = cm.track_transfer_at(id, epoch) else {
             return Err(ERR_TRANSFER_CANCELED.to_owned());
         };
-        let _untrack = UntrackGuard::new(&cm, token);
+        let _untrack = UntrackGuard::new(cm, token);
         let dialer = self.ft_dialer();
         let retry_delay = self.upload_retry_delay_fn();
         upload_chat_attachment_using(name, data_base64, |storage, blob| {
-            let cm = Arc::clone(&cm);
+            let cm = Arc::clone(cm);
             let id = id.to_owned();
             let name = name.to_owned();
             let cancel_rx = cancel_rx.clone();
@@ -621,8 +637,8 @@ impl App {
                 ft_emit(&cm, &p);
                 let sum = hex::encode(Sha256::digest(&blob));
                 let req = UploadRequest {
-                    channel_id,
-                    folder: String::new(),
+                    channel_id: location.channel_id,
+                    folder: location.folder,
                     name: storage,
                     size: blob.len() as i64,
                     sum,
@@ -676,6 +692,7 @@ impl App {
         location: AttachmentLocation,
         storage: &str,
         key_b64: &str,
+        on_progress: &(dyn Fn(i64) + Send + Sync),
     ) -> Result<Vec<u8>, String> {
         let (storage, key_b64) = if key_b64.is_empty() && storage.contains('#') {
             let (s, k, _) = parse_file_ref(storage);
@@ -721,6 +738,7 @@ impl App {
                 &location.folder,
                 &storage,
                 max_wire_bytes,
+                on_progress,
             )
             .await?
         };
@@ -743,6 +761,29 @@ impl App {
         Ok(plain.to_vec())
     }
 
+    /// Downloads and unseals a chat or private-group attachment on `tab_id`.
+    /// [`App::cancel_transfer_for_tab`] with `id` stops it.
+    pub async fn fetch_attachment_for_tab(
+        &self,
+        tab_id: &str,
+        id: &str,
+        location: AttachmentLocation,
+        storage: &str,
+        key_b64: &str,
+        on_progress: &(dyn Fn(i64) + Send + Sync),
+    ) -> Result<Vec<u8>, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        let Some((mut cancel, token)) = cm.track_transfer_at(id, cm.transfer_epoch()) else {
+            return Err(ERR_TRANSFER_CANCELED.to_owned());
+        };
+        let _untrack = UntrackGuard::new(&cm, token);
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => Err(ERR_TRANSFER_CANCELED.to_owned()),
+            data = self.chat_attachment_bytes_at(&cm, location, storage, key_b64, on_progress) => data,
+        }
+    }
+
     /// Downloads and unseals a chat attachment for bounded inline preview on
     /// the active tab (`DownloadChatAttachment`).
     pub async fn download_chat_attachment(
@@ -761,6 +802,7 @@ impl App {
                 },
                 storage,
                 key_b64,
+                &|_| {},
             )
             .await?;
         inline_chat_attachment(plain)
@@ -785,6 +827,7 @@ impl App {
                 },
                 storage,
                 key_b64,
+                &|_| {},
             )
             .await?;
         inline_chat_attachment(plain)
@@ -848,7 +891,7 @@ impl App {
         let dest = chat_attachment_destination(dest)?;
         let cm = cm.ok_or_else(|| "not connected".to_owned())?;
         let plain = self
-            .chat_attachment_bytes_at(&cm, location, storage, key_b64)
+            .chat_attachment_bytes_at(&cm, location, storage, key_b64, &|_| {})
             .await?;
         write_chat_attachment_atomically(&dest, &plain)?;
         mark_downloaded(&dest);

@@ -1810,6 +1810,7 @@ fn verify_file_mutation_saved(frame: &Frame, want: &FileMutationSaved) -> Result
 // --- High-level Control + Data Helpers ---------------------------------------
 
 /// Downloads a file in memory on `cm` up to `max_bytes` (`ftGetBytesInFolderWithLimit`).
+/// `on_progress` gets the number of bytes received so far.
 pub async fn ft_get_bytes_in_folder_with_limit(
     cm: &ConnManager,
     dialer: &dyn FtDialer,
@@ -1817,6 +1818,7 @@ pub async fn ft_get_bytes_in_folder_with_limit(
     folder: &str,
     name: &str,
     max_bytes: usize,
+    on_progress: &(dyn Fn(i64) + Send + Sync),
 ) -> Result<Vec<u8>, String> {
     let (init, ep) = init_file_transfer_on(
         cm,
@@ -1851,7 +1853,10 @@ pub async fn ft_get_bytes_in_folder_with_limit(
         0,
         &mut hasher,
         &mut cancel_rx,
-        |_| Ok(()),
+        |received| {
+            on_progress(received);
+            Ok(())
+        },
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -2239,6 +2244,7 @@ impl App {
             "",
             name,
             MAX_LEGACY_TRANSFER_BYTES,
+            &|_| {},
         )
         .await?;
         Ok(BASE64_STD.encode(&data))
