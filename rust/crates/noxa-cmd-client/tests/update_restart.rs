@@ -296,9 +296,22 @@ async fn forwarded_launch_raises_the_window_and_fills_the_server() {
     assert!(f.bridge.ui_state().show_login);
     assert_eq!(f.bridge.ui_state().login.addr, "voice.example.org:9000");
 
+    // A link with a password only raises the window.
     let token = "A".repeat(43);
     inbox.push(SecondInstanceData {
-        args: vec![format!("noxa://voice.example.org:9000/invite/10#{token}")],
+        args: vec![format!(
+            "noxa://me:hunter2@other.example.org:9000/invite/10#{token}"
+        )],
+        ..Default::default()
+    });
+    f.bridge.drain_events();
+    let state = f.bridge.ui_state();
+    assert_eq!(state.dialog, DialogState::None);
+    assert_eq!(state.login.addr, "voice.example.org:9000");
+    assert!(!format!("{state:?}").contains("hunter2") && state.login.password.is_empty());
+
+    inbox.push(SecondInstanceData {
+        args: vec![format!("noxa://other.example.org:9000/invite/10#{token}")],
         ..Default::default()
     });
     f.bridge.drain_events();
@@ -307,6 +320,8 @@ async fn forwarded_launch_raises_the_window_and_fills_the_server() {
         panic!("an invite has to ask first: {:?}", state.dialog);
     };
     assert_eq!(question.id, "open-invite");
+    assert!(question.body.contains("other.example.org:9000") && question.body.contains("#10"));
+    assert_eq!(state.login.addr, "voice.example.org:9000");
     assert!(!state.login.connecting && !format!("{state:?}").contains(&token));
     f.bridge.shutdown().await;
 }
