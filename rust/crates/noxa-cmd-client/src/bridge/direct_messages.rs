@@ -19,6 +19,7 @@ use super::activity::preview_line;
 use super::channels::initials_of;
 use super::chat::current_view_scope;
 use super::chat_tools::message_preview;
+use super::cues::Notice;
 use super::events::{
     BridgeAsyncOutcome, BridgeEvent, LOCAL_DM_HISTORY_MSG_ID_BASE, LOCAL_MSG_ID_SEQ_MASK,
     LOCAL_RATCHET_MSG_ID_BASE, wake_repaint,
@@ -283,7 +284,18 @@ impl ClientUiBridge {
             let title = sanitize_display_text(&author_name);
             if !is_group || !self.is_conversation_muted(&dm_id) {
                 let preview = preview_line(&plain);
-                self.notify_message(&tab_id, &dm_id, &title, &preview, "", &rec.sender);
+                self.notify(Notice {
+                    tab_id: &tab_id,
+                    event: "dm",
+                    title: &title,
+                    body: &preview,
+                    // Deleting the message finds its notification by this id.
+                    message_id: id,
+                    sender_uid: &rec.sender,
+                    conversation: &dm_id,
+                    replyable: true,
+                    ..Default::default()
+                });
             }
             self.clear_typing(&tab_id, &rec.sender);
         }
@@ -377,6 +389,7 @@ impl ClientUiBridge {
             {
                 msgs.retain(|m| m.id != msg_id);
             }
+            self.forget_notification(tab_id, msg_id);
             let srv = &mut self.ui_state.servers[target_idx];
             srv.messages.retain(|m| m.id != msg_id);
             self.ratchet_msg_lookup
@@ -567,6 +580,7 @@ impl ClientUiBridge {
     ) {
         match result {
             Ok(res) => {
+                self.drop_left_groups(&tab_id, &res.conversations);
                 self.catch_up_groups(&tab_id, &res.conversations);
                 self.merge_conversations_list(&tab_id, res.conversations);
             }

@@ -96,6 +96,14 @@ impl UiState {
         self.servers.get_mut(self.active_server_idx)
     }
 
+    /// Whether the poke pop-up is on screen; full-screen overlays go first.
+    pub fn shows_pokes(&self) -> bool {
+        !self.incoming_pokes.is_empty()
+            && !self.update_transition_blocking
+            && self.connect_splash.is_none()
+            && self.update_intro.is_none()
+    }
+
     /// Returns `true` when the login screen, TOFU fingerprint check, or server
     /// rules acceptance gate is active and workspace actions must be suppressed.
     pub fn is_auth_gate_active(&self) -> bool {

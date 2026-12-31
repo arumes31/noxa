@@ -1,5 +1,6 @@
 //! Settings page: notifications and sounds.
 
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{CornerRadius, Ui};
@@ -69,7 +70,43 @@ pub(crate) fn compute_audio_silence_reasons(
     } else if s.speech_volume <= 0 {
         reasons.push("Speech volume is set to 0%.".to_owned());
     }
+    for (on, what) in [
+        (s.speech_connection, "connection status"),
+        (s.speech_channel, "channel joins and leaves"),
+        (s.speech_admin, "administrative actions"),
+        (s.speech_removal, "kicks and bans"),
+        (s.speech_permissions, "permission errors"),
+    ] {
+        if !on && s.spoken_messages {
+            reasons.push(format!("Announcements for {what} are off."));
+        }
+    }
+    let events = silenced_events(s);
+    if events > 0 {
+        reasons.push(format!("{events} events are silenced one by one."));
+    }
     reasons
+}
+
+/// Events switched off singly, some of them in tables only the old client shows.
+fn silenced_events(s: &noxa_client::Settings) -> usize {
+    let sounds = s.event_sounds.iter().filter(|(_, on)| !**on);
+    let speech = s.speech_events.iter().filter(|(_, on)| !**on);
+    let matrix = s.notify_matrix.iter().filter(|(_, row)| !row.sound);
+    sounds
+        .chain(speech)
+        .map(|(event, _)| event)
+        .chain(matrix.map(|(event, _)| event))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+fn unsilence_events(s: &mut noxa_client::Settings) {
+    let sounds = s.event_sounds.values_mut();
+    let matrix = s.notify_matrix.values_mut().map(|row| &mut row.sound);
+    for on in sounds.chain(s.speech_events.values_mut()).chain(matrix) {
+        *on = true;
+    }
 }
 
 fn speech_language_label(code: &str) -> &'static str {
@@ -93,6 +130,13 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
     s.dnd_enabled = def.dnd_enabled;
     s.dnd_from = def.dnd_from;
     s.dnd_to = def.dnd_to;
+    s.speech_connection = def.speech_connection;
+    s.speech_channel = def.speech_channel;
+    s.speech_admin = def.speech_admin;
+    s.speech_removal = def.speech_removal;
+    s.speech_permissions = def.speech_permissions;
+    s.speech_names = def.speech_names;
+    unsilence_events(s);
     s.notify_join_leave = def.notify_join_leave;
     s.notify_connection = def.notify_connection;
 }
@@ -106,6 +150,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
     let now_ms = current_unix_ms();
     let now_minute = minute_of_day(now_ms, state.utc_offset_minutes);
     let silence_reasons = compute_audio_silence_reasons(s, now_ms, now_minute);
+    let silenced = silenced_events(s);
     let snooze_active = s.notification_snooze_until > now_ms;
     egui::Frame::NONE
         .fill(if silence_reasons.is_empty() {
@@ -136,9 +181,18 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                         "Audio partially or fully silenced",
                         BadgeTone::Warn,
                     );
-                    if snooze_active {
+                    if snooze_active || silenced > 0 {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if button(ui, theme, "End Snooze", ButtonVariant::Ghost).clicked() {
+                            if silenced > 0
+                                && button(ui, theme, "Turn all events on", ButtonVariant::Ghost)
+                                    .clicked()
+                            {
+                                unsilence_events(s);
+                                draft.dirty = true;
+                            }
+                            if snooze_active
+                                && button(ui, theme, "End Snooze", ButtonVariant::Ghost).clicked()
+                            {
                                 actions.push(UiAction::SnoozeNotifications(0));
                             }
                         });
@@ -158,7 +212,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
     setting_row(
         ui,
         theme,
-        "Sound playback (effects)",
+        "Sounds and speech",
         "Master switch for sound effects and spoken announcements.",
         |ui| {
             if toggle_switch(ui, theme, &mut s.play_sounds, "Enable sound playback").changed() {
@@ -429,7 +483,117 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                 }
             });
         });
+        egui::CollapsingHeader::new("Single events")
+            .id_salt(("sound-events", cat as usize))
+            .show(ui, |ui| {
+                for cue in sound_cues_in_category(cat) {
+                    ui.push_id(cue.id, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut on = s.event_sounds.get(cue.id) != Some(&false);
+                            if ui.checkbox(&mut on, cue.label).changed() {
+                                s.event_sounds.insert(cue.id.to_owned(), on);
+                                draft.dirty = true;
+                            }
+                        });
+                    });
+                }
+            });
     }
+    ui.add_space(6.0);
+    setting_row(
+        ui,
+        theme,
+        "Speak connection status",
+        "Connected, lost and reconnected.",
+        |ui| {
+            if toggle_switch(
+                ui,
+                theme,
+                &mut s.speech_connection,
+                "Speak connection status",
+            )
+            .changed()
+            {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Speak channel joins and leaves",
+        "Your own channel changes and those of others.",
+        |ui| {
+            if toggle_switch(
+                ui,
+                theme,
+                &mut s.speech_channel,
+                "Speak channel joins and leaves",
+            )
+            .changed()
+            {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Speak administrative actions",
+        "Moves, server errors and other actions of admins.",
+        |ui| {
+            if toggle_switch(
+                ui,
+                theme,
+                &mut s.speech_admin,
+                "Speak administrative actions",
+            )
+            .changed()
+            {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Speak kicks and bans",
+        "When you or someone else is removed.",
+        |ui| {
+            if toggle_switch(ui, theme, &mut s.speech_removal, "Speak kicks and bans").changed() {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Speak permission errors",
+        "When an action is not allowed.",
+        |ui| {
+            if toggle_switch(
+                ui,
+                theme,
+                &mut s.speech_permissions,
+                "Speak permission errors",
+            )
+            .changed()
+            {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Speak user names",
+        "Say who it is where a recording of the name exists.",
+        |ui| {
+            if toggle_switch(ui, theme, &mut s.speech_names, "Speak user names").changed() {
+                draft.dirty = true;
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -448,5 +612,27 @@ mod tests {
         };
         assert!(quiet(60));
         assert!(!quiet(0));
+    }
+
+    #[test]
+    fn choices_of_the_old_client_that_cause_silence_are_named_and_undone() {
+        let mut s = noxa_client::default_settings();
+        assert!(compute_audio_silence_reasons(&s, 0, 0).is_empty());
+        (s.speech_channel, s.play_sounds) = (false, false);
+        s.event_sounds.insert("user_join".to_owned(), false);
+        s.speech_events.insert("channel_join".to_owned(), false);
+        let silent = noxa_client::settings::NotifyChannels::default();
+        assert!(!silent.sound);
+        s.notify_matrix.insert("poke".to_owned(), silent);
+        assert_eq!(
+            compute_audio_silence_reasons(&s, 0, 0),
+            [
+                "Sound playback master switch is off.",
+                "Announcements for channel joins and leaves are off.",
+                "3 events are silenced one by one.",
+            ]
+        );
+        reset_defaults(&mut s, noxa_client::default_settings());
+        assert!(compute_audio_silence_reasons(&s, 0, 0).is_empty());
     }
 }

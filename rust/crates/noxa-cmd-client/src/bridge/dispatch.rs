@@ -395,6 +395,11 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::ReadReceiptSent { tab_id, peer, sent } => {
                 self.outcome_read_receipt_sent(tab_id, peer, sent)
             }
+            BridgeAsyncOutcome::GroupReadSent {
+                tab_id,
+                id,
+                accepted,
+            } => self.outcome_group_read_sent(tab_id, id, accepted),
             BridgeAsyncOutcome::GroupNewsLoaded {
                 tab_id,
                 group,

@@ -1,4 +1,4 @@
-//! Channel header, center tabs, inline search bar and recording banner.
+//! Channel header, center tabs, inline search bar, announcement and recording banner.
 
 use egui::{
     Color32, CornerRadius, CursorIcon, PopupCloseBehavior, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -10,7 +10,8 @@ use crate::model::{
 };
 use crate::theme::Theme;
 use crate::widgets::{
-    BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button_sized, paint_icon, search_input,
+    BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button, icon_button_sized, paint_icon,
+    search_input,
 };
 
 /// Midnight channel header (`#chat-head`, `workspace.css:99-112`, `midnight.css:36-37`):
@@ -381,6 +382,52 @@ pub(super) fn render_inline_search_bar(
                 });
             });
         });
+}
+
+/// Announcement of the server, until the user dismisses it.
+pub(crate) fn render_announcement_banner(
+    ui: &mut Ui,
+    theme: &Theme,
+    srv: &mut ServerTabState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(text) = &srv.announcement else {
+        return;
+    };
+    let c = &theme.colors;
+    let text = format!("📢 {}", sanitize_display_text(text));
+    let mut dismissed = false;
+    egui::Frame::NONE
+        .fill(c.accent.gamma_multiply(0.14))
+        .stroke(c.accent_stroke())
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .outer_margin(egui::Margin::symmetric(16, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let text_width = (ui.available_width() - 40.0).max(80.0);
+                // A long announcement scrolls instead of pushing the chat away.
+                egui::ScrollArea::vertical()
+                    .id_salt("announcement")
+                    .max_height(120.0)
+                    .max_width(text_width)
+                    .show(ui, |ui| {
+                        ui.set_width(text_width);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text)
+                                    .size(theme.typography.sm)
+                                    .color(c.accent),
+                            )
+                            .wrap(),
+                        );
+                    });
+                dismissed = icon_button(ui, theme, Icon::Close, "Dismiss", false, false).clicked();
+            });
+        });
+    if dismissed {
+        actions.push(UiAction::DismissAnnouncement);
+    }
 }
 
 pub(super) fn render_recording_banner(ui: &mut Ui, theme: &Theme, srv: &ServerTabState) {

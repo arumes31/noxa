@@ -1752,6 +1752,88 @@ fn top_bar_with_eight_long_server_tabs_keeps_window_controls_in_viewport() {
 }
 
 #[test]
+fn pokes_collect_in_one_popup_above_other_dialogs() {
+    let poke = |nickname: &str, message: &str| noxa_ui::PokeEntry {
+        nickname: nickname.to_owned(),
+        message: message.to_owned(),
+        ..Default::default()
+    };
+    let pokes = vec![poke("Alice", "wake up"), poke("", "")];
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.dialog = DialogState::About;
+    state.incoming_pokes.clone_from(&pokes);
+    for _ in 0..2 {
+        run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut state,
+            raw_input_sized(1400.0, 900.0),
+            0.5,
+        );
+    }
+    let input = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    for text in [
+        "You were poked",
+        "Alice poked you",
+        "wake up",
+        "Someone poked you",
+        "No message included.",
+    ] {
+        assert!(find_ak_node_rect(&out, text).is_some(), "'{text}' missing");
+    }
+
+    let mut input = raw_input_sized(1400.0, 900.0);
+    input.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, actions) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    assert_eq!(actions, [UiAction::DismissPokes]);
+    assert!(state.incoming_pokes.is_empty());
+    assert_eq!(state.dialog, DialogState::About);
+
+    state.incoming_pokes = pokes;
+    let actions = click_label(&ctx, &mut shell, &mut state, "OK");
+    assert!(actions.contains(&UiAction::DismissPokes));
+    assert!(state.incoming_pokes.is_empty());
+}
+
+#[test]
+fn announcement_banner_shows_the_full_text_until_dismissed() {
+    let text = format!("Maintenance {}", "tonight ".repeat(40).trim_end());
+    for mode in [
+        CenterViewMode::ChannelChat,
+        CenterViewMode::DirectMessages,
+        CenterViewMode::Stage,
+    ] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut shell = NoxaUiShell::default();
+        let mut state = sample_workspace_state(3);
+        state.servers[state.active_server_idx].center_mode = mode;
+        // The panel of a private call floats above the page.
+        state.servers[state.active_server_idx].active_call = None;
+        state.servers[state.active_server_idx].announcement = Some(text.clone());
+        let input = raw_input_sized(1400.0, 900.0);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+        assert!(find_ak_node_rect(&out, &format!("📢 {text}")).is_some());
+        let actions = click_label(&ctx, &mut shell, &mut state, "Dismiss");
+        assert!(
+            actions.contains(&UiAction::DismissAnnouncement),
+            "{mode:?}: {:?}",
+            find_ak_node_rect(&out, "Dismiss")
+        );
+    }
+}
+
+#[test]
 fn misc_fixes_clock_filter_sanitize_toast_cap_and_search_clear() {
     // 1. AnimationClock records exactly 30 paced ticks per second
     let mut clock = AnimationClock::new(false);

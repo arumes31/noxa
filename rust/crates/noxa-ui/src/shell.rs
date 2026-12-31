@@ -169,7 +169,7 @@ impl NoxaUiShell {
         // `ignore_focus` discards requests targeting background layers on the closing
         // frame). If the opener was transient (e.g. a closed menu item), fall back to
         // a persistent landmark control after the restore frame renders.
-        let dialog_open = state.dialog != DialogState::None;
+        let dialog_open = state.dialog != DialogState::None || state.shows_pokes();
         if dialog_open && !self.last_dialog_open {
             self.pending_focus_restore = None;
             self.verify_restored_focus = None;
@@ -366,6 +366,7 @@ impl NoxaUiShell {
 
         // 3. Active modal overlay
         views::modals::render(&ctx, &self.theme, state, &mut actions, &self.clock);
+        views::modals::render_pokes(&ctx, &self.theme, state, &mut actions);
 
         // 3b. Floating Private Call panel (visible globally outside Stage,
         //     suppressed while modals, connection overlays, or startup/update overlays are open)
@@ -492,6 +493,15 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
         .is_some_and(|srv| srv.link_previews.lightbox.is_some());
     let take_escape =
         || !viewer_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+
+    // The poke pop-up lies above every other dialog.
+    if state.shows_pokes() {
+        if take_escape() {
+            state.incoming_pokes.clear();
+            actions.push(UiAction::DismissPokes);
+        }
+        return;
+    }
 
     if state.dialog != DialogState::None && take_escape() {
         // Updater modal cannot be dismissed while actively downloading/verifying/installing (`updater.js`).

@@ -6,7 +6,9 @@ use egui::{
 };
 
 use super::body::render_chat_body_and_composer;
-use super::header::{render_inline_search_bar, render_recording_banner};
+use super::header::{
+    render_announcement_banner, render_inline_search_bar, render_recording_banner,
+};
 use super::message_row::render_e2ee_pill;
 use crate::animations::AnimationClock;
 use crate::model::{
@@ -26,6 +28,7 @@ pub(super) fn render_arctic_dm_workspace(
     srv: &mut ServerTabState,
     actions: &mut Vec<UiAction>,
     anim: &AnimationClock,
+    announcement: bool,
 ) {
     let c = &theme.colors;
     let wide = ui.available_width() >= 680.0;
@@ -46,6 +49,9 @@ pub(super) fn render_arctic_dm_workspace(
     // Right column: `.dm-thread-head` + bubble log + 3-dot typing indicator + DM composer
     render_dm_thread_header(ui, theme, srv, actions);
     ui.separator();
+    if announcement {
+        render_announcement_banner(ui, theme, srv, actions);
+    }
 
     if srv.chat_search_open {
         render_inline_search_bar(ui, theme, srv, actions);

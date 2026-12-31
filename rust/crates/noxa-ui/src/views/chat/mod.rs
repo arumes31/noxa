@@ -32,6 +32,7 @@ use crate::widgets::named_region;
 use body::render_chat_body_and_composer;
 use dm::render_arctic_dm_workspace;
 use files::render_files_pane;
+pub(crate) use header::render_announcement_banner;
 use header::{
     render_channel_header, render_channel_tab_strip, render_inline_search_bar,
     render_recording_banner,
@@ -48,13 +49,14 @@ pub fn render(
     actions: &mut Vec<UiAction>,
     anim: &AnimationClock,
 ) {
+    let compact = state.compact_mode;
     let Some(srv) = state.active_server_mut() else {
         return;
     };
 
     named_region(ui, "chat-main", Role::Main, "Messages", |ui| {
         if srv.center_mode == CenterViewMode::DirectMessages {
-            render_arctic_dm_workspace(ui, theme, srv, actions, anim);
+            render_arctic_dm_workspace(ui, theme, srv, actions, anim, !compact);
             return;
         }
 
@@ -63,6 +65,9 @@ pub fn render(
 
         // Midnight channel tabs (`#center-tabs`, 44px with 2px accent underline)
         render_channel_tab_strip(ui, theme, srv, actions);
+        if !compact {
+            render_announcement_banner(ui, theme, srv, actions);
+        }
 
         // Optional inline search bar
         if srv.chat_search_open {

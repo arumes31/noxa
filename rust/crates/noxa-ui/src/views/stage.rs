@@ -34,7 +34,9 @@ pub fn render(
     let modal_or_overlay_open = state.dialog != DialogState::None
         || state.update_transition_blocking
         || state.connect_splash.is_some()
-        || state.update_intro.is_some();
+        || state.update_intro.is_some()
+        || state.shows_pokes();
+    let compact = state.compact_mode;
     let Some(srv) = state.active_server_mut() else {
         return;
     };
@@ -77,6 +79,9 @@ pub fn render(
 
             // Stage header (`arctic-stage.css .stage-head`): Back to Chat, segmented Grid/Focus/Stack, Theater, Fullscreen
             render_stage_header(ui, theme, srv, actions);
+            if !compact {
+                crate::views::chat::render_announcement_banner(ui, theme, srv, actions);
+            }
 
             // Recording notice banner
             if srv.active_call.as_ref().is_some_and(|c| c.recording_active) {

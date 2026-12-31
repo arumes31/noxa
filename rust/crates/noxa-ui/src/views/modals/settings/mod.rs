@@ -424,7 +424,7 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
     // Notifications & Sounds
     SettingSearchEntry {
         tab: SettingsTab::NotificationsSounds,
-        title: "Sound playback (effects)",
+        title: "Sounds and speech",
         keywords: "master mute sound audio effects ton",
     },
     SettingSearchEntry {
@@ -441,6 +441,36 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         tab: SettingsTab::NotificationsSounds,
         title: "Spoken notifications",
         keywords: "speech tts voice announcements sprachansagen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Speak connection status",
+        keywords: "speech announcements verbindung ansagen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Speak channel joins and leaves",
+        keywords: "speech announcements beitritte austritte ansagen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Speak administrative actions",
+        keywords: "speech announcements admin aktionen ansagen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Speak kicks and bans",
+        keywords: "speech announcements ausschluss sperre ansagen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Speak permission errors",
+        keywords: "speech announcements berechtigung fehler ansagen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Speak user names",
+        keywords: "speech announcements benutzernamen ansagen",
     },
     SettingSearchEntry {
         tab: SettingsTab::NotificationsSounds,
