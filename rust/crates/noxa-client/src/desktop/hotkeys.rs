@@ -330,7 +330,7 @@ impl HotkeyCapture {
                 _ => false,
             };
             let switches = ctrl || alt || win || *name == "PrintScreen";
-            let counts = in_front || (was_in_front && switches);
+            let counts = was_in_front && (in_front || switches);
             if down && !*was_down && !reserved && counts && found.is_none() {
                 found = Some(*name);
             }
@@ -1202,6 +1202,10 @@ mod tests {
         capture.poll(false, |vk| vk == 0x41);
         // Still down when the user comes back.
         capture.poll(true, |vk| vk == 0x41);
+        assert_eq!(capture.pressed, None);
+        // Enter closed a dialog of the other window.
+        capture.poll(false, |_| false);
+        capture.poll(true, |vk| vk == 0x0D);
         assert_eq!(capture.pressed, None);
         capture.poll(true, |_| false);
         capture.poll(true, |vk| vk == 0x41);
