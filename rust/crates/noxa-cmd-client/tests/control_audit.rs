@@ -28,6 +28,9 @@ const DESKTOP_TEST: &str =
     "bridge/settings.rs: bridge_start_with_windows_and_overlay_preview_wire_backends";
 const WITH_DATABASE: &str = "voice_e2e.rs, which needs a database";
 const MICROPHONE: &str = "needs sound devices; noxa-client-audio tests voice notes with fake ones";
+// Running these here would switch on the microphone of this computer.
+const MIC_CHECK: &str = "bridge/voice.rs: changing_playback_device_during_mic_test_restarts; \
+    bridge/voice_session.rs: a_stopped_microphone_test_stays_stopped";
 
 enum Rule {
     /// The request reaches the server.
@@ -401,12 +404,12 @@ controls! {
     UiAction::Voice(VoiceAction::SetPrioritySpeaker(_)), UiAction::Voice(VoiceAction::SetPrioritySpeaker(true)), none, Elsewhere(WITH_DATABASE);
     UiAction::Voice(VoiceAction::SetWhisper(_)), UiAction::Voice(VoiceAction::SetWhisper(true)), none, Fake { owner: "nobody; the server refuses whispering", shows: &[] };
     UiAction::Voice(VoiceAction::RefreshDevices), UiAction::Voice(VoiceAction::RefreshDevices), none, Elsewhere(MICROPHONE);
-    UiAction::Voice(VoiceAction::StartMicTest { .. }), UiAction::Voice(VoiceAction::StartMicTest { loopback: false }), none, Elsewhere(MICROPHONE);
-    UiAction::Voice(VoiceAction::SetMicLoopback(_)), UiAction::Voice(VoiceAction::SetMicLoopback(true)), none, Elsewhere(MICROPHONE);
-    UiAction::Voice(VoiceAction::RecordMicSample), UiAction::Voice(VoiceAction::RecordMicSample), none, Elsewhere(MICROPHONE);
-    UiAction::Voice(VoiceAction::PlayMicSample), UiAction::Voice(VoiceAction::PlayMicSample), none, Elsewhere(MICROPHONE);
-    UiAction::Voice(VoiceAction::CalibrateMic), UiAction::Voice(VoiceAction::CalibrateMic), none, Elsewhere(MICROPHONE);
-    UiAction::Voice(VoiceAction::StopMicCheck), UiAction::Voice(VoiceAction::StopMicCheck), none, Elsewhere(MICROPHONE);
+    UiAction::Voice(VoiceAction::StartMicTest { .. }), UiAction::Voice(VoiceAction::StartMicTest { loopback: false }), none, Elsewhere(MIC_CHECK);
+    UiAction::Voice(VoiceAction::SetMicLoopback(_)), UiAction::Voice(VoiceAction::SetMicLoopback(true)), none, Elsewhere(MIC_CHECK);
+    UiAction::Voice(VoiceAction::RecordMicSample), UiAction::Voice(VoiceAction::RecordMicSample), none, Elsewhere(MIC_CHECK);
+    UiAction::Voice(VoiceAction::PlayMicSample), UiAction::Voice(VoiceAction::PlayMicSample), none, Elsewhere(MIC_CHECK);
+    UiAction::Voice(VoiceAction::CalibrateMic), UiAction::Voice(VoiceAction::CalibrateMic), none, Elsewhere(MIC_CHECK);
+    UiAction::Voice(VoiceAction::StopMicCheck), UiAction::Voice(VoiceAction::StopMicCheck), none, Elsewhere(MIC_CHECK);
     UiAction::RecoverSecureMessaging, UiAction::RecoverSecureMessaging, none, Changes("ui.dialog");
     UiAction::CancelSecureMessagingRecovery, UiAction::CancelSecureMessagingRecovery, none, Changes("ui.dialog");
 
