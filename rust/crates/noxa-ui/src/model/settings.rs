@@ -149,6 +149,9 @@ pub struct SettingsDraft {
     /// Active hotkey field currently recording key presses (e.g. `"hk-ptt"`).
     #[serde(skip)]
     pub recording_hotkey_id: Option<String>,
+    /// True while the bridge has temporarily suspended global OS hotkeys during recording.
+    #[serde(skip)]
+    pub hotkeys_suspended: bool,
     /// Whether noXa is currently registered to launch at Windows sign-in.
     #[serde(skip)]
     pub start_with_windows: bool,
@@ -222,6 +225,7 @@ impl std::fmt::Debug for SettingsDraft {
             .field("save_conflict", &self.save_conflict)
             .field("hotkey_errors", &self.hotkey_errors)
             .field("recording_hotkey_id", &self.recording_hotkey_id)
+            .field("hotkeys_suspended", &self.hotkeys_suspended)
             .field("start_with_windows", &self.start_with_windows)
             .field(
                 "start_with_windows_supported",
@@ -292,6 +296,7 @@ impl SettingsDraft {
             save_conflict: false,
             hotkey_errors: std::collections::BTreeMap::new(),
             recording_hotkey_id: None,
+            hotkeys_suspended: false,
             start_with_windows: false,
             start_with_windows_supported: cfg!(target_os = "windows"),
             start_with_windows_error: None,

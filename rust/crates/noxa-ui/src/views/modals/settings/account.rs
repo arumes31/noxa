@@ -26,7 +26,9 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
     s.auto_away_minutes = def.auto_away_minutes;
     s.auto_away_message = def.auto_away_message;
     s.hide_lobby_presence = def.hide_lobby_presence;
-    s.download_folder = def.download_folder;
+    if SETTINGS_FEATURES.download_folder {
+        s.download_folder = def.download_folder;
+    }
     s.identity_key_protection = def.identity_key_protection;
 }
 
@@ -169,11 +171,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             },
         );
     }
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Download folder",
-        "Optional folder where received files are saved (blank uses system Downloads).",
+        "Optional folder where received files are saved (requires native folder picker).",
+        SETTINGS_FEATURES.download_folder,
         |ui| {
             ui.horizontal(|ui| {
                 if text_input_with_width(

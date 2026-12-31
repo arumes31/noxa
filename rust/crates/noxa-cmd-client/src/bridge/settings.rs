@@ -282,15 +282,23 @@ pub(super) fn format_control_benchmark_report(report: &ControlBenchmarkReport) -
 
 impl ClientUiBridge {
     pub(super) fn apply_hotkey_event(&mut self, event: HotkeyEvent) {
+        let suspended = self.ui_state.settings_draft.hotkeys_suspended;
         match event {
-            HotkeyEvent::Triggered(action) => match action.as_str() {
-                "ptt_down" => self.dispatch_ui_action(UiAction::SetPttActive(true)),
-                "ptt_up" => self.dispatch_ui_action(UiAction::SetPttActive(false)),
-                "mute_toggle" => self.dispatch_ui_action(UiAction::ToggleMicMute),
-                "deafen_toggle" => self.dispatch_ui_action(UiAction::ToggleDeafen),
-                "compact_toggle" => self.action_toggle_compact_mode(false),
-                _ => {}
-            },
+            HotkeyEvent::Triggered(action) => {
+                // While recording a new shortcut, drop global hotkey triggers
+                // except `ptt_up` (so any previously held PTT still releases).
+                if suspended && action != "ptt_up" {
+                    return;
+                }
+                match action.as_str() {
+                    "ptt_down" => self.dispatch_ui_action(UiAction::SetPttActive(true)),
+                    "ptt_up" => self.dispatch_ui_action(UiAction::SetPttActive(false)),
+                    "mute_toggle" => self.dispatch_ui_action(UiAction::ToggleMicMute),
+                    "deafen_toggle" => self.dispatch_ui_action(UiAction::ToggleDeafen),
+                    "compact_toggle" => self.action_toggle_compact_mode(false),
+                    _ => {}
+                }
+            }
             HotkeyEvent::Status(status) => {
                 if status.registered || status.error.trim().is_empty() {
                     self.ui_state
@@ -315,7 +323,7 @@ impl ClientUiBridge {
                 }
             }
             HotkeyEvent::Binding(binding) => {
-                if binding.spec.trim().is_empty() {
+                if !suspended && binding.spec.trim().is_empty() {
                     self.ui_state
                         .settings_draft
                         .hotkey_errors
@@ -362,27 +370,16 @@ impl ClientUiBridge {
             self.ui_state.settings_draft.committed_snapshot = Some(committed.clone());
             self.ui_state.settings_draft.speech_locale =
                 SpeechLocale::from_code(&committed.speech_language);
+            self.ui_state.settings_draft.overlay_placement_notice = None;
         } else {
             self.ui_state.settings_draft.begin_edit();
         }
-        self.ui_state.settings_draft.start_with_windows =
-            self.desktop_integration.start_with_windows_enabled();
-        self.ui_state.settings_draft.start_with_windows_supported = cfg!(target_os = "windows");
-        self.ui_state.settings_draft.start_with_windows_error = None;
-        self.ui_state.settings_draft.overlay_available = self.gaming_overlay.available();
-        self.ui_state.settings_draft.overlay_monitors = self
-            .gaming_overlay
-            .monitors()
-            .into_iter()
-            .map(|m| {
-                let label = if m.primary {
-                    format!("{} ({}×{}, Primary)", m.name, m.width, m.height)
-                } else {
-                    format!("{} ({}×{})", m.name, m.width, m.height)
-                };
-                (m.id, label)
-            })
-            .collect();
+        if self.ui_state.settings_draft.hotkeys_suspended
+            && self.ui_state.settings_draft.recording_hotkey_id.is_none()
+        {
+            self.action_set_hotkey_recording(false);
+        }
+        self.refresh_settings_platform_state();
         self.ui_state.settings_draft.active_tab = tab;
         self.ui_state.dialog = DialogState::Settings;
         if tab == SettingsTab::AccountIdentity {
@@ -470,6 +467,30 @@ impl ClientUiBridge {
         self.ui_state.settings_draft.dirty = true;
     }
 
+    /// Refreshes host-derived Settings fields (Start with Windows state and
+    /// discovered overlay monitors) whenever the Settings dialog is opened via
+    /// any entry point (`OpenSettings`, `OpenVoiceDiagnostics`, etc.).
+    pub(super) fn refresh_settings_platform_state(&mut self) {
+        self.ui_state.settings_draft.start_with_windows =
+            self.desktop_integration.start_with_windows_enabled();
+        self.ui_state.settings_draft.start_with_windows_supported = cfg!(target_os = "windows");
+        self.ui_state.settings_draft.start_with_windows_error = None;
+        self.ui_state.settings_draft.overlay_available = self.gaming_overlay.available();
+        self.ui_state.settings_draft.overlay_monitors = self
+            .gaming_overlay
+            .monitors()
+            .into_iter()
+            .map(|m| {
+                let label = if m.primary {
+                    format!("{} ({}×{}, Primary)", m.name, m.width, m.height)
+                } else {
+                    format!("{} ({}×{})", m.name, m.width, m.height)
+                };
+                (m.id, label)
+            })
+            .collect();
+    }
+
     pub(super) fn action_set_start_with_windows(&mut self, enabled: bool) {
         match self.desktop_integration.set_start_with_windows(enabled) {
             Ok(()) => {
@@ -496,7 +517,22 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_preview_gaming_overlay(&mut self, settings: Settings) {
+    pub(super) fn action_set_hotkey_recording(&mut self, active: bool) {
+        if active {
+            if !self.ui_state.settings_draft.hotkeys_suspended {
+                self.ui_state.settings_draft.hotkeys_suspended = true;
+                for &action in noxa_client::desktop::HOTKEY_ACTIONS {
+                    self.hotkeys.apply_hotkey(action, "");
+                }
+            }
+        } else if self.ui_state.settings_draft.hotkeys_suspended {
+            self.ui_state.settings_draft.hotkeys_suspended = false;
+            let effective = supported_hotkey_settings(&self.app.get_settings());
+            self.hotkeys.apply_settings_hotkeys(&effective);
+        }
+    }
+
+    pub(super) fn action_preview_gaming_overlay(&mut self, mut settings: Settings) {
         if !self.gaming_overlay.available() {
             self.push_toast(
                 "Gaming overlay",
@@ -505,6 +541,7 @@ impl ClientUiBridge {
             );
             return;
         }
+        settings.gaming_overlay_self_color = settings.gaming_overlay_self_color.trim().to_owned();
         if let Err(err) = self.gaming_overlay.preview(settings) {
             let safe = noxa_ui::redact_error_secrets(&err);
             self.push_toast("Gaming overlay", &safe, ToastTone::Warn);
@@ -846,8 +883,17 @@ impl ClientUiBridge {
     ) {
         next.accent_color = next.accent_color.trim().to_owned();
         next.gaming_overlay_self_color = next.gaming_overlay_self_color.trim().to_owned();
+        next.download_folder = next.download_folder.trim().to_owned();
 
-        if let Err(err) = validate_settings_before_save(&next) {
+        let current_download_folder = self.app.get_settings().download_folder;
+        let validation = validate_settings_before_save(&next).and_then(|()| {
+            self.app
+                .file_grants()
+                .validate_download_folder(&current_download_folder, &next.download_folder)
+                .map_err(|err| format!("download folder: {err}"))
+        });
+
+        if let Err(err) = validation {
             // Preserve the user's in-progress draft and keep Settings open so
             // validation errors never discard edits or leave unsaved theme changes active.
             self.ui_state.dialog = DialogState::Settings;
@@ -937,6 +983,7 @@ impl ClientUiBridge {
                     .settings_snapshot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = saved.clone();
+                self.ui_state.settings_draft.hotkeys_suspended = false;
                 self.hotkeys
                     .apply_settings_hotkeys(&supported_hotkey_settings(&saved));
                 self.ui_state.compact_mode = saved.compact_mode;
@@ -1783,7 +1830,7 @@ mod tests {
             }
             fn set_start_with_windows(&self, enabled: bool) -> Result<(), String> {
                 if self.fail_next.load(Ordering::SeqCst) {
-                    return Err("registry access denied".to_owned());
+                    return Err("registry access denied token=supersecret123".to_owned());
                 }
                 self.enabled.store(enabled, Ordering::SeqCst);
                 Ok(())
@@ -1862,7 +1909,17 @@ mod tests {
         cfg.gaming_overlay = Some(overlay);
         let mut bridge = ClientUiBridge::new(cfg);
 
-        // 1. OpenSettings populates overlay availability, discovered monitors, and startup state.
+        // 1. OpenVoiceDiagnostics AND OpenSettings both populate startup state & overlay monitors.
+        desktop.enabled.store(true, Ordering::SeqCst);
+        bridge.dispatch_ui_action(UiAction::OpenVoiceDiagnostics);
+        assert!(
+            bridge.ui_state().settings_draft.start_with_windows,
+            "OpenVoiceDiagnostics must populate start_with_windows from DesktopIntegrationBackend"
+        );
+        assert!(bridge.ui_state().settings_draft.overlay_available);
+        assert_eq!(bridge.ui_state().settings_draft.overlay_monitors.len(), 2);
+
+        desktop.enabled.store(false, Ordering::SeqCst);
         bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::GamingOverlay));
         assert!(bridge.ui_state().settings_draft.overlay_available);
         assert_eq!(bridge.ui_state().settings_draft.overlay_monitors.len(), 2);
@@ -1872,9 +1929,10 @@ mod tests {
         );
         assert!(!bridge.ui_state().settings_draft.start_with_windows);
 
-        // 2. PreviewGamingOverlay forwards to GamingOverlayController::preview.
+        // 2. PreviewGamingOverlay forwards to GamingOverlayController::preview and trims self_color.
         let preview_settings = Settings {
             gaming_overlay_monitor: "mon-side".to_owned(),
+            gaming_overlay_self_color: " #34d9ef ".to_owned(),
             ..Default::default()
         };
         bridge.dispatch_ui_action(UiAction::PreviewGamingOverlay(Box::new(preview_settings)));
@@ -1882,9 +1940,10 @@ mod tests {
             let recorded = previews.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(recorded.len(), 1, "expected one overlay preview call");
             assert_eq!(recorded[0].monitor, "mon-side");
+            assert_eq!(recorded[0].speakers[0].color, "#34d9ef");
         }
 
-        // 3. SetStartWithWindows persists via DesktopIntegrationBackend and surfaces errors cleanly.
+        // 3. SetStartWithWindows persists via DesktopIntegrationBackend and redacts errors cleanly.
         bridge.dispatch_ui_action(UiAction::SetStartWithWindows(true));
         assert!(bridge.ui_state().settings_draft.start_with_windows);
         assert!(
@@ -1901,14 +1960,60 @@ mod tests {
             bridge.ui_state().settings_draft.start_with_windows,
             "failed startup toggle must resync to actual backend state"
         );
+        let err = bridge
+            .ui_state()
+            .settings_draft
+            .start_with_windows_error
+            .as_deref()
+            .unwrap_or("");
+        assert!(
+            err.contains("registry access denied") && !err.contains("supersecret123"),
+            "failed startup toggle must record redacted inline error: {err:?}"
+        );
+
+        // 4. SetHotkeyRecording suspends global hotkey triggers (except ptt_up) and restores on exit.
+        bridge
+            .ui_state_mut()
+            .settings_draft
+            .hotkey_errors
+            .insert("mute_toggle".to_owned(), "already in use".to_owned());
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(true));
+        assert!(bridge.ui_state().settings_draft.hotkeys_suspended);
+        // Temporary unbinding during recording must not clear displayed registration errors,
+        // and global triggers (e.g. compact_toggle) must be suppressed while armed.
+        bridge.apply_hotkey_event(HotkeyEvent::Binding(noxa_client::desktop::HotkeyBinding {
+            action: "mute_toggle".to_owned(),
+            spec: String::new(),
+        }));
         assert!(
             bridge
                 .ui_state()
                 .settings_draft
-                .start_with_windows_error
-                .as_deref()
-                .is_some_and(|e| e.contains("registry access denied")),
-            "failed startup toggle must record inline error"
+                .hotkey_errors
+                .contains_key("mute_toggle"),
+            "suspending hotkeys for recording must preserve existing registration error display"
+        );
+        let compact_before = bridge.ui_state().compact_mode;
+        bridge.apply_hotkey_event(HotkeyEvent::Triggered("compact_toggle".to_owned()));
+        assert_eq!(
+            bridge.ui_state().compact_mode,
+            compact_before,
+            "global hotkey triggers must be ignored while recording"
+        );
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
+        assert!(!bridge.ui_state().settings_draft.hotkeys_suspended);
+
+        // 5. SaveSettings rejects an ungranted changed download_folder via FileGrantStore.
+        let mut ungranted = bridge.app().get_settings();
+        ungranted.download_folder = std::env::temp_dir().to_string_lossy().into_owned();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(ungranted)));
+        assert!(
+            bridge.ui_state().settings_draft.save_status_is_error,
+            "saving an ungranted download_folder must fail validation"
+        );
+        assert!(
+            bridge.app().get_settings().download_folder.is_empty(),
+            "ungranted download_folder must not be persisted"
         );
     }
 }

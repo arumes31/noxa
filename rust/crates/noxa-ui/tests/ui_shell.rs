@@ -5727,11 +5727,15 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
     );
     let record_rect =
         find_topmost_rect(&hk_out, "Record").expect("Hotkeys tab must render Record button");
-    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect.center(), sz);
+    let (_, rec_start_acts) = click_at(&ctx, &mut shell, &mut ws, record_rect.center(), sz);
     assert_eq!(
         ws.settings_draft.recording_hotkey_id.as_deref(),
         Some("hk-ptt"),
         "clicking first Record button must arm hotkey recording for hk-ptt"
+    );
+    assert!(
+        rec_start_acts.contains(&UiAction::SetHotkeyRecording(true)),
+        "arming hotkey recording must emit SetHotkeyRecording(true): {rec_start_acts:?}"
     );
 
     // Pressing Escape cancels recording without closing the Settings modal or changing hotkey_ptt.
@@ -5743,7 +5747,7 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         repeat: false,
         modifiers: Modifiers::NONE,
     });
-    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, esc_in, 0.016);
+    let (_, esc_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, esc_in, 0.016);
     assert_eq!(
         ws.dialog,
         DialogState::Settings,
@@ -5753,7 +5757,135 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         ws.settings_draft.recording_hotkey_id.is_none(),
         "Escape must cancel active hotkey capture"
     );
+    assert!(
+        esc_acts.contains(&UiAction::SetHotkeyRecording(false)),
+        "canceling hotkey capture must emit SetHotkeyRecording(false): {esc_acts:?}"
+    );
     assert_eq!(ws.settings_draft.settings.hotkey_ptt, "Space");
+
+    // Re-arm recording and press ArrowUp -> captures "Up" and does NOT switch settings tabs via rail nav.
+    let (hk_out_arrow, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_arrow =
+        find_topmost_rect(&hk_out_arrow, "Record").expect("Record button before ArrowUp");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_arrow.center(), sz);
+    let mut arrow_in = raw_input_sized(sz.0, sz.1);
+    arrow_in.events.push(Event::Key {
+        key: Key::ArrowUp,
+        physical_key: Some(Key::ArrowUp),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, arrow_in, 0.016);
+    assert_eq!(
+        ws.settings_draft.active_tab,
+        SettingsTab::HotkeysPtt,
+        "ArrowUp while recording must not trigger left-rail tab navigation"
+    );
+    assert_eq!(
+        ws.settings_draft.settings.hotkey_ptt, "Up",
+        "ArrowUp must be recordable as Up"
+    );
+
+    // Re-arm recording and simulate a QWERTZ Z press (logical Z, physical Y) -> records "Z", not "Y".
+    let (hk_out_qwertz, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_qwertz =
+        find_topmost_rect(&hk_out_qwertz, "Record").expect("Record button before QWERTZ Z");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_qwertz.center(), sz);
+    let mut qwertz_in = raw_input_sized(sz.0, sz.1);
+    qwertz_in.events.push(Event::Key {
+        key: Key::Z,
+        physical_key: Some(Key::Y),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        },
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, qwertz_in, 0.016);
+    assert_eq!(
+        ws.settings_draft.settings.hotkey_ptt, "Ctrl+Z",
+        "QWERTZ logical Z (physical Y) must record logical Ctrl+Z, not physical Ctrl+Y"
+    );
+
+    // Re-arm recording and simulate physical punctuation (Semicolon = Ö on DE layout) ->
+    // records canonical punctuation and renders friendly hotkey_label ("Key: Ctrl+Ö / ;" on Windows).
+    let (hk_out_punct, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_punct =
+        find_topmost_rect(&hk_out_punct, "Record").expect("Record button before punctuation");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_punct.center(), sz);
+    let mut punct_in = raw_input_sized(sz.0, sz.1);
+    punct_in.events.push(Event::Key {
+        key: Key::Semicolon,
+        physical_key: Some(Key::Semicolon),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        },
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, punct_in, 0.016);
+    if cfg!(target_os = "windows") {
+        assert_eq!(ws.settings_draft.settings.hotkey_ptt, "Ctrl+Semicolon");
+        let (hk_label_out, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        );
+        assert!(
+            find_ak_node_rect(&hk_label_out, "Key: Ctrl+Ö / ;").is_some(),
+            "canonical punctuation binding must show human-readable hotkey_label"
+        );
+    }
+
+    // Re-arm recording and click the Settings search input -> focusing a TextEdit must cancel recording.
+    let (hk_out_focus, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_focus =
+        find_topmost_rect(&hk_out_focus, "Record").expect("Record button before search focus");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_focus.center(), sz);
+    assert_eq!(
+        ws.settings_draft.recording_hotkey_id.as_deref(),
+        Some("hk-ptt")
+    );
+    let search_rect = find_ak_node_rect(&hk_out_focus, "Filter settings")
+        .expect("Settings search box must be present");
+    let (_, focus_cancel_acts) = click_at(&ctx, &mut shell, &mut ws, search_rect.center(), sz);
+    assert!(
+        ws.settings_draft.recording_hotkey_id.is_none(),
+        "focusing a TextEdit must cancel active hotkey recording"
+    );
+    assert!(
+        focus_cancel_acts.contains(&UiAction::SetHotkeyRecording(false)),
+        "canceling recording via TextEdit focus must emit SetHotkeyRecording(false): {focus_cancel_acts:?}"
+    );
 
     // Re-arm recording and press Ctrl+Shift+M -> captures "Ctrl+Shift+M".
     let (hk_out2, _) = run_shell_frame(
@@ -5898,8 +6030,26 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         "#34d9ef"
     );
 
+    // Disconnected saved monitor must display "(disconnected)" in the selector.
+    ws.settings_draft.settings.gaming_overlay_monitor = "mon-old".to_owned();
+    let ovl_top_disc = scroll_settings_pane(&ctx, &mut shell, &mut ws, 900.0);
+    assert!(
+        find_ak_node_rect(&ovl_top_disc, "mon-old (disconnected)").is_some(),
+        "disconnected overlay monitor must display with (disconnected) suffix"
+    );
+
+    // Clicking Reset Defaults on GamingOverlay must clear stale overlay_placement_notice.
+    assert!(ws.settings_draft.overlay_placement_notice.is_some());
+    let reset_rect = find_ak_node_rect(&ovl_top_disc, "Reset Defaults")
+        .expect("Reset Defaults button on Settings footer");
+    let _ = click_at(&ctx, &mut shell, &mut ws, reset_rect.center(), sz);
+    assert!(
+        ws.settings_draft.overlay_placement_notice.is_none(),
+        "Reset Defaults on GamingOverlay must clear stale overlay_placement_notice"
+    );
+
     // 3. General settings on Account & Identity (`INTERFACE-GAPS.md` #163):
-    //    Start with Windows toggle + Download folder clear button.
+    //    Start with Windows toggle + non-Windows search filtering + Download folder gating.
     let find_control_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
         let ak = out.platform_output.accesskit_update.as_ref()?;
         for (_, node) in &ak.nodes {
@@ -5941,19 +6091,40 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         sww_acts.contains(&UiAction::SetStartWithWindows(true)),
         "toggling Start with Windows must emit SetStartWithWindows(true): {sww_acts:?}"
     );
-    let (acc_out2, _) = run_shell_frame(
+    // Download folder is gated (`SETTINGS_FEATURES.download_folder == false`) until native
+    // pick_folder + bridge/files.rs wiring lands, so Reset Defaults must preserve any saved path.
+    let reset_acc_rect = find_ak_node_rect(&acc_out, "Reset Defaults")
+        .expect("Reset Defaults button on Account tab");
+    let _ = click_at(&ctx, &mut shell, &mut ws, reset_acc_rect.center(), sz);
+    assert_eq!(
+        ws.settings_draft.settings.download_folder, r"D:\Downloads\noXa",
+        "gated Download folder must not wipe an existing saved path on Reset Defaults"
+    );
+
+    // On non-Windows hosts (`start_with_windows_supported == false`), Start with Windows must be
+    // omitted from both the Account tab and Settings search hits.
+    ws.settings_draft.start_with_windows_supported = false;
+    ws.settings_draft.search_query = "autostart".to_owned();
+    let _ = run_shell_frame(
         &ctx,
         &mut shell,
         &mut ws,
         raw_input_sized(sz.0, sz.1),
         0.016,
     );
-    let clear_dl_rect =
-        find_ak_node_rect(&acc_out2, "Clear").expect("Download folder Clear button");
-    let _ = click_at(&ctx, &mut shell, &mut ws, clear_dl_rect.center(), sz);
-    assert!(
-        ws.settings_draft.settings.download_folder.is_empty(),
-        "clicking Clear must reset download_folder to system default"
+    let (non_win_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
     );
-    assert!(ws.settings_draft.dirty);
+    assert!(
+        find_control_rect(&non_win_out, "Start with Windows").is_none(),
+        "Start with Windows toggle must be hidden when unsupported"
+    );
+    assert!(
+        find_ak_node_rect(&non_win_out, "Start with Windows in Account & Identity").is_none(),
+        "Start with Windows must be filtered out of Settings search when unsupported"
+    );
 }

@@ -23,8 +23,78 @@ enum CapturedHotkey {
     Spec(String),
 }
 
+/// Formats a canonical hotkey spec into a human-readable layout label
+/// (port of `hotkeyLabel` in `client/frontend/src/hotkey-input.js`).
+#[must_use]
+pub(crate) fn hotkey_label(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let map_part = |part: &str| -> String {
+        match part {
+            "Backquote" => "^ / `".to_owned(),
+            "Minus" => "ß / −".to_owned(),
+            "Equal" => "´ / =".to_owned(),
+            "BracketLeft" => "Ü / [".to_owned(),
+            "BracketRight" => "+ / ]".to_owned(),
+            "Backslash" => "# / \\".to_owned(),
+            "Semicolon" => "Ö / ;".to_owned(),
+            "Quote" => "Ä / '".to_owned(),
+            "IntlBackslash" => "< / >".to_owned(),
+            "Comma" => ",".to_owned(),
+            "Period" => ".".to_owned(),
+            "Slash" => "− / /".to_owned(),
+            "NumpadAdd" => "Num +".to_owned(),
+            "NumpadSubtract" => "Num −".to_owned(),
+            "NumpadMultiply" => "Num ×".to_owned(),
+            "NumpadDivide" => "Num ÷".to_owned(),
+            "NumpadDecimal" => "Num . / ,".to_owned(),
+            _ if part.len() == 7
+                && part.starts_with("Numpad")
+                && part.as_bytes()[6].is_ascii_digit() =>
+            {
+                format!("Num {}", &part[6..])
+            }
+            _ => part.to_owned(),
+        }
+    };
+    if trimmed == "+" {
+        return "+".to_owned();
+    }
+    if let Some(prefix) = trimmed.strip_suffix("++") {
+        let mut out: Vec<String> = prefix.split('+').map(map_part).collect();
+        out.push("+".to_owned());
+        return out.join("+");
+    }
+    trimmed
+        .split('+')
+        .map(map_part)
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Returns true for physical punctuation keys whose scan position should take
+/// precedence over layout-dependent character keys (`hotkey-input.js`).
+fn is_physical_punctuation(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Backtick
+            | Key::Minus
+            | Key::Equals
+            | Key::OpenBracket
+            | Key::CloseBracket
+            | Key::Backslash
+            | Key::Semicolon
+            | Key::Quote
+            | Key::Comma
+            | Key::Period
+            | Key::Slash
+    )
+}
+
 /// Maps an `egui::Key` to the canonical hotkey name accepted by `hotkeyspec.rs`.
-fn egui_key_to_hotkey_name(key: Key) -> Option<&'static str> {
+fn egui_key_to_hotkey_name(key: Key, from_physical: bool) -> Option<&'static str> {
     Some(match key {
         Key::A => "A",
         Key::B => "B",
@@ -98,7 +168,14 @@ fn egui_key_to_hotkey_name(key: Key) -> Option<&'static str> {
         Key::ArrowDown => "Down",
         Key::ArrowLeft => "Left",
         Key::ArrowRight => "Right",
-        Key::Plus => "+",
+        Key::Plus => {
+            // In `egui-winit`, `KeyCode::NumpadAdd` is the sole physical key mapped to `Key::Plus`.
+            if from_physical && cfg!(target_os = "windows") {
+                "NumpadAdd"
+            } else {
+                "+"
+            }
+        }
         Key::Backtick => {
             if cfg!(target_os = "windows") {
                 "Backquote"
@@ -180,8 +257,8 @@ fn egui_key_to_hotkey_name(key: Key) -> Option<&'static str> {
     })
 }
 
-fn format_recorded_hotkey(key: Key, modifiers: Modifiers) -> Option<String> {
-    let key_name = egui_key_to_hotkey_name(key)?;
+fn format_recorded_hotkey(key: Key, modifiers: Modifiers, from_physical: bool) -> Option<String> {
+    let key_name = egui_key_to_hotkey_name(key, from_physical)?;
     let mut parts: Vec<&str> = Vec::with_capacity(5);
     if modifiers.ctrl {
         parts.push("Ctrl");
@@ -230,11 +307,22 @@ fn capture_egui_hotkey(ctx: &egui::Context) -> Option<CapturedHotkey> {
                 consumed_idx = Some(idx);
                 break;
             }
-            // Prefer physical key for consistent punctuation across layouts (like hotkey-input.js),
-            // falling back to logical key when physical_key is absent (e.g. synthetic test events).
-            let candidate = physical_key
-                .and_then(|pk| format_recorded_hotkey(pk, modifiers))
-                .or_else(|| format_recorded_hotkey(key, modifiers));
+            // Match `hotkey-input.js`: prefer physical scan position ONLY for
+            // punctuation (e.g. Ö/Semicolon, Ü/BracketLeft, Ä/Quote) and `NumpadAdd`
+            // (`physical_key == Some(Key::Plus)`). For letters (`A`..`Z`), digits,
+            // arrows, and function keys, prefer the logical key first so QWERTZ/AZERTY
+            // users pressing `Z` record `Z` instead of physical `Y`, falling back to
+            // `physical_key` only for AltGr/shifted cases where the logical key isn't mapped.
+            let candidate = if let Some(pk) = physical_key
+                && (is_physical_punctuation(pk) || pk == Key::Plus)
+            {
+                format_recorded_hotkey(pk, modifiers, true)
+                    .or_else(|| format_recorded_hotkey(key, modifiers, false))
+            } else {
+                format_recorded_hotkey(key, modifiers, false).or_else(|| {
+                    physical_key.and_then(|pk| format_recorded_hotkey(pk, modifiers, true))
+                })
+            };
             if let Some(spec) = candidate {
                 captured = Some(CapturedHotkey::Spec(spec));
                 consumed_idx = Some(idx);
@@ -266,26 +354,31 @@ fn hotkey_input_with_validation(
     let is_recording = recording_id.as_deref() == Some(row.id);
 
     if is_recording {
-        ui.ctx().request_repaint();
-        match capture_egui_hotkey(ui.ctx()) {
-            Some(CapturedHotkey::Cancel) => {
-                *recording_id = None;
-            }
-            Some(CapturedHotkey::Clear) => {
-                if !value.is_empty() {
-                    value.clear();
-                    changed = true;
+        if ui.ctx().egui_wants_keyboard_input() {
+            // Another text field (e.g. Settings search or another hotkey box) took focus;
+            // cancel recording instead of stealing keystrokes into this slot.
+            *recording_id = None;
+        } else {
+            match capture_egui_hotkey(ui.ctx()) {
+                Some(CapturedHotkey::Cancel) => {
+                    *recording_id = None;
                 }
-                *recording_id = None;
-            }
-            Some(CapturedHotkey::Spec(spec)) => {
-                if *value != spec {
-                    *value = spec;
-                    changed = true;
+                Some(CapturedHotkey::Clear) => {
+                    if !value.is_empty() {
+                        value.clear();
+                        changed = true;
+                    }
+                    *recording_id = None;
                 }
-                *recording_id = None;
+                Some(CapturedHotkey::Spec(spec)) => {
+                    if *value != spec {
+                        *value = spec;
+                        changed = true;
+                    }
+                    *recording_id = None;
+                }
+                None => {}
             }
-            None => {}
         }
     }
 
@@ -348,6 +441,15 @@ fn hotkey_input_with_validation(
                     .size(theme.typography.xs)
                     .color(theme.colors.danger),
                 );
+            } else {
+                let pretty = hotkey_label(value);
+                if !pretty.is_empty() && pretty != value.trim() {
+                    ui.label(
+                        egui::RichText::new(format!("Key: {pretty}"))
+                            .size(theme.typography.xs)
+                            .color(theme.colors.text_faint),
+                    );
+                }
             }
         });
     });
@@ -471,4 +573,30 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new(
+            "Note: Numpad keys (Numpad0–9, NumpadSubtract/Multiply/Divide/Decimal), IntlBackslash (< / >), CapsLock, Pause, PrintScreen, and media/volume keys cannot be distinguished by the recorder yet — type their key name directly into the field.",
+        )
+        .size(theme.typography.xs)
+        .color(theme.colors.text_faint),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hotkey_label;
+
+    #[test]
+    fn hotkey_label_matches_hotkey_input_js() {
+        assert_eq!(hotkey_label("Ctrl+Semicolon"), "Ctrl+Ö / ;");
+        assert_eq!(hotkey_label("Shift+BracketLeft"), "Shift+Ü / [");
+        assert_eq!(hotkey_label("Alt+Quote"), "Alt+Ä / '");
+        assert_eq!(hotkey_label("IntlBackslash"), "< / >");
+        assert_eq!(hotkey_label("Numpad1"), "Num 1");
+        assert_eq!(hotkey_label("Ctrl+NumpadAdd"), "Ctrl+Num +");
+        assert_eq!(hotkey_label("NumpadDecimal"), "Num . / ,");
+        assert_eq!(hotkey_label("Ctrl++"), "Ctrl++");
+        assert_eq!(hotkey_label("Ctrl+Shift+M"), "Ctrl+Shift+M");
+    }
 }

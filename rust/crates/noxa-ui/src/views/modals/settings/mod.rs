@@ -37,6 +37,7 @@ pub(crate) struct SettingsFeatureAvailability {
     pub video_capture: bool,            // feat/native-client-video
     pub overlay_safe_zones: bool,       // gaming_overlay_game_ui & gaming_overlay_avoid_zones
     pub overlay_chat_peek: bool,        // gaming_overlay_chat_peek
+    pub download_folder: bool,          // native pick_folder grant + bridge/files.rs download_path
 }
 
 pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatureAvailability {
@@ -50,6 +51,7 @@ pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatur
     video_capture: false,
     overlay_safe_zones: true,
     overlay_chat_peek: false,
+    download_folder: false,
 };
 
 fn device_dropdown(
@@ -602,7 +604,10 @@ fn matches_all_tokens(haystack: &str, tokens: &[String]) -> bool {
     tokens.iter().all(|tok| lower.contains(tok.as_str()))
 }
 
-fn search_matching_settings(query: &str) -> Vec<&'static SettingSearchEntry> {
+fn search_matching_settings(
+    query: &str,
+    include_start_with_windows: bool,
+) -> Vec<&'static SettingSearchEntry> {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(str::to_lowercase)
@@ -614,6 +619,9 @@ fn search_matching_settings(query: &str) -> Vec<&'static SettingSearchEntry> {
     SETTING_SEARCH_INDEX
         .iter()
         .filter(|entry| {
+            if !include_start_with_windows && entry.title == "Start with Windows" {
+                return false;
+            }
             let combined = format!(
                 "{} {} {} {}",
                 entry.title,
@@ -740,6 +748,7 @@ pub(super) fn render_settings_modal(
 ) {
     // Capture a pre-edit snapshot if the modal was opened directly via state mutation.
     state.settings_draft.begin_edit();
+    let was_recording_hotkey = state.settings_draft.recording_hotkey_id.is_some();
 
     let c = &theme.colors;
     let closed = modal_frame(
@@ -783,7 +792,10 @@ pub(super) fn render_settings_modal(
                             let q = state.settings_draft.search_query.trim().to_lowercase();
                             let query_tokens: Vec<String> =
                                 q.split_whitespace().map(str::to_owned).collect();
-                            let setting_hits = search_matching_settings(&q);
+                            let setting_hits = search_matching_settings(
+                                &q,
+                                state.settings_draft.start_with_windows_supported,
+                            );
                             let visible_tabs: Vec<SettingsTab> = SettingsTab::ALL
                                 .iter()
                                 .copied()
@@ -811,7 +823,8 @@ pub(super) fn render_settings_modal(
                             });
                             let allow_rail_keys = (rail_focused
                                 || (focused.is_none() && !ui.ctx().egui_wants_keyboard_input()))
-                                && !egui::Popup::is_any_open(ui.ctx());
+                                && !egui::Popup::is_any_open(ui.ctx())
+                                && state.settings_draft.recording_hotkey_id.is_none();
                             if !visible_tabs.is_empty() && allow_rail_keys {
                                 let (up, down, home, end) = ui.input_mut(|i| {
                                     (
@@ -1086,6 +1099,10 @@ pub(super) fn render_settings_modal(
                             state.settings_draft.speech_locale = SpeechLocale::from_code(
                                 &state.settings_draft.settings.speech_language,
                             );
+                            state.settings_draft.recording_hotkey_id = None;
+                            if active_tab == SettingsTab::GamingOverlay {
+                                state.settings_draft.overlay_placement_notice = None;
+                            }
                             state.settings_draft.dirty = true;
                             state.settings_draft.save_status_is_error = false;
                             state.settings_draft.save_conflict = false;
@@ -1097,6 +1114,7 @@ pub(super) fn render_settings_modal(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if button(ui, theme, "Save Settings", ButtonVariant::Primary).clicked()
                             {
+                                state.settings_draft.recording_hotkey_id = None;
                                 match validate_draft_settings(&state.settings_draft.settings) {
                                     Ok(()) => {
                                         let payload =
@@ -1114,6 +1132,7 @@ pub(super) fn render_settings_modal(
                                 }
                             }
                             if button(ui, theme, "Apply", ButtonVariant::Secondary).clicked() {
+                                state.settings_draft.recording_hotkey_id = None;
                                 match validate_draft_settings(&state.settings_draft.settings) {
                                     Ok(()) => {
                                         let payload =
@@ -1148,6 +1167,12 @@ pub(super) fn render_settings_modal(
         state.settings_draft.cancel_edit();
         state.dialog = DialogState::None;
         actions.push(UiAction::CloseDialog);
+    }
+
+    let now_recording_hotkey =
+        state.dialog == DialogState::Settings && state.settings_draft.recording_hotkey_id.is_some();
+    if was_recording_hotkey != now_recording_hotkey {
+        actions.push(UiAction::SetHotkeyRecording(now_recording_hotkey));
     }
 }
 

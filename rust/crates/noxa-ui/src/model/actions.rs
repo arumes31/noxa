@@ -232,6 +232,7 @@ pub enum UiAction {
     RunConnectionBenchmark,
     SetStartWithWindows(bool),
     PreviewGamingOverlay(Box<Settings>),
+    SetHotkeyRecording(bool),
     ExportIdentity,
     OpenIdentityBackupFolder,
     RestoreIdentityEncrypted,
@@ -575,6 +576,7 @@ impl fmt::Debug for UiAction {
             Self::PreviewGamingOverlay(v) => {
                 f.debug_tuple("PreviewGamingOverlay").field(v).finish()
             }
+            Self::SetHotkeyRecording(v) => f.debug_tuple("SetHotkeyRecording").field(v).finish(),
             Self::ExportIdentity => f.write_str("ExportIdentity"),
             Self::OpenIdentityBackupFolder => f.write_str("OpenIdentityBackupFolder"),
             Self::RestoreIdentityEncrypted => f.write_str("RestoreIdentityEncrypted"),

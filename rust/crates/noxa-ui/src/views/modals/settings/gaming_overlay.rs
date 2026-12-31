@@ -359,6 +359,7 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
 
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &mut Vec<UiAction>) {
     let draft = &mut state.settings_draft;
+    let overlay_available = draft.overlay_available;
     let overlay_monitors = draft.overlay_monitors.clone();
     let s = &mut draft.settings;
 
@@ -369,6 +370,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         s,
         &mut draft.dirty,
         &mut draft.overlay_placement_notice,
+        overlay_available,
         actions,
     );
     ui.add_space(10.0);
@@ -389,6 +391,10 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         "Overlay monitor",
         "Display where the native fullscreen overlay is positioned.",
         |ui| {
+            let saved_in_list = s.gaming_overlay_monitor.is_empty()
+                || overlay_monitors
+                    .iter()
+                    .any(|(id, _)| id == &s.gaming_overlay_monitor);
             let selected_label = if s.gaming_overlay_monitor.is_empty() {
                 "Primary monitor".to_owned()
             } else {
@@ -396,7 +402,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                     .iter()
                     .find(|(id, _)| id == &s.gaming_overlay_monitor)
                     .map(|(_, label)| sanitize_display_text(label))
-                    .unwrap_or_else(|| sanitize_display_text(&s.gaming_overlay_monitor))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{} (disconnected)",
+                            sanitize_display_text(&s.gaming_overlay_monitor)
+                        )
+                    })
             };
             egui::ComboBox::from_id_salt("set-overlay-monitor")
                 .selected_text(selected_label)
@@ -405,15 +416,24 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                     if ui
                         .selectable_label(s.gaming_overlay_monitor.is_empty(), "Primary monitor")
                         .clicked()
+                        && !s.gaming_overlay_monitor.is_empty()
                     {
                         s.gaming_overlay_monitor.clear();
                         draft.dirty = true;
+                    }
+                    if !saved_in_list {
+                        let disconnected_label = format!(
+                            "{} (disconnected)",
+                            sanitize_display_text(&s.gaming_overlay_monitor)
+                        );
+                        let _ = ui.selectable_label(true, disconnected_label);
                     }
                     for (id, label) in &overlay_monitors {
                         let is_sel = s.gaming_overlay_monitor == *id;
                         if ui
                             .selectable_label(is_sel, sanitize_display_text(label))
                             .clicked()
+                            && !is_sel
                         {
                             s.gaming_overlay_monitor = id.clone();
                             draft.dirty = true;
@@ -706,6 +726,7 @@ fn render_gaming_overlay_preview_and_anchors(
     s: &mut noxa_client::Settings,
     dirty: &mut bool,
     notice: &mut Option<String>,
+    overlay_available: bool,
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
@@ -1015,6 +1036,16 @@ fn render_gaming_overlay_preview_and_anchors(
                     egui::RichText::new(msg)
                         .size(theme.typography.xs)
                         .color(c.accent),
+                );
+            }
+            if !overlay_available {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Native fullscreen overlay rendering is only available on Windows.",
+                    )
+                    .size(theme.typography.xs)
+                    .color(c.text_faint),
                 );
             }
         });
