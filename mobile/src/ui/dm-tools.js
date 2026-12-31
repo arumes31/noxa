@@ -8,17 +8,25 @@ import { t } from "../i18n.js";
 import { clock, h, sheet, toast } from "./dom.js";
 import { icon } from "./icons.js";
 import { panel } from "./conversation-tools.js";
-import { SafetyScan, SafetyScheme, accountPairDigest, buildSafetyPayload, checkSafetyScan, fingerprintPairDigest } from "../../../shared/safety-qr.js";
+import { SafetyScan, SafetyScheme, accountPairDigest, buildSafetyPayload, checkSafetyScan, fingerprintPairDigest, safetyNumber } from "../../../shared/safety-qr.js";
 import { qrSvg } from "./qr-image.js";
 import { scanQR } from "./qr-scanner.js";
 
-/** A fingerprint in groups of four for reading aloud. */
-function grouped(fingerprint) {
-    return String(fingerprint || "").replace(/[^0-9a-f]/gi, "").match(/.{1,4}/g)?.join(" ") || "—";
+/**
+ * The digest and the number for the pair, or null when a key is missing: a
+ * number over anything else must never be shown.
+ */
+export async function pairSafety(me, ownKey, peer, peerKey) {
+    try {
+        const digest = await accountPairDigest({ uniqueID: me, signingKey: ownKey }, { uniqueID: peer, signingKey: peerKey });
+        return { digest, number: safetyNumber(digest) };
+    } catch {
+        return null;
+    }
 }
 
 /**
- * The safety number sheet: both fingerprints and "Mark as verified".
+ * The safety number sheet: the number, its QR code and "Mark as verified".
  * onChange runs after the verification changed.
  */
 export async function showSafetyNumber(peer, name, onChange) {
@@ -26,11 +34,16 @@ export async function showSafetyNumber(peer, name, onChange) {
     const session = app.session;
     const [contact, own] = await Promise.all([dm.devicesOf(peer), dm.devicesOf(session.uniqueID)]);
     const trusted = contact.trust === Trust.ok;
-    const input = h("input", { type: "checkbox", role: "switch", checked: trusted && contact.verified, disabled: !trusted });
+    const me = session.uniqueID;
+    // The number and the code cover both accounts' full signing keys; the
+    // desktop shows the same. legacy is the digest phones before it show.
+    const safety = trusted ? await pairSafety(me, own.signingKey, peer, contact.signingKey) : null;
+    const digest = safety?.digest || "";
+    const input = h("input", { type: "checkbox", role: "switch", checked: trusted && contact.verified, disabled: !safety });
     input.onchange = async () => {
         input.disabled = true;
         try {
-            await dm.setVerified(peer, input.checked);
+            await dm.setVerified(peer, input.checked, { fingerprint: contact.fingerprint });
             onChange?.();
         } catch (error) {
             input.checked = !input.checked;
@@ -38,17 +51,8 @@ export async function showSafetyNumber(peer, name, onChange) {
         }
         input.disabled = false;
     };
-    const fingerprint = (label, value) => h("div", { class: "safety-row" },
-        h("span", { class: "section-label" }, label),
-        h("p", { class: "safety-number mono" }, grouped(value)));
     // (205) Both phones show a code for the pair; scanning the contact's code
-    // compares both fingerprints at once. Only a match verifies.
-    const me = session.uniqueID;
-    // The code pairs both accounts' full signing keys, which the desktop
-    // reads too. legacy is the digest phones before that scheme show.
-    const digest = trusted && contact.signingKey && own.signingKey
-        ? await accountPairDigest({ uniqueID: me, signingKey: own.signingKey }, { uniqueID: peer, signingKey: contact.signingKey }).catch(() => "")
-        : "";
+    // compares both keys at once. Only a match verifies.
     const legacy = digest && contact.fingerprint && own.fingerprint
         ? await fingerprintPairDigest({ uniqueID: me, fingerprint: own.fingerprint }, { uniqueID: peer, fingerprint: contact.fingerprint }).catch(() => "")
         : "";
@@ -97,9 +101,9 @@ export async function showSafetyNumber(peer, name, onChange) {
     };
     panel(t("safety.title"), h("div", { class: "safety" },
         h("p", { class: "hint" }, t("safety.hint", { name })),
-        fingerprint(t("safety.contact", { name }), contact.fingerprint),
-        fingerprint(t("safety.own"), own.fingerprint),
-        trusted ? null : h("p", { class: "error" }, t(contact.trust === Trust.changed ? "safety.changed" : "safety.unavailable", { name })),
+        safety ? h("p", { class: "safety-number mono" }, safety.number) : null,
+        safety ? h("p", { class: "hint" }, t("safety.version")) : null,
+        safety ? null : h("p", { class: "error" }, own.block ? t(`dm.error.${own.block.code}`) : t(contact.trust === Trust.changed ? "safety.changed" : "safety.unavailable", { name })),
         code ? h("figure", { class: "safety-qr" }, code, h("figcaption", { class: "hint" }, t("safety.qrHint", { name }))) : null,
         scan, result,
         h("label", { class: "toggle" },

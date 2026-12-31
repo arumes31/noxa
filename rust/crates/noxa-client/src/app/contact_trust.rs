@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::e2ee::E2eeDiagnostics;
 use crate::security::safety_qr::{
-    SAFETY_QR_SCHEME_ACCOUNT, SAFETY_QR_SCHEME_PAIRWISE, SafetyScan, SafetyScanExpect,
-    check_safety_scan,
+    SAFETY_QR_SCHEME_ACCOUNT, SafetyScan, SafetyScanExpect, check_safety_scan,
 };
 
 use super::App;
@@ -23,6 +22,18 @@ pub enum ContactVerification {
     Changed,
     /// The contact's key is not known right now, so nothing can be said.
     Unavailable,
+    /// Compared by an older version, whose number covered only the encryption
+    /// keys. It says nothing about who signed them, so it does not count.
+    Outdated,
+}
+
+const MARK_PREFIX: &str = "v2 ";
+
+/// What `Settings::e2ee_verified` holds for a contact who was compared with
+/// `number`. Older versions stored the bare number.
+#[must_use]
+pub fn compared_mark(number: &str) -> String {
+    format!("{MARK_PREFIX}{number}")
 }
 
 impl App {
@@ -46,11 +57,17 @@ impl App {
         if !diagnostics.peer_key_available || diagnostics.safety_number.is_empty() {
             return ContactVerification::Unavailable;
         }
-        let settings = self.get_settings();
-        match settings.e2ee_verified.get(&diagnostics.peer_unique_id) {
+        self.verification_of(&diagnostics.peer_unique_id, &diagnostics.safety_number)
+    }
+
+    /// Whether the user compared `number` with `peer`.
+    #[must_use]
+    pub fn verification_of(&self, peer: &str, number: &str) -> ContactVerification {
+        match self.get_settings().e2ee_verified.get(peer) {
             None => ContactVerification::Unverified,
-            Some(number) if *number == diagnostics.safety_number => ContactVerification::Verified,
-            Some(_) => ContactVerification::Changed,
+            Some(mark) if *mark == compared_mark(number) => ContactVerification::Verified,
+            Some(mark) if mark.starts_with(MARK_PREFIX) => ContactVerification::Changed,
+            Some(_) => ContactVerification::Outdated,
         }
     }
 
@@ -67,7 +84,8 @@ impl App {
             return Err("the safety number changed; compare it again".to_owned());
         }
         self.update_settings(|s| {
-            s.e2ee_verified.insert(peer.to_owned(), now.safety_number);
+            s.e2ee_verified
+                .insert(peer.to_owned(), compared_mark(&now.safety_number));
         })
         .map(|_| ())
     }
@@ -84,23 +102,14 @@ impl App {
         if d.safety_number.is_empty() {
             return Err("the contact's key is not available".to_owned());
         }
-        let expect = |scheme, digest| SafetyScanExpect {
-            scheme,
+        // The older code of the encryption keys alone does not count.
+        let expect = SafetyScanExpect {
+            scheme: SAFETY_QR_SCHEME_ACCOUNT,
             me: &d.own_unique_id,
             peer,
-            digest,
+            digest: &d.safety_account_digest,
         };
-        let mut result = check_safety_scan(
-            scanned,
-            &expect(SAFETY_QR_SCHEME_PAIRWISE, &d.safety_digest),
-        );
-        // Every current app shows the account code; the pairwise one is older.
-        if result == SafetyScan::OtherScheme && !d.safety_account_digest.is_empty() {
-            result = check_safety_scan(
-                scanned,
-                &expect(SAFETY_QR_SCHEME_ACCOUNT, &d.safety_account_digest),
-            );
-        }
+        let result = check_safety_scan(scanned, &expect);
         if result == SafetyScan::Match {
             self.verify_contact_for_tab(tab_id, peer, &d.safety_number)
                 .await?;

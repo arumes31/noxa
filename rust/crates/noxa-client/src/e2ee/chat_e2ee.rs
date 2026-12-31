@@ -33,8 +33,7 @@ use zeroize::Zeroizing;
 use crate::identity::Identity;
 use crate::ratchet::{RATCHET_PROTOCOL, RatchetConsumer, new_client_msg_id};
 use crate::security::safety_qr::{
-    SAFETY_QR_SCHEME_ACCOUNT, SAFETY_QR_SCHEME_PAIRWISE, safety_account_digest, safety_qr_image,
-    safety_qr_payload,
+    SAFETY_QR_SCHEME_ACCOUNT, safety_number, safety_qr_image, safety_qr_payload,
 };
 
 use super::call_media_e2ee::CallMediaStateCache;
@@ -168,8 +167,6 @@ pub struct E2eeDiagnostics {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub safety_number: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub safety_digest: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub safety_qr: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub safety_account_digest: String,
@@ -184,66 +181,48 @@ pub struct E2eeDiagnostics {
 }
 
 impl E2eeDiagnostics {
-    /// Adds what the user compares with the contact: the safety number of
-    /// both encryption keys and the QR code of both signing keys.
-    pub fn set_peer(
-        &mut self,
-        id: &Identity,
-        own_uid: &str,
-        peer: &[u8; 32],
-        record: &str,
-    ) -> Result<(), String> {
-        let (safety_number, digest) = compute_safety_number(&id.x25519_public()?, peer);
-        self.safety_number = safety_number;
+    /// Adds what the user compares with the contact: the safety number and the
+    /// QR code of both signing keys. Without a record that fits, there is
+    /// neither.
+    pub fn set_peer(&mut self, id: &Identity, own_uid: &str, peer: &[u8; 32], record: &str) {
         self.peer_key_available = true;
-        self.safety_digest = hex::encode(digest);
         self.own_unique_id = own_uid.to_owned();
-
-        let mut scheme = SAFETY_QR_SCHEME_PAIRWISE;
-        let mut shown = digest;
-        if let Ok(record) = parse_key_record(record, &self.peer_unique_id)
-            && record.public_key() == *peer
-            && let Ok(private) = load_private_key(&id.private_key)
-        {
-            shown = safety_account_digest(
-                own_uid,
-                &private[32..64],
-                &self.peer_unique_id,
-                &record.signing_key,
-            );
-            scheme = SAFETY_QR_SCHEME_ACCOUNT;
-            self.safety_account_digest = hex::encode(shown);
-        }
+        let Some((number, digest)) =
+            contact_safety_number(id, own_uid, &self.peer_unique_id, peer, record)
+        else {
+            return;
+        };
+        self.safety_number = number;
+        self.safety_account_digest = hex::encode(digest);
+        let scheme = SAFETY_QR_SCHEME_ACCOUNT;
         // Without the code the numbers can still be read aloud.
-        if let Ok(payload) = safety_qr_payload(scheme, own_uid, &self.peer_unique_id, &shown)
+        if let Ok(payload) = safety_qr_payload(scheme, own_uid, &self.peer_unique_id, &digest)
             && let Ok(image) = safety_qr_image(&payload)
         {
             self.safety_qr = image;
         }
-        Ok(())
     }
 }
 
-/// Computes the 12×5-digit pairwise safety number and SHA-256 hex digest from
-/// two 32-byte X25519 public keys (`e2eeDiagnostics`).
+/// The number to compare with a contact. It covers the signing keys of both,
+/// because those are what gets pinned and what vouches for devices. `encryption`
+/// is the key that messages to the contact use: it has to be the one in
+/// `record`, signed by exactly the signing key that goes into the number.
 #[must_use]
-pub fn compute_safety_number(own: &[u8; 32], peer: &[u8; 32]) -> (String, [u8; 32]) {
-    let (first, second) = if own.as_slice() <= peer.as_slice() {
-        (own, peer)
-    } else {
-        (peer, own)
-    };
-    let mut hasher = Sha256::new();
-    hasher.update(b"voicx:safety:");
-    hasher.update(first);
-    hasher.update(second);
-    let digest: [u8; 32] = hasher.finalize().into();
-    let mut groups = Vec::with_capacity(12);
-    for chunk in digest[..24].as_chunks::<2>().0 {
-        let val = (u32::from(chunk[0]) << 8) | u32::from(chunk[1]);
-        groups.push(format!("{val:05}"));
+pub fn contact_safety_number(
+    id: &Identity,
+    own_uid: &str,
+    peer_uid: &str,
+    encryption: &[u8; 32],
+    record: &str,
+) -> Option<(String, [u8; 32])> {
+    // Checks the signature.
+    let record = parse_key_record(record, peer_uid).ok()?;
+    if record.public_key() != *encryption {
+        return None;
     }
-    (groups.join(" "), digest)
+    let own = hex::encode(Sha256::digest(load_public_key(&id.public_key).ok()?));
+    safety_number(own_uid, &own, peer_uid, &record.fingerprint())
 }
 
 // --- Pure crypto & framing helpers -------------------------------------------
@@ -1734,7 +1713,7 @@ impl E2eeController {
         };
         let id = self.require_identity()?;
         let record = self.pub_keys.record_for(peer_unique_id, peer);
-        d.set_peer(&id, &self.state().unique_id, &peer, &record)?;
+        d.set_peer(&id, &self.state().unique_id, &peer, &record);
         Ok(d)
     }
 

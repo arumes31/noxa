@@ -57,6 +57,9 @@ pub(super) fn render_encryption_modal(
                             ContactVerification::Changed => {
                                 (BadgeTone::Danger, "Safety number changed")
                             }
+                            ContactVerification::Outdated => {
+                                (BadgeTone::Warn, "Compare the safety number again")
+                            }
                             ContactVerification::Unverified => {
                                 (BadgeTone::Warn, "Safety number not verified")
                             }
@@ -99,6 +102,10 @@ fn safety_number(
             "This is not the number you compared before. {name} may have a new device or account \
              key, or somebody is in between. Compare it again before you trust it."
         ),
+        ContactVerification::Outdated => format!(
+            "Compare again: the number now covers more than the one you compared with {name} \
+             before. It also proves who signed the keys."
+        ),
         ContactVerification::Unverified => format!(
             "Compare this number with the one {name} sees, in person or in a call. \
              Mark it as verified only if they are the same."
@@ -114,6 +121,14 @@ fn safety_number(
     );
     if verification == ContactVerification::Unavailable {
         return;
+    }
+    if verification != ContactVerification::Verified {
+        let version = "You both need the newest version of noXa: older ones show another number.";
+        ui.label(
+            RichText::new(version)
+                .size(theme.typography.sm)
+                .color(c.text_dim),
+        );
     }
     ui.add_space(8.0);
     egui::Frame::NONE

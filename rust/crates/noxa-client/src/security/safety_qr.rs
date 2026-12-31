@@ -47,14 +47,45 @@ pub fn safety_qr_payload(
 /// Computes `accountPairDigest` matching `shared/safety-qr.js` and Go's
 /// `safetyAccountDigest`: symmetric SHA-256 over sorted `uid=sha256(key)` entries.
 pub fn safety_account_digest(me: &str, mine: &[u8], peer: &str, theirs: &[u8]) -> [u8; 32] {
-    let entry = |uid: &str, key: &[u8]| -> String {
-        let sum = Sha256::digest(key);
-        format!("{uid}={}", hex::encode(sum))
-    };
-    let mut entries = [entry(me, mine), entry(peer, theirs)];
+    let hash = |key: &[u8]| hex::encode(Sha256::digest(key));
+    fingerprint_digest(me, &hash(mine), peer, &hash(theirs))
+}
+
+/// [`safety_account_digest`] from the SHA-256 (hex) of each signing key.
+fn fingerprint_digest(me: &str, mine: &str, peer: &str, theirs: &str) -> [u8; 32] {
+    let mut entries = [format!("{me}={mine}"), format!("{peer}={theirs}")];
     entries.sort();
     let combined = format!("noxa-safety-key:v1|{}|{}", entries[0], entries[1]);
     Sha256::digest(combined.as_bytes()).into()
+}
+
+/// The safety number of two accounts and the digest it is cut from, which is
+/// also the one in the QR code. `mine` and `theirs` are the SHA-256 (hex) of
+/// the signing keys. `None` when an input is missing or malformed: a number
+/// over anything else must never be shown.
+#[must_use]
+pub fn safety_number(me: &str, mine: &str, peer: &str, theirs: &str) -> Option<(String, [u8; 32])> {
+    let is_hash = |hash: &str| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    };
+    if !is_valid_safety_qr_unique_id(me)
+        || !is_valid_safety_qr_unique_id(peer)
+        || !is_hash(mine)
+        || !is_hash(theirs)
+    {
+        return None;
+    }
+    let digest = fingerprint_digest(me, mine, peer, theirs);
+    let groups: Vec<String> = digest[..24]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| format!("{:05}", u16::from_be_bytes(*pair)))
+        .collect();
+    Some((groups.join(" "), digest))
 }
 
 /// Result of comparing a scanned code (`SafetyScan` in `shared/safety-qr.js`).

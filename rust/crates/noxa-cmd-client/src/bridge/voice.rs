@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use noxa_client::app::{ContactVerification, compared_mark};
 use noxa_client::desktop::{GamingOverlaySnapshot, GamingOverlaySpeaker, Source};
 use noxa_client::runtime::{set_screen_share, set_video_quality};
 use noxa_client::settings::Settings;
@@ -943,7 +944,7 @@ impl ClientUiBridge {
         if compared.as_deref() == Some(number.as_str()) {
             self.ui_state.dialog = DialogState::None;
             let saved = self.try_change_settings(|s| {
-                s.e2ee_verified.insert(peer.clone(), number.clone());
+                s.e2ee_verified.insert(peer.clone(), compared_mark(&number));
             });
             match saved {
                 Ok(()) => self.push_toast(
@@ -956,7 +957,7 @@ impl ClientUiBridge {
             self.poll_voice();
             return;
         }
-        let verified = self.app.get_settings().e2ee_verified.get(&peer) == Some(&number);
+        let verified = self.app.verification_of(&peer, &number) == ContactVerification::Verified;
         self.ui_state.dialog = DialogState::SafetyNumber {
             peer_name: self.call_peer_name(&peer),
             fingerprint: number,
@@ -1270,7 +1271,7 @@ impl ClientUiBridge {
         let names: Vec<String> = view.peers.iter().map(|p| self.call_peer_name(p)).collect();
         let verified = match (&*view.peers, &view.safety_number) {
             ([peer], Some(number)) => {
-                self.app.get_settings().e2ee_verified.get(peer) == Some(number)
+                self.app.verification_of(peer, number) == ContactVerification::Verified
             }
             _ => false,
         };

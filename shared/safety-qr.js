@@ -5,12 +5,13 @@
 //
 //   noxa-sn:v1:<scheme>:<shown by>:<shown to>:<64 hex digest>
 //
-// Schemes: "o" is the desktop's pairwise safety number (SHA-256 over both
-// X25519 identity keys, the same digest the twelve digit groups come from);
+// Schemes: "o" is the pairwise number of desktops up to 0.7 (SHA-256 over both
+// X25519 identity keys). It does not cover who signed those keys, so no
+// current app accepts it;
 // "f" pairs the short account fingerprints the mobile app shows; "k" pairs
 // both accounts' full signing keys. Every app shows "k" and so reads every
-// other current app's code (an app without "k" rejects it as unknown). "o" and "f" are what apps before "k" show: the desktop
-// still reads "o" and the mobile app "f". A code is only ever compared with
+// other current app's code (an app without "k" rejects it as unknown). "o" and "f" are what apps before "k" show; the
+// mobile app still reads "f". A code is only ever compared with
 // a digest of its own scheme.
 
 export const SAFETY_QR_PREFIX = "noxa-sn:v1";
@@ -62,6 +63,17 @@ export function checkSafetyScan(text, { scheme, me, peer, digest }) {
     return sameDigest(scanned.digest, String(digest || "").toLowerCase()) ? SafetyScan.match : SafetyScan.mismatch;
 }
 
+/**
+ * The number two people compare: twelve groups of five digits cut from the
+ * account digest, so it covers both signing keys like the QR code does. The
+ * desktop computes the same (rust/crates/noxa-client/src/security/safety_qr.rs);
+ * shared/safety-number-vector.json pins it for both.
+ */
+export function safetyNumber(digest) {
+    if (!DIGEST.test(digest || "")) throw new TypeError("invalid safety digest");
+    return digest.slice(0, 48).match(/.{4}/g).map(pair => String(parseInt(pair, 16)).padStart(5, "0")).join(" ");
+}
+
 function normalizedFingerprint(value) {
     return String(value || "").replace(/[^0-9a-f]/gi, "").toLowerCase();
 }
@@ -81,13 +93,15 @@ export async function fingerprintPairDigest(a, b, subtle = globalThis.crypto?.su
 
 /**
  * Digest for the account scheme: both accounts with the SHA-256 of their full
- * Ed25519 signing key, in a fixed order. client/safety_qr.go computes the same.
+ * Ed25519 signing key, in a fixed order. The desktop computes the same.
  */
 export async function accountPairDigest(a, b, subtle = globalThis.crypto?.subtle) {
     const hexOf = buffer => Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, "0")).join("");
     const entries = [];
     for (const { uniqueID, signingKey } of [a, b]) {
         if (!(signingKey instanceof Uint8Array) || signingKey.length !== 32) throw new TypeError("signing key unavailable");
+        // Anything else could be mistaken for the separators between entries.
+        if (!UNIQUE_ID.test(uniqueID || "")) throw new TypeError("invalid account ID");
         entries.push(`${uniqueID}=${hexOf(await subtle.digest("SHA-256", signingKey))}`);
     }
     const data = new TextEncoder().encode(`noxa-safety-key:v1|${entries.sort().join("|")}`);

@@ -1,17 +1,17 @@
 import { expect, test } from "@playwright/test";
 
-// Task 4 review P3-8: the identity-change sheet shows the exact fingerprint
-// that a confirmation pins (dm.trustNewIdentity), not only the contact's name.
-test("the identity-change sheet shows the fingerprint being confirmed", async ({ page }) => {
+// Task 4 review P3-8: the identity-change sheet shows the safety number with
+// the key that a confirmation pins (dm.trustNewIdentity), not only the contact's name.
+test("the identity-change sheet shows the safety number being confirmed", async ({ page }) => {
     await page.goto("http://127.0.0.1:5175/app/ui-tests/layout.html?view=chat");
-    const fingerprint = "a1b2 c3d4 e5f6 0718 293a 4b5c 6d7e 8f90";
-    const result = page.evaluate(async fp => {
+    const number = "11111 22222 33333 44444 55555 00001 11111 22222 33333 44444 55555 00002";
+    const result = page.evaluate(async value => {
         const { confirmIdentityChange } = await import("/app/src/ui/message-view.js");
-        return confirmIdentityChange("Bob", fp);
-    }, fingerprint);
+        return confirmIdentityChange("Bob", value);
+    }, number);
     const dialog = page.getByRole("dialog");
     await expect(dialog).toContainText("Bob");
-    await expect(dialog.locator(".trust-fingerprint")).toHaveText(`New fingerprint: ${fingerprint}`);
+    await expect(dialog.locator(".trust-number")).toHaveText(`New safety number: ${number}`);
     await dialog.getByRole("button", { name: "Trust new identity" }).click();
     expect(await result).toBe(true);
 });

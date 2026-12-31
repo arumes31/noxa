@@ -58,7 +58,8 @@ pub(super) fn render_safety_number_modal(
                 ui.label(
                     egui::RichText::new(match target {
                         SafetyNumberTarget::Call => {
-                            "Compare this number with the one the other side sees."
+                            "Compare this number with the one the other side sees. You both need the \
+                             newest version of noXa: older ones show another number."
                         }
                         SafetyNumberTarget::Device { .. } => {
                             "Compare this number with the one shown on that device itself. \

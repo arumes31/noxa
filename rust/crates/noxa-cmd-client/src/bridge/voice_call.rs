@@ -6,9 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use noxa_client::app::E2eeAppHook;
-use noxa_client::e2ee::{
-    ERR_DM_IDENTITY_CHANGED, ERR_DM_IDENTITY_SUBSTITUTED, compute_safety_number,
-};
+use noxa_client::e2ee::{ERR_DM_IDENTITY_CHANGED, ERR_DM_IDENTITY_SUBSTITUTED};
 use noxa_client::runtime::ConnManager;
 use noxa_client::runtime::private_calls::{private_call, stop_private_call};
 use noxa_client_media::call::{self, CallConfig, CallEnd, CallEvent, CallHandle};
@@ -539,10 +537,7 @@ impl Actor {
         let (peer, id) = (peer.clone(), call.session.id.clone());
         let (cm, notes) = (Arc::clone(&call.cm), self.notes.clone());
         tokio::spawn(async move {
-            let own = cm.identity().and_then(|identity| identity.x25519_public());
-            let theirs = hooks.fetch_and_verify_peer_key(&cm, &peer).await;
-            if let (Ok(own), Ok(Some(theirs))) = (own, theirs) {
-                let (number, _) = compute_safety_number(&own, &theirs);
+            if let Some(number) = hooks.safety_number(&cm, &peer).await {
                 let _ = notes.send(Note::SafetyNumber(id, number));
             }
         });

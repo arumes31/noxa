@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
-import { fromBase64, keyFingerprint, openDM, toBase64 } from "../src/core/crypto.js";
+import { fromBase64, openDM } from "../src/core/crypto.js";
+import { accountPairDigest, safetyNumber } from "../../shared/safety-qr.js";
 import { downloadBlob, fileToken, openAttachment, parseFileTokens, sealAttachment, storageName, uploadBlob } from "../src/core/files.js";
 import { Msg } from "../src/core/frame.js";
 import { contactDesktop, directFrom, eventWithin, nextEvent, openServer, phoneAccount, sendDM } from "./conversation-helpers.mjs";
@@ -122,15 +123,15 @@ test("safety number, mute, privacy and retrying a message that was not sent", as
     const tao = await contactDesktop(server, server.accounts.tao, info.version);
     const composer = await openDMWith(page, tao.uniqueID);
 
-    // Safety number: both fingerprints, then marked verified.
+    // Safety number: the one the desktop shows for this pair, then marked verified.
     await page.getByRole("button", { name: "Conversation options" }).click();
     await page.getByRole("menuitem", { name: "Safety number" }).click();
     const dialog = page.getByRole("dialog", { name: "Safety number" });
-    const pem = key => `-----BEGIN PUBLIC KEY-----\n${toBase64(key)}\n-----END PUBLIC KEY-----\n`;
-    await expect(dialog).toContainText(keyFingerprint(pem(tao.identity.edPublic)));
-    await expect(dialog).toContainText(keyFingerprint(pem(dot.identity.edPublic)));
+    const digest = await accountPairDigest(
+        { uniqueID: dot.uniqueID, signingKey: dot.identity.edPublic }, { uniqueID: tao.uniqueID, signingKey: tao.identity.edPublic });
+    await expect(dialog).toContainText(safetyNumber(digest));
     // (205) The pair's QR code and the scanner are offered next to the numbers.
-    await expect(dialog.getByRole("img", { name: /QR code of the fingerprints/ })).toBeVisible();
+    await expect(dialog.getByRole("img", { name: /QR code of the safety number/ })).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Scan their code" })).toBeVisible();
     await dialog.getByRole("switch", { name: /Mark as verified/ }).check();
     await dialog.getByRole("button", { name: "Close" }).click();

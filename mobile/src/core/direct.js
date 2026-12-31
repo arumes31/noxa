@@ -527,6 +527,8 @@ export class DirectMessages extends EventTarget {
                 // pin untouched. Trust stays unavailable.
             } else if ((pinned?.signingKey && pinned.signingKey !== signingB64) || unconfirmed) {
                 entry.trust = Trust.changed;
+                // Not trusted: only for the number the user has to compare.
+                entry.offeredKey = signingKey;
                 if (own) entry.block = ownRootMismatch();
                 // A changed identity is no longer the one the user verified.
                 if (pinned.verified) await this.#put(Stores.pins, uid, { ...pinned, verified: false }).catch(() => {});

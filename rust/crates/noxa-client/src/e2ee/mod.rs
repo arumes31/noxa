@@ -36,7 +36,7 @@ pub use chat_e2ee::{
     MAX_SCOPE_DECRYPT_WAITERS, MISSING_KEY_TEXT, PUB_KEY_CACHE_CAPACITY, PUB_KEY_CACHE_TTL,
     PeerKeyLookup, PubKeyCache, RATCHET_CIPHER_DESCRIPTION, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT,
     RequestFailure, SCOPE_KEY_RETRY, SCOPE_KEY_WAIT, ScopeDecryptWork, ScopeKeyStore,
-    TrustResetHook, compute_safety_number, dm_history_key, finish_event_field, json_int64,
+    TrustResetHook, contact_safety_number, dm_history_key, finish_event_field, json_int64,
     json_uint32, open_dm, open_file, open_file_limited, open_scope, opened_chat_text,
     parse_dm_public_key, present_chat, rewrap_chat, scope_of, seal_channel_key_anonymous, seal_dm,
     seal_file, seal_scope, sealed_attachment_size_for_plaintext, signed_e2e_key_record,

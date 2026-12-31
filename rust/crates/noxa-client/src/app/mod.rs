@@ -2574,7 +2574,7 @@ pub use chat_tools::{
     OUTBOX_STAY_QUEUED, OUTBOX_UNCERTAIN_CAP, SavedMessageReference, SavedMessageRequest,
     SavedMessageResult, valid_chat_tab_key, valid_outbox_message,
 };
-pub use contact_trust::ContactVerification;
+pub use contact_trust::{ContactVerification, compared_mark};
 pub use conversations::{
     CONVERSATION_ATTACHMENT_ROOT, ConversationPlaintext, MAX_CONVERSATION_TEXT_BYTES,
     conversation_attachment_location, conversation_request_on, open_conversation,

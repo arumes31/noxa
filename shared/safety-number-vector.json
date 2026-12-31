@@ -1,0 +1,14 @@
+{
+  "alice": {
+    "unique_id": "alice+/=",
+    "signing_key": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+  },
+  "bob": {
+    "unique_id": "Bob_-",
+    "signing_key": "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0"
+  },
+  "digest": "e200abab4ea245b1e2afa3bdc19ebcddc989198272cf2106175570f259e85684",
+  "number": "57856 43947 20130 17841 58031 41917 49566 48349 51593 06530 29391 08454",
+  "foreign_signing_key": "fefefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0",
+  "foreign_number": "41211 06192 64664 03694 31874 10678 08364 07280 25067 42378 58941 08573"
+}
