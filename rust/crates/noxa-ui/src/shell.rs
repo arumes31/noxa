@@ -6,7 +6,7 @@ use std::time::Duration;
 use egui::{Id, Key, Modifiers, Ui};
 
 use crate::animations::{AnimationClock, PACED_FRAME_INTERVAL_SECS};
-use crate::model::{CenterViewMode, DialogState, SettingsTab, UiAction, UiState};
+use crate::model::{CenterViewMode, ComposerPanel, DialogState, SettingsTab, UiAction, UiState};
 use crate::theme::{Theme, install_fonts};
 use crate::views;
 use crate::widgets::{ButtonVariant, button, toast_overlay};
@@ -478,16 +478,17 @@ fn release_orphaned_ptt(ctx: &egui::Context, state: &mut UiState, actions: &mut 
 }
 
 fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<UiAction>) {
-    let (escape, ctrl_k, ctrl_comma, ctrl_f) = ctx.input_mut(|i| {
-        let esc = i.consume_key(Modifiers::NONE, Key::Escape);
+    let (ctrl_k, ctrl_comma, ctrl_f) = ctx.input_mut(|i| {
         let k = i.consume_key(Modifiers::COMMAND, Key::K) || i.consume_key(Modifiers::CTRL, Key::K);
         let comma = i.consume_key(Modifiers::COMMAND, Key::Comma)
             || i.consume_key(Modifiers::CTRL, Key::Comma);
         let f = i.consume_key(Modifiers::COMMAND, Key::F) || i.consume_key(Modifiers::CTRL, Key::F);
-        (esc, k, comma, f)
+        (k, comma, f)
     });
+    // Taken only where it does something, so that popups and chat tools see it too.
+    let take_escape = || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
 
-    if escape && state.dialog != DialogState::None {
+    if state.dialog != DialogState::None && take_escape() {
         // Updater modal cannot be dismissed while actively downloading/verifying/installing (`updater.js`).
         if state.dialog == DialogState::Updater && state.updater.phase.locks_modal_close() {
             return;
@@ -520,20 +521,25 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
         return;
     }
 
-    if escape
+    let chat_tool_open = state
+        .active_server()
+        .is_some_and(|s| s.attachment_view.is_some() || s.composer_panel != ComposerPanel::None);
+    if !chat_tool_open
         && let Some(srv) = state.active_server_mut()
         && srv.center_mode == CenterViewMode::Stage
         && srv.stage_fullscreen
+        && take_escape()
     {
         srv.stage_fullscreen = false;
         actions.push(UiAction::ToggleStageFullscreen);
         return;
     }
 
-    if escape
+    if !chat_tool_open
         && state.compact_mode
         && !ctx.egui_wants_keyboard_input()
         && !egui::Popup::is_any_open(ctx)
+        && take_escape()
     {
         state.compact_mode = false;
         actions.push(UiAction::ToggleCompactMode);
