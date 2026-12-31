@@ -710,12 +710,13 @@ async fn the_old_relay_stays_until_a_new_one_works() {
 
     // The new lease names a relay that is not up yet.
     // Both sockets keep its port free of other programs without answering.
-    let (addr, reserved) = (0..20)
+    // UDP first: Windows gives TCP ports in a row, which may all be taken for UDP.
+    let (addr, reserved) = (0..200)
         .find_map(|_| {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = udp.local_addr().unwrap();
             let tcp = tokio::net::TcpSocket::new_v4().unwrap();
-            tcp.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            let addr = tcp.local_addr().unwrap();
-            let udp = std::net::UdpSocket::bind(addr).ok()?;
+            tcp.bind(addr).ok()?;
             Some((addr.to_string(), (tcp, udp)))
         })
         .expect("a port that is free for TCP and UDP");

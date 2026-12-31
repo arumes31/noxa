@@ -146,6 +146,38 @@ pub struct SettingsDraft {
     /// Live OS hotkey registration errors keyed by action (`"ptt"`, `"mute_toggle"`, `"deafen_toggle"`).
     #[serde(skip)]
     pub hotkey_errors: std::collections::BTreeMap<String, String>,
+    /// Active hotkey field currently recording key presses (e.g. `"hk-ptt"`).
+    #[serde(skip)]
+    pub recording_hotkey_id: Option<String>,
+    /// Inline recorder feedback for a specific hotkey slot (`(slot_id, message)`),
+    /// e.g. when egui intercepts a clipboard shortcut instead of emitting `Event::Key`.
+    #[serde(skip)]
+    pub hotkey_capture_notice: Option<(String, String)>,
+    /// True after a key-down ends recording until all keys are released, keeping
+    /// global PTT suspended so releasing the captured chord cannot transmit audio.
+    #[serde(skip)]
+    pub awaiting_hotkey_release: bool,
+    /// True while the bridge has temporarily suspended global OS hotkeys during recording.
+    #[serde(skip)]
+    pub hotkeys_suspended: bool,
+    /// Whether noXa is currently registered to launch at Windows sign-in.
+    #[serde(skip)]
+    pub start_with_windows: bool,
+    /// Whether the current host platform supports Start with Windows registration.
+    #[serde(skip)]
+    pub start_with_windows_supported: bool,
+    /// Inline error from the most recent Start with Windows toggle attempt.
+    #[serde(skip)]
+    pub start_with_windows_error: Option<String>,
+    /// Whether the native gaming overlay backend is available on this platform.
+    #[serde(skip)]
+    pub overlay_available: bool,
+    /// Discovered display monitors for the gaming overlay (`(monitor_id, display_label)`).
+    #[serde(skip)]
+    pub overlay_monitors: Vec<(String, String)>,
+    /// Short status notice shown under the overlay preview after auto-avoiding a game HUD zone.
+    #[serde(skip)]
+    pub overlay_placement_notice: Option<String>,
     pub identity_uid: String,
     pub identities: Vec<LocalIdentityItem>,
     /// Discovered `.noxaid` encrypted backup files in the config directory (newest first).
@@ -202,6 +234,19 @@ impl std::fmt::Debug for SettingsDraft {
             .field("save_status_is_error", &self.save_status_is_error)
             .field("save_conflict", &self.save_conflict)
             .field("hotkey_errors", &self.hotkey_errors)
+            .field("recording_hotkey_id", &self.recording_hotkey_id)
+            .field("hotkey_capture_notice", &self.hotkey_capture_notice)
+            .field("awaiting_hotkey_release", &self.awaiting_hotkey_release)
+            .field("hotkeys_suspended", &self.hotkeys_suspended)
+            .field("start_with_windows", &self.start_with_windows)
+            .field(
+                "start_with_windows_supported",
+                &self.start_with_windows_supported,
+            )
+            .field("start_with_windows_error", &self.start_with_windows_error)
+            .field("overlay_available", &self.overlay_available)
+            .field("overlay_monitors", &self.overlay_monitors)
+            .field("overlay_placement_notice", &self.overlay_placement_notice)
             .field("identity_uid", &self.identity_uid)
             .field("identities", &self.identities)
             .field("backup_files", &self.backup_files)
@@ -261,6 +306,16 @@ impl SettingsDraft {
             save_status_is_error: false,
             save_conflict: false,
             hotkey_errors: std::collections::BTreeMap::new(),
+            recording_hotkey_id: None,
+            hotkey_capture_notice: None,
+            awaiting_hotkey_release: false,
+            hotkeys_suspended: false,
+            start_with_windows: false,
+            start_with_windows_supported: cfg!(target_os = "windows"),
+            start_with_windows_error: None,
+            overlay_available: false,
+            overlay_monitors: Vec::new(),
+            overlay_placement_notice: None,
             identity_uid: String::new(),
             identities: Vec::new(),
             backup_files: Vec::new(),
@@ -303,6 +358,12 @@ impl SettingsDraft {
         self.confirm_delete_identity_id = None;
         self.highlighted_setting = None;
         self.highlight_scroll_frames = 0;
+        self.recording_hotkey_id = None;
+        self.hotkey_capture_notice = None;
+        if !self.hotkeys_suspended {
+            self.awaiting_hotkey_release = false;
+        }
+        self.overlay_placement_notice = None;
         self.save_status_is_error = false;
         self.save_conflict = false;
         self.dirty = false;
@@ -315,6 +376,10 @@ impl SettingsDraft {
         self.restore_passphrase.zeroize();
         self.highlighted_setting = None;
         self.highlight_scroll_frames = 0;
+        self.recording_hotkey_id = None;
+        self.hotkey_capture_notice = None;
+        self.awaiting_hotkey_release = false;
+        self.overlay_placement_notice = None;
         self.save_status_is_error = false;
         self.save_conflict = false;
         self.dirty = false;

@@ -1599,6 +1599,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_microphone_test_starts_anew_with_what_is_chosen() {
+        let (mut bridge, _) = testing();
+        let mut commands = bridge.voice.listen();
+        let changes: [fn(&mut Settings); 3] = [
+            |s| s.capture_device_id = "headset".to_owned(),
+            |s| s.echo_cancellation = !s.echo_cancellation,
+            |s| s.noise_suppression = !s.noise_suppression,
+        ];
+        for change in changes {
+            change(&mut bridge.ui_state.settings_draft.settings);
+            let wanted = tested_settings(&bridge.ui_state.settings_draft.settings);
+            settle(&mut bridge).await;
+            let mut started = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    Command::MicCheck(MicCheckCommand::Start(MicCheckMode::Test), settings) => {
+                        started.push(tested_settings(&settings));
+                    }
+                    Command::MicCheck(..) => panic!("the test goes on"),
+                    _ => {}
+                }
+            }
+            assert_eq!(started, [wanted], "once for each change");
+        }
+        // The volume of the output is nothing to test again for.
+        bridge.ui_state.settings_draft.settings.volume = 12;
+        settle(&mut bridge).await;
+        while let Ok(command) = commands.try_recv() {
+            assert!(!matches!(command, Command::MicCheck(..)));
+        }
+    }
+
+    #[tokio::test]
     async fn a_change_from_outside_keeps_what_is_being_edited() {
         let (mut bridge, _) = testing();
         lock(&bridge.voice.shared).status.ui.mic_check.phase = MicCheckPhase::Idle;

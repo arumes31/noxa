@@ -4786,13 +4786,46 @@ fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark(
             ..Default::default()
         },
     ];
-    let (acc_out, _) = run_shell_frame(
+    let _ = run_shell_frame(
         &ctx,
         &mut shell,
         &mut ws,
         raw_input_sized(sz.0, sz.1),
         0.016,
     );
+    // Scroll the Account & Identity pane down so Local Identities + Restore Backup are inside the ScrollArea clip.
+    let mut hover_in = raw_input_sized(sz.0, sz.1);
+    hover_in
+        .events
+        .push(Event::PointerMoved(Pos2::new(sz.0 * 0.6, sz.1 * 0.5)));
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, hover_in, 0.016);
+    let mut scroll_dn = raw_input_sized(sz.0, sz.1);
+    scroll_dn.events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -900.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, scroll_dn, 0.016);
+    let mut acc_out = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    )
+    .0;
+    for _ in 0..15 {
+        acc_out = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        )
+        .0;
+    }
     let use_rect = find_ak_node_rect(&acc_out, "Use")
         .expect("inactive local identity must render a Use button");
     let (_, use_acts) = click_at(&ctx, &mut shell, &mut ws, use_rect.center(), sz);
@@ -5528,8 +5561,10 @@ fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
     let find_control_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
         let ak = out.platform_output.accesskit_update.as_ref()?;
         for (_, node) in &ak.nodes {
-            if node.role() != Role::Label
-                && (node.label() == Some(label) || node.value() == Some(label))
+            if matches!(
+                node.role(),
+                Role::Switch | Role::CheckBox | Role::Button | Role::RadioButton
+            ) && (node.label() == Some(label) || node.value() == Some(label))
                 && let Some(b) = node.bounds()
             {
                 return Some(Rect::from_min_max(
@@ -5788,6 +5823,670 @@ fn a_new_webhook_shows_its_address_and_token_to_copy() {
 }
 
 #[test]
+fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::new(Theme::from_id(ThemeId::Midnight));
+    let mut ws = sample_workspace_state(1);
+    let sz = (1280.0, 1280.0);
+
+    let find_topmost_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
+        let ak = out.platform_output.accesskit_update.as_ref()?;
+        ak.nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if (node.label() == Some(label) || node.value() == Some(label))
+                    && let Some(b) = node.bounds()
+                {
+                    Some(Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+    };
+
+    // 1. Hotkey recorder (`INTERFACE-GAPS.md` #164): Record -> Escape cancels WITHOUT closing
+    //    Settings, Ctrl+Shift+M captures canonical spec, Backspace clears binding.
+    ws.dialog = DialogState::Settings;
+    ws.settings_draft.active_tab = SettingsTab::HotkeysPtt;
+    ws.settings_draft.settings.hotkey_ptt = "Space".to_owned();
+    ws.settings_draft.dirty = false;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (hk_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect =
+        find_topmost_rect(&hk_out, "Record").expect("Hotkeys tab must render Record button");
+    let (_, rec_start_acts) = click_at(&ctx, &mut shell, &mut ws, record_rect.center(), sz);
+    assert_eq!(
+        ws.settings_draft.recording_hotkey_id.as_deref(),
+        Some("hk-ptt"),
+        "clicking first Record button must arm hotkey recording for hk-ptt"
+    );
+    assert!(
+        rec_start_acts.contains(&UiAction::SetHotkeyRecording(true)),
+        "arming hotkey recording must emit SetHotkeyRecording(true): {rec_start_acts:?}"
+    );
+
+    // Pressing Escape cancels recording without closing the Settings modal or changing hotkey_ptt.
+    // Global hotkeys stay suspended until the key is released so a still-held PTT key cannot fire.
+    let mut esc_in = raw_input_sized(sz.0, sz.1);
+    esc_in.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, esc_down_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, esc_in, 0.016);
+    assert_eq!(
+        ws.dialog,
+        DialogState::Settings,
+        "Escape during hotkey capture must not close Settings"
+    );
+    assert!(
+        ws.settings_draft.recording_hotkey_id.is_none(),
+        "Escape must cancel active hotkey capture"
+    );
+    assert!(
+        !esc_down_acts.contains(&UiAction::SetHotkeyRecording(false)),
+        "global hotkeys must stay suspended until the captured key is released: {esc_down_acts:?}"
+    );
+    // Holding Escape long enough to trigger OS key auto-repeat must NOT close Settings.
+    let mut esc_rep = raw_input_sized(sz.0, sz.1);
+    esc_rep.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: true,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, esc_rep, 0.016);
+    assert_eq!(
+        ws.dialog,
+        DialogState::Settings,
+        "Escape auto-repeat before key-up must not close Settings"
+    );
+    let mut esc_up = raw_input_sized(sz.0, sz.1);
+    esc_up.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, esc_up_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, esc_up, 0.016);
+    assert!(
+        esc_up_acts.contains(&UiAction::SetHotkeyRecording(false)),
+        "releasing the key must restore global hotkeys via SetHotkeyRecording(false): {esc_up_acts:?}"
+    );
+    assert_eq!(ws.settings_draft.settings.hotkey_ptt, "Space");
+
+    // Re-arm recording and press Ctrl+Backspace -> modified Backspace records "Ctrl+Backspace"
+    // rather than clearing or getting stuck.
+    let (hk_out_mod_bs, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_mod_bs =
+        find_topmost_rect(&hk_out_mod_bs, "Record").expect("Record button before Ctrl+Backspace");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_mod_bs.center(), sz);
+    let mut mod_bs_in = raw_input_sized(sz.0, sz.1);
+    mod_bs_in.events.push(Event::Key {
+        key: Key::Backspace,
+        physical_key: Some(Key::Backspace),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        },
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, mod_bs_in, 0.016);
+    assert_eq!(
+        ws.settings_draft.settings.hotkey_ptt, "Ctrl+Backspace",
+        "Ctrl+Backspace must record as a valid modified hotkey instead of clearing"
+    );
+    let mut mod_bs_up = raw_input_sized(sz.0, sz.1);
+    mod_bs_up.events.push(Event::Key {
+        key: Key::Backspace,
+        physical_key: Some(Key::Backspace),
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, mod_bs_up, 0.016);
+
+    // Re-arm recording and press ArrowUp -> captures "Up" and does NOT switch settings tabs via rail nav.
+    let (hk_out_arrow, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_arrow =
+        find_topmost_rect(&hk_out_arrow, "Record").expect("Record button before ArrowUp");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_arrow.center(), sz);
+    let mut arrow_in = raw_input_sized(sz.0, sz.1);
+    arrow_in.events.push(Event::Key {
+        key: Key::ArrowUp,
+        physical_key: Some(Key::ArrowUp),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, arrow_in, 0.016);
+    assert_eq!(
+        ws.settings_draft.active_tab,
+        SettingsTab::HotkeysPtt,
+        "ArrowUp while recording must not trigger left-rail tab navigation"
+    );
+    assert_eq!(
+        ws.settings_draft.settings.hotkey_ptt, "Up",
+        "ArrowUp must be recordable as Up"
+    );
+
+    // Re-arm recording and simulate a QWERTZ Z press (logical Z, physical Y) -> records "Z", not "Y".
+    let (hk_out_qwertz, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_qwertz =
+        find_topmost_rect(&hk_out_qwertz, "Record").expect("Record button before QWERTZ Z");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_qwertz.center(), sz);
+    let mut qwertz_in = raw_input_sized(sz.0, sz.1);
+    qwertz_in.events.push(Event::Key {
+        key: Key::Z,
+        physical_key: Some(Key::Y),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        },
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, qwertz_in, 0.016);
+    assert_eq!(
+        ws.settings_draft.settings.hotkey_ptt, "Ctrl+Z",
+        "QWERTZ logical Z (physical Y) must record logical Ctrl+Z, not physical Ctrl+Y"
+    );
+
+    // Re-arm recording and simulate physical punctuation (Semicolon = Ö on DE layout) ->
+    // records canonical punctuation and renders friendly hotkey_label ("Key: Ctrl+Ö / ;" on Windows).
+    let (hk_out_punct, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_punct =
+        find_topmost_rect(&hk_out_punct, "Record").expect("Record button before punctuation");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_punct.center(), sz);
+    let mut punct_in = raw_input_sized(sz.0, sz.1);
+    punct_in.events.push(Event::Key {
+        key: Key::Semicolon,
+        physical_key: Some(Key::Semicolon),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        },
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, punct_in, 0.016);
+    if cfg!(target_os = "windows") {
+        assert_eq!(ws.settings_draft.settings.hotkey_ptt, "Ctrl+Semicolon");
+        let (hk_label_out, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        );
+        assert!(
+            find_ak_node_rect(&hk_label_out, "Key: Ctrl+Ö / ;").is_some(),
+            "canonical punctuation binding must show human-readable hotkey_label"
+        );
+    }
+
+    // Re-arm recording and click the Settings search input -> focusing a TextEdit must cancel recording.
+    let (hk_out_focus, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_focus =
+        find_topmost_rect(&hk_out_focus, "Record").expect("Record button before search focus");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_focus.center(), sz);
+    assert_eq!(
+        ws.settings_draft.recording_hotkey_id.as_deref(),
+        Some("hk-ptt")
+    );
+    let search_rect = find_ak_node_rect(&hk_out_focus, "Filter settings")
+        .expect("Settings search box must be present");
+    let (_, focus_cancel_acts) = click_at(&ctx, &mut shell, &mut ws, search_rect.center(), sz);
+    assert!(
+        ws.settings_draft.recording_hotkey_id.is_none(),
+        "focusing a TextEdit must cancel active hotkey recording"
+    );
+    assert!(
+        focus_cancel_acts.contains(&UiAction::SetHotkeyRecording(false)),
+        "canceling recording via TextEdit focus must emit SetHotkeyRecording(false): {focus_cancel_acts:?}"
+    );
+
+    // Re-arm recording and lose window focus -> must cancel recording and emit SetHotkeyRecording(false).
+    let (hk_out_blur, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_blur =
+        find_topmost_rect(&hk_out_blur, "Record").expect("Record button before window blur");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_blur.center(), sz);
+    assert_eq!(
+        ws.settings_draft.recording_hotkey_id.as_deref(),
+        Some("hk-ptt")
+    );
+    let mut blur_in = raw_input_sized(sz.0, sz.1);
+    blur_in.focused = false;
+    let (_, blur_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, blur_in, 0.016);
+    assert!(
+        ws.settings_draft.recording_hotkey_id.is_none(),
+        "losing window focus must cancel active hotkey recording"
+    );
+    assert!(
+        blur_acts.contains(&UiAction::SetHotkeyRecording(false)),
+        "losing window focus must emit SetHotkeyRecording(false): {blur_acts:?}"
+    );
+
+    // Re-arm recording and press Ctrl+Shift+M -> captures "Ctrl+Shift+M".
+    let (hk_out2, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect2 = find_topmost_rect(&hk_out2, "Record").expect("Record button after cancel");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect2.center(), sz);
+    let mut chord_in = raw_input_sized(sz.0, sz.1);
+    chord_in.events.push(Event::Key {
+        key: Key::M,
+        physical_key: Some(Key::M),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        },
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, chord_in, 0.016);
+    assert_eq!(
+        ws.settings_draft.settings.hotkey_ptt, "Ctrl+Shift+M",
+        "recording Ctrl+Shift+M must write canonical spec into hotkey_ptt"
+    );
+    assert!(ws.settings_draft.dirty);
+    assert!(ws.settings_draft.recording_hotkey_id.is_none());
+
+    // Re-arm recording and press Backspace -> clears binding to "".
+    let (hk_out3, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect3 = find_topmost_rect(&hk_out3, "Record").expect("Record button before clear");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect3.center(), sz);
+    let mut bs_in = raw_input_sized(sz.0, sz.1);
+    bs_in.events.push(Event::Key {
+        key: Key::Backspace,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, bs_in, 0.016);
+    assert!(
+        ws.settings_draft.settings.hotkey_ptt.is_empty(),
+        "pressing Backspace during hotkey capture must clear the binding"
+    );
+
+    // Clipboard shortcuts (`Event::Copy`, `Event::Cut`, `Event::Paste`) never
+    // arrive as `Event::Key` in egui-winit: recorder must disarm with a clear
+    // notice and MUST NOT capture the next unrelated key press.
+    for (ev_label, ev) in [
+        ("Copy", Event::Copy),
+        ("Cut", Event::Cut),
+        ("Paste", Event::Paste("clip".to_owned())),
+    ] {
+        let (hk_out_cb, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        );
+        let rec_rect = find_topmost_rect(&hk_out_cb, "Record").expect("Record button before clip");
+        let _ = click_at(&ctx, &mut shell, &mut ws, rec_rect.center(), sz);
+        assert_eq!(
+            ws.settings_draft.recording_hotkey_id.as_deref(),
+            Some("hk-ptt")
+        );
+        let mut clip_in = raw_input_sized(sz.0, sz.1);
+        clip_in.events.push(ev);
+        let _ = run_shell_frame(&ctx, &mut shell, &mut ws, clip_in, 0.016);
+        assert!(
+            ws.settings_draft.recording_hotkey_id.is_none(),
+            "{ev_label} must disarm hotkey recorder"
+        );
+        let notice = ws
+            .settings_draft
+            .hotkey_capture_notice
+            .as_ref()
+            .expect("clipboard shortcut must set inline notice");
+        assert_eq!(notice.0, "hk-ptt");
+        assert!(
+            notice.1.contains("Clipboard shortcuts"),
+            "{ev_label} notice must explain clipboard shortcut limitation: {:?}",
+            notice.1
+        );
+        // A following unrelated key press must NOT be captured into hotkey_ptt.
+        let mut next_key = raw_input_sized(sz.0, sz.1);
+        next_key.events.push(Event::Key {
+            key: Key::K,
+            physical_key: Some(Key::K),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_shell_frame(&ctx, &mut shell, &mut ws, next_key, 0.016);
+        assert!(
+            ws.settings_draft.settings.hotkey_ptt.is_empty(),
+            "unrelated key after {ev_label} must not be captured into hotkey_ptt"
+        );
+    }
+
+    // Tab and Shift+Tab must be captured by the recorder even though egui's
+    // focus traversal inspects Tab during `begin_pass`.
+    for (mods, expected) in [
+        (Modifiers::NONE, "Tab"),
+        (
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            "Shift+Tab",
+        ),
+    ] {
+        let (hk_out_tab, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        );
+        let rec_rect = find_topmost_rect(&hk_out_tab, "Record").expect("Record button before Tab");
+        let _ = click_at(&ctx, &mut shell, &mut ws, rec_rect.center(), sz);
+        assert_eq!(
+            ws.settings_draft.recording_hotkey_id.as_deref(),
+            Some("hk-ptt")
+        );
+        let mut tab_in = raw_input_sized(sz.0, sz.1);
+        tab_in.events.push(Event::Key {
+            key: Key::Tab,
+            physical_key: Some(Key::Tab),
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        });
+        let _ = run_shell_frame(&ctx, &mut shell, &mut ws, tab_in, 0.016);
+        assert_eq!(
+            ws.settings_draft.settings.hotkey_ptt, expected,
+            "recorder must capture {expected} instead of letting focus traversal cancel it"
+        );
+        assert!(ws.settings_draft.recording_hotkey_id.is_none());
+        // Release Tab so the next iteration is a fresh key press (not repeat).
+        let mut tab_up = raw_input_sized(sz.0, sz.1);
+        tab_up.events.push(Event::Key {
+            key: Key::Tab,
+            physical_key: Some(Key::Tab),
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_shell_frame(&ctx, &mut shell, &mut ws, tab_up, 0.016);
+    }
+
+    // 2. Gaming Overlay safe zones + swatches + live preview (`INTERFACE-GAPS.md` #248).
+    let scroll_settings_pane =
+        |ctx: &egui::Context, shell: &mut NoxaUiShell, ws: &mut UiState, dy: f32| {
+            let mut move_in = raw_input_sized(sz.0, sz.1);
+            move_in
+                .events
+                .push(Event::PointerMoved(Pos2::new(sz.0 * 0.6, sz.1 * 0.5)));
+            let _ = run_shell_frame(ctx, shell, ws, move_in, 0.016);
+            let mut wheel = raw_input_sized(sz.0, sz.1);
+            wheel.events.push(Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            });
+            let _ = run_shell_frame(ctx, shell, ws, wheel, 0.016);
+            let mut out = run_shell_frame(ctx, shell, ws, raw_input_sized(sz.0, sz.1), 0.016).0;
+            for _ in 0..15 {
+                out = run_shell_frame(ctx, shell, ws, raw_input_sized(sz.0, sz.1), 0.016).0;
+            }
+            out
+        };
+    ws.settings_draft.active_tab = SettingsTab::GamingOverlay;
+    ws.settings_draft.settings.gaming_overlay_position = "top-left".to_owned();
+    ws.settings_draft.settings.gaming_overlay_game_ui = "shooter".to_owned();
+    ws.settings_draft.settings.gaming_overlay_avoid_zones = false;
+    ws.settings_draft.settings.gaming_overlay_scale = 80;
+    ws.settings_draft.settings.gaming_overlay_only_speaking = true;
+    ws.settings_draft.overlay_monitors = vec![
+        (
+            "mon-1".to_owned(),
+            "Display 1 (2560×1440, Primary)".to_owned(),
+        ),
+        ("mon-2".to_owned(), "Display 2 (1920×1080)".to_owned()),
+    ];
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    // Scroll down to "Avoid HUD safe zones" so its toggle is inside the ScrollArea clip.
+    let ovl_out = scroll_settings_pane(&ctx, &mut shell, &mut ws, -900.0);
+    // Turning on Avoid HUD safe zones must snap top-left out of Shooter's MINIMAP zone.
+    let avoid_rect = find_ak_node_rect(&ovl_out, "Avoid game UI zones")
+        .expect("Avoid game UI zones toggle must be enabled and present");
+    let _ = click_at(&ctx, &mut shell, &mut ws, avoid_rect.center(), sz);
+    assert!(ws.settings_draft.settings.gaming_overlay_avoid_zones);
+    assert_ne!(
+        ws.settings_draft.settings.gaming_overlay_position, "top-left",
+        "enabling avoid_zones on Shooter must snap top-left out of MINIMAP zone"
+    );
+    assert!(
+        ws.settings_draft.overlay_placement_notice.is_some(),
+        "auto-snap must show an inline placement notice"
+    );
+    let snapped_pos = ws.settings_draft.settings.gaming_overlay_position.clone();
+
+    // Scroll back to the top for the 3x3 anchor grid and Preview Overlay button.
+    let ovl_out2 = scroll_settings_pane(&ctx, &mut shell, &mut ws, 900.0);
+    let top_left_rect =
+        find_ak_node_rect(&ovl_out2, "Anchor overlay top left").expect("top-left anchor cell");
+    let (ovl_after_tl, _) = click_at(&ctx, &mut shell, &mut ws, top_left_rect.center(), sz);
+    assert_eq!(
+        ws.settings_draft.settings.gaming_overlay_position, snapped_pos,
+        "clicking a HUD-blocked anchor must not move the overlay into the zone"
+    );
+
+    let preview_rect =
+        find_ak_node_rect(&ovl_after_tl, "Preview Overlay").expect("Preview Overlay button");
+    let (_, preview_acts) = click_at(&ctx, &mut shell, &mut ws, preview_rect.center(), sz);
+    assert!(
+        preview_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::PreviewGamingOverlay(_))),
+        "clicking Preview Overlay must emit PreviewGamingOverlay: {preview_acts:?}"
+    );
+
+    // Scroll to Own speaker color swatches and click Cyan (#34d9ef).
+    let ovl_out3 = scroll_settings_pane(&ctx, &mut shell, &mut ws, -450.0);
+    let cyan_rect = find_ak_node_rect(&ovl_out3, "Cyan (#34d9ef)").expect("Cyan own-color swatch");
+    let _ = click_at(&ctx, &mut shell, &mut ws, cyan_rect.center(), sz);
+    assert_eq!(
+        ws.settings_draft.settings.gaming_overlay_self_color,
+        "#34d9ef"
+    );
+
+    // Disconnected saved monitor must display "(disconnected)" in the selector.
+    ws.settings_draft.settings.gaming_overlay_monitor = "mon-old".to_owned();
+    let ovl_top_disc = scroll_settings_pane(&ctx, &mut shell, &mut ws, 900.0);
+    assert!(
+        find_ak_node_rect(&ovl_top_disc, "mon-old (disconnected)").is_some(),
+        "disconnected overlay monitor must display with (disconnected) suffix"
+    );
+
+    // Clicking Reset Defaults on GamingOverlay must clear stale overlay_placement_notice.
+    assert!(ws.settings_draft.overlay_placement_notice.is_some());
+    let reset_rect = find_ak_node_rect(&ovl_top_disc, "Reset Defaults")
+        .expect("Reset Defaults button on Settings footer");
+    let _ = click_at(&ctx, &mut shell, &mut ws, reset_rect.center(), sz);
+    assert!(
+        ws.settings_draft.overlay_placement_notice.is_none(),
+        "Reset Defaults on GamingOverlay must clear stale overlay_placement_notice"
+    );
+
+    // Rendering at 200% scale with silent members visible (100% nominal height)
+    // at fractional viewport sizes must never panic when clamping badge bounds.
+    ws.settings_draft.settings.gaming_overlay_scale = 200;
+    ws.settings_draft.settings.gaming_overlay_only_speaking = false;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1281.0, 801.0),
+        0.016,
+    );
+    ws.settings_draft.settings.gaming_overlay_scale = 80;
+    ws.settings_draft.settings.gaming_overlay_only_speaking = true;
+
+    // 3. General settings on Account & Identity (`INTERFACE-GAPS.md` #163):
+    //    Start with Windows toggle + non-Windows search filtering + Download folder gating.
+    let find_control_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
+        let ak = out.platform_output.accesskit_update.as_ref()?;
+        for (_, node) in &ak.nodes {
+            if matches!(
+                node.role(),
+                Role::Switch | Role::CheckBox | Role::Button | Role::RadioButton
+            ) && (node.label() == Some(label) || node.value() == Some(label))
+                && let Some(b) = node.bounds()
+            {
+                return Some(Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                ));
+            }
+        }
+        None
+    };
+    ws.settings_draft.active_tab = SettingsTab::AccountIdentity;
+    ws.settings_draft.start_with_windows_supported = true;
+    ws.settings_draft.start_with_windows = false;
+    ws.settings_draft.settings.download_folder = r"D:\Downloads\noXa".to_owned();
+    ws.settings_draft.dirty = false;
+    ws.settings_draft.save_status = None;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    // Scroll down slightly so "Start with Windows" (Row 6) is comfortably centered
+    // inside the 500px ScrollArea viewport across Windows, Linux, and macOS font metrics.
+    let acc_out = scroll_settings_pane(&ctx, &mut shell, &mut ws, -220.0);
+    let sww_rect =
+        find_control_rect(&acc_out, "Start with Windows").expect("Start with Windows toggle");
+    let (_, sww_acts) = click_at(&ctx, &mut shell, &mut ws, sww_rect.center(), sz);
+    assert!(
+        sww_acts.contains(&UiAction::SetStartWithWindows(true)),
+        "toggling Start with Windows must emit SetStartWithWindows(true): {sww_acts:?}"
+    );
+    // Download folder is gated (`SETTINGS_FEATURES.download_folder == false`) until native
+    // pick_folder + bridge/files.rs wiring lands, so Reset Defaults must preserve any saved path.
+    let reset_acc_rect = find_ak_node_rect(&acc_out, "Reset Defaults")
+        .expect("Reset Defaults button on Account tab");
+    let _ = click_at(&ctx, &mut shell, &mut ws, reset_acc_rect.center(), sz);
+    assert_eq!(
+        ws.settings_draft.settings.download_folder, r"D:\Downloads\noXa",
+        "gated Download folder must not wipe an existing saved path on Reset Defaults"
+    );
+
+    // On non-Windows hosts (`start_with_windows_supported == false`), Start with Windows must be
+    // omitted from both the Account tab and Settings search hits.
+    ws.settings_draft.start_with_windows_supported = false;
+    ws.settings_draft.search_query = "autostart".to_owned();
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (non_win_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    assert!(
+        find_control_rect(&non_win_out, "Start with Windows").is_none(),
+        "Start with Windows toggle must be hidden when unsupported"
+    );
+    assert!(
+        find_ak_node_rect(&non_win_out, "Start with Windows in Account & Identity").is_none(),
+        "Start with Windows must be filtered out of Settings search when unsupported"
+    );
+}
+
+#[test]
 fn a_lost_microphone_stays_visible_until_it_works_again() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
@@ -5809,6 +6508,30 @@ fn a_lost_microphone_stays_visible_until_it_works_again() {
     let _ = run_shell_frame(&ctx, &mut shell, &mut state, input(), 0.5);
     let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input(), 0.5);
     assert!(find_ak_node_rect(&out, notice).is_none());
+}
+
+#[test]
+fn priority_speaking_can_be_switched_in_a_voice_channel_only() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    let set = |active| UiAction::Voice(noxa_ui::VoiceAction::SetPrioritySpeaker(active));
+    let mut press = |state: &mut UiState, label: &str| {
+        click_label(&ctx, &mut shell, state, "Voice settings");
+        click_label(&ctx, &mut shell, state, label)
+    };
+    state.servers[0].voice_channel_id = 1;
+    assert!(press(&mut state, "Become priority speaker").contains(&set(true)));
+    for member in &mut state.servers[0].members {
+        member.priority_speaker = member.is_self;
+    }
+    assert!(press(&mut state, "Stop being priority speaker").contains(&set(false)));
+    for member in &mut state.servers[0].members {
+        member.priority_speaker = false;
+    }
+    state.servers[0].voice_channel_id = 0;
+    assert!(!press(&mut state, "Become priority speaker").contains(&set(true)));
 }
 
 #[test]

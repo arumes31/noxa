@@ -11,10 +11,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
-    TextFormat, TextStyle, Visuals,
+    Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow,
+    Stroke, TextFormat, TextStyle, Visuals,
     epaint::text::{
-        FallbackRequest, FontInsert, FontPriority, FontProvider, InsertFontFamily, VariationCoords,
+        FallbackRequest, FontInsert, FontPriority, FontProvider, Fonts, GlyphBitmap,
+        GlyphRasterizer, InsertFontFamily, RasterizedGlyph, TextOptions, VariationCoords,
+        ViewportKey, has_emoji_presentation,
     },
     style::{ScrollStyle, Selection, WidgetVisuals, Widgets},
 };
@@ -1015,6 +1017,81 @@ impl FontProvider for SingleOsFontProvider {
     }
 }
 
+/// The colour emoji font of the operating system; nothing is bundled.
+fn color_emoji_font() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("WINDIR")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+            .join(r"Fonts\seguiemj.ttf")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/System/Library/Fonts/Apple Color Emoji.ttc")
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        PathBuf::from("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf")
+    }
+}
+
+/// Draws emoji in colour with the system font. Everything else, also digits and
+/// symbols such as `#`, `©` or `✔`, and every emoji that the font does not have
+/// stays with the normal fonts.
+fn color_emoji_rasterizer(path: PathBuf) -> GlyphRasterizer {
+    let fonts = OnceLock::new();
+    GlyphRasterizer::new("noxa::color_emoji", move |request| {
+        if !has_emoji_presentation(request.cluster) {
+            return None;
+        }
+        let fonts: &Option<Mutex<Fonts>> = fonts.get_or_init(|| {
+            let font = FontInsert::new(
+                "color-emoji",
+                FontData::from_owned(std::fs::read(&path).ok()?),
+                vec![],
+            );
+            // A provider, because a damaged file in the definitions would panic.
+            let provider = move |_: &FallbackRequest<'_>| Some(font.clone());
+            Some(Mutex::new(
+                Fonts::new(TextOptions::default(), FontDefinitions::empty())
+                    .with_font_providers(vec![Arc::new(provider)]),
+            ))
+        });
+        let mut fonts = fonts.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        fonts.begin_pass(TextOptions::default(), ViewportKey::default());
+        let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap(
+            request.cluster.to_owned(),
+            FontId::proportional(request.font_size_px),
+            Color32::WHITE,
+        );
+        let glyphs = &galley.rows.first()?.row.glyphs;
+        let mut drawn = glyphs.iter().filter(|g| !g.uv_rect.is_nothing());
+        // Several glyphs are a sequence that the font does not know as one picture.
+        let (glyph, None) = (drawn.next()?, drawn.next()) else {
+            return None;
+        };
+        if !glyph.is_color {
+            return None;
+        }
+        let (min, max) = (glyph.uv_rect.min, glyph.uv_rect.max);
+        let atlas = fonts.texture_atlas().image();
+        let size = [usize::from(max[0] - min[0]), usize::from(max[1] - min[1])];
+        let pixels = (min[1]..max[1])
+            .flat_map(|y| (min[0]..max[0]).map(move |x| (usize::from(x), usize::from(y))))
+            .map(|at| atlas[at])
+            .collect();
+        Some(RasterizedGlyph {
+            bitmap: GlyphBitmap {
+                image: ColorImage::new(size, pixels),
+                offset_px: glyph.uv_rect.offset,
+                is_color: true,
+            },
+            advance_px: glyphs.iter().map(|g| g.advance_width).sum(),
+        })
+    })
+    .with_priority(FontPriority::Highest)
+}
+
 /// Build `egui::FontDefinitions` using the bundled local `Sora`, `Outfit`, and
 /// `JetBrains Mono` fonts, backed by `egui`'s built-in fallback fonts
 /// (`Ubuntu-Light`, `Hack`, `NotoEmoji-Regular`, `emoji-icon-font`) so arrows,
@@ -1215,5 +1292,44 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(build_font_definitions());
     for provider in os_fallback_font_providers() {
         ctx.add_font_provider(Arc::new(provider));
+    }
+    ctx.add_glyph_rasterizer(color_emoji_rasterizer(color_emoji_font()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_color(path: PathBuf, text: &str) -> bool {
+        let mut fonts = Fonts::new(TextOptions::default(), build_font_definitions())
+            .with_glyph_rasterizer(color_emoji_rasterizer(path));
+        let galley = fonts.with_pixels_per_point(1.5).layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(14.0),
+            Color32::WHITE,
+        );
+        galley.rows[0].row.glyphs.iter().any(|g| g.is_color)
+    }
+
+    #[test]
+    fn only_emoji_are_drawn_in_colour() {
+        for text in ["0123456789", "#*", "©®™", "→✔♥☎", "❤\u{fe0e}", "Hello"] {
+            assert!(!is_color(color_emoji_font(), text), "{text:?}");
+        }
+        // Without the system font the bundled one draws them, in one colour.
+        assert!(!is_color(PathBuf::from("no such font"), "😀"));
+        if cfg!(not(target_os = "windows")) && !color_emoji_font().exists() {
+            return;
+        }
+        for text in [
+            "😀",
+            "❤\u{fe0f}",
+            "👍🏽",
+            "👩\u{200d}💻",
+            "✅",
+            "1\u{fe0f}\u{20e3}",
+        ] {
+            assert!(is_color(color_emoji_font(), text), "{text:?}");
+        }
     }
 }

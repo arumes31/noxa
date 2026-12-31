@@ -458,20 +458,63 @@ impl HotkeyManager {
             .clone()
     }
 
+    /// Updates the selected hotkey profile without re-registering OS hotkeys
+    /// (used while global hotkeys are temporarily suspended during recording).
+    pub fn set_active_profile(&self, name: &str) -> bool {
+        let normalized = if name == "default" { "" } else { name };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let same = guard.profile == normalized;
+        guard.profile = normalized.to_string();
+        !same
+    }
+
     /// Switches the active profile and re-applies bindings only when the
     /// profile actually changed (preventing a held PTT key from being dropped).
     pub fn apply_hotkey_profile(self: &Arc<Self>, name: &str, settings: &Settings) -> bool {
-        let normalized = if name == "default" { "" } else { name };
-        let changed = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let same = guard.profile == normalized;
-            guard.profile = normalized.to_string();
-            !same
-        };
+        let changed = self.set_active_profile(name);
         if changed {
             self.apply_settings_hotkeys(settings);
         }
         changed
+    }
+
+    /// Reports whether the hotkey chord described by `spec` is physically
+    /// pressed right now.
+    ///
+    /// Returns `Some(false)` when `spec` is empty, invalid, or any required
+    /// modifier is up; `Some(true)` when the backend confirms all chord keys are
+    /// down; and `None` when the backend cannot query live key state (non-passive
+    /// platforms or unmapped physical scan keys).
+    pub fn spec_chord_pressed(&self, spec: &str) -> Option<bool> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Some(false);
+        }
+        if !self.backend.passive_available() {
+            return None;
+        }
+        let windows_keys = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows_keys;
+        let Ok(parsed) = self.parse_spec(spec, windows_keys) else {
+            return Some(false);
+        };
+        if !modifiers_pressed(&parsed.modifiers, |vk| self.backend.key_down(vk)) {
+            return Some(false);
+        }
+        windows_virtual_key(parsed.key, |sc| self.backend.map_scan_code(sc))
+            .map(|vk| self.backend.key_down(vk))
+    }
+
+    /// Reports whether the effective chord bound to `action` under `settings`
+    /// and the active profile is physically pressed right now.
+    pub fn action_chord_pressed(&self, settings: &Settings, action: &str) -> Option<bool> {
+        let profile = self.active_profile();
+        let specs = hotkey_profile_specs(settings, &profile);
+        let spec = specs.get(action).map(String::as_str).unwrap_or("");
+        self.spec_chord_pressed(spec)
     }
 
     /// Applies every bindable action from `settings` merged with the active profile.
@@ -962,5 +1005,49 @@ mod tests {
         assert_eq!(toggle.poll(|_| 0, |_| true), Some(true));
         let mut ptt = PassiveChordState::start("ptt", spec, |_| 0, |_| true);
         assert_eq!(ptt.poll(|_| 0, |_| true), Some(true));
+    }
+
+    #[test]
+    fn action_chord_pressed_and_set_active_profile_respect_live_key_state() {
+        let keys = Arc::new(FakeKeys::default());
+        let manager = HotkeyManager::new(
+            Arc::clone(&keys) as Arc<dyn HotkeyBackend>,
+            Arc::new(|_| {}),
+        );
+        let mut settings = Settings {
+            hotkey_ptt: "Ctrl+Space".to_owned(),
+            ..Default::default()
+        };
+        settings.hotkey_profiles.insert(
+            "gaming".to_owned(),
+            crate::settings::HotkeyProfile {
+                ptt: "F8".to_owned(),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(manager.action_chord_pressed(&settings, "ptt"), Some(false));
+        *keys.down.lock().unwrap() = vec![0x20];
+        assert_eq!(
+            manager.action_chord_pressed(&settings, "ptt"),
+            Some(false),
+            "missing Ctrl modifier must report chord not pressed"
+        );
+        *keys.down.lock().unwrap() = vec![VK_CONTROL, 0x20];
+        assert_eq!(manager.action_chord_pressed(&settings, "ptt"), Some(true));
+
+        assert!(manager.set_active_profile("gaming"));
+        assert_eq!(manager.active_profile(), "gaming");
+        assert!(
+            keys.press.lock().unwrap().is_empty(),
+            "set_active_profile must not register hotkeys while suspended"
+        );
+        assert_eq!(
+            manager.action_chord_pressed(&settings, "ptt"),
+            Some(false),
+            "gaming profile uses F8 which is not down"
+        );
+        *keys.down.lock().unwrap() = vec![0x77];
+        assert_eq!(manager.action_chord_pressed(&settings, "ptt"), Some(true));
     }
 }

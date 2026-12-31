@@ -194,18 +194,27 @@ pub async fn private_call_request_on(
     epoch: u64,
     request: CallRequest,
 ) -> Result<CallResult, String> {
+    call_request_while(cm, epoch, request, None).await
+}
+
+/// With `wanted`, the request is dropped when that ended before it was sent.
+async fn call_request_while(
+    cm: &ConnManager,
+    epoch: u64,
+    request: CallRequest,
+    wanted: Option<&Weak<()>>,
+) -> Result<CallResult, String> {
     // Before the request: the server may close right after the last answer.
     let snap = session_on(cm, epoch)?;
-    let frame = cm
-        .request_on(
-            epoch,
-            MSG_CALL_REQUEST,
-            MSG_CALL_RESULT,
-            &request,
-            Duration::from_secs(10),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    let (send, reply, timeout) = (MSG_CALL_REQUEST, MSG_CALL_RESULT, Duration::from_secs(10));
+    let answer = match wanted {
+        Some(wanted) => {
+            cm.request_on_while(wanted, epoch, send, reply, &request, timeout)
+                .await
+        }
+        None => cm.request_on(epoch, send, reply, &request, timeout).await,
+    };
+    let frame = answer.map_err(|e| e.to_string())?;
     let result = decode::<CallResult>(Some(&frame)).map_err(|e| e.to_string())?;
     if result.action != request.action || result.history.len() > 50 {
         return Err("invalid call response".to_owned());
@@ -482,13 +491,12 @@ pub async fn send_private_call_description(
             tokio::time::sleep(deadline - now).await;
         }
     }
-    // shortcut: it can still wait for the answer to another call request; check
-    // in `ConnManager` behind its gate if that ever shows.
+    // Checked again right before it is sent, but here it saves a slot.
     if peer.strong_count() == 0 {
         return Err("the call connection has ended".to_owned());
     }
     *next_slot = Some(Instant::now() + CALL_SIGNAL_SPACING);
-    let res = private_call_request_on(
+    let res = call_request_while(
         cm,
         epoch,
         CallRequest {
@@ -498,6 +506,7 @@ pub async fn send_private_call_description(
             signal: sealed,
             ..Default::default()
         },
+        Some(peer),
     )
     .await
     .map(|_| ());

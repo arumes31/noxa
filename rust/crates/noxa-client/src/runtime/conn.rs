@@ -2884,6 +2884,23 @@ impl ConnManager {
             .await
     }
 
+    /// Like [`Self::request_on`], but sends nothing when `wanted` ended while
+    /// the request waited for its turn.
+    pub(crate) async fn request_on_while<T: WireEncode>(
+        &self,
+        wanted: &Weak<()>,
+        expected_epoch: u64,
+        send: MessageType,
+        reply: MessageType,
+        msg: &T,
+        timeout: Duration,
+    ) -> Result<Frame, ConnError> {
+        let frame = encode(send, msg).map_err(|e| ConnError::Protocol(e.to_string()))?;
+        let epoch = Some(expected_epoch);
+        self.request_frame_inner(epoch, Some(wanted), send, reply, frame.payload, timeout)
+            .await
+    }
+
     /// Sends a pre-encoded request frame and waits for `reply`.
     pub async fn request_raw(
         &self,
@@ -2892,7 +2909,7 @@ impl ConnManager {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<Frame, ConnError> {
-        self.request_frame_inner(None, send, reply, payload, timeout)
+        self.request_frame_inner(None, None, send, reply, payload, timeout)
             .await
     }
 
@@ -2905,13 +2922,14 @@ impl ConnManager {
         timeout: Duration,
     ) -> Result<Frame, ConnError> {
         let frame = encode(send, msg).map_err(|e| ConnError::Protocol(e.to_string()))?;
-        self.request_frame_inner(expected_epoch, send, reply, frame.payload, timeout)
+        self.request_frame_inner(expected_epoch, None, send, reply, frame.payload, timeout)
             .await
     }
 
     async fn request_frame_inner(
         &self,
         expected_epoch: Option<u64>,
+        wanted: Option<&Weak<()>>,
         send: MessageType,
         reply: MessageType,
         payload: Vec<u8>,
@@ -2932,6 +2950,9 @@ impl ConnManager {
 
         let gate = self.request_gate(reply);
         let _guard = gate.lock().await;
+        if wanted.is_some_and(|wanted| wanted.strong_count() == 0) {
+            return Err(ConnError::Closed);
+        }
 
         let frame = Frame::new(send.0, payload);
         let drainable = can_drain_request(send, &frame.payload);

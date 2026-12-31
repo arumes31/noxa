@@ -599,6 +599,11 @@ fn refusal(error: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use noxa_client::runtime::{
+        ConnConfig, DialedStream, TransportKind, read_frame_async, write_frame_async,
+    };
+    use noxa_netproto::{CallResult, MSG_CALL_RESULT, decode, encode};
+
     use super::*;
 
     #[test]
@@ -618,7 +623,7 @@ mod tests {
         actor.session = Some(Session::new(Place::Channel(1)));
         actor.calls.current = Some(Call {
             session: CallSession::default(),
-            cm: ConnManager::new(noxa_client::runtime::ConnConfig::default()),
+            cm: ConnManager::new(ConnConfig::default()),
             uid: "me".to_owned(),
             polled: Instant::now(),
             polling: false,
@@ -635,6 +640,62 @@ mod tests {
         actor.session = Some(Session::new(Place::Call(String::new())));
         actor.fail("no sound".to_owned());
         assert!(!actor.calls.busy() && actor.session.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_call_that_starts_after_a_tab_change_ends_on_its_own_server() {
+        let connection = || {
+            let cm = ConnManager::new(ConnConfig {
+                heartbeat_interval: Duration::ZERO,
+                ..ConnConfig::default()
+            });
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            cm.attach_stream(DialedStream {
+                stream: Box::new(client),
+                transport: TransportKind::TcpTls,
+                remote_addr: None,
+            });
+            cm.configure_session_for_test("s", "c-me", "me", "d", "", Default::default());
+            (cm, server)
+        };
+        let person = |uid: &str| CallParticipant {
+            unique_id: uid.to_owned(),
+            client_id: format!("c-{uid}"),
+            state: "accepted".to_owned(),
+            ..CallParticipant::default()
+        };
+        let session = CallSession {
+            id: "late".to_owned(),
+            caller: "me".to_owned(),
+            revision: 1,
+            participants: vec![person("me"), person("ben")],
+            ..CallSession::default()
+        };
+        let (old, mut old_server) = connection();
+        let (new, mut new_server) = connection();
+        let (mut actor, _) = super::super::voice_session::tests::actor();
+        actor.cm = Some(new);
+        let login = actor.login;
+        actor.login += 1;
+        actor.call_started(login, old, Ok(session.clone()));
+
+        for action in ["get", "leave"] {
+            let frame = read_frame_async(&mut old_server);
+            let frame = tokio::time::timeout(Duration::from_secs(5), frame).await;
+            let request: CallRequest = decode(Some(&frame.expect(action).unwrap())).unwrap();
+            assert_eq!((&*request.action, &*request.id), (action, "late"));
+            let result = CallResult {
+                action: action.to_owned(),
+                call: Some(session.clone()),
+                ..CallResult::default()
+            };
+            let answer = encode(MSG_CALL_RESULT, &result).unwrap();
+            write_frame_async(&mut old_server, &answer).await.unwrap();
+        }
+        assert!(!actor.calls.busy());
+        let other = read_frame_async(&mut new_server);
+        let other = tokio::time::timeout(Duration::from_millis(100), other).await;
+        assert!(other.is_err(), "the server of the other tab was asked");
     }
 
     #[test]
