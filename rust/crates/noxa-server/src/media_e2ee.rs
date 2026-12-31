@@ -3,7 +3,7 @@
 //! (port of `media_e2ee.go`, `media_seats.go`, `media_control_ack.go`, and
 //! `recording_notice.go`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use tokio::sync::watch;
 
 use crate::channel_handlers::channel_updated_event_for;
 use crate::hub::{Client, DispatchError, EVENT_CHANNEL_UPDATED, TcpServer};
+use crate::role_reconcile::RecordingOwnershipTracker;
 use crate::voice_handlers::MediaRecorderBackend;
 
 /// Broadcast event announcing the device of a session publishing/receiving
@@ -652,8 +653,7 @@ impl RecordingNotice {
 pub struct RecordingNoticeManager {
     recording_mu: Arc<tokio::sync::Mutex<()>>,
     notices: Arc<Mutex<HashMap<i64, Arc<RecordingNotice>>>>,
-    owners: Arc<Mutex<HashMap<i64, i64>>>,
-    revoked: Arc<Mutex<HashSet<i64>>>,
+    owners: Arc<RecordingOwnershipTracker>,
     stop_tx: watch::Sender<bool>,
     watchers: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
@@ -671,8 +671,7 @@ impl RecordingNoticeManager {
         Self {
             recording_mu: Arc::new(tokio::sync::Mutex::new(())),
             notices: Arc::new(Mutex::new(HashMap::new())),
-            owners: Arc::new(Mutex::new(HashMap::new())),
-            revoked: Arc::new(Mutex::new(HashSet::new())),
+            owners: Arc::new(RecordingOwnershipTracker::new()),
             stop_tx,
             watchers: Arc::new(Mutex::new(Vec::new())),
         }
@@ -683,24 +682,19 @@ impl RecordingNoticeManager {
         &self.recording_mu
     }
 
+    /// Owner store shared with the media guard and the ban paths.
+    #[must_use]
+    pub fn ownership(&self) -> &Arc<RecordingOwnershipTracker> {
+        &self.owners
+    }
+
     pub fn set_owner(&self, channel_id: i64, owner_user_id: i64) {
-        self.owners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(channel_id, owner_user_id);
-        self.revoked
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&channel_id);
+        self.owners.set_owner(channel_id, owner_user_id);
     }
 
     #[must_use]
     pub fn owner(&self, channel_id: i64) -> Option<i64> {
-        self.owners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&channel_id)
-            .copied()
+        self.owners.owner(channel_id)
     }
 
     pub fn set_stop_actor(&self, channel_id: i64, actor: String) {
@@ -716,29 +710,16 @@ impl RecordingNoticeManager {
     }
 
     pub fn mark_revoked(&self, channel_id: i64) {
-        self.revoked
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(channel_id);
+        self.owners.mark_revoked(channel_id);
     }
 
     #[must_use]
     pub fn is_revoked(&self, channel_id: i64) -> bool {
-        self.revoked
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&channel_id)
+        self.owners.is_revoked(channel_id)
     }
 
     pub fn clear_owner(&self, channel_id: i64) {
-        self.owners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&channel_id);
-        self.revoked
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&channel_id);
+        self.owners.clear_channel(channel_id);
     }
 
     #[must_use]
@@ -783,14 +764,7 @@ impl RecordingNoticeManager {
         recorder: Option<&Arc<dyn MediaRecorderBackend>>,
         eval: &noxa_authorization::RoleEvaluator,
     ) {
-        let snapshot: Vec<(i64, i64)> = self
-            .owners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(&ch, &uid)| (ch, uid))
-            .collect();
-        for (channel_id, owner_uid) in snapshot {
+        for (channel_id, owner_uid) in self.owners.snapshot() {
             if eval
                 .evaluate(
                     owner_uid,
@@ -803,7 +777,7 @@ impl RecordingNoticeManager {
             }
             self.mark_revoked(channel_id);
             let stop_res = if let Some(rec) = recorder {
-                rec.stop(channel_id)
+                rec.stop(channel_id).await
             } else if let Some(rec) = server.deps.recorder.as_ref() {
                 rec.stop(channel_id)
             } else {
@@ -814,7 +788,12 @@ impl RecordingNoticeManager {
                 Err(crate::deps::BackendError::NotFound) => true,
                 Err(err) => {
                     let lower = err.to_string().to_ascii_lowercase();
-                    lower.contains("not recording") || lower.contains("not being recorded")
+                    let idle =
+                        lower.contains("not recording") || lower.contains("not being recorded");
+                    if !idle {
+                        tracing::warn!(channel_id, error = %err, "revoked recording could not be stopped");
+                    }
+                    idle
                 }
             };
             if stopped {
@@ -855,7 +834,6 @@ impl RecordingNoticeManager {
             let recording_mu = Arc::clone(&self.recording_mu);
             let notices = Arc::clone(&self.notices);
             let owners = Arc::clone(&self.owners);
-            let revoked = Arc::clone(&self.revoked);
             let handle = tokio::spawn(async move {
                 let completed = tokio::select! {
                     _ = &mut done => true,
@@ -882,8 +860,7 @@ impl RecordingNoticeManager {
                     return;
                 }
                 let _guard = recording_mu.lock().await;
-                finish_notice_inner(&srv, &notices, &owners, &revoked, channel_id, Some(&notice))
-                    .await;
+                finish_notice_inner(&srv, &notices, &owners, channel_id, Some(&notice)).await;
             });
             let mut list = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
             list.retain(|h| !h.is_finished());
@@ -901,15 +878,7 @@ impl RecordingNoticeManager {
         channel_id: i64,
         expected: Option<&Arc<RecordingNotice>>,
     ) {
-        finish_notice_inner(
-            server,
-            &self.notices,
-            &self.owners,
-            &self.revoked,
-            channel_id,
-            expected,
-        )
-        .await;
+        finish_notice_inner(server, &self.notices, &self.owners, channel_id, expected).await;
     }
 
     async fn publish_notice(&self, server: &TcpServer, channel_id: i64, actor: &str, active: bool) {
@@ -920,8 +889,7 @@ impl RecordingNoticeManager {
 async fn finish_notice_inner(
     server: &TcpServer,
     notices: &Mutex<HashMap<i64, Arc<RecordingNotice>>>,
-    owners: &Mutex<HashMap<i64, i64>>,
-    revoked: &Mutex<HashSet<i64>>,
+    owners: &RecordingOwnershipTracker,
     channel_id: i64,
     expected: Option<&Arc<RecordingNotice>>,
 ) {
@@ -937,14 +905,7 @@ async fn finish_notice_inner(
     let Some(notice) = removed else {
         return;
     };
-    owners
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&channel_id);
-    revoked
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&channel_id);
+    owners.clear_channel(channel_id);
     let stop_actor = notice.stop_actor();
     let actor = if stop_actor.is_empty() {
         "system"

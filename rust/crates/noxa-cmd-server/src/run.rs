@@ -280,7 +280,7 @@ impl RuntimeResources {
             worker.stop().await;
         }
         if let Some(rec) = self.rec.take()
-            && let Err(err) = rec.close()
+            && let Ok(Err(err)) = tokio::task::spawn_blocking(move || rec.close()).await
         {
             tracing::warn!(error = %err, "recorder shutdown error");
         }
@@ -1046,6 +1046,7 @@ async fn run_with_store_inner(
             .with_rules_inspect_backend(
                 Arc::clone(&rules_adapter) as Arc<dyn noxa_server::RulesInspectBackend>
             )
+            .with_recording_ownership(Arc::clone(media_ext.recordings().ownership()))
             .with_media_hooks(
                 Arc::clone(&reconcile_media_hooks) as Arc<dyn noxa_server::ReconcileMediaHooks>
             )
