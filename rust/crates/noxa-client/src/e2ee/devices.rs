@@ -74,6 +74,9 @@ pub struct DeviceLinkView {
 pub struct DeviceView {
     pub info: DeviceInfo,
     pub needs_confirm: bool,
+    /// Set by [`mark_trusted_devices`]: a signature of this account covers
+    /// exactly the listed keys. Never taken from the server's own flags.
+    pub trusted: bool,
 }
 
 /// Device event plus locally derived SAS and fingerprint (`deviceEventView`).
@@ -391,6 +394,34 @@ pub fn mark_unconfirmed_devices(
             && d.revoked_at == 0
             && !known.contains(d.device_id.as_str());
     }
+}
+
+/// Flags devices in `views` whose listed signing and encryption keys are the
+/// ones `trusted` verified for that device ID.
+pub fn mark_trusted_devices(views: &mut [DeviceView], trusted: &[DmTrustedDevice]) {
+    for v in views.iter_mut() {
+        let d = &v.info;
+        v.trusted = d.revoked_at == 0
+            && trusted.iter().any(|t| {
+                t.device_id == d.device_id
+                    && load_public_key(&d.ed25519_public).is_ok_and(|key| key == t.signing)
+                    && parse_device_x25519(&d.x25519_public) == Some(t.x25519)
+            });
+    }
+}
+
+/// Whether `list` shows this device, exactly once, with its real signing key.
+/// Servers that share no signing keys at all pass: nothing can be confirmed
+/// there anyway.
+#[must_use]
+pub fn own_device_listed(list: &[DeviceInfo], own_ed25519: &str) -> bool {
+    let mut current = list.iter().filter(|d| d.current);
+    let (Some(own), None) = (current.next(), current.next()) else {
+        return false;
+    };
+    own.ed25519_public.is_empty()
+        || load_public_key(&own.ed25519_public)
+            .is_ok_and(|listed| load_public_key(own_ed25519).is_ok_and(|real| listed == real))
 }
 
 /// Builds a `DeviceActionEndorse` request after re-verifying the target device

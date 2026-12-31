@@ -9,6 +9,7 @@ pub mod assets;
 pub mod chat;
 pub mod chat_attachments;
 pub mod chat_tools;
+mod contact_trust;
 pub mod conversations;
 pub mod files;
 pub mod previews;
@@ -34,7 +35,7 @@ use noxa_netproto::{
     MSG_DEVICE_RESULT, MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER, MSG_SCREEN_SHARE,
     MSG_SERVER_RULES_ACCEPT, MSG_VIDEO_QUALITY, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER,
     MSG_WHISPER_SET, MediaControlSaved, MediaLimits, MoveClient, ServerRulesAccept, WebRTCAnswer,
-    WebRTCOffer, decode,
+    WebRTCOffer, decode, key_fingerprint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,8 +45,10 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::e2ee::{
-    DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, ERR_DEVICES_UNSUPPORTED,
-    build_list_devices_request, build_signed_revoke_request, resolve_revoke_signing_key,
+    DeviceView, DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, E2eeDiagnostics,
+    ERR_DEVICES_UNSUPPORTED, build_confirm_device_request, build_list_devices_request,
+    build_signed_revoke_request, mark_trusted_devices, mark_unconfirmed_devices, own_device_listed,
+    resolve_revoke_signing_key,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
@@ -280,6 +283,14 @@ pub trait E2eeAppHook: Send + Sync {
     fn dm_disappearing_ttl(&self, _cm: &ConnManager, _peer: &str) -> i64 {
         0
     }
+    /// The encryption state of `cm` and the safety number with `peer`.
+    fn diagnostics<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _peer: &'a str,
+    ) -> BoxFuture<'a, Result<E2eeDiagnostics, String>> {
+        Box::pin(async { Err("secure messaging is not active on this connection".to_owned()) })
+    }
     fn forget_peer_pub_key(&self, _cm: &ConnManager, _uid: &str, _rejected: [u8; 32]) {}
     fn forget_dm_devices(&self, _cm: &ConnManager, _peer_uid: &str, _own_uid: &str) {}
     fn dm_devices_active(&self, cm: &ConnManager) -> bool {
@@ -424,6 +435,17 @@ impl DesktopSettingsSequencer {
         let _guard = OwnerGuard(self);
         f()
     }
+}
+
+/// The account's devices as the server lists them, and what this device knows
+/// about itself.
+#[derive(Debug, Clone)]
+pub struct DeviceList {
+    pub devices: Vec<DeviceView>,
+    /// The number of this device's own key, never taken from the server.
+    pub own_fingerprint: String,
+    /// The server does not list this device with that key.
+    pub own_key_differs: bool,
 }
 
 /// Headless client application coordinator (`App` in `client/app.go`).
@@ -891,11 +913,85 @@ impl App {
         self.lookup_peer_pub_key(&cm, uid).await
     }
 
-    /// Lists linked devices for the authenticated account on `tab_id` via
-    /// `MSG_DEVICE_REQUEST` (`DEVICE_ACTION_LIST`).
-    pub async fn list_devices_for_tab(&self, tab_id: &str) -> Result<Vec<DeviceInfo>, String> {
+    /// Lists linked devices for the authenticated account on `tab_id`
+    /// (`DevicesForTab`), marking the ones this device verified itself and the
+    /// ones it could confirm.
+    pub async fn list_devices_for_tab(&self, tab_id: &str) -> Result<DeviceList, String> {
         let cm = self.require_tab_cm(tab_id)?;
-        self.device_list(&cm).await
+        let own_key = cm.identity()?.public_key.clone();
+        let mut views: Vec<DeviceView> = self
+            .device_list(&cm)
+            .await?
+            .into_iter()
+            .map(|info| DeviceView {
+                info,
+                ..Default::default()
+            })
+            .collect();
+        if self.dm_devices_active(&cm) {
+            let snap = cm.session_snapshot();
+            // Without a verified list nothing is marked: every device then
+            // shows as unverified.
+            if let Ok(trusted) = self.lookup_dm_device_list(&cm, &snap.unique_id, true).await {
+                mark_trusted_devices(&mut views, &trusted);
+                mark_unconfirmed_devices(&mut views, &snap.device_id, &trusted);
+            }
+        }
+        let listed: Vec<DeviceInfo> = views.iter().map(|v| v.info.clone()).collect();
+        Ok(DeviceList {
+            own_key_differs: !own_device_listed(&listed, &own_key),
+            own_fingerprint: key_fingerprint(&own_key),
+            devices: views,
+        })
+    }
+
+    /// Confirms one of the account's devices by signing its keys
+    /// (`ConfirmDeviceForTab`). `ed25519_public` and `x25519_public` are the
+    /// keys the user reviewed; a device whose keys changed since is refused.
+    pub async fn confirm_device_for_tab(
+        &self,
+        tab_id: &str,
+        device_id: &str,
+        ed25519_public: &str,
+        x25519_public: &str,
+    ) -> Result<DeviceInfo, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        let snap = cm.session_snapshot();
+        let identity = cm.identity()?;
+        let devices = self.device_list(&cm).await?;
+        if !own_device_listed(&devices, &identity.public_key) {
+            return Err(
+                "the server lists a wrong key for this device; nothing was confirmed".to_owned(),
+            );
+        }
+        let req = build_confirm_device_request(
+            &snap.unique_id,
+            &snap.device_id,
+            device_id,
+            ed25519_public,
+            x25519_public,
+            &devices,
+            &identity,
+        )?;
+        if !req.valid() {
+            return Err("invalid device request".to_owned());
+        }
+        let frame = cm
+            .request(
+                MSG_DEVICE_REQUEST,
+                MSG_DEVICE_RESULT,
+                &req,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| e.to_string());
+        self.forget_dm_devices(&cm, &snap.unique_id, &snap.unique_id);
+        let res = decode::<DeviceResult>(Some(&frame?)).map_err(|e| e.to_string())?;
+        if res.action != req.action {
+            return Err("invalid device response".to_owned());
+        }
+        res.device
+            .ok_or_else(|| "invalid device response".to_owned())
     }
 
     async fn device_list(&self, cm: &ConnManager) -> Result<Vec<DeviceInfo>, String> {
@@ -2478,6 +2574,7 @@ pub use chat_tools::{
     OUTBOX_STAY_QUEUED, OUTBOX_UNCERTAIN_CAP, SavedMessageReference, SavedMessageRequest,
     SavedMessageResult, valid_chat_tab_key, valid_outbox_message,
 };
+pub use contact_trust::ContactVerification;
 pub use conversations::{
     CONVERSATION_ATTACHMENT_ROOT, ConversationPlaintext, MAX_CONVERSATION_TEXT_BYTES,
     conversation_attachment_location, conversation_request_on, open_conversation,

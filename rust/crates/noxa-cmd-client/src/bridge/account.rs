@@ -3,12 +3,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use noxa_netproto::DeviceInfo;
+use noxa_client::app::DeviceList;
+use noxa_client::e2ee::DeviceView;
+use noxa_netproto::{DeviceInfo, key_fingerprint};
 use noxa_ui::{ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone};
 use zeroize::Zeroizing;
 
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
-use super::helpers::shorten_uid;
 use super::{ClientUiBridge, PendingConfirmAction};
 
 impl ClientUiBridge {
@@ -27,10 +28,26 @@ impl ClientUiBridge {
         Ok(saved)
     }
 
+    /// Loads the account's devices for the settings page of `tab_id`.
+    pub(super) fn load_linked_devices(&mut self, tab_id: String) {
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint_ctx = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let result = app.list_devices_for_tab(&tab_id).await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::DevicesLoaded { tab_id, result },
+                ))
+                .await;
+            wake_repaint(&repaint_ctx);
+        });
+    }
+
     pub(super) fn outcome_devices_loaded(
         &mut self,
         tab_id: String,
-        result: Result<Vec<DeviceInfo>, String>,
+        result: Result<DeviceList, String>,
     ) {
         let is_active = self
             .ui_state
@@ -40,22 +57,47 @@ impl ClientUiBridge {
             return;
         }
         match result {
-            Ok(devices) => {
+            Ok(DeviceList {
+                devices,
+                own_fingerprint,
+                own_key_differs,
+            }) => {
+                self.ui_state.settings_draft.own_key_warning =
+                    own_key_differs.then(|| own_fingerprint.clone());
                 self.ui_state.settings_draft.linked_devices = devices
-                    .into_iter()
-                    .map(|d| LinkedDeviceEntry {
-                        device_id: d.device_id,
-                        label: if d.name.is_empty() { d.kind } else { d.name },
-                        fingerprint: shorten_uid(&d.ed25519_public),
-                        last_seen: if d.last_seen_at > 0 {
-                            d.last_seen_at.to_string()
-                        } else {
-                            String::new()
+                    .iter()
+                    .map(
+                        |DeviceView {
+                             info: d, trusted, ..
+                         }| LinkedDeviceEntry {
+                            device_id: d.device_id.clone(),
+                            label: if d.name.is_empty() {
+                                d.kind.clone()
+                            } else {
+                                d.name.clone()
+                            },
+                            // This device's number comes from its own key: a
+                            // key the server swapped must not look the same
+                            // on both sides. The others are computed here
+                            // from the listed keys.
+                            fingerprint: if d.current {
+                                own_fingerprint.clone()
+                            } else if d.ed25519_public.is_empty() {
+                                String::new()
+                            } else {
+                                key_fingerprint(&d.ed25519_public)
+                            },
+                            last_seen: if d.last_seen_at > 0 {
+                                d.last_seen_at.to_string()
+                            } else {
+                                String::new()
+                            },
+                            is_current: d.current,
+                            verified: *trusted && !(d.current && own_key_differs),
                         },
-                        is_current: d.current,
-                        verified: d.confirmed || d.first_device,
-                    })
+                    )
                     .collect();
+                self.device_views = (tab_id, devices);
             }
             Err(err) => {
                 self.push_toast("Linked devices", &err, ToastTone::Warn);
@@ -174,35 +216,106 @@ impl ClientUiBridge {
         }
     }
 
+    /// Confirms a device the user compared: this device signs the keys behind
+    /// `fingerprint`. The device shows as verified only once the reloaded list
+    /// carries that signature.
     pub(super) fn action_verify_device_safety_number(
         &mut self,
         device_id: String,
         fingerprint: String,
     ) {
-        for dev in &mut self.ui_state.settings_draft.linked_devices {
-            if dev.device_id == device_id {
-                dev.verified = true;
+        let tab_id = self
+            .ui_state
+            .active_server()
+            .filter(|s| s.connected)
+            .map(|s| s.tab_id.clone())
+            .unwrap_or_default();
+        let view = (!tab_id.is_empty() && self.device_views.0 == tab_id)
+            .then(|| self.device_views.1.iter())
+            .and_then(|mut views| views.find(|v| v.info.device_id == device_id))
+            .cloned();
+        let refused = match &view {
+            _ if self.ui_state.settings_draft.own_key_warning.is_some() => Some(
+                "The server lists a wrong key for this device. See the warning above the list.",
+            ),
+            None => Some("Open the device list again, then compare the number once more."),
+            Some(v) if v.trusted => Some("This device is already confirmed."),
+            Some(v) if key_fingerprint(&v.info.ed25519_public) != fingerprint => {
+                Some("The device's key changed since its number was shown. Compare it again.")
             }
+            Some(v) if !v.needs_confirm => Some(
+                "This device cannot confirm others yet. Use a device that is already confirmed.",
+            ),
+            Some(_) => None,
+        };
+        if let Some(reason) = refused {
+            self.push_toast("Device not confirmed", reason, ToastTone::Warn);
+            return;
         }
-        if !device_id.trim().is_empty() && !fingerprint.trim().is_empty() {
-            let _ = self.app.update_settings(|s| {
-                s.e2ee_verified
-                    .insert(device_id.clone(), fingerprint.clone());
-            });
-            self.ui_state
-                .settings_draft
-                .settings
-                .e2ee_verified
-                .insert(device_id.clone(), fingerprint.clone());
-            if let Some(ref mut committed) = self.ui_state.settings_draft.committed_snapshot {
-                committed.e2ee_verified.insert(device_id, fingerprint);
-            }
+        let Some(DeviceView { info, .. }) = view else {
+            return;
+        };
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint_ctx = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let result = app
+                .confirm_device_for_tab(
+                    &tab_id,
+                    &device_id,
+                    &info.ed25519_public,
+                    &info.x25519_public,
+                )
+                .await
+                .map(|_| ());
+            let devices = app.list_devices_for_tab(&tab_id).await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::DeviceConfirmCompleted {
+                        tab_id,
+                        device: Box::new(info),
+                        result,
+                        devices,
+                    },
+                ))
+                .await;
+            wake_repaint(&repaint_ctx);
+        });
+    }
+
+    /// Reports a confirmation. The server's answer alone proves nothing: only a
+    /// new list that carries the signature over exactly these keys does.
+    pub(super) fn outcome_device_confirm_completed(
+        &mut self,
+        tab_id: String,
+        device: &DeviceInfo,
+        result: Result<(), String>,
+        devices: Result<DeviceList, String>,
+    ) {
+        let proven = devices.as_ref().is_ok_and(|list| {
+            !list.own_key_differs
+                && list.devices.iter().any(|v| {
+                    v.trusted
+                        && v.info.device_id == device.device_id
+                        && v.info.ed25519_public == device.ed25519_public
+                        && v.info.x25519_public == device.x25519_public
+                })
+        });
+        match result {
+            Ok(()) if proven => self.push_toast(
+                "Device confirmed",
+                &format!("{} is confirmed for direct messages.", device.name),
+                ToastTone::Success,
+            ),
+            Ok(()) => self.push_toast(
+                "Device not confirmed",
+                "The server took the confirmation, but its device list does not prove it. Open the \
+                 list again; if the device is still not verified, compare its number once more.",
+                ToastTone::Warn,
+            ),
+            Err(err) => self.push_toast("Device not confirmed", &err, ToastTone::Error),
         }
-        self.push_toast(
-            "Device verified",
-            "Linked device safety number marked verified.",
-            ToastTone::Success,
-        );
+        self.outcome_devices_loaded(tab_id, devices);
     }
 
     pub(super) fn action_export_identity(&mut self) {

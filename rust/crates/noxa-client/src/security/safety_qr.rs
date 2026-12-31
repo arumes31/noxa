@@ -57,6 +57,61 @@ pub fn safety_account_digest(me: &str, mine: &[u8], peer: &str, theirs: &[u8]) -
     Sha256::digest(combined.as_bytes()).into()
 }
 
+/// Result of comparing a scanned code (`SafetyScan` in `shared/safety-qr.js`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetyScan {
+    Match,
+    /// The code belongs to this pair but was made from other keys.
+    Mismatch,
+    WrongPair,
+    OtherScheme,
+    Invalid,
+}
+
+/// The pair and digest a scanned code has to carry.
+#[derive(Debug, Clone, Copy)]
+pub struct SafetyScanExpect<'a> {
+    pub scheme: &'a str,
+    pub me: &'a str,
+    pub peer: &'a str,
+    pub digest: &'a str,
+}
+
+/// Checks a scanned text (`checkSafetyScan`): the code must be shown by the
+/// peer, for this account, in the same scheme; only then the digests decide.
+#[must_use]
+pub fn check_safety_scan(text: &str, expect: &SafetyScanExpect<'_>) -> SafetyScan {
+    let is_digest = |d: &str| {
+        d.len() == 64
+            && d.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    };
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    let [app, version, scheme, from, to, digest] = parts[..] else {
+        return SafetyScan::Invalid;
+    };
+    if text.len() > 400
+        || format!("{app}:{version}") != SAFETY_QR_PREFIX
+        || !matches!(scheme, "o" | "f" | "k")
+        || !is_valid_safety_qr_unique_id(from)
+        || !is_valid_safety_qr_unique_id(to)
+        || !is_digest(digest)
+    {
+        return SafetyScan::Invalid;
+    }
+    if scheme != expect.scheme {
+        return SafetyScan::OtherScheme;
+    }
+    if from != expect.peer || to != expect.me {
+        return SafetyScan::WrongPair;
+    }
+    if digest == expect.digest {
+        SafetyScan::Match
+    } else {
+        SafetyScan::Mismatch
+    }
+}
+
 /// Renders `payload` as a Medium-EC QR code PNG data URL (`scale = 6`, quiet
 /// zone = 4 modules), matching Go's `safetyQRImage`.
 pub fn safety_qr_image(payload: &str) -> Result<String, String> {
@@ -660,4 +715,41 @@ fn rs_compute_remainder(data: &[u8], divisor: &[u8]) -> Vec<u8> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scanned_code_counts_only_for_this_pair_and_these_keys() {
+        let digest = [0xab; 32];
+        let hex = hex::encode(digest);
+        let expect = SafetyScanExpect {
+            scheme: SAFETY_QR_SCHEME_ACCOUNT,
+            me: "ada",
+            peer: "ben",
+            digest: &hex,
+        };
+        let check = |scheme, from, to, digest: &[u8]| {
+            let code = safety_qr_payload(scheme, from, to, digest).unwrap();
+            check_safety_scan(&code, &expect)
+        };
+        let account = SAFETY_QR_SCHEME_ACCOUNT;
+        assert_eq!(check(account, "ben", "ada", &digest), SafetyScan::Match);
+        assert_eq!(check(account, "ben", "ada", &[1; 32]), SafetyScan::Mismatch);
+        // The user's own code, and one of somebody else.
+        assert_eq!(check(account, "ada", "ben", &digest), SafetyScan::WrongPair);
+        assert_eq!(check(account, "eve", "ada", &digest), SafetyScan::WrongPair);
+        let pairwise = SAFETY_QR_SCHEME_PAIRWISE;
+        assert_eq!(
+            check(pairwise, "ben", "ada", &digest),
+            SafetyScan::OtherScheme
+        );
+        let upper = format!("noxa-sn:v1:k:ben:ada:{}", hex.to_uppercase());
+        let longer = format!("noxa-sn:v1:k:ben:ada:{hex}:");
+        for text in ["", "https://example.test", &upper, &longer] {
+            assert_eq!(check_safety_scan(text, &expect), SafetyScan::Invalid);
+        }
+    }
 }
