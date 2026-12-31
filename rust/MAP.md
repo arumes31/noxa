@@ -1158,6 +1158,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
   rolling back on crash/timeout, plus post-update `StartupConfirmation::confirm`
   on relaunched clients). Ships a native GPU window host (`EframeWindowHost` /
   `NoxaEframeApp` built on `eframe 0.38.1` with `glow` + `accesskit` + `x11`
+  (on Windows `wgpu` with Direct3D 12 where OpenGL does not work, ADR-020)
   and `winit/wayland-dlopen`, frameless ADR-001 `1280×800` / min `960×600`
   viewport with 5px edge resize and clean `on_exit` shutdown), deterministic
   software `egui::Context` `HeadlessWindowHost` (`--headless`), CLI parsing

@@ -21,7 +21,7 @@ use noxa_client_updater::{
 };
 use noxa_client_win32::Win32WindowPlacement;
 use noxa_ui::UiAction;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::bridge::ClientUiBridge;
 use crate::host::{DesktopWindowHost, HeadlessRunSummary};
@@ -31,6 +31,13 @@ use crate::video_host::VideoHost;
 pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
 /// Default ADR-001 minimum window size in logical points.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [960.0, 600.0];
+/// Tried in this order until a window opens.
+#[cfg(windows)]
+const RENDERERS: [eframe::Renderer; 2] = [eframe::Renderer::Glow, eframe::Renderer::Wgpu];
+#[cfg(not(windows))]
+const RENDERERS: [eframe::Renderer; 1] = [eframe::Renderer::Glow];
+/// The processor draws the window: animations would keep every core busy.
+static SOFTWARE_DRAWING: AtomicBool = AtomicBool::new(false);
 /// Border width (in logical points) for frameless edge resize handles.
 const RESIZE_EDGE_PX: f32 = 5.0;
 /// Idle fallback event-poll cadence when visible; background `EventSink` and
@@ -79,6 +86,7 @@ pub fn build_native_options_with_tray(
     }
     eframe::NativeOptions {
         viewport,
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     }
 }
@@ -665,21 +673,37 @@ pub fn run_eframe_host_with_ready_hook(
     runtime: tokio::runtime::Handle,
     on_first_frame: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<HeadlessRunSummary, String> {
-    noxa_ui::set_os_reduced_motion_provider(noxa_client_win32::os_prefers_reduced_motion);
-    let options = build_native_options_with_tray(title, start_hidden, host.has_os_tray());
+    noxa_ui::set_os_reduced_motion_provider(|| {
+        SOFTWARE_DRAWING.load(Ordering::Relaxed) || noxa_client_win32::os_prefers_reduced_motion()
+    });
     let summary = Arc::new(Mutex::new(HeadlessRunSummary {
         frames_rendered: 0,
         total_events_drained: 0,
         total_actions_dispatched: 0,
         close_requested: false,
     }));
-    let summary_for_app = Arc::clone(&summary);
-    let app_title = title.to_owned();
-
-    let run_res = eframe::run_native(
-        &app_title,
-        options,
-        Box::new(move |cc| {
+    // Taken by the first window that opens.
+    let mut parts = Some((bridge, runtime, on_first_frame));
+    let mut result = Ok(());
+    for renderer in RENDERERS {
+        if let Err(err) = &result {
+            warn!(error = %err, "OpenGL does not work here; drawing with Direct3D");
+        }
+        let mut options = build_native_options_with_tray(title, start_hidden, host.has_os_tray());
+        options.renderer = renderer;
+        let (host, summary, parts_for_app) = (Arc::clone(&host), Arc::clone(&summary), &mut parts);
+        let create: eframe::AppCreator<'_> = Box::new(move |cc| {
+            let (bridge, runtime, on_first_frame) =
+                parts_for_app.take().ok_or("the window was opened before")?;
+            #[cfg(windows)]
+            if let Some(gpu) = &cc.wgpu_render_state {
+                let adapter = gpu.adapter.get_info();
+                info!(name = %adapter.name, kind = ?adapter.device_type, "drawing with Direct3D");
+                SOFTWARE_DRAWING.store(
+                    adapter.device_type == eframe::wgpu::DeviceType::Cpu,
+                    Ordering::Relaxed,
+                );
+            }
             host.attach_context(cc.egui_ctx.clone());
             bridge.attach_repaint_context(cc.egui_ctx.clone());
             // Frames keep running until the goodbye is spoken.
@@ -693,16 +717,26 @@ pub fn run_eframe_host_with_ready_hook(
             if start_hidden && !host.has_os_tray() && !host.is_minimized() {
                 host.minimize();
             }
-            let mut app = NoxaEframeApp::new(bridge, host, runtime, summary_for_app);
+            let mut app = NoxaEframeApp::new(bridge, host, runtime, summary);
             if let Some(cb) = on_first_frame {
                 app = app.with_on_first_frame(cb);
             }
             Ok(Box::new(app))
-        }),
-    );
+        });
+        result = eframe::run_native(title, options, create);
+        // An app that ran cannot start again.
+        if result.is_ok() || parts.is_none() {
+            break;
+        }
+    }
 
-    if let Err(err) = run_res {
-        return Err(format!("native eframe window host failed: {err}"));
+    if let Err(err) = result {
+        error!(error = %err, "the window could not be opened");
+        return Err(if parts.is_none() {
+            format!("native eframe window host failed: {err}")
+        } else {
+            format!("The window could not be opened. A newer graphics driver may help.\n\n{err}")
+        });
     }
 
     let final_summary = summary.lock().unwrap_or_else(|e| e.into_inner()).clone();
