@@ -7,6 +7,16 @@ use crate::model::{DialogState, SafetyNumberTarget, UiAction, UiState, sanitize_
 use crate::theme::Theme;
 use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, toggle_switch};
 
+fn own_key_warning_text(number: &str) -> String {
+    format!(
+        "Warning: the server does not list this device with its real key. Somebody may be trying \
+         to read your messages. No device can be confirmed until this is solved. The real number \
+         of this device is {}. Reconnect and open this page again. If the warning stays, do not \
+         write private messages on this server and ask its administrator in another way.",
+        sanitize_display_text(number)
+    )
+}
+
 /// Resets the settings owned by this page to their defaults.
 pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Settings) {
     s.allow_plaintext = def.allow_plaintext;
@@ -94,6 +104,16 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             .strong()
             .color(c.text),
     );
+    if let Some(number) = &draft.own_key_warning {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(own_key_warning_text(number))
+                    .strong()
+                    .color(c.danger),
+            )
+            .wrap(),
+        );
+    }
     let mut revoke_id = None;
     let mut verify_device: Option<(String, String, String, bool)> = None;
     for dev in &draft.linked_devices {
@@ -129,6 +149,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                                 revoke_id = Some(dev.device_id.clone());
                             }
                             if !safe_fp.is_empty()
+                                && draft.own_key_warning.is_none()
                                 && button(ui, theme, "Safety #", ButtonVariant::Ghost).clicked()
                             {
                                 verify_device = Some((

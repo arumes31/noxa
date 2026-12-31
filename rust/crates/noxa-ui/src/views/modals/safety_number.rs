@@ -33,7 +33,7 @@ pub(super) fn render_safety_number_modal(
         theme,
         "safety-number-modal",
         "E2EE Safety Number",
-        vec2(460.0, 480.0),
+        vec2(460.0, 320.0),
         |ui| {
             ui.vertical_centered(|ui| {
                 ui.horizontal(|ui| {
@@ -55,6 +55,20 @@ pub(super) fn render_safety_number_modal(
                 });
                 ui.add_space(10.0);
 
+                ui.label(
+                    egui::RichText::new(match target {
+                        SafetyNumberTarget::Call => {
+                            "Compare this number with the one the other side sees."
+                        }
+                        SafetyNumberTarget::Device { .. } => {
+                            "Compare this number with the one shown on that device itself. \
+                             Confirm only if they are the same: a confirmed device can read \
+                             your direct messages."
+                        }
+                    })
+                    .color(c.text_dim),
+                );
+                ui.add_space(12.0);
                 egui::Frame::NONE
                     .fill(c.bg_panel)
                     .stroke(c.border_stroke())
@@ -89,11 +103,6 @@ pub(super) fn render_safety_number_modal(
                                 device_id,
                                 return_to_settings,
                             } => {
-                                for dev in &mut state.settings_draft.linked_devices {
-                                    if dev.device_id == *device_id {
-                                        dev.verified = true;
-                                    }
-                                }
                                 actions.push(UiAction::VerifyDeviceSafetyNumber {
                                     device_id: device_id.clone(),
                                     fingerprint: safe_fp.clone(),

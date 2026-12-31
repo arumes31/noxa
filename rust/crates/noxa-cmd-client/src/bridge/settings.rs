@@ -376,22 +376,7 @@ impl ClientUiBridge {
             && self.app.connected()
             && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
         {
-            let app = Arc::clone(&self.app);
-            let tx = self.event_tx.clone();
-            let repaint_ctx = Arc::clone(&self.repaint_ctx);
-            let tid = tab_id.clone();
-            let _ = self.spawn_task(async move {
-                let result = app.list_devices_for_tab(&tid).await;
-                let _ = tx
-                    .send(BridgeEvent::AsyncOutcome(
-                        BridgeAsyncOutcome::DevicesLoaded {
-                            tab_id: tid,
-                            result,
-                        },
-                    ))
-                    .await;
-                wake_repaint(&repaint_ctx);
-            });
+            self.load_linked_devices(tab_id);
         }
     }
 

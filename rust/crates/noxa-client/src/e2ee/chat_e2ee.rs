@@ -47,7 +47,8 @@ use super::devices::{
     build_create_link_request, build_decide_device_link_request, build_device_link_view,
     build_list_devices_request, build_publish_key_claim_request, build_rename_device_request,
     build_report_read_request, build_signed_revoke_request, compute_passkey_endorsements,
-    mark_unconfirmed_devices, process_device_event, resolve_revoke_signing_key,
+    mark_trusted_devices, mark_unconfirmed_devices, process_device_event,
+    resolve_revoke_signing_key,
 };
 use super::dm_binding::{is_self_device_trusted, send_chat_with_key_retry_ops};
 use super::dm_changes::{
@@ -180,6 +181,47 @@ pub struct E2eeDiagnostics {
     pub scope_keys: usize,
     pub refused_keys: usize,
     pub pending_key_pulls: usize,
+}
+
+impl E2eeDiagnostics {
+    /// Adds what the user compares with the contact: the safety number of
+    /// both encryption keys and the QR code of both signing keys.
+    pub fn set_peer(
+        &mut self,
+        id: &Identity,
+        own_uid: &str,
+        peer: &[u8; 32],
+        record: &str,
+    ) -> Result<(), String> {
+        let (safety_number, digest) = compute_safety_number(&id.x25519_public()?, peer);
+        self.safety_number = safety_number;
+        self.peer_key_available = true;
+        self.safety_digest = hex::encode(digest);
+        self.own_unique_id = own_uid.to_owned();
+
+        let mut scheme = SAFETY_QR_SCHEME_PAIRWISE;
+        let mut shown = digest;
+        if let Ok(record) = parse_key_record(record, &self.peer_unique_id)
+            && record.public_key() == *peer
+            && let Ok(private) = load_private_key(&id.private_key)
+        {
+            shown = safety_account_digest(
+                own_uid,
+                &private[32..64],
+                &self.peer_unique_id,
+                &record.signing_key,
+            );
+            scheme = SAFETY_QR_SCHEME_ACCOUNT;
+            self.safety_account_digest = hex::encode(shown);
+        }
+        // Without the code the numbers can still be read aloud.
+        if let Ok(payload) = safety_qr_payload(scheme, own_uid, &self.peer_unique_id, &shown)
+            && let Ok(image) = safety_qr_image(&payload)
+        {
+            self.safety_qr = image;
+        }
+        Ok(())
+    }
 }
 
 /// Computes the 12×5-digit pairwise safety number and SHA-256 hex digest from
@@ -1691,35 +1733,8 @@ impl E2eeController {
             return Ok(d);
         };
         let id = self.require_identity()?;
-        let own = id.x25519_public()?;
-        let (safety_number, digest) = compute_safety_number(&own, &peer);
-        d.safety_number = safety_number;
-        d.peer_key_available = true;
-        d.safety_digest = hex::encode(digest);
-        d.own_unique_id = self.state().unique_id;
-
-        let mut scheme = SAFETY_QR_SCHEME_PAIRWISE;
-        let mut shown = digest;
-        let rec_str = self.pub_keys.record_for(peer_unique_id, peer);
-        if let Ok(record) = parse_key_record(&rec_str, peer_unique_id)
-            && record.public_key() == peer
-            && let Ok(priv_bytes) = load_private_key(&id.private_key)
-        {
-            let ed_pub = &priv_bytes[32..64];
-            shown = safety_account_digest(
-                &d.own_unique_id,
-                ed_pub,
-                peer_unique_id,
-                &record.signing_key,
-            );
-            scheme = SAFETY_QR_SCHEME_ACCOUNT;
-            d.safety_account_digest = hex::encode(shown);
-        }
-        if let Ok(payload) = safety_qr_payload(scheme, &d.own_unique_id, peer_unique_id, &shown)
-            && let Ok(img) = safety_qr_image(&payload)
-        {
-            d.safety_qr = img;
-        }
+        let record = self.pub_keys.record_for(peer_unique_id, peer);
+        d.set_peer(&id, &self.state().unique_id, &peer, &record)?;
         Ok(d)
     }
 
@@ -2851,12 +2866,13 @@ impl E2eeController {
             .into_iter()
             .map(|info| DeviceView {
                 info,
-                needs_confirm: false,
+                ..Default::default()
             })
             .collect();
         if self.dm_devices_active() {
             let st = self.state();
             if let Ok(trusted) = self.dm_device_list(&st.unique_id, true) {
+                mark_trusted_devices(&mut views, &trusted);
                 mark_unconfirmed_devices(&mut views, &st.device_id, &trusted);
             }
         }

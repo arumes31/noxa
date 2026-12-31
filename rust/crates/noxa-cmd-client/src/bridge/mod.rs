@@ -283,6 +283,9 @@ pub struct ClientUiBridge {
     next_periodic_update_check: Option<std::time::Instant>,
     settings_snapshot: Arc<Mutex<Settings>>,
     e2ee_hooks: Option<Arc<HostE2eeHooks>>,
+    /// The device list last loaded, with its tab: confirming a device signs
+    /// the keys that were shown, not whatever the server lists by then.
+    device_views: (String, Vec<noxa_client::e2ee::DeviceView>),
     dm_e2ee_supported: bool,
     event_tx: mpsc::Sender<BridgeEvent>,
     event_rx: mpsc::Receiver<BridgeEvent>,
@@ -705,6 +708,7 @@ impl ClientUiBridge {
             next_periodic_update_check: None,
             settings_snapshot,
             e2ee_hooks,
+            device_views: Default::default(),
             dm_e2ee_supported,
             event_tx,
             event_rx,

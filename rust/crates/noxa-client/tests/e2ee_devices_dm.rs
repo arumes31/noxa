@@ -1218,14 +1218,14 @@ fn device_linking_sas_approval_binding_and_confirmation() {
                 current: true,
                 ..Default::default()
             },
-            needs_confirm: false,
+            ..Default::default()
         },
         DeviceView {
             info: DeviceInfo {
                 device_id: "phone-1".to_owned(),
                 ..Default::default()
             },
-            needs_confirm: false,
+            ..Default::default()
         },
     ];
     let trusted = vec![DmTrustedDevice {

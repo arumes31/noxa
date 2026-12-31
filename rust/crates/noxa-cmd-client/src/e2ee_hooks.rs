@@ -17,10 +17,10 @@ use noxa_client::KeyProtector;
 use noxa_client::app::chat_tools::ChatOutboxEntry;
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
-    DmDeviceCache, DmTrustStore, DmTrustedDevice, ERR_DM_DEVICES_UNVERIFIED,
+    DmDeviceCache, DmTrustStore, DmTrustedDevice, E2eeDiagnostics, ERR_DM_DEVICES_UNVERIFIED,
     ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, MediaKeyEvent,
-    OwnDeviceRevocations, OwnRevocationsStore, PubKeyCache, RevocationNoticeTracker,
-    SignedRevocationsStore, apply_device_revocations, build_dm_copies,
+    OwnDeviceRevocations, OwnRevocationsStore, PubKeyCache, RATCHET_CIPHER_DESCRIPTION,
+    RevocationNoticeTracker, SignedRevocationsStore, apply_device_revocations, build_dm_copies,
     media_key_event_from_control, open_device_copy_with, open_dm, seal_dm,
     sync_own_revocations_on_start, verify_dm_devices, without_own_revoked_devices,
     without_pinned_revocations, without_revoked_approvers,
@@ -623,6 +623,57 @@ impl HostE2eeHooks {
         }
     }
 
+    /// Reports what is really in use, never a fixed label (`e2eeDiagnostics`).
+    async fn e2ee_diagnostics(
+        &self,
+        cm: &ConnManager,
+        peer: &str,
+    ) -> Result<E2eeDiagnostics, String> {
+        let mut d = E2eeDiagnostics {
+            peer_unique_id: peer.to_owned(),
+            ..Default::default()
+        };
+        match self.active_ratchet_consumer(cm).map(|c| c.sticky_code()) {
+            Some(code) if code.is_empty() => {
+                d.cipher = RATCHET_CIPHER_DESCRIPTION.to_owned();
+                d.protocol = RATCHET_PROTOCOL.to_owned();
+                d.active = true;
+            }
+            Some(code) => {
+                d.unavailable = format!(
+                    "secure messaging needs recovery: Settings → Devices → Recover secure messaging ({code})"
+                );
+            }
+            None => {
+                let reason = self
+                    .ratchets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&Self::tab_key(cm))
+                    .map(|e| e.mgr.ratchet_blocked_reason().0)
+                    .filter(|reason| !reason.is_empty());
+                d.unavailable = reason.unwrap_or_else(|| {
+                    "secure messaging is not active on this connection".to_owned()
+                });
+            }
+        }
+        let caches = self.caches_for(cm);
+        d.cached_peers = caches.pub_keys.len();
+        (d.scope_keys, d.refused_keys, d.pending_key_pulls) = cm.scope_keys().stats();
+        if !peer.is_empty()
+            && let Some(key) = self.fetch_and_verify_peer_key(cm, peer).await?
+        {
+            let record = caches.pub_keys.record_for(peer, key);
+            d.set_peer(
+                &cm.identity()?,
+                &cm.session_snapshot().unique_id,
+                &key,
+                &record,
+            )?;
+        }
+        Ok(d)
+    }
+
     fn is_trusted_sender_device_cached(
         &self,
         cm: &ConnManager,
@@ -1143,6 +1194,14 @@ impl E2eeAppHook for HostE2eeHooks {
         Box::pin(async move { self.fetch_verified_dm_devices(cm, epoch, uid, force).await })
     }
 
+    fn diagnostics<'a>(
+        &'a self,
+        cm: &'a ConnManager,
+        peer: &'a str,
+    ) -> BoxFuture<'a, Result<E2eeDiagnostics, String>> {
+        Box::pin(self.e2ee_diagnostics(cm, peer))
+    }
+
     fn forget_peer_pub_key(&self, cm: &ConnManager, uid: &str, rejected: [u8; 32]) {
         self.caches_for(cm).pub_keys.forget_key(uid, rejected);
     }
@@ -1613,8 +1672,13 @@ pub(crate) fn is_loopback_addr(addr: &str) -> bool {
 mod tests {
     use std::time::Duration;
 
+    use noxa_client::app::ContactVerification;
+    use noxa_client::identity::Identity;
     use noxa_client::runtime::{
         ConnConfig, DialedStream, TransportKind, read_frame_async, write_frame_async,
+    };
+    use noxa_client::security::safety_qr::{
+        SAFETY_QR_SCHEME_ACCOUNT, SafetyScan, safety_qr_payload,
     };
 
     use super::*;
@@ -1818,5 +1882,153 @@ mod tests {
         assert!(!is_loopback_addr("127.0.0.1:99999"));
         assert!(!is_loopback_addr("127.0.0.1:+80"));
         assert!(!is_loopback_addr(""));
+    }
+
+    /// Both sides see the same number, only that number counts as compared,
+    /// and a contact with another key is not shown as compared.
+    #[tokio::test]
+    async fn a_contact_counts_as_compared_only_with_the_number_that_was_shown() {
+        let base = std::env::temp_dir().join(format!("noxa-compare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let names = ["ada", "ben"];
+        let ids = names.map(|name| Identity::generate(name).unwrap());
+        let record = |i: usize, id: &Identity| {
+            let private = noxa_auth::load_private_key(&id.private_key).unwrap();
+            let key = id.x25519_public().unwrap();
+            noxa_e2ee::sign_key_record(names[i], &key, &private[..]).unwrap()
+        };
+        let listed = Arc::new(Mutex::new([record(0, &ids[0]), record(1, &ids[1])]));
+        let side = |i: usize, run: &str| {
+            let dir = base.join(format!("{}{run}", names[i]));
+            let settings = base.join(format!("{}.json", names[i]));
+            let hooks = HostE2eeHooks::new(&dir, Arc::new(DeletionFence::new()));
+            let app = App::with_config(noxa_client::app::AppConfig {
+                settings: noxa_client::settings::load_settings_at(&settings),
+                settings_path: Some(settings),
+                config_dir: Some(dir),
+                e2ee_hook: Some(hooks),
+                ..Default::default()
+            });
+            let cm = ConnManager::new(ConnConfig {
+                heartbeat_interval: Duration::ZERO,
+                identity: Some(ids[i].clone()),
+                ..ConnConfig::default()
+            });
+            let caps = noxa_client::runtime::ConnCapabilities::default();
+            let addr = "127.0.0.1:9987";
+            cm.configure_session_for_test(addr, "cid-1", names[i], "desktop", "legacy", caps);
+            let (near, mut far) = tokio::io::duplex(64 * 1024);
+            cm.attach_stream(DialedStream {
+                stream: Box::new(near),
+                transport: TransportKind::TcpTls,
+                remote_addr: None,
+            });
+            let answer = Arc::clone(&listed);
+            tokio::spawn(async move {
+                while read_frame_async(&mut far).await.is_ok() {
+                    let response = KeyResponse {
+                        unique_id: names[1 - i].to_owned(),
+                        public_key: answer.lock().unwrap()[1 - i].clone(),
+                        ..KeyResponse::default()
+                    };
+                    let frame = noxa_netproto::encode(MSG_KEY_RESPONSE, &response).unwrap();
+                    write_frame_async(&mut far, &frame).await.unwrap();
+                }
+            });
+            let tab = app.register_tab_with_cm(Arc::clone(&cm), addr, names[i], "", true);
+            (app, tab, cm)
+        };
+        let (ada, tab, ada_cm) = side(0, "");
+        let (ben, ben_tab, ben_cm) = side(1, "");
+        let shown = ada.e2ee_diagnostics_for_tab(&tab, "ben").await.unwrap();
+        let bens = ben.e2ee_diagnostics_for_tab(&ben_tab, "ada").await.unwrap();
+        assert_eq!(shown.safety_number.split_whitespace().count(), 12);
+        assert_eq!(shown.safety_number, bens.safety_number);
+        assert_eq!(shown.safety_account_digest, bens.safety_account_digest);
+        assert!(shown.safety_qr.starts_with("data:image/png;base64,"));
+        assert!(!shown.active && !shown.unavailable.is_empty());
+
+        assert_eq!(
+            ada.contact_verification(&shown),
+            ContactVerification::Unverified
+        );
+        let other = ada.verify_contact_for_tab(&tab, "ben", "00000 00000").await;
+        assert!(other.is_err());
+        assert_eq!(
+            ada.contact_verification(&shown),
+            ContactVerification::Unverified
+        );
+        let number = &shown.safety_number;
+        ada.verify_contact_for_tab(&tab, "ben", number)
+            .await
+            .unwrap();
+        assert_eq!(
+            ada.contact_verification(&shown),
+            ContactVerification::Verified
+        );
+        // Without the contact's key there is nothing to warn about.
+        let unknown = E2eeDiagnostics {
+            peer_unique_id: "ben".to_owned(),
+            ..E2eeDiagnostics::default()
+        };
+        assert_eq!(
+            ada.contact_verification(&unknown),
+            ContactVerification::Unavailable
+        );
+
+        // Ben scans what Ada's window shows, first a forged one.
+        let code = |digest: &str| {
+            let digest = hex_bytes(digest);
+            safety_qr_payload(SAFETY_QR_SCHEME_ACCOUNT, "ada", "ben", &digest).unwrap()
+        };
+        let forged = code(&"ab".repeat(32));
+        let scan = ben
+            .verify_contact_scan_for_tab(&ben_tab, "ada", &forged)
+            .await;
+        assert_eq!(scan, Ok(SafetyScan::Mismatch));
+        assert_eq!(
+            ben.contact_verification(&bens),
+            ContactVerification::Unverified
+        );
+        let real = code(&shown.safety_account_digest);
+        let scan = ben
+            .verify_contact_scan_for_tab(&ben_tab, "ada", &real)
+            .await;
+        assert_eq!(scan, Ok(SafetyScan::Match));
+        assert_eq!(
+            ben.contact_verification(&bens),
+            ContactVerification::Verified
+        );
+
+        // The server lists another key for Ben: nothing is shown or accepted.
+        listed.lock().unwrap()[1] = record(1, &Identity::generate("ben").unwrap());
+        ada_cm.close_now();
+        let (again, tab, cm) = side(0, "");
+        assert!(again.e2ee_diagnostics_for_tab(&tab, "ben").await.is_err());
+        let verified = again.verify_contact_for_tab(&tab, "ben", number).await;
+        assert!(verified.is_err());
+        cm.close_now();
+        // Trusted on a computer that never saw the old key: compare again.
+        let (fresh, tab, cm) = side(0, "-fresh");
+        let now = fresh.e2ee_diagnostics_for_tab(&tab, "ben").await.unwrap();
+        assert_ne!(now.safety_number, shown.safety_number);
+        assert_eq!(
+            fresh.contact_verification(&now),
+            ContactVerification::Changed
+        );
+        assert!(
+            fresh
+                .verify_contact_for_tab(&tab, "ben", number)
+                .await
+                .is_err()
+        );
+        cm.close_now();
+        ben_cm.close_now();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        let byte = |i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
+        (0..hex.len()).step_by(2).map(byte).collect()
     }
 }

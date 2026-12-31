@@ -297,6 +297,12 @@ impl ClientUiBridge {
                 Ok(done) => self.push_toast("Secure messaging", done, ToastTone::Success),
                 Err(err) => self.push_toast("Secure messaging", &err, ToastTone::Error),
             },
+            BridgeAsyncOutcome::DeviceConfirmCompleted {
+                tab_id,
+                device,
+                result,
+                devices,
+            } => self.outcome_device_confirm_completed(tab_id, &device, result, devices),
             BridgeAsyncOutcome::DeviceRevokeCompleted {
                 tab_id,
                 device_id,
