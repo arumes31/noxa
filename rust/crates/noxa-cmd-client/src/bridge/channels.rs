@@ -17,8 +17,8 @@ use super::cues::{Notice, display_name};
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::parse_json_payload;
 use super::presence::{JoinEvent, PresenceClient, PresenceSnapshot};
-use super::{ChatScope, ClientUiBridge, PendingConfirmAction};
 use super::voice_session::Command as VoiceCommand;
+use super::{ChatScope, ClientUiBridge, PendingConfirmAction};
 
 pub(super) fn presence_from_str(status: &str) -> PresenceStatus {
     match status.to_ascii_lowercase().as_str() {

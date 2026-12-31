@@ -532,18 +532,9 @@ impl ClientUiBridge {
         });
     }
 
-    /// Keeps the user's choice and passes it on: in a channel to the server
-    /// too, in a private call only to the microphone and the output.
+    /// Keeps the user's choice and passes it on. There is one for channels and
+    /// private calls: whoever is muted stays muted when a call begins or ends.
     fn choose_audio(&mut self, tab: String, muted: bool, deafened: bool) {
-        let private = self
-            .ui_state
-            .active_server()
-            .and_then(|s| s.active_call.as_ref())
-            .is_some_and(|c| c.is_private_call);
-        if private {
-            self.voice.send(Command::CallAudio { muted, deafened });
-            return;
-        }
         self.tab_muted_fallback
             .insert(tab.clone(), (muted, deafened));
         self.voice.send(Command::Audio {
@@ -554,8 +545,28 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_set_ptt_active(&mut self, active: bool) {
+        // The held button reports every frame. One press opens the microphone
+        // once, also when something else has let go of it meanwhile.
+        if active && std::mem::replace(&mut self.ptt_pointer, true) {
+            return;
+        }
+        self.ptt_pointer = active;
         self.voice.send(Command::PushToTalk(active));
         self.show_push_to_talk(active);
+    }
+
+    /// Lets go of the talk button when the pointer, the window or the page
+    /// did, and remembers whether somebody is typing here.
+    pub(super) fn watch_push_to_talk(&mut self) {
+        let Some(ctx) = lock(&self.repaint_ctx).clone() else {
+            return;
+        };
+        let (focused, held) = ctx.input(|i| (i.focused, i.pointer.primary_down()));
+        let typing = focused && ctx.text_edit_focused();
+        self.typing.store(typing, Ordering::Relaxed);
+        if self.ptt_pointer && !(focused && held && self.ui_state.dialog == DialogState::None) {
+            self.action_set_ptt_active(false);
+        }
     }
 
     pub(super) fn show_push_to_talk(&mut self, active: bool) {
@@ -672,9 +683,11 @@ impl ClientUiBridge {
             low = call.low_bandwidth;
         }
         if let Some(cm) = self.tab_or_active_cm(&tab_id) {
-            let q = if low { "low" } else { "auto" };
+            let q = if low { "low" } else { "high" };
             let _ = self.spawn_task(async move {
-                let _ = set_video_quality(&cm, q).await;
+                if let Err(error) = set_video_quality(&cm, q).await {
+                    tracing::warn!(%error, "the video quality was not set");
+                }
             });
         }
     }
@@ -685,8 +698,15 @@ impl ClientUiBridge {
             .active_server()
             .and_then(|s| s.active_call.as_ref())
             .filter(|c| c.is_private_call)
-            .map(|c| c.call_id.clone());
-        if let Some(call_id) = private {
+            .map(|c| (c.call_id.clone(), c.incoming_ringing));
+        let in_channel = self
+            .ui_state
+            .active_server()
+            .is_some_and(|s| s.voice_channel_id > 0);
+        // While it only rings, the channel is what can be left.
+        if let Some((call_id, ringing)) = private
+            && !(ringing && in_channel)
+        {
             self.action_decline_private_call(call_id);
             return;
         }
@@ -814,6 +834,7 @@ impl ClientUiBridge {
         {
             srv.active_call = None;
         }
+        self.show_channel_call();
         self.voice.send(Command::EndCall(call_id));
         self.sync_voice_controllers();
     }
@@ -861,9 +882,8 @@ impl ClientUiBridge {
         }
         if let Some(cm) = self.tab_or_active_cm(&tab_id) {
             let q = match quality {
-                StreamQuality::Auto => "auto",
-                StreamQuality::High1080p60 => "high",
-                StreamQuality::Medium720p60 => "medium",
+                StreamQuality::Auto | StreamQuality::High1080p60 => "high",
+                StreamQuality::Medium720p60 => "mid",
                 StreamQuality::Low480p30 | StreamQuality::LowBandwidth => "low",
             };
             let _ = self.spawn_task(async move {
@@ -1084,6 +1104,23 @@ impl ClientUiBridge {
         }
         self.show_audio_devices(&status.ui);
         self.show_private_call(&status);
+        self.show_channel_call();
+        for srv in &mut self.ui_state.servers {
+            let audio = self.tab_muted_fallback.get(&srv.tab_id);
+            let Some(call) = &mut srv.active_call else {
+                continue;
+            };
+            // Shown is what the microphone does, not what was wished for.
+            call.ptt_active = srv.tab_id == status.tab && status.push_to_talk;
+            if let Some((muted, deafened)) = audio {
+                (call.mic_muted, call.deafened) = (*muted, *deafened);
+            }
+            if srv.tab_id != status.tab {
+                call.connection_phase = CallConnectionPhase::Connecting;
+                call.mic_level = 0.0;
+                call.media_direction.clear();
+            }
+        }
         let mut changed = self.ui_state.voice.transmitting != status.ui.transmitting;
         let vad = self.app.get_settings().activation_mode != "ptt";
         if let Some(srv) = self
@@ -1147,6 +1184,19 @@ impl ClientUiBridge {
         self.ui_state.voice = status.ui;
         if changed {
             self.sync_voice_controllers();
+        }
+    }
+
+    /// After a private call that only rang, the channel is still there.
+    fn show_channel_call(&mut self) {
+        for srv in &mut self.ui_state.servers {
+            if srv.voice_channel_id > 0 && srv.active_call.is_none() {
+                let channel = srv.channels.iter().find(|c| c.id == srv.voice_channel_id);
+                srv.active_call = Some(ActiveCallState {
+                    label: channel.map(|c| c.name.clone()).unwrap_or_default(),
+                    ..ActiveCallState::default()
+                });
+            }
         }
     }
 

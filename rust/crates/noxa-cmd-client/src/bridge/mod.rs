@@ -350,6 +350,10 @@ pub struct ClientUiBridge {
     join_intent: Option<(String, i64, std::time::Instant)>,
     /// The safety number of the running call while a dialog shows it.
     comparing_call: Option<String>,
+    /// The talk button on the screen is held.
+    ptt_pointer: bool,
+    /// The keyboard writes into a field of this window.
+    typing: Arc<AtomicBool>,
 }
 
 impl Drop for ClientUiBridge {
@@ -449,6 +453,8 @@ impl ClientUiBridge {
 
         let (voice, voice_commands) = VoiceManager::new();
         let hk_voice = voice.clone();
+        let typing = Arc::new(AtomicBool::new(false));
+        let hk_typing = Arc::clone(&typing);
         let hk_tx = event_tx.clone();
         let hk_repaint = Arc::clone(&repaint_ctx);
         let hk_backend = cfg
@@ -461,6 +467,9 @@ impl ClientUiBridge {
                 // Push-to-talk must not wait for the next frame.
                 if let HotkeyEvent::Triggered(action) = &ev {
                     match action.as_str() {
+                        // Typing never opens the microphone; letting go of
+                        // the key always counts.
+                        "ptt_down" if hk_typing.load(Ordering::Relaxed) => return,
                         "ptt_down" => hk_voice.send(VoiceCommand::PushToTalk(true)),
                         "ptt_up" => hk_voice.send(VoiceCommand::PushToTalk(false)),
                         _ => {}
@@ -748,6 +757,8 @@ impl ClientUiBridge {
             shown_call: None,
             join_intent: None,
             comparing_call: None,
+            ptt_pointer: false,
+            typing,
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();
@@ -989,6 +1000,7 @@ impl ClientUiBridge {
         }
         self.pump_activity();
         self.pump_cues();
+        self.watch_push_to_talk();
         self.poll_voice();
         self.sync_admin_panel_active_tab();
         self.drain_audio_ends();

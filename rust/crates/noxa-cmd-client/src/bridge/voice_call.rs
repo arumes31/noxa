@@ -75,8 +75,6 @@ pub(super) struct Calls {
     starting: bool,
     versions: HashMap<String, i64>,
     consent: HashSet<String>,
-    /// Muted, deafened; every call starts with both off.
-    pub audio: (bool, bool),
 }
 
 impl Calls {
@@ -319,7 +317,6 @@ impl Actor {
                 };
                 lock(&self.shared).notices.push(notice);
             }
-            self.calls.audio = (false, false);
             self.calls.current = Some(Call {
                 session,
                 cm,
@@ -459,6 +456,21 @@ impl Actor {
             .flat_map(|p| [Slot::Mic, Slot::ScreenAudio].map(|slot| (p.client_id.clone(), slot)));
         let tracks = tracks.collect();
         self.set_tracks(tracks);
+    }
+
+    /// The names of those in the call who are not reached.
+    pub(super) fn call_missing(&self, session: &Session) -> Vec<String> {
+        let Some(call) = &self.calls.current else {
+            return Vec::new();
+        };
+        let others = call.accepted().map(|p| &p.unique_id);
+        others
+            .filter(|uid| {
+                **uid != call.uid
+                    && session.links.get(*uid) != Some(&noxa_client_media::LinkState::Connected)
+            })
+            .map(|uid| self.name(uid))
+            .collect()
     }
 
     pub(super) fn call_failed(&mut self, why: String) {

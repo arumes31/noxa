@@ -91,10 +91,6 @@ pub(super) enum Command {
         muted: bool,
         deafened: bool,
     },
-    CallAudio {
-        muted: bool,
-        deafened: bool,
-    },
     Settings(Box<Settings>),
     /// The user left the channel; the server has yet to say so.
     Leave,
@@ -151,6 +147,7 @@ pub(super) struct VoiceStatus {
     pub channel: i64,
     pub phase: CallConnectionPhase,
     pub mic_level: f32,
+    pub push_to_talk: bool,
     /// Client IDs that can really be heard; `None` while no media runs.
     pub speaking: Option<HashSet<String>>,
     pub key_epoch: u64,
@@ -496,6 +493,7 @@ impl Actor {
         notes: mpsc::UnboundedSender<Note>,
     ) -> Self {
         let (publish_audio, mut wanted) = watch::channel(None::<(Arc<ConnManager>, bool, bool)>);
+        let told = (Arc::clone(&shared), Arc::clone(&setup.repaint));
         // One writer, so that the server ends up with the last state.
         tokio::spawn(async move {
             while wanted.changed().await.is_ok() {
@@ -504,6 +502,13 @@ impl Actor {
                     && let Err(error) = set_audio_state(&cm, muted || deafened, deafened).await
                 {
                     tracing::debug!(%error, "the server did not take the mute state");
+                    // A new login tells it again.
+                    if cm.session_snapshot().connected && !wanted.has_changed().unwrap_or(false) {
+                        let text = format!("Others may see a wrong mute state: {error}");
+                        let notice = Notice::Toast("Voice", text, ToastTone::Warn);
+                        lock(&told.0).notices.push(notice);
+                        wake_repaint(&told.1);
+                    }
                 }
             }
         });
@@ -598,6 +603,9 @@ impl Actor {
             }
             Command::MediaKey(..) => {}
             Command::PushToTalk(down) => {
+                // Pressed before there is anything to talk to, it would open
+                // the microphone later, unexpectedly.
+                let down = down && self.session.is_some();
                 self.push_to_talk = down;
                 if let Some(engine) = &self.engine {
                     engine.set_ptt(down);
@@ -611,10 +619,6 @@ impl Actor {
                 self.audio.insert(tab.clone(), (muted, deafened));
                 self.sync_audio();
                 self.publish(&tab);
-            }
-            Command::CallAudio { muted, deafened } => {
-                self.calls.audio = (muted, deafened);
-                self.sync_audio();
             }
             Command::Settings(settings) => {
                 self.settings = *settings;
@@ -832,6 +836,7 @@ impl Actor {
             return;
         };
         // Before anything is sent there: what was said here stays here.
+        self.push_to_talk = false;
         if let Some(engine) = &self.engine {
             engine.new_audience();
             engine.clear_sources();
@@ -1021,6 +1026,7 @@ impl Actor {
     /// Ends the media at once; nothing recorded so far is sent any more.
     pub(super) fn end_session(&mut self) {
         *lock(&self.outlet) = None;
+        self.push_to_talk = false;
         self.generation += 1;
         if let Some(target) = self.session.take().and_then(|s| s.target) {
             target.close();
@@ -1252,12 +1258,9 @@ impl Actor {
         self.sync_audio();
     }
 
-    /// What the user chose for where we are now: muted, deafened.
+    /// What the user chose in this tab: muted, deafened.
     fn wanted_audio(&self) -> (bool, bool) {
-        match self.session.as_ref().map(|s| &s.place) {
-            Some(Place::Call(_)) => self.calls.audio,
-            _ => self.audio.get(&self.tab).copied().unwrap_or_default(),
-        }
+        self.audio.get(&self.tab).copied().unwrap_or_default()
     }
 
     fn mic_muted(&mut self) -> bool {
@@ -1526,6 +1529,7 @@ impl Actor {
         let mut status = VoiceStatus {
             tab: self.tab.clone(),
             call: self.call_view(),
+            push_to_talk: self.push_to_talk,
             ..VoiceStatus::default()
         };
         let ui = &mut status.ui;
@@ -1540,6 +1544,12 @@ impl Actor {
             }
             status.phase = session.phase();
             ui.status = session.line();
+            if let (Place::Call(_), true) = (&session.place, session.connected()) {
+                let missing = self.call_missing(session);
+                if !missing.is_empty() {
+                    ui.status = format!("Not connected to {}", missing.join(", "));
+                }
+            }
             ui.error.clone_from(&session.error);
             if let Some(keys) = &session.keys {
                 status.key_epoch = keys.epoch;

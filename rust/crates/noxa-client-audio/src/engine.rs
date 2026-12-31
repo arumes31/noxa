@@ -329,9 +329,13 @@ impl AudioEngine {
     }
 
     /// Other people listen from now on. Everything recorded so far is thrown
-    /// away: when this returns, no packet with older sound follows.
+    /// away: when this returns, no packet with older sound follows. Push-to-talk
+    /// is let go without its delay, it was pressed for the others.
     pub fn new_audience(&self) {
-        self.control(|c| c.audience += 1);
+        self.control(|c| {
+            c.audience += 1;
+            c.ptt.reset();
+        });
     }
 
     /// Packet loss the receivers report (RTCP), in percent.
