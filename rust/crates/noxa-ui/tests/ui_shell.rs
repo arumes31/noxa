@@ -5777,6 +5777,30 @@ fn a_lost_microphone_stays_visible_until_it_works_again() {
 }
 
 #[test]
+fn priority_speaking_can_be_switched_in_a_voice_channel_only() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    let set = |active| UiAction::Voice(noxa_ui::VoiceAction::SetPrioritySpeaker(active));
+    let mut press = |state: &mut UiState, label: &str| {
+        click_label(&ctx, &mut shell, state, "Voice settings");
+        click_label(&ctx, &mut shell, state, label)
+    };
+    state.servers[0].voice_channel_id = 1;
+    assert!(press(&mut state, "Become priority speaker").contains(&set(true)));
+    for member in &mut state.servers[0].members {
+        member.priority_speaker = member.is_self;
+    }
+    assert!(press(&mut state, "Stop being priority speaker").contains(&set(false)));
+    for member in &mut state.servers[0].members {
+        member.priority_speaker = false;
+    }
+    state.servers[0].voice_channel_id = 0;
+    assert!(!press(&mut state, "Become priority speaker").contains(&set(true)));
+}
+
+#[test]
 fn a_person_can_be_made_quieter_or_silent_for_this_user_only() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();

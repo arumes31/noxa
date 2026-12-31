@@ -706,6 +706,21 @@ async fn voice_works_from_microphone_to_speaker() {
     )
     .await;
 
+    // A priority speaker is known to everybody, and lets go of it again.
+    for active in [true, false] {
+        let action = noxa_ui::VoiceAction::SetPrioritySpeaker(active);
+        clients[0].act(UiAction::Voice(action));
+        until("priority speaker", &mut clients, |all| {
+            let shown = |c: &Client| {
+                let members = &c.server().members;
+                let ada = members.iter().find(|m| m.nickname == "Ada");
+                ada.is_some_and(|m| m.priority_speaker == active)
+            };
+            all.iter().all(shown) && all[0].bridge.ui_state().voice.priority_speaker == active
+        })
+        .await;
+    }
+
     // Mute and deafen.
     clients[2].act(UiAction::ToggleMicMute);
     clients[3].act(UiAction::ToggleDeafen);
@@ -827,9 +842,9 @@ async fn voice_works_from_microphone_to_speaker() {
     clients[2].act(UiAction::ToggleMicMute);
 
     // A private call takes both out of their channels, after a question.
-    let cleo = unique_id(&clients, "Cleo");
+    let cleo_id = unique_id(&clients, "Cleo");
     clients[0].act(UiAction::StartPrivateCall {
-        peer_uid: cleo,
+        peer_uid: cleo_id.clone(),
         video: false,
     });
     confirm(&mut clients[0]);
@@ -863,6 +878,22 @@ async fn voice_works_from_microphone_to_speaker() {
     rest(&mut clients, Duration::from_millis(100)).await;
     assert!(clients[0].call().unwrap().e2ee_verified);
     assert!(!clients[2].call().unwrap().e2ee_verified);
+
+    // Blocking works at once in both directions, and unblocking undoes it.
+    let block = |blocked| UiAction::SetUserBlocked {
+        unique_id: cleo_id.clone(),
+        blocked,
+    };
+    clients[0].act(block(true));
+    hears("blocked in the call", &mut clients, [&[], &[], &[], &[]]).await;
+    assert!(clients[0].call().is_some_and(|c| c.is_private_call));
+    clients[0].act(block(false));
+    hears(
+        "unblocked in the call",
+        &mut clients,
+        [&[2], &[], &[0], &[]],
+    )
+    .await;
 
     clients[2].act(UiAction::DisconnectVoice);
     until("hung up", &mut clients, |all| {

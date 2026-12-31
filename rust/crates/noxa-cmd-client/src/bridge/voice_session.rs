@@ -189,7 +189,17 @@ pub(super) struct VoiceSetup {
     pub repaint: Arc<Mutex<Option<egui::Context>>>,
 }
 
-type Commands = mpsc::UnboundedReceiver<Command>;
+#[cfg(test)]
+impl VoiceManager {
+    /// The commands reach the test instead of an actor.
+    pub(super) fn listen(&mut self) -> Commands {
+        let (sender, commands) = mpsc::unbounded_channel();
+        self.commands = Some(sender);
+        commands
+    }
+}
+
+pub(super) type Commands = mpsc::UnboundedReceiver<Command>;
 
 impl VoiceManager {
     /// The manager and what [`Self::run`] needs once the app exists.
