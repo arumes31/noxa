@@ -228,13 +228,12 @@ fn every_available_setting_is_read_somewhere() {
 const MIC_CHECK: &str = "agy; the microphone test page offers only start and stop";
 
 /// Actions the client can do but no view offers, each with its owner.
-const WITHOUT_CONTROL: [(&str, &str); 11] = [
+const WITHOUT_CONTROL: [(&str, &str); 10] = [
     (
         "ApplyTheme",
         "nobody; the settings page saves the theme instead",
     ),
     ("CalibrateMic", MIC_CHECK),
-    ("LoadOlderMessages", "feat/client-chat-parity"),
     ("PlayMicSample", MIC_CHECK),
     ("RecordMicSample", MIC_CHECK),
     ("RefreshDevices", MIC_CHECK),

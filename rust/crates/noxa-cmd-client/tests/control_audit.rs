@@ -164,6 +164,27 @@ fn channel(c: &mut TestClient) {
     tab(c).active_channel_id = CHANNEL;
 }
 
+/// The open channel has more messages than the page that is loaded.
+fn long_history(c: &mut TestClient) {
+    channel(c);
+    let messages = (100..150).map(|id| ChatHistoryEntry {
+        id,
+        body: text("old"),
+        ..Default::default()
+    });
+    let loaded = BridgeAsyncOutcome::ChannelHistoryLoaded {
+        tab_id: tab(c).tab_id.clone(),
+        channel_id: CHANNEL,
+        before_id: 0,
+        result: Ok(ChatHistoryResponse {
+            messages: messages.collect(),
+            ..Default::default()
+        }),
+    };
+    let sender = c.bridge.event_sender();
+    sender.try_send(BridgeEvent::AsyncOutcome(loaded)).unwrap();
+}
+
 fn opened_file(c: &mut TestClient) {
     tab(c).attachment_view = Some(AttachmentView {
         id: text("file"),
@@ -290,7 +311,7 @@ controls! {
 
     // Chat
     UiAction::SetComposerScope(_), UiAction::SetComposerScope(ComposerScope::Server), none, Changes("ui.servers.0.composer_scope");
-    UiAction::LoadOlderMessages { .. }, UiAction::LoadOlderMessages { channel_id: CHANNEL, before_id: 7 }, none, Sends(MSG_CHAT_HISTORY);
+    UiAction::LoadOlderMessages, UiAction::LoadOlderMessages, long_history, Sends(MSG_CHAT_HISTORY);
     UiAction::SendMessage { .. }, UiAction::SendMessage {
         channel_id: CHANNEL, dm_id: None, scope: ComposerScope::Channel, text: text("hello"), reply_to_id: None,
     }, chat_key, Sends(MSG_CHAT_SEND);
@@ -583,11 +604,12 @@ async fn check(
         let changes = changed(&before, &observe(c, server));
         let real: Vec<_> = changes
             .iter()
-            // The list of notifications keeps a copy of each message.
+            // The list of notifications keeps a copy of each message, and the
+            // client registers its device by itself after the login.
             .filter(|path| {
-                let mut shown = ["ui.notifications", "ui.unread_notifications"]
-                    .iter()
-                    .chain(shows);
+                let device = format!("server.{}", MSG_DEVICE_REQUEST.0);
+                let always = ["ui.notifications", "ui.unread_notifications", &device];
+                let mut shown = always.iter().chain(shows);
                 !shown.any(|prefix| under(path, prefix))
             })
             .collect();
