@@ -47,6 +47,9 @@ pub struct UiState {
     pub update_transition_blocking: bool,
     pub dialog: DialogState,
     pub channel_form: ChannelFormState,
+    /// QR code of the number in `DialogState::Encryption`.
+    #[serde(skip)]
+    pub safety_qr: Option<std::sync::Arc<egui::ColorImage>>,
     pub toasts: Vec<ToastItem>,
     pub blocked_people: Vec<BlockedPerson>,
     /// Bookmarks of the active server with their labels.
@@ -84,6 +87,7 @@ impl Default for UiState {
             update_transition_blocking: false,
             dialog: DialogState::None,
             channel_form: ChannelFormState::default(),
+            safety_qr: None,
             toasts: Vec::new(),
             blocked_people: Vec::new(),
             saved_messages: Vec::new(),

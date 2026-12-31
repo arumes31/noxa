@@ -364,7 +364,7 @@ fn render_dm_thread_header(
                         c.bg,
                     );
 
-                    let title_budget = (ui.available_width() - 230.0).clamp(80.0, 260.0);
+                    let title_budget = (ui.available_width() - 265.0).clamp(80.0, 260.0);
                     ui.allocate_ui(vec2(title_budget, 34.0), |ui| {
                         ui.vertical(|ui| {
                             ui.add(
@@ -450,6 +450,21 @@ fn render_dm_thread_header(
                         if !srv.chat_search_open {
                             srv.chat_search_query.clear();
                         }
+                    }
+
+                    if active_dm.is_some()
+                        && icon_button_sized(
+                            ui,
+                            theme,
+                            Icon::Shield,
+                            "Encryption diagnostics",
+                            vec2(30.0, 30.0),
+                            false,
+                            false,
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenEncryptionDetails);
                     }
 
                     if let Some(dm) = &active_dm

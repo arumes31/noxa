@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use noxa_authorization::{
     Capability, ChannelChangeKind, OverrideEffect, RoleChange, RoleChangeKind, RoleOverride,
 };
+use noxa_client::app::ContactVerification;
 use noxa_client::identity::IdentityManager;
 use noxa_client_win32::{FileDialogs, FileKind};
 use noxa_netproto::{ConversationRequest, RoleChannelAccess, RoleChannelChange, RoleChannelQuery};
 use noxa_ui::{
-    AttachmentContent, ChatToolAction, ComposerPanel, ComposerScope, ConversationKey, PollForm,
-    SaveState, ServerTabState,
+    AttachmentContent, ChatToolAction, ComposerPanel, ComposerScope, ConversationKey,
+    EncryptionDetails, PollForm, SaveState, ServerTabState,
 };
 
 use super::*;
@@ -339,6 +340,48 @@ async fn save_and_jump(client: &mut Client, words: &str, place: &str) {
     println!("live: a message in the {place} was saved, found again and removed");
 }
 
+/// Both windows show the same safety number, and comparing it is remembered.
+async fn compare_safety_numbers(owner: &mut Client, peer: &mut Client) {
+    async fn shown(client: &mut Client) -> (String, ContactVerification) {
+        client
+            .bridge
+            .dispatch_ui_action(UiAction::OpenEncryptionDetails);
+        client
+            .until("the encryption details", |b| match &b.ui_state.dialog {
+                DialogState::Encryption(dialog) => match &dialog.details {
+                    EncryptionDetails::Loaded(found, state) => {
+                        assert!(found.active, "{}", found.unavailable);
+                        assert!(b.ui_state.safety_qr.is_some());
+                        Some((found.safety_number.clone(), *state))
+                    }
+                    EncryptionDetails::Failed(error) => panic!("{error}"),
+                    EncryptionDetails::Loading => None,
+                },
+                _ => None,
+            })
+            .await
+    }
+    let (number, state) = shown(owner).await;
+    assert_eq!(
+        (state, number.is_empty()),
+        (ContactVerification::Unverified, false)
+    );
+    assert_eq!(shown(peer).await.0, number);
+    peer.bridge.dispatch_ui_action(UiAction::CloseDialog);
+    owner.draw();
+    owner
+        .bridge
+        .dispatch_ui_action(UiAction::VerifySafetyNumber);
+    owner
+        .until("the end of the comparison", |b| {
+            (b.ui_state.dialog == DialogState::None).then_some(())
+        })
+        .await;
+    assert_eq!(shown(owner).await, (number, ContactVerification::Verified));
+    owner.bridge.dispatch_ui_action(UiAction::CloseDialog);
+    println!("live: both sides see the same safety number");
+}
+
 async fn poll(from: &mut Client, to: &mut Client) {
     from.srv().composer_panel = ComposerPanel::Poll(PollForm {
         question: "Tea?".to_owned(),
@@ -547,6 +590,7 @@ async fn chat_works_against_a_real_server() {
     peer.bridge.action_open_member_dm(owner_uid);
     exchange(&mut owner, &mut peer, &dir, "private message").await;
     edit_and_delete(&mut owner, &mut peer, "private message").await;
+    compare_safety_numbers(&mut owner, &mut peer).await;
     let words = "emoji 😀👍🏽 in private message";
     save_and_jump(&mut peer, words, "private message").await;
 

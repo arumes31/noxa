@@ -40,6 +40,7 @@ use header::{
 use thread::render_thread_drawer;
 pub use tools::poll_options;
 pub(crate) use tools::render_overlays;
+pub(crate) use tools::texture;
 
 /// Render the center chat / Arctic DM / 5-column files pane.
 pub fn render(

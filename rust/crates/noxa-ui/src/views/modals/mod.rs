@@ -5,6 +5,7 @@ mod about;
 mod admin;
 mod blocked;
 mod channel_form;
+mod encryption;
 mod moderation;
 mod notifications;
 mod pokes;
@@ -27,6 +28,7 @@ use about::render_about_modal;
 use admin::render_admin_modal;
 use blocked::render_blocked_people_modal;
 use channel_form::render_channel_form_modal;
+use encryption::render_encryption_modal;
 use moderation::render_moderation_modal;
 use notifications::render_notifications_modal;
 pub(crate) use pokes::render_pokes;
@@ -128,6 +130,9 @@ pub fn render(
             render_saved_messages_modal(ctx, theme, state, collection, actions);
         }
         DialogState::BlockedPeople => render_blocked_people_modal(ctx, theme, state, actions),
+        DialogState::Encryption(dialog) => {
+            render_encryption_modal(ctx, theme, state, &dialog, actions);
+        }
         DialogState::About => render_about_modal(ctx, theme, state, actions),
         DialogState::ChannelForm => render_channel_form_modal(ctx, theme, state, actions),
     }

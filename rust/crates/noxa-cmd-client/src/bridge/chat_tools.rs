@@ -28,6 +28,7 @@ use tokio::sync::mpsc;
 
 use super::ClientUiBridge;
 use super::chat::quote_reply;
+use super::encryption::EncryptionAnswer;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::files::{decode_image, friendly_file_error};
 
@@ -128,6 +129,11 @@ pub(super) struct ChatTools {
 
 /// What background work of the chat reports back.
 pub enum ChatOutcome {
+    Encryption {
+        tab_id: String,
+        peer_uid: String,
+        answer: EncryptionAnswer,
+    },
     Staged {
         tab_id: String,
         conversation: ConversationKey,
@@ -513,6 +519,11 @@ impl ClientUiBridge {
 
     pub(super) fn outcome_chat(&mut self, outcome: ChatOutcome) {
         match outcome {
+            ChatOutcome::Encryption {
+                tab_id,
+                peer_uid,
+                answer,
+            } => self.outcome_encryption(&tab_id, &peer_uid, answer),
             ChatOutcome::Staged {
                 tab_id,
                 conversation,

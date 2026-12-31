@@ -35,7 +35,7 @@ pub(super) fn clock_time(ms: u64) -> String {
 }
 
 /// Texture of an image that only changes when `key` does.
-fn texture(
+pub(crate) fn texture(
     ctx: &egui::Context,
     key: Id,
     image: &std::sync::Arc<egui::ColorImage>,

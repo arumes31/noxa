@@ -166,6 +166,9 @@ pub(super) fn render_channel_header(
                                 if ui.button("Saved messages").clicked() {
                                     actions.push(UiAction::OpenSavedMessages);
                                 }
+                                if ui.button("Encryption diagnostics").clicked() {
+                                    actions.push(UiAction::OpenEncryptionDetails);
+                                }
                                 if ui.button("Copy channel name").clicked() {
                                     ui.ctx().copy_text(raw_name.clone());
                                     actions.push(UiAction::CopyText(raw_name));
