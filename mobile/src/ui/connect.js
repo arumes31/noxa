@@ -1,10 +1,11 @@
 // connect.js — screen 01: sign in with a passkey, or link from the desktop
-// by QR link (#id=…&k=…) or hidden code, then compare the two-digit code.
+// by QR link (#id=…&k=…) or hidden code, then compare this device's number.
 import { app, connect, newIdentity, rememberLinkedIdentity } from "../app.js";
 import { beginIdentity } from "../core/identity-store.js";
 import { holdUpdates } from "../core/update-policy.js";
 import { Connection } from "../core/connection.js";
 import { claimLink, LinkState, linkWithPasskey, passkeysSupported, waitForDecision } from "../core/device.js";
+import { numberLines, numberOf } from "../core/devices.js";
 import { linkBindingFromStatus, verifyLinkBinding } from "../core/link-binding.js";
 import { t } from "../i18n.js";
 import { h } from "./dom.js";
@@ -163,11 +164,15 @@ export async function runLink(root, link, { onSignedIn, fence }) {
             fail(t("link.expired"));
             return;
         }
+        // From this device's own key, not from anything the server answered: a
+        // server that claims the link itself cannot make the desktop show it.
+        const number = await numberOf({ identity }, { current: true });
+        if (!number) throw new Error(t("link.noNumber"));
         root.replaceChildren(h("main", { class: "connect" }, brand(),
             h("div", { class: "card" },
-                h("p", { class: "hint" }, t("link.claimed")),
-                h("div", { class: "sas", "aria-label": `${claim.sas[0]} ${claim.sas[1]}` }, claim.sas),
-                h("p", { class: "hint mono" }, t("link.desktop", { fingerprint: claim.approverFingerprint })),
+                h("p", { class: "row-title", style: "margin:0" }, t("acct.ownNumber")),
+                h("p", { class: "own-number-value mono device-number" }, numberLines(number)),
+                h("p", { class: "hint" }, t("link.compare")),
                 h("div", { style: "display:flex;gap:10px;align-items:center;justify-content:center;margin-top:8px" }, h("div", { class: "spinner" }), status)),
             cancel));
         let decided = null;

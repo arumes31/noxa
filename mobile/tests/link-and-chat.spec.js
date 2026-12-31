@@ -1,7 +1,8 @@
 import { expect, test } from "@playwright/test";
 
 import { ChatSession } from "../src/core/chat-session.js";
-import { keyFingerprint, linkClaimTranscript, linkSAS, publicKeyPEM, toBase64, toBase64URL, utf8 } from "../src/core/crypto.js";
+import { claimedNumber } from "./helpers.mjs";
+import { keyDigest, publicKeyPEM, toBase64, toBase64URL, utf8 } from "../src/core/crypto.js";
 import { announcedBinding, linkBindingTranscript } from "../src/core/link-binding.js";
 import { Msg } from "../src/core/frame.js";
 import { desktopSession, sign } from "./harness.mjs";
@@ -49,9 +50,7 @@ test("a phone links by QR, compares the code, signs in and chats with the deskto
     await page.getByRole("button", { name: "Continue" }).click();
     const event = await claimed;
     expect(event.platform).toContain("Android");
-    const desktopSAS = linkSAS(secret, linkClaimTranscript(event.link_id, event.ed25519_public_key, event.x25519_public_key));
-    await expect(page.locator(".sas")).toHaveText(desktopSAS);
-    await expect(page.getByText(/Desktop fingerprint: [0-9a-f]{4} /)).toBeVisible();
+    await expect(page.locator(".device-number")).toHaveText(await claimedNumber(event));
     expect(page.url()).not.toContain(link.link_id);
 
     const decided = await approve(desktop, event);
@@ -108,8 +107,7 @@ test("a typed code works and a denial returns to the connect screen", async ({ p
     await page.getByRole("button", { name: "Continue" }).click();
     const event = await claimed;
     expect(event.via).toBe("code");
-    const sas = linkSAS(utf8(link.code.replace("-", "")), linkClaimTranscript(event.link_id, event.ed25519_public_key, event.x25519_public_key));
-    await expect(page.locator(".sas")).toHaveText(sas);
+    await expect(page.locator(".device-number")).toHaveText(await claimedNumber(event));
     await desktop.conn.request(Msg.DeviceRequest, { action: "link_decide", link_id: event.link_id }, Msg.DeviceResult, { accept: r => r.action === "link_decide" });
     await expect(page.getByText("Your desktop denied this sign-in.")).toBeVisible({ timeout: 15000 });
     await expect(page.getByRole("button", { name: "Continue" })).toBeVisible();
@@ -126,11 +124,11 @@ test("signed QR linking and relinking open secure messaging and survive a reload
             const link = await desktop.conn.request(Msg.DeviceRequest, { action: "link_create" }, Msg.DeviceResult, { accept: r => r.action === "link_create" });
             const secret = Uint8Array.from(Buffer.from(link.secret, "base64"));
             const claimed = nextDeviceEvent(desktop.conn, "link_claimed");
-            const anchor = keyFingerprint(publicKeyPEM(desktop.identity.edPublic));
+            const anchor = keyDigest(publicKeyPEM(desktop.identity.edPublic));
             await page.goto(`${server.webURL}/link#id=${link.link_id}&k=${toBase64URL(secret)}&a=${encodeURIComponent(anchor)}`);
             await page.getByRole("button", { name: "Continue" }).click();
             const event = await claimed;
-            await expect(page.locator(".sas")).toHaveText(linkSAS(secret, linkClaimTranscript(event.link_id, event.ed25519_public_key, event.x25519_public_key)));
+            await expect(page.locator(".device-number")).toHaveText(await claimedNumber(event));
             expect((await approve(desktop, event, { bind: true })).state).toBe("approved");
             await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible({ timeout: 30000 });
             await expect.poll(() => secureState(page)).toEqual({ linked: true, guest: false, ready: true, error: "" });
@@ -174,11 +172,11 @@ test("microphone capture can recover on the same encrypted voice connection", as
         await desktop.conn.request(Msg.DeviceRequest,{action:"list"},Msg.DeviceResult,{accept:r=>r.action==="list"});
         const link=await desktop.conn.request(Msg.DeviceRequest,{action:"link_create"},Msg.DeviceResult,{accept:r=>r.action==="link_create"});
         const secret=Uint8Array.from(Buffer.from(link.secret,"base64")), claimed=nextDeviceEvent(desktop.conn,"link_claimed");
-        const anchor=keyFingerprint(publicKeyPEM(desktop.identity.edPublic));
+        const anchor=keyDigest(publicKeyPEM(desktop.identity.edPublic));
         await page.goto(`${server.webURL}/link#id=${link.link_id}&k=${toBase64URL(secret)}&a=${encodeURIComponent(anchor)}`);
         await page.getByRole("button", { name: "Continue" }).click();
         const event=await claimed;
-        await expect(page.locator(".sas")).toHaveText(linkSAS(secret,linkClaimTranscript(event.link_id,event.ed25519_public_key,event.x25519_public_key)));
+        await expect(page.locator(".device-number")).toHaveText(await claimedNumber(event));
         expect((await approve(desktop,event,{bind:true})).state).toBe("approved");
         await expect(page.getByRole("navigation",{name:"Main"})).toBeVisible({timeout:30000});
         for(let i=0;i<4;i++) {

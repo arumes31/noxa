@@ -48,8 +48,13 @@ export function uniqueIDFromPublicKey(raw) {
 }
 
 /** Comparison fingerprint: first 16 hex of SHA-256 over the trimmed PEM, grouped by 4. */
+/** The full digest of a PEM key; keyFingerprint shows its first 64 bits. */
+export function keyDigest(pem) {
+    return hex(sha256(encoder.encode(pem.trim())));
+}
+
 export function keyFingerprint(pem) {
-    const h = hex(sha256(encoder.encode(pem.trim()))).slice(0, 16);
+    const h = keyDigest(pem).slice(0, 16);
     return `${h.slice(0, 4)} ${h.slice(4, 8)} ${h.slice(8, 12)} ${h.slice(12, 16)}`;
 }
 
@@ -137,16 +142,6 @@ export function keyClaimRef(principal) {
 
 export function linkProof(linkKey, transcript) {
     return hmac(sha256, linkKey, transcript);
-}
-
-export function linkSAS(linkKey, transcript) {
-    const prefix = encoder.encode("noxa-device-link-sas-v1\n");
-    const input = new Uint8Array(prefix.length + transcript.length);
-    input.set(prefix);
-    input.set(transcript, prefix.length);
-    const sum = hmac(sha256, linkKey, input);
-    const n = ((sum[0] << 8) | sum[1]) % 100;
-    return String(n).padStart(2, "0");
 }
 
 /** Hidden codes are typed with or without the dash, in any case. */

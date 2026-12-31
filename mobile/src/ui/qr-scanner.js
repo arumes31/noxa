@@ -17,6 +17,7 @@ export function scanPairingQR({ signal } = {}) {
         labels: { title: t("connect.scan"), hint: t("connect.scanHint"), cancel: t("link.cancel"), unavailable: t("connect.scanUnavailable") },
         accept: value => {
             const link = pairingLinkFromQR(value);
+            if (link?.outdated) return { message: t("link.outdated") };
             return link ? { done: true, value: link } : { message: t("connect.scanInvalid") };
         },
     });

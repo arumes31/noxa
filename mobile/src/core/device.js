@@ -6,7 +6,7 @@
 import { solvePow } from "./pow.js";
 import { Connection, ProtocolError } from "./connection.js";
 import {
-    deviceKeyClaimTranscript, fromBase64URL, keyClaimRef, keyFingerprint, linkClaimTranscript, linkProof, linkSAS, normalizeLinkCode, publicKeyPEM, sign,
+    deviceKeyClaimTranscript, fromBase64URL, keyClaimRef, keyFingerprint, linkClaimTranscript, linkProof, normalizeLinkCode, publicKeyPEM, sign,
     toBase64, toBase64URL, uniqueIDFromPublicKey, utf8,
 } from "./crypto.js";
 import { Msg } from "./frame.js";
@@ -15,8 +15,10 @@ import { signInError } from "./login-errors.js";
 export const LinkState = Object.freeze({ pending: "pending", claimed: "claimed", approved: "approved", denied: "denied", expired: "expired" });
 
 /**
- * Reads #id=…&k=…[&a=…] from a link URL fragment, or null. a is the creating
- * desktop's key fingerprint, put into the QR by that desktop itself.
+ * Reads #id=…&k=…[&a=…] from a link URL fragment, or null. a is the full digest
+ * of the creating desktop's key, put into the QR by that desktop itself. The 64
+ * bits older desktops write are refused with {outdated: true}: a server could
+ * find another key for them.
  */
 export function parseLinkFragment(hash) {
     const params = new URLSearchParams(hash.replace(/^#/, ""));
@@ -33,6 +35,8 @@ export function parseLinkFragment(hash) {
     try {
         const secret = fromBase64URL(k);
         const approver = params.get("a") || "";
+        if (/^[0-9a-f]{4}( [0-9a-f]{4}){3}$/.test(approver)) return { outdated: true };
+        if (params.has("a") && !/^[0-9a-f]{64}$/.test(approver)) return null;
         return secret.length === 32 ? { linkID: id, secret, ...(approver ? { approver } : {}) } : null;
     } catch {
         return null;
@@ -52,19 +56,16 @@ export function platformName(nav = globalThis.navigator) {
 
 /**
  * Claims a link. Pass {linkID, secret} from a QR link or {code} typed by
- * hand. Resolves with {linkID, state, sas, approverFingerprint}.
+ * hand. Resolves with {linkID, state, approverFingerprint}.
  */
 export async function claimLink(conn, identity, link) {
     const { pem, x25519 } = devicePublicKeys(identity);
     const request = { action: "link_claim", ed25519_public_key: pem, x25519_public_key: x25519, platform: platformName() };
-    let linkKey;
     if (link.code) {
         request.code = normalizeLinkCode(link.code);
-        linkKey = utf8(request.code);
     } else {
         request.link_id = link.linkID;
         request.proof = toBase64(linkProof(link.secret, linkClaimTranscript(link.linkID, pem, x25519)));
-        linkKey = link.secret;
     }
     // Proves this device holds the key it asks to have linked.
     const ref = link.code ? `code:${request.code}` : `link:${link.linkID}`;
@@ -73,7 +74,7 @@ export async function claimLink(conn, identity, link) {
     if (result.state !== LinkState.claimed) return { linkID: result.link_id || "", state: result.state || LinkState.expired };
     // The scanned QR names the desktop that showed it: a claim answered for
     // any other approver is refused (the server re-routed the link).
-    if (link.approver && result.approver_fingerprint !== link.approver) {
+    if (link.approver && String(result.approver_fingerprint).replaceAll(" ", "") !== link.approver.slice(0, 16)) {
         throw Object.assign(new Error("this link was answered for a different desktop than the one that showed the QR code"), { code: "approver_mismatch" });
     }
     return {
@@ -81,7 +82,6 @@ export async function claimLink(conn, identity, link) {
         state: result.state,
         expiresAt: result.expires_at,
         approverFingerprint: result.approver_fingerprint,
-        sas: linkSAS(linkKey, linkClaimTranscript(result.link_id, pem, x25519)),
     };
 }
 
