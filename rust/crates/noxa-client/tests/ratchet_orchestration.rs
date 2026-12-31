@@ -810,7 +810,7 @@ fn open_e2e_consumer(
         )
         .expect("open store"),
     );
-    let consumer = Arc::new(
+    Arc::new(
         RatchetConsumer::new(RatchetDeps {
             store: RatchetStore::Direct(store),
             core: shared_ratchet_engine(),
@@ -827,8 +827,7 @@ fn open_e2e_consumer(
             before_commit: None,
         })
         .expect("new consumer"),
-    );
-    consumer
+    )
 }
 
 fn media_key(id: &str, to: (&str, &str), epoch: i64) -> RatchetControlIntent {
