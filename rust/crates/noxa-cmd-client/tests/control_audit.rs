@@ -423,6 +423,7 @@ controls! {
 
     // Administration
     UiAction::LoadAdminTab(_), UiAction::LoadAdminTab(AdminTab::AuditLog), none, Sends(MSG_AUDIT_LOG);
+    UiAction::Roles(_), UiAction::Roles(RolesAction::SearchMembers), none, Elsewhere("roles_admin.rs");
     UiAction::SaveRolePermissions { .. }, UiAction::SaveRolePermissions { role_id: text("2"), capabilities: vec![] }, roles, Sends(MSG_ROLE_CHANGE);
     UiAction::RevokeBan(_), UiAction::RevokeBan(text("5")), none, Sends(MSG_ROLE_BAN_REMOVE);
     UiAction::CreateWebhook { .. }, UiAction::CreateWebhook { name: text("ci") }, webhooks, Sends(MSG_WEBHOOK_REQUEST);

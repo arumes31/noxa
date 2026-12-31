@@ -284,6 +284,8 @@ pub enum UiAction {
 
     // Admin
     LoadAdminTab(AdminTab),
+    /// Something done in the Roles tab besides saving a role.
+    Roles(super::RolesAction),
     SaveRolePermissions {
         role_id: String,
         capabilities: Vec<(String, bool)>,
@@ -647,6 +649,7 @@ impl fmt::Debug for UiAction {
                 .finish(),
             Self::RevokeDevice(v) => f.debug_tuple("RevokeDevice").field(v).finish(),
             Self::LoadAdminTab(v) => f.debug_tuple("LoadAdminTab").field(v).finish(),
+            Self::Roles(v) => f.debug_tuple("Roles").field(v).finish(),
             Self::SaveRolePermissions {
                 role_id,
                 capabilities,

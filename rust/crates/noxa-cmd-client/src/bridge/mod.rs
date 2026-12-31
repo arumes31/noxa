@@ -33,6 +33,7 @@ mod presence;
 mod previews;
 mod privacy;
 mod reconnect;
+mod roles;
 mod saved_messages;
 mod settings;
 mod speech;
@@ -372,6 +373,10 @@ pub struct ClientUiBridge {
     role_policy_revision: HashMap<String, i64>,
     server_roles_by_tab: HashMap<String, HashMap<i64, Role>>,
     admin_roles_tab_id: Option<String>,
+    /// Capabilities the local user may give to a role.
+    role_grants: Vec<noxa_authorization::Capability>,
+    /// Grows with every request of the Roles tab.
+    roles_serial: u64,
     admin_panel_tab_id: Option<String>,
     webhooks_channel_id: i64,
     /// Role saves without an answer, as (tab, role).
@@ -852,6 +857,8 @@ impl ClientUiBridge {
             role_policy_revision: HashMap::new(),
             server_roles_by_tab: HashMap::new(),
             admin_roles_tab_id: None,
+            role_grants: Vec::new(),
+            roles_serial: 0,
             admin_panel_tab_id: None,
             webhooks_channel_id: 0,
             role_saves: HashSet::new(),

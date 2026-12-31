@@ -36,12 +36,25 @@ impl AdminTab {
 
 /// Editable role summary in the Admin panel.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AdminRoleEntry {
     pub id: String,
     pub name: String,
     pub color_hex: String,
     pub member_count: u32,
     pub capabilities: Vec<(String, bool)>,
+    /// Capabilities that the server would refuse to add.
+    pub locked: Vec<String>,
+    pub hoist: bool,
+    pub mentionable: bool,
+    /// Protected from deletion.
+    pub protected: bool,
+    /// The role that everybody has.
+    pub everyone: bool,
+    /// The local user may not change this role.
+    pub read_only: bool,
+    pub can_move_up: bool,
+    pub can_move_down: bool,
 }
 
 /// Active ban entry in the Moderation tab.
@@ -97,6 +110,8 @@ pub struct AdminPanelState {
     pub active_tab: AdminTab,
     pub roles: Vec<AdminRoleEntry>,
     pub selected_role_id: Option<String>,
+    #[serde(skip)]
+    pub role_tools: super::RolesPanel,
     pub bans: Vec<BanEntry>,
     pub ban_filter: String,
     pub audit_entries: Vec<AuditLogEntry>,
@@ -120,6 +135,16 @@ pub struct AdminPanelState {
 }
 
 impl AdminPanelState {
+    pub fn roles_are_edited(&self) -> bool {
+        let saved = &self.role_tools.saved;
+        !saved.is_empty() && self.roles != *saved
+    }
+
+    /// A change loads the roles again, which would drop unsaved edits.
+    pub fn can_change_roles(&self) -> bool {
+        !self.role_tools.busy && !self.roles_are_edited()
+    }
+
     /// One webhook at a time, so that no token is replaced before it was seen.
     pub const fn can_create_webhook(&self) -> bool {
         !self.creating_webhook && self.new_webhook.is_none()

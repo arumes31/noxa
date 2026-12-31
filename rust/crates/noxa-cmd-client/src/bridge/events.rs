@@ -304,6 +304,7 @@ pub enum BridgeAsyncOutcome {
         seq: u64,
         result: Result<Box<RoleChannelState>, String>,
     },
+    Roles(super::roles::RolesOutcome),
     ChannelAccess {
         serial: u64,
         outcome: ChannelAccessOutcome,

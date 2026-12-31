@@ -17,6 +17,7 @@ use serde_json::Value;
 use super::ClientUiBridge;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::{format_unix_ms_timestamp, normalize_unix_ms, parse_json_payload};
+use super::roles;
 
 impl ClientUiBridge {
     /// Applies a loaded [`RoleState`] for `tab_id`, caching its policy revision
@@ -66,8 +67,10 @@ impl ClientUiBridge {
                 )
                 .unwrap_or(u32::MAX),
                 capabilities: caps,
+                ..Default::default()
             });
         }
+        roles::finish_entries(state, &mut entries);
         self.server_roles_by_tab.insert(tab_id.to_owned(), by_id);
         if self
             .ui_state
@@ -76,6 +79,7 @@ impl ClientUiBridge {
         {
             self.admin_roles_tab_id = Some(tab_id.to_owned());
             self.ui_state.admin_panel.roles = entries;
+            self.show_roles_panel(state);
         }
     }
 
@@ -108,6 +112,7 @@ impl ClientUiBridge {
             Ok(state) => {
                 if self.ui_state.servers.iter().any(|s| s.tab_id == tab_id) {
                     self.apply_role_state(&tab_id, &state);
+                    self.search_shown_member();
                 }
             }
             Err(err) => {
@@ -129,6 +134,7 @@ impl ClientUiBridge {
         match result {
             Ok(new_revision) => {
                 if self.ui_state.servers.iter().any(|s| s.tab_id == tab_id) {
+                    self.role_was_saved(&tab_id, &updated_role);
                     self.role_policy_revision
                         .insert(tab_id.clone(), new_revision);
                     self.server_roles_by_tab
@@ -167,6 +173,9 @@ impl ClientUiBridge {
                         .find(|r| r.id == role_id)
                 {
                     role.capabilities = previous_capabilities;
+                    if let Some(confirmed) = confirmed {
+                        roles::show_details(role, confirmed);
+                    }
                 }
                 self.ui_state.admin_panel.status_message = Some(err.clone());
                 self.push_toast("Roles", &err, ToastTone::Error);
@@ -538,7 +547,9 @@ impl ClientUiBridge {
             }
             return;
         }
-        if self.role_saves.contains(&(tab_id.clone(), role_id.clone())) {
+        if self.ui_state.admin_panel.role_tools.busy
+            || self.role_saves.contains(&(tab_id.clone(), role_id.clone()))
+        {
             let msg = "This role is still being saved. Save again when that is done.";
             self.push_toast("Roles", msg, ToastTone::Warn);
             return;
@@ -593,6 +604,10 @@ impl ClientUiBridge {
             .collect();
         let mut updated_role = existing_role;
         updated_role.permissions = caps;
+        let mut shown = self.ui_state.admin_panel.roles.iter();
+        if let Some(entry) = shown.find(|r| r.id == role_id) {
+            roles::edit_details(&mut updated_role, entry);
+        }
         let change = RoleChange {
             kind: RoleChangeKind::ROLE_UPDATE,
             expected_revision,
@@ -938,6 +953,8 @@ impl ClientUiBridge {
         let ap = &mut self.ui_state.admin_panel;
         ap.roles.clear();
         ap.selected_role_id = None;
+        ap.role_tools = Default::default();
+        self.roles_serial += 1;
         ap.bans.clear();
         ap.audit_entries.clear();
         ap.webhooks.clear();

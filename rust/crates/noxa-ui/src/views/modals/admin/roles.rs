@@ -5,9 +5,10 @@ use egui::{
     WidgetInfo, accesskit::Role, pos2, vec2,
 };
 
-use crate::model::{UiAction, UiState, sanitize_display_text};
+use super::role_tools;
+use crate::model::{AdminTab, RolesAction, UiAction, UiState, sanitize_display_text};
 use crate::theme::{Theme, parse_hex_color};
-use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, toggle_switch};
+use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, button_enabled, toggle_switch};
 
 pub(super) fn render(
     ui: &mut Ui,
@@ -30,6 +31,7 @@ pub(super) fn render(
     let selected_id = state.admin_panel.selected_role_id.clone();
     let mut next_selected = selected_id.clone();
     let mut save_role = None;
+    let mut out = Vec::new();
 
     ui.horizontal_top(|ui| {
         // Left roles rail
@@ -49,7 +51,7 @@ pub(super) fn render(
                     ui.add_space(6.0);
                     ScrollArea::vertical()
                         .id_salt("admin-roles-list")
-                        .max_height((body_h - 46.0).max(80.0))
+                        .max_height((body_h - 200.0).max(80.0))
                         .show(ui, |ui| {
                             for role in &state.admin_panel.roles {
                                 let is_sel = selected_id.as_deref() == Some(role.id.as_str());
@@ -108,6 +110,8 @@ pub(super) fn render(
                                 ui.add_space(2.0);
                             }
                         });
+                    ui.add_space(6.0);
+                    role_tools::new_role(ui, theme, &mut state.admin_panel, &mut out);
                 });
             });
 
@@ -118,6 +122,8 @@ pub(super) fn render(
             .id_salt("admin-role-caps")
             .max_height(body_h)
             .show(ui, |ui| {
+                let edited = state.admin_panel.roles_are_edited();
+                let busy = state.admin_panel.role_tools.busy;
                 if let Some(role) = state
                     .admin_panel
                     .roles
@@ -125,7 +131,7 @@ pub(super) fn render(
                     .find(|r| selected_id.as_deref() == Some(r.id.as_str()))
                 {
                     let safe_role = sanitize_display_text(&role.name);
-                    ui.push_id(&role.id, |ui| {
+                    ui.push_id(role.id.clone(), |ui| {
                         egui::Frame::NONE
                             .fill(c.bg_panel)
                             .stroke(c.border_stroke())
@@ -148,11 +154,15 @@ pub(super) fn render(
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if button(
+                                                let valid = !busy
+                                                    && !role.read_only
+                                                    && role_tools::details_are_valid(role);
+                                                if button_enabled(
                                                     ui,
                                                     theme,
                                                     "Save Role",
                                                     ButtonVariant::Primary,
+                                                    valid,
                                                 )
                                                 .clicked()
                                                 {
@@ -161,31 +171,70 @@ pub(super) fn render(
                                                         role.capabilities.clone(),
                                                     ));
                                                 }
+                                                if edited
+                                                    && button(
+                                                        ui,
+                                                        theme,
+                                                        "Discard",
+                                                        ButtonVariant::Secondary,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    out.push(RolesAction::Discard);
+                                                }
+                                                if !edited
+                                                    && button_enabled(
+                                                        ui,
+                                                        theme,
+                                                        "Reload",
+                                                        ButtonVariant::Ghost,
+                                                        !busy,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::LoadAdminTab(
+                                                        AdminTab::Roles,
+                                                    ));
+                                                }
                                             },
                                         );
                                     });
                                     ui.add_space(8.0);
                                     ui.separator();
                                     ui.add_space(6.0);
+                                    role_tools::details(ui, theme, role);
+                                    ui.add_space(6.0);
                                     for (cap, granted) in &mut role.capabilities {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(sanitize_display_text(cap))
-                                                    .size(theme.typography.sm)
-                                                    .color(c.text),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    toggle_switch(ui, theme, granted, cap);
-                                                },
-                                            );
+                                        let free = !role.read_only && !role.locked.contains(cap);
+                                        ui.add_enabled_ui(free, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(sanitize_display_text(cap))
+                                                        .size(theme.typography.sm)
+                                                        .color(c.text),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        toggle_switch(ui, theme, granted, cap);
+                                                    },
+                                                );
+                                            });
                                         });
                                         ui.add_space(4.0);
                                     }
                                 });
                             });
                     });
+                    if let Some(id) = selected_id.as_deref().and_then(|id| id.parse().ok()) {
+                        let panel = &mut state.admin_panel;
+                        ui.add_space(10.0);
+                        role_tools::role_actions(ui, theme, panel, id, &mut out);
+                        ui.add_space(10.0);
+                        role_tools::members(ui, theme, panel, id, &mut out);
+                    }
                 } else {
                     ui.label(
                         egui::RichText::new("No roles configured on this server.")
@@ -196,6 +245,7 @@ pub(super) fn render(
     });
 
     state.admin_panel.selected_role_id = next_selected;
+    actions.extend(out.into_iter().map(UiAction::Roles));
     if let Some((role_id, capabilities)) = save_role {
         actions.push(UiAction::SaveRolePermissions {
             role_id,

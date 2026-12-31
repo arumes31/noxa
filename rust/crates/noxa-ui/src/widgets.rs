@@ -1478,7 +1478,8 @@ pub fn toggle_switch(ui: &mut Ui, theme: &Theme, checked: &mut bool, label: &str
         *checked = !*checked;
         resp.mark_changed();
     }
-    resp.widget_info(|| WidgetInfo::selected(Role::Switch, true, *checked, label));
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, *checked, label));
 
     if ui.is_rect_visible(rect) {
         let dur = if context_reduce_motion(ui.ctx()) {
