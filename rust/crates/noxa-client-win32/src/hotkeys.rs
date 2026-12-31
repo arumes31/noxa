@@ -57,6 +57,11 @@ impl HotkeyBackend for Win32HotkeyBackend {
     }
 
     #[cfg(target_os = "windows")]
+    fn map_scan_code(&self, scan_code: u16) -> u16 {
+        win32_impl::map_scan_code(scan_code)
+    }
+
+    #[cfg(target_os = "windows")]
     fn key_down(&self, vk: u16) -> bool {
         win32_impl::key_pressed(vk)
     }
@@ -97,7 +102,7 @@ mod win32_impl {
     }
 
     #[allow(unsafe_code)]
-    fn map_scan_code(sc: u16) -> u16 {
+    pub(super) fn map_scan_code(sc: u16) -> u16 {
         let hkl = foreground_keyboard_layout();
         // SAFETY: `MapVirtualKeyExW` is a pure Win32 mapping lookup.
         unsafe { MapVirtualKeyExW(u32::from(sc), MAPVK_VSC_TO_VK_EX, hkl) as u16 }
