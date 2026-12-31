@@ -32,6 +32,9 @@ mod speech;
 mod tabs;
 mod updater;
 mod voice;
+mod voice_call;
+mod voice_roster;
+mod voice_session;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,7 +44,7 @@ use noxa_authorization::Role;
 use noxa_client::app::{App, AppConfig};
 use noxa_client::desktop::{
     BalloonNotifier, CaptureBoost, CpuSampler, DesktopIntegrationBackend, DisplayCapturePower,
-    GamingOverlayController, HotkeyManager, NativeCaptureBackend, NativeToastManager,
+    GamingOverlayController, HotkeyEvent, HotkeyManager, NativeCaptureBackend, NativeToastManager,
     NoopDesktopIntegrationBackend, NoopTaskbarBackend, TaskbarBackend, TrayBackend, TrayController,
     UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend, UnsupportedHotkeyBackend,
     UnsupportedNativeCaptureBackend, UnsupportedToastBackend,
@@ -77,6 +80,8 @@ use helpers::{redact_deep_link_target, shorten_uid};
 pub use reconnect::UpdateSession;
 use settings::supported_hotkey_settings;
 use updater::UpdateRestart;
+pub use voice_session::AudioStarter;
+use voice_session::{Command as VoiceCommand, VoiceManager, VoiceSetup};
 
 // The names say what the user confirms; it is chance that all of them delete.
 #[allow(clippy::enum_variant_names)]
@@ -96,6 +101,14 @@ enum PendingConfirmAction {
         msg_id: u64,
     },
     OpenInvite(invite_links::Invite),
+    /// Leaves the voice channel for a private call.
+    StartCall {
+        target: String,
+        conversation: String,
+    },
+    AcceptCall {
+        call_id: String,
+    },
 }
 
 /// Optional dependency overrides for constructing a [`ClientUiBridge`].
@@ -126,6 +139,10 @@ pub struct BridgeConfig {
     pub native_capture_backend: Option<Arc<dyn NativeCaptureBackend>>,
     pub e2ee_hooks: Option<Arc<HostE2eeHooks>>,
     pub file_dialogs: Option<Arc<dyn noxa_client_win32::FileDialogs>>,
+    /// Opens the microphone and speakers; the Windows devices by default.
+    pub audio_starter: Option<AudioStarter>,
+    /// Voice only through TURN relays.
+    pub voice_relay_only: bool,
 }
 
 impl BridgeConfig {
@@ -157,6 +174,8 @@ impl BridgeConfig {
             native_capture_backend: None,
             e2ee_hooks: None,
             file_dialogs: None,
+            audio_starter: None,
+            voice_relay_only: false,
         }
     }
 
@@ -324,6 +343,21 @@ pub struct ClientUiBridge {
     clipboard_last_copied: Option<String>,
     in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
     chat_tools: chat_tools::ChatTools,
+    voice: VoiceManager,
+    /// What the running microphone test was started with.
+    tested: Option<(String, bool, bool)>,
+    /// The tab whose `active_call` shows a live private call.
+    shown_call: Option<String>,
+    /// The channel this user asked to join, in which tab and when.
+    join_intent: Option<(String, i64, std::time::Instant)>,
+    /// The safety number of the running call while a dialog shows it.
+    comparing_call: Option<String>,
+    /// The talk button on the screen is held.
+    ptt_pointer: bool,
+    /// The keyboard writes into a field of this window.
+    typing: Arc<AtomicBool>,
+    /// Global hotkeys are temporarily suspended while recording a new shortcut.
+    hotkeys_suspended: Arc<AtomicBool>,
 }
 
 impl Drop for ClientUiBridge {
@@ -421,6 +455,12 @@ impl ClientUiBridge {
         tray.set_window_ready(true);
         tray.set_connected(false);
 
+        let (voice, voice_commands) = VoiceManager::new();
+        let hk_voice = voice.clone();
+        let typing = Arc::new(AtomicBool::new(false));
+        let hk_typing = Arc::clone(&typing);
+        let hotkeys_suspended = Arc::new(AtomicBool::new(false));
+        let hk_suspended = Arc::clone(&hotkeys_suspended);
         let hk_tx = event_tx.clone();
         let hk_repaint = Arc::clone(&repaint_ctx);
         let hk_backend = cfg
@@ -430,6 +470,22 @@ impl ClientUiBridge {
         let hotkeys = HotkeyManager::new(
             hk_backend,
             Arc::new(move |ev| {
+                // Push-to-talk must not wait for the next frame.
+                if let HotkeyEvent::Triggered(action) = &ev {
+                    match action.as_str() {
+                        // Typing or recording a shortcut never opens the
+                        // microphone; letting go of the key always counts.
+                        "ptt_down"
+                            if hk_typing.load(Ordering::Relaxed)
+                                || hk_suspended.load(Ordering::Acquire) =>
+                        {
+                            return;
+                        }
+                        "ptt_down" => hk_voice.send(VoiceCommand::PushToTalk(true)),
+                        "ptt_up" => hk_voice.send(VoiceCommand::PushToTalk(false)),
+                        _ => {}
+                    }
+                }
                 let _ = hk_tx.try_send(BridgeEvent::Hotkey(ev));
                 wake_repaint(&hk_repaint);
             }),
@@ -532,6 +588,18 @@ impl ClientUiBridge {
 
         let app = App::with_config(cfg.app_config);
         event_sink.bind_app(&app);
+        event_sink.attach_voice(voice.clone());
+        voice.run(
+            voice_commands,
+            &app,
+            VoiceSetup {
+                hooks: e2ee_hooks.clone(),
+                settings: initial_settings.clone(),
+                audio: cfg.audio_starter.take(),
+                relay_only: cfg.voice_relay_only,
+                repaint: Arc::clone(&repaint_ctx),
+            },
+        );
         if let Some(ref hooks) = e2ee_hooks {
             hooks.bind_app(&app);
             hooks.attach_local_bridge_sink(local_ratchet_tx.clone(), Arc::clone(&repaint_ctx));
@@ -696,6 +764,14 @@ impl ClientUiBridge {
             clipboard_last_copied: None,
             in_flight_tasks: Vec::new(),
             chat_tools: chat_tools::ChatTools::new(cfg.file_dialogs),
+            voice,
+            tested: None,
+            shown_call: None,
+            join_intent: None,
+            comparing_call: None,
+            ptt_pointer: false,
+            typing,
+            hotkeys_suspended,
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();
@@ -720,6 +796,13 @@ impl ClientUiBridge {
     #[must_use]
     pub fn app(&self) -> &Arc<App> {
         &self.app
+    }
+
+    /// To be called, from any thread, when the computer woke up from sleep:
+    /// voice then connects anew at once instead of waiting for a timeout.
+    pub fn voice_waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let voice = self.voice.clone();
+        move || voice.send(voice_session::Command::Resumed)
     }
 
     #[must_use]
@@ -862,6 +945,7 @@ impl ClientUiBridge {
                 .updater
                 .auto_install_secs
                 .is_some_and(|s| s.is_finite() && s > 0.0);
+        self.comparing_call = self.compared_call_number();
         let mut actions = self.shell.render_ui(ui, &mut self.ui_state, dt_secs);
         if auto_install_armed
             && self.ui_state.dialog == DialogState::Updater
@@ -936,6 +1020,9 @@ impl ClientUiBridge {
         }
         self.pump_activity();
         self.pump_cues();
+        self.watch_push_to_talk();
+        self.poll_voice();
+        self.watch_mic_check();
         self.sync_admin_panel_active_tab();
         self.drain_audio_ends();
         self.forget_new_webhook();
@@ -975,6 +1062,7 @@ impl ClientUiBridge {
     /// Cleanly shuts down the underlying `App`, desktop controllers, and in-flight
     /// worker tasks.
     pub async fn shutdown(&mut self) {
+        self.voice.stop().await;
         for handle in self.in_flight_tasks.drain(..) {
             handle.abort();
         }

@@ -63,32 +63,57 @@ impl Render for RenderStream {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod fake {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use noxa_client_win32::wasapi::AudioFlow;
 
     use super::*;
-    use crate::BLOCK;
     use crate::engine::lock;
+    use crate::{BLOCK, SAMPLE_RATE};
 
     /// Pretend devices: a list of plugged-in microphones and speakers each,
     /// the first being the default. The ID doubles as the name.
     #[derive(Clone, Default)]
     pub(crate) struct FakeDevices(pub(crate) Arc<Mutex<World>>);
 
-    #[derive(Default)]
     pub(crate) struct World {
         pub(crate) microphones: Vec<&'static str>,
         pub(crate) speakers: Vec<&'static str>,
         /// Every microphone ever opened, in order.
         pub(crate) opened: Vec<String>,
+        /// How long opening a device takes.
+        pub(crate) slow: Duration,
+        /// Privacy settings block every microphone.
+        pub(crate) denied: bool,
         /// The next read or write fails although the device is still there.
         pub(crate) glitch: bool,
         /// The speaker that played last.
         pub(crate) playing: String,
+        /// Every microphone hears this tone in Hz (0 is a constant value).
+        pub(crate) tone: f32,
+        pub(crate) amplitude: f32,
+        /// The left channel of the last two seconds played.
+        pub(crate) heard: Vec<f32>,
+    }
+
+    impl Default for World {
+        fn default() -> Self {
+            Self {
+                microphones: Vec::new(),
+                speakers: Vec::new(),
+                opened: Vec::new(),
+                slow: Duration::ZERO,
+                denied: false,
+                glitch: false,
+                playing: String::new(),
+                tone: 0.0,
+                amplitude: 0.5,
+                heard: Vec::new(),
+            }
+        }
     }
 
     pub(crate) struct FakeStream {
@@ -97,6 +122,9 @@ pub(crate) mod fake {
         follows_default: bool,
         channels: usize,
         device: AudioDevice,
+        next_period: Instant,
+        /// Of the tone, 0 to 1.
+        phase: f32,
     }
 
     impl World {
@@ -110,7 +138,12 @@ pub(crate) mod fake {
 
     impl FakeDevices {
         fn open(&self, flow: AudioFlow, id: &str, channels: u16) -> Result<FakeStream, AudioError> {
+            let slow = lock(&self.0).slow;
+            std::thread::sleep(slow);
             let mut world = lock(&self.0);
+            if flow == AudioFlow::Capture && world.denied {
+                return Err(AudioError::Denied);
+            }
             let list = world.list(flow);
             let found = if id.is_empty() {
                 list.first()
@@ -131,14 +164,22 @@ pub(crate) mod fake {
                     name,
                     is_default: false,
                 },
+                next_period: Instant::now(),
+                phase: 0.0,
             })
         }
     }
 
     impl FakeStream {
         /// One 10 ms device period.
-        fn period(&self) -> Result<(), AudioError> {
-            std::thread::sleep(Duration::from_millis(10));
+        fn period(&mut self) -> Result<(), AudioError> {
+            let now = Instant::now();
+            self.next_period += Duration::from_millis(10);
+            match self.next_period.checked_duration_since(now) {
+                Some(wait) => std::thread::sleep(wait),
+                // Like a device buffer, it holds 100 ms and then loses sound.
+                None => self.next_period = self.next_period.max(now - Duration::from_millis(100)),
+            }
             let mut world = lock(&self.world.0);
             let here = world.list(self.flow).contains(&self.device.id.as_str());
             if !here || (self.flow == AudioFlow::Capture && std::mem::take(&mut world.glitch)) {
@@ -174,9 +215,21 @@ pub(crate) mod fake {
         fn replaced(&self) -> bool {
             self.is_replaced()
         }
-        fn read(&mut self, _: u32, out: &mut Vec<f32>) -> Result<bool, AudioError> {
+        fn read(&mut self, timeout_ms: u32, out: &mut Vec<f32>) -> Result<bool, AudioError> {
+            if timeout_ms == 0 {
+                return Ok(false);
+            }
             self.period()?;
-            out.resize(out.len() + BLOCK * self.channels, 0.5);
+            let (tone, amplitude) = {
+                let world = lock(&self.world.0);
+                (world.tone, world.amplitude)
+            };
+            for _ in 0..BLOCK {
+                let angle = self.phase * std::f32::consts::TAU;
+                let sample = if tone == 0.0 { 1.0 } else { angle.sin() };
+                out.extend(std::iter::repeat_n(sample * amplitude, self.channels));
+                self.phase = (self.phase + tone / SAMPLE_RATE as f32).fract();
+            }
             Ok(false)
         }
     }
@@ -190,12 +243,18 @@ pub(crate) mod fake {
         }
         fn write(&mut self, _: u32, mut fill: impl FnMut(&mut [f32])) -> Result<(), AudioError> {
             self.period()?;
-            fill(&mut [0.0; BLOCK * 2]);
-            lock(&self.world.0).playing.clone_from(&self.device.id);
+            let mut block = [0.0; BLOCK * 2];
+            fill(&mut block);
+            let mut world = lock(&self.world.0);
+            world.playing.clone_from(&self.device.id);
+            world.heard.extend(block.iter().step_by(2));
+            let old = world.heard.len().saturating_sub(SAMPLE_RATE as usize * 2);
+            world.heard.drain(..old);
             Ok(())
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn world(microphones: &[&'static str], speakers: &[&'static str]) -> World {
         World {
             microphones: microphones.to_vec(),

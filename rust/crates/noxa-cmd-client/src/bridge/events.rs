@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 
 use super::cues::NameRequest;
 use super::tabs::extract_payload_tab_id;
+use super::voice_session::VoiceManager;
 
 /// High-bit namespace base for locally decrypted Olm ratchet messages so their
 /// UI IDs never collide with positive 63-bit server channel message IDs.
@@ -350,6 +351,7 @@ pub struct BridgeEventSink {
     overflowed: Arc<AtomicBool>,
     app: Mutex<Weak<App>>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    voice: Mutex<Option<VoiceManager>>,
 }
 
 impl BridgeEventSink {
@@ -374,7 +376,14 @@ impl BridgeEventSink {
             overflowed,
             app: Mutex::new(Weak::new()),
             repaint_ctx,
+            voice: Mutex::new(None),
         }
+    }
+
+    /// Media events go to the voice session directly: the UI queue can
+    /// overflow, and it waits for the next frame.
+    pub(super) fn attach_voice(&self, voice: VoiceManager) {
+        *self.voice.lock().unwrap_or_else(|e| e.into_inner()) = Some(voice);
     }
 
     /// Binds `app` so [`EventSink::emit`] captures the active tab's identity at
@@ -412,6 +421,9 @@ impl BridgeEventSink {
 impl EventSink for BridgeEventSink {
     fn emit(&self, name: &str, payload: Value) {
         let origin_tab_id = self.resolve_origin_tab_id(&payload);
+        if let Some(voice) = &*self.voice.lock().unwrap_or_else(|e| e.into_inner()) {
+            voice.app_event(origin_tab_id.as_deref(), name, &payload);
+        }
         match self.tx.try_send(BridgeEvent::AppEvent {
             origin_tab_id,
             name: name.to_owned(),

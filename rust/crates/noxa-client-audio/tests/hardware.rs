@@ -242,3 +242,48 @@ fn switching_devices_and_settings_keeps_running() {
         println!("round {round} ok");
     }
 }
+
+/// Like in the original, a voice message can be recorded during a call: both
+/// open the microphone in shared mode and neither stops the other.
+#[test]
+#[ignore = "opens the real microphone and speakers"]
+fn a_call_and_a_voice_message_share_the_microphone() {
+    let (packet_out, packets) = mpsc::channel();
+    let engine = AudioEngine::start(
+        opus(),
+        CaptureSettings {
+            mode: ActivationMode::Continuous,
+            ..CaptureSettings::default()
+        },
+        PlaybackSettings::default(),
+        move |packet: EncodedPacket| {
+            let _ = packet_out.send(packet);
+        },
+        |event| println!("call: {event:?}"),
+    )
+    .unwrap();
+    let wait = Duration::from_secs(5);
+    packets.recv_timeout(wait).expect("the call has sound");
+    let (event_out, events) = mpsc::channel();
+    let mut notes = VoiceNotes::new();
+    notes
+        .record(CaptureSettings::default(), move |event| {
+            let _ = event_out.send(event);
+        })
+        .unwrap();
+    let recording = loop {
+        match events.recv_timeout(wait).expect("a recording event") {
+            VoiceNoteEvent::Level { elapsed_ms, .. } if elapsed_ms > 1000 => {
+                notes.finish_recording();
+            }
+            VoiceNoteEvent::Recorded(recording) => break recording,
+            VoiceNoteEvent::RecordingFailed(error) => panic!("{error}"),
+            _ => {}
+        }
+    };
+    assert!(recording.duration_ms >= 1000);
+    let during = packets.try_iter().count();
+    assert!(during > 40, "the call went on: {during} packets");
+    packets.recv_timeout(wait).expect("the call goes on after");
+    assert!(matches!(engine.mic_status().state, MicState::Ready { .. }));
+}

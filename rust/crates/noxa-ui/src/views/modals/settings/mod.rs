@@ -19,6 +19,7 @@ use egui::{
 use crate::audio_catalog::SpeechLocale;
 use crate::model::{DialogState, SettingsTab, UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
+use crate::voice_model::AudioDeviceItem;
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, modal_frame, paint_icon, search_input,
 };
@@ -47,63 +48,81 @@ pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatur
     join_leave_alerts: true,
     connection_alerts: true,
     notification_snooze: true,
-    audio_engine: false,
+    audio_engine: true,
     video_capture: false,
     overlay_safe_zones: true,
     overlay_chat_peek: false,
     download_folder: false,
 };
 
+const SYSTEM_DEFAULT: &str = "System Default";
+
+/// The name of every device; the second of two with the same name gets a number.
+fn device_labels(devices: &[AudioDeviceItem]) -> Vec<String> {
+    let label = |(i, device): (usize, &AudioDeviceItem)| {
+        let same = devices[..i].iter().filter(|d| d.name == device.name);
+        match same.count() {
+            0 => sanitize_display_text(&device.name),
+            before => format!("{} ({})", sanitize_display_text(&device.name), before + 1),
+        }
+    };
+    devices.iter().enumerate().map(label).collect()
+}
+
+/// Which entry a saved value means: an ID, or a name saved by an earlier version.
+fn saved_device(saved: &str, devices: &[AudioDeviceItem]) -> Option<usize> {
+    let by_id = devices.iter().position(|d| d.id == saved);
+    by_id.or_else(|| devices.iter().position(|d| d.name == saved))
+}
+
+fn is_default(saved: &str) -> bool {
+    ["", "default", SYSTEM_DEFAULT].contains(&saved)
+}
+
+fn saved_device_label(saved: &str, devices: &[AudioDeviceItem]) -> String {
+    if is_default(saved) {
+        return SYSTEM_DEFAULT.to_owned();
+    }
+    if saved == "communications" {
+        return "Windows communication device".to_owned();
+    }
+    match saved_device(saved, devices) {
+        Some(i) => device_labels(devices).swap_remove(i),
+        // An ID says nothing to people.
+        None if saved.starts_with('{') => "Saved device (disconnected)".to_owned(),
+        None if devices.is_empty() => sanitize_display_text(saved),
+        None => format!("{} (disconnected)", sanitize_display_text(saved)),
+    }
+}
+
+/// Stores the ID of the chosen device, or nothing for the default one.
 fn device_dropdown(
     ui: &mut Ui,
     id_salt: impl egui::AsIdSalt,
     selected: &mut String,
-    devices: &[String],
+    devices: &[AudioDeviceItem],
 ) -> bool {
-    let mut changed = false;
-    let display = if selected.is_empty() {
-        "System Default".to_owned()
-    } else {
-        sanitize_display_text(selected)
-    };
+    let mut chosen = None;
     egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(display)
+        .selected_text(saved_device_label(selected, devices))
         .width(210.0)
         .show_ui(ui, |ui| {
-            let mut choices: Vec<String> = Vec::with_capacity(devices.len() + 1);
-            choices.push("System Default".to_owned());
-            for d in devices {
-                if d != "System Default" && !choices.iter().any(|existing| existing == d) {
-                    choices.push(d.clone());
-                }
+            let default = is_default(selected);
+            if ui.selectable_label(default, SYSTEM_DEFAULT).clicked() {
+                chosen = Some(String::new());
             }
-            if !selected.is_empty()
-                && selected != "System Default"
-                && !choices.iter().any(|d| d == selected)
-            {
-                choices.push(selected.clone());
-            }
-            for dev in &choices {
-                let is_default = dev == "System Default";
-                let is_selected = if is_default {
-                    selected.is_empty() || selected == "System Default"
-                } else {
-                    selected == dev
-                };
-                if ui
-                    .selectable_label(is_selected, sanitize_display_text(dev))
-                    .clicked()
-                {
-                    *selected = if is_default {
-                        String::new()
-                    } else {
-                        dev.clone()
-                    };
-                    changed = true;
+            let current = saved_device(selected, devices);
+            for (i, label) in device_labels(devices).into_iter().enumerate() {
+                if ui.selectable_label(current == Some(i), label).clicked() {
+                    chosen = Some(devices[i].id.clone());
                 }
             }
         });
-    changed
+    let Some(id) = chosen.filter(|id| id != selected) else {
+        return false;
+    };
+    *selected = id;
+    true
 }
 
 /// Render a slider with an explicit AccessKit accessible label so screen readers
@@ -1221,7 +1240,7 @@ fn render_settings_tab_body(
     match tab {
         SettingsTab::AccountIdentity => account::render(ui, theme, state, actions),
         SettingsTab::DevicesE2eeTrust => devices::render(ui, theme, state, actions),
-        SettingsTab::AudioVoice => audio::render(ui, theme, state),
+        SettingsTab::AudioVoice => audio::render(ui, theme, state, actions),
         SettingsTab::VideoCapture => video::render(ui, theme, state),
         SettingsTab::HotkeysPtt => hotkeys::render(ui, theme, state),
         SettingsTab::AppearanceThemes => appearance::render(ui, theme, state),
@@ -1309,4 +1328,32 @@ pub(super) fn setting_row_gated(
         );
     }
     ui.separator();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_are_shown_by_name_and_found_by_id() {
+        let device = |id: &str, name: &str| AudioDeviceItem {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        let devices = [device("{a}.{1}", "Headset"), device("{a}.{2}", "Headset")];
+        for (saved, label) in [
+            ("", "System Default"),
+            ("System Default", "System Default"),
+            ("default", "System Default"),
+            ("communications", "Windows communication device"),
+            ("{a}.{1}", "Headset"),
+            ("{a}.{2}", "Headset (2)"),
+            // Saved by an earlier version.
+            ("Headset", "Headset"),
+            ("Webcam", "Webcam (disconnected)"),
+            ("{a}.{3}", "Saved device (disconnected)"),
+        ] {
+            assert_eq!(saved_device_label(saved, &devices), label, "{saved}");
+        }
+    }
 }

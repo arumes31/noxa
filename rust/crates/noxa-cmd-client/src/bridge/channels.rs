@@ -6,9 +6,9 @@ use std::sync::Arc;
 use noxa_client::settings::valid_overlay_color;
 use noxa_netproto::MemberVoiceSet;
 use noxa_ui::{
-    ActiveCallState, CallConnectionPhase, CenterViewMode, ChannelKind, ChannelTreeItem,
-    ComposerScope, ConfirmDialogState, DialogState, MemberEntry, PresenceStatus, ServerTabState,
-    ToastTone, sanitize_display_text,
+    ActiveCallState, CenterViewMode, ChannelKind, ChannelTreeItem, ComposerScope,
+    ConfirmDialogState, DialogState, MemberEntry, PresenceStatus, ServerTabState, ToastTone,
+    sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -17,6 +17,7 @@ use super::cues::{Notice, display_name};
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::parse_json_payload;
 use super::presence::{JoinEvent, PresenceClient, PresenceSnapshot};
+use super::voice_session::Command as VoiceCommand;
 use super::{ChatScope, ClientUiBridge, PendingConfirmAction};
 
 pub(super) fn presence_from_str(status: &str) -> PresenceStatus {
@@ -757,6 +758,15 @@ impl ClientUiBridge {
         srv.channels = flat_channels;
         srv.members = flat_members;
         srv.voice_channel_id = self_voice_channel;
+        // Muting is decided here. A new login starts unmuted on the server
+        // until it is told, and must not show that as our state.
+        let chosen = self.tab_muted_fallback.get(&tab_id).copied();
+        if let Some(chosen) = chosen {
+            (self_muted, self_deafened) = chosen;
+            if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
+                (me.muted, me.deafened) = chosen;
+            }
+        }
         let mut cleared_channel_call = false;
         if self_voice_channel > 0 {
             let ch_label = srv
@@ -769,7 +779,6 @@ impl ClientUiBridge {
             call.label = ch_label;
             call.mic_muted = self_muted;
             call.deafened = self_deafened;
-            call.connection_phase = CallConnectionPhase::Connected;
         } else if srv.active_call.as_ref().is_some_and(|c| !c.is_private_call) {
             srv.active_call = None;
             cleared_channel_call = true;
@@ -777,6 +786,13 @@ impl ClientUiBridge {
         let committed_call = srv.active_call.clone();
         self.tab_muted_fallback
             .insert(tab_id.clone(), (self_muted, self_deafened));
+        if chosen.is_none() && (self_muted || self_deafened) {
+            self.voice.send(VoiceCommand::Audio {
+                tab: tab_id.clone(),
+                muted: self_muted,
+                deafened: self_deafened,
+            });
+        }
         if cleared_channel_call {
             self.release_capture_lease_for_tab(&tab_id);
         }
@@ -1060,6 +1076,7 @@ impl ClientUiBridge {
             }
         };
         if let Some((tid, committed_call)) = self_moved {
+            self.settle_join(&tid, channel_id);
             if channel_id == 0 {
                 self.release_capture_lease_for_tab(&tid);
             }

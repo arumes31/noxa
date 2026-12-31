@@ -208,8 +208,6 @@ pub struct SettingsDraft {
     /// Latest connection benchmark result summary rendered inline on Network & Diagnostics.
     #[serde(skip)]
     pub benchmark_summary: Option<String>,
-    pub capture_devices: Vec<String>,
-    pub playback_devices: Vec<String>,
     pub camera_devices: Vec<String>,
     pub linked_devices: Vec<LinkedDeviceEntry>,
     pub speech_locale: SpeechLocale,
@@ -270,8 +268,6 @@ impl std::fmt::Debug for SettingsDraft {
             )
             .field("benchmark_running", &self.benchmark_running)
             .field("benchmark_summary", &self.benchmark_summary)
-            .field("capture_devices", &self.capture_devices)
-            .field("playback_devices", &self.playback_devices)
             .field("camera_devices", &self.camera_devices)
             .field("linked_devices", &self.linked_devices)
             .field("speech_locale", &self.speech_locale)
@@ -323,8 +319,6 @@ impl SettingsDraft {
             restore_passphrase: String::new(),
             benchmark_running: false,
             benchmark_summary: None,
-            capture_devices: vec!["System Default".to_owned()],
-            playback_devices: vec!["System Default".to_owned()],
             camera_devices: vec!["System Default".to_owned()],
             linked_devices: Vec::new(),
             speech_locale,

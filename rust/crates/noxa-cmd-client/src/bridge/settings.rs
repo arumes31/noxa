@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use noxa_client::app::ControlBenchmarkReport;
@@ -141,6 +142,7 @@ pub(super) fn identity_entry_to_ui(entry: IdentityEntry) -> LocalIdentityItem {
         error: entry.error,
     }
 }
+use super::voice_session::Command as VoiceCommand;
 
 /// Filters out unhandled global hotkeys (`whisper_reply_hotkey`, `hotkey_zen`,
 /// `hotkey_compact`) before registering Win32 system-wide hotkeys so noXa never
@@ -171,7 +173,7 @@ fn validate_settings_before_save(next: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-fn populate_settings_base(mut snapshot: Settings) -> Settings {
+pub(super) fn populate_settings_base(mut snapshot: Settings) -> Settings {
     snapshot.settings_base.clear();
     if let Ok(raw) = serde_json::to_string(&snapshot) {
         snapshot.settings_base = raw;
@@ -181,7 +183,7 @@ fn populate_settings_base(mut snapshot: Settings) -> Settings {
 
 /// Rebases only the fields changed between `old_base` and `draft` onto `fresh`
 /// so concurrent edits to unrelated fields are preserved after a conflict reload.
-fn rebase_changed_settings_fields(
+pub(super) fn rebase_changed_settings_fields(
     old_base: &Settings,
     draft: &Settings,
     fresh: &Settings,
@@ -291,8 +293,8 @@ impl ClientUiBridge {
                     return;
                 }
                 match action.as_str() {
-                    "ptt_down" => self.dispatch_ui_action(UiAction::SetPttActive(true)),
-                    "ptt_up" => self.dispatch_ui_action(UiAction::SetPttActive(false)),
+                    "ptt_down" => self.show_push_to_talk(true),
+                    "ptt_up" => self.show_push_to_talk(false),
                     "mute_toggle" => self.dispatch_ui_action(UiAction::ToggleMicMute),
                     "deafen_toggle" => self.dispatch_ui_action(UiAction::ToggleDeafen),
                     "compact_toggle" => self.action_toggle_compact_mode(false),
@@ -385,6 +387,7 @@ impl ClientUiBridge {
         if tab == SettingsTab::AccountIdentity {
             self.refresh_local_identities();
         }
+        self.voice.send(VoiceCommand::RefreshDevices);
         if tab == SettingsTab::DevicesE2eeTrust
             && self.app.connected()
             && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
@@ -520,15 +523,22 @@ impl ClientUiBridge {
     pub(super) fn action_set_hotkey_recording(&mut self, active: bool) {
         if active {
             if !self.ui_state.settings_draft.hotkeys_suspended {
+                // Arm the shared atomic guard BEFORE clearing registrations so
+                // an in-flight background `ptt_down` callback cannot open the
+                // microphone, and release any currently held PTT immediately.
+                self.hotkeys_suspended.store(true, Ordering::Release);
                 self.ui_state.settings_draft.hotkeys_suspended = true;
+                self.voice.send(VoiceCommand::PushToTalk(false));
+                self.show_push_to_talk(false);
                 for &action in noxa_client::desktop::HOTKEY_ACTIONS {
                     self.hotkeys.apply_hotkey(action, "");
                 }
             }
         } else if self.ui_state.settings_draft.hotkeys_suspended {
-            self.ui_state.settings_draft.hotkeys_suspended = false;
             let effective = supported_hotkey_settings(&self.app.get_settings());
             self.hotkeys.apply_settings_hotkeys(&effective);
+            self.ui_state.settings_draft.hotkeys_suspended = false;
+            self.hotkeys_suspended.store(false, Ordering::Release);
         }
     }
 
@@ -1004,9 +1014,10 @@ impl ClientUiBridge {
                     .settings_snapshot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = saved.clone();
-                self.ui_state.settings_draft.hotkeys_suspended = false;
                 self.hotkeys
                     .apply_settings_hotkeys(&supported_hotkey_settings(&saved));
+                self.ui_state.settings_draft.hotkeys_suspended = false;
+                self.hotkeys_suspended.store(false, Ordering::Release);
                 self.ui_state.compact_mode = saved.compact_mode;
                 let _ = self.host.set_opacity(saved.window_opacity);
                 self.host.set_always_on_top(saved.always_on_top);
@@ -1025,6 +1036,8 @@ impl ClientUiBridge {
                 } else {
                     self.ui_state.settings_draft.save_status = Some("Saved".to_owned());
                 }
+                self.voice
+                    .send(VoiceCommand::Settings(Box::new(saved.clone())));
                 self.sync_voice_controllers();
                 let new_protection_off = saved.identity_key_protection.eq_ignore_ascii_case("off");
                 let protection_res = if new_protection_off != prev_protection_off
@@ -2150,6 +2163,164 @@ mod tests {
             *active.lock().unwrap_or_else(|e| e.into_inner()),
             expected,
             "hiding window while recording + drain_events must restore all hotkeys"
+        );
+    }
+
+    #[test]
+    fn bridge_ptt_hotkey_while_recording_never_opens_microphone() {
+        use std::sync::Mutex;
+
+        use noxa_client::desktop::{
+            HotkeyBackend, HotkeyPressCallback, HotkeyRegistrationHandle, HotkeySpec,
+        };
+        use noxa_ui::{ActiveCallState, ServerTabState};
+
+        use crate::bridge::{BridgeConfig, ClientUiBridge};
+        use crate::host::HeadlessWindowHost;
+
+        struct NoopHandle;
+        impl HotkeyRegistrationHandle for NoopHandle {
+            fn stop(&self) {}
+        }
+
+        struct CapturingHotkeyBackend {
+            ptt_cb: Arc<Mutex<Option<HotkeyPressCallback>>>,
+        }
+        impl HotkeyBackend for CapturingHotkeyBackend {
+            fn passive_available(&self) -> bool {
+                false
+            }
+            fn register(
+                &self,
+                action: &str,
+                _spec: &HotkeySpec,
+                on_press: HotkeyPressCallback,
+            ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String> {
+                if action == "ptt" {
+                    *self.ptt_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_press);
+                }
+                Ok(Arc::new(NoopHandle))
+            }
+        }
+
+        let ptt_cb = Arc::new(Mutex::new(None::<HotkeyPressCallback>));
+        let mut cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        cfg.hotkeys_backend = Some(Arc::new(CapturingHotkeyBackend {
+            ptt_cb: Arc::clone(&ptt_cb),
+        }));
+        let mut bridge = ClientUiBridge::new(cfg);
+        bridge.ui_state_mut().servers = vec![ServerTabState {
+            tab_id: "tab-1".to_owned(),
+            connected: true,
+            voice_channel_id: 1,
+            active_call: Some(ActiveCallState::default()),
+            ..Default::default()
+        }];
+        bridge.ui_state_mut().active_server_idx = 0;
+
+        let mut saved = bridge.app().get_settings();
+        saved.activation_mode = "ptt".to_owned();
+        saved.hotkey_ptt = "Space".to_owned();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(saved)));
+        bridge.drain_events();
+
+        let fire_ptt = |pressed: bool| {
+            let cb = ptt_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("ptt callback must be registered");
+            cb(pressed);
+        };
+
+        // 1. Before recording, pressing the bound PTT hotkey opens PTT normally.
+        fire_ptt(true);
+        assert!(bridge.drain_events() > 0);
+        assert!(
+            bridge.ui_state().servers[0]
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.ptt_active),
+            "bound PTT key must activate PTT before recording starts"
+        );
+        fire_ptt(false);
+        bridge.drain_events();
+        assert!(
+            !bridge.ui_state().servers[0]
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.ptt_active)
+        );
+
+        // 2. Race window: once `hotkeys_suspended` is set BEFORE clearing registrations,
+        //    the direct HotkeyManager callback in `bridge/mod.rs` must drop `ptt_down`
+        //    before sending to VoiceManager or the bridge event channel.
+        bridge.hotkeys_suspended.store(true, Ordering::Release);
+        fire_ptt(true);
+        assert_eq!(
+            bridge.drain_events(),
+            0,
+            "direct PTT callback must short-circuit ptt_down while hotkeys_suspended is true"
+        );
+        assert!(
+            !bridge.ui_state().servers[0]
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.ptt_active),
+            "PTT must not activate when hotkeys_suspended is set"
+        );
+        bridge.hotkeys_suspended.store(false, Ordering::Release);
+        fire_ptt(false);
+        bridge.drain_events();
+
+        // 3. Full recording lifecycle: hold PTT, arm recording -> releases PTT immediately,
+        //    pressing the bound PTT key during recording never opens it, and ending recording
+        //    restores normal PTT operation.
+        fire_ptt(true);
+        bridge.drain_events();
+        assert!(
+            bridge.ui_state().servers[0]
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.ptt_active)
+        );
+
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::HotkeysPtt));
+        bridge.ui_state_mut().settings_draft.recording_hotkey_id = Some("hk-ptt".to_owned());
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(true));
+        bridge.drain_events();
+        assert!(bridge.hotkeys_suspended.load(Ordering::Acquire));
+        assert!(
+            !bridge.ui_state().servers[0]
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.ptt_active),
+            "arming hotkey recording must release any held PTT immediately"
+        );
+
+        fire_ptt(true);
+        bridge.drain_events();
+        assert!(
+            !bridge.ui_state().servers[0]
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.ptt_active),
+            "pressing bound PTT key while recording must never open the microphone"
+        );
+
+        bridge.ui_state_mut().settings_draft.recording_hotkey_id = None;
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
+        bridge.drain_events();
+        assert!(!bridge.hotkeys_suspended.load(Ordering::Acquire));
+
+        fire_ptt(true);
+        bridge.drain_events();
+        assert!(
+            bridge.ui_state().servers[0]
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.ptt_active),
+            "ending hotkey recording must restore the bound PTT hotkey"
         );
     }
 }
