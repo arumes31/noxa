@@ -1016,7 +1016,17 @@ fn dm_send_requires_selected_conversation_and_forces_direct_scope() {
     );
 
     // Select a valid DM conversation while composer_scope is still Server -> MUST send as Direct.
+    // Text from before the selection had no recipient and must not go to this one.
     state.active_server_mut().unwrap().active_dm_id = Some("dm-bob".to_owned());
+    run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    assert_eq!(state.active_server().unwrap().composer_text, "");
+    state.active_server_mut().unwrap().composer_text = "secret dm".to_owned();
     let (out, _) = run_shell_frame(
         &ctx,
         &mut shell,

@@ -136,10 +136,18 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::SendMessageFailed {
                 tab_id,
                 send_seq,
+                conversation,
                 text,
                 reply_to,
                 error,
-            } => self.outcome_send_message_failed(tab_id, send_seq, text, reply_to, error),
+            } => self.outcome_send_message_failed(
+                tab_id,
+                send_seq,
+                conversation,
+                text,
+                reply_to,
+                error,
+            ),
             BridgeAsyncOutcome::SendMessageSucceeded { tab_id, send_seq } => {
                 self.outcome_send_message_succeeded(tab_id, send_seq)
             }

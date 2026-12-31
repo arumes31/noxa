@@ -6,10 +6,40 @@ use egui::{
 };
 
 use crate::model::{
-    CenterViewMode, ComposerScope, ServerTabState, UiAction, sanitize_display_text,
+    CenterViewMode, ComposerScope, ConversationKey, ReplyPreview, ServerTabState, UiAction,
+    sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{Icon, icon_button_sized, paint_icon};
+
+/// Emits the send action for `text`, addressed to the visible conversation.
+pub(super) fn submit_message(
+    srv: &mut ServerTabState,
+    actions: &mut Vec<UiAction>,
+    text: String,
+    reply_to: Option<ReplyPreview>,
+) {
+    let (channel_id, dm_id, scope) = match srv.visible_conversation() {
+        ConversationKey::Channel(id) => (id, None, ComposerScope::Channel),
+        ConversationKey::Server => (0, None, ComposerScope::Server),
+        ConversationKey::Direct(id) => (0, Some(id), ComposerScope::Direct),
+        ConversationKey::Nowhere => {
+            srv.composer_text = text;
+            srv.reply_to = reply_to;
+            return;
+        }
+    };
+    let reply_to_id = reply_to.as_ref().map(|r| r.message_id);
+    srv.send_error = None;
+    srv.last_submitted_draft = Some((text.clone(), reply_to));
+    actions.push(UiAction::SendMessage {
+        channel_id,
+        dm_id,
+        scope,
+        text,
+        reply_to_id,
+    });
+}
 
 /// Multi-line Shift+Enter composer matching Go `workspace.css:171-202` (`go-workspace.png`):
 /// Separate reply bar above; `[Scope ▾] [Message <name>…] [Attach] [Mic] [Poll] [Emoji] [Send icon]`.
@@ -21,6 +51,7 @@ pub(super) fn render_composer(
     embedded: bool,
 ) {
     let c = &theme.colors;
+    srv.sync_composer();
     let in_dm_mode = !embedded && srv.center_mode == CenterViewMode::DirectMessages;
     let direct_in_channel = !in_dm_mode && !embedded && srv.composer_scope == ComposerScope::Direct;
     let explicit_dm = if in_dm_mode || direct_in_channel {
@@ -113,6 +144,7 @@ pub(super) fn render_composer(
                         });
                     if srv.composer_scope != prev_scope {
                         actions.push(UiAction::SetComposerScope(srv.composer_scope));
+                        srv.sync_composer();
                     }
                     // If `ComposerScope::Direct` was set externally while in channel view,
                     // show an explicit visible recipient indicator so no DM can be sent blindly.
@@ -155,11 +187,16 @@ pub(super) fn render_composer(
                     }
                 };
 
-                let composer_id = ui.make_persistent_id(if embedded {
-                    "stage-chat-composer-input"
-                } else {
-                    "chat-composer-input"
-                });
+                // Per conversation: the undo history must not bring back text of another one.
+                let composer_id = ui.make_persistent_id((
+                    if embedded {
+                        "stage-chat-composer-input"
+                    } else {
+                        "chat-composer-input"
+                    },
+                    srv.tab_id.as_str(),
+                    &srv.composer_key,
+                ));
                 let is_focused = ui.memory(|m| m.has_focus(composer_id));
                 // Consume plain Enter (never Shift+Enter!) using the modifiers
                 // recorded on the Enter key event itself so a Shift change before
@@ -346,33 +383,7 @@ pub(super) fn render_composer(
                 if enter_submit || send_clicked {
                     let text = std::mem::take(&mut srv.composer_text);
                     let reply_preview = srv.reply_to.take();
-                    let reply_to_id = reply_preview.as_ref().map(|r| r.message_id);
-                    srv.last_submitted_draft = Some((text.clone(), reply_preview));
-
-                    if in_dm_mode || direct_in_channel {
-                        if let Some(dm_id) = active_dm_id {
-                            actions.push(UiAction::SendMessage {
-                                channel_id: 0,
-                                dm_id: Some(dm_id),
-                                scope: ComposerScope::Direct,
-                                text,
-                                reply_to_id,
-                            });
-                        }
-                    } else {
-                        let scope = if embedded {
-                            ComposerScope::Channel
-                        } else {
-                            srv.composer_scope
-                        };
-                        actions.push(UiAction::SendMessage {
-                            channel_id: srv.active_channel_id,
-                            dm_id: None,
-                            scope,
-                            text,
-                            reply_to_id,
-                        });
-                    }
+                    submit_message(srv, actions, text, reply_preview);
                     if enter_submit {
                         resp.request_focus();
                     }

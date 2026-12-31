@@ -11,9 +11,9 @@ use noxa_netproto::{
     ChannelKey, ChatBroadcast, ChatHistoryEntry, ChatHistoryResponse, ChatKeyBundle,
 };
 use noxa_ui::{
-    CenterViewMode, ChatMessageItem, ComposerScope, ConfirmDialogState, DialogState,
-    DmConversationItem, E2eeBadgeState, ReactionChip, ReplyPreview, ServerTabState, ToastTone,
-    sanitize_display_text,
+    CenterViewMode, ChatMessageItem, ComposerScope, ConfirmDialogState, ConversationKey,
+    DialogState, DmConversationItem, E2eeBadgeState, ReactionChip, ReplyPreview, ServerTabState,
+    ToastTone, sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -711,6 +711,7 @@ impl ClientUiBridge {
         &mut self,
         tab_id: String,
         send_seq: u64,
+        conversation: ConversationKey,
         text: String,
         reply_to: Option<ReplyPreview>,
         error: String,
@@ -723,11 +724,10 @@ impl ClientUiBridge {
         else {
             return;
         };
-        srv.send_error = Some(error.clone());
         if self.latest_send_seq_by_tab.get(&tab_id) == Some(&send_seq) {
             srv.last_submitted_draft = None;
         }
-        srv.restore_failed_send(text, reply_to);
+        srv.restore_failed_send(&conversation, text, reply_to, error.clone());
         self.push_toast("Message not sent", &error, ToastTone::Error);
         self.play_sound_cue("server_error");
     }
@@ -836,6 +836,7 @@ impl ClientUiBridge {
         if let Some(srv) = self.ui_state.active_server_mut()
             && let Some(msg) = srv.messages.iter().find(|m| m.id == msg_id).cloned()
         {
+            srv.sync_composer();
             srv.reply_to = Some(ReplyPreview {
                 message_id: msg.id,
                 author_name: msg.author_name,
@@ -1110,9 +1111,24 @@ impl ClientUiBridge {
             );
             return;
         };
+        let conversation = {
+            let known_id = dm_id.as_deref().and_then(|id| {
+                self.ui_state.servers[target_idx]
+                    .dm_conversations
+                    .iter()
+                    .find(|d| d.id == id || (!d.peer_uid.is_empty() && d.peer_uid == id))
+                    .map(|d| d.id.clone())
+            });
+            ConversationKey::for_send(channel_id, known_id.as_deref().or(dm_id.as_deref()), scope)
+        };
         if scope == ComposerScope::Direct && !self.dm_e2ee_supported {
             let err = "E2EE direct-message encryption hooks are not configured in this headless host build.";
-            self.ui_state.servers[target_idx].send_error = Some(err.to_owned());
+            self.ui_state.servers[target_idx].restore_failed_send(
+                &conversation,
+                text,
+                None,
+                err.to_owned(),
+            );
             self.push_toast("Direct messages unavailable", err, ToastTone::Error);
             return;
         }
@@ -1121,9 +1137,8 @@ impl ClientUiBridge {
                 Ok(resolved) => resolved,
                 Err((title, err)) => {
                     let srv = &mut self.ui_state.servers[target_idx];
-                    srv.send_error = Some(err.to_owned());
                     let reply = srv.last_submitted_draft.take().and_then(|(_, r)| r);
-                    srv.restore_failed_send(text, reply);
+                    srv.restore_failed_send(&conversation, text, reply, err.to_owned());
                     self.push_toast(title, err, ToastTone::Warn);
                     return;
                 }
@@ -1173,6 +1188,7 @@ impl ClientUiBridge {
         let draft = text.clone();
         let tab_for_task = tab_id.clone();
         let reply_for_task = reply_preview.clone();
+        let conversation_for_task = conversation.clone();
         if !self.spawn_task(async move {
             let res = if is_group_conversation {
                 let reference = new_client_msg_id();
@@ -1200,6 +1216,7 @@ impl ClientUiBridge {
                             BridgeAsyncOutcome::SendMessageFailed {
                                 tab_id: tab_for_task,
                                 send_seq,
+                                conversation: conversation_for_task,
                                 text: draft,
                                 reply_to: reply_for_task,
                                 error,
@@ -1216,8 +1233,7 @@ impl ClientUiBridge {
                 .iter_mut()
                 .find(|s| s.tab_id == tab_id)
             {
-                srv.send_error = Some(err.clone());
-                srv.restore_failed_send(text, reply_preview);
+                srv.restore_failed_send(&conversation, text, reply_preview, err.clone());
             }
             self.push_toast("Message not sent", &err, ToastTone::Error);
         }

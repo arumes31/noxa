@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use egui::{Id, ScrollArea, Ui, accesskit::Role};
 
-use super::composer::render_composer;
+use super::composer::{render_composer, submit_message};
 use super::dm::render_arctic_typing_bubble;
 use super::message_row::{render_channel_message_row, render_dm_bubble_row};
 use crate::animations::AnimationClock;
@@ -99,6 +99,64 @@ fn estimate_message_height(
     h + gap
 }
 
+/// Why the current draft was not sent, and older failed messages with their own Retry.
+fn render_send_errors(
+    ui: &mut Ui,
+    theme: &Theme,
+    srv: &mut ServerTabState,
+    actions: &mut Vec<UiAction>,
+) {
+    let error_label = |ui: &mut Ui, text: String| {
+        ui.label(
+            egui::RichText::new(text)
+                .size(theme.typography.sm)
+                .color(theme.colors.danger),
+        );
+    };
+    let row = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 4));
+    let mut resend = None;
+    let mut remove = None;
+    for (i, failed) in srv.failed_sends.iter().enumerate() {
+        ui.push_id(("failed-send", i), |ui| {
+            row.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if button(ui, theme, "Retry", ButtonVariant::Secondary).clicked() {
+                        resend = Some(i);
+                    }
+                    if button(ui, theme, "Discard", ButtonVariant::Ghost).clicked() {
+                        remove = Some(i);
+                    }
+                    let excerpt: String = failed.text.chars().take(60).collect();
+                    error_label(
+                        ui,
+                        sanitize_display_text(&format!("Not sent: “{excerpt}” ({})", failed.error)),
+                    );
+                });
+            });
+        });
+    }
+    if let Some(i) = resend {
+        let failed = srv.failed_sends.remove(i);
+        submit_message(srv, actions, failed.text, failed.reply_to);
+    } else if let Some(i) = remove {
+        srv.failed_sends.remove(i);
+    }
+    if let Some(err) = srv.send_error.clone() {
+        row.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let has_draft =
+                    !srv.composer_text.trim().is_empty() || !srv.pending_attachments.is_empty();
+                if has_draft && button(ui, theme, "Retry", ButtonVariant::Secondary).clicked() {
+                    let text = std::mem::take(&mut srv.composer_text);
+                    let reply = srv.reply_to.take();
+                    submit_message(srv, actions, text, reply);
+                }
+                error_label(ui, sanitize_display_text(&err));
+            });
+        });
+    }
+}
+
 /// Shared virtualized message list + typing indicator + send-error banner + composer.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_chat_body_and_composer(
@@ -112,6 +170,7 @@ pub(super) fn render_chat_body_and_composer(
     allow_thread_drawer: bool,
 ) {
     let c = &theme.colors;
+    srv.sync_composer();
 
     // Reserve composer at the bottom via stable Panel::bottom ID so toggling Reply
     // or send errors never drops TextEdit focus, cursor, or undo state.
@@ -121,7 +180,7 @@ pub(super) fn render_chat_body_and_composer(
             .is_some_and(|dm| !dm.typing_peers.is_empty());
     let composer_default_h = 76.0
         + if srv.reply_to.is_some() { 34.0 } else { 0.0 }
-        + if srv.send_error.is_some() { 32.0 } else { 0.0 }
+        + 32.0 * (usize::from(srv.send_error.is_some()) + srv.failed_sends.len()) as f32
         + if typing_active { 30.0 } else { 0.0 };
     let composer_panel_id = Id::unique(("noxa-chat-composer-panel", embedded));
     egui::Panel::bottom(composer_panel_id)
@@ -136,31 +195,7 @@ pub(super) fn render_chat_body_and_composer(
                 render_arctic_typing_bubble(ui, theme, &dm.typing_peers);
             }
 
-            // Send-error banner with non-destructive Restore Draft
-            if let Some(err) = srv.send_error.clone() {
-                let safe_err = sanitize_display_text(&err);
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(16, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&safe_err)
-                                    .size(theme.typography.sm)
-                                    .color(c.danger),
-                            );
-                            if srv.last_submitted_draft.is_some()
-                                && button(ui, theme, "Restore Draft", ButtonVariant::Secondary)
-                                    .clicked()
-                                && let Some((draft_text, draft_reply)) =
-                                    srv.last_submitted_draft.take()
-                            {
-                                srv.restore_failed_send(draft_text, draft_reply);
-                                srv.send_error = None;
-                            }
-                        });
-                    });
-            }
-
+            render_send_errors(ui, theme, srv, actions);
             render_composer(ui, theme, srv, actions, embedded);
         });
 
