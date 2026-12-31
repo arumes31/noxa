@@ -21,9 +21,8 @@ pub trait UpdateSession: Send + Sync {
     fn protector(&self) -> &dyn SecretProtector;
     /// Receives the outcome of the restoration after an update start.
     fn restored(&self, result: RestoreConnectionResult);
-    /// Takes the mute of all tabs, right before the capture, and returns that of
-    /// the tab which signs in first.
-    fn capture_audio(&self, tabs: HashMap<String, AudioPrivacyState>) -> AudioPrivacyState;
+    /// Takes the mute of all tabs, right before the backend captures them.
+    fn capture_audio(&self, tabs: HashMap<String, AudioPrivacyState>);
 }
 
 impl ClientUiBridge {
@@ -74,13 +73,13 @@ impl ClientUiBridge {
             return Ok(());
         };
         self.save_update_views()?;
-        let audio = session.capture_audio(self.audio_by_tab());
+        session.capture_audio(self.audio_by_tab());
         updater
             .prepare_update_reconnect(
                 &self.reconnect_coordinator,
-                audio.muted,
-                audio.deafened,
-                audio.muted_before_deafen,
+                false,
+                false,
+                false,
                 session.backend(),
                 session.protector(),
             )

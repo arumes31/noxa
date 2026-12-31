@@ -6,6 +6,7 @@ mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +37,8 @@ const TEXT_B: &str = "half written for the server";
 struct VoiceChannels {
     script: Arc<dyn ExtensionDispatcher>,
     content: ChatContentExtension,
+    /// Ends the connection of whoever joins.
+    hang_up: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -48,6 +51,10 @@ impl ExtensionDispatcher for VoiceChannels {
         frame: &Frame,
     ) -> Result<bool, DispatchError> {
         match msg_type {
+            MSG_JOIN_CHANNEL if self.hang_up.load(Ordering::SeqCst) => {
+                client.close_connection();
+                Ok(true)
+            }
             MSG_JOIN_CHANNEL => self.content.dispatch(server, client, msg_type, frame).await,
             MSG_AUDIO_STATE_SET => {
                 handle_audio_state_set(server, client, msg_type, frame).await?;
@@ -63,11 +70,19 @@ impl ExtensionDispatcher for VoiceChannels {
 }
 
 fn with_voice_channels(deps: &mut Deps) {
-    let script = deps.extension_dispatcher.take().unwrap();
-    deps.extension_dispatcher = Some(Arc::new(VoiceChannels {
-        script,
-        content: ChatContentExtension::new(),
-    }));
+    voice_channels(&Arc::default())(deps);
+}
+
+fn voice_channels(hang_up: &Arc<AtomicBool>) -> impl FnOnce(&mut Deps) {
+    let hang_up = Arc::clone(hang_up);
+    move |deps| {
+        let script = deps.extension_dispatcher.take().unwrap();
+        deps.extension_dispatcher = Some(Arc::new(VoiceChannels {
+            script,
+            content: ChatContentExtension::new(),
+            hang_up,
+        }));
+    }
 }
 
 /// What the old process hands to the new one.
@@ -152,6 +167,8 @@ struct Before {
     a: (TestServer, String),
     /// The visible tab, with a draft and a pasted picture for the whole server.
     b: (TestServer, String),
+    /// Makes the first server end the connection when somebody joins.
+    a_hangs_up: Arc<AtomicBool>,
 }
 
 /// A client that is signed in to two servers restarts into an update.
@@ -159,7 +176,10 @@ async fn signed_in_twice(name: &str) -> Before {
     let dir = temp_dir(name);
     let handed = Arc::default();
     let mut client = start(&dir, &handed, None);
-    let (server_a, tab_a) = client.connect(with_voice_channels).await;
+    // The account is still called "Owner"; only that name signs in.
+    client.display_name = "Olivia".to_owned();
+    let a_hangs_up = Arc::default();
+    let (server_a, tab_a) = client.connect(voice_channels(&a_hangs_up)).await;
     client
         .bridge
         .dispatch_ui_action(UiAction::JoinVoiceChannel(CHANNEL));
@@ -212,6 +232,7 @@ async fn signed_in_twice(name: &str) -> Before {
         handed,
         a: (server_a, addr_a),
         b: (server_b, addr_b),
+        a_hangs_up,
     }
 }
 
@@ -330,6 +351,22 @@ async fn an_unusable_handover_shows_the_normal_sign_in_and_keeps_the_drafts() {
 }
 
 #[tokio::test]
+async fn a_background_tab_that_is_lost_while_joining_is_not_shown_as_connected() {
+    let before = signed_in_twice("session-lost").await;
+    before.a_hangs_up.store(true, Ordering::SeqCst);
+    let mut client = start(&before.dir, &Arc::default(), before.handed.envelope.clone());
+    let addr_a = before.a.1.clone();
+    client
+        .until("the lost tab", 30, |b| {
+            let tabs = &b.ui_state().servers;
+            tabs.iter().any(|s| s.addr == addr_a && s.reconnecting)
+        })
+        .await;
+    client.bridge.shutdown().await;
+    before.stop().await;
+}
+
+#[tokio::test]
 async fn an_unreachable_server_leaves_the_filled_sign_in() {
     let before = signed_in_twice("session-down").await;
     before.b.0.stop().await;
@@ -346,6 +383,61 @@ async fn an_unreachable_server_leaves_the_filled_sign_in() {
     assert!(ui.toasts.iter().any(|t| t.title == "Connection failed"));
     client.bridge.shutdown().await;
     before.stop().await;
+}
+
+#[tokio::test]
+async fn the_next_bookmark_waits_for_the_question_about_a_certificate() {
+    let dir = temp_dir("session-certificate");
+    let mut client = start(&dir, &Arc::default(), None);
+    let (unknown, _) = client.connect(with_voice_channels).await;
+    let addr_unknown = tab_addr(&client);
+    let (known, _) = client.connect(with_voice_channels).await;
+    let addr_known = tab_addr(&client);
+    let changed = ["00"; 32].join(":");
+    let app = client.bridge.app();
+    app.trust_server_fingerprint(&addr_unknown, &changed)
+        .unwrap();
+    app.update_settings(|s| {
+        let bookmark = |addr: &String| Bookmark {
+            name: addr.clone(),
+            addr: addr.clone(),
+            nickname: "Owner".to_owned(),
+            auto_connect: true,
+            ..Default::default()
+        };
+        s.bookmarks = vec![bookmark(&addr_unknown), bookmark(&addr_known)];
+    })
+    .unwrap();
+    client.bridge.shutdown().await;
+
+    let mut client = start(&dir, &Arc::default(), None);
+    client
+        .until("the question", 20, |b| {
+            b.ui_state().login.tofu_prompt.is_some()
+        })
+        .await;
+    for _ in 0..50 {
+        client.bridge.drain_events();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ui = client.bridge.ui_state();
+    let question = ui.login.tofu_prompt.as_ref().expect("still asked");
+    assert_eq!(question.server_addr, addr_unknown);
+    assert!(ui.servers.is_empty(), "the other server waits");
+
+    client.bridge.dispatch_ui_action(UiAction::TofuReject {
+        server_addr: addr_unknown,
+    });
+    client
+        .until("the other server", 20, |b| {
+            let tabs = &b.ui_state().servers;
+            tabs.iter().any(|s| s.addr == addr_known && s.connected)
+        })
+        .await;
+    client.bridge.shutdown().await;
+    unknown.stop().await;
+    known.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

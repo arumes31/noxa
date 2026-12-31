@@ -32,7 +32,7 @@ use noxa_ui::{
     CenterViewMode, ComposerScope, ConnectSplashState, ReplyPreview, ServerTabState, ToastTone,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use super::events::{BridgeAsyncOutcome, BridgeEvent};
@@ -41,9 +41,10 @@ use super::reconnect::UpdateSession;
 use super::voice_session::{Command, VoiceManager, lock};
 use super::{ClientUiBridge, PendingConnectContext};
 
-/// Belongs to the tab restored first, never to a sign-in from the form.
+/// Belongs to the tab restored first, never to a sign-in from the form. Flagged
+/// bookmarks count down from it.
 const RESTORE_ATTEMPT: u64 = u64::MAX;
-const OTHER_ATTEMPT: u64 = u64::MAX - 1;
+const OTHER_ATTEMPT: u64 = 0;
 const VIEWS_FILE: &str = "update-drafts.bin";
 /// Drafts are otherwise kept in memory only, so they do not wait for ever.
 const VIEWS_TTL_MS: i64 = Duration::from_secs(24 * 3600).as_millis() as i64;
@@ -53,6 +54,7 @@ const VIEWS_TTL_MS: i64 = Duration::from_secs(24 * 3600).as_millis() as i64;
 pub enum SessionOutcome {
     /// Shows whose sign-in is running, and fills the form in case it fails.
     SigningIn {
+        attempt_id: u64,
         addr: String,
         nickname: String,
         display_name: String,
@@ -66,6 +68,8 @@ pub enum SessionOutcome {
         title: String,
         text: String,
     },
+    /// Answered once no question about another sign-in is open.
+    NextTurn(oneshot::Sender<()>),
 }
 
 /// Captures and restores the sign-ins of all tabs.
@@ -159,8 +163,9 @@ impl ClientUpdateSession {
         .await;
     }
 
-    async fn signing_in(&self, addr: &str, nickname: &str, display_name: &str) {
+    async fn signing_in(&self, attempt_id: u64, addr: &str, nickname: &str, display_name: &str) {
         self.send(BridgeAsyncOutcome::Session(SessionOutcome::SigningIn {
+            attempt_id,
             addr: addr.to_owned(),
             nickname: nickname.to_owned(),
             display_name: display_name.to_owned(),
@@ -293,8 +298,14 @@ impl ClientUpdateSession {
                         tab_id,
                         ..Default::default()
                     };
+                    let lost = (!self.is_connected(&done.tab_id)).then(|| done.tab_id.clone());
                     self.completed(OTHER_ATTEMPT, &saved.addr, &saved.nickname, done)
                         .await;
+                    if let Some(tab_id) = lost {
+                        // The window knows the tab only now; it connects it again.
+                        self.emit_disconnected(&tab_id);
+                        continue;
+                    }
                     if let Some(warning) = warning {
                         self.notice(&saved.addr, warning).await;
                     }
@@ -311,9 +322,17 @@ impl ClientUpdateSession {
     /// client. A server that wants a password leaves the filled form.
     async fn connect_flagged_bookmarks(&self) {
         let bookmarks = self.app.get_settings().bookmarks;
-        for bookmark in bookmarks.iter().filter(|b| b.auto_connect) {
+        let flagged = bookmarks.iter().filter(|b| b.auto_connect);
+        for (n, bookmark) in flagged.enumerate() {
+            let (turn, my_turn) = oneshot::channel();
+            self.send(BridgeAsyncOutcome::Session(SessionOutcome::NextTurn(turn)))
+                .await;
+            if my_turn.await.is_err() {
+                return; // the client closes
+            }
+            let attempt_id = RESTORE_ATTEMPT - n as u64;
             let (addr, nickname) = (&bookmark.addr, &bookmark.nickname);
-            self.signing_in(addr, nickname, &bookmark.nickname_override)
+            self.signing_in(attempt_id, addr, nickname, &bookmark.nickname_override)
                 .await;
             let result = self
                 .app
@@ -326,8 +345,7 @@ impl ClientUpdateSession {
                     "",
                 )
                 .await;
-            self.completed(RESTORE_ATTEMPT, addr, nickname, result)
-                .await;
+            self.completed(attempt_id, addr, nickname, result).await;
         }
     }
 }
@@ -367,11 +385,8 @@ impl UpdateSession for ClientUpdateSession {
         tokio::spawn(self.clone().finish(result));
     }
 
-    fn capture_audio(&self, tabs: HashMap<String, AudioPrivacyState>) -> AudioPrivacyState {
-        let first = self.captured_tabs().map(|(first, _)| first.tab_id);
-        let audio = first.and_then(|id| tabs.get(&id).copied());
+    fn capture_audio(&self, tabs: HashMap<String, AudioPrivacyState>) {
         *lock(&self.audio) = tabs;
-        audio.unwrap_or(SILENT_UNKNOWN)
     }
 }
 
@@ -399,7 +414,8 @@ impl ReconnectBackend for ClientUpdateSession {
     ) -> Pin<Box<dyn Future<Output = ConnectOutcome> + Send + 'a>> {
         Box::pin(async move {
             lock(&self.others).clone_from(&saved.others);
-            self.signing_in(&saved.addr, &saved.nickname, &saved.display_name)
+            let name = &saved.display_name;
+            self.signing_in(RESTORE_ATTEMPT, &saved.addr, &saved.nickname, name)
                 .await;
             let (tab_id, failure) = match self.sign_in(saved).await {
                 Ok(tab_id) => (tab_id, None),
@@ -450,9 +466,20 @@ impl ReconnectBackend for ClientUpdateSession {
         tokio::spawn(async move { app.disconnect_tab(&tab_id).await });
     }
 
-    // The bridge already sees both in the server's own events.
+    // The bridge already sees it in the server's own events.
     fn emit_voice_restored(&self, _tab_id: &str, _client_id: &str, _channel_id: i64) {}
-    fn emit_disconnected(&self, _tab_id: &str) {}
+
+    fn emit_disconnected(&self, tab_id: &str) {
+        let (tx, tab_id) = (self.tx.clone(), tab_id.to_owned());
+        tokio::spawn(async move {
+            let event = BridgeEvent::AppEvent {
+                origin_tab_id: Some(tab_id.clone()),
+                name: "tab_disconnected".to_owned(),
+                payload: tab_id.into(),
+            };
+            let _ = tx.send(event).await;
+        });
+    }
 }
 
 /// What a tab showed and what was typed in it.
@@ -762,9 +789,23 @@ impl ClientUiBridge {
         self.reset_update_views();
     }
 
+    /// Lets the next automatic sign-in go on. It would take the form away from
+    /// a question about the certificate or the rules of another server.
+    pub(super) fn poll_waiting_sign_in(&mut self) {
+        let login = &self.ui_state.login;
+        if self.pending_connect.is_none()
+            && login.tofu_prompt.is_none()
+            && login.rules_prompt.is_none()
+            && let Some(turn) = self.waiting_sign_in.take()
+        {
+            let _ = turn.send(());
+        }
+    }
+
     pub(super) fn outcome_session(&mut self, outcome: SessionOutcome) {
         match outcome {
             SessionOutcome::SigningIn {
+                attempt_id,
                 addr,
                 nickname,
                 display_name,
@@ -779,14 +820,14 @@ impl ClientUiBridge {
                     .speech_language
                     .eq_ignore_ascii_case("de");
                 self.ui_state.connect_splash =
-                    Some(ConnectSplashState::start(&addr, german, RESTORE_ATTEMPT));
+                    Some(ConnectSplashState::start(&addr, german, attempt_id));
                 let login = &mut self.ui_state.login;
                 login.connecting = true;
                 login.addr.clone_from(&addr);
                 login.nickname.clone_from(&nickname);
                 login.display_name.clone_from(&display_name);
                 self.pending_connect = Some(PendingConnectContext {
-                    attempt_id: RESTORE_ATTEMPT,
+                    attempt_id,
                     reconnect_tab_id: None,
                     addr,
                     nickname,
@@ -808,6 +849,7 @@ impl ClientUiBridge {
             SessionOutcome::Notice { title, text } => {
                 self.push_toast(&title, &text, ToastTone::Warn);
             }
+            SessionOutcome::NextTurn(turn) => self.waiting_sign_in = Some(turn),
         }
     }
 }

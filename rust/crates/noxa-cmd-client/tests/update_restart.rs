@@ -389,9 +389,7 @@ impl UpdateSession for FakeSession {
     fn protector(&self) -> &dyn SecretProtector {
         self
     }
-    fn capture_audio(&self, _: HashMap<String, AudioPrivacyState>) -> AudioPrivacyState {
-        AudioPrivacyState::default()
-    }
+    fn capture_audio(&self, _: HashMap<String, AudioPrivacyState>) {}
     fn restored(&self, result: RestoreConnectionResult) {
         assert!(result.attempted);
         self.restored.fetch_add(1, Ordering::SeqCst);

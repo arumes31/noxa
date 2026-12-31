@@ -306,6 +306,8 @@ pub struct ClientUiBridge {
     update_session_restored: bool,
     /// Views and drafts of before the update whose sign-in is still to come.
     update_views: Vec<update_session::SavedView>,
+    /// The next automatic sign-in of this start.
+    waiting_sign_in: Option<tokio::sync::oneshot::Sender<()>>,
     update_restart: UpdateRestart,
     launch_inbox: Option<Arc<LaunchInbox>>,
     waiting_link: Option<deep_link::WaitingLink>,
@@ -793,6 +795,7 @@ impl ClientUiBridge {
             update_session: None,
             update_session_restored: false,
             update_views: Vec::new(),
+            waiting_sign_in: None,
             update_restart: UpdateRestart::default(),
             launch_inbox: cfg.launch_inbox,
             waiting_link: None,
@@ -1139,6 +1142,7 @@ impl ClientUiBridge {
             count += 1;
             self.project_local_ratchet_message(Some(&ev.tab_id), *ev.record, ev.is_new);
         }
+        self.poll_waiting_sign_in();
         // After the events: one of them may be the close or call that stops it.
         self.poll_update_restart();
         self.pump_activity();

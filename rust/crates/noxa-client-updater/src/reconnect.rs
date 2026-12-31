@@ -581,9 +581,10 @@ impl ReconnectCoordinator {
         if snapshot.expires == 0 {
             snapshot.expires = unix_now().saturating_add(UPDATE_RECONNECT_TTL.as_secs() as i64);
         }
-        snapshot.muted = muted || deafened;
-        snapshot.deafened = deafened;
-        snapshot.muted_before_deafen = muted_before_deafen;
+        // The snapshot knows the audio of its own tab. In doubt it is muted.
+        snapshot.deafened |= deafened;
+        snapshot.muted |= muted || snapshot.deafened;
+        snapshot.muted_before_deafen |= muted_before_deafen;
         for other in &mut snapshot.others {
             other.version = 1;
             other.expires = snapshot.expires;

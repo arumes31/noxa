@@ -1272,6 +1272,7 @@ impl App {
                 (
                     id.clone(),
                     ts.info.addr.clone(),
+                    ts.info.nickname.clone(),
                     ts.bookmark.clone(),
                     ts.last_voice_channel,
                     ts.reconnect_allowed,
@@ -1285,7 +1286,17 @@ impl App {
         drop(st);
         tabs.into_iter()
             .filter_map(
-                |(tab_id, addr, bookmark, channel_id, reconnecting, active, passwords, cm)| {
+                |(
+                    tab_id,
+                    addr,
+                    login_name,
+                    bookmark,
+                    channel_id,
+                    reconnecting,
+                    active,
+                    passwords,
+                    cm,
+                )| {
                     let snap = cm.session_snapshot();
                     if !snap.connected && !reconnecting {
                         return None;
@@ -1293,7 +1304,8 @@ impl App {
                     Some(SignedInTab {
                         tab_id,
                         addr,
-                        nickname: snap.nickname,
+                        // The name used to sign in; the server may show another.
+                        nickname: login_name,
                         display_name: snap.display_name,
                         bookmark,
                         channel_id,

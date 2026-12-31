@@ -247,6 +247,8 @@ pub struct TestClient {
     pub audio: Arc<RecordingAudioPlayback>,
     pub dialogs: Arc<Dialogs>,
     pub dir: PathBuf,
+    /// Shown to others instead of the account name "Owner".
+    pub display_name: String,
     user: User,
     public_key: String,
     known: Arc<KnownServers>,
@@ -309,6 +311,7 @@ impl TestClient {
             audio,
             dialogs,
             public_key: identity.public_key.clone(),
+            display_name: "Owner".to_owned(),
             dir,
             user,
             known,
@@ -432,8 +435,12 @@ impl TestClient {
         let name = if guest { "Guest" } else { "Owner" }.to_owned();
         self.bridge.dispatch_ui_action(UiAction::ConnectSubmit {
             addr: addr.clone(),
-            nickname: name.clone(),
-            display_name: name,
+            display_name: if guest {
+                name.clone()
+            } else {
+                self.display_name.clone()
+            },
+            nickname: name,
             password: if guest {
                 String::new()
             } else {

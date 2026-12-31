@@ -481,6 +481,8 @@ fn the_other_tabs_travel_along_as_far_as_they_fit() {
     let restored = |others: Vec<UpdateReconnectEnvelope>| {
         let mut saved = sample_envelope();
         saved.others = others;
+        (saved.muted, saved.deafened) = (false, true);
+        saved.muted_before_deafen = true;
         let coord = ReconnectCoordinator::new(None, false);
         let backend = MockReconnectBackend {
             tabs: AtomicU32::new(1),
@@ -500,6 +502,11 @@ fn the_other_tabs_travel_along_as_far_as_they_fit() {
         let (prepared, _, _) = coord.take_prepared();
         decode_update_reconnect(&prepared.unwrap(), unix_now(), &protector).unwrap()
     };
+    let kept = restored(Vec::new());
+    assert!(
+        kept.muted && kept.deafened && kept.muted_before_deafen,
+        "the audio of the captured tab counts"
+    );
     let mut other = sample_envelope();
     other.expires = 0; // set for all tabs together
     other.addr = "127.0.0.1:9444".into();
