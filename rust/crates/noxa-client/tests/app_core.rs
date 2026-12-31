@@ -426,6 +426,13 @@ fn meta_log_zip_export_crash_log_whats_new_and_identity_backup() {
     assert_eq!(tail.len(), 4000);
     assert!(app.last_crash().is_empty());
 
+    // One huge panic text neither fills the disk nor hides what happened.
+    app.record_crash_log("test-worker", &"X".repeat(3 << 20))
+        .unwrap();
+    let size = fs::metadata(dir.path().join("crash.log")).unwrap().len();
+    assert_eq!(size, 4000);
+    assert!(app.last_crash().contains("panic in test-worker: XXX"));
+
     // Identity backup & restore.
     let uid1 = app.identity_uid();
     assert!(!uid1.is_empty());
