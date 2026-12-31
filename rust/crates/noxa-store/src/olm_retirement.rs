@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 
 use crate::error::Error;
-use crate::olm_admission::{LoadedAttempt, OlmSource, admission_budget, load_attempt, source_lock};
+use crate::olm_admission::{
+    LoadedAttempt, OlmSource, admission_timeout, load_attempt, source_lock,
+};
 use crate::store::Store;
 
 impl Store {
@@ -24,12 +26,12 @@ impl Store {
             .map_err(|e| Error::database("retiring olm receipt", e))?;
 
         let body_res: Result<i64, Error> = async {
-            admission_budget(&tx).await?;
+            admission_timeout(&tx).await?;
+            source_lock(&tx, a, false).await?;
             let loaded = load_attempt(&tx, a, id).await?;
             if matches!(loaded, LoadedAttempt::Absent) {
                 return Err(Error::NotFound);
             }
-            source_lock(&tx, a, false).await?;
 
             if let LoadedAttempt::Found(_, r) = loaded {
                 if r.state == "staging" || r.digest != expected_digest {

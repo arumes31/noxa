@@ -6,9 +6,11 @@ use noxa_gocompat_json::Decode as _;
 use tokio_postgres::Transaction;
 
 use crate::error::Error;
-use crate::olm_admission::{OlmSource, admission_budget, save_receipt};
+use crate::olm_admission::{OlmSource, save_receipt};
 use crate::store::Store;
 
+/// These are attempts of others, against the usual order of locks: what somebody
+/// is working on is skipped, never waited for.
 pub(crate) async fn expire_olm_attempts_tx(
     tx: &Transaction<'_>,
     limit: i64,
@@ -20,7 +22,7 @@ pub(crate) async fn expire_olm_attempts_tx(
              FROM olm_attempts \
              WHERE state = 'staging' AND ($2 = '' OR device_id = $2) \
                AND deadline <= EXTRACT(EPOCH FROM now())::bigint \
-             ORDER BY deadline, device_id LIMIT $1 FOR UPDATE",
+             ORDER BY deadline, device_id LIMIT $1 FOR UPDATE SKIP LOCKED",
             &[&limit, &device],
         )
         .await
@@ -62,11 +64,8 @@ impl Store {
             .await
             .map_err(|e| Error::database("expiring olm attempts", e))?;
 
-        let body_res: Result<usize, Error> = async {
-            admission_budget(&tx).await?;
-            expire_olm_attempts_tx(&tx, 200, "").await
-        }
-        .await;
+        let body_res: Result<usize, Error> =
+            async { expire_olm_attempts_tx(&tx, 200, "").await }.await;
 
         let n = match body_res {
             Ok(v) => v,
