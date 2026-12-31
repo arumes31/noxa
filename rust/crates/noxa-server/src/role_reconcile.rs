@@ -1078,8 +1078,10 @@ impl RolesAdminExtension {
 
     /// Acquires a shared `CONNECT` role-channel lease for server-initiated
     /// WebRTC renegotiation offers (matching Go `internal/server/tcp.go:588-600`).
-    /// Holds the shared policy lease, `role_metadata_mu`, and a shared
-    /// `client.role_action_mu` read fence until the returned guard is dropped.
+    /// Holds the shared policy lease and a shared `client.role_action_mu` read
+    /// fence until the returned guard is dropped: they keep out every policy
+    /// change and every move or removal of this client. `role_metadata_mu` would
+    /// only make everybody else wait while the offer is built and sent.
     pub async fn acquire_role_offer_lease(
         &self,
         server: &TcpServer,
@@ -1088,9 +1090,7 @@ impl RolesAdminExtension {
         let client = server
             .client_by_id(client_id)
             .ok_or(AuthzError::RoleForbidden)?;
-        // Global lock order: policy_gate (shared) -> role_metadata_mu -> role_action_mu (read).
         let policy = self.acquire_shared_policy(server).await?;
-        let meta = Arc::clone(&server.role_metadata_mu).lock_owned().await;
         let action = client.read_role_action_owned().await;
         if !client.is_authed() || client.session_revoked() || client.rules_blocked() {
             return Err(AuthzError::RoleForbidden);
@@ -1112,17 +1112,102 @@ impl RolesAdminExtension {
         }
         Ok(RoleOfferLeaseGuard {
             _policy: policy,
-            _meta: meta,
             _action: action,
         })
     }
 }
 
 /// RAII lease guard returned by [`RolesAdminExtension::acquire_role_offer_lease`],
-/// pinning the shared policy lease, `role_metadata_mu`, and shared client
-/// `role_action_mu` read fence across a renegotiation offer send.
+/// pinning the shared policy lease and shared client `role_action_mu` read
+/// fence across a renegotiation offer send.
 pub struct RoleOfferLeaseGuard {
     _policy: crate::role_management::PolicyLease,
-    _meta: tokio::sync::OwnedMutexGuard<()>,
     _action: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deps::{Deps, StaticRoleAuthority};
+    use noxa_authorization::{ChannelPolicy, Role, RolePolicy};
+    use noxa_netproto::{JoinChannel, MSG_JOIN_CHANNEL, encode};
+    use std::time::Duration;
+
+    /// The server's offer is on its way to a client, who leaves at that moment:
+    /// only this client waits for it.
+    #[tokio::test]
+    async fn an_offer_on_its_way_holds_up_only_its_own_client() {
+        let state = Arc::new(noxa_state::Manager::new());
+        state.add_channel(noxa_state::Channel {
+            channel_id: 1,
+            ..Default::default()
+        });
+        let policy = RolePolicy {
+            revision: 1,
+            owner_id: 1,
+            everyone_id: 1,
+            roles: vec![Role {
+                id: 1,
+                name: "@everyone".into(),
+                permissions: vec![Capability::VIEW_CHANNEL, Capability::CONNECT],
+                ..Default::default()
+            }],
+            channels: vec![ChannelPolicy {
+                channel_id: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let server = TcpServer::new(
+            noxa_config::Config::default(),
+            Deps {
+                state: Some(Arc::clone(&state)),
+                authority: Some(Arc::new(StaticRoleAuthority::new(policy))),
+                ..Default::default()
+            },
+        );
+        let (ours, _page) = tokio::io::duplex(4096);
+        let address = "127.0.0.1:1001".to_string();
+        let client = Client::new(
+            "c1".into(),
+            address,
+            false,
+            String::new(),
+            "tls",
+            Some(Box::new(ours)),
+        );
+        client.set_identity("carol", "Carol", 3, false);
+        state.add_client(noxa_state::Client {
+            client_id: "c1".into(),
+            user_id: 3,
+            unique_id: "carol".into(),
+            channel_id: 1,
+            ..Default::default()
+        });
+        server.register_client(&client);
+        let free = || async {
+            let wait = Duration::from_secs(5);
+            tokio::time::timeout(wait, server.role_metadata_mu.lock())
+                .await
+                .is_ok()
+        };
+
+        let lease = RolesAdminExtension::new()
+            .acquire_role_offer_lease(&server, "c1")
+            .await
+            .unwrap();
+        assert!(free().await, "the offer holds up everybody");
+
+        let content = crate::ChatContentExtension::new();
+        let frame = encode(MSG_JOIN_CHANNEL, &JoinChannel::default()).unwrap();
+        let leave = content.handle_join_channel(&server, &client, MSG_JOIN_CHANNEL, &frame);
+        tokio::pin!(leave);
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut leave).await;
+        assert!(early.is_err(), "moved in the middle of the offer");
+        assert!(free().await, "the client who leaves holds up everybody");
+
+        drop(lease);
+        leave.await.unwrap();
+        assert_eq!(state.get_client("c1").unwrap().channel_id, 0);
+    }
 }

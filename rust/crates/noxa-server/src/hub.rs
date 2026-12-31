@@ -1313,6 +1313,12 @@ impl Client {
         self.role_action_mu.write().await
     }
 
+    /// Waits until nothing holds `role_action_mu`. Before `role_metadata_mu` is
+    /// taken, so that not everybody waits for this one client's negotiation.
+    pub(crate) async fn role_action_free(&self) {
+        drop(self.role_action_mu.write().await);
+    }
+
     /// Acquires a shared read fence on `role_action_mu` so concurrent kicks,
     /// bans, moves, and disconnects wait for bounded in-flight operations
     /// (such as one file-transfer chunk authorization step).
@@ -3322,6 +3328,7 @@ impl TcpServer {
             crate::session_resume::PreparedPark,
         )> = None;
 
+        client.role_action_free().await;
         {
             let _meta = if self.deps.authority.is_some() {
                 Some(self.role_metadata_mu.lock().await)

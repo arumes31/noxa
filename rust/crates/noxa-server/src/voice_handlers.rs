@@ -858,11 +858,8 @@ pub trait ChannelLifecycleBackend: Send + Sync {
 
 // --- Role Channel Lease Helpers (role_media_controls.go + role_publishers.go) ---
 
-/// Acquires `role_metadata_mu` and either shared (`read_only`) or exclusive
-/// `client.role_action_mu`, refreshes the `RoleEvaluator` under the locks,
-/// validates channel membership & `capability` (when `active` is true), runs
-/// `effect` purely in-memory, and releases both locks before returning so
-/// callers perform socket writes outside `role_metadata_mu`.
+/// [`negotiate_with_role_channel_lease`] for a short `effect`: it runs with
+/// `role_metadata_mu` held.
 pub(crate) async fn run_with_role_channel_lease<T, F, Fut>(
     server: &TcpServer,
     client: &Client,
@@ -876,8 +873,57 @@ where
     F: FnOnce(Option<RoleEvaluator>, i64) -> Fut,
     Fut: Future<Output = Result<T, DispatchError>>,
 {
+    negotiate_with_role_channel_lease(
+        server,
+        client,
+        origin,
+        capability,
+        active,
+        read_only,
+        |evaluator, channel_id, meta| async move {
+            let result = effect(evaluator, channel_id).await;
+            drop(meta);
+            result
+        },
+    )
+    .await
+}
+
+/// Runs `effect` with the shared policy lease, `role_metadata_mu` and the
+/// client's `role_action_mu` (shared when `read_only`), after checking channel
+/// membership and, when `active`, `capability` (`withRoleChannelLease` in
+/// `role_media_controls.go`). Everything is released before an error is sent.
+///
+/// A slow `effect` drops the metadata guard it gets, so that nobody else waits
+/// for it. What was checked stays true: a policy change needs the exclusive
+/// lease, and a move, kick or disconnect of this client its `role_action_mu`.
+async fn negotiate_with_role_channel_lease<T, F, Fut>(
+    server: &TcpServer,
+    client: &Client,
+    origin: MessageType,
+    capability: &Capability,
+    active: bool,
+    read_only: bool,
+    effect: F,
+) -> Result<Option<T>, DispatchError>
+where
+    F: FnOnce(Option<RoleEvaluator>, i64, tokio::sync::OwnedMutexGuard<()>) -> Fut,
+    Fut: Future<Output = Result<T, DispatchError>>,
+{
     let outcome = {
-        let _meta = server.role_metadata_mu.lock().await;
+        let _policy = if server.deps.authority.is_some() {
+            match server.lease_role_session(client).await {
+                Ok(lease) => Some(lease),
+                Err(err) => {
+                    server.send_role_error(client, origin, err).await?;
+                    return Ok(None);
+                }
+            }
+        } else {
+            None
+        };
+        client.role_action_free().await;
+        let meta = Arc::clone(&server.role_metadata_mu).lock_owned().await;
         let _action_read = if read_only {
             Some(client.read_role_action().await)
         } else {
@@ -919,7 +965,7 @@ where
         })();
 
         match check {
-            Ok((evaluator, channel_id)) => Ok(effect(evaluator, channel_id).await),
+            Ok((evaluator, channel_id)) => Ok(effect(evaluator, channel_id, meta).await),
             Err(err) => Err(err),
         }
     };
@@ -958,9 +1004,9 @@ where
 }
 
 /// Sends an asynchronous signaling frame (`ICECandidate`, renegotiation offer)
-/// after re-acquiring a fresh shared channel lease (`writeVoiceSignal` in
-/// `role_media_controls.go`). Releases `role_metadata_mu` before writing to the
-/// client socket so a slow peer never stalls server-wide metadata operations.
+/// after checking the channel lease again (`writeVoiceSignal` in
+/// `role_media_controls.go`). It waits for a negotiation of the same client, so
+/// it takes no `role_metadata_mu`: everybody else would wait with it.
 pub async fn write_voice_signal<T: WireEncode>(
     server: &TcpServer,
     client: &Client,
@@ -971,7 +1017,6 @@ pub async fn write_voice_signal<T: WireEncode>(
         return Ok(());
     }
     let authorized = {
-        let _meta = server.role_metadata_mu.lock().await;
         let _action = client.read_role_action().await;
         let Some(state) = server.deps.state.as_ref() else {
             return Ok(());
@@ -1935,14 +1980,14 @@ pub async fn handle_webrtc_offer(
         PeerReset,
     }
 
-    let Some(outcome) = run_with_role_channel_lease(
+    let Some(outcome) = negotiate_with_role_channel_lease(
         server,
         client,
         origin,
         &Capability::CONNECT,
         true,
         false,
-        |evaluator, channel_id| async move {
+        |evaluator, channel_id, meta| async move {
             if let Some(reason) = e2ee.offer_rejection(server, client, &msg) {
                 return Ok(OfferOutcome::Error {
                     code: ERR_CODE_PERMISSION_DENIED,
@@ -1965,6 +2010,7 @@ pub async fn handle_webrtc_offer(
                     eval,
                 );
             }
+            drop(meta);
             match apply_webrtc_offer_locked(server, voice.as_ref(), client, &msg) {
                 Ok(sdp) => Ok(OfferOutcome::Answer { sdp, undo }),
                 Err(VoiceBackendError::OfferCollision) => {
@@ -2087,14 +2133,15 @@ async fn handle_native_offer(
         Error { code: u16, message: String },
     }
 
-    let Some(outcome) = run_with_role_channel_lease(
+    let Some(outcome) = negotiate_with_role_channel_lease(
         server,
         client,
         origin,
         &Capability::SHARE_SCREEN,
         true,
         false,
-        |_eval, _channel_id| async move {
+        |_eval, _channel_id, meta| async move {
+            drop(meta);
             if let Some(reason) = e2ee.offer_rejection(server, client, &msg) {
                 return Ok(NativeOfferOutcome::Error {
                     code: ERR_CODE_PERMISSION_DENIED,
@@ -2224,14 +2271,17 @@ pub async fn handle_webrtc_answer(
             )
             .await;
     }
-    let Some(answer_ok) = run_with_role_channel_lease(
+    let Some(answer_ok) = negotiate_with_role_channel_lease(
         server,
         client,
         origin,
         &Capability::CONNECT,
         true,
         true,
-        |_eval, _ch| async move { Ok(voice.handle_answer(&client.id(), &msg.sdp).is_ok()) },
+        |_eval, _ch, meta| async move {
+            drop(meta);
+            Ok(voice.handle_answer(&client.id(), &msg.sdp).is_ok())
+        },
     )
     .await?
     else {
@@ -2296,14 +2346,15 @@ pub async fn handle_ice_candidate(
         client.id()
     };
 
-    with_role_channel_lease(
+    negotiate_with_role_channel_lease(
         server,
         client,
         origin,
         &Capability::CONNECT,
         true,
         true,
-        |_eval, _ch| async move {
+        |_eval, _ch, meta| async move {
+            drop(meta);
             if let Err(err) =
                 voice.add_ice_candidate(&peer_id, &msg.candidate, &msg.sdp_mid, msg.sdp_mline_index)
             {
@@ -2312,7 +2363,8 @@ pub async fn handle_ice_candidate(
             Ok(())
         },
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Handles `MsgWhisperSet` (`handleWhisperSet` in `voice.go` + `roleWhisperSet`

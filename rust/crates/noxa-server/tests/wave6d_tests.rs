@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use noxa_authorization::{
-    Capability, ChannelPolicy, OverrideEffect, Role, RoleEvaluator, RoleMember, RoleOverride,
-    RolePolicy,
+    Capability, ChannelPolicy, OverrideEffect, Role, RoleChange, RoleChangeKind, RoleEvaluator,
+    RoleMember, RoleOverride, RolePolicy,
 };
 use noxa_broadcast::{Broadcaster, ChannelNode, ClientInfo, Observers, TreeSnapshot};
 use noxa_config::Config;
@@ -240,6 +240,8 @@ struct MockVoiceState {
 
 struct MockVoice {
     st: Mutex<MockVoiceState>,
+    /// The next offer is worked on until this sends (or is dropped).
+    offer_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl MockVoice {
@@ -255,6 +257,7 @@ impl MockVoice {
                 supports_diag: true,
                 ..Default::default()
             }),
+            offer_gate: Mutex::new(None),
         })
     }
 }
@@ -269,6 +272,12 @@ impl MediaVoiceBackend for MockVoice {
         let mut st = self.st.lock().unwrap();
         st.offers
             .push((client_id.to_string(), offer_sdp.to_string()));
+        let gate = self.offer_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            drop(st);
+            let _ = gate.recv();
+            st = self.st.lock().unwrap();
+        }
         if let Some(err) = st.offer_err.clone() {
             return Err(err);
         }
@@ -5714,4 +5723,176 @@ async fn cr_review2_all_findings_recording_loopback_preview_diag_connecting_limi
 
     h_o.abort();
     h_b.abort();
+}
+
+/// Server with one client `c1` in channel 1 and a policy that can change.
+struct SlowVoice {
+    server: Arc<TcpServer>,
+    voice: Arc<MockVoice>,
+    authority: Arc<noxa_server::InMemoryRoleAuthority>,
+    state: Arc<StateManager>,
+    client: Arc<Client>,
+    page: DuplexStream,
+    probe: Arc<Client>,
+    _probe_page: DuplexStream,
+}
+
+fn slow_voice() -> SlowVoice {
+    let state = Arc::new(StateManager::new());
+    state.add_channel(make_channel(1, "Main"));
+    let bc = Broadcaster::new(Some(Arc::clone(&state)), Observers::default());
+    let voice = MockVoice::new();
+    let authority = Arc::new(noxa_server::InMemoryRoleAuthority::new(full_role_policy(
+        1, 2, 3,
+    )));
+    let ext = MediaExtension::builder().build_with(
+        Some(voice.clone()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        MediaE2eeConfig::default(),
+    );
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(Arc::clone(&state)),
+            broadcast: Some(bc.clone()),
+            authority: Some(authority.clone()),
+            extension_dispatcher: Some(ext),
+            ..Default::default()
+        },
+    );
+    let (client, page, _) = make_client(&state, &bc, "c1", "u-carol", "Carol", 3, 1);
+    let (probe, _probe_page, _) = make_client(&state, &bc, "c2", "u-bob", "Bob", 2, 1);
+    SlowVoice {
+        server,
+        voice,
+        authority,
+        state,
+        client,
+        page,
+        probe,
+        _probe_page,
+    }
+}
+
+impl SlowVoice {
+    fn send<T: noxa_netproto::WireEncode>(
+        &self,
+        kind: noxa_netproto::MessageType,
+        body: &T,
+    ) -> tokio::task::JoinHandle<()> {
+        let (server, client) = (Arc::clone(&self.server), Arc::clone(&self.client));
+        let frame = encode(kind, body).unwrap();
+        tokio::spawn(async move { server.dispatch(&client, &frame).await.unwrap() })
+    }
+
+    /// Another member is served, although that needs `role_metadata_mu`.
+    async fn others_are_served(&self) {
+        let frame = encode(
+            MSG_AUDIO_STATE_SET,
+            &AudioStateSet {
+                muted: true,
+                deafened: false,
+            },
+        )
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            noxa_server::handle_audio_state_set(
+                &self.server,
+                &self.probe,
+                MSG_AUDIO_STATE_SET,
+                &frame,
+            ),
+        )
+        .await
+        .expect("everybody waits for the negotiation of one client")
+        .unwrap();
+    }
+}
+
+fn sdp_offer() -> WebRTCOffer {
+    WebRTCOffer {
+        sdp: "v=0-offer".to_string(),
+        ..Default::default()
+    }
+}
+
+/// A slow negotiation keeps nobody else waiting, and a permission that is taken
+/// away meanwhile is enforced after it: no peer is left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_offer_holds_up_nobody_and_is_ended_by_a_revoked_permission() {
+    use noxa_server::RolePolicyAuthority as _;
+
+    let mut t = slow_voice();
+    let (release, gate) = std::sync::mpsc::channel();
+    *t.voice.offer_gate.lock().unwrap() = Some(gate);
+    let (voice, state) = (t.voice.clone(), t.state.clone());
+    let (reconciled, mut on_reconciled) = tokio::sync::mpsc::unbounded_channel();
+    t.authority
+        .set_reconcile(Some(Arc::new(move |_, after| {
+            assert!(!after.evaluate(3, 1, &Capability::CONNECT).allowed);
+            state.leave_channel("c1").unwrap();
+            voice.close_peer("c1");
+            let _ = reconciled.send(());
+            Ok(())
+        })))
+        .await;
+
+    let offer = t.send(MSG_WEBRTC_OFFER, &sdp_offer());
+    while t.voice.st.lock().unwrap().offers.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // A candidate found meanwhile waits for the negotiation, but alone.
+    let (server, client) = (Arc::clone(&t.server), Arc::clone(&t.client));
+    let candidate = tokio::spawn(async move {
+        let found = IceCandidate {
+            candidate: "candidate:1".to_string(),
+            ..Default::default()
+        };
+        noxa_server::write_voice_signal(&server, &client, MSG_ICE_CANDIDATE, &found).await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    t.others_are_served().await;
+
+    let mut everyone = full_role_policy(1, 2, 3).roles.remove(0);
+    everyone.permissions.retain(|p| *p != Capability::CONNECT);
+    let authority = Arc::clone(&t.authority);
+    let change = tokio::spawn(async move {
+        authority
+            .change_role_policy_validated(
+                1,
+                RoleChange {
+                    kind: RoleChangeKind::ROLE_UPDATE,
+                    expected_revision: 1,
+                    role: everyone,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        on_reconciled.try_recv().is_err(),
+        "the permission was enforced in the middle of the negotiation"
+    );
+
+    release.send(()).unwrap();
+    offer.await.unwrap();
+    change.await.unwrap().unwrap();
+    candidate.await.unwrap().unwrap();
+    on_reconciled.recv().await.unwrap();
+    assert_eq!(t.voice.st.lock().unwrap().closed_peers, ["c1"]);
+
+    // The next offer is refused before it reaches the media server.
+    t.send(MSG_WEBRTC_OFFER, &sdp_offer()).await.unwrap();
+    assert_eq!(t.voice.st.lock().unwrap().offers.len(), 1);
+    let mut kinds = Vec::new();
+    while kinds.last() != Some(&MSG_ERROR.raw()) {
+        kinds.push(read_next_frame(&mut t.page).await.msg_type);
+    }
 }
