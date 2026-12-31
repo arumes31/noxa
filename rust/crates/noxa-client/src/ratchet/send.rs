@@ -4,7 +4,7 @@
 //! `client/ratchet_send.go`).
 
 use std::collections::HashSet;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError, Weak};
 
 use noxa_admission::{
     Copy as AdmissionCopy, MAX_CONTROL_TTL, Manifest, Receipt, Roster, Target,
@@ -143,6 +143,19 @@ impl RatchetConsumer {
     /// Runs one logical send operation. A logical ID that already has a
     /// committed operation ALWAYS yields its original archive.
     pub fn send(&self, intent: RatchetIntent) -> Result<RatchetOutcome, RatchetError> {
+        let wanted = Arc::new(());
+        self.send_while(intent, &Arc::downgrade(&wanted))
+    }
+
+    pub(crate) fn send_while(
+        &self,
+        intent: RatchetIntent,
+        wanted: &Weak<()>,
+    ) -> Result<RatchetOutcome, RatchetError> {
+        let _turn = self.turns.send();
+        if wanted.strong_count() == 0 {
+            return Err(rfail("outdated"));
+        }
         let mut st = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
         for tries in 0.. {
             self.check()?;

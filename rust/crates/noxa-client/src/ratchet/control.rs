@@ -2,7 +2,7 @@
 //! `client/ratchet_control.go`).
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 
 use noxa_admission::{ControlBody, ControlScope, control_disposition, parse_control_body};
@@ -109,11 +109,22 @@ impl RatchetConsumer {
         &self,
         intent: RatchetControlIntent,
     ) -> Result<RatchetOutcome, RatchetError> {
+        let wanted = Arc::new(());
+        self.send_control_while(intent, &Arc::downgrade(&wanted))
+    }
+
+    /// Like [`Self::send_control`], but sends nothing (`outdated`) when `wanted`
+    /// ended while the control waited for its turn.
+    pub fn send_control_while(
+        &self,
+        intent: RatchetControlIntent,
+        wanted: &Weak<()>,
+    ) -> Result<RatchetOutcome, RatchetError> {
         if !valid_text(&intent.principal) || !valid_text(&intent.device) {
             return Err(rfail("invalid"));
         }
         let body = encode_control_body(&intent.body).map_err(|_| rfail("invalid"))?;
-        self.send(RatchetIntent {
+        let intent = RatchetIntent {
             logical_id: intent.logical_id,
             scope: "direct".to_owned(),
             peer: intent.principal,
@@ -122,7 +133,8 @@ impl RatchetConsumer {
             purpose: "control".to_owned(),
             reference: String::new(),
             body,
-        })
+        };
+        self.send_while(intent, wanted)
     }
 }
 

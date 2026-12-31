@@ -4,7 +4,7 @@ mod common;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use common::{Turn, delivered, until, vp8};
@@ -194,7 +194,7 @@ impl MediaLink for Link {
         Ok(self.generation.load(Ordering::Relaxed))
     }
 
-    async fn send_key(&self, request: MediaKeyRequest) -> Result<(), String> {
+    async fn send_key(&self, request: MediaKeyRequest, _: Weak<()>) -> Result<(), String> {
         let target = request.device.strip_prefix("device-").unwrap();
         let handle = self.server.client(target).ok_or("device_unavailable")?;
         let (user, device) = (self.server.user(&self.id), format!("device-{}", self.id));

@@ -1348,7 +1348,7 @@ mod tests {
         async fn relay_generation(&self) -> Result<u64, String> {
             Ok(1)
         }
-        async fn send_key(&self, request: MediaKeyRequest) -> Result<(), String> {
+        async fn send_key(&self, request: MediaKeyRequest, _: Weak<()>) -> Result<(), String> {
             let event = delivered(&request, "b", "device-b");
             self.keys.lock().unwrap().push(event);
             Ok(())

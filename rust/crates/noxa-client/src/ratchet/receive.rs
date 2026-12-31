@@ -155,16 +155,31 @@ impl RatchetConsumer {
         Ok(out)
     }
 
-    /// Resolves recent committed attempts, then pages pending deliveries:
-    /// durable receive commit, projection, exact `receive_ack`. Unreadable
-    /// copies are quarantined (never ACKed); returns the current placeholder
-    /// list.
+    /// Fetches the pending deliveries, then resolves recent committed attempts:
+    /// the voice keys of others do not wait for our own unfinished sends.
+    /// Unreadable copies are quarantined (never ACKed); returns the current
+    /// placeholder list.
     pub fn drain(&self) -> Result<Vec<RatchetQuarantine>, RatchetError> {
+        let _turn = self.turns.fetch();
         let mut st = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
         self.check()?;
         self.ensure_ready(&mut st)?;
         let a = self.authority()?;
+        let fetched = self.fetch(&mut st, &a);
+        if let Err(err) = &fetched
+            && err.code() == "fenced"
+        {
+            return fetched;
+        }
+        self.settle_unfinished(&mut st, &a)?;
+        fetched
+    }
 
+    fn settle_unfinished(
+        &self,
+        st: &mut ConsumerState,
+        a: &AccountAuthority,
+    ) -> Result<(), RatchetError> {
         let outbox_refs = self.refs(OUTBOX)?;
         let prefix = format!("{}:", a.epoch);
         let mut unretired: Vec<String> = Vec::new();
@@ -177,7 +192,7 @@ impl RatchetConsumer {
             }
         }
         for id in ratchet_resolve_order(&unretired, RATCHET_RETIRE_WIN) {
-            if let Err(err) = self.resolve(&mut st, &id, &a, true) {
+            if let Err(err) = self.resolve(st, &id, a, true) {
                 if err.code() == "fenced" {
                     return Err(err);
                 }
@@ -186,7 +201,16 @@ impl RatchetConsumer {
                 }
             }
         }
+        Ok(())
+    }
 
+    /// Pages pending deliveries: durable receive commit, projection, exact
+    /// `receive_ack`.
+    fn fetch(
+        &self,
+        st: &mut ConsumerState,
+        a: &AccountAuthority,
+    ) -> Result<Vec<RatchetQuarantine>, RatchetError> {
         let mut after = String::new();
         for _ in 0..4096 {
             #[derive(Deserialize)]
@@ -199,7 +223,7 @@ impl RatchetConsumer {
                 has_more: bool,
             }
             let page: DeliveryPage = self.handoff_json(
-                &a,
+                a,
                 OlmAdmissionRequest {
                     action: "deliveries".to_owned(),
                     after: after.clone(),
@@ -228,12 +252,12 @@ impl RatchetConsumer {
                 if st.quarantined.contains_key(&qid) || st.quarantined_controls.contains_key(&qid) {
                     continue;
                 }
-                match self.receive(&mut st, &d, &a) {
+                match self.receive(st, &d, a) {
                     Ok(()) => {
-                        Self::unquarantine(&mut st, &qid);
+                        Self::unquarantine(st, &qid);
                     }
                     Err(err) => {
-                        self.note_store_full(&mut st, &err);
+                        self.note_store_full(st, &err);
                         if err.code() == "fenced" || err.after_commit {
                             return Err(err);
                         }
@@ -317,7 +341,7 @@ impl RatchetConsumer {
                 }
             }
             if !page.has_more {
-                return Ok(Self::quarantine_list(&st));
+                return Ok(Self::quarantine_list(st));
             }
             if page.after.is_empty() || page.after == after {
                 return Err(rfail("invalid"));

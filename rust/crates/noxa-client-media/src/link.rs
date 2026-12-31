@@ -111,7 +111,7 @@ impl MediaLink for ConnLink {
         Ok(lease.generation)
     }
 
-    async fn send_key(&self, request: MediaKeyRequest) -> Result<(), String> {
+    async fn send_key(&self, request: MediaKeyRequest, wanted: Weak<()>) -> Result<(), String> {
         self.session()?;
         let (link, runtime) = (self.clone(), Handle::current());
         // It may run after another login, so everything in it names our epoch.
@@ -128,7 +128,7 @@ impl MediaLink for ConnLink {
                 },
                 |intent| {
                     let consumer = link.ratchet.ratchet_send_consumer(Some(link.epoch))?;
-                    consumer.send_control(intent)
+                    consumer.send_control_while(intent, &wanted)
                 },
             );
             result
@@ -219,8 +219,9 @@ impl<R: CallPeerKeyResolver + 'static> MediaLink for ConnCallLink<R> {
     fn send_key(
         &self,
         request: MediaKeyRequest,
+        wanted: Weak<()>,
     ) -> impl Future<Output = Result<(), String>> + Send {
-        self.link.send_key(request)
+        self.link.send_key(request, wanted)
     }
 }
 
@@ -810,7 +811,7 @@ mod tests {
             let peer = Arc::new(());
             let waiting = tokio::spawn(async move {
                 tokio::join!(
-                    link.send_key(key),
+                    link.send_key(key, Arc::downgrade(&peer)),
                     link.describe(to, false, "offer", sdp, Arc::downgrade(&peer)),
                     link.open(signal)
                 )

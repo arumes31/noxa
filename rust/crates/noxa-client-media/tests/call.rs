@@ -59,7 +59,7 @@ impl MediaLink for Link {
     async fn relay_generation(&self) -> Result<u64, String> {
         Ok(0)
     }
-    async fn send_key(&self, request: MediaKeyRequest) -> Result<(), String> {
+    async fn send_key(&self, request: MediaKeyRequest, _: Weak<()>) -> Result<(), String> {
         let to = self.server.client(&request.principal);
         let event = delivered(&request, &self.name, &format!("device-{}", self.name));
         to.ok_or("device_unavailable")?.media_key(event);
