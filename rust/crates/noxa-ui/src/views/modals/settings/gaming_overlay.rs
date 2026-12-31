@@ -782,14 +782,16 @@ fn render_gaming_overlay_preview_and_anchors(
                         },
                         rgb(0x081320),
                     );
+                    let alloc_w = stage_r.width().max(1.0);
+                    let alloc_h = stage_r.height().max(1.0);
                     // Safe-zone overlays driven by the selected Game UI preset (`overlay-zones.js`)
                     for z in zones {
                         let zr = Rect::from_min_size(
                             pos2(
-                                stage_r.left() + stage_w * (z.x / 100.0),
-                                stage_r.top() + stage_h * (z.y / 100.0),
+                                stage_r.left() + alloc_w * (z.x / 100.0),
+                                stage_r.top() + alloc_h * (z.y / 100.0),
                             ),
-                            vec2(stage_w * (z.w / 100.0), stage_h * (z.h / 100.0)),
+                            vec2(alloc_w * (z.w / 100.0), alloc_h * (z.h / 100.0)),
                         );
                         let fill_alpha = if s.gaming_overlay_avoid_zones {
                             0.20
@@ -824,15 +826,19 @@ fn render_gaming_overlay_preview_and_anchors(
                     // Active overlay sample badge positioned at the exact percentage
                     // footprint used by `zones_hit` / `nearest_free_anchor` so the
                     // visual preview never disagrees with HUD safe-zone enforcement.
+                    // Derive dimensions from `stage_r.width()` / `stage_r.height()`
+                    // so grid-rounded allocations never make `clamp(min, max)` panic.
                     let (px_pct, py_pct, pw_pct, ph_pct) =
                         placement_rect(&current_pos, cur_x, cur_y, box_wh);
                     let opacity = (s.gaming_overlay_opacity.clamp(20, 100) as f32) / 100.0;
-                    let pill_w = (stage_w * (pw_pct / 100.0)).clamp(1.0, stage_w);
-                    let pill_h = (stage_h * (ph_pct / 100.0)).clamp(1.0, stage_h);
-                    let px = (stage_r.left() + stage_w * (px_pct / 100.0))
-                        .clamp(stage_r.left(), stage_r.right() - pill_w);
-                    let py = (stage_r.top() + stage_h * (py_pct / 100.0))
-                        .clamp(stage_r.top(), stage_r.bottom() - pill_h);
+                    let pill_w = (alloc_w * (pw_pct / 100.0)).clamp(1.0, alloc_w);
+                    let pill_h = (alloc_h * (ph_pct / 100.0)).clamp(1.0, alloc_h);
+                    let max_x = (stage_r.right() - pill_w).max(stage_r.left());
+                    let max_y = (stage_r.bottom() - pill_h).max(stage_r.top());
+                    let px =
+                        (stage_r.left() + alloc_w * (px_pct / 100.0)).clamp(stage_r.left(), max_x);
+                    let py =
+                        (stage_r.top() + alloc_h * (py_pct / 100.0)).clamp(stage_r.top(), max_y);
                     let pill_r = Rect::from_min_size(pos2(px, py), vec2(pill_w, pill_h));
                     let self_accent =
                         parse_hex_color(&s.gaming_overlay_self_color).unwrap_or(c.accent);

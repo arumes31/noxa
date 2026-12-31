@@ -371,7 +371,27 @@ fn hotkey_input_with_validation(
     let is_recording = recording_id.as_deref() == Some(row.id);
 
     if is_recording {
-        if !ui.ctx().input(|i| i.focused) || ui.ctx().egui_wants_keyboard_input() {
+        // Pressing Tab or Shift+Tab moves egui's keyboard focus during
+        // `begin_pass` before this row renders, which makes
+        // `egui_wants_keyboard_input()` true on the same frame. Allow the
+        // recorder to capture Tab / Shift+Tab first and surrender any focus
+        // moved by that keypress.
+        let tab_press_pending = ui.ctx().input(|i| {
+            i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    Event::Key {
+                        key: Key::Tab,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
+        if !ui.ctx().input(|i| i.focused)
+            || (ui.ctx().egui_wants_keyboard_input() && !tab_press_pending)
+        {
             // Window lost focus or another text field (e.g. Settings search or
             // another hotkey box) took focus; cancel recording so global hotkeys
             // are restored (preserving any held-chord release guard for the bridge).
@@ -393,6 +413,13 @@ fn hotkey_input_with_validation(
                     *capture_notice = None;
                 }
                 Some(CapturedHotkey::Spec(spec)) => {
+                    if tab_press_pending {
+                        ui.ctx().memory_mut(|m| {
+                            if let Some(focused) = m.focused() {
+                                m.surrender_focus(focused);
+                            }
+                        });
+                    }
                     if *value != spec {
                         *value = spec;
                         changed = true;

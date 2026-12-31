@@ -575,13 +575,15 @@ impl ClientUiBridge {
             .hotkey_ptt
             .trim()
             .to_owned();
+        let mut held_draft_ptt: Option<String> = None;
         if !draft_ptt.is_empty() && draft_ptt != active_ptt_spec.trim() {
             let draft_held = match self.hotkeys.spec_chord_pressed(&draft_ptt) {
                 Some(pressed) => pressed,
                 None => ui_awaiting,
             };
             if draft_held {
-                self.recorded_ptt_guard_spec = Some(draft_ptt);
+                self.recorded_ptt_guard_spec = Some(draft_ptt.clone());
+                held_draft_ptt = Some(draft_ptt);
             }
         }
         let guard_ptt = self.should_guard_ptt_release(&effective, ui_awaiting);
@@ -592,6 +594,12 @@ impl ClientUiBridge {
                 .unwrap_or_else(|e| e.into_inner());
             if guard_ptt && !active_ptt_spec.trim().is_empty() {
                 *suppressed = Some(active_ptt_spec.clone());
+            } else if let Some(held_draft) = held_draft_ptt {
+                // Active profile currently overrides PTT with an unheld key (e.g.
+                // F8), while the recorded default PTT key (Space) is still held:
+                // keep Space in shared suppression so switching to default before
+                // releasing Space still suppresses it.
+                *suppressed = Some(held_draft);
             } else if let Some(ref spec) = *suppressed
                 && self.hotkeys.spec_chord_pressed(spec) == Some(false)
             {
@@ -2825,6 +2833,22 @@ mod tests {
             &mut bridge,
             &backend,
             "temporary profile switch F8 and back while Space held",
+        );
+
+        // Exit 6c: Active profile overrides PTT to F8 (`alt-key`), user records
+        // Space as default PTT and clicks Apply while still holding Space ->
+        // F8 works immediately, and switching to `default` before releasing Space
+        // keeps Space suppressed until released!
+        bridge.desktop_hooks.apply_hotkey_profile("alt-key");
+        arm_and_hold_space(&mut bridge, &backend);
+        let apply_inactive_profile = bridge.ui_state().settings_draft.settings.clone();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(apply_inactive_profile)));
+        bridge.drain_events();
+        bridge.desktop_hooks.apply_hotkey_profile("default");
+        verify_blocked_until_release(
+            &mut bridge,
+            &backend,
+            "apply Space under F8 profile then switch to default while Space held",
         );
     }
 

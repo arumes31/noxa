@@ -6117,6 +6117,57 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         );
     }
 
+    // Tab and Shift+Tab must be captured by the recorder even though egui's
+    // focus traversal inspects Tab during `begin_pass`.
+    for (mods, expected) in [
+        (Modifiers::NONE, "Tab"),
+        (
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            "Shift+Tab",
+        ),
+    ] {
+        let (hk_out_tab, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        );
+        let rec_rect = find_topmost_rect(&hk_out_tab, "Record").expect("Record button before Tab");
+        let _ = click_at(&ctx, &mut shell, &mut ws, rec_rect.center(), sz);
+        assert_eq!(
+            ws.settings_draft.recording_hotkey_id.as_deref(),
+            Some("hk-ptt")
+        );
+        let mut tab_in = raw_input_sized(sz.0, sz.1);
+        tab_in.events.push(Event::Key {
+            key: Key::Tab,
+            physical_key: Some(Key::Tab),
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        });
+        let _ = run_shell_frame(&ctx, &mut shell, &mut ws, tab_in, 0.016);
+        assert_eq!(
+            ws.settings_draft.settings.hotkey_ptt, expected,
+            "recorder must capture {expected} instead of letting focus traversal cancel it"
+        );
+        assert!(ws.settings_draft.recording_hotkey_id.is_none());
+        // Release Tab so the next iteration is a fresh key press (not repeat).
+        let mut tab_up = raw_input_sized(sz.0, sz.1);
+        tab_up.events.push(Event::Key {
+            key: Key::Tab,
+            physical_key: Some(Key::Tab),
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_shell_frame(&ctx, &mut shell, &mut ws, tab_up, 0.016);
+    }
+
     // 2. Gaming Overlay safe zones + swatches + live preview (`INTERFACE-GAPS.md` #248).
     let scroll_settings_pane =
         |ctx: &egui::Context, shell: &mut NoxaUiShell, ws: &mut UiState, dy: f32| {
@@ -6223,6 +6274,20 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         ws.settings_draft.overlay_placement_notice.is_none(),
         "Reset Defaults on GamingOverlay must clear stale overlay_placement_notice"
     );
+
+    // Rendering at 200% scale with silent members visible (100% nominal height)
+    // at fractional viewport sizes must never panic when clamping badge bounds.
+    ws.settings_draft.settings.gaming_overlay_scale = 200;
+    ws.settings_draft.settings.gaming_overlay_only_speaking = false;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1281.0, 801.0),
+        0.016,
+    );
+    ws.settings_draft.settings.gaming_overlay_scale = 80;
+    ws.settings_draft.settings.gaming_overlay_only_speaking = true;
 
     // 3. General settings on Account & Identity (`INTERFACE-GAPS.md` #163):
     //    Start with Windows toggle + non-Windows search filtering + Download folder gating.

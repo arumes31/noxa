@@ -772,6 +772,12 @@ pub(super) fn render_settings_modal(
 ) {
     // Capture a pre-edit snapshot if the modal was opened directly via state mutation.
     state.settings_draft.begin_edit();
+    // While recording a hotkey, suppress egui's Tab / Shift+Tab / Arrow focus
+    // traversal BEFORE any widget (e.g. Settings search) renders so pressing
+    // Tab or arrows is captured by the recorder instead of moving focus.
+    if state.settings_draft.recording_hotkey_id.is_some() {
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
     let was_recording_hotkey = state.settings_draft.hotkeys_suspended
         || (state.settings_draft.active_tab == SettingsTab::HotkeysPtt
             && (state.settings_draft.recording_hotkey_id.is_some()
