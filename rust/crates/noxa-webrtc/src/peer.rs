@@ -65,6 +65,9 @@ use rtc::statistics::stats::ice_candidate_pair::RTCStatsIceCandidatePairState;
 use tracing::{debug, info, warn};
 
 use crate::codec::{VideoBounds, admitted_video_formats};
+use crate::diagnostics::{
+    SelectedStreamRoute, StreamRouteUnavailableError, validate_stream_route_candidate,
+};
 use crate::media_delivery::{MediaWriteError, TrackWriter};
 use crate::media_egress::{
     EgressLookup, MediaEgressRegistry, MediaEgressStream, MediaPacketKind, MediaTerminalDropReason,
@@ -88,6 +91,8 @@ use crate::sdp_helpers::{
     description_candidates, extract_sdp_pwd, extract_sdp_ufrag, filter_sdp_candidates,
     inspect_offered_video_sections, offer_restarts_ice, stabilize_offer_extensions,
 };
+use crate::upstream_feedback::{FeedbackOutcome, UpstreamFeedback};
+use crate::upstream_timing_diagnostic::{TwccChunk, TwccFeedback, TwccRecvDelta};
 
 use crate::video_startup::VideoReceiverRecoveryState;
 use noxa_webrtc_nackgen::{
@@ -703,6 +708,9 @@ struct EgressGuardInterceptor {
     late: LateWrites,
     audio_ssrcs: HashSet<u32>,
     clock_rates: HashMap<u32, u32>,
+    upstream: Arc<UpstreamFeedback>,
+    /// Extension that carries the transport-wide number, by received stream.
+    received_twcc_ext: HashMap<u32, u8>,
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
 }
@@ -714,6 +722,7 @@ impl EgressGuardInterceptor {
         bwe: Arc<SendSideBwe>,
         pacer: Arc<MediaPacer>,
         late: LateWrites,
+        upstream: Arc<UpstreamFeedback>,
     ) -> Self {
         Self {
             peer_instance_id,
@@ -729,6 +738,8 @@ impl EgressGuardInterceptor {
             late,
             audio_ssrcs: HashSet::new(),
             clock_rates: HashMap::new(),
+            upstream,
+            received_twcc_ext: HashMap::new(),
             read: VecDeque::new(),
             write: VecDeque::new(),
         }
@@ -797,6 +808,44 @@ fn convert_twcc(fb: &RtcTransportLayerCc) -> noxa_cc::TransportLayerCc {
     }
 }
 
+/// The report as a timing capture keeps it.
+fn timing_twcc(fb: &RtcTransportLayerCc) -> TwccFeedback {
+    TwccFeedback {
+        sender_ssrc: fb.sender_ssrc,
+        media_ssrc: fb.media_ssrc,
+        base_sequence_number: fb.base_sequence_number,
+        packet_status_count: fb.packet_status_count,
+        reference_time: fb.reference_time,
+        fb_pkt_count: fb.fb_pkt_count,
+        packet_chunks: fb
+            .packet_chunks
+            .iter()
+            .map(|chunk| match chunk {
+                RtcTwccChunk::RunLengthChunk(c) => TwccChunk::RunLength {
+                    chunk_type: 0,
+                    packet_status_symbol: c.packet_status_symbol as u16,
+                    run_length: c.run_length,
+                },
+                RtcTwccChunk::StatusVectorChunk(c) => TwccChunk::StatusVector {
+                    chunk_type: 1,
+                    symbol_size: c.symbol_size as u16,
+                    symbol_list: c.symbol_list.iter().map(|s| *s as u16).collect(),
+                },
+            })
+            .collect(),
+        recv_deltas: fb
+            .recv_deltas
+            .iter()
+            .map(|d| {
+                Some(TwccRecvDelta {
+                    kind: d.type_tcc_packet as u16,
+                    delta_us: d.delta,
+                })
+            })
+            .collect(),
+    }
+}
+
 fn to_cc_header(h: &rtc::rtp::header::Header) -> noxa_cc::Header {
     noxa_cc::Header {
         sequence_number: h.sequence_number,
@@ -821,7 +870,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), RtcError> {
-        if let Packet::Rtcp(ref pkts) = msg.message.packet {
+        if let Packet::Rtp(ref packet) = msg.message.packet {
+            self.upstream
+                .received(&packet.header, &self.received_twcc_ext, now_time());
+        } else if let Packet::Rtcp(ref pkts) = msg.message.packet {
             let now = now_time();
             for pkt in pkts {
                 if let Some(twcc) = pkt.as_any().downcast_ref::<RtcTransportLayerCc>() {
@@ -1081,6 +1133,14 @@ impl EgressGuardInterceptor {
                 self.write.push_back(msg);
             }
             Packet::Rtcp(ref mut pkts) => {
+                let feedback: Vec<TwccFeedback> = pkts
+                    .iter()
+                    .filter_map(|pkt| pkt.as_any().downcast_ref::<RtcTransportLayerCc>())
+                    .map(timing_twcc)
+                    .collect();
+                if !feedback.is_empty() {
+                    self.upstream.begin(&feedback, now_time());
+                }
                 // The library reports on the clock of this server. A stream of
                 // the router reports on the clock of the person it carries.
                 if let Some(ref reg) = self.egress {
@@ -1159,8 +1219,16 @@ impl Interceptor for EgressGuardInterceptor {
         }
     }
 
-    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, info: &StreamInfo) {
+        if let Some(id) = twcc_extension_id(info) {
+            self.received_twcc_ext.insert(info.ssrc, id);
+        }
+    }
+
+    fn unbind_remote_stream(&mut self, info: &StreamInfo) {
+        self.received_twcc_ext.remove(&info.ssrc);
+        self.upstream.unbound(info.ssrc, now_time());
+    }
 }
 
 /// Registers the SFU's audio/video codecs according to `enable_av1`, `bounds`,
@@ -1283,6 +1351,7 @@ pub(crate) fn build_rtc_peer_connection(
     pacer: Arc<MediaPacer>,
     released_repairs: ReleasedRepairs,
     late_writes: LateWrites,
+    upstream: Arc<UpstreamFeedback>,
 ) -> Result<RTCPeerConnection, PeerError> {
     let mut media = MediaEngine::default();
     register_media_engine_codecs(&mut media, enable_av1, bounds, policy)?;
@@ -1296,6 +1365,7 @@ pub(crate) fn build_rtc_peer_connection(
                 bwe,
                 Arc::clone(&pacer),
                 late_writes,
+                upstream,
             ),
         )
         .with(Slot::Pacer, RepairPacer::new(pacer, released_repairs))
@@ -1916,6 +1986,7 @@ pub(crate) struct QueuedFeedback {
     data: BytesMut,
     to: SocketAddr,
     at: Instant,
+    upstream: Arc<UpstreamFeedback>,
 }
 
 /// Writes bandwidth feedback on its own thread, so that a slow write does not
@@ -1926,12 +1997,22 @@ pub(crate) fn spawn_feedback_writer(socket: Arc<MediaUdpSocket>) -> SyncSender<Q
     let (tx, rx) = std::sync::mpsc::sync_channel::<QueuedFeedback>(1024);
     thread::spawn(move || {
         for report in rx {
-            if report.at.elapsed() < FEEDBACK_MAX_AGE {
-                let _ = socket.send_to(&report.data, report.to);
-            }
+            let outcome = if report.at.elapsed() < FEEDBACK_MAX_AGE {
+                feedback_outcome(&socket.send_to(&report.data, report.to))
+            } else {
+                FeedbackOutcome::Expired
+            };
+            report.upstream.end(outcome, now_time());
         }
     });
     tx
+}
+
+fn feedback_outcome(sent: &std::io::Result<usize>) -> FeedbackOutcome {
+    match sent {
+        Ok(n) => FeedbackOutcome::Written(*n),
+        Err(_) => FeedbackOutcome::Failed,
+    }
 }
 
 /// Whether an encrypted datagram starts with transport-wide feedback; SRTCP
@@ -1959,6 +2040,7 @@ pub(crate) struct PeerInner {
     late_writes: LateWrites,
     /// Set when one thread reads for several peers.
     pub(crate) feedback: OnceLock<SyncSender<QueuedFeedback>>,
+    pub(crate) upstream: Arc<UpstreamFeedback>,
     video_recovery: Mutex<VideoReceiverRecoveryState>,
     candidates: Mutex<CandidateState>,
     callbacks: Mutex<PeerCallbacks>,
@@ -1977,17 +2059,29 @@ impl PeerInner {
     ) -> Result<(), PeerError> {
         let mut first_err: Option<PeerError> = None;
         for (data, to) in datagrams {
+            let feedback = is_bandwidth_feedback(&data);
             if !self.remote_policy.permits(to.ip()) {
+                if feedback {
+                    self.upstream.end(FeedbackOutcome::Failed, now_time());
+                }
                 continue;
             }
-            if is_bandwidth_feedback(&data)
-                && let Some(queue) = self.feedback.get()
-            {
-                let at = Instant::now();
-                let _ = queue.try_send(QueuedFeedback { data, to, at });
+            if feedback && let Some(queue) = self.feedback.get() {
+                let report = QueuedFeedback {
+                    data,
+                    to,
+                    at: Instant::now(),
+                    upstream: Arc::clone(&self.upstream),
+                };
+                if queue.try_send(report).is_err() {
+                    self.upstream.end(FeedbackOutcome::QueueFull, now_time());
+                }
                 continue;
             }
             let sent = self.socket.send_to(&data, to);
+            if feedback {
+                self.upstream.end(feedback_outcome(&sent), now_time());
+            }
             if self.settle_late_write(&data, &sent) {
                 continue;
             }
@@ -2679,6 +2773,7 @@ impl PeerConnectionWrapper {
         }));
         let released_repairs = ReleasedRepairs::default();
         let late_writes = LateWrites::default();
+        let upstream = Arc::new(UpstreamFeedback::new(now_time()));
         let pc = build_rtc_peer_connection(
             peer_instance_id,
             certificate,
@@ -2691,6 +2786,7 @@ impl PeerConnectionWrapper {
             Arc::clone(&pacer),
             Arc::clone(&released_repairs),
             Arc::clone(&late_writes),
+            Arc::clone(&upstream),
         )?;
         let sock_port = socket.local_addr().port();
         let local_candidate_addrs: Vec<SocketAddr> = local_candidate_lines
@@ -2745,6 +2841,7 @@ impl PeerConnectionWrapper {
             released_repairs,
             late_writes,
             feedback: OnceLock::new(),
+            upstream,
             video_recovery: Mutex::default(),
             candidates: Mutex::new(CandidateState::default()),
             callbacks: Mutex::new(PeerCallbacks {
@@ -3465,6 +3562,58 @@ impl PeerConnectionWrapper {
         self.inner.send_datagrams(outbound)
     }
 
+    /// The network path ICE chose, for the operator
+    /// (`stream_operator_route.go:readSelectedStreamRoute`). Never contains a
+    /// password.
+    pub(crate) fn selected_route(
+        &self,
+    ) -> Result<SelectedStreamRoute, StreamRouteUnavailableError> {
+        let candidate = |c: &RTCIceCandidate| {
+            validate_stream_route_candidate(
+                c.component,
+                &c.address,
+                c.port,
+                &c.protocol.to_string(),
+                &c.typ.to_string(),
+            )
+            .ok_or(StreamRouteUnavailableError)
+        };
+        let mut st = self.inner.pc.lock().unwrap_or_else(|e| e.into_inner());
+        if st.connection_state != ConnectionState::Connected {
+            return Err(StreamRouteUnavailableError);
+        }
+        let receiver = st
+            .receivers
+            .values()
+            .next()
+            .map(|meta| meta.receiver_id)
+            .ok_or(StreamRouteUnavailableError)?;
+        let receiver = st
+            .pc
+            .rtp_receiver(receiver)
+            .ok_or(StreamRouteUnavailableError)?;
+        let ice = receiver
+            .transport()
+            .ok_or(StreamRouteUnavailableError)?
+            .ice_transport();
+        let pair = ice
+            .get_selected_candidate_pair()
+            .ok_or(StreamRouteUnavailableError)?;
+        let local = ice
+            .get_local_parameters()
+            .ok_or(StreamRouteUnavailableError)?;
+        let remote = ice
+            .get_remote_parameters()
+            .ok_or(StreamRouteUnavailableError)?;
+        Ok(SelectedStreamRoute {
+            peer_id: format!("peer-{}", self.inner.peer_instance_id),
+            local_ufrag: local.username_fragment,
+            remote_ufrag: remote.username_fragment,
+            local: candidate(pair.local())?,
+            remote: candidate(pair.remote())?,
+        })
+    }
+
     /// Reads per-outbound-track RTCP Receiver Report measurements
     /// (`peer.go:ReceiverReports`).
     pub fn receiver_reports(&self) -> Vec<ReceiverReportStats> {
@@ -3578,6 +3727,7 @@ impl PeerConnectionWrapper {
 
         self.inner.rtt_tracker.close();
         self.inner.pacer.close();
+        self.inner.upstream.close(now_time());
         let _ = self.inner.bwe.close();
         let outbound = {
             let mut st = self.inner.pc.lock().unwrap_or_else(|e| e.into_inner());

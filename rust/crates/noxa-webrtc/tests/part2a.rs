@@ -535,21 +535,25 @@ fn diagnostics_stream_timing_coordinator_and_nack_limits() {
         ingress_started_at: 1000,
     };
     let armed = coord
-        .handle_action(treq.clone(), "arm", base, |_| Ok(diag.clone()))
+        .handle_action(treq.clone(), "arm", base, |_| Ok(diag.clone()), Ok)
         .unwrap();
     assert_eq!(armed.reason, "recording");
     // Second arm fails while active
     assert_eq!(
         coord
-            .handle_action(treq.clone(), "arm", base, |_| Ok(diag.clone()))
+            .handle_action(treq.clone(), "arm", base, |_| Ok(diag.clone()), Ok)
             .unwrap_err(),
         StreamRouteUnavailableError
     );
     // Read with route mismatch stops with route_changed
     let read_res = coord
-        .handle_action(treq.clone(), "read", base.add(SECOND), |_| {
-            Err(StreamRouteUnavailableError)
-        })
+        .handle_action(
+            treq.clone(),
+            "read",
+            base.add(SECOND),
+            |_| Err(StreamRouteUnavailableError),
+            Ok,
+        )
         .unwrap();
     assert_eq!(read_res.reason, "route_changed");
 

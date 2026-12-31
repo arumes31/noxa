@@ -32,8 +32,7 @@ use noxa_webrtc::{
     CanTalkFn, CanVideoFn, LocalCandidateCallback, OfferSenderFn, OnSpeakingFn,
     PeerConnectedCallback, PeerError, PublisherAccess, PublisherGuardFn, SLOT_SCREEN,
     StreamRouteDiagnostics, StreamRouteRequest, StreamTimingDiagnostics, StreamTimingRequest,
-    UpstreamTimingSession, VideoPublication, Voice as WebRtcVoice, native_peer_id, now_time,
-    system_time, unix_milli,
+    VideoPublication, Voice as WebRtcVoice, native_peer_id,
 };
 use serde::Serialize;
 
@@ -743,87 +742,26 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
         generation: u64,
         session: u64,
     ) -> Result<VideoStreamDiagnostics, String> {
-        let valid = self
-            .voice
-            .video_publications(subscriber)
-            .into_iter()
-            .any(|p| p.publisher_id == publisher && p.slot == slot && p.generation == generation);
-        if !valid {
-            return Err("stream publication not found".to_string());
-        }
-        Ok(VideoStreamDiagnostics {
-            publisher_id: publisher.to_string(),
-            slot: slot.to_string(),
-            generation,
-            session,
-            sampled_at: unix_milli(system_time()),
-            ..Default::default()
-        })
+        self.voice
+            .router()
+            .stream_diagnostics(subscriber, publisher, slot, generation, session)
+            .map_err(|e| e.to_string())
     }
 
     fn video_operator_diagnostics(&self) -> Option<VideoOperatorDiagnostics> {
-        let (sampled_at, truncated, raw_pubs) =
-            self.voice.router().video_operator_diagnostics_snapshot(
-                noxa_netproto::MAX_VIDEO_OPERATOR_PUBLICATIONS,
-                noxa_netproto::MAX_VIDEO_OPERATOR_VIEWERS,
-            );
-        let publications = raw_pubs
-            .into_iter()
-            .map(
-                |(publisher_id, slot, generation, channel_id, viewers_truncated, raw_viewers)| {
-                    let viewers = raw_viewers
-                        .into_iter()
-                        .map(
-                            |(client_id, output_exists)| noxa_netproto::VideoOperatorViewer {
-                                client_id,
-                                watching: true,
-                                output_exists,
-                                output_active: output_exists,
-                                ..Default::default()
-                            },
-                        )
-                        .collect();
-                    noxa_netproto::VideoOperatorPublication {
-                        publisher_id,
-                        slot,
-                        generation,
-                        channel_id,
-                        viewers,
-                        viewers_truncated,
-                        ..Default::default()
-                    }
-                },
-            )
-            .collect();
-        Some(VideoOperatorDiagnostics {
-            sampled_at,
-            publications,
-            truncated,
-        })
+        Some(self.voice.router().video_operator_diagnostics())
     }
 
     fn voice_diagnostics(&self, client_id: &str) -> Option<VoiceTransportDiagnostics> {
-        let conn_state = self
-            .voice
-            .engine()
-            .peer_connection(client_id)
-            .map(|pc| format!("{:?}", pc.connection_state()).to_ascii_lowercase())
-            .unwrap_or_else(|| "disconnected".to_string());
-        let receiver_reports = self
-            .voice
-            .router()
-            .voice_receiver_reports(client_id)
-            .into_iter()
-            .map(|(publisher_id, slot)| noxa_netproto::VoiceServerTrack {
-                publisher_id,
-                slot,
-                ..Default::default()
-            })
-            .collect();
+        let connection_state = self.voice.engine().peer_connection(client_id).map_or_else(
+            || "disconnected".to_string(),
+            |pc| format!("{:?}", pc.connection_state()).to_ascii_lowercase(),
+        );
+        let router = self.voice.router();
         Some(VoiceTransportDiagnostics {
-            connection_state: conn_state,
-            receiver_reports,
-            paths: Vec::new(),
+            connection_state,
+            receiver_reports: router.voice_receiver_reports(client_id),
+            paths: router.voice_media_paths(client_id),
         })
     }
 
@@ -831,35 +769,10 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
         &self,
         req: &StreamRouteRequest,
     ) -> Result<StreamRouteDiagnostics, String> {
-        let Some(channel_id) = self.voice.router().channel_of(&req.publisher_id) else {
-            return Err("stream route unavailable".to_string());
-        };
-        let active = self
-            .voice
-            .video_publications(&req.publisher_id)
-            .into_iter()
-            .any(|p| {
-                p.publisher_id == req.publisher_id
-                    && p.slot == req.slot
-                    && (req.generation == 0 || p.generation == req.generation)
-            });
-        if !active {
-            return Err("stream route unavailable".to_string());
-        }
-        Ok(StreamRouteDiagnostics {
-            sampled_at: unix_milli(system_time()),
-            publisher_id: req.publisher_id.clone(),
-            slot: req.slot.clone(),
-            generation: req.generation,
-            channel_id,
-            ssrc: req.ssrc,
-            rid: String::new(),
-            ingress_started_at: 0,
-            peer_id: req.publisher_id.clone(),
-            route_token: req.route_token.clone(),
-            local: Default::default(),
-            remote: Default::default(),
-        })
+        self.voice
+            .router()
+            .stream_route(req)
+            .map_err(|e| e.to_string())
     }
 
     fn stream_timing_diagnostics(
@@ -867,35 +780,10 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
         req: &StreamTimingRequest,
         action: &str,
     ) -> Result<StreamTimingDiagnostics, String> {
-        let now = now_time();
-        let mut guard = self
-            .voice
+        self.voice
             .router()
-            .timing_diagnostic()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match action {
-            "start" => {
-                let sess = UpstreamTimingSession::new(req.clone(), now, false);
-                let snap = sess.snapshot(now);
-                *guard = Some(sess);
-                Ok(snap)
-            }
-            "stop" => {
-                let Some(sess) = guard.as_ref() else {
-                    return Err("timing unavailable".to_string());
-                };
-                sess.stop("operator_stop", now);
-                Ok(sess.snapshot(now))
-            }
-            "read" | "" => {
-                let Some(sess) = guard.as_ref() else {
-                    return Err("timing unavailable".to_string());
-                };
-                Ok(sess.snapshot(now))
-            }
-            other => Err(format!("unsupported timing action: {other}")),
-        }
+            .stream_timing(req, action)
+            .map_err(|e| e.to_string())
     }
 
     fn video_preview(

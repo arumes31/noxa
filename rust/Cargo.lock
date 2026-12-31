@@ -4290,6 +4290,7 @@ dependencies = [
  "noxa-gocompat-time",
  "noxa-keyframe",
  "noxa-mediacc-gcc",
+ "noxa-netproto",
  "noxa-safecast",
  "noxa-traffic",
  "noxa-webrtc-nackgen",

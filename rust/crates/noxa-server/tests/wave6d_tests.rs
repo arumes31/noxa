@@ -5361,7 +5361,13 @@ async fn cr_review2_all_findings_recording_loopback_preview_diag_connecting_limi
     // Production diagnostics adapter reports real data instead of inherited defaults.
     assert!(voice_backend.supports_stream_diagnostics());
     let sdiag = voice_backend
-        .stream_diagnostics("sub-1", "pub-1", SLOT_SCREEN, g2, 1)
+        .stream_diagnostics(
+            "sub-1",
+            "pub-1",
+            SLOT_SCREEN,
+            g2,
+            router.video_watch_session("sub-1"),
+        )
         .expect("stream diagnostics");
     assert_eq!(sdiag.publisher_id, "pub-1");
     assert_eq!(sdiag.generation, g2);
@@ -5374,33 +5380,27 @@ async fn cr_review2_all_findings_recording_loopback_preview_diag_connecting_limi
         .voice_diagnostics("pub-1")
         .expect("voice diagnostics");
     assert_eq!(vdiag.connection_state, "disconnected");
-    let route = voice_backend
-        .stream_route_diagnostics(&StreamRouteRequest {
-            publisher_id: "pub-1".to_string(),
-            slot: SLOT_SCREEN.to_string(),
-            generation: g2,
-            ssrc: 1234,
-            route_token: "tok".to_string(),
-        })
-        .expect("route diagnostics");
-    assert_eq!(route.channel_id, 1);
-    let timing = voice_backend
-        .stream_timing_diagnostics(
-            &StreamTimingRequest {
-                route: StreamRouteRequest {
-                    publisher_id: "pub-1".to_string(),
-                    slot: SLOT_SCREEN.to_string(),
-                    generation: g2,
-                    ssrc: 1234,
-                    route_token: "tok".to_string(),
-                },
-                peer_id: "pub-1".to_string(),
-                ingress_started_at: 1,
-            },
-            "start",
-        )
-        .expect("timing start");
-    assert_eq!(timing.generation, g2);
+    // Nothing is sent and nobody is connected: no made-up route or capture.
+    let route = StreamRouteRequest {
+        publisher_id: "pub-1".to_string(),
+        slot: SLOT_SCREEN.to_string(),
+        generation: g2,
+        ssrc: 1234,
+        route_token: "tok".to_string(),
+    };
+    assert!(voice_backend.stream_route_diagnostics(&route).is_err());
+    let timing = StreamTimingRequest {
+        route,
+        peer_id: "pub-1".to_string(),
+        ingress_started_at: 1,
+    };
+    for action in ["arm", "read", "stop"] {
+        assert!(
+            voice_backend
+                .stream_timing_diagnostics(&timing, action)
+                .is_err()
+        );
+    }
 
     // 3. Major #4 (parent_id + order_index in recording channel_updated),
     //    Major #5 (RECORD_CHANNEL revocation stops active recording),

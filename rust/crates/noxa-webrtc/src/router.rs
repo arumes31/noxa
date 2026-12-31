@@ -24,8 +24,8 @@ use crate::codec::{
 };
 use crate::context_rwmutex::{CancelFlag, ContextWriteGuard, LockError};
 use crate::diagnostics::{
-    AudioIngressDiagnostic, KeyframeRequestOutcome, KeyframeRequestReason, VideoIngressDiagnostic,
-    diagnostic_video_rid,
+    AudioIngressDiagnostic, KeyframeRequestOutcome, KeyframeRequestReason, ReadStageTracker,
+    StreamTimingCoordinator, VideoIngressDiagnostic, diagnostic_video_rid,
 };
 use crate::h264_forward::H264ForwardFrame;
 use crate::h265_forward::H265ForwardFrame;
@@ -47,8 +47,8 @@ use crate::peer::{
 use crate::peer_video_repair_rtt::VideoRepairRttHandle;
 use crate::rtp::{
     KEYFRAME_REQUEST_WINDOW, MILLISECOND, MIME_TYPE_H264, MIME_TYPE_H265, MIME_TYPE_OPUS,
-    MIME_TYPE_VP8, RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket, SECOND, SLOT_CAM,
-    SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, is_video_padding, now_time,
+    MIME_TYPE_VP8, ReceptionReport, RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket,
+    SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, is_video_padding, now_time,
 };
 use crate::scopes::{
     EchoScope, MediaScopeMode, WhisperConfig, WhisperScopeTable, gated_media_scope, sanitize_offer,
@@ -58,7 +58,6 @@ use crate::sdp_helpers::{
     PeerError, SLOT_SEP, default_slot, is_default_slot, native_slot, slot_diff, slot_is_video,
     slot_stream_id, slot_track_id,
 };
-use crate::upstream_timing_diagnostic::UpstreamTimingSession;
 use crate::video_gop_cache::{
     GopBackfillQueue, GopCache, GopRefillTracker, gop_cacheable, inject_gop,
 };
@@ -71,6 +70,8 @@ use crate::video_watch::{
     PublisherAccess, StartupOutputState, VideoPublication, VideoWatchError, VideoWatchManager,
     VideoWatchPairs, layer_fallback, quality_to_rid, watch_slot,
 };
+
+mod operator;
 
 // ---------------------------------------------------------------------------
 // Voice Activity Detection (`router_voice_forward.go`)
@@ -258,6 +259,8 @@ struct PubSlot {
     egress_binding_id: String,
     pacer: Option<Arc<MediaPacer>>,
     audio_mu: Mutex<AudioContinuity>,
+    /// Latest report of the listener about this voice.
+    receiver_report: Mutex<Option<(ReceptionReport, Time)>>,
     video_mu: Mutex<PubSlotVideoState>,
     video_source: AtomicU32,
     video_startup_epoch: AtomicU64,
@@ -299,6 +302,7 @@ impl PubSlot {
             egress_binding_id,
             pacer,
             audio_mu: Mutex::new(AudioContinuity::new()),
+            receiver_report: Mutex::new(None),
             video_mu: Mutex::new(PubSlotVideoState {
                 continuity: VideoContinuity::new(),
                 watch_epoch: 0,
@@ -472,7 +476,7 @@ pub struct Router {
     video_limits: Arc<VideoLimitsState>,
     video_previews: VideoPreviewCache,
     source_timing: Arc<SourceTimingTable>,
-    timing_diagnostic: Mutex<Option<UpstreamTimingSession>>,
+    timing: StreamTimingCoordinator,
     keyframe_mu: Mutex<HashMap<u32, Time>>,
     keyframe_write_mu: Arc<Mutex<HashSet<u32>>>,
     voice_handlers: RwLock<VoiceHandlers>,
@@ -491,7 +495,7 @@ impl Router {
             video_limits: Arc::new(VideoLimitsState::new()),
             video_previews: VideoPreviewCache::new(),
             source_timing: Arc::new(SourceTimingTable::new()),
-            timing_diagnostic: Mutex::new(None),
+            timing: StreamTimingCoordinator::new(),
             keyframe_mu: Mutex::new(HashMap::new()),
             keyframe_write_mu: Arc::new(Mutex::new(HashSet::new())),
             voice_handlers: RwLock::new(VoiceHandlers {
@@ -1278,7 +1282,9 @@ impl Router {
                         now_time(),
                     );
                 }
-                InboundRtcp::ReceiverReports(_) => {}
+                InboundRtcp::ReceiverReports(reports) => {
+                    router.record_audio_reports(&cid_for_rtcp, &reports);
+                }
             }
         }));
 
@@ -3024,99 +3030,6 @@ impl Router {
         &self.source_timing
     }
 
-    pub fn timing_diagnostic(&self) -> &Mutex<Option<UpstreamTimingSession>> {
-        &self.timing_diagnostic
-    }
-
-    /// Snapshots active publications and viewers for operator `/debug/streams`
-    /// diagnostics as `(sampled_at_ms, truncated, publications)` where each
-    /// publication is `(publisher_id, slot, generation, channel_id, viewers_truncated, viewers)`
-    /// and each viewer is `(client_id, output_exists)`.
-    #[allow(clippy::type_complexity)]
-    pub fn video_operator_diagnostics_snapshot(
-        &self,
-        max_publications: usize,
-        max_viewers: usize,
-    ) -> (
-        i64,
-        bool,
-        Vec<(String, String, u64, i64, bool, Vec<(String, bool)>)>,
-    ) {
-        let now_ms = crate::rtp::unix_milli(now_time());
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let wm = self.watch_mgr.read().unwrap_or_else(|e| e.into_inner());
-        let mut all_pubs: Vec<(String, String, u64, i64)> = Vec::new();
-        for (client_id, &ch_id) in &st.client_chan {
-            for pub_item in wm.video_publications(client_id) {
-                if pub_item.publisher_id == *client_id {
-                    all_pubs.push((
-                        pub_item.publisher_id,
-                        pub_item.slot,
-                        pub_item.generation,
-                        ch_id,
-                    ));
-                }
-            }
-        }
-        all_pubs.sort();
-        all_pubs.dedup();
-        let truncated = all_pubs.len() > max_publications;
-        all_pubs.truncate(max_publications);
-
-        let mut publications = Vec::with_capacity(all_pubs.len());
-        for (publisher_id, slot, generation, channel_id) in all_pubs {
-            let mut viewers = Vec::new();
-            let mut viewers_truncated = false;
-            if let Some(members) = st.members.get(&channel_id) {
-                for sub_id in members {
-                    if sub_id == &publisher_id {
-                        continue;
-                    }
-                    let (watching_pairs, _) = wm.video_watch_pairs(sub_id);
-                    let watching = watching_pairs
-                        .iter()
-                        .any(|(p, s)| p == &publisher_id && s == &slot);
-                    if !watching {
-                        continue;
-                    }
-                    if viewers.len() >= max_viewers {
-                        viewers_truncated = true;
-                        break;
-                    }
-                    let output_exists = st
-                        .pub_tracks
-                        .get(sub_id)
-                        .and_then(|m| m.get(&publisher_id))
-                        .is_some_and(|pt| pt.video.contains_key(&slot));
-                    viewers.push((sub_id.clone(), output_exists));
-                }
-            }
-            publications.push((
-                publisher_id,
-                slot,
-                generation,
-                channel_id,
-                viewers_truncated,
-                viewers,
-            ));
-        }
-        (now_ms, truncated, publications)
-    }
-
-    /// Snapshots active audio output `(publisher_id, slot)` tracks for `client_id`.
-    pub fn voice_receiver_reports(&self, client_id: &str) -> Vec<(String, String)> {
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        if let Some(by_pub) = st.pub_tracks.get(client_id) {
-            for (pub_id, pt) in by_pub {
-                for slot in pt.audio.keys() {
-                    out.push((pub_id.clone(), slot.clone()));
-                }
-            }
-        }
-        out
-    }
-
     /// Sets subscriber's preferred simulcast quality (`"high"`, `"mid"`, `"low"`)
     /// (`router_video_forward.go:SetVideoQuality`).
     pub fn set_video_quality(&self, client_id: &str, quality: &str) -> Result<(), String> {
@@ -3961,7 +3874,7 @@ impl Router {
         let emit_source = owned_source.clone();
         let emit_pipe = Arc::clone(&pipeline);
 
-        let dispatch = VideoIngressDispatch::new(
+        let dispatch = Arc::new(VideoIngressDispatch::new(
             Arc::new(move || dispatch_live.load(Ordering::Acquire)),
             Arc::new(
                 move |pkt: RtpPacket,
@@ -4246,8 +4159,12 @@ impl Router {
                     );
                 },
             ),
-        );
+        ));
+        if let Some(ref diag) = ingress {
+            diag.set_dispatch(&dispatch);
+        }
 
+        let mut reads = ReadStageTracker::default();
         let repair_poll = Duration::from_nanos(VIDEO_REPAIR_POLL as u64);
         let mut rtt_handle: Option<(u64, VideoRepairRttHandle)> = None;
         loop {
@@ -4258,7 +4175,9 @@ impl Router {
             if discarded > 0 {
                 dispatch.discard_recovery(discarded as usize);
             }
-            let read_res = if reorder.pending_count() > 0 {
+            let repairing = reorder.pending_count() > 0;
+            let started = reads.begin(ingress.as_deref(), repairing);
+            let read_res = if repairing {
                 track.read_rtp_timeout_with_codec(repair_poll)
             } else {
                 match track.read_rtp_with_codec() {
@@ -4267,6 +4186,14 @@ impl Router {
                 }
             };
             let now = now_time();
+            if let Some(entered) = started {
+                let result = match read_res {
+                    Ok(Some(_)) => "packet",
+                    Ok(None) => "timeout",
+                    Err(_) => "error",
+                };
+                reads.end(repairing, entered, now, result);
+            }
             match read_res {
                 Ok(Some((pkt, codec_params))) => {
                     if !live.load(Ordering::Acquire) {
@@ -4309,6 +4236,12 @@ impl Router {
             }
         }
         let end_now = now_time();
+        let reason = if live.load(Ordering::Acquire) {
+            "track_ended"
+        } else {
+            "source_replaced"
+        };
+        reads.finish(reason, end_now);
         reorder.flush_formats(end_now, true, |ordered, cap| {
             dispatch.enqueue(&ordered, &cap);
         });

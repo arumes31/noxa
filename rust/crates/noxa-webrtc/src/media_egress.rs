@@ -723,6 +723,40 @@ impl MediaEgressStream {
             .snapshot(now)
     }
 
+    /// What viewers of `publication` were sent since `watch_epoch` began;
+    /// `None` until something was (`video_diagnostics.go:StreamDiagnostics`).
+    pub(crate) fn forward_snapshot(
+        &self,
+        publication: u64,
+        watch_epoch: u64,
+        now: Time,
+    ) -> Option<(
+        noxa_netproto::VideoStreamForwardDiagnostics,
+        noxa_netproto::VideoRtxRepairDiagnostics,
+    )> {
+        let d = self
+            .video_diagnostic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if d.publication != publication || d.watch_epoch != watch_epoch || d.stage.last.is_zero() {
+            return None;
+        }
+        Some((
+            noxa_netproto::VideoStreamForwardDiagnostics {
+                source_ssrc: d.source_ssrc,
+                rid: d.rid.clone(),
+                output_ssrc: self.output_ssrc(),
+                stage: d.stage.snapshot(now).into(),
+            },
+            noxa_netproto::VideoRtxRepairDiagnostics {
+                first_repairs: d.repairs.first_repairs,
+                repeat_repairs: d.repairs.repeat_repairs,
+                repeat_gap_histogram: d.repairs.repeat_gap_histogram,
+                max_repeat_gap_us: d.repairs.max_repeat_gap_us,
+            },
+        ))
+    }
+
     pub fn rtx_repair_snapshot(&self) -> VideoRtxRepairDiagnostics {
         self.video_diagnostic
             .lock()

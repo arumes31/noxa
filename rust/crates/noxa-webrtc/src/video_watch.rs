@@ -184,6 +184,14 @@ struct VideoWatch {
     startup_retry: Time,
 }
 
+/// A watch of the current publication and session.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CurrentWatch {
+    pub(crate) revision: u64,
+    pub(crate) epoch: u64,
+    pub(crate) active: bool,
+}
+
 /// Transport/output readiness input for [`VideoWatchManager::flush_watch_startup`].
 #[derive(Debug, Clone, Default)]
 pub struct StartupOutputState {
@@ -882,6 +890,46 @@ impl VideoWatchManager {
 
     /// Lists active `(publisher, slot)` pairs watched by `client_id` and active
     /// `(subscriber, slot)` pairs watching `client_id` (`videoWatchPairs`).
+    pub(crate) fn current_session(&self, subscriber: &str) -> u64 {
+        self.watch_sessions.get(subscriber).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn current_publications(&self) -> impl Iterator<Item = (&str, &str, u64)> {
+        self.publications
+            .iter()
+            .map(|(key, &generation)| (key.publisher.as_str(), key.slot.as_str(), generation))
+    }
+
+    pub(crate) fn current_publication(&self, publisher: &str, slot: &str) -> u64 {
+        self.publications
+            .get(&PublicationKey {
+                publisher: publisher.to_owned(),
+                slot: slot.to_owned(),
+            })
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn current_watch(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+    ) -> Option<CurrentWatch> {
+        let watch = self.watches.get(&WatchKey {
+            subscriber: subscriber.to_owned(),
+            publisher: publisher.to_owned(),
+            slot: slot.to_owned(),
+        })?;
+        (watch.publication == self.current_publication(publisher, slot)
+            && watch.session == self.current_session(subscriber))
+        .then_some(CurrentWatch {
+            revision: watch.revision,
+            epoch: watch.epoch,
+            active: watch.active,
+        })
+    }
+
     pub fn video_watch_pairs(&self, client_id: &str) -> VideoWatchPairs {
         let mut watching = Vec::new();
         let mut watchers = Vec::new();
