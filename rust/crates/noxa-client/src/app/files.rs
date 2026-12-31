@@ -956,19 +956,24 @@ async fn init_file_transfer_on(
     cm: &ConnManager,
     req: &FileTransferInit,
 ) -> Result<(FileTransferInitResponse, FtEndpoint), String> {
+    let snap = transfer_target(cm)?;
     let wanted = Arc::new(());
-    init_file_transfer_while(cm, req, &Arc::downgrade(&wanted)).await
+    init_file_transfer_while(cm, &snap, req, &Arc::downgrade(&wanted)).await
 }
 
-/// Asks for nothing when `wanted` ended before it was this request's turn.
+fn transfer_target(cm: &ConnManager) -> Result<TransferTargetSnapshot, String> {
+    cm.transfer_target_snapshot()
+        .ok_or_else(|| "not connected".to_owned())
+}
+
+/// Asks only the login of `snap`, and nothing when `wanted` ended before it was this
+/// request's turn.
 async fn init_file_transfer_while(
     cm: &ConnManager,
+    snap: &TransferTargetSnapshot,
     req: &FileTransferInit,
     wanted: &Weak<()>,
 ) -> Result<(FileTransferInitResponse, FtEndpoint), String> {
-    let snap = cm
-        .transfer_target_snapshot()
-        .ok_or_else(|| "not connected".to_owned())?;
     let frame = cm
         .request_on_while(
             wanted,
@@ -984,7 +989,7 @@ async fn init_file_transfer_while(
         return Err("not connected".to_owned());
     }
     let init = decode::<FileTransferInitResponse>(Some(&frame)).map_err(|e| e.to_string())?;
-    let ep = resolve_ft_target_from_snapshot(&snap, &init)?;
+    let ep = resolve_ft_target_from_snapshot(snap, &init)?;
     Ok((init, ep))
 }
 
@@ -1841,12 +1846,12 @@ pub async fn ft_get_bytes_in_folder_with_limit(
     };
     // Canceling drops this function. A request dropped before its answer closes the
     // connection, so it runs in its own task. The server forgets an unused answer itself.
+    let snap = transfer_target(cm)?;
     let wanted = Arc::new(());
     let (asking, still_wanted) = (Arc::clone(cm), Arc::downgrade(&wanted));
-    let asked =
-        tokio::spawn(
-            async move { init_file_transfer_while(&asking, &request, &still_wanted).await },
-        );
+    let asked = tokio::spawn(async move {
+        init_file_transfer_while(&asking, &snap, &request, &still_wanted).await
+    });
     let (init, ep) = asked.await.map_err(|e| e.to_string())??;
     let Some((mut cancel_rx, token)) = cm.track_transfer_at(&init.transfer_id, ep.epoch) else {
         return Err(ERR_TRANSFER_CANCELED.to_owned());

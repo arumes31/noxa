@@ -1193,25 +1193,31 @@ async fn chat_attachments_metadata_stages_roundtrip_and_atomic_save() {
             .unwrap();
         });
     }
-    let (cm, ctrl_srv) =
+    let (cm, mut ctrl_srv) =
         make_connected_cm("tab-att", "127.0.0.1:12333", "", Default::default(), None);
-    spawn_mock_control_server(ctrl_srv, |frame| {
-        if MessageType(frame.msg_type) == MSG_FILE_TRANSFER_INIT {
-            return Some(
-                encode(
-                    MSG_FILE_TRANSFER_INIT_RESPONSE,
-                    &FileTransferInitResponse {
-                        transfer_id: "tx-att".to_owned(),
-                        token: "tok".to_owned(),
-                        port: 12334,
-                        tls: false,
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-            );
+    // Reports every request, and answers while nobody holds `answers`.
+    let (asking, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let answers = Arc::new(tokio::sync::Mutex::new(()));
+    let answering = Arc::clone(&answers);
+    tokio::spawn(async move {
+        while let Ok(frame) = read_frame_async(&mut ctrl_srv).await {
+            if MessageType(frame.msg_type) != MSG_FILE_TRANSFER_INIT {
+                continue;
+            }
+            let _ = asking.send(());
+            let _free = answering.lock().await;
+            let response = FileTransferInitResponse {
+                transfer_id: "tx-att".to_owned(),
+                token: "tok".to_owned(),
+                port: 12334,
+                tls: false,
+                ..Default::default()
+            };
+            let reply = encode(MSG_FILE_TRANSFER_INIT_RESPONSE, &response).unwrap();
+            if write_frame_async(&mut ctrl_srv, &reply).await.is_err() {
+                break;
+            }
         }
-        None
     });
     let app = App::with_config(AppConfig {
         ft_dialer: dialer,
@@ -1255,13 +1261,19 @@ async fn chat_attachments_metadata_stages_roundtrip_and_atomic_save() {
     assert!(received.load(Ordering::Relaxed) > 0);
 
     // Canceling ends the download while it waits for the server's answer.
+    while asked.try_recv().is_ok() {}
+    let held = answers.lock().await;
     let (canceled, result) = tokio::join!(
         biased;
         app.fetch_attachment_for_tab(&tab, "open-2", location.clone(), st_name, key_b64, &|_| {}),
-        async { app.cancel_transfer_for_tab(&tab, "open-2") },
+        async {
+            asked.recv().await.unwrap();
+            app.cancel_transfer_for_tab(&tab, "open-2")
+        },
     );
     assert_eq!(canceled.unwrap_err(), ERR_TRANSFER_CANCELED);
     result.unwrap();
+    drop(held);
 
     // The connection stays, and the late answer does not disturb the next file.
     let fetch = app.fetch_attachment_for_tab(&tab, "open-3", location, st_name, key_b64, &|_| {});
