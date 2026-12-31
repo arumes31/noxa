@@ -25,6 +25,9 @@ use crate::widgets::{
 /// Height of the minimal standalone login caption bar (`36px`, matching Go/Wails screenshot).
 pub const LOGIN_CAPTION_HEIGHT: f32 = 36.0;
 
+/// Age in seconds after which an unrefreshed RTT reading is marked stale (`connection-quality.js:34`).
+pub const LATENCY_STALE_SECS: f64 = 15.0;
+
 /// Render the frameless application top bar (`36px` minimal caption on standalone
 /// login, `44px` full workspace chrome once connected).
 pub fn render(
@@ -32,7 +35,7 @@ pub fn render(
     theme: &Theme,
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
-    _anim: &AnimationClock,
+    anim: &AnimationClock,
 ) {
     let c = &theme.colors;
     let bar_rect = ui.max_rect();
@@ -143,7 +146,7 @@ pub fn render(
             }
             let has_latency = state
                 .active_server()
-                .is_some_and(|srv| srv.connected || srv.latency_ms.is_some());
+                .is_some_and(|srv| srv.connected && !srv.reconnecting);
             let show_latency = has_latency
                 && (avail_after_menu - right_budget - add_btn_reserve - min_tabs_w) >= 78.0;
             if show_latency {
@@ -194,6 +197,7 @@ pub fn render(
                                         srv.unread_count,
                                         srv.has_mention,
                                         active,
+                                        anim,
                                     );
                                     if tab_closed {
                                         close_tab = Some(idx);
@@ -243,16 +247,33 @@ pub fn render(
                 ui.add_space(13.0);
 
                 // Notifications bell (`style.css:2405`: 28x28, constant `#13222c` fill,
-                // `#20313e` border, radius 4, numbered `9+` cyan badge)
-                if render_bell_button(ui, theme, state.unread_notifications).clicked() {
+                // `#20313e` border, radius 4, numbered `9+` cyan badge + unread pulse)
+                if render_bell_button(ui, theme, state.unread_notifications, anim).clicked() {
                     actions.push(UiAction::OpenNotifications);
                 }
 
                 // Connection latency / quality pill (`#voice-latency`, `midnight.css:282-286`)
-                // Shown whenever connected (displays "— ms" while awaiting first pong).
+                // Shown whenever connected (displays "— ms" while awaiting first pong,
+                // and transitions to stale after 15 s without a fresh sample).
                 if show_latency && let Some(srv) = state.active_server() {
                     ui.add_space(tools_gap);
-                    if render_latency_pill(ui, theme, srv.latency_ms, srv.quality()).clicked() {
+                    let live_latency = if srv.connected && !srv.reconnecting {
+                        srv.latency_ms
+                    } else {
+                        None
+                    };
+                    let stale = track_latency_stale(
+                        ui.ctx(),
+                        &srv.tab_id,
+                        live_latency,
+                        anim.elapsed_secs(),
+                    );
+                    let quality = if live_latency.is_some() && !stale {
+                        srv.quality()
+                    } else {
+                        ConnectionQuality::Unknown
+                    };
+                    if render_latency_pill(ui, theme, live_latency, quality, stale).clicked() {
                         actions.push(UiAction::OpenVoiceDiagnostics);
                     }
                 }
@@ -384,6 +405,7 @@ fn render_server_tab(
     unread_count: u32,
     has_mention: bool,
     active: bool,
+    anim: &AnimationClock,
 ) -> (bool, bool) {
     let c = &theme.colors;
     let font = theme
@@ -443,17 +465,24 @@ fn render_server_tab(
 
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered() || close_resp.hovered();
-        let fill = if active {
-            c.bg_panel
-        } else if hovered {
-            c.bg_hover
+        let dur = if anim.reduce_motion() { 0.0 } else { 0.15 };
+        let active_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("act"), active, dur);
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("hov"), hovered && !active, dur);
+        let fill = if active_t > 0.01 {
+            crate::theme::blend(c.bg_raised, c.bg_panel, active_t)
+        } else if hover_t > 0.01 {
+            crate::theme::blend(c.bg_raised, c.bg_hover, hover_t)
         } else {
             Color32::TRANSPARENT
         };
-        let border = if active {
-            c.border
-        } else if hovered {
-            c.text_faint
+        let border = if active_t > 0.01 {
+            c.border.gamma_multiply(active_t)
+        } else if hover_t > 0.01 {
+            c.text_faint.gamma_multiply(hover_t)
         } else {
             Color32::TRANSPARENT
         };
@@ -524,6 +553,16 @@ fn render_server_tab(
             } else {
                 c.text_dim
             };
+            if has_mention || unread_count > 0 {
+                let pulse = anim.unread_pulse();
+                let pulse_col = if has_mention { c.accent } else { c.text_dim };
+                ui.painter().rect_stroke(
+                    br.expand(1.5),
+                    CornerRadius::same(9),
+                    Stroke::new(1.5, pulse_col.gamma_multiply(pulse.glow_alpha)),
+                    StrokeKind::Outside,
+                );
+            }
             ui.painter()
                 .rect_filled(br, CornerRadius::same(8), badge_fill);
             ui.painter().galley(
@@ -616,8 +655,13 @@ fn render_alpha_pill(ui: &mut Ui, theme: &Theme, label: &str) -> egui::Response 
 }
 
 /// Notifications bell matching `style.css:2405,2040`:
-/// 28x28 constant `#13222c` fill, `#20313e` border, radius 4, numbered `9+` cyan badge.
-fn render_bell_button(ui: &mut Ui, theme: &Theme, unread: u32) -> egui::Response {
+/// 28x28 constant `#13222c` fill, `#20313e` border, radius 4, numbered `9+` cyan badge + unread pulse.
+fn render_bell_button(
+    ui: &mut Ui,
+    theme: &Theme,
+    unread: u32,
+    anim: &AnimationClock,
+) -> egui::Response {
     let c = &theme.colors;
     let tip = format!("Notifications ({unread} unread)");
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
@@ -669,6 +713,14 @@ fn render_bell_button(ui: &mut Ui, theme: &Theme, unread: u32) -> egui::Response
             let bw = (g.size().x + 6.0).max(14.0);
             let br =
                 Rect::from_center_size(pos2(rect.right() - 2.0, rect.top() + 3.0), vec2(bw, 13.0));
+            let pulse = anim.unread_pulse();
+            paint_glow(
+                ui,
+                br.center(),
+                6.5,
+                4,
+                c.accent.gamma_multiply(pulse.glow_alpha),
+            );
             ui.painter()
                 .rect_filled(br, CornerRadius::same(7), c.accent);
             ui.painter().galley(
@@ -685,25 +737,54 @@ fn render_bell_button(ui: &mut Ui, theme: &Theme, unread: u32) -> egui::Response
         .on_hover_text(tip)
 }
 
+/// Track per-tab latency sample age against [`LATENCY_STALE_SECS`] (15 s).
+fn track_latency_stale(
+    ctx: &egui::Context,
+    tab_id: &str,
+    latency_ms: Option<u32>,
+    now_secs: f64,
+) -> bool {
+    let key = egui::Id::unique(("latency-sample-ts", tab_id));
+    let Some(ms) = latency_ms else {
+        ctx.data_mut(|d| d.remove::<(u32, f64)>(key));
+        return false;
+    };
+    let last_ts = ctx.data_mut(|d| {
+        let entry = d.get_temp_mut_or(key, (ms, now_secs));
+        if entry.0 != ms || now_secs < entry.1 {
+            entry.0 = ms;
+            entry.1 = now_secs;
+        }
+        entry.1
+    });
+    (now_secs - last_ts) >= LATENCY_STALE_SECS
+}
+
 /// `#voice-latency` top-bar pill (`midnight.css:282-286`):
-/// 12px mono, 7px colored dot, "— ms" while waiting, hover fill + underline.
+/// 12px mono, 7px colored dot, "— ms" while waiting, stale state after 15 s, hover fill + underline.
 fn render_latency_pill(
     ui: &mut Ui,
     theme: &Theme,
     latency_ms: Option<u32>,
     quality: ConnectionQuality,
+    stale: bool,
 ) -> egui::Response {
     let c = &theme.colors;
-    let dot = match quality {
-        ConnectionQuality::Good => c.latency_good,
-        ConnectionQuality::Fair => c.warn,
-        ConnectionQuality::Poor => c.danger,
-        ConnectionQuality::Unknown => c.text_faint,
+    let dot = if stale {
+        c.text_faint
+    } else {
+        match quality {
+            ConnectionQuality::Good => c.latency_good,
+            ConnectionQuality::Fair => c.warn,
+            ConnectionQuality::Poor => c.danger,
+            ConnectionQuality::Unknown => c.text_faint,
+        }
     };
     let text = match latency_ms {
         Some(ms) => format!("{ms} ms"),
         None => "— ms".to_owned(),
     };
+    let status_label = if stale { "stale" } else { quality.label() };
     let g_measure =
         ui.painter()
             .layout_no_wrap(text.clone(), theme.typography.mono_font(12.0), c.text_dim);
@@ -713,7 +794,7 @@ fn render_latency_pill(
         WidgetInfo::labeled(
             Role::Button,
             true,
-            format!("Latency {text} ({})", quality.label()),
+            format!("Latency {text} ({status_label})"),
         )
     });
     if ui.is_rect_visible(rect) {
@@ -730,11 +811,17 @@ fn render_latency_pill(
             );
         }
         let dot_c = pos2(rect.left() + 10.0, rect.center().y);
-        if quality != ConnectionQuality::Unknown {
+        if !stale && quality != ConnectionQuality::Unknown {
             paint_glow(ui, dot_c, 3.5, 5, dot.gamma_multiply(0.45));
         }
         ui.painter().circle_filled(dot_c, 3.5, dot);
-        let fg = if resp.hovered() { c.text } else { c.text_dim };
+        let fg = if resp.hovered() {
+            c.text
+        } else if stale {
+            c.text_faint
+        } else {
+            c.text_dim
+        };
         let g = ui
             .painter()
             .layout_no_wrap(text, theme.typography.mono_font(12.0), fg);

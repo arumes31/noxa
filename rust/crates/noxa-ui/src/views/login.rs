@@ -189,6 +189,178 @@ pub fn render(
     });
 }
 
+/// Human-readable classification for a raw server/transport login error (`CONN-015`, `CONN-016`, `START-010`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedLoginError {
+    pub category: &'static str,
+    pub summary: String,
+    pub field: Option<LoginErrorField>,
+    pub offer_update: bool,
+    pub technical_details: Option<String>,
+}
+
+/// Redact obvious inline secret values before displaying raw technical error details.
+pub(crate) fn redact_error_secrets(raw: &str) -> String {
+    let mut out = sanitize_display_text(raw);
+    for key in [
+        "password=",
+        "token=",
+        "secret=",
+        "bearer ",
+        "authorization:",
+    ] {
+        let lower = out.to_ascii_lowercase();
+        if let Some(idx) = lower.find(key) {
+            let start = idx + key.len();
+            let end = out[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | ')' | ']'))
+                .map_or(out.len(), |rel| start + rel);
+            out.replace_range(start..end, "[redacted]");
+        }
+    }
+    out
+}
+
+/// Classify a raw backend/transport login error into a plain-English category,
+/// actionable next step, optional target input field, and collapsible technical details.
+pub fn classify_login_error(raw: &str) -> ClassifiedLoginError {
+    let clean = redact_error_secrets(raw.trim());
+    let low = clean.to_ascii_lowercase();
+
+    if low.contains("client version")
+        || low.contains("minimum version")
+        || low.contains("version too old")
+        || low.contains("upgrade required")
+        || low.contains("update required")
+        || low.contains("outdated client")
+    {
+        return ClassifiedLoginError {
+            category: "Update required",
+            summary: "This server requires a newer version of noXa. Update the client to connect."
+                .to_owned(),
+            field: None,
+            offer_update: true,
+            technical_details: (!clean.is_empty()).then_some(clean),
+        };
+    }
+
+    if low.contains("server password") || low.contains("wrong server pass") {
+        return ClassifiedLoginError {
+            category: "Server password",
+            summary: "This server requires a valid server password. Enter it under Optional details and try again."
+                .to_owned(),
+            field: Some(LoginErrorField::ServerPassword),
+            offer_update: false,
+            technical_details: (!clean.is_empty()).then_some(clean),
+        };
+    }
+
+    if low.contains("invalid password")
+        || low.contains("wrong password")
+        || low.contains("bad password")
+        || low.contains("password required")
+        || low.contains("authentication failed")
+        || low.contains("invalid credentials")
+        || low.contains("unauthorized")
+    {
+        return ClassifiedLoginError {
+            category: "Sign-in failed",
+            summary: "Your account password was not accepted. Check your account login and password under Optional details."
+                .to_owned(),
+            field: Some(LoginErrorField::Password),
+            offer_update: false,
+            technical_details: (!clean.is_empty()).then_some(clean),
+        };
+    }
+
+    if low.contains("nickname")
+        || low.contains("account not found")
+        || low.contains("unknown account")
+        || low.contains("already in use")
+        || low.contains("name taken")
+        || low.contains("guest") && low.contains("disabled")
+    {
+        return ClassifiedLoginError {
+            category: "Account",
+            summary: "Check your account login or guest name — it may be invalid, taken, or disabled on this server."
+                .to_owned(),
+            field: Some(LoginErrorField::Nickname),
+            offer_update: false,
+            technical_details: (!clean.is_empty()).then_some(clean),
+        };
+    }
+
+    if low.contains("banned")
+        || low.contains("kicked")
+        || low.contains("rate limit")
+        || low.contains("too many")
+        || low.contains("server full")
+        || low.contains("server busy")
+        || low.contains("forbidden")
+    {
+        return ClassifiedLoginError {
+            category: "Access denied",
+            summary: "The server declined this connection. Wait a moment or contact the server administrator."
+                .to_owned(),
+            field: None,
+            offer_update: false,
+            technical_details: (!clean.is_empty()).then_some(clean),
+        };
+    }
+
+    if low.contains("tls")
+        || low.contains("certificate")
+        || low.contains("fingerprint")
+        || low.contains("tofu")
+        || low.contains("plaintext")
+        || low.contains("handshake")
+    {
+        return ClassifiedLoginError {
+            category: "Security",
+            summary: "Could not verify a secure connection to this server. Review its certificate or TLS settings."
+                .to_owned(),
+            field: None,
+            offer_update: false,
+            technical_details: (!clean.is_empty()).then_some(clean),
+        };
+    }
+
+    if low.contains("dns")
+        || low.contains("no such host")
+        || low.contains("failed to lookup")
+        || low.contains("name or service not known")
+        || low.contains("connection refused")
+        || low.contains("actively refused")
+        || low.contains("timed out")
+        || low.contains("timeout")
+        || low.contains("unreachable")
+        || low.contains("missing port")
+        || low.contains("invalid address")
+        || low.contains("normalize server address")
+    {
+        return ClassifiedLoginError {
+            category: "Connection failed",
+            summary: "Could not reach the server. Check the server address, port, and your network connection."
+                .to_owned(),
+            field: Some(LoginErrorField::Addr),
+            offer_update: false,
+            technical_details: (!clean.is_empty()).then_some(clean),
+        };
+    }
+
+    ClassifiedLoginError {
+        category: "Connection error",
+        summary: if clean.is_empty() {
+            "Could not connect to the server.".to_owned()
+        } else {
+            clean.clone()
+        },
+        field: None,
+        offer_update: false,
+        technical_details: None,
+    }
+}
+
 fn render_connect_form(
     ui: &mut Ui,
     theme: &Theme,
@@ -210,6 +382,39 @@ fn render_connect_form(
     } else {
         c.login_border
     };
+
+    // Automatically classify raw unstructured backend login errors once per error string
+    // so users see readable explanations, highlighted fields, and an "Update now" CTA
+    // when minimum client version is required (`CONN-015`, `CONN-016`, `START-010`).
+    let offer_update_key = Id::unique("login-error-offer-update");
+    let last_classified_key = Id::unique("login-error-last-raw");
+    if let Some(raw_err) = state.login.error.clone() {
+        let already_classified = state.login.error_category.is_some();
+        let last_seen = ui.ctx().data(|d| d.get_temp::<String>(last_classified_key));
+        if !already_classified && last_seen.as_deref() != Some(raw_err.as_str()) {
+            let classified = classify_login_error(&raw_err);
+            state.login.error = Some(classified.summary.clone());
+            state.login.error_category = Some(classified.category.to_owned());
+            if state.login.error_field.is_none() {
+                state.login.error_field = classified.field;
+            }
+            if state.login.error_technical_details.is_none() {
+                state.login.error_technical_details = classified.technical_details;
+            }
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(last_classified_key, classified.summary);
+                d.insert_temp(offer_update_key, classified.offer_update);
+            });
+        }
+    } else {
+        ui.ctx().data_mut(|d| {
+            d.remove::<String>(last_classified_key);
+            d.insert_temp(offer_update_key, false);
+        });
+    }
+    let offer_update = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(offer_update_key).unwrap_or(false));
 
     // Centered brand header: 58x58 circular logo + 15px gap + Sora 600 38px "noXa"
     ui.vertical_centered(|ui| {
@@ -266,6 +471,15 @@ fn render_connect_form(
             addr_resp.request_focus();
             state.login.focus_addr_requested = false;
         }
+        // Track saved-password hint lookup strictly on focus loss (never per keystroke)
+        // and preserve the user's explicit "Remember passwords" checkbox choice.
+        let last_hint_pair_key = Id::unique("login-last-hint-pair");
+        let remember_override_key = Id::unique("login-remember-user-override");
+        if let Some(override_val) = ui.ctx().data(|d| d.get_temp::<bool>(remember_override_key)) {
+            state.login.remember_password = override_val;
+        }
+        let mut request_hint_refresh = false;
+
         if addr_resp.changed() {
             state.login.has_saved_password = false;
             state.login.password_hint = None;
@@ -277,10 +491,9 @@ fn render_connect_form(
             }
             state.login.password.zeroize();
             state.login.server_password.zeroize();
-            actions.push(UiAction::RefreshSavedPasswordHint {
-                addr: state.login.addr.trim().to_owned(),
-                nickname: state.login.nickname.trim().to_owned(),
-            });
+        }
+        if addr_resp.lost_focus() {
+            request_hint_refresh = true;
         }
         if addr_invalid && let Some(err) = &state.login.error {
             ui.add_space(4.0);
@@ -322,10 +535,26 @@ fn render_connect_form(
             }
             state.login.password.zeroize();
             state.login.server_password.zeroize();
-            actions.push(UiAction::RefreshSavedPasswordHint {
-                addr: state.login.addr.trim().to_owned(),
-                nickname: state.login.nickname.trim().to_owned(),
-            });
+        }
+        if nick_resp.lost_focus() {
+            request_hint_refresh = true;
+        }
+        if request_hint_refresh {
+            let pair = (
+                state.login.addr.trim().to_owned(),
+                state.login.nickname.trim().to_owned(),
+            );
+            let last_pair = ui
+                .ctx()
+                .data(|d| d.get_temp::<(String, String)>(last_hint_pair_key));
+            if last_pair.as_ref() != Some(&pair) {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(last_hint_pair_key, pair.clone()));
+                actions.push(UiAction::RefreshSavedPasswordHint {
+                    addr: pair.0,
+                    nickname: pair.1,
+                });
+            }
         }
         if nick_invalid && let Some(err) = &state.login.error {
             ui.add_space(4.0);
@@ -471,6 +700,7 @@ fn render_connect_form(
             ui.add_space(14.0);
 
             // Native-style 18x18 checkbox matching `#login-remember-passwords` + `#login-password-hint`
+            let remember_before = state.login.remember_password;
             login_remember_checkbox(
                 ui,
                 theme,
@@ -478,6 +708,11 @@ fn render_connect_form(
                 "Remember passwords for this connection",
                 label_color,
             );
+            if state.login.remember_password != remember_before {
+                let chosen = state.login.remember_password;
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(remember_override_key, chosen));
+            }
             let hint_text = state.login.password_hint.as_deref().or(state
                 .login
                 .has_saved_password
@@ -554,20 +789,31 @@ fn render_connect_form(
         }
 
         // Structured error box (`#login-error`): outlined coral category pill +
-        // explanation + collapsible Technical details `<details>`.
-        if state.login.error_field.is_none()
-            && let Some(err) = state.login.error.clone()
-        {
+        // explanation (for non-field errors) + collapsible Technical details `<details>`
+        // (available for both general and field-level classified errors).
+        let has_general_err = state.login.error_field.is_none() && state.login.error.is_some();
+        let has_tech_details =
+            state.login.error.is_some() && state.login.error_technical_details.is_some();
+        if has_general_err || has_tech_details {
             ui.add_space(12.0);
-            if let Some(cat) = &state.login.error_category {
-                login_category_pill(ui, theme, &sanitize_display_text(cat), err_color);
-                ui.add_space(4.0);
+            if has_general_err && let Some(err) = state.login.error.clone() {
+                if let Some(cat) = &state.login.error_category {
+                    login_category_pill(ui, theme, &sanitize_display_text(cat), err_color);
+                    ui.add_space(4.0);
+                }
+                ui.label(
+                    egui::RichText::new(sanitize_display_text(&err))
+                        .size(theme.typography.body)
+                        .color(err_color),
+                );
+                if offer_update {
+                    ui.add_space(8.0);
+                    if button(ui, theme, "Update now", ButtonVariant::Primary).clicked() {
+                        actions.push(UiAction::OpenUpdaterModal);
+                        actions.push(UiAction::CheckForUpdates);
+                    }
+                }
             }
-            ui.label(
-                egui::RichText::new(sanitize_display_text(&err))
-                    .size(theme.typography.body)
-                    .color(err_color),
-            );
             if let Some(tech) = state.login.error_technical_details.clone() {
                 ui.add_space(6.0);
                 let toggle_label = if state.login.error_details_expanded {
@@ -1137,11 +1383,17 @@ fn login_text_input(
 
     let id = ui.make_persistent_id(salt);
     let has_focus = ui.memory(|m| m.has_focus(id));
-    let stroke = if has_focus {
-        Stroke::new(2.0, c.login_accent)
+    let dur = if crate::widgets::context_reduce_motion(ui.ctx()) {
+        0.0
     } else {
-        Stroke::new(1.0, border_idle)
+        0.15
     };
+    let focus_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("focus-border"), has_focus, dur);
+    let stroke_col = crate::theme::blend(border_idle, c.login_accent, focus_t);
+    let stroke_w = egui::lerp(1.0..=2.0, focus_t);
+    let stroke = Stroke::new(stroke_w, stroke_col);
 
     let input_size = 14.0_f32;
     let frame_resp = egui::Frame::NONE
@@ -1234,29 +1486,41 @@ fn login_primary_connect_button(
 
     if ui.is_rect_visible(rect) {
         let base_fill = c.login_accent;
+        let reduce = crate::widgets::context_reduce_motion(ui.ctx());
+        let hover_t = ui.ctx().animate_bool_with_time(
+            resp.id.with("login-btn-hov"),
+            enabled && resp.hovered(),
+            if reduce { 0.0 } else { 0.15 },
+        );
+        let press_t = ui.ctx().animate_bool_with_time(
+            resp.id.with("login-btn-press"),
+            enabled && resp.is_pointer_button_down_on(),
+            if reduce { 0.0 } else { 0.10 },
+        );
+        let hover_target = if is_aurora {
+            LOGIN_ACCENT_HOVER
+        } else if theme.id.is_dark() {
+            base_fill.lerp_to_gamma(Color32::WHITE, 0.22)
+        } else {
+            base_fill.lerp_to_gamma(Color32::BLACK, 0.10)
+        };
+        let active_target = if is_aurora {
+            LOGIN_ACCENT_ACTIVE
+        } else {
+            base_fill.lerp_to_gamma(Color32::BLACK, 0.14)
+        };
         let fill = if !enabled {
             base_fill.gamma_multiply(0.65)
-        } else if resp.is_pointer_button_down_on() {
-            if is_aurora {
-                LOGIN_ACCENT_ACTIVE
-            } else {
-                base_fill.lerp_to_gamma(Color32::BLACK, 0.14)
-            }
-        } else if resp.hovered() {
-            if is_aurora {
-                LOGIN_ACCENT_HOVER
-            } else if theme.id.is_dark() {
-                base_fill.lerp_to_gamma(Color32::WHITE, 0.22)
-            } else {
-                base_fill.lerp_to_gamma(Color32::BLACK, 0.10)
-            }
         } else {
-            base_fill
+            let hovered_col = crate::theme::blend(base_fill, hover_target, hover_t);
+            crate::theme::blend(hovered_col, active_target, press_t)
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+        let draw_rect = rect.translate(vec2(0.0, press_t));
+        ui.painter()
+            .rect_filled(draw_rect, CornerRadius::same(6), fill);
         if resp.has_focus() {
             ui.painter().rect_stroke(
-                rect.expand(3.0),
+                draw_rect.expand(3.0),
                 CornerRadius::same(8),
                 Stroke::new(2.0, if is_aurora { LOGIN_TEXT } else { c.text }),
                 StrokeKind::Outside,
@@ -1269,14 +1533,16 @@ fn login_primary_connect_button(
         };
         let fg = if enabled { fg } else { fg.gamma_multiply(0.75) };
         ui.painter().text(
-            pos2(rect.left() + 16.0, rect.center().y),
+            pos2(draw_rect.left() + 16.0, draw_rect.center().y),
             Align2::LEFT_CENTER,
             label,
             theme.typography.semibold_font(14.0),
             fg,
         );
-        let arrow_rect =
-            Rect::from_center_size(pos2(rect.right() - 25.0, rect.center().y), vec2(19.0, 19.0));
+        let arrow_rect = Rect::from_center_size(
+            pos2(draw_rect.right() - 25.0, draw_rect.center().y),
+            vec2(19.0, 19.0),
+        );
         paint_icon(ui, Icon::ArrowRight, arrow_rect, fg);
     }
     if enabled {
@@ -1476,8 +1742,8 @@ fn paint_aurora_rain(ui: &Ui, viewport: Rect, time: f32) {
     let x0 = viewport.left();
     let y0 = viewport.top();
 
-    // 4 flowing translucent aurora wave bands x 18 strands (`login-background.js`)
-    const POINTS: usize = 56;
+    // 4 flowing translucent aurora wave bands x 18 strands (`login-background.js`, 100 curve points)
+    const POINTS: usize = 100;
     for band in 0..4 {
         let bf = band as f32;
         for strand in 0..18 {

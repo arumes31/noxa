@@ -625,6 +625,7 @@ pub fn run_eframe_host_with_ready_hook(
     runtime: tokio::runtime::Handle,
     on_first_frame: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<HeadlessRunSummary, String> {
+    noxa_ui::set_os_reduced_motion_provider(noxa_client_win32::os_prefers_reduced_motion);
     let options = build_native_options_with_tray(title, start_hidden, host.has_os_tray());
     let summary = Arc::new(Mutex::new(HeadlessRunSummary {
         frames_rendered: 0,

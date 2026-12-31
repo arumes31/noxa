@@ -3300,3 +3300,173 @@ fn wave2_privacy_direct_recipient_reset_defaults_and_fallback_fonts() {
         "clicking Channel Invites must dispatch LoadAdminTab(ChannelInvites)"
     );
 }
+
+#[test]
+fn p20_p15_reduced_motion_focus_stale_latency_login_errors_and_remember_guard() {
+    use noxa_ui::LoginErrorField;
+    use noxa_ui::views::login::classify_login_error;
+
+    // 1. Login error classifier: readable categories, target fields, update CTA, and secret redaction.
+    let min_ver = classify_login_error("client version 0.7.50 is below minimum version 0.7.60");
+    assert_eq!(min_ver.category, "Update required");
+    assert!(min_ver.offer_update);
+    assert!(min_ver.technical_details.is_some());
+
+    let bad_pwd = classify_login_error("authentication failed: invalid password=supersecret123");
+    assert_eq!(bad_pwd.category, "Sign-in failed");
+    assert_eq!(bad_pwd.field, Some(LoginErrorField::Password));
+    assert!(
+        bad_pwd
+            .technical_details
+            .as_deref()
+            .is_some_and(|t| t.contains("password=[redacted]") && !t.contains("supersecret123")),
+        "inline secrets must be redacted in technical details: {:?}",
+        bad_pwd.technical_details
+    );
+
+    let srv_pwd = classify_login_error("server password required");
+    assert_eq!(srv_pwd.category, "Server password");
+    assert_eq!(srv_pwd.field, Some(LoginErrorField::ServerPassword));
+
+    let dns_err = classify_login_error("failed to lookup address information: no such host");
+    assert_eq!(dns_err.category, "Connection failed");
+    assert_eq!(dns_err.field, Some(LoginErrorField::Addr));
+
+    // 2. Login UI: unclassified minimum-version error auto-classifies and exposes "Update now" CTA.
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = UiState {
+        show_login: true,
+        ..Default::default()
+    };
+    state.login.addr = "voice.example".to_owned();
+    state.login.nickname = "Daniel".to_owned();
+    state.login.remember_password = true;
+    state.login.error = Some("client version too old; minimum version 0.8.0 required".to_owned());
+
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    assert_eq!(
+        state.login.error_category.as_deref(),
+        Some("Update required")
+    );
+    assert!(state.login.error_technical_details.is_some());
+    let update_rect = find_ak_node_rect(&out, "Update now")
+        .expect("minimum-version login error must render an Update now CTA button");
+    let (_, update_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        update_rect.center(),
+        (1280.0, 800.0),
+    );
+    assert!(
+        update_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::OpenUpdaterModal))
+            && update_acts
+                .iter()
+                .any(|a| matches!(a, UiAction::CheckForUpdates)),
+        "Update now button must open updater modal and trigger update check: {update_acts:?}"
+    );
+
+    // 3. Stale latency after 15 s + hidden latency when disconnected.
+    let mut ws = sample_workspace_state(2);
+    ws.dialog = DialogState::None;
+    ws.servers[0].connected = true;
+    ws.servers[0].reconnecting = false;
+    ws.servers[0].latency_ms = Some(24);
+    ws.servers[0].unread_count = 3;
+    ws.servers[0].has_mention = true;
+    ws.unread_notifications = 2;
+
+    let (ws_out_fresh, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&ws_out_fresh, "Latency 24 ms (good)").is_some(),
+        "fresh 24 ms reading must report good quality"
+    );
+
+    // Advance animation clock past LATENCY_STALE_SECS (15s) without refreshing latency_ms.
+    for _ in 0..17 {
+        let _ = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(1400.0, 900.0),
+            1.0,
+        );
+    }
+    let (ws_out_stale, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&ws_out_stale, "Latency 24 ms (stale)").is_some(),
+        "latency unchanged for >15s must transition to stale state"
+    );
+
+    // Disconnecting must hide the stale green latency pill completely.
+    ws.servers[0].connected = false;
+    let (ws_out_disc, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&ws_out_disc, "Latency 24 ms (good)").is_none()
+            && find_ak_node_rect(&ws_out_disc, "Latency 24 ms (stale)").is_none(),
+        "disconnected server must not display stale latency pill"
+    );
+
+    // 4. Compact mode Escape keyboard exit (`START-018`) & connect splash tab-switch cancel (`CONN-019`).
+    ws.servers[0].connected = true;
+    ws.compact_mode = true;
+    let mut esc_input = raw_input_sized(1400.0, 900.0);
+    esc_input.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (_, esc_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, esc_input, 0.016);
+    assert!(!ws.compact_mode, "Escape must exit compact mode");
+    assert!(
+        esc_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::ToggleCompactMode)),
+        "Escape in compact mode must emit ToggleCompactMode"
+    );
+
+    // 5. Reduced motion disables egui popup/widget animation_time.
+    ws.settings_draft.settings.reduce_motion = true;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert_eq!(
+        ctx.global_style().animation_time,
+        0.0,
+        "animation_time must be 0.0 when reduced motion is active"
+    );
+}

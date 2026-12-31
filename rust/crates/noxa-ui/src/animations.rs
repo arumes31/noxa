@@ -231,6 +231,16 @@ pub fn cubic_bezier(p1x: f64, p1y: f64, p2x: f64, p2y: f64, x: f64) -> f32 {
     bez(p1y, p2y, 0.5 * (lo + hi)) as f32
 }
 
+/// Evaluate CSS `cubic-bezier(0.25, 0.1, 0.25, 1.0)` (`ease`) for `x` in `0.0..=1.0`.
+pub fn cubic_bezier_ease(x: f64) -> f32 {
+    cubic_bezier(0.25, 0.1, 0.25, 1.0, x)
+}
+
+/// Evaluate CSS `cubic-bezier(0.0, 0.0, 0.58, 1.0)` (`ease-out`) for `x` in `0.0..=1.0`.
+pub fn cubic_bezier_ease_out(x: f64) -> f32 {
+    cubic_bezier(0.0, 0.0, 0.58, 1.0, x)
+}
+
 /// Evaluate CSS `cubic-bezier(0.42, 0.0, 0.58, 1.0)` (`ease-in-out`) for `x` in `0.0..=1.0`.
 pub fn cubic_bezier_ease_in_out(x: f64) -> f32 {
     cubic_bezier(0.42, 0.0, 0.58, 1.0, x)
@@ -494,6 +504,7 @@ impl UpdateCountdownAnim {
 pub struct ToastSlideAnim {
     pub opacity: f32,
     pub offset_x: f32,
+    pub offset_y: f32,
     pub finished: bool,
 }
 
@@ -522,6 +533,7 @@ impl ToastSlideAnim {
             return Self {
                 opacity: 0.0,
                 offset_x: if reduce_motion { 0.0 } else { TOAST_SLIDE_PX },
+                offset_y: 0.0,
                 finished: true,
             };
         }
@@ -530,30 +542,34 @@ impl ToastSlideAnim {
             return Self {
                 opacity: 1.0,
                 offset_x: 0.0,
+                offset_y: 0.0,
                 finished: false,
             };
         }
 
         if age < TOAST_ENTER_SECS {
-            let p = cubic_bezier_ease_in_out(f64::from(age / TOAST_ENTER_SECS));
+            let p = cubic_bezier_ease_out(f64::from(age / TOAST_ENTER_SECS));
             Self {
                 opacity: p,
                 offset_x: TOAST_SLIDE_PX * (1.0 - p),
+                offset_y: 4.0 * (1.0 - p),
                 finished: false,
             }
         } else if age >= exit_start {
-            let p = cubic_bezier_ease_in_out(f64::from(
+            let p = cubic_bezier_ease(f64::from(
                 ((age - exit_start) / TOAST_EXIT_SECS).clamp(0.0, 1.0),
             ));
             Self {
                 opacity: 1.0 - p,
                 offset_x: TOAST_SLIDE_PX * p,
+                offset_y: 0.0,
                 finished: false,
             }
         } else {
             Self {
                 opacity: 1.0,
                 offset_x: 0.0,
+                offset_y: 0.0,
                 finished: false,
             }
         }

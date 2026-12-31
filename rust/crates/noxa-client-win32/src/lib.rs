@@ -70,6 +70,55 @@ pub const fn has_os_tray() -> bool {
     cfg!(target_os = "windows")
 }
 
+/// Queries the host OS reduced-motion accessibility setting.
+///
+/// On Windows, calls `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)` (cached
+/// for 2 seconds so live Settings changes take effect without per-frame syscalls)
+/// and returns `true` when Windows "Animation effects" are disabled (`0`).
+/// On non-Windows targets, returns `false`.
+#[must_use]
+pub fn os_prefers_reduced_motion() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+
+        static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = lock.lock() {
+            let now = Instant::now();
+            if let Some((checked_at, cached)) = *guard
+                && now.duration_since(checked_at) < Duration::from_secs(2)
+            {
+                return cached;
+            }
+            let mut animations_enabled: i32 = 1;
+            // SAFETY: `pvParam` points to a valid writable `BOOL` (`i32`) as required by
+            // `SPI_GETCLIENTAREAANIMATION`; failure (return 0) keeps default `1` (enabled).
+            #[allow(unsafe_code)]
+            let ok = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    (&raw mut animations_enabled).cast(),
+                    0,
+                )
+            };
+            let reduced = ok != 0 && animations_enabled == 0;
+            *guard = Some((now, reduced));
+            return reduced;
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Returns the platform default [`KeyProtector`]: Windows DPAPI
 /// ([`Win32KeyProtector`]) on Windows and [`noxa_client::NoopKeyProtector`]
 /// on non-Windows targets.

@@ -24,6 +24,8 @@ pub struct NoxaUiShell {
     fonts_installed: bool,
     applied_theme_sig: Option<ThemeCacheSignature>,
     last_dialog_open: bool,
+    dialog_opener_focus: Option<Id>,
+    last_in_login: Option<bool>,
 }
 
 impl Default for NoxaUiShell {
@@ -41,6 +43,8 @@ impl NoxaUiShell {
             fonts_installed: false,
             applied_theme_sig: None,
             last_dialog_open: false,
+            dialog_opener_focus: None,
+            last_in_login: None,
         }
     }
 
@@ -107,8 +111,9 @@ impl NoxaUiShell {
             self.theme.apply(&ctx);
             self.applied_theme_sig = Some(sig);
         }
-        self.clock.set_reduce_motion(s.reduce_motion);
-        crate::widgets::set_context_reduce_motion(&ctx, s.reduce_motion);
+        let effective_reduce_motion = s.reduce_motion || crate::theme::os_prefers_reduced_motion();
+        self.clock.set_reduce_motion(effective_reduce_motion);
+        crate::widgets::set_context_reduce_motion(&ctx, effective_reduce_motion);
         self.clock.advance(dt_secs);
         state.tick_toasts(dt_secs);
         if state.tick_overlays(dt_secs, self.clock.reduce_motion()) {
@@ -129,17 +134,38 @@ impl NoxaUiShell {
             handle_shortcuts(&ctx, state, &mut actions);
         }
 
-        // If a dialog just opened (via shortcut or state mutation), immediately
-        // surrender any background widget focus so underlying TextEdits cannot
-        // consume keystrokes or Enter on the opening frame before egui's modal
-        // layer locks interaction.
-        let dialog_open = state.dialog != DialogState::None;
-        if dialog_open && !self.last_dialog_open {
+        // Explicit focus handoff between Login and Connected Workspace (`A11Y-015`).
+        let in_login = state.show_login || state.servers.is_empty();
+        if let Some(was_in_login) = self.last_in_login
+            && was_in_login != in_login
+        {
             ctx.memory_mut(|m| {
                 if let Some(fid) = m.focused() {
                     m.surrender_focus(fid);
                 }
             });
+            if in_login {
+                state.login.focus_addr_requested = true;
+            }
+        }
+        self.last_in_login = Some(in_login);
+
+        // Dialog focus stack (`A11Y-003`): save the opener's focus ID when a modal
+        // opens and surrender background focus immediately so hidden TextEdits cannot
+        // consume keystrokes; restore focus back to the opener when the modal closes.
+        let dialog_open = state.dialog != DialogState::None;
+        if dialog_open && !self.last_dialog_open {
+            ctx.memory_mut(|m| {
+                self.dialog_opener_focus = m.focused();
+                if let Some(fid) = self.dialog_opener_focus {
+                    m.surrender_focus(fid);
+                }
+            });
+        } else if !dialog_open
+            && self.last_dialog_open
+            && let Some(opener) = self.dialog_opener_focus.take()
+        {
+            ctx.memory_mut(|m| m.request_focus(opener));
         }
         self.last_dialog_open = dialog_open;
 
@@ -440,6 +466,12 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
         return;
     }
 
+    if escape && state.compact_mode {
+        state.compact_mode = false;
+        actions.push(UiAction::ToggleCompactMode);
+        return;
+    }
+
     if escape
         && let Some(srv) = state.active_server_mut()
         && srv.center_mode == CenterViewMode::Stage
@@ -467,6 +499,10 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
 fn apply_local_navigation_actions(state: &mut UiState, actions: &[UiAction]) {
     for act in actions {
         match act {
+            UiAction::SelectServerTab(_) => {
+                // Switching server tabs explicitly cancels an active connect splash (`CONN-019`).
+                state.connect_splash = None;
+            }
             UiAction::OpenSettings(tab) => {
                 state.settings_draft.begin_edit();
                 state.settings_draft.active_tab = *tab;
