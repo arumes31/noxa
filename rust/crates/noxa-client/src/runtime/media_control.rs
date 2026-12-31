@@ -24,10 +24,11 @@ use noxa_netproto::{
     MSG_PRIORITY_SPEAKER, MSG_RELAY_REQUEST, MSG_RELAY_RESPONSE, MSG_SCREEN_SHARE,
     MSG_SPOKEN_NAME_DATA, MSG_SPOKEN_NAME_GET, MSG_VIDEO_QUALITY, MSG_VIDEO_STREAM_CONTROL,
     MSG_VIDEO_STREAM_RESULT, MSG_VOICE_QUEUE_REQUEST, MSG_VOICE_QUEUE_RESULT, MSG_VOICE_TELEMETRY,
-    MSG_WEBRTC_ANSWER, MSG_WHISPER_SET, MediaControlSaved, MediaLimits, MediaLimitsChanged,
-    MediaLimitsSaved, PositionUpdate, PrioritySpeaker, RelayRequest, RelayResponse, ScreenShare,
-    SpokenNameData, SpokenNameGet, VideoQuality, VideoStreamControl, VideoStreamResult,
-    VoiceQueueRequest, VoiceQueueResult, VoiceTelemetry, WebRTCAnswer, WhisperSet, decode, encode,
+    MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER, MSG_WHISPER_SET, MediaControlSaved, MediaLimits,
+    MediaLimitsChanged, MediaLimitsSaved, PositionUpdate, PrioritySpeaker, RelayRequest,
+    RelayResponse, ScreenShare, SpokenNameData, SpokenNameGet, VideoQuality, VideoStreamControl,
+    VideoStreamResult, VoiceQueueRequest, VoiceQueueResult, VoiceTelemetry, WebRTCAnswer,
+    WebRTCOffer, WhisperSet, decode, encode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,7 +38,7 @@ use crate::e2ee::{
     MediaKeyRequest, MediaRosterEntry, check_call_media_key_target,
 };
 
-use super::conn::{ConnManager, RELAY_GATE_ID};
+use super::conn::{ConnError, ConnManager, RELAY_GATE_ID};
 
 // --- audio_state.go ---
 
@@ -1265,6 +1266,24 @@ pub async fn get_ice_servers(cm: &ConnManager) -> Vec<IceServer> {
 #[must_use]
 pub fn get_media_limits(cm: &ConnManager) -> MediaLimits {
     cm.media_limits_snapshot()
+}
+
+/// Sends a WebRTC offer on the login `epoch` and waits for the server's answer. Dropping it
+/// before that closes the connection. Sends nothing when `wanted` ended before it was this
+/// offer's turn.
+pub async fn send_webrtc_offer(
+    cm: &ConnManager,
+    epoch: u64,
+    offer: &WebRTCOffer,
+    wanted: &Weak<()>,
+) -> Result<String, ConnError> {
+    let (send, reply) = (MSG_WEBRTC_OFFER, MSG_WEBRTC_ANSWER);
+    let frame = cm
+        .request_on_while(wanted, epoch, send, reply, offer, Duration::from_secs(10))
+        .await?;
+    decode::<WebRTCAnswer>(Some(&frame))
+        .map(|answer| answer.sdp)
+        .map_err(|e| ConnError::Protocol(e.to_string()))
 }
 
 /// Sends a WebRTC SDP answer on this connection (`WebRTCAnswerForTab`).
