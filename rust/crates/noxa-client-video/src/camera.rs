@@ -135,6 +135,9 @@ pub fn start_camera(
     };
     let config = PipelineConfig {
         codec,
+        // The format is within the server's limits; a border must be too.
+        max_width: settings.format.width,
+        max_height: settings.format.height,
         fps,
         bitrate,
         mirror_preview: settings.mirror_preview,
