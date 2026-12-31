@@ -335,6 +335,9 @@ struct Call<L> {
     /// How often each account's session in this call has ended. What was sent
     /// before that is not for the account's next connection.
     visits: HashMap<String, u64>,
+    /// Unblocked here: they do not know that their connection is gone, so the
+    /// new offer comes from us.
+    unblocked: HashSet<String>,
 
     tick_at: Instant,
     net_tx: mpsc::Sender<NetMsg>,
@@ -409,6 +412,7 @@ impl<L: CallLink> Call<L> {
             held: VecDeque::new(),
             allowance: HashMap::new(),
             visits: HashMap::new(),
+            unblocked: HashSet::new(),
             tick_at: Instant::now() + TICK,
             net_tx,
             net,
@@ -526,6 +530,10 @@ impl<L: CallLink> Call<L> {
         }
         let before = self.roster();
         self.call = call;
+        let unblocked: Vec<String> = self.blocked.difference(&blocked).cloned().collect();
+        let readmitted = !unblocked.is_empty();
+        self.unblocked.extend(unblocked);
+        self.unblocked.retain(|uid| !blocked.contains(uid));
         self.blocked = blocked;
         let me = self.call.participant(&self.uid);
         if self.call.ended_at != 0 || me.is_none_or(|p| p.state != "accepted") {
@@ -536,6 +544,9 @@ impl<L: CallLink> Call<L> {
             self.admission.new_audience();
         }
         if let Some(keys) = &mut self.keys {
+            if readmitted {
+                keys.readmit();
+            }
             keys.set_roster(roster, clock);
         }
         let gone: Vec<u64> = self
@@ -583,7 +594,7 @@ impl<L: CallLink> Call<L> {
                 .add_connection(&uid, false, now)
                 .await
                 .map_err(failed)?;
-            if self.uid < uid {
+            if self.unblocked.remove(&uid) || self.uid < uid {
                 let c = self.connections.get_mut(&id).expect("just added");
                 add_sends(&mut c.peer, &self.published).map_err(failed)?;
                 c.sends_added = true;
@@ -747,11 +758,12 @@ impl<L: CallLink> Call<L> {
         if !screen && !d.sub.is_empty() {
             return; // an answer to a screen connection we never offer
         }
-        if screen && d.kind == "offer" {
-            // The sharer started over.
-            if let Some(old) = self.connection_of(&from, true) {
-                self.connections.remove(&old);
-            }
+        if d.kind == "offer"
+            && let Some(old) = self.connection_of(&from, screen)
+            && (screen || self.connections[&old].replaced_by(&d.sdp))
+        {
+            // The sharer, or the participant, started over.
+            self.connections.remove(&old);
         }
         let id = match self.connection_of(&from, screen) {
             Some(id) => id,
@@ -1215,6 +1227,17 @@ impl<L: CallLink> Call<L> {
 }
 
 impl Connection {
+    /// Whether an offer comes from a new connection of the participant: a
+    /// restart of the old one keeps its certificate.
+    fn replaced_by(&self, offer: &str) -> bool {
+        let certificate = |sdp: &str| {
+            let line = sdp.lines().find_map(|l| l.strip_prefix("a=fingerprint:"));
+            line.map(|l| l.trim().to_ascii_lowercase())
+        };
+        let known = self.peer.remote_sdp().and_then(certificate);
+        known.is_some() && certificate(offer).is_some_and(|new| Some(new) != known)
+    }
+
     /// The sections of a call have a fixed order: microphone and screen audio,
     /// camera and screen. A screen connection has at most one of each kind.
     fn bind(&mut self, sdp: &str) {
