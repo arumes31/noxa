@@ -190,6 +190,7 @@ pub enum BridgeAsyncOutcome {
         total: u64,
         speed_bps: u64,
         phase: UpdaterPhase,
+        patch: bool,
     },
     UpdatePhaseChanged {
         phase: UpdaterPhase,

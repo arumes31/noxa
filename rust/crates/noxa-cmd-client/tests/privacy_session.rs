@@ -242,6 +242,92 @@ async fn private_and_group_messages_of_a_blocked_person_are_hidden_without_alert
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_ends_a_reply_and_offers_none() {
+    let mut client = TestClient::with_private_messages("privacy-reply");
+    let (server_, tab) = client.connect(|_| {}).await;
+    private(&mut client, &tab, "k1", EVE, "", "her words");
+    let ui = &mut client.bridge;
+    ui.dispatch_ui_action(UiAction::SelectDmConversation(EVE.to_owned()));
+    let id = server(&client).messages[0].id;
+    let reply = UiAction::ReplyToMessage(id);
+    client.bridge.dispatch_ui_action(reply.clone());
+    assert!(server(&client).reply_to.is_some());
+
+    block(&mut client, EVE, true);
+    client.bridge.drain_events();
+    assert_eq!(server(&client).reply_to, None);
+    client.bridge.dispatch_ui_action(reply);
+    assert_eq!(server(&client).reply_to, None);
+    client.close().await;
+    server_.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_decrypted_after_its_sender_was_blocked_stays_silent() {
+    let mut client = TestClient::new("privacy-decrypt");
+    let (server_, tab) = client.connect(|_| {}).await;
+    let decrypted = |client: &mut TestClient, id: u64, text: &str| {
+        let payload = json!({"id": id, "from": "Eve", "from_unique_id": EVE, "to_unique_id": "me"});
+        let outcome = BridgeAsyncOutcome::MultiDeviceDmDecrypted {
+            tab_id: tab.clone(),
+            payload,
+            result: Ok(text.to_owned()),
+        };
+        let sent = client.bridge.event_sender();
+        sent.try_send(BridgeEvent::AsyncOutcome(outcome))
+            .expect("queue decrypted message");
+        client.bridge.drain_events();
+    };
+    decrypted(&mut client, 7, "before");
+    assert_eq!(alerts(&client).2, 1);
+
+    block(&mut client, EVE, true);
+    let before = alerts(&client);
+    decrypted(&mut client, 8, "after");
+    assert_eq!(alerts(&client), before);
+    assert_eq!(preview(&client, EVE), HIDDEN);
+
+    block(&mut client, EVE, false);
+    assert_eq!(preview(&client, EVE), "after", "nothing is lost");
+    client.close().await;
+    server_.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_removes_the_notifications_of_that_person() {
+    let mut client = TestClient::new("privacy-notified");
+    let (server_, tab) = client.connect(|_| {}).await;
+    // Tells whose the client ID is that the poke comes from.
+    let eve = json!({"client_id": "c-eve", "unique_id": EVE, "nickname": "Eve"});
+    event(&mut client, &tab, "user_joined", eve);
+    client.bridge.ui_state_mut().notifications.clear();
+    private(&mut client, &tab, "k1", EVE, "", "old words");
+    client.bridge.ui_state_mut().unread_notifications = 0;
+    private(&mut client, &tab, "k2", BOB, "", "hello");
+    private(&mut client, &tab, "k3", EVE, "group-1", "new words");
+    let said = json!({"id": 90, "channel_id": CHANNEL, "from": "Eve",
+        "from_unique_id": EVE, "text": "words for all"});
+    let poke = json!({"from_client_id": "c-eve", "from_nickname": "Eve", "message": "words"});
+    for (kind, data) in [("chat", said), ("poke", poke)] {
+        let payload = json!({"type": kind, "data": data});
+        event(&mut client, &tab, "event", payload);
+    }
+    let ui = client.bridge.ui_state();
+    assert_eq!(ui.unread_notifications, 4);
+    assert_eq!(ui.incoming_pokes.len(), 1);
+
+    block(&mut client, EVE, true);
+    let ui = client.bridge.ui_state();
+    let left: Vec<&str> = ui.notifications.iter().map(|n| n.body.as_str()).collect();
+    assert_eq!(left, ["hello"]);
+    assert_eq!(ui.unread_notifications, 1);
+    assert!(ui.toasts.iter().all(|t| !t.body.contains("words")));
+    assert!(ui.incoming_pokes.is_empty());
+    client.close().await;
+    server_.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_invitations_from_a_blocked_person_are_not_listed() {
     let mut client = TestClient::new("privacy-invite");
     let (server_, tab) = client.connect(|_| {}).await;

@@ -317,7 +317,7 @@ pub(super) fn render_dm_bubble_row(
                             for (shown, icon, label) in [
                                 (msg.can_delete(), Icon::Trash, "Delete message"),
                                 (msg.can_edit(), Icon::Edit, "Edit message"),
-                                (true, Icon::Reply, "Reply to message"),
+                                (!msg.unquotable, Icon::Reply, "Reply to message"),
                             ] {
                                 if !shown {
                                     continue;
@@ -699,19 +699,21 @@ pub(super) fn render_channel_message_row(
                         });
                     }
 
-                    let reply_r = icon_button_sized_visible(
-                        ui,
-                        theme,
-                        Icon::Reply,
-                        "Reply to message",
-                        vec2(24.0, 22.0),
-                        false,
-                        false,
-                        show_toolbar,
-                    );
-                    any_action_focused |= reply_r.has_focus();
-                    if reply_r.clicked() {
-                        actions.push(UiAction::ReplyToMessage(msg.id));
+                    if !msg.unquotable {
+                        let reply_r = icon_button_sized_visible(
+                            ui,
+                            theme,
+                            Icon::Reply,
+                            "Reply to message",
+                            vec2(24.0, 22.0),
+                            false,
+                            false,
+                            show_toolbar,
+                        );
+                        any_action_focused |= reply_r.has_focus();
+                        if reply_r.clicked() {
+                            actions.push(UiAction::ReplyToMessage(msg.id));
+                        }
                     }
 
                     if allow_thread_drawer {
@@ -831,7 +833,7 @@ fn render_message_context_menu(
 ) {
     ui.set_min_width(164.0);
     link_menu_items(ui, actions);
-    if ui.button("Reply").clicked() {
+    if !msg.unquotable && ui.button("Reply").clicked() {
         actions.push(UiAction::ReplyToMessage(msg.id));
         ui.close();
     }

@@ -525,11 +525,8 @@ pub(super) fn render_updater_modal(
                                     format!("Update available: {target_ver} ({size_label})")
                                 }
                                 UpdaterPhase::Downloading => {
-                                    if upd.is_patch && upd.patch_size_bytes > 0 {
-                                        format!(
-                                            "Downloading delta patch ({})…",
-                                            format_bytes_human(upd.patch_size_bytes as f64)
-                                        )
+                                    if upd.is_patch {
+                                        "Downloading delta patch…".to_owned()
                                     } else {
                                         "Downloading update…".to_owned()
                                     }

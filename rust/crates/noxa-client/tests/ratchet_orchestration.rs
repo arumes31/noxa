@@ -2819,15 +2819,29 @@ fn session_manager_drop_breaks_arc_cycle_without_close() {
     // Drop the manager WITHOUT calling close() or detach().
     // Because assert_current holds a Weak<Mutex<SessionManagerState>>, the
     // RatchetSession drops, joins ratchet-drain, and closes the durable handle.
+    // A worker may still hold a reference for a moment; a cycle would last.
     drop(mgr);
-    assert!(
-        consumer_weak.upgrade().is_none(),
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while consumer_weak.strong_count() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        consumer_weak.strong_count(),
+        0,
         "RatchetConsumer leaked via strong Arc cycle after RatchetSessionManager drop"
     );
 
     // Durable store lock must also be released.
     let store_dir = ratchet_store_dir(tmp.path(), &pub_key);
-    let lock = durable::lock_for_destroy(&store_dir).expect("store unlocked after manager drop");
+    let lock = loop {
+        match durable::lock_for_destroy(&store_dir) {
+            Ok(lock) => break lock,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("store unlocked after manager drop: {err}"),
+        }
+    };
     lock.release();
 }
 

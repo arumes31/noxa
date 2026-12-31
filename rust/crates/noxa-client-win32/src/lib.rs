@@ -26,6 +26,7 @@ pub mod rename;
 pub mod system;
 pub mod tray;
 pub mod wasapi;
+pub mod window_place;
 
 use std::sync::Arc;
 
@@ -52,7 +53,7 @@ pub use audio_playback::{
     Win32WaveOutPlayer, parse_and_scale_wav_pcm,
 };
 pub use dns::default_srv_lookup;
-pub use file_dialog::{FileDialogs, FileKind, SystemFileDialogs, is_dangerous_file};
+pub use file_dialog::{FileDialogs, FileKind, SystemFileDialogs, is_dangerous_file, open_web_page};
 pub use gaming_overlay::Win32GamingOverlayBackend;
 pub use hotkeys::Win32HotkeyBackend;
 pub use instance_link::{InstanceLink, SecondInstanceCallback};
@@ -77,6 +78,7 @@ pub use system::{
     extract_toast_xml_texts,
 };
 pub use tray::{Win32TrayBackend, Win32TrayCallbacks};
+pub use window_place::{ForegroundLauncher, Win32WindowPlacement};
 
 /// Reports whether a real native OS system tray icon backend is available on
 /// this platform (`true` on Windows, `false` on headless/other targets).

@@ -167,6 +167,19 @@ impl FileDialogs for SystemFileDialogs {
     }
 }
 
+/// Opens a web page in the user's browser. Blocks until the system has taken the address.
+///
+/// # Errors
+///
+/// For anything but a plain http(s) address, or when the system has no browser for it.
+pub fn open_web_page(url: &str) -> Result<(), String> {
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    if !web || url.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        return Err("not a web address".to_owned());
+    }
+    system::open_file(Path::new(url))
+}
+
 #[cfg(target_os = "windows")]
 mod system {
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
@@ -458,6 +471,21 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_pages_open_in_the_browser() {
+        for bad in [
+            "",
+            "C:\\Windows\\notepad.exe",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ms-settings:",
+            "https://a.example/ b",
+            "https://a.example/\0",
+        ] {
+            assert!(open_web_page(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn programs_need_a_confirmation() {
