@@ -499,6 +499,17 @@ impl ServerContentHooks {
 
 #[async_trait]
 impl ContentServerHooks for ServerContentHooks {
+    async fn revoke_banned_recordings(&self, _unique_id: &str, user_id: i64) -> bool {
+        let Some(srv) = self.server.get().and_then(Weak::upgrade) else {
+            return true;
+        };
+        self.media
+            .recordings()
+            .ownership()
+            .stop_for_owner(&srv, None, user_id)
+            .await
+    }
+
     fn remove_conversation_caller(&self, conversation_id: &str, unique_id: &str) {
         if let Some(srv) = self.server.get().and_then(Weak::upgrade) {
             let media = Arc::clone(&self.media);
@@ -1154,14 +1165,15 @@ impl MediaRecorderBackend for ChannelRecorderBackend {
         })
     }
 
-    fn stop(&self, channel_id: i64) -> Result<(), BackendError> {
-        self.recorder.stop(channel_id).map_err(|e| {
-            if e.is(noxa_recorder::ErrorKind::NotRecording) {
-                BackendError::NotFound
-            } else {
-                BackendError::Internal(e.to_string())
-            }
-        })
+    async fn stop(&self, channel_id: i64) -> Result<(), BackendError> {
+        let backend = Self {
+            recorder: Arc::clone(&self.recorder),
+            voice: Arc::clone(&self.voice),
+        };
+        // Stopping waits for ffmpeg to finish its files.
+        tokio::task::spawn_blocking(move || RecordingBackend::stop(&backend, channel_id))
+            .await
+            .map_err(|e| BackendError::Internal(format!("recording stop task failed: {e}")))?
     }
 }
 

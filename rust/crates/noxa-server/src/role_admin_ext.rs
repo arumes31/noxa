@@ -59,7 +59,7 @@ pub struct RolesAdminExtension {
     pub avatar_hook: Option<Arc<dyn AvatarReadHook>>,
     pub voice_diagnostics: Option<Arc<dyn VoiceDiagnosticsHook>>,
 
-    pub recordings: RecordingOwnershipTracker,
+    pub recordings: Arc<RecordingOwnershipTracker>,
     pub(crate) server_text_mu: ContextMutex,
 }
 
@@ -96,9 +96,16 @@ impl RolesAdminExtension {
             file_ops: None,
             avatar_hook: None,
             voice_diagnostics: None,
-            recordings: RecordingOwnershipTracker::new(),
+            recordings: Arc::new(RecordingOwnershipTracker::new()),
             server_text_mu: ContextMutex::new(),
         }
+    }
+
+    /// Shares the recording owners that [`crate::RecordingNoticeManager`] keeps.
+    #[must_use]
+    pub fn with_recording_ownership(mut self, owners: Arc<RecordingOwnershipTracker>) -> Self {
+        self.recordings = owners;
+        self
     }
 
     #[must_use]

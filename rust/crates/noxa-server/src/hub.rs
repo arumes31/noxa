@@ -3446,7 +3446,9 @@ impl TcpServer {
             .is_ok();
 
         if let Some(rec) = self.deps.recorder.as_ref() {
-            let _ = rec.close();
+            // Closing waits for ffmpeg to finish its files.
+            let rec = Arc::clone(rec);
+            let _ = tokio::task::spawn_blocking(move || rec.close()).await;
         }
         if let Some(ext) = self.deps.extension_dispatcher.as_ref() {
             ext.on_shutdown();
