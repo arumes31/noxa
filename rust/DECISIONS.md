@@ -813,6 +813,9 @@ Decision:
   eframe's `wgpu` renderer, on Windows and with Direct3D 12 only. Without a
   graphics card that is WARP, the software renderer of Windows; the client then
   behaves as with reduced motion, because every frame costs processor time.
+- Before that the client asks the driver for a pixel format itself (`glutin`,
+  which eframe uses anyway): eframe panics when there is none, and winit cannot
+  open a window again after a panic.
 - `wgpu` 30 was already in the lock file; new there are `gpu-allocator`,
   `presser`, `range-alloc`, `pollster`, `allocator-api2` and `hashbrown` 0.16
   (all MIT OR Apache-2.0). Other systems do not build them.

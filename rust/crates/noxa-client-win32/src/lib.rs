@@ -19,6 +19,7 @@ pub mod locale;
 #[cfg(target_os = "windows")]
 mod media;
 pub mod native_capture;
+pub mod opengl;
 pub mod opus_loader;
 pub mod opus_voice;
 pub mod power;
@@ -69,6 +70,7 @@ pub use native_capture::{
     decode_bounded_image_rgba, decode_png_rgba, decode_thumbnail_jpeg_rgba,
     encode_bgra_thumbnail_jpeg, thumbnail_output_size,
 };
+pub use opengl::opengl_has_pixel_format;
 pub use opus_loader::{
     MAX_OPUS_DLL_BYTES, MAX_OPUS_PACKET_BYTES, OpusEncoder, OpusLibrary,
     PINNED_OPUS_DLL_SHA256_RAW, parse_sha256_pin, pinned_opus_sha256, verify_opus_file_sha256,

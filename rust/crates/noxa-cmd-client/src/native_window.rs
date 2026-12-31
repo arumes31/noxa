@@ -679,7 +679,12 @@ pub fn run_eframe_host_with_ready_hook(
     // Taken by the first window that opens.
     let mut parts = Some((bridge, runtime, on_first_frame));
     let mut result = Ok(());
-    for renderer in RENDERERS {
+    // `eframe` would panic, and no window could follow.
+    let skipped = usize::from(cfg!(windows) && !noxa_client_win32::opengl_has_pixel_format());
+    if skipped > 0 {
+        warn!("OpenGL has no pixel format; drawing with Direct3D");
+    }
+    for renderer in RENDERERS.into_iter().skip(skipped) {
         if let Err(err) = &result {
             warn!(error = %err, "OpenGL does not work here; drawing with Direct3D");
         }
