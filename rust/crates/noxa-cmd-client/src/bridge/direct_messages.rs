@@ -30,6 +30,7 @@ use super::helpers::{
     shorten_uid,
 };
 use super::{ChatScope, ClientUiBridge};
+use crate::e2ee_hooks::PURPOSE_UNREADABLE;
 
 /// Messages that the server returns for one request of a group's history.
 const GROUP_PAGE: usize = 25;
@@ -149,6 +150,10 @@ impl ClientUiBridge {
             return;
         }
 
+        if rec.purpose == PURPOSE_UNREADABLE {
+            self.project_unreadable_message(target_idx, &rec, is_new);
+            return;
+        }
         if rec.purpose != "chat" {
             return;
         }
@@ -339,6 +344,111 @@ impl ClientUiBridge {
         for change in pending {
             self.apply_ratchet_change_to_target(target_idx, &tab_id, &target_scope, id, &change);
         }
+    }
+
+    /// A line for a message that this device could not decrypt. Who sent it is
+    /// only what the server says, so the line names nobody.
+    fn project_unreadable_message(&mut self, target_idx: usize, rec: &RatchetRecord, is_new: bool) {
+        let tab_id = self.ui_state.servers[target_idx].tab_id.clone();
+        let lookup = (tab_id.clone(), rec.key.clone());
+        let seen = self.seen_ratchet_keys.entry(tab_id.clone()).or_default();
+        if rec.status == "readable" {
+            if seen.remove(&rec.key)
+                && let Some((scope, id)) = self.ratchet_msg_lookup.remove(&lookup)
+            {
+                let delete = RatchetRecord::default();
+                self.apply_ratchet_change_to_target(target_idx, &tab_id, &scope, id, &delete);
+            }
+            return;
+        }
+        let is_group = rec.scope == "group";
+        let dm_id = if is_group {
+            &rec.conversation
+        } else {
+            &rec.peer
+        };
+        if dm_id.is_empty() || !seen.insert(rec.key.clone()) {
+            return;
+        }
+        let text = match (rec.is_self, is_group, rec.reason.as_str()) {
+            (true, ..) => "A message you sent from another device could not be read here.",
+            (_, _, "identity_changed" | "account_changed" | "untrusted_device") => {
+                "A message cannot be read yet: a security key changed or a device is not \
+                 confirmed. Compare the safety number before you trust it."
+            }
+            (_, true, _) => {
+                "A message in this group could not be read. Ask the group to send it again."
+            }
+            _ => "A message could not be read. Ask this person to send it again.",
+        };
+        let seq = self
+            .next_local_ratchet_msg_id
+            .fetch_add(1, Ordering::Relaxed);
+        let id = LOCAL_RATCHET_MSG_ID_BASE | (seq & LOCAL_MSG_ID_SEQ_MASK);
+        let sent_at_ms =
+            normalize_unix_ms(rec.sent_at.round() as i64).unwrap_or_else(current_unix_ms);
+        let item = ChatMessageItem {
+            id,
+            timestamp: format_unix_ms_timestamp(sent_at_ms),
+            sent_at_ms,
+            text: text.to_owned(),
+            is_system: true,
+            ..Default::default()
+        };
+        let insert = |messages: &mut Vec<ChatMessageItem>| {
+            let before = messages.iter().rposition(|m| m.sent_at_ms <= sent_at_ms);
+            messages.insert(before.map_or(0, |at| at + 1), item.clone());
+        };
+        let scope = ChatScope::Dm(dm_id.clone());
+        self.ratchet_msg_lookup.insert(lookup, (scope.clone(), id));
+        let messages = self
+            .scoped_messages
+            .entry((tab_id.clone(), scope.clone()))
+            .or_default();
+        insert(messages);
+        let preview = messages.last().map(item_preview).unwrap_or_default();
+
+        let is_active_tab = target_idx == self.ui_state.active_server_idx;
+        let blocked = self.is_blocked(if is_group { &rec.sender } else { dm_id });
+        let srv = &mut self.ui_state.servers[target_idx];
+        let open = current_view_scope(srv).as_ref() == Some(&scope);
+        if open {
+            insert(&mut srv.messages);
+        }
+        let alerts = is_new && !rec.is_self && !blocked;
+        let unread = u32::from(alerts && !(open && is_active_tab));
+        let at = srv.dm_conversations.iter().position(|d| &d.id == dm_id);
+        let at = at.unwrap_or_else(|| {
+            let title = if is_group {
+                dm_id.clone()
+            } else {
+                srv.members
+                    .iter()
+                    .find(|m| &m.unique_id == dm_id)
+                    .map_or_else(|| shorten_uid(dm_id), |m| m.nickname.clone())
+            };
+            srv.dm_conversations.push(DmConversationItem {
+                id: dm_id.clone(),
+                peer_uid: if is_group {
+                    String::new()
+                } else {
+                    dm_id.clone()
+                },
+                title: sanitize_display_text(&title),
+                is_group,
+                ..Default::default()
+            });
+            srv.dm_conversations.len() - 1
+        });
+        let dm = &mut srv.dm_conversations[at];
+        dm.last_preview = preview;
+        dm.unread_count = dm.unread_count.saturating_add(unread);
+        dm.counted_unread = dm.counted_unread.saturating_add(unread);
+        srv.unread_count = srv.unread_count.saturating_add(unread);
+        if alerts && !(is_group && self.is_conversation_muted(dm_id)) {
+            self.note_unseen(&tab_id, scope, &rec.sender);
+        }
+        self.sync_unread_tray();
     }
 
     fn apply_ratchet_change_to_target(

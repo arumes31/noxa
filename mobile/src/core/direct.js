@@ -74,6 +74,8 @@ export function ratchetRetryable(error) {
     return RETRYABLE_RATCHET.has(error.code);
 }
 const MAX_MESSAGES = 5000;
+/** The server names the peer of an unreadable message; a longer name is not a real one. */
+const MAX_PEER_LENGTH = 256;
 const DIRECTORY_TTL = 5 * 60 * 1000;
 const TYPING_PING_MS = 3000;
 const TYPING_TTL_MS = 5000;
@@ -894,8 +896,9 @@ export class DirectMessages extends EventTarget {
         this.#saveTimers.delete(peer);
         const old = this.conversations.get(peer), clearedAt = Math.max(Date.now() / 1000, old?.clearedAt || 0); // never moves back
         // Deleted messages dated after now (a sender's clock ran ahead) are
-        // remembered by key, so they stay out as well.
-        const ahead = (old?.messages || []).filter(m => m.protocol === RATCHET_PROTOCOL && m.sentAt > clearedAt).map(m => disappearKey(m.from, m.id));
+        // remembered by key, so they stay out as well. So are the placeholders,
+        // which the server keeps offering.
+        const ahead = (old?.messages || []).filter(m => m.protocol === RATCHET_PROTOCOL && (m.quarantined || m.sentAt > clearedAt)).map(m => disappearKey(m.from, m.id));
         this.conversations.set(peer, {
             peer, nickname: old?.nickname || "", messages: [], clearedAt, clearedKeys: [...(old?.clearedKeys || []), ...ahead],
             // The timer setting is not history: it stays, with its order time.
@@ -1094,20 +1097,21 @@ export class DirectMessages extends EventTarget {
      *
      * Their sender, peer and conversation come only from the server's
      * unauthenticated manifest: a placeholder is never attributed to a sender
-     * (neutral label) and is shown only in a conversation this device already
-     * has, never creating one.
+     * (neutral label) and never counts as unread. It may be the first thing
+     * of a conversation, or the message would be lost without a word.
      */
     async showQuarantined(list = []) {
         await this.ready;
         await this.#assertActive();
         const current = new Set();
         for (const q of list) {
-            if (q.scope !== "direct" || !q.peer) continue;
+            if (q.scope !== "direct" || !q.peer || q.peer.length > MAX_PEER_LENGTH) continue;
             const conversation = this.conversations.get(q.peer);
-            if (!conversation?.messages.some(m => !m.quarantined)) continue;
             const id = "quarantine:" + q.id;
+            // Shown before, in a history that was deleted since.
+            if (conversation?.clearedKeys?.includes(disappearKey("", id))) continue;
             current.add(id);
-            if (conversation.messages.some(m => m.id === id && m.unattributed)) continue;
+            if (conversation?.messages.some(m => m.id === id && m.unattributed)) continue;
             this.#add(q.peer, "", { id, protocol: RATCHET_PROTOCOL, from: "", self: false, unattributed: true,
                 body: null, verified: false, quarantined: q.code, sentAt: q.seenAt || Date.now() / 1000 }, { notify: false });
         }

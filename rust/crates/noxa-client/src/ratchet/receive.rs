@@ -276,6 +276,12 @@ impl RatchetConsumer {
                             seen_at: self.now_unix_secs_f64(),
                         };
                         if let Some(ref m) = d.manifest {
+                            // About when it was sent, so that its line stays in
+                            // place: a client gives an attempt this long.
+                            let sent_at = m.deadline.saturating_sub(self.d.attempt_ttl) as f64;
+                            if sent_at > 0.0 {
+                                q.seen_at = q.seen_at.min(sent_at);
+                            }
                             q.sender = m.sender.clone();
                             q.scope = m.scope.clone();
                             match m.scope.as_str() {

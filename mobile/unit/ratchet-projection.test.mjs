@@ -86,19 +86,22 @@ test("P2-7: quarantined copies show as locked placeholders, never unread, and cl
     const consumer = consumerStub();
     await dm.attachRatchet(consumer);
     // Task 4 review P3-7: manifest metadata is unauthenticated, so a
-    // placeholder never creates a conversation and is never attributed.
+    // placeholder is never attributed.
     await consumer.projector(record({ sender: "mallory", peer: "mallory", logicalID: "hello", key: "k0", body: { text: "hi" } }), { isNew: true });
     unread = 0;
     await dm.showQuarantined([{ id: "d1", sender: "mallory", peer: "mallory", scope: "direct", code: "lost_key", seenAt: 5 },
         { id: "d2", sender: "mallory", peer: "stranger", scope: "direct", code: "lost_key", seenAt: 5 }]);
     assert.deepEqual(dm.conversations.get("mallory").messages.filter(m => m.quarantined).map(m => [m.id, m.body, m.quarantined, m.from, m.self, m.unattributed]),
         [["quarantine:d1", null, "lost_key", "", false, true]]);
-    assert.equal(dm.conversations.has("stranger"), false, "no conversation is created from unauthenticated metadata");
+    // The first message ever of a chat must not be lost without a word.
+    assert.deepEqual(dm.conversations.get("stranger").messages.map(m => [m.id, m.body, m.from]), [["quarantine:d2", null, ""]]);
+    assert.deepEqual(dm.list().map(c => c.peer).sort(), ["mallory", "stranger"]);
     assert.equal(unread, 0);
     await consumer.projector(record({ sender: "mallory", peer: "mallory", logicalID: "m", key: "k", body: { text: "readable now" }, transport: { delivery: "d1" } }), { isNew: true });
     assert.deepEqual(dm.conversations.get("mallory").messages.map(m => m.body), ["hi", "readable now"]);
     await dm.showQuarantined([]);
     assert.equal(dm.conversations.get("mallory").messages.length, 2);
+    assert.deepEqual(dm.list().map(c => c.peer), ["mallory"], "nothing is left of a chat with only a placeholder");
 
     const groups = new Groups(session("alice"), dm);
     await groups.attachRatchet(consumerStub());
@@ -109,6 +112,21 @@ test("P2-7: quarantined copies show as locked placeholders, never unread, and cl
     assert.equal(groups.messages.has("unknown"), false, "no group view is created from unauthenticated metadata");
     groups.showQuarantined([]);
     assert.equal(groups.messages.get("c1").length, 0);
+});
+
+test("a deleted history does not get its placeholders back", async () => {
+    const peer = "frank" + ++n;
+    const dm = new DirectMessages(session("alice"), {});
+    await dm.attachRatchet(consumerStub());
+    const copy = id => ({ id, sender: peer, peer, scope: "direct", code: "lost_key", seenAt: Date.now() / 1000 });
+    await dm.showQuarantined([copy("d1"), { ...copy("d9"), peer: "x".repeat(5000) }]);
+    assert.deepEqual(dm.list().map(c => c.peer), [peer]);
+    await dm.deleteHistory(peer);
+    // The server offers the old one again after every start, and a new one.
+    for (const offered of [[copy("d1")], [copy("d1"), copy("d2")]]) {
+        await dm.showQuarantined(offered);
+        assert.deepEqual(dm.conversations.get(peer).messages.map(m => m.id), offered.slice(1).map(q => "quarantine:" + q.id));
+    }
 });
 
 test("a placeholder removed while its save still runs does not come back", async () => {
