@@ -41,17 +41,22 @@ struct Server {
 
 impl Server {
     fn start() -> Arc<Self> {
-        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let udp = probe.local_addr().unwrap().to_string();
-        drop(probe);
-        let network = NetworkConfig {
-            udp_addr: udp.clone(),
-            ..NetworkConfig::default()
+        // Another process may take the free port before the engine does.
+        let start = |_| {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let udp = probe.local_addr().unwrap().to_string();
+            drop(probe);
+            let network = NetworkConfig {
+                udp_addr: udp.clone(),
+                ..NetworkConfig::default()
+            };
+            let policy = MediaPolicy { e2ee: true };
+            let bounds = VideoBounds::default();
+            let engine = Engine::new_with_media_policy(&[], false, network, bounds, policy);
+            Some((engine.ok()?, udp))
         };
-        let policy = MediaPolicy { e2ee: true };
-        let engine =
-            Engine::new_with_media_policy(&[], false, network, VideoBounds::default(), policy);
-        let voice = Voice::new(engine.unwrap(), Router::new());
+        let (engine, udp) = (0..20).find_map(start).expect("a free port");
+        let voice = Voice::new(engine, Router::new());
         let server = Arc::new(Self {
             name: udp.clone(),
             voice: Arc::clone(&voice),
@@ -704,9 +709,16 @@ async fn the_old_relay_stays_until_a_new_one_works() {
     all_hear(&[&one, &two], 50).await;
 
     // The new lease names a relay that is not up yet.
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = port.local_addr().unwrap().to_string();
-    drop(port);
+    // Both sockets keep its port free of other programs without answering.
+    let (addr, reserved) = (0..20)
+        .find_map(|_| {
+            let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+            tcp.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let udp = std::net::UdpSocket::bind(addr).ok()?;
+            Some((addr.to_string(), (tcp, udp)))
+        })
+        .expect("a port that is free for TCP and UDP");
     let manager = Manager::new("test", 32, 1 << 22);
     manager.register("new", "new");
     manager.authorize("new", true);
@@ -739,6 +751,7 @@ async fn the_old_relay_stays_until_a_new_one_works() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     all_hear(&[&one, &two], 50).await;
 
+    drop(reserved);
     let _new = Turn::start_at(&addr, manager, vec![server.udp.clone()]).await;
     // The retries are at most 30 s apart. A restart must not lose the media.
     for _ in 0..35 {
