@@ -72,6 +72,7 @@ impl ClientUiBridge {
                              info: d,
                              number,
                              trusted,
+                             other_key,
                              ..
                          }| LinkedDeviceEntry {
                             device_id: d.device_id.clone(),
@@ -89,6 +90,7 @@ impl ClientUiBridge {
                                 String::new()
                             },
                             is_current: d.current,
+                            other_key: *other_key,
                             verified: *trusted && !(d.current && own_key_differs),
                         },
                     )
@@ -128,6 +130,14 @@ impl ClientUiBridge {
             }
             Err(err) => {
                 self.push_toast("Device revocation failed", &err, ToastTone::Error);
+                if self.app.connected()
+                    && self
+                        .ui_state
+                        .active_server()
+                        .is_some_and(|s| s.tab_id == tab_id)
+                {
+                    self.load_linked_devices(tab_id);
+                }
             }
         }
     }
@@ -236,7 +246,7 @@ impl ClientUiBridge {
                 "The server lists a wrong key for this device. See the warning above the list.",
             ),
             None => Some("Open the device list again, then compare the number once more."),
-            Some(v) if v.trusted => Some("This device is already confirmed."),
+            Some(v) if v.trusted || v.other_key => Some("This device is already confirmed."),
             Some(v) if fingerprint.is_empty() || v.number != fingerprint => {
                 Some("The device's key changed since its number was shown. Compare it again.")
             }
@@ -409,11 +419,15 @@ impl ClientUiBridge {
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint_ctx = Arc::clone(&self.repaint_ctx);
+        let shown = (self.device_views.0 == tab_id)
+            .then(|| self.device_views.1.iter())
+            .and_then(|mut views| views.find(|v| v.info.device_id == device_id))
+            .map(|v| v.info.clone());
         let dev_for_task = device_id.clone();
         let tab_for_task = tab_id.clone();
         let _ = self.spawn_task(async move {
             let result = app
-                .revoke_device_for_tab(&tab_for_task, &dev_for_task)
+                .revoke_device_for_tab(&tab_for_task, &dev_for_task, shown.as_ref())
                 .await;
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(

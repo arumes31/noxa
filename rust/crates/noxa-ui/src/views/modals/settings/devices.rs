@@ -11,6 +11,11 @@ use crate::model::{
 use crate::theme::Theme;
 use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, toggle_switch};
 
+/// The same words as `acct.otherKey` of the web app.
+const OTHER_KEY_WARNING: &str = "Warning: the server lists another key for this device than the one \
+    your account confirmed. The confirmed one still receives your private messages. Revoke this \
+    device.";
+
 fn own_key_warning_text(number: &str) -> String {
     format!(
         "Warning: the server does not list this device with its real key. Somebody may be trying \
@@ -161,7 +166,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             .iter()
             .any(|d| d.is_current && d.verified);
     let mut revoke_id = None;
-    let mut verify_device: Option<(String, String, String, bool)> = None;
+    let mut verify_device: Option<(String, String, String, ContactVerification)> = None;
     for dev in &draft.linked_devices {
         let safe_label = sanitize_display_text(&dev.label);
         let safe_fp = sanitize_display_text(&dev.fingerprint);
@@ -188,6 +193,9 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                         if dev.verified {
                             badge_pill(ui, theme, "Verified", BadgeTone::Success);
                         }
+                        if dev.other_key {
+                            badge_pill(ui, theme, "Other key", BadgeTone::Danger);
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !dev.is_current
                                 && button(ui, theme, "Revoke", ButtonVariant::Danger).clicked()
@@ -206,11 +214,23 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                                     dev.device_id.clone(),
                                     safe_label.clone(),
                                     safe_fp.clone(),
-                                    dev.verified,
+                                    match (dev.other_key, dev.verified) {
+                                        (true, _) => ContactVerification::Changed,
+                                        (_, true) => ContactVerification::Verified,
+                                        _ => ContactVerification::Unverified,
+                                    },
                                 ));
                             }
                         });
                     });
+                    if dev.other_key {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(OTHER_KEY_WARNING).color(c.danger),
+                            )
+                            .wrap(),
+                        );
+                    }
                 });
             });
         ui.add_space(4.0);
@@ -218,15 +238,11 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
     if let Some(id) = revoke_id {
         actions.push(UiAction::RevokeDevice(id));
     }
-    if let Some((device_id, peer_name, fingerprint, verified)) = verify_device {
+    if let Some((device_id, peer_name, fingerprint, verification)) = verify_device {
         state.dialog = DialogState::SafetyNumber {
             peer_name,
             fingerprint,
-            verification: if verified {
-                ContactVerification::Verified
-            } else {
-                ContactVerification::Unverified
-            },
+            verification,
             target: SafetyNumberTarget::Device {
                 device_id,
                 return_to_settings: true,

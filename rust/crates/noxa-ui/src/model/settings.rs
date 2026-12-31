@@ -95,6 +95,9 @@ pub struct LinkedDeviceEntry {
     pub fingerprint: String,
     pub is_current: bool,
     pub verified: bool,
+    /// The server lists another key for this device than the one this account
+    /// signed. `fingerprint` is the number of the signed one.
+    pub other_key: bool,
     pub last_seen: String,
 }
 

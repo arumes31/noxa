@@ -306,6 +306,11 @@ device that you do not know or whose number differs. A difference proves a probl
 Equal numbers prove that this device is the right one, not that no other device was
 ever signed for your account: the server decides which devices each side sees.
 
+If the server lists another key for a confirmed device than the one your account
+signed, the row says so and shows the number of the signed key. Revoking names
+that signed key. If the server refuses, this device still stops sending to it, but
+your contacts and your other devices may not, and noXa tells you.
+
 #### Safety codes (QR)
 
 Next to the safety number, the desktop's encryption details and the phone's

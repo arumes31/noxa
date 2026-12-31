@@ -40,7 +40,7 @@ for (const [name, setup] of Object.entries(cases)) test(name, async ({ page }) =
             device("mine", (setup.ownName || "This phone").replace("FOREIGN", other), setup.ownKey ? foreign : me, { current: !setup.swapMark, confirmed: true }),
             device("tablet", setup.otherName || "Tablet", setup.swapMark ? me : setup.signed ? listed : foreign, { current: !!setup.swapMark, confirmed: !!setup.confirmed }),
         ];
-        const trusted = [...(setup.untrusted ? [] : [["mine", me]]), ...(setup.signed ? [["tablet", foreign]] : [])].map(([deviceID, key]) => ({ deviceID, signingKey: key.edPublic }));
+        const trusted = [...(setup.untrusted ? [] : [["mine", me]]), ...(setup.signed ? [["tablet", foreign]] : [])].map(([deviceID, key]) => ({ deviceID, signingKey: key.edPublic, x25519: key.xPublic }));
         app.dm = { devicesOf: async () => ({ devices: trusted }), canSend: async () => trusted.length > 0 };
         const list = document.createElement("ul");
         list.id = "device-list";
@@ -60,7 +60,8 @@ for (const [name, setup] of Object.entries(cases)) test(name, async ({ page }) =
     expect(text).not.toContain(other);
     expect(text.match(/\d{5} \d{5}/g)).toHaveLength(6);
     await expect(list).not.toContainText(/abcd 1234|\d{5}/);
-    await expect(list.getByRole("alert")).toHaveCount(setup.warned ? 1 : 0);
+    await expect(list.getByRole("alert")).toHaveCount(setup.warned || setup.signed ? 1 : 0);
+    if (setup.signed) await expect(list.getByRole("alert")).toContainText("another key for this device");
     const otherName = setup.otherName || "Tablet";
     const confirm = list.getByRole("button", { name: `Confirm ${otherName}` }), compare = list.getByRole("button", { name: `Compare the number of ${otherName}` });
     const blocked = setup.warned || setup.untrusted;

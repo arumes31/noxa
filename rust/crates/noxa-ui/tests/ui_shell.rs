@@ -599,6 +599,7 @@ fn headless_renders_workspace_10k_messages_dm_stage_and_all_modals() {
         fingerprint: "ED25519:abcd1234".to_owned(),
         is_current: false,
         verified: true,
+        other_key: true,
         last_seen: "Just now".to_owned(),
     });
     state.dialog = DialogState::Settings;
@@ -2787,6 +2788,7 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         last_seen: "just now".to_owned(),
         is_current: false,
         verified: false,
+        other_key: false,
     });
     state.settings_draft.linked_devices.push(LinkedDeviceEntry {
         device_id: "this-device".to_owned(),
@@ -5601,6 +5603,46 @@ fn a_wrong_key_for_this_device_is_a_warning_and_stops_every_comparison() {
         assert!(find_ak_node_rect(&out, "1111 2222 3333 4444\n5555").is_some());
         assert!(find_ak_node_rect(&out, "ABCD-1234").is_none());
     }
+}
+
+#[test]
+fn a_device_listed_with_another_key_can_be_compared_but_never_confirmed() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::DevicesE2eeTrust;
+    let device = |id: &str| LinkedDeviceEntry {
+        device_id: id.to_owned(),
+        label: id.to_owned(),
+        fingerprint: "ABCD-1234".to_owned(),
+        ..Default::default()
+    };
+    state.settings_draft.linked_devices = vec![
+        LinkedDeviceEntry {
+            is_current: true,
+            verified: true,
+            ..device("desktop")
+        },
+        LinkedDeviceEntry {
+            other_key: true,
+            ..device("phone")
+        },
+    ];
+    let size = (1400.0, 900.0);
+    let frame = |shell: &mut NoxaUiShell, state: &mut UiState| {
+        let _ = run_shell_frame(&ctx, shell, state, raw_input_sized(size.0, size.1), 0.5);
+        run_shell_frame(&ctx, shell, state, raw_input_sized(size.0, size.1), 0.5).0
+    };
+    let out = frame(&mut shell, &mut state);
+    let warning = "Warning: the server lists another key for this device than the one your account confirmed. The confirmed one still receives your private messages. Revoke this device.";
+    assert!(find_ak_node_rect(&out, warning).is_some());
+    let compare = find_ak_node_rect(&out, "Compare number").expect("Compare number");
+    let _ = click_at(&ctx, &mut shell, &mut state, compare.center(), size);
+    let out = frame(&mut shell, &mut state);
+    assert!(find_ak_node_rect(&out, "ABCD-1234").is_some());
+    assert!(find_ak_node_rect(&out, "Mark Verified").is_none());
 }
 
 #[test]

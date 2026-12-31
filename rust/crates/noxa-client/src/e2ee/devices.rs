@@ -73,6 +73,9 @@ pub struct DeviceView {
     /// Set by [`mark_trusted_devices`]: a signature of this account covers
     /// exactly the listed keys. Never taken from the server's own flags.
     pub trusted: bool,
+    /// Set by [`mark_trusted_devices`]: this account signed another key for this
+    /// device than the server lists. `info` then carries the signed keys.
+    pub other_key: bool,
 }
 
 /// Device event plus locally derived SAS and fingerprint (`deviceEventView`).
@@ -370,14 +373,35 @@ pub fn mark_unconfirmed_devices(
     }
 }
 
+/// The signing and encryption key a listing carries for a device, if both are usable.
+#[must_use]
+pub fn listed_keys(device: &DeviceInfo) -> Option<([u8; 32], [u8; 32])> {
+    let signing = load_public_key(&device.ed25519_public).ok()?;
+    Some((signing, parse_device_x25519(&device.x25519_public)?))
+}
+
+/// The keys of a verified device as the wire carries them (PEM and base64).
+fn device_key_texts(device: &DmTrustedDevice) -> (String, String) {
+    let signing = BASE64_STD.encode(device.signing);
+    let pem = format!("-----BEGIN PUBLIC KEY-----\n{signing}\n-----END PUBLIC KEY-----\n");
+    (pem, BASE64_STD.encode(device.x25519))
+}
+
 /// Flags devices in `views` whose listed signing and encryption keys are the
-/// ones `trusted` verified for that device ID. Such a device shows the number of
-/// its verified key, which receives the messages, whatever key is listed.
+/// ones `trusted` verified for that device ID. When the server lists others, the
+/// view gets the verified ones, which receive the messages.
 pub fn mark_trusted_devices(views: &mut [DeviceView], trusted: &[DmTrustedDevice]) {
     for v in views.iter_mut() {
-        let d = &v.info;
-        if let Some(t) = trusted.iter().find(|t| t.device_id == d.device_id) {
+        let d = &mut v.info;
+        if let Some(t) = trusted.iter().find(|t| t.device_id == d.device_id)
+            && !d.current
+            && !d.ed25519_public.is_empty()
+            && listed_keys(d) != Some((t.signing, t.x25519))
+        {
+            v.other_key = true;
             v.number = device_number(&t.signing);
+            (d.ed25519_public, d.x25519_public) = device_key_texts(t);
+            continue;
         }
         v.trusted = d.revoked_at == 0
             && trusted.iter().any(|t| {
@@ -520,42 +544,52 @@ pub fn build_confirm_device_request(
 }
 
 /// Builds a signed (when possible) or unsigned `DeviceActionRevoke` request
-/// from `fresh_list`, returning `(request, listed_ed25519_public)`
-/// (`signedRevokeRequest`).
+/// (`signedRevokeRequest`). The signature names the keys `verified` has, the
+/// device's entry in the list this client checked, and only without one those
+/// the server lists: what is not named stays valid. Returns the request and
+/// whether the server lists other keys than `verified`.
 pub fn build_signed_revoke_request(
     principal: &str,
     self_device: &str,
     device_id: &str,
     fresh_list: Option<&[DeviceInfo]>,
+    verified: Option<&DmTrustedDevice>,
     identity: &Identity,
     now_unix: i64,
-) -> Result<(DeviceRequest, String), String> {
+) -> Result<(DeviceRequest, bool), String> {
     let mut req = DeviceRequest {
         action: DEVICE_ACTION_REVOKE.to_owned(),
         device_id: device_id.to_owned(),
         ..Default::default()
     };
     if principal.is_empty() || self_device.is_empty() {
-        return Ok((req, String::new()));
+        return Ok((req, false));
     }
     let list = fresh_list.ok_or_else(|| "device list required".to_owned())?;
-    let target = list
-        .iter()
-        .find(|d| d.device_id == device_id)
-        .ok_or_else(|| "device not found".to_owned())?;
+    let listed = list.iter().find(|d| d.device_id == device_id);
+    let (ed25519, x25519) = match (verified, listed) {
+        (Some(v), _) => device_key_texts(v),
+        (None, Some(d)) => (d.ed25519_public.clone(), d.x25519_public.clone()),
+        (None, None) => return Err("device not found".to_owned()),
+    };
+    let differs = verified.is_some_and(|v| {
+        listed.is_none_or(|d| {
+            !d.ed25519_public.is_empty() && listed_keys(d) != Some((v.signing, v.x25519))
+        })
+    });
     let self_info = list.iter().find(|d| d.device_id == self_device);
-    let can_sign = self_info.is_some_and(|s| s.first_device || s.confirmed)
-        && !target.ed25519_public.is_empty()
-        && valid_claimed_device_keys(&target.ed25519_public, &target.x25519_public);
+    let can_sign = (verified.is_some() || self_info.is_some_and(|s| s.first_device || s.confirmed))
+        && !ed25519.is_empty()
+        && valid_claimed_device_keys(&ed25519, &x25519);
     if !can_sign {
-        return Ok((req, target.ed25519_public.clone()));
+        return Ok((req, differs));
     }
     let transcript = device_revocation_transcript(
         principal,
         self_device,
         device_id,
-        &target.ed25519_public,
-        &target.x25519_public,
+        &ed25519,
+        &x25519,
         now_unix,
         DEVICE_REVOCATION_REASON_USER,
     );
@@ -564,26 +598,17 @@ pub fn build_signed_revoke_request(
         .to_vec();
     req.signature = signature;
     req.revoked_at = now_unix;
-    Ok((req, target.ed25519_public.clone()))
+    Ok((req, differs))
 }
 
-/// Verifies that the verified signing key (if any) matches the target key in
-/// `listed_ed25519` before executing a revoke (`revokeOwnDevice` guard).
-pub fn resolve_revoke_signing_key(
-    verified_signing: Option<[u8; 32]>,
-    listed_ed25519: &str,
-) -> Result<Option<[u8; 32]>, String> {
-    match load_public_key(listed_ed25519) {
-        Err(_) => Ok(None),
-        Ok(target) => {
-            if let Some(verified) = verified_signing
-                && target != verified
-            {
-                return Err("the device list changed while revoking; try again".to_owned());
-            }
-            Ok(verified_signing)
-        }
-    }
+/// The error after the server refused to revoke a device whose key it hides.
+#[must_use]
+pub fn hidden_key_revoke_error(err: &str) -> String {
+    format!(
+        "This desktop no longer sends to the device, but the server, which lists another key for \
+         it, did not take the revocation ({err}). Your contacts and your other devices may still \
+         send to it. Tell them, and do not write private messages on this server."
+    )
 }
 
 /// Builds a `DeviceActionLinkDecide` request, signing approval and (when

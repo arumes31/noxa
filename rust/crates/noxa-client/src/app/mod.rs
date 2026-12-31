@@ -48,8 +48,8 @@ use zeroize::Zeroizing;
 use crate::e2ee::{
     DeviceView, DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, E2eeDiagnostics,
     ERR_DEVICES_UNSUPPORTED, build_confirm_device_request, build_list_devices_request,
-    build_signed_revoke_request, device_key_number, mark_trusted_devices, mark_unconfirmed_devices,
-    own_device_listed, resolve_revoke_signing_key,
+    build_signed_revoke_request, device_key_number, hidden_key_revoke_error, listed_keys,
+    mark_trusted_devices, mark_unconfirmed_devices, own_device_listed,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
@@ -930,6 +930,9 @@ impl App {
         let infos = self.device_list(&cm).await?;
         // After the request: the first one registers this device and gives it its ID.
         let snap = cm.session_snapshot();
+        // Before the views take the signed keys over the listed ones.
+        let own_key_differs =
+            !own_device_listed(&infos, &snap.device_id, own_key, &identity.x25519_public()?);
         let mut views: Vec<DeviceView> = infos
             .into_iter()
             .map(|info| DeviceView {
@@ -946,14 +949,8 @@ impl App {
                 mark_unconfirmed_devices(&mut views, &snap.device_id, &trusted);
             }
         }
-        let listed: Vec<DeviceInfo> = views.iter().map(|v| v.info.clone()).collect();
         Ok(DeviceList {
-            own_key_differs: !own_device_listed(
-                &listed,
-                &snap.device_id,
-                own_key,
-                &identity.x25519_public()?,
-            ),
+            own_key_differs,
             own_number: device_key_number(own_key),
             devices: views,
         })
@@ -1046,18 +1043,29 @@ impl App {
     /// Revokes a linked device for the authenticated account on the active tab.
     pub async fn revoke_device(&self, device_id: &str) -> Result<(), String> {
         let cm = self.require_cm()?;
-        self.revoke_device_on(&cm, device_id).await
+        self.revoke_device_on(&cm, device_id, None).await
     }
 
     /// Revokes a linked device for the authenticated account on `tab_id`,
     /// sending a signed `DEVICE_ACTION_REVOKE` request when possible and
-    /// returning `Ok(())` only after server confirmation.
-    pub async fn revoke_device_for_tab(&self, tab_id: &str, device_id: &str) -> Result<(), String> {
+    /// returning `Ok(())` only after server confirmation. `shown` is the device
+    /// as the user saw it: if its keys changed since, nothing is signed.
+    pub async fn revoke_device_for_tab(
+        &self,
+        tab_id: &str,
+        device_id: &str,
+        shown: Option<&DeviceInfo>,
+    ) -> Result<(), String> {
         let cm = self.require_tab_cm(tab_id)?;
-        self.revoke_device_on(&cm, device_id).await
+        self.revoke_device_on(&cm, device_id, shown).await
     }
 
-    async fn revoke_device_on(&self, cm: &Arc<ConnManager>, device_id: &str) -> Result<(), String> {
+    async fn revoke_device_on(
+        &self,
+        cm: &Arc<ConnManager>,
+        device_id: &str,
+        shown: Option<&DeviceInfo>,
+    ) -> Result<(), String> {
         let device_id = device_id.trim();
         if device_id.is_empty() {
             return Err("device ID is required".to_owned());
@@ -1106,38 +1114,48 @@ impl App {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let verified_signing = if !principal.is_empty() {
+        let verified = if !principal.is_empty() {
             let root = noxa_auth::load_public_key(&identity.public_key).ok();
-            self.lookup_dm_device_list(cm, &principal, false)
+            self.lookup_dm_device_list(cm, &principal, true)
                 .await
                 .ok()
                 .and_then(|devices| {
-                    devices
-                        .into_iter()
-                        .find(|d| {
-                            d.device_id == device_id
-                                && !d.first
-                                && root.is_none_or(|r| d.signing != r)
-                        })
-                        .map(|d| d.signing)
+                    devices.into_iter().find(|d| {
+                        d.device_id == device_id && !d.first && root.is_none_or(|r| d.signing != r)
+                    })
                 })
         } else {
             None
         };
-        let (req, listed_ed25519) = build_signed_revoke_request(
+        if let Some(shown) = shown {
+            let listed = list_res.devices.iter().find(|d| d.device_id == device_id);
+            let now = match &verified {
+                Some(d) => Some((d.signing, d.x25519)),
+                None => listed.and_then(listed_keys),
+            };
+            if now != listed_keys(shown) {
+                return Err(
+                    "the device's keys changed since the list was shown; nothing was revoked. \
+                     Open the list again and compare its number once more"
+                        .to_owned(),
+                );
+            }
+        }
+        let (req, differs) = build_signed_revoke_request(
             &principal,
             &self_device,
             device_id,
             Some(&list_res.devices),
+            verified.as_ref(),
             &identity,
             now_unix,
         )?;
-        let resolved_signing = resolve_revoke_signing_key(verified_signing, &listed_ed25519)?;
+        let signing = verified.map(|d| d.signing);
         if !req.valid() {
             return Err("invalid device revocation request".to_owned());
         }
 
-        let frame = cm
+        let answer = cm
             .request(
                 MSG_DEVICE_REQUEST,
                 MSG_DEVICE_RESULT,
@@ -1145,19 +1163,24 @@ impl App {
                 Duration::from_secs(10),
             )
             .await
-            .map_err(|e| e.to_string())?;
-        let res = decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string())?;
-        if res.action != DEVICE_ACTION_REVOKE {
-            return Err("invalid device revocation response".to_owned());
+            .map_err(|e| e.to_string())
+            .and_then(|frame| decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string()))
+            .and_then(|res| {
+                (res.action == DEVICE_ACTION_REVOKE)
+                    .then_some(())
+                    .ok_or_else(|| "invalid device revocation response".to_owned())
+            });
+        // A server that hides the signed key refuses; this desktop stops anyway.
+        if !differs {
+            answer.clone()?;
         }
-
         if !principal.is_empty() {
             self.forget_dm_devices(cm, &principal, &principal);
             if let Some(ref h) = self.ratchet_hook {
-                h.on_device_revoked(cm, &principal, device_id, resolved_signing.as_ref())?;
+                h.on_device_revoked(cm, &principal, device_id, signing.as_ref())?;
             }
         }
-        Ok(())
+        answer.map_err(|err| hidden_key_revoke_error(&err))
     }
 
     pub(crate) fn is_quitting(&self) -> bool {

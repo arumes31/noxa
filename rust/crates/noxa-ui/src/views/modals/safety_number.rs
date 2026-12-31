@@ -29,6 +29,9 @@ pub(super) fn render_safety_number_modal(
 ) {
     let c = &theme.colors;
     let verified = verification == ContactVerification::Verified;
+    // Of a device: signed by this account, but the server lists another key.
+    let other_key = matches!(target, SafetyNumberTarget::Device { .. })
+        && verification == ContactVerification::Changed;
     let safe_peer = sanitize_display_text(peer_name);
     let safe_fp = sanitize_display_text(fingerprint);
     let return_to_settings = matches!(
@@ -57,6 +60,9 @@ pub(super) fn render_safety_number_modal(
                         SafetyNumberTarget::Device { .. } if verified => {
                             (BadgeTone::Success, "Verified")
                         }
+                        SafetyNumberTarget::Device { .. } if other_key => {
+                            (BadgeTone::Danger, "Other key")
+                        }
                         SafetyNumberTarget::Device { .. } => (BadgeTone::Warn, "Unverified"),
                     };
                     badge_pill(ui, theme, status, tone);
@@ -74,7 +80,7 @@ pub(super) fn render_safety_number_modal(
                             text
                         }
                         SafetyNumberTarget::Device { .. } => {
-                            format!("{COMPARE_DEVICE} {}", if verified {
+                            format!("{COMPARE_DEVICE} {}", if verified || other_key {
                                 "If one group differs, revoke the device: it can read your direct \
                                  messages."
                             } else {
@@ -109,6 +115,7 @@ pub(super) fn render_safety_number_modal(
                         actions.push(UiAction::CopyText(safe_fp.clone()));
                     }
                     if !verified
+                        && !other_key
                         && button(ui, theme, "Mark Verified", ButtonVariant::Primary).clicked()
                     {
                         match target {

@@ -620,6 +620,17 @@ export class DirectMessages extends EventTarget {
         return { signingKey: null, encryptionKey: null, block: ownRootMismatch() };
     }
 
+    /** Records that this account revoked one of its devices (raw signing key): nothing is sealed to it any more. */
+    async recordRevocation(deviceID, signingKey) {
+        // A running lookup would write the pin back without this revocation.
+        await this.#lookups.get(this.ownUID)?.catch(() => {});
+        const pinned = await this.#read(Stores.pins, this.ownUID);
+        if (toBase64(signingKey) === pinned?.signingKey) return;
+        const { pins } = mergeRevocationPins(pinned?.revoked, [{ deviceID, signingKey, signerID: this.deviceID }]);
+        await this.#put(Stores.pins, this.ownUID, { ...pinned, revoked: pins });
+        this.directory.delete(this.ownUID);
+    }
+
     /** Verifies a historical group sender without trusting it for new traffic. */
     async historicalSenderKey(uid, deviceID, encoded, chain) {
         if (!Array.isArray(chain) || !chain.length || chain.length > 64) return null;

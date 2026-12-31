@@ -19,10 +19,11 @@ use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_netproto::{
-    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_LIST, DeviceInfo, DeviceRequest, DeviceResult, DmDevice,
-    KeyRequest, KeyResponse, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_KEY_REQUEST,
-    MSG_KEY_RESPONSE, MessageType, decode, device_approval_transcript, device_key_claim_ref,
-    device_key_claim_transcript, encode, key_fingerprint,
+    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_LIST, DEVICE_ACTION_REVOKE, DEVICE_REVOCATION_REASON_USER,
+    DeviceInfo, DeviceRequest, DeviceResult, DmDevice, KeyRequest, KeyResponse, MSG_DEVICE_REQUEST,
+    MSG_DEVICE_RESULT, MSG_KEY_REQUEST, MSG_KEY_RESPONSE, MessageType, decode,
+    device_approval_transcript, device_key_claim_ref, device_key_claim_transcript,
+    device_revocation_transcript, encode, key_fingerprint,
 };
 use noxa_ui::{LinkedDeviceEntry, ServerTabState, SettingsTab, UiAction};
 
@@ -40,6 +41,8 @@ struct Phone {
     /// Answers a confirmation with success without keeping it.
     drops_approvals: bool,
     endorsements: usize,
+    /// The revocations this server got; it refuses all of them.
+    revocations: Vec<DeviceRequest>,
 }
 
 fn new_phone(principal: &str) -> Phone {
@@ -144,6 +147,9 @@ async fn serve(
                 let rows = p.desktop_rows.unwrap_or(|own| vec![own]);
                 res.devices = rows(own);
                 res.devices.push(info);
+            } else if req.action == DEVICE_ACTION_REVOKE {
+                p.revocations.push(req);
+                res.action = "refused".to_owned();
             } else {
                 assert_eq!(req.action, DEVICE_ACTION_ENDORSE);
                 assert_eq!(req.device_id, "phone");
@@ -208,7 +214,8 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     let ids = IdentityManager::new(&dir, "default", "off", None);
     let (desktop, _) = ids.active_identity().unwrap();
     let principal = desktop.unique_id().unwrap();
-    let own_number = device_key_number(&desktop.public_key);
+    let own_public = desktop.public_key.clone();
+    let own_number = device_key_number(&own_public);
     let hooks = HostE2eeHooks::new(&dir, ids.deletion_fence());
     let mut cfg = BridgeConfig::with_host(
         Arc::new(HeadlessWindowHost::default()) as Arc<dyn DesktopWindowHost>
@@ -288,6 +295,21 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     })
     .await;
     assert_eq!(phone.lock().unwrap().endorsements, 0);
+
+    // The same while the user revokes it: a signature could hit another device.
+    reload(&mut bridge).await;
+    let other = new_phone(&principal);
+    let other_number = device_key_number(&other.ed25519);
+    *phone.lock().unwrap() = other;
+    bridge.dispatch_ui_action(UiAction::RevokeDevice("phone".to_owned()));
+    // The list is loaded again, with the new number to compare.
+    wait_for(&mut bridge, "the refused revocation", |b| {
+        toasts(b, "Device revocation failed") == 1
+            && phone_row(b).is_some_and(|d| d.fingerprint == other_number)
+    })
+    .await;
+    assert!(phone.lock().unwrap().revocations.is_empty());
+    bridge.ui_state_mut().toasts.clear();
 
     // The server lists this desktop with a wrong key, so that both sides would
     // compare its numbers, or hides it in another way: this desktop still
@@ -381,13 +403,7 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     .await;
     assert_eq!(phone.lock().unwrap().endorsements, 1);
 
-    // The list shows another key than the one that was signed.
-    phone.lock().unwrap().listed_ed25519 = Some(new_phone(&principal).ed25519);
-    reload(&mut bridge).await;
-    assert!(!phone_row(&bridge).unwrap().verified);
-    phone.lock().unwrap().listed_ed25519 = None;
-    reload(&mut bridge).await;
-    assert!(phone_row(&bridge).unwrap().verified);
+    let signed = phone.lock().unwrap().clone();
 
     // New keys under the old signature lose the badge.
     {
@@ -399,6 +415,44 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
         };
     }
     reload(&mut bridge).await;
+    assert!(!phone_row(&bridge).unwrap().verified);
+
+    // The list shows another key than the one that was signed: only a
+    // comparison, with the number of the signed key, and never a confirmation.
+    bridge.ui_state_mut().toasts.clear();
+    let mut signed = signed;
+    signed.listed_ed25519 = Some(new_phone(&principal).ed25519);
+    signed.endorsements = 0;
+    *phone.lock().unwrap() = signed.clone();
+    reload(&mut bridge).await;
+    let row = phone_row(&bridge).unwrap().clone();
+    assert!(row.other_key && !row.verified);
+    assert_eq!(row.fingerprint, device_key_number(&signed.ed25519));
+    let refused = toasts(&bridge, "Device not confirmed");
+    verify(&mut bridge, &row.fingerprint);
+    assert_eq!(toasts(&bridge, "Device not confirmed"), refused + 1);
+    assert_eq!(phone.lock().unwrap().endorsements, 0);
+
+    // Its revocation names the signed key. The server refuses, so the user is
+    // told that others may still send to it; this desktop stops at once.
+    bridge.dispatch_ui_action(UiAction::RevokeDevice("phone".to_owned()));
+    wait_for(&mut bridge, "the revocation", |b| {
+        toasts(b, "Device revocation failed") == 1 && phone_row(b).is_some_and(|d| !d.other_key)
+    })
+    .await;
+    let all = &bridge.ui_state().toasts;
+    assert!(all.iter().any(|t| t.body.contains("may still send to it")));
+    let revocation = phone.lock().unwrap().revocations.pop().unwrap();
+    let transcript = device_revocation_transcript(
+        &principal,
+        "desktop",
+        "phone",
+        &signed.ed25519,
+        &signed.x25519,
+        revocation.revoked_at,
+        DEVICE_REVOCATION_REASON_USER,
+    );
+    verify_challenge(&own_public, &transcript, &revocation.signature).unwrap();
     assert!(!phone_row(&bridge).unwrap().verified);
 
     server.abort();

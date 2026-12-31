@@ -1593,7 +1593,7 @@ impl RatchetAppHook for HostRatchetHook {
             )
             .map_err(|e| {
                 format!(
-                    "the server signed the device out, but this desktop could not record the revocation: {e}"
+                    "this desktop could not record the revocation and may still send to the device: {e}"
                 )
             })?;
         if let Some(consumer) = self.hooks.active_ratchet_consumer(cm)

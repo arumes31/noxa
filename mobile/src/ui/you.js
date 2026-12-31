@@ -158,7 +158,13 @@ export function renderYou(root) {
             const result = await renderDeviceList(session, list, { refresh, revokeButton: device => device.current || device.first_device ? null : h("button", { class: "btn btn-danger", onclick: async () => {
                 const ok = await sheet(t("settings.revoke"), device.name, [{ label: t("settings.revoke"), value: true, danger: true }, { label: t("link.cancel"), value: false }]);
                 if (!ok) return;
-                await revokeDevice(session, device.device_id).catch(e => toast(e.message, "warn"));
+                try {
+                    await revokeDevice(session, device, app.dm);
+                } catch (e) {
+                    const known = { keys_changed: "acct.revokeKeysChanged", revoke_refused: "acct.revokeRefused" }[e.code];
+                    if (known) await sheet(t("settings.revoke"), t(known, { error: e.message }), [{ label: t("acct.close"), value: true, primary: true }]);
+                    else toast(e.message, "warn");
+                }
                 refresh();
             } }, t("settings.revoke")) });
             passkeys.replaceChildren(...(result.passkeys || []).map(key => h("li", { class: "row" },

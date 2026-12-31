@@ -22,21 +22,51 @@ export const MAX_HISTORY_BYTES = 50 << 20;
 export const MAX_HISTORY_MESSAGES = 10000;
 const SEAL_OVERHEAD = 24 + 16;
 
+/** The raw signing and encryption key of a listed device as one text, or "" without usable ones. */
+function keysOf(device) {
+    const signing = ed25519FromPEM(device?.ed25519_public_key || "");
+    return signing && device.x25519_public_key ? `${toBase64(signing)} ${device.x25519_public_key}` : "";
+}
+
+/** The device with the keys that own (dm.devicesOf this account) verified for it. */
+function withVerifiedKeys(own, device) {
+    const verified = own?.devices.find(d => d.deviceID === device.device_id);
+    return verified?.signingKey ? { ...device, ed25519_public_key: publicKeyPEM(verified.signingKey), x25519_public_key: toBase64(verified.x25519) } : null;
+}
+
 /**
- * Revokes one of the account's devices (38). When this device is a trusted
- * device of the account (first or confirmed) and the target's keys are
- * known, the request carries this device's signature over
- * DeviceRevocationTranscript, so contacts can verify that the account (not
- * the server alone) revoked it. The list is fetched again first, so the
- * signature covers the keys the server holds now.
+ * The listed devices as this device can check them: own (dm.devicesOf this
+ * account) says which are confirmed and with which keys, not the server's
+ * list. otherKey: the server lists other keys than the confirmed ones.
  */
-export async function revokeDevice(session, deviceID) {
-    const request = { action: "revoke", device_id: deviceID };
+export function checkedDevices(own, listed) {
+    return listed.map(d => {
+        const verified = withVerifiedKeys(own, d);
+        const otherKey = !!verified && !d.current && !!d.ed25519_public_key && keysOf(d) !== keysOf(verified);
+        return { ...(otherKey ? verified : d), otherKey, confirmed: own.devices.some(t => t.deviceID === d.device_id), first_device: own.devices.some(t => t.deviceID === d.device_id && t.first) };
+    });
+}
+
+/**
+ * Revokes one of the account's devices (38). shown is the device as the user
+ * saw it. When this device is a trusted device of the account (first or
+ * confirmed) and the target's keys are known, the request carries this
+ * device's signature over DeviceRevocationTranscript, so contacts can verify
+ * that the account (not the server alone) revoked it. It names the keys this
+ * device verified (dm); only without them those the server lists now. Nothing
+ * is signed when they are no longer the shown ones.
+ */
+export async function revokeDevice(session, shown, dm = null) {
+    const deviceID = shown.device_id, request = { action: "revoke", device_id: deviceID };
+    const own = await dm?.devicesOf(session.uniqueID, { refresh: true }).catch(() => null);
     const { devices } = await listDevices(session.conn);
-    const target = devices.find(d => d.device_id === deviceID);
+    const listed = devices.find(d => d.device_id === deviceID), verified = withVerifiedKeys(own, shown);
+    const target = verified || listed;
     if (!target) throw new Error("device not found");
+    if (keysOf(target) !== keysOf(shown)) throw Object.assign(new Error("the device's keys changed since the list was shown"), { code: "keys_changed" });
     const self = devices.find(d => d.device_id === session.deviceID);
-    if (session.deviceID && self && (self.first_device || self.confirmed) && session.identity?.edSecret &&
+    const mayVouch = own?.devices.some(d => d.deviceID === session.deviceID) || self?.first_device || self?.confirmed;
+    if (session.deviceID && self && mayVouch && session.identity?.edSecret &&
         target.ed25519_public_key && validDeviceKeys(target.ed25519_public_key, target.x25519_public_key)) {
         const signedAt = Math.floor(Date.now() / 1000);
         const signature = sign(revocationTranscript(session.uniqueID, session.deviceID, target.device_id,
@@ -44,7 +74,15 @@ export async function revokeDevice(session, deviceID) {
         request.signature = toBase64(signature);
         request.revoked_at = signedAt;
     }
-    return deviceRequest(session.conn, request);
+    // A server that hides the verified key refuses: then at least this device
+    // stops sending to it.
+    const hides = !!verified && (!listed || (!!listed.ed25519_public_key && keysOf(listed) !== keysOf(verified)));
+    let result, refused;
+    try { result = await deviceRequest(session.conn, request); } catch (error) { refused = error; }
+    if (refused && !hides) throw refused;
+    if (verified) await dm.recordRevocation(deviceID, ed25519FromPEM(verified.ed25519_public_key));
+    if (refused) throw Object.assign(refused, { code: "revoke_refused" });
+    return result;
 }
 
 function deviceRequest(conn, request, timeout = 10000) {
