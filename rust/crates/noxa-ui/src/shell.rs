@@ -153,6 +153,11 @@ impl NoxaUiShell {
             });
             if in_login {
                 state.login.focus_addr_requested = true;
+            } else {
+                // Move focus into the connected workspace's primary landmark control
+                // right after its first frame registers `noxa-workspace-focus-fallback`
+                // (`REVIEW-581.md` #11).
+                self.verify_restored_focus = Some(Id::unique("login-to-workspace-handoff"));
             }
         }
         self.last_in_login = Some(in_login);

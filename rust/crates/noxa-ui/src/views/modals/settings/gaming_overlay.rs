@@ -5,7 +5,7 @@ use egui::{
     accesskit::Role, pos2, vec2,
 };
 
-use super::{labeled_slider, setting_row};
+use super::{SETTINGS_FEATURES, labeled_slider, setting_row, setting_row_gated};
 use crate::model::UiState;
 use crate::theme::{Theme, parse_hex_color, rgb};
 use crate::widgets::{dropdown, text_input_with_width, toggle_switch};
@@ -214,11 +214,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             });
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Game UI safe-zone preset",
         "Highlight common HUD corners to avoid overlapping minimaps or health bars.",
+        SETTINGS_FEATURES.overlay_safe_zones,
         |ui| {
             let mut preset = match s.gaming_overlay_game_ui.as_str() {
                 "mmo" => "mmo",
@@ -257,11 +258,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Avoid HUD safe zones",
         "Keep away from minimap and ammo corners.",
+        SETTINGS_FEATURES.overlay_safe_zones,
         |ui| {
             if toggle_switch(
                 ui,
@@ -275,11 +277,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Chat peek in overlay",
         "Briefly display incoming messages inside the game overlay.",
+        SETTINGS_FEATURES.overlay_chat_peek,
         |ui| {
             if toggle_switch(
                 ui,

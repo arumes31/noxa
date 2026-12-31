@@ -43,14 +43,14 @@ pub const TALK_BANNER_PULSE_SECS: f64 = 1.2;
 /// `style.css`: `member-connecting-wave 1.6s linear infinite`.
 pub const MEMBER_CONNECTING_WAVE_SECS: f64 = 1.6;
 
-/// `style.css`: toast enter animation duration (`0.25s ease`).
-pub const TOAST_ENTER_SECS: f32 = 0.25;
+/// `style.css`: toast enter animation duration (`0.15s ease`, rise only — `REVIEW-584-585.md` #12).
+pub const TOAST_ENTER_SECS: f32 = 0.15;
 
 /// `style.css`: toast exit animation duration (`0.30s ease`).
 pub const TOAST_EXIT_SECS: f32 = 0.30;
 
-/// `style.css`: toast horizontal slide offset (`12px`).
-pub const TOAST_SLIDE_PX: f32 = 12.0;
+/// `style.css`: toast horizontal slide offset (`0px`, rise-only entry).
+pub const TOAST_SLIDE_PX: f32 = 0.0;
 
 /// `updater.css`: download bloom duration (`540ms`).
 pub const UPDATE_BLOOM_SECS: f32 = 0.54;
@@ -551,8 +551,8 @@ impl ToastSlideAnim {
             let p = cubic_bezier_ease_out(f64::from(age / TOAST_ENTER_SECS));
             Self {
                 opacity: p,
-                offset_x: TOAST_SLIDE_PX * (1.0 - p),
-                offset_y: 4.0 * (1.0 - p),
+                offset_x: 0.0,
+                offset_y: 8.0 * (1.0 - p),
                 finished: false,
             }
         } else if age >= exit_start {

@@ -19,7 +19,36 @@ use egui::{
 use crate::audio_catalog::SpeechLocale;
 use crate::model::{DialogState, SettingsTab, UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
-use crate::widgets::{ButtonVariant, Icon, button, modal_frame, paint_icon, search_input};
+use crate::widgets::{
+    BadgeTone, ButtonVariant, Icon, badge_pill, button, modal_frame, paint_icon, search_input,
+};
+
+/// Central availability registry for settings whose runtime effect is still
+/// landing on parallel branches (`REVIEW-584-585.md` #1). Each branch flips its
+/// own flag to `true` here when wired so no control looks active without effect.
+pub(super) struct SettingsFeatureAvailability {
+    pub read_receipts_and_typing: bool, // feat/client-events-speech
+    pub link_previews: bool,            // feat/client-link-previews
+    pub auto_away: bool,                // feat/client-events-speech
+    pub join_leave_alerts: bool,        // feat/client-events-speech
+    pub connection_alerts: bool,        // feat/client-events-speech
+    pub audio_engine: bool,             // feat/client-voice-wiring (includes ptt_release_delay_ms)
+    pub video_capture: bool,            // feat/native-client-video
+    pub overlay_safe_zones: bool,       // gaming_overlay_game_ui & gaming_overlay_avoid_zones
+    pub overlay_chat_peek: bool,        // gaming_overlay_chat_peek
+}
+
+pub(super) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatureAvailability {
+    read_receipts_and_typing: false,
+    link_previews: false,
+    auto_away: false,
+    join_leave_alerts: false,
+    connection_alerts: false,
+    audio_engine: false,
+    video_capture: false,
+    overlay_safe_zones: false,
+    overlay_chat_peek: false,
+};
 
 fn device_dropdown(
     ui: &mut Ui,
@@ -147,6 +176,442 @@ fn settings_tab_icon(tab: SettingsTab) -> Icon {
         SettingsTab::NetworkDiagnostics => Icon::Signal,
         SettingsTab::Updates => Icon::Download,
     }
+}
+
+struct SettingSearchEntry {
+    tab: SettingsTab,
+    title: &'static str,
+    keywords: &'static str,
+}
+
+/// Per-setting search index across all 10 settings tabs (`INTERFACE-GAPS.md` #169).
+/// Every `title` matches the exact `setting_row` heading rendered on its tab so
+/// clicking a search result jumps straight to the tab and highlights the row.
+const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
+    // Account & Identity
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Display name",
+        keywords: "nickname name profile konto anzeigename",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Active identity UID",
+        keywords: "fingerprint ed25519 key identität uid",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Identity key protection",
+        keywords: "dpapi os protection encrypt local key schlüssel schutz",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Hide my presence in the lobby",
+        keywords: "lobby presence privacy stealth invisible anwesenheit",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Auto-away (minutes)",
+        keywords: "idle away timeout minutes abwesend",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Auto-away status message",
+        keywords: "away status text message abwesend nachricht",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Export identity backup",
+        keywords: "export backup passphrase encrypted noxaid sicherung",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Restore encrypted backup",
+        keywords: "import restore backup passphrase noxaid wiederherstellen",
+    },
+    // Devices & E2EE Trust
+    SettingSearchEntry {
+        tab: SettingsTab::DevicesE2eeTrust,
+        title: "Allow plaintext fallback",
+        keywords: "e2ee tls encryption plaintext security verschlüsselung",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::DevicesE2eeTrust,
+        title: "Send read receipts and typing indicators",
+        keywords: "read receipts typing activity privacy lesebestätigung tippen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::DevicesE2eeTrust,
+        title: "Link and YouTube previews",
+        keywords: "url link youtube embed preview vorschau",
+    },
+    // Audio & Voice
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
+        title: "Capture device",
+        keywords: "microphone input mic device mikrofon aufnahme",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
+        title: "Playback device",
+        keywords: "speakers headphones output audio wiedergabe kopfhörer",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
+        title: "Activation mode",
+        keywords: "ptt push to talk vad voice activity continuous spracheingabe",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
+        title: "Output volume",
+        keywords: "master volume speaker level lautstärke",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
+        title: "Voice activation threshold",
+        keywords: "vad gate sensitivity threshold schwellenwert",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
+        title: "Echo cancellation",
+        keywords: "aec echo loudspeaker mic echounterdrückung",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
+        title: "Noise suppression",
+        keywords: "background noise filter rauschunterdrückung",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
+        title: "Voice limiter",
+        keywords: "clipping peak limiter begrenzer",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
+        title: "Gain normalization",
+        keywords: "agc gain normalize volume level verstärkung",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
+        title: "Positional audio",
+        keywords: "3d spatial stereo audio räumlich",
+    },
+    // Video & Capture
+    SettingSearchEntry {
+        tab: SettingsTab::VideoCapture,
+        title: "Camera device",
+        keywords: "webcam camera video capture kamera",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::VideoCapture,
+        title: "Camera FPS",
+        keywords: "frame rate fps 15 30 60 bildrate",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::VideoCapture,
+        title: "Background effect",
+        keywords: "virtual background blur replace scene hintergrund unschärfe",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::VideoCapture,
+        title: "Replacement scene",
+        keywords: "slate warm studio custom backdrop scene hintergrund",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::VideoCapture,
+        title: "Mirror local camera preview",
+        keywords: "flip mirror self preview spiegeln",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::VideoCapture,
+        title: "Background blur strength",
+        keywords: "blur radius strength unschärfe",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::VideoCapture,
+        title: "Low-bandwidth mode",
+        keywords: "bitrate save data constrained low bandwidth bandbreite",
+    },
+    // Hotkeys & PTT
+    SettingSearchEntry {
+        tab: SettingsTab::HotkeysPtt,
+        title: "Push-to-Talk key",
+        keywords: "ptt hotkey keybind transmit tastenkürzel",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::HotkeysPtt,
+        title: "PTT release delay (ms)",
+        keywords: "ptt tail hold delay ms verzögerung",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::HotkeysPtt,
+        title: "Mute toggle hotkey",
+        keywords: "mute mic hotkey shortcut stummschalten",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::HotkeysPtt,
+        title: "Deafen toggle hotkey",
+        keywords: "deafen speaker hotkey shortcut taub",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::HotkeysPtt,
+        title: "Compact mode hotkey",
+        keywords: "compact window hotkey shortcut kompakt",
+    },
+    // Appearance & Themes
+    SettingSearchEntry {
+        tab: SettingsTab::AppearanceThemes,
+        title: "Theme",
+        keywords: "oled midnight dark palette design thema",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AppearanceThemes,
+        title: "Custom accent (#RRGGBB)",
+        keywords: "accent color hex swatch cyan mint indigo farbe",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AppearanceThemes,
+        title: "UI font",
+        keywords: "outfit sora jetbrains mono font family schriftart",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AppearanceThemes,
+        title: "UI font size (px)",
+        keywords: "font size text scale px schriftgröße",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AppearanceThemes,
+        title: "Window opacity (%)",
+        keywords: "transparency window opacity deckkraft",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AppearanceThemes,
+        title: "Always on top",
+        keywords: "pin window floating vordergrund",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AppearanceThemes,
+        title: "Reduce motion",
+        keywords: "animations accessibility motion bewegung reduzieren",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AppearanceThemes,
+        title: "Compact mode",
+        keywords: "narrow layout compact chrome kompakt",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AppearanceThemes,
+        title: "Close to system tray",
+        keywords: "tray close background window infoleiste",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AppearanceThemes,
+        title: "Minimize to system tray",
+        keywords: "tray minimize hide window infoleiste",
+    },
+    // Notifications & Sounds
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Sound playback (effects)",
+        keywords: "master mute sound audio effects ton",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Sound effects",
+        keywords: "tactile audio cues wav effects soundeffekte",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Sound volume (%)",
+        keywords: "sound cue volume level lautstärke",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Spoken notifications",
+        keywords: "speech tts voice announcements sprachansagen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Speech volume (%)",
+        keywords: "speech announcement volume lautstärke",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Announcement language",
+        keywords: "speech locale english deutsch language sprache",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Use Windows notifications",
+        keywords: "os action center native toast benachrichtigungen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Show message previews in Windows notifications",
+        keywords: "notification preview privacy sender text vorschau",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Do Not Disturb",
+        keywords: "dnd silence mute alerts nicht stören",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Quiet hours schedule",
+        keywords: "dnd schedule quiet hours hh:mm ruhezeit",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Channel join & leave alerts",
+        keywords: "voice room member join leave notify beitreten verlassen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NotificationsSounds,
+        title: "Connection state alerts",
+        keywords: "connect disconnect reconnect alerts verbindung",
+    },
+    // Gaming Overlay
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Enable gaming overlay",
+        keywords: "hud fullscreen game roster overlay spiel",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Animate overlay speakers",
+        keywords: "overlay animation speaking motion",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Overlay scale (%)",
+        keywords: "hud size zoom scale skalierung",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Overlay opacity (%)",
+        keywords: "hud transparency opacity deckkraft",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Own speaker color (#RRGGBB)",
+        keywords: "self color accent hex badge farbe",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Peer speaker hue range",
+        keywords: "blue hue start end color farbton",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Game UI safe-zone preset",
+        keywords: "mmo shooter moba minimap safe zone hud",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Only show speaking members",
+        keywords: "hide silent peers overlay",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Avoid HUD safe zones",
+        keywords: "minimap ammo corner avoid safe zone",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Chat peek in overlay",
+        keywords: "chat messages peek overlay",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Auto-hide when silent",
+        keywords: "fade hide silent overlay",
+    },
+    // Network & Diagnostics
+    SettingSearchEntry {
+        tab: SettingsTab::NetworkDiagnostics,
+        title: "Reconnect automatically",
+        keywords: "reconnect drop network recovery verbindung",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NetworkDiagnostics,
+        title: "Disable QUIC transport",
+        keywords: "quic tcp tls fallback transport netzwerk",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::NetworkDiagnostics,
+        title: "Connection benchmark",
+        keywords: "rtt ping jitter latency packet loss benchmark diagnose",
+    },
+    // Updates
+    SettingSearchEntry {
+        tab: SettingsTab::Updates,
+        title: "Automatically check for updates",
+        keywords: "updates auto check manifest aktualisierung",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::Updates,
+        title: "Automatically install updates",
+        keywords: "auto install delta patch restart",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::Updates,
+        title: "Check on reconnect",
+        keywords: "update reconnect server restart",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::Updates,
+        title: "Check periodically",
+        keywords: "periodic update poll background",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::Updates,
+        title: "Check interval",
+        keywords: "hours interval update schedule",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::Updates,
+        title: "Manual check",
+        keywords: "check for updates now release",
+    },
+];
+
+fn matches_all_tokens(haystack: &str, tokens: &[String]) -> bool {
+    let lower = haystack.to_lowercase();
+    tokens.iter().all(|tok| lower.contains(tok.as_str()))
+}
+
+fn search_matching_settings(query: &str) -> Vec<&'static SettingSearchEntry> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    SETTING_SEARCH_INDEX
+        .iter()
+        .filter(|entry| {
+            let combined = format!(
+                "{} {} {} {}",
+                entry.title,
+                entry.keywords,
+                entry.tab.label(),
+                entry.tab.description()
+            );
+            matches_all_tokens(&combined, &tokens)
+        })
+        .collect()
+}
+
+fn settings_highlight_state_id() -> egui::Id {
+    egui::Id::unique("settings-highlight-row-state")
+}
+
+#[derive(Clone, Default)]
+struct SettingHighlightState {
+    title: Option<String>,
+    should_scroll: bool,
 }
 
 fn settings_tab_keywords(tab: SettingsTab) -> &'static str {
@@ -294,14 +759,24 @@ pub(super) fn render_settings_modal(
                             );
                             ui.add_space(8.0);
                             let q = state.settings_draft.search_query.trim().to_lowercase();
+                            let query_tokens: Vec<String> =
+                                q.split_whitespace().map(str::to_owned).collect();
+                            let setting_hits = search_matching_settings(&q);
                             let visible_tabs: Vec<SettingsTab> = SettingsTab::ALL
                                 .iter()
                                 .copied()
                                 .filter(|&tab| {
-                                    q.is_empty()
-                                        || tab.label().to_lowercase().contains(&q)
-                                        || tab.description().to_lowercase().contains(&q)
-                                        || settings_tab_keywords(tab).contains(&q)
+                                    if query_tokens.is_empty() {
+                                        return true;
+                                    }
+                                    let tab_haystack = format!(
+                                        "{} {} {}",
+                                        tab.label(),
+                                        tab.description(),
+                                        settings_tab_keywords(tab)
+                                    );
+                                    matches_all_tokens(&tab_haystack, &query_tokens)
+                                        || setting_hits.iter().any(|e| e.tab == tab)
                                 })
                                 .collect();
                             // Rail keyboard navigation (`A11Y-008`: Up/Down/Home/End when focus is
@@ -346,6 +821,8 @@ pub(super) fn render_settings_modal(
                                     && tab != state.settings_draft.active_tab
                                 {
                                     state.settings_draft.active_tab = tab;
+                                    state.settings_draft.highlighted_setting = None;
+                                    state.settings_draft.highlight_scroll_frames = 0;
                                     if rail_focused {
                                         ui.ctx().memory_mut(|m| {
                                             m.request_focus(settings_rail_item_id(tab));
@@ -386,10 +863,98 @@ pub(super) fn render_settings_modal(
                                             .clicked()
                                         {
                                             state.settings_draft.active_tab = tab;
+                                            state.settings_draft.highlighted_setting = None;
+                                            state.settings_draft.highlight_scroll_frames = 0;
                                             actions.push(UiAction::OpenSettings(tab));
                                         }
                                     }
-                                    if visible_tabs.is_empty() {
+                                    if !q.is_empty() && !setting_hits.is_empty() {
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "JUMP TO SETTING ({})",
+                                                setting_hits.len()
+                                            ))
+                                            .font(theme.typography.semibold_font(10.0))
+                                            .extra_letter_spacing(0.9)
+                                            .color(c.text_faint),
+                                        );
+                                        ui.add_space(4.0);
+                                        for hit in setting_hits.iter().take(12) {
+                                            let is_highlighted = state
+                                                .settings_draft
+                                                .highlighted_setting
+                                                .as_ref()
+                                                .is_some_and(|(t, title)| {
+                                                    *t == hit.tab && title == hit.title
+                                                });
+                                            let w = ui.available_width().max(160.0);
+                                            let (rect, _) = ui
+                                                .allocate_exact_size(vec2(w, 36.0), Sense::hover());
+                                            let resp = ui.interact(
+                                                rect,
+                                                egui::Id::unique((
+                                                    "settings-search-hit",
+                                                    hit.tab as usize,
+                                                    hit.title,
+                                                )),
+                                                Sense::click(),
+                                            );
+                                            resp.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::Button,
+                                                    true,
+                                                    format!("{} in {}", hit.title, hit.tab.label()),
+                                                )
+                                            });
+                                            if ui.is_rect_visible(rect) {
+                                                let fill = if is_highlighted {
+                                                    c.bg_hover.blend(c.accent.gamma_multiply(0.18))
+                                                } else if resp.hovered() {
+                                                    c.bg_hover
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                };
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(theme.radius.sm),
+                                                    fill,
+                                                );
+                                                let clip = rect.shrink2(vec2(8.0, 2.0));
+                                                ui.painter().with_clip_rect(clip).text(
+                                                    pos2(rect.left() + 8.0, rect.top() + 12.0),
+                                                    Align2::LEFT_CENTER,
+                                                    hit.title,
+                                                    theme.typography.semibold_font(12.0),
+                                                    if is_highlighted || resp.hovered() {
+                                                        c.text
+                                                    } else {
+                                                        c.text_dim
+                                                    },
+                                                );
+                                                ui.painter().with_clip_rect(clip).text(
+                                                    pos2(rect.left() + 8.0, rect.top() + 26.0),
+                                                    Align2::LEFT_CENTER,
+                                                    hit.tab.label(),
+                                                    theme.typography.body_font(10.5),
+                                                    c.text_faint,
+                                                );
+                                            }
+                                            if resp
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                state.settings_draft.active_tab = hit.tab;
+                                                state.settings_draft.highlighted_setting =
+                                                    Some((hit.tab, hit.title.to_owned()));
+                                                state.settings_draft.highlight_scroll_frames = 2;
+                                                actions.push(UiAction::OpenSettings(hit.tab));
+                                            }
+                                        }
+                                    }
+                                    if visible_tabs.is_empty() && setting_hits.is_empty() {
                                         ui.add_space(8.0);
                                         ui.label(
                                             egui::RichText::new("No matching settings.")
@@ -418,6 +983,29 @@ pub(super) fn render_settings_modal(
                     );
                     ui.add_space(10.0);
 
+                    let highlight_title = state
+                        .settings_draft
+                        .highlighted_setting
+                        .as_ref()
+                        .and_then(|(t, title)| (*t == active_tab).then(|| title.clone()));
+                    let should_scroll = highlight_title.is_some()
+                        && state.settings_draft.highlight_scroll_frames > 0;
+                    if should_scroll {
+                        state.settings_draft.highlight_scroll_frames = state
+                            .settings_draft
+                            .highlight_scroll_frames
+                            .saturating_sub(1);
+                    }
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            settings_highlight_state_id(),
+                            SettingHighlightState {
+                                title: highlight_title,
+                                should_scroll,
+                            },
+                        );
+                    });
+
                     ScrollArea::vertical()
                         .id_salt("settings-body-scroll")
                         .max_height(body_scroll_h)
@@ -429,21 +1017,35 @@ pub(super) fn render_settings_modal(
                     ui.separator();
                     ui.add_space(8.0);
 
-                    // Status banner on its own line above the footer row so long validation
-                    // or conflict errors never clip Cancel / Apply / Save Settings.
+                    // Status banner on its own line above the footer row so long validation,
+                    // merge conflict, or disk errors never clip Cancel / Apply / Save Settings.
                     if let Some(status) = &state.settings_draft.save_status {
-                        let is_err = status.starts_with("Invalid:")
+                        let is_err = state.settings_draft.save_status_is_error
+                            || status.starts_with("Invalid:")
                             || status.contains("must be")
                             || status.contains("invalid")
                             || status.contains("hotkey:");
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(sanitize_display_text(status))
-                                    .size(theme.typography.xs)
-                                    .color(if is_err { c.danger } else { c.text_faint }),
-                            )
-                            .wrap(),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(sanitize_display_text(status))
+                                        .size(theme.typography.xs)
+                                        .color(if is_err { c.danger } else { c.text_faint }),
+                                )
+                                .wrap(),
+                            );
+                            if state.settings_draft.save_conflict
+                                && button(
+                                    ui,
+                                    theme,
+                                    "Reload Baseline & Keep Edits",
+                                    ButtonVariant::Secondary,
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::ReloadSettingsBaseline);
+                            }
+                        });
                         ui.add_space(4.0);
                     }
 
@@ -458,6 +1060,8 @@ pub(super) fn render_settings_modal(
                                 &state.settings_draft.settings.speech_language,
                             );
                             state.settings_draft.dirty = true;
+                            state.settings_draft.save_status_is_error = false;
+                            state.settings_draft.save_conflict = false;
                             state.settings_draft.save_status = Some(format!(
                                 "{} defaults staged — Save to apply",
                                 active_tab.label()
@@ -476,6 +1080,7 @@ pub(super) fn render_settings_modal(
                                         state.dialog = DialogState::None;
                                     }
                                     Err(err) => {
+                                        state.settings_draft.save_status_is_error = true;
                                         state.settings_draft.save_status =
                                             Some(format!("Invalid: {err}"));
                                     }
@@ -488,11 +1093,13 @@ pub(super) fn render_settings_modal(
                                             build_transactional_settings(&state.settings_draft);
                                         // Do not overwrite `committed_snapshot` or clear `dirty`
                                         // before the bridge confirms persistence.
+                                        state.settings_draft.save_status_is_error = false;
                                         state.settings_draft.save_status =
                                             Some("Applying…".to_owned());
                                         actions.push(UiAction::SaveSettings(Box::new(payload)));
                                     }
                                     Err(err) => {
+                                        state.settings_draft.save_status_is_error = true;
                                         state.settings_draft.save_status =
                                             Some(format!("Invalid: {err}"));
                                     }
@@ -551,7 +1158,7 @@ fn render_settings_tab_body(
         SettingsTab::VideoCapture => video::render(ui, theme, state),
         SettingsTab::HotkeysPtt => hotkeys::render(ui, theme, state),
         SettingsTab::AppearanceThemes => appearance::render(ui, theme, state),
-        SettingsTab::NotificationsSounds => notifications::render(ui, theme, state),
+        SettingsTab::NotificationsSounds => notifications::render(ui, theme, state, actions),
         SettingsTab::GamingOverlay => gaming_overlay::render(ui, theme, state),
         SettingsTab::NetworkDiagnostics => network::render(ui, theme, state, actions),
         SettingsTab::Updates => updates::render(ui, theme, state, actions),
@@ -559,23 +1166,80 @@ fn render_settings_tab_body(
 }
 
 fn setting_row(ui: &mut Ui, theme: &Theme, title: &str, help: &str, control: impl FnOnce(&mut Ui)) {
+    setting_row_gated(ui, theme, title, help, true, control);
+}
+
+/// Renders a settings row that can be cleanly gated by [`SETTINGS_FEATURES`],
+/// disabling the control and showing a `"Not available yet"` pill when `available == false`.
+pub(super) fn setting_row_gated(
+    ui: &mut Ui,
+    theme: &Theme,
+    title: &str,
+    help: &str,
+    available: bool,
+    control: impl FnOnce(&mut Ui),
+) {
     let c = &theme.colors;
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_max_width(340.0);
-            ui.label(
-                egui::RichText::new(title)
-                    .size(theme.typography.body)
-                    .strong()
-                    .color(c.text),
-            );
-            ui.label(
-                egui::RichText::new(help)
-                    .size(theme.typography.xs)
-                    .color(c.text_faint),
-            );
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-    });
+    let hl = ui
+        .ctx()
+        .data(|d| d.get_temp::<SettingHighlightState>(settings_highlight_state_id()))
+        .unwrap_or_default();
+    let is_highlighted = hl.title.as_deref() == Some(title);
+    let row_resp = egui::Frame::NONE
+        .fill(if is_highlighted {
+            c.bg_panel.blend(c.accent.gamma_multiply(0.14))
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(if is_highlighted {
+            Stroke::new(1.0, c.border_accent)
+        } else {
+            Stroke::NONE
+        })
+        .corner_radius(CornerRadius::same(theme.radius.sm))
+        .inner_margin(if is_highlighted {
+            egui::Margin::symmetric(8, 6)
+        } else {
+            egui::Margin::ZERO
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width(340.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .size(theme.typography.body)
+                                .strong()
+                                .color(if is_highlighted {
+                                    c.accent
+                                } else if available {
+                                    c.text
+                                } else {
+                                    c.text_dim
+                                }),
+                        );
+                        if !available {
+                            badge_pill(ui, theme, "Not available yet", BadgeTone::Neutral);
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(help)
+                            .size(theme.typography.xs)
+                            .color(c.text_faint),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_enabled_ui(available, control);
+                });
+            });
+        })
+        .response;
+    if is_highlighted && hl.should_scroll {
+        row_resp.scroll_to_me_animation(
+            Some(egui::Align::Center),
+            egui::style::ScrollAnimation::none(),
+        );
+    }
     ui.separator();
 }

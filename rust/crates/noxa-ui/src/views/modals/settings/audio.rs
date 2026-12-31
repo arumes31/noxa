@@ -2,10 +2,10 @@
 
 use egui::{CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 
-use super::{device_dropdown, labeled_slider, setting_row};
+use super::{SETTINGS_FEATURES, device_dropdown, labeled_slider, setting_row_gated};
 use crate::model::UiState;
 use crate::theme::Theme;
-use crate::widgets::{dropdown, toggle_switch};
+use crate::widgets::{BadgeTone, badge_pill, dropdown, toggle_switch};
 
 /// Supported voice activation modes (`SET-014`, `OPT-025`).
 const ACTIVATION_MODES: &[&str] = &["ptt", "vad", "continuous"];
@@ -36,12 +36,35 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     let c = &theme.colors;
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
+    let avail = SETTINGS_FEATURES.audio_engine;
 
-    setting_row(
+    if !avail {
+        egui::Frame::NONE
+            .fill(c.bg_panel)
+            .stroke(c.border_stroke())
+            .corner_radius(CornerRadius::same(theme.radius.md))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    badge_pill(ui, theme, "Not available yet", BadgeTone::Warn);
+                    ui.label(
+                        egui::RichText::new(
+                            "Audio & Voice controls are disabled until native voice engine wiring lands.",
+                        )
+                        .size(theme.typography.xs)
+                        .color(c.text_dim),
+                    );
+                });
+            });
+        ui.add_space(8.0);
+    }
+
+    setting_row_gated(
         ui,
         theme,
         "Capture device",
         "Microphone used for voice transmission.",
+        avail,
         |ui| {
             if device_dropdown(
                 ui,
@@ -53,11 +76,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Playback device",
         "Speakers or headphones used for voice playback.",
+        avail,
         |ui| {
             if device_dropdown(
                 ui,
@@ -69,11 +93,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Activation mode",
         "Choose how your microphone opens for voice transmission.",
+        avail,
         |ui| {
             let mut mode = match s.activation_mode.as_str() {
                 "vad" => "vad",
@@ -93,22 +118,24 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Output volume",
         "Master playback level (%).",
+        avail,
         |ui| {
             if labeled_slider(ui, &mut s.volume, 0..=200, "Output volume", Some("%")).changed() {
                 draft.dirty = true;
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Voice activation threshold",
         "Sensitivity percentage (1-100%; lower triggers more easily).",
+        avail,
         |ui| {
             if !s.vad_threshold.is_finite() {
                 s.vad_threshold = 50.0;
@@ -148,55 +175,60 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             });
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Echo cancellation",
         "Suppress loudspeaker bleed into mic.",
+        avail,
         |ui| {
             if toggle_switch(ui, theme, &mut s.echo_cancellation, "Echo cancellation").changed() {
                 draft.dirty = true;
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Noise suppression",
         "Filter steady background noise.",
+        avail,
         |ui| {
             if toggle_switch(ui, theme, &mut s.noise_suppression, "Noise suppression").changed() {
                 draft.dirty = true;
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Voice limiter",
         "Prevent clipping on loud peaks.",
+        avail,
         |ui| {
             if toggle_switch(ui, theme, &mut s.voice_limiter, "Voice limiter").changed() {
                 draft.dirty = true;
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Gain normalization",
         "Balance quiet and loud speakers.",
+        avail,
         |ui| {
             if toggle_switch(ui, theme, &mut s.gain_normalize, "Gain normalization").changed() {
                 draft.dirty = true;
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Positional audio",
         "Spatialize speakers in supported rooms.",
+        avail,
         |ui| {
             if toggle_switch(ui, theme, &mut s.positional_audio, "Positional audio").changed() {
                 draft.dirty = true;

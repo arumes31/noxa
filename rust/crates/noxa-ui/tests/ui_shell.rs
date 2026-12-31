@@ -13,15 +13,15 @@ use noxa_ui::{
     AuditLogEntry, BanEntry, ButtonVariant, CenterViewMode, ChannelKind, ChannelTreeItem,
     ChatMessageItem, ComposerScope, ConfirmDialogState, ConnectionQuality, DeliveryReceipt,
     DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkPreviewCard, LinkPreviewKind,
-    LinkedDeviceEntry, MAX_TOASTS, MemberEntry, NoxaUiShell, PollItem, PollOptionItem,
-    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE,
-    SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState,
-    SpeechLocale, StageLayout, StreamQuality, Theme, ThemeId, ToastSlideAnim, ToastTone,
-    TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase, VideoTileKind,
+    LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS, MemberEntry, NoxaUiShell, PollItem,
+    PollOptionItem, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG,
+    SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory,
+    SpeakingRingState, SpeechLocale, StageLayout, StreamQuality, Theme, ThemeId, ToastSlideAnim,
+    ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase, VideoTileKind,
     VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
     build_font_definitions, button, css_filter_brightness_saturate, find_sound_cue,
     find_speech_cue, format_stream_stats, icon_button, is_safe_http_url, paint_icon,
-    parse_hex_color, sanitize_display_text, search_input, server_initial,
+    parse_hex_color, redact_error_secrets, sanitize_display_text, search_input, server_initial,
 };
 
 fn raw_input_sized(width: f32, height: f32) -> RawInput {
@@ -154,6 +154,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
         latency_ms: Some(24),
         unread_count: 1,
         has_mention: true,
+        can_manage_access: true,
         center_mode: CenterViewMode::ChannelChat,
         active_channel_id: 1,
         voice_channel_id: 1,
@@ -365,12 +366,18 @@ fn animations_match_css_and_js_timings_and_reduce_motion() {
     assert!(countdown.tick(6.0));
     assert_eq!(countdown.remaining_secs, 0.0);
 
-    // Toast slide animation
-    let entering = ToastSlideAnim::evaluate(0.125, 4.0, false, false);
-    assert!(!entering.finished && entering.opacity > 0.0 && entering.offset_x > 0.0);
+    // Toast rise-only 150ms animation (`REVIEW-584-585.md` #12)
+    let entering = ToastSlideAnim::evaluate(0.075, 4.0, false, false);
+    assert!(
+        !entering.finished
+            && entering.opacity > 0.0
+            && entering.offset_x == 0.0
+            && entering.offset_y > 0.0
+    );
     let reduced_toast = ToastSlideAnim::evaluate(0.05, 4.0, false, true);
     assert_eq!(reduced_toast.opacity, 1.0);
     assert_eq!(reduced_toast.offset_x, 0.0);
+    assert_eq!(reduced_toast.offset_y, 0.0);
     let done = ToastSlideAnim::evaluate(4.5, 4.0, false, false);
     assert!(done.finished);
 }
@@ -2307,11 +2314,12 @@ fn wave2_five_ts3_menus_midnight_sidebar_voice_dock_room_hero_and_member_inspect
         leave_rect.bottom()
     );
 
-    // 3. Room Overview mode shows all 4 room action buttons and clickable member rows.
+    // 3. Room Overview mode shows the 3 live room action buttons and clickable member rows
+    //    ("Channel access & roles" stays hidden until `feat/client-channel-access` lands).
     assert!(find_ak_node_rect(&out, "Open channel chat").is_some());
     assert!(find_ak_node_rect(&out, "Open channel files").is_some());
     assert!(find_ak_node_rect(&out, "Toggle pinned messages").is_some());
-    assert!(find_ak_node_rect(&out, "Channel access & roles").is_some());
+    assert!(find_ak_node_rect(&out, "Channel access & roles").is_none());
 
     // 4. Clicking a member switches Right Details into Member Inspector mode with Back button.
     let inspect_rect =
@@ -3831,10 +3839,11 @@ fn p20_p15_reduced_motion_focus_stale_latency_login_errors_and_remember_guard() 
         "Escape in compact mode must emit ToggleCompactMode"
     );
 
-    // 6. Reduced motion toggles egui style animation_time from non-zero default to 0.0.
-    assert!(
-        ctx.global_style().animation_time > 0.0,
-        "animation_time should be non-zero when reduced motion is off"
+    // 6. Menus/popups always keep egui's global animation_time at 0.0 so they never fade in (`REVIEW-584-585.md` #12).
+    assert_eq!(
+        ctx.global_style().animation_time,
+        0.0,
+        "animation_time must remain 0.0 so menus open immediately without fade-in"
     );
     ws.settings_draft.settings.reduce_motion = true;
     let _ = run_shell_frame(
@@ -4037,21 +4046,52 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
             && find_ak_node_rect(&audio_out, "Voice activation threshold").is_some(),
         "audio sliders must have accessible names"
     );
-    // Open capture device ComboBox and verify System Default is still listed alongside USB Studio Mic.
-    let cap_rect = find_ak_node_rect(&audio_out, "USB Studio Mic")
-        .expect("capture device dropdown must show selected device");
-    let (combo_out, _) = click_at(
+    assert!(
+        find_ak_node_rect(&audio_out, "Not available yet").is_some(),
+        "audio controls without active engine wiring must show Not available yet"
+    );
+    assert!(
+        find_ak_node_rect(&audio_out, "USB Studio Mic").is_some(),
+        "capture device dropdown must still display saved device even while disabled"
+    );
+
+    // ArrowDown while an enabled ComboBox popup (UI font on Appearance) is open must NOT switch Settings tabs.
+    state.settings_draft.active_tab = SettingsTab::AppearanceThemes;
+    state.settings_draft.settings.ui_font = "outfit".to_owned();
+    let _ = run_shell_frame(
         &ctx,
         &mut shell,
         &mut state,
-        cap_rect.center(),
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (font_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let font_rect =
+        find_ak_node_rect(&font_out, "Outfit").expect("UI font dropdown must display Outfit");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        font_rect.center(),
         (1400.0, 900.0),
     );
-    assert!(
-        find_ak_node_rect(&combo_out, "System Default").is_some(),
-        "System Default must remain selectable even when real audio devices are populated"
+    let (combo_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
     );
-    // ArrowDown while the ComboBox popup is open must NOT steal navigation to switch Settings tabs.
+    assert!(
+        find_ak_node_rect(&combo_out, "Sora").is_some(),
+        "clicking UI font ComboBox must open options including Sora"
+    );
     let mut down_in_combo = raw_input_sized(1400.0, 900.0);
     down_in_combo.events.push(egui::Event::Key {
         key: egui::Key::ArrowDown,
@@ -4063,9 +4103,20 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
     let _ = run_shell_frame(&ctx, &mut shell, &mut state, down_in_combo, 0.016);
     assert_eq!(
         state.settings_draft.active_tab,
-        SettingsTab::AudioVoice,
+        SettingsTab::AppearanceThemes,
         "ArrowDown with open ComboBox popup must not switch Settings tab"
     );
+    // Close the ComboBox popup cleanly before continuing.
+    let mut esc_combo = raw_input_sized(1400.0, 900.0);
+    esc_combo.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, esc_combo, 0.016);
+    state.dialog = DialogState::Settings;
 
     // 3b. Video tab preserves and displays 'custom' background scene as 'Custom image'.
     state.settings_draft.active_tab = SettingsTab::VideoCapture;
@@ -4524,5 +4575,387 @@ fn p12_sidebar_details_and_review581_recheck_regressions() {
     assert!(
         find_ak_node_rect(&disc_out, "good").is_none(),
         "disconnected voice dock must not show 'good' connection quality"
+    );
+}
+
+#[test]
+fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::new(Theme::from_id(ThemeId::Midnight));
+    let mut ws = sample_workspace_state(2);
+    let sz = (1400.0, 900.0);
+
+    // 1. Per-setting multi-word search jump (`INTERFACE-GAPS.md` #169)
+    ws.dialog = DialogState::Settings;
+    ws.settings_draft.active_tab = SettingsTab::AccountIdentity;
+    ws.settings_draft.search_query = "quiet hours".to_owned();
+    // Initial sizing pass so egui::Modal finalizes layout and AccessKit bounds.
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (search_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let jump_rect = find_ak_node_rect(
+        &search_out,
+        "Quiet hours schedule in Notifications & Sounds",
+    )
+    .expect(
+        "per-setting multi-word search must surface clickable jump row for Quiet hours schedule",
+    );
+    let (_, jump_acts) = click_at(&ctx, &mut shell, &mut ws, jump_rect.center(), sz);
+    assert_eq!(
+        ws.settings_draft.active_tab,
+        SettingsTab::NotificationsSounds,
+        "clicking a per-setting search result must switch to its target tab"
+    );
+    assert_eq!(
+        ws.settings_draft.highlighted_setting,
+        Some((
+            SettingsTab::NotificationsSounds,
+            "Quiet hours schedule".to_owned()
+        )),
+        "clicking a per-setting search result must highlight the jumped setting row"
+    );
+    assert!(
+        jump_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::OpenSettings(SettingsTab::NotificationsSounds))),
+        "jumping to a setting must emit OpenSettings for the target tab"
+    );
+
+    // 2. Notifications & Sounds silence-reason banner + Test Speech + Listen (`INTERFACE-GAPS.md` #167)
+    ws.settings_draft.search_query.clear();
+    ws.settings_draft.settings.dnd_enabled = true;
+    ws.settings_draft.settings.sound_volume = 75;
+    ws.settings_draft.settings.speech_volume = 90;
+    ws.settings_draft.speech_locale = SpeechLocale::De;
+    let (notif_set_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&notif_set_out, "Audio partially or fully silenced").is_some(),
+        "DND enabled must render the live silence-reason banner"
+    );
+    let test_speech_rect = find_ak_node_rect(&notif_set_out, "Test Speech")
+        .expect("Notifications settings must render Test Speech button");
+    let (_, speech_acts) = click_at(&ctx, &mut shell, &mut ws, test_speech_rect.center(), sz);
+    assert!(
+        speech_acts.iter().any(|a| matches!(
+            a,
+            UiAction::PreviewSpeechCue {
+                locale: SpeechLocale::De,
+                volume_pct: 90
+            }
+        )),
+        "clicking Test Speech must emit PreviewSpeechCue with draft locale & volume: {speech_acts:?}"
+    );
+    let (notif_after_speech, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let listen_rect = find_ak_node_rect(&notif_after_speech, "Listen")
+        .expect("Sound Cue Catalog must render Listen preview buttons");
+    let (_, sound_acts) = click_at(&ctx, &mut shell, &mut ws, listen_rect.center(), sz);
+    assert!(
+        sound_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::PreviewSoundCue { volume_pct: 75, .. })),
+        "clicking Listen must emit PreviewSoundCue with draft sound_volume: {sound_acts:?}"
+    );
+
+    // 3. Notifications modal Snooze bar (`INTERFACE-GAPS.md` #166)
+    ws.dialog = DialogState::Notifications;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    ws.settings_draft.settings.notification_snooze_until = now_ms + 30 * 60_000;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (notif_modal_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let snooze60_rect = find_ak_node_rect(&notif_modal_out, "60 min")
+        .expect("Notifications modal must render 60 min snooze button");
+    let (_, snooze_acts) = click_at(&ctx, &mut shell, &mut ws, snooze60_rect.center(), sz);
+    assert!(
+        snooze_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::SnoozeNotifications(60))),
+        "clicking 60 min must emit SnoozeNotifications(60): {snooze_acts:?}"
+    );
+
+    // 4. Account & Identity: Local Identities list, Switch, Restore & redaction (`INTERFACE-GAPS.md` #58)
+    ws.dialog = DialogState::Settings;
+    ws.settings_draft.active_tab = SettingsTab::AccountIdentity;
+    ws.settings_draft.restore_passphrase = "super-secret-restore-pass".to_owned();
+    let dbg_str = format!("{:?}", ws.settings_draft);
+    assert!(
+        !dbg_str.contains("super-secret-restore-pass"),
+        "SettingsDraft Debug output must redact restore_passphrase"
+    );
+    ws.settings_draft.identities = vec![
+        LocalIdentityItem {
+            id: "default".to_owned(),
+            name: "Main".to_owned(),
+            unique_id: "UID-MAIN-111".to_owned(),
+            active: true,
+            exported_at: "2026-12-30".to_owned(),
+            protection: "dpapi".to_owned(),
+            ..Default::default()
+        },
+        LocalIdentityItem {
+            id: "work".to_owned(),
+            name: "Work".to_owned(),
+            unique_id: "UID-WORK-222".to_owned(),
+            active: false,
+            exported_at: String::new(),
+            protection: "plaintext".to_owned(),
+            ..Default::default()
+        },
+    ];
+    let (acc_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let use_rect = find_ak_node_rect(&acc_out, "Use")
+        .expect("inactive local identity must render a Use button");
+    let (_, use_acts) = click_at(&ctx, &mut shell, &mut ws, use_rect.center(), sz);
+    assert!(
+        use_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::SwitchIdentity(id) if id == "work")),
+        "clicking Use must emit SwitchIdentity(\"work\"): {use_acts:?}"
+    );
+    let (acc_out2, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let restore_rect = find_ak_node_rect(&acc_out2, "Restore Backup")
+        .expect("Account & Identity must render Restore Backup button");
+    let (_, restore_acts) = click_at(&ctx, &mut shell, &mut ws, restore_rect.center(), sz);
+    assert!(
+        restore_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::RestoreIdentityEncrypted)),
+        "clicking Restore Backup must emit RestoreIdentityEncrypted: {restore_acts:?}"
+    );
+
+    // 5. Network & Diagnostics inline benchmark card (`INTERFACE-GAPS.md` #69)
+    ws.settings_draft.active_tab = SettingsTab::NetworkDiagnostics;
+    ws.settings_draft.benchmark_running = false;
+    ws.settings_draft.benchmark_summary =
+        Some("RTT avg 14.0 ms (min 12 ms / max 17 ms) • Replies 5/5 (0% loss)".to_owned());
+    // Settle ScrollArea width after switching from taller AccountIdentity page.
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (net_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&net_out, "Latest Benchmark").is_some(),
+        "Network & Diagnostics must render inline Latest Benchmark card when summary is present"
+    );
+    let run_rect = find_ak_node_rect(&net_out, "Run Benchmark")
+        .expect("Network & Diagnostics must render Run Benchmark button");
+    let (_, bench_acts) = click_at(&ctx, &mut shell, &mut ws, run_rect.center(), sz);
+    assert!(
+        bench_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::RunConnectionBenchmark)),
+        "clicking Run Benchmark must emit RunConnectionBenchmark: {bench_acts:?}"
+    );
+    assert!(
+        ws.settings_draft.benchmark_running,
+        "clicking Run Benchmark must set benchmark_running = true until completed"
+    );
+
+    // 6. REVIEW-584-585.md regressions:
+    //    (a) Redaction gaps & automatic toast redaction
+    let red1 = redact_error_secrets("password: hunter two");
+    assert_eq!(red1, "password: [redacted]");
+    let red2 = redact_error_secrets(r#"{\"password\":\"hunter2\"}"#);
+    assert!(
+        !red2.contains("hunter2"),
+        "escaped JSON must redact: {red2}"
+    );
+    let red3 = redact_error_secrets("Cookie: sid=abc; session=xyz private_key=k99 otp=123456");
+    assert!(
+        !red3.contains("abc")
+            && !red3.contains("xyz")
+            && !red3.contains("k99")
+            && !red3.contains("123456"),
+        "cookie/session/private_key/otp must redact: {red3}"
+    );
+    let red4 = redact_error_secrets("dial user:pass@host:12333 failed");
+    assert!(
+        !red4.contains("pass"),
+        "bare user:pass@host:port must redact: {red4}"
+    );
+    let red5 = redact_error_secrets("GET https://user:p/w@host/path failed");
+    assert!(
+        !red5.contains("p/w"),
+        "slash in URL password must redact: {red5}"
+    );
+    let red6 = redact_error_secrets("password:\u{00A0}secretval");
+    assert!(
+        !red6.contains("secretval"),
+        "NBSP after password: must redact: {red6}"
+    );
+    assert_eq!(
+        redact_error_secrets("bearer of bad news"),
+        "bearer of bad news",
+        "prose 'bearer of bad news' must not false-positive"
+    );
+    assert_eq!(
+        redact_error_secrets("the token: expired at 12:00"),
+        "the token: expired at 12:00",
+        "prose 'the token: expired at' must not false-positive"
+    );
+    ws.push_toast(
+        999,
+        "Auth error",
+        "token=LIVE_TOAST_SECRET",
+        ToastTone::Error,
+    );
+    assert!(
+        ws.toasts
+            .last()
+            .is_some_and(|t| !t.body.contains("LIVE_TOAST_SECRET")),
+        "push_toast must redact secrets in Error toasts"
+    );
+
+    //    (b) Details panel: Channel access & roles stays hidden until feat/client-channel-access lands,
+    //        and member card omits the server's version.
+    ws.dialog = DialogState::None;
+    ws.servers[0].details_open = true;
+    ws.servers[0].selected_member_uid = None;
+    ws.servers[0].can_manage_access = true;
+    let (no_access_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&no_access_out, "Channel access & roles").is_none(),
+        "Channel access & roles tile must remain hidden until feat/client-channel-access lands"
+    );
+    ws.servers[0].selected_member_uid = Some(ws.servers[0].members[0].unique_id.clone());
+    let (mem_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&mem_out, "Version: 0.7.1").is_none(),
+        "member card must not display the server's version as the member's version"
+    );
+
+    //    (c) Save conflict offers Reload Baseline & Keep Edits button.
+    ws.dialog = DialogState::Settings;
+    ws.settings_draft.save_status_is_error = true;
+    ws.settings_draft.save_conflict = true;
+    ws.settings_draft.save_status = Some("settings changed elsewhere (window_opacity)".to_owned());
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (conf_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let reload_rect = find_ak_node_rect(&conf_out, "Reload Baseline & Keep Edits")
+        .expect("save conflict must offer Reload Baseline & Keep Edits button");
+    let (_, reload_acts) = click_at(&ctx, &mut shell, &mut ws, reload_rect.center(), sz);
+    assert!(
+        reload_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::ReloadSettingsBaseline)),
+        "clicking Reload Baseline & Keep Edits must emit ReloadSettingsBaseline"
+    );
+
+    //    (d) Focus handoff after login -> workspace transition.
+    let login_ctx = egui::Context::default();
+    login_ctx.enable_accesskit();
+    let mut login_shell = NoxaUiShell::new(Theme::from_id(ThemeId::Midnight));
+    let mut trans_ws = sample_workspace_state(1);
+    trans_ws.show_login = true;
+    let _ = run_shell_frame(
+        &login_ctx,
+        &mut login_shell,
+        &mut trans_ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    trans_ws.show_login = false;
+    let _ = run_shell_frame(
+        &login_ctx,
+        &mut login_shell,
+        &mut trans_ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let _ = run_shell_frame(
+        &login_ctx,
+        &mut login_shell,
+        &mut trans_ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    assert!(
+        login_ctx.memory(|m| m.focused()).is_some(),
+        "transitioning from login to workspace must focus a workspace landmark control"
     );
 }

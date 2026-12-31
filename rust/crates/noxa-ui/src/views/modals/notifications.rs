@@ -1,10 +1,23 @@
 //! Notifications dialog.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use egui::{CornerRadius, ScrollArea, vec2};
 
 use crate::model::{DialogState, UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
 use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, modal_frame};
+
+fn remaining_snooze_minutes(snooze_until_ms: i64) -> Option<i64> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    if snooze_until_ms > now_ms {
+        Some(((snooze_until_ms - now_ms) + 59_999) / 60_000)
+    } else {
+        None
+    }
+}
 
 /// Activity / Notifications Center modal (`DialogState::Notifications`).
 pub(super) fn render_notifications_modal(
@@ -37,6 +50,55 @@ pub(super) fn render_notifications_modal(
                     }
                 });
             });
+            ui.add_space(6.0);
+            // Snooze bar (`INTERFACE-GAPS.md` #166): 30m / 60m / Off backed by `notification_snooze_until`.
+            let snooze_remaining =
+                remaining_snooze_minutes(state.settings_draft.settings.notification_snooze_until);
+            egui::Frame::NONE
+                .fill(c.bg_panel)
+                .stroke(c.border_stroke())
+                .corner_radius(CornerRadius::same(theme.radius.sm))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(mins) = snooze_remaining {
+                            badge_pill(
+                                ui,
+                                theme,
+                                &format!("Snoozed ({mins} min left)"),
+                                BadgeTone::Warn,
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Snooze alerts")
+                                    .size(theme.typography.xs)
+                                    .color(c.text_dim),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if button(
+                                ui,
+                                theme,
+                                "Off",
+                                if snooze_remaining.is_none() {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Ghost
+                                },
+                            )
+                            .clicked()
+                            {
+                                actions.push(UiAction::SnoozeNotifications(0));
+                            }
+                            if button(ui, theme, "60 min", ButtonVariant::Ghost).clicked() {
+                                actions.push(UiAction::SnoozeNotifications(60));
+                            }
+                            if button(ui, theme, "30 min", ButtonVariant::Ghost).clicked() {
+                                actions.push(UiAction::SnoozeNotifications(30));
+                            }
+                        });
+                    });
+                });
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(6.0);

@@ -209,11 +209,12 @@ pub struct ClassifiedLoginError {
 }
 
 /// Redact obvious inline secret values before displaying raw technical error details.
-pub(crate) fn redact_error_secrets(raw: &str) -> String {
+pub fn redact_error_secrets(raw: &str) -> String {
     let mut out = sanitize_display_text(raw);
 
-    // 1. Redact URL userinfo credentials (`scheme://user:secret@host` and `scheme://token@host`)
-    //    and invite URL fragments (`noxa://host/invite#secret`, `https://host/invite/...#secret`).
+    // 1. Redact URL userinfo credentials (`scheme://user:secret@host`,
+    //    `scheme://user:p/w@host/`, and `scheme://token@host`) and invite URL
+    //    fragments (`noxa://host/invite#secret`, `https://host/invite/...#secret`).
     let mut url_from = 0;
     while let Some(scheme_rel) = out[url_from..].find("://") {
         let scheme_sep = url_from + scheme_rel;
@@ -223,19 +224,39 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
             .map_or(url_from, |(r, c)| url_from + r + c.len_utf8());
         let is_noxa_scheme = out[scheme_start..scheme_sep].eq_ignore_ascii_case("noxa");
         let after_scheme = scheme_sep + 3;
-        let auth_end = out[after_scheme..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+        let url_end = out[after_scheme..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
+            })
             .map_or(out.len(), |r| after_scheme + r);
-        let mut cursor = auth_end;
-        if let Some(at_rel) = out[after_scheme..auth_end].rfind('@') {
+        let before_qf = out[after_scheme..url_end]
+            .find(['?', '#'])
+            .map_or(url_end, |r| after_scheme + r);
+        let first_slash = out[after_scheme..before_qf]
+            .find('/')
+            .map_or(before_qf, |r| after_scheme + r);
+        let mut cursor = first_slash;
+        if let Some(at_rel) = out[after_scheme..before_qf].rfind('@') {
             let at_idx = after_scheme + at_rel;
-            let secret_start = match out[after_scheme..at_idx].find(':') {
-                Some(colon_rel) => after_scheme + colon_rel + 1,
-                None => after_scheme,
+            let userinfo = &out[after_scheme..at_idx];
+            // If a `/` appeared before `@`, only treat this as userinfo when a
+            // `user:` prefix came before the slash (e.g. `https://user:p/w@host/`),
+            // avoiding false positives on URL paths like `https://host/u/a@b`.
+            let slash_before_at = userinfo.find('/');
+            let colon_before_at = userinfo.find(':');
+            let valid_userinfo = match slash_before_at {
+                None => true,
+                Some(s_pos) => colon_before_at.is_some_and(|c_pos| c_pos < s_pos),
             };
-            if secret_start < at_idx && &out[secret_start..at_idx] != "[redacted]" {
-                out.replace_range(secret_start..at_idx, "[redacted]");
-                cursor = secret_start + "[redacted]".len() + 1;
+            if valid_userinfo {
+                let secret_start = match colon_before_at {
+                    Some(colon_rel) => after_scheme + colon_rel + 1,
+                    None => after_scheme,
+                };
+                if secret_start < at_idx && &out[secret_start..at_idx] != "[redacted]" {
+                    out.replace_range(secret_start..at_idx, "[redacted]");
+                    cursor = secret_start + "[redacted]".len() + 1;
+                }
             }
         }
         // Only redact `#<secret>` fragment on noxa:// or /invite URLs so regular docs anchors stay readable.
@@ -282,22 +303,80 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
         inv_from = tok_end.max(inv_idx + 6);
     }
 
-    // 2. Redact key=value, key = value, key: value, JSON "key" : "value",
-    //    `Authorization: <scheme> <credentials>`, and `Bearer <token>`.
-    const KEY_STEMS: &[(&str, bool)] = &[
-        ("authorization", true),
-        ("server_password", false),
-        ("password", false),
-        ("passwd", false),
-        ("passphrase", false),
-        ("pwd", false),
-        ("access_token", false),
-        ("refresh_token", false),
-        ("token", false),
-        ("secret", false),
-        ("api_key", false),
-        ("api-key", false),
-        ("apikey", false),
+    // 1c. Redact bare `user:pass@host:port` / `user:pass@host.tld` credentials without a scheme
+    //     while leaving normal email addresses (`alice@example.com`, no `:`) untouched.
+    let mut bare_from = 0;
+    while bare_from < out.len() {
+        let Some(rel_at) = out[bare_from..].find('@') else {
+            break;
+        };
+        let at_idx = bare_from + rel_at;
+        let tok_start = out[..at_idx]
+            .char_indices()
+            .rfind(|&(_, c)| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '{' | ',' | ';')
+            })
+            .map_or(0, |(r, c)| r + c.len_utf8());
+        let tok_end = out[at_idx + 1..]
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '?' | '#' | '"' | '\'' | ')' | ']' | '}' | ',' | ';'
+                    )
+            })
+            .map_or(out.len(), |r| at_idx + 1 + r);
+        let left = &out[tok_start..at_idx];
+        let host = &out[at_idx + 1..tok_end];
+        let host_looks_valid = !host.is_empty()
+            && (host.contains('.')
+                || host.eq_ignore_ascii_case("localhost")
+                || host.rsplit_once(':').is_some_and(|(h, p)| {
+                    !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+                }));
+        if !left.contains("://")
+            && host_looks_valid
+            && let Some(colon_rel) = left.find(':')
+            && colon_rel > 0
+        {
+            let secret_start = tok_start + colon_rel + 1;
+            if secret_start < at_idx && &out[secret_start..at_idx] != "[redacted]" {
+                out.replace_range(secret_start..at_idx, "[redacted]");
+                bare_from = secret_start + "[redacted]".len() + 1;
+                continue;
+            }
+        }
+        bare_from = at_idx + 1;
+    }
+
+    // 2. Redact key=value, key = value, key: value, JSON `"key":"value"`, escaped
+    //    JSON `\"key\":\"value\"`, `Authorization: <scheme> <credentials>`,
+    //    `Cookie: ...`, and `Bearer <token>`.
+    //    Tuple: `(stem, is_auth_header, is_multiword_password)`
+    const KEY_STEMS: &[(&str, bool, bool)] = &[
+        ("authorization", true, false),
+        ("server_password", false, true),
+        ("password", false, true),
+        ("passwd", false, true),
+        ("passphrase", false, true),
+        ("pwd", false, true),
+        ("private_key", false, false),
+        ("private-key", false, false),
+        ("access_token", false, false),
+        ("refresh_token", false, false),
+        ("token", false, false),
+        ("secret", false, false),
+        ("api_key", false, false),
+        ("api-key", false, false),
+        ("apikey", false, false),
+        ("set-cookie", false, false),
+        ("cookie", false, false),
+        ("session_id", false, false),
+        ("sessionid", false, false),
+        ("session", false, false),
+        ("otp", false, false),
+        ("totp", false, false),
+        ("mfa_code", false, false),
     ];
 
     const AUTH_SCHEMES: &[&str] = &[
@@ -313,6 +392,47 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
         "aws4-hmac-sha256",
     ];
 
+    // Common prose status words following `token:` / `password:` / `session:` in
+    // English error sentences (e.g. `the token: expired at 12:00`), never real secrets.
+    const PROSE_STATUS_WORDS: &[&str] = &[
+        "expired",
+        "invalid",
+        "missing",
+        "revoked",
+        "required",
+        "mismatch",
+        "rejected",
+        "unavailable",
+        "incorrect",
+        "wrong",
+        "failed",
+        "error",
+        "empty",
+        "denied",
+        "disabled",
+        "unknown",
+        "not",
+        "cannot",
+        "must",
+    ];
+
+    // Common English words following `bearer` in prose (`bearer of bad news`).
+    const BEARER_PROSE_WORDS: &[&str] = &[
+        "of", "in", "on", "at", "to", "for", "with", "the", "a", "an", "is", "was", "are", "from",
+        "by",
+    ];
+
+    let skip_inline_ws = |s: &str, mut idx: usize| -> usize {
+        while let Some(ch) = s[idx..].chars().next() {
+            if ch.is_whitespace() && !matches!(ch, '\n' | '\r') {
+                idx += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        idx
+    };
+
     let next_char_boundary = |s: &str, idx: usize| -> usize {
         if idx >= s.len() {
             s.len()
@@ -321,7 +441,7 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
         }
     };
 
-    for &(stem, is_auth_header) in KEY_STEMS {
+    for &(stem, is_auth_header, is_password_stem) in KEY_STEMS {
         let mut search_from = 0;
         while search_from < out.len() {
             let lower = out.to_ascii_lowercase();
@@ -341,35 +461,41 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
                 continue;
             }
 
-            let bytes = out.as_bytes();
             let mut sep_pos = key_end;
-            // Allow an optional closing quote around JSON/quoted keys (including compound
-            // keys such as `"client_secret" : "x"` or `"x-api-key": "x"`).
-            if sep_pos < bytes.len() && matches!(bytes[sep_pos], b'"' | b'\'') {
+            // Allow optional closing quote (or JSON-escaped `\"`) around quoted keys.
+            if out[sep_pos..].starts_with("\\\"") {
+                sep_pos += 2;
+            } else if out
+                .as_bytes()
+                .get(sep_pos)
+                .is_some_and(|b| matches!(b, b'"' | b'\''))
+            {
                 sep_pos += 1;
             }
-            while sep_pos < bytes.len() && matches!(bytes[sep_pos], b' ' | b'\t') {
-                sep_pos += 1;
-            }
-            if sep_pos >= bytes.len() || !matches!(bytes[sep_pos], b'=' | b':') {
+            sep_pos = skip_inline_ws(&out, sep_pos);
+            let sep_byte = out.as_bytes().get(sep_pos).copied();
+            if !matches!(sep_byte, Some(b'=' | b':')) {
                 search_from = key_end;
                 continue;
             }
-            let mut val_start = sep_pos + 1;
-            while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
-                val_start += 1;
-            }
-            if val_start >= bytes.len() {
+            let sep_is_colon = sep_byte == Some(b':');
+            let mut val_start = skip_inline_ws(&out, sep_pos + 1);
+            if val_start >= out.len() {
                 break;
             }
 
-            let quote = match bytes[val_start] {
-                b'"' | b'\'' => {
-                    let q = bytes[val_start];
-                    val_start += 1;
-                    Some(q)
+            let escaped_quote = out[val_start..].starts_with("\\\"");
+            let quote = if escaped_quote {
+                val_start += 2;
+                None
+            } else {
+                match out.as_bytes().get(val_start).copied() {
+                    Some(q @ (b'"' | b'\'')) => {
+                        val_start += 1;
+                        Some(q)
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
 
             if out[val_start..].starts_with("[redacted]") {
@@ -377,7 +503,12 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
                 continue;
             }
 
-            let val_end = if let Some(q) = quote {
+            let val_end = if escaped_quote {
+                out[val_start..]
+                    .find("\\\"")
+                    .or_else(|| out[val_start..].find(['\n', '\r']))
+                    .map_or(out.len(), |r| val_start + r)
+            } else if let Some(q) = quote {
                 out[val_start..]
                     .find(|c: char| c as u32 == u32::from(q) || matches!(c, '\n' | '\r'))
                     .map_or(out.len(), |r| val_start + r)
@@ -388,17 +519,25 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
                             || matches!(c, '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\'')
                     })
                     .map_or(out.len(), |r| val_start + r);
-                if is_auth_header || out[val_start..first_end].eq_ignore_ascii_case("bearer") {
-                    let first_tok = out[val_start..first_end].to_ascii_lowercase();
-                    if AUTH_SCHEMES.contains(&first_tok.as_str()) {
-                        let mut cred_start = first_end;
-                        while cred_start < bytes.len() && matches!(bytes[cred_start], b' ' | b'\t')
-                        {
-                            cred_start += 1;
-                        }
-                        if cred_start < bytes.len() {
-                            if matches!(bytes[cred_start], b'"' | b'\'') {
-                                let q = bytes[cred_start];
+                let first_tok_lower = out[val_start..first_end].to_ascii_lowercase();
+                // Avoid hiding harmless English prose status phrases like `the token: expired at`.
+                if sep_is_colon
+                    && !is_auth_header
+                    && PROSE_STATUS_WORDS.contains(&first_tok_lower.as_str())
+                {
+                    search_from = first_end.max(next_char_boundary(&out, val_start));
+                    continue;
+                }
+                if is_auth_header || first_tok_lower == "bearer" {
+                    if AUTH_SCHEMES.contains(&first_tok_lower.as_str()) {
+                        let mut cred_start = skip_inline_ws(&out, first_end);
+                        if cred_start < out.len() {
+                            if out
+                                .as_bytes()
+                                .get(cred_start)
+                                .is_some_and(|b| matches!(b, b'"' | b'\''))
+                            {
+                                let q = out.as_bytes()[cred_start];
                                 cred_start += 1;
                                 out[cred_start..]
                                     .find(|c: char| {
@@ -422,6 +561,34 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
                     } else {
                         first_end
                     }
+                } else if is_password_stem && sep_is_colon {
+                    // Unquoted `password: hunter two` may contain spaces until a delimiter or next key-value pair.
+                    let delim_end = out[val_start..]
+                        .find(|c: char| {
+                            matches!(
+                                c,
+                                '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\'' | '\n' | '\r'
+                            )
+                        })
+                        .map_or(out.len(), |r| val_start + r);
+                    let mut end = delim_end;
+                    let mut scan = first_end;
+                    while scan < delim_end {
+                        let next_tok_start = skip_inline_ws(&out, scan);
+                        if next_tok_start >= delim_end {
+                            break;
+                        }
+                        let next_tok_end = out[next_tok_start..delim_end]
+                            .find(char::is_whitespace)
+                            .map_or(delim_end, |r| next_tok_start + r);
+                        let tok = &out[next_tok_start..next_tok_end];
+                        if tok.contains('=') || tok.ends_with(':') {
+                            end = scan;
+                            break;
+                        }
+                        scan = next_tok_end;
+                    }
+                    out[val_start..end].trim_end().len() + val_start
                 } else {
                     first_end
                 }
@@ -452,17 +619,12 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
             bearer_from = b_idx + "bearer ".len();
             continue;
         }
-        let mut val_start = b_idx + "bearer ".len();
-        let bytes = out.as_bytes();
-        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
-            val_start += 1;
-        }
-        if val_start >= bytes.len() {
+        let mut val_start = skip_inline_ws(&out, b_idx + "bearer ".len());
+        if val_start >= out.len() {
             break;
         }
-        let quote = match bytes[val_start] {
-            b'"' | b'\'' => {
-                let q = bytes[val_start];
+        let quote = match out.as_bytes().get(val_start).copied() {
+            Some(q @ (b'"' | b'\'')) => {
                 val_start += 1;
                 Some(q)
             }
@@ -483,6 +645,12 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
                 })
                 .map_or(out.len(), |r| val_start + r)
         };
+        if quote.is_none()
+            && BEARER_PROSE_WORDS.contains(&out[val_start..val_end].to_ascii_lowercase().as_str())
+        {
+            bearer_from = val_end.max(next_char_boundary(&out, val_start));
+            continue;
+        }
         if val_end > val_start {
             out.replace_range(val_start..val_end, "[redacted]");
             bearer_from = val_start + "[redacted]".len();

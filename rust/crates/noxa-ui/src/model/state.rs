@@ -85,6 +85,10 @@ impl UiState {
     }
 
     /// Push a transient toast notification (bounded to [`MAX_TOASTS`]).
+    ///
+    /// Error and warning toasts automatically redact credentials/tokens/secrets
+    /// so raw backend or server errors never leak sensitive values in pop-ups
+    /// (`REVIEW-584-585.md` #3).
     pub fn push_toast(
         &mut self,
         id: u64,
@@ -95,10 +99,16 @@ impl UiState {
         while self.toasts.len() >= MAX_TOASTS {
             self.toasts.remove(0);
         }
+        let raw_body = body.into();
+        let body = if matches!(tone, ToastTone::Error | ToastTone::Warn) {
+            crate::views::login::redact_error_secrets(&raw_body)
+        } else {
+            raw_body
+        };
         self.toasts.push(ToastItem {
             id,
             title: title.into(),
-            body: body.into(),
+            body,
             tone,
             age_secs: 0.0,
             duration_secs: 4.0,

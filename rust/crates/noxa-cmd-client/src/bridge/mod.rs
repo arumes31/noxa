@@ -311,6 +311,7 @@ impl Drop for ClientUiBridge {
         self.ui_state.login.password.zeroize();
         self.ui_state.login.server_password.zeroize();
         self.ui_state.settings_draft.export_passphrase.zeroize();
+        self.ui_state.settings_draft.restore_passphrase.zeroize();
         if let Some(ref hooks) = self.e2ee_hooks {
             let managers = hooks.detach_all();
             if !managers.is_empty() {
@@ -511,6 +512,11 @@ impl ClientUiBridge {
         };
         let uid = app.identity_uid();
         ui_state.settings_draft.identity_uid = uid.clone();
+        ui_state.settings_draft.identities = app
+            .list_identities()
+            .into_iter()
+            .map(settings::identity_entry_to_ui)
+            .collect();
         ui_state.login.identity_uid_short = shorten_uid(&uid);
         ui_state.login.client_version = app.client_version_short();
         ui_state.login.bookmarks = initial_settings.bookmarks.clone();
@@ -910,6 +916,7 @@ impl ClientUiBridge {
         self.ui_state.login.password.zeroize();
         self.ui_state.login.server_password.zeroize();
         self.ui_state.settings_draft.export_passphrase.zeroize();
+        self.ui_state.settings_draft.restore_passphrase.zeroize();
         // Close live connections before stopping ratchet sessions so any
         // in-flight Olm RPC aborts immediately instead of blocking shutdown.
         self.app.shutdown().await;

@@ -98,6 +98,20 @@ pub struct LinkedDeviceEntry {
     pub last_seen: String,
 }
 
+/// Local identity entry shown in Settings -> Account & Identity (`INTERFACE-GAPS.md` #58).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalIdentityItem {
+    pub id: String,
+    pub name: String,
+    pub unique_id: String,
+    pub active: bool,
+    pub created_at: String,
+    pub exported_at: String,
+    pub security_level: i32,
+    pub protection: String,
+    pub error: String,
+}
+
 /// Editable settings draft bound to the Settings modal.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsDraft {
@@ -106,15 +120,52 @@ pub struct SettingsDraft {
     pub committed_snapshot: Option<Settings>,
     pub active_tab: SettingsTab,
     pub search_query: String,
+    /// Highlighted setting jumped to from per-setting search (`(tab, exact row title)`).
+    #[serde(skip)]
+    pub highlighted_setting: Option<(SettingsTab, String)>,
+    /// Remaining frames to scroll the highlighted setting row into view (2-frame layout settle).
+    #[serde(skip)]
+    pub highlight_scroll_frames: u8,
     pub dirty: bool,
     pub save_status: Option<String>,
+    /// True when `save_status` holds an error (validation, conflict, or disk write failure).
+    #[serde(skip)]
+    pub save_status_is_error: bool,
+    /// True when the last save failed due to a concurrent settings conflict so the UI
+    /// can offer a one-click baseline refresh without discarding user edits.
+    #[serde(skip)]
+    pub save_conflict: bool,
+    /// Live OS hotkey registration errors keyed by action (`"ptt"`, `"mute_toggle"`, `"deafen_toggle"`).
+    #[serde(skip)]
+    pub hotkey_errors: std::collections::BTreeMap<String, String>,
     pub identity_uid: String,
+    pub identities: Vec<LocalIdentityItem>,
+    #[serde(skip)]
+    pub new_identity_name: String,
+    #[serde(skip)]
+    pub rename_identity_id: Option<String>,
+    #[serde(skip)]
+    pub rename_identity_draft: String,
+    #[serde(skip)]
+    pub confirm_delete_identity_id: Option<String>,
     /// Passphrase entered in the Account & Identity tab for encrypted identity export.
     #[serde(skip)]
     pub export_passphrase: String,
     /// Optional destination path override for encrypted identity export.
     #[serde(skip)]
     pub export_path: String,
+    /// Source file path entered for encrypted identity backup restore.
+    #[serde(skip)]
+    pub restore_path: String,
+    /// Passphrase entered for encrypted identity backup restore.
+    #[serde(skip)]
+    pub restore_passphrase: String,
+    /// Whether a live control-plane connection benchmark is currently running.
+    #[serde(skip)]
+    pub benchmark_running: bool,
+    /// Latest connection benchmark result summary rendered inline on Network & Diagnostics.
+    #[serde(skip)]
+    pub benchmark_summary: Option<String>,
     pub capture_devices: Vec<String>,
     pub playback_devices: Vec<String>,
     pub camera_devices: Vec<String>,
@@ -129,9 +180,20 @@ impl std::fmt::Debug for SettingsDraft {
             .field("committed_snapshot", &self.committed_snapshot)
             .field("active_tab", &self.active_tab)
             .field("search_query", &self.search_query)
+            .field("highlighted_setting", &self.highlighted_setting)
             .field("dirty", &self.dirty)
             .field("save_status", &self.save_status)
+            .field("save_status_is_error", &self.save_status_is_error)
+            .field("save_conflict", &self.save_conflict)
+            .field("hotkey_errors", &self.hotkey_errors)
             .field("identity_uid", &self.identity_uid)
+            .field("identities", &self.identities)
+            .field("new_identity_name", &self.new_identity_name)
+            .field("rename_identity_id", &self.rename_identity_id)
+            .field(
+                "confirm_delete_identity_id",
+                &self.confirm_delete_identity_id,
+            )
             .field(
                 "export_passphrase",
                 if self.export_passphrase.is_empty() {
@@ -141,6 +203,17 @@ impl std::fmt::Debug for SettingsDraft {
                 },
             )
             .field("export_path", &self.export_path)
+            .field("restore_path", &self.restore_path)
+            .field(
+                "restore_passphrase",
+                if self.restore_passphrase.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("benchmark_running", &self.benchmark_running)
+            .field("benchmark_summary", &self.benchmark_summary)
             .field("capture_devices", &self.capture_devices)
             .field("playback_devices", &self.playback_devices)
             .field("camera_devices", &self.camera_devices)
@@ -164,11 +237,25 @@ impl SettingsDraft {
             committed_snapshot: None,
             active_tab: SettingsTab::AccountIdentity,
             search_query: String::new(),
+            highlighted_setting: None,
+            highlight_scroll_frames: 0,
             dirty: false,
             save_status: None,
+            save_status_is_error: false,
+            save_conflict: false,
+            hotkey_errors: std::collections::BTreeMap::new(),
             identity_uid: String::new(),
+            identities: Vec::new(),
+            new_identity_name: String::new(),
+            rename_identity_id: None,
+            rename_identity_draft: String::new(),
+            confirm_delete_identity_id: None,
             export_passphrase: String::new(),
             export_path: String::new(),
+            restore_path: String::new(),
+            restore_passphrase: String::new(),
+            benchmark_running: false,
+            benchmark_summary: None,
             capture_devices: vec!["System Default".to_owned()],
             playback_devices: vec!["System Default".to_owned()],
             camera_devices: vec!["System Default".to_owned()],
@@ -192,6 +279,12 @@ impl SettingsDraft {
             self.speech_locale = SpeechLocale::from_code(&self.settings.speech_language);
         }
         self.export_passphrase.zeroize();
+        self.restore_passphrase.zeroize();
+        self.rename_identity_id = None;
+        self.rename_identity_draft.clear();
+        self.confirm_delete_identity_id = None;
+        self.save_status_is_error = false;
+        self.save_conflict = false;
         self.dirty = false;
     }
 
@@ -199,6 +292,9 @@ impl SettingsDraft {
     pub fn commit_edit(&mut self) {
         self.committed_snapshot = None;
         self.export_passphrase.zeroize();
+        self.restore_passphrase.zeroize();
+        self.save_status_is_error = false;
+        self.save_conflict = false;
         self.dirty = false;
     }
 }
@@ -206,5 +302,6 @@ impl SettingsDraft {
 impl Drop for SettingsDraft {
     fn drop(&mut self) {
         self.export_passphrase.zeroize();
+        self.restore_passphrase.zeroize();
     }
 }

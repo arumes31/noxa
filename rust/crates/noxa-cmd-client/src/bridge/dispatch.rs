@@ -216,6 +216,8 @@ impl ClientUiBridge {
                 self.outcome_update_apply_failed(error)
             }
             BridgeAsyncOutcome::BenchmarkCompleted { summary } => {
+                self.ui_state.settings_draft.benchmark_running = false;
+                self.ui_state.settings_draft.benchmark_summary = Some(summary.clone());
                 self.push_toast("Connection benchmark", &summary, ToastTone::Info);
             }
             BridgeAsyncOutcome::DevicesLoaded { tab_id, result } => {
@@ -510,8 +512,24 @@ impl ClientUiBridge {
             UiAction::SaveSettings(boxed) => {
                 self.save_settings_inner(*boxed, true);
             }
+            UiAction::ReloadSettingsBaseline => self.action_reload_settings_baseline(),
             UiAction::RunConnectionBenchmark => self.action_run_connection_benchmark(),
             UiAction::ExportIdentity => self.action_export_identity(),
+            UiAction::RestoreIdentityEncrypted => self.action_restore_identity_encrypted(),
+            UiAction::CreateIdentity(name) => self.action_create_identity(name),
+            UiAction::SwitchIdentity(id) => self.action_switch_identity(id),
+            UiAction::RenameIdentity { id, name } => self.action_rename_identity(id, name),
+            UiAction::DeleteIdentity {
+                id,
+                confirm_unexported,
+            } => self.action_delete_identity(id, confirm_unexported),
+            UiAction::SnoozeNotifications(minutes) => self.action_snooze_notifications(minutes),
+            UiAction::PreviewSoundCue { cue_id, volume_pct } => {
+                self.action_preview_sound_cue(cue_id, volume_pct)
+            }
+            UiAction::PreviewSpeechCue { locale, volume_pct } => {
+                self.action_preview_speech_cue(locale, volume_pct)
+            }
             UiAction::RevokeDevice(device_id) => self.action_revoke_device(device_id),
 
             // Admin
