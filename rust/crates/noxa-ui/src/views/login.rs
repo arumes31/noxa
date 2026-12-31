@@ -388,7 +388,7 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
                             || matches!(c, '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\'')
                     })
                     .map_or(out.len(), |r| val_start + r);
-                if is_auth_header {
+                if is_auth_header || out[val_start..first_end].eq_ignore_ascii_case("bearer") {
                     let first_tok = out[val_start..first_end].to_ascii_lowercase();
                     if AUTH_SCHEMES.contains(&first_tok.as_str()) {
                         let mut cred_start = first_end;
@@ -397,15 +397,25 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
                             cred_start += 1;
                         }
                         if cred_start < bytes.len() {
-                            out[cred_start..]
-                                .find(|c: char| {
-                                    c.is_whitespace()
-                                        || matches!(
-                                            c,
-                                            '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\''
-                                        )
-                                })
-                                .map_or(out.len(), |r| cred_start + r)
+                            if matches!(bytes[cred_start], b'"' | b'\'') {
+                                let q = bytes[cred_start];
+                                cred_start += 1;
+                                out[cred_start..]
+                                    .find(|c: char| {
+                                        c as u32 == u32::from(q) || matches!(c, '\n' | '\r')
+                                    })
+                                    .map_or(out.len(), |r| cred_start + r)
+                            } else {
+                                out[cred_start..]
+                                    .find(|c: char| {
+                                        c.is_whitespace()
+                                            || matches!(
+                                                c,
+                                                '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\''
+                                            )
+                                    })
+                                    .map_or(out.len(), |r| cred_start + r)
+                            }
                         } else {
                             first_end
                         }
@@ -450,15 +460,29 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
         if val_start >= bytes.len() {
             break;
         }
+        let quote = match bytes[val_start] {
+            b'"' | b'\'' => {
+                let q = bytes[val_start];
+                val_start += 1;
+                Some(q)
+            }
+            _ => None,
+        };
         if out[val_start..].starts_with("[redacted]") {
             bearer_from = val_start + "[redacted]".len();
             continue;
         }
-        let val_end = out[val_start..]
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\'')
-            })
-            .map_or(out.len(), |r| val_start + r);
+        let val_end = if let Some(q) = quote {
+            out[val_start..]
+                .find(|c: char| c as u32 == u32::from(q) || matches!(c, '\n' | '\r'))
+                .map_or(out.len(), |r| val_start + r)
+        } else {
+            out[val_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\'')
+                })
+                .map_or(out.len(), |r| val_start + r)
+        };
         if val_end > val_start {
             out.replace_range(val_start..val_end, "[redacted]");
             bearer_from = val_start + "[redacted]".len();
@@ -1188,14 +1212,30 @@ fn render_connect_form(
         let last_reason = ui
             .ctx()
             .data(|d| d.get_temp::<u8>(auto_expand_key).unwrap_or(0));
+        let scroll_err_frames_key = Id::unique("login-err-scroll-frames");
         let focus_new_err_field = current_reason != last_reason && current_reason >= 2;
         if current_reason != last_reason {
             if current_reason != 0 {
                 state.login.options_expanded = true;
             }
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(auto_expand_key, current_reason));
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(auto_expand_key, current_reason);
+                if focus_new_err_field {
+                    // Run focus + scroll for 2 frames so ScrollArea has the expanded content height.
+                    d.insert_temp(scroll_err_frames_key, 2u8);
+                }
+            });
         }
+        let scroll_err_frames = ui
+            .ctx()
+            .data(|d| d.get_temp::<u8>(scroll_err_frames_key).unwrap_or(0));
+        if scroll_err_frames > 0 {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(scroll_err_frames_key, scroll_err_frames - 1);
+            });
+            ui.ctx().request_repaint();
+        }
+        let should_focus_err_field = focus_new_err_field || scroll_err_frames > 0;
 
         // Collapsible "Optional details" accordion row (`#login-options`)
         if optional_details_toggle(ui, theme, state.login.options_expanded, card_w).clicked() {
@@ -1249,9 +1289,12 @@ fn render_connect_form(
                 "Account password",
                 card_w,
             );
-            if focus_new_err_field && pwd_invalid {
+            if should_focus_err_field && pwd_invalid {
                 pwd_resp.request_focus();
-                pwd_resp.scroll_to_me(Some(egui::Align::Center));
+                pwd_resp.scroll_to_me_animation(
+                    Some(egui::Align::Center),
+                    egui::style::ScrollAnimation::none(),
+                );
             }
             if pwd_resp.changed() && state.login.error_field == Some(LoginErrorField::Password) {
                 state.login.error_field = None;
@@ -1288,9 +1331,12 @@ fn render_connect_form(
                 "Server password",
                 card_w,
             );
-            if focus_new_err_field && spwd_invalid {
+            if should_focus_err_field && spwd_invalid {
                 spwd_resp.request_focus();
-                spwd_resp.scroll_to_me(Some(egui::Align::Center));
+                spwd_resp.scroll_to_me_animation(
+                    Some(egui::Align::Center),
+                    egui::style::ScrollAnimation::none(),
+                );
             }
             if spwd_resp.changed()
                 && state.login.error_field == Some(LoginErrorField::ServerPassword)

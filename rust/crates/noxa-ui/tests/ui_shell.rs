@@ -4136,11 +4136,13 @@ fn p12_sidebar_details_and_review581_recheck_regressions() {
         "https://docs.example/guide#install noxa://host.example/invite#p7 ",
         "连接失败：noxa://host.example/invite#p8 “https://alice:p9@host.example ",
         "session_token=p10 client_secret=p11 X-Api-Key: p12 ",
-        "Proxy-Authorization: Basic p13 \"client_secret\" : \"p14\""
+        "Proxy-Authorization: Basic p13 \"client_secret\" : \"p14\" ",
+        "token=Bearer p15 Bearer \"p16\" Bearer 'p17'"
     );
     let redacted = classify_login_error(secrets);
     for leaked in [
         "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14",
+        "p15", "p16", "p17",
     ] {
         assert!(
             !redacted.summary.contains(leaked),
@@ -4221,13 +4223,49 @@ fn p12_sidebar_details_and_review581_recheck_regressions() {
         raw_input_sized(960.0, 600.0),
         0.016,
     );
+    // Run settle frames so ScrollArea measures the expanded card, applies scroll_to_me,
+    // and AccessKit reflects the final scrolled bounds + focus.
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut login_state,
+        raw_input_sized(960.0, 600.0),
+        0.016,
+    );
+    let (login_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut login_state,
+        raw_input_sized(960.0, 600.0),
+        0.016,
+    );
     assert!(
         login_state.login.options_expanded,
         "password error must expand Optional details"
     );
+    let pwd_rect = find_ak_node_rect(&login_out, "Account password")
+        .expect("Account password input must be rendered after expanding Optional details");
     assert!(
-        ctx.memory(|m| m.focused()).is_some(),
-        "password error must focus the password field"
+        pwd_rect.top() >= 0.0 && pwd_rect.bottom() <= 600.0,
+        "Account password input must scroll inside the 960x600 viewport, got {pwd_rect:?}"
+    );
+    let ak_focus = login_out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .map(|u| u.focus);
+    let pwd_is_focused = login_out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .is_some_and(|u| {
+            u.nodes.iter().any(|(id, node)| {
+                Some(*id) == ak_focus && node.label().is_some_and(|l| l == "Account password")
+            })
+        });
+    assert!(
+        pwd_is_focused,
+        "password error must specifically focus the Account password field"
     );
 
     // 4. P12 Sidebar & Room Details:

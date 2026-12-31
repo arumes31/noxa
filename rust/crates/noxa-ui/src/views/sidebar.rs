@@ -517,7 +517,7 @@ pub fn render(
                                     let mut visited = HashSet::from([ch.id]);
                                     let mut cur = ch.parent_id;
                                     let mut guard = 0;
-                                    while cur > 0 && visited.insert(cur) && guard < 16 {
+                                    while cur > 0 && visited.insert(cur) && guard < 64 {
                                         let entry = descendant_unread.entry(cur).or_insert((0, 0));
                                         entry.0 = entry.0.saturating_add(ch.unread_count);
                                         entry.1 = entry.1.saturating_add(ch.mention_count);
@@ -544,8 +544,10 @@ pub fn render(
                                         {
                                             let mut cur = ch.id;
                                             let mut guard = 0;
-                                            while cur > 0 && guard < 16 {
-                                                visible_voice_ids.insert(cur);
+                                            while cur > 0 && guard < 64 {
+                                                if !visible_voice_ids.insert(cur) {
+                                                    break;
+                                                }
                                                 cur = parent_by_id.get(&cur).copied().unwrap_or(0);
                                                 guard += 1;
                                             }
