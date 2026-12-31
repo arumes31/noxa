@@ -5739,6 +5739,7 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
     );
 
     // Pressing Escape cancels recording without closing the Settings modal or changing hotkey_ptt.
+    // Global hotkeys stay suspended until the key is released so a still-held PTT key cannot fire.
     let mut esc_in = raw_input_sized(sz.0, sz.1);
     esc_in.events.push(Event::Key {
         key: Key::Escape,
@@ -5747,7 +5748,7 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         repeat: false,
         modifiers: Modifiers::NONE,
     });
-    let (_, esc_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, esc_in, 0.016);
+    let (_, esc_down_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, esc_in, 0.016);
     assert_eq!(
         ws.dialog,
         DialogState::Settings,
@@ -5758,10 +5759,61 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         "Escape must cancel active hotkey capture"
     );
     assert!(
-        esc_acts.contains(&UiAction::SetHotkeyRecording(false)),
-        "canceling hotkey capture must emit SetHotkeyRecording(false): {esc_acts:?}"
+        !esc_down_acts.contains(&UiAction::SetHotkeyRecording(false)),
+        "global hotkeys must stay suspended until the captured key is released: {esc_down_acts:?}"
+    );
+    let mut esc_up = raw_input_sized(sz.0, sz.1);
+    esc_up.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, esc_up_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, esc_up, 0.016);
+    assert!(
+        esc_up_acts.contains(&UiAction::SetHotkeyRecording(false)),
+        "releasing the key must restore global hotkeys via SetHotkeyRecording(false): {esc_up_acts:?}"
     );
     assert_eq!(ws.settings_draft.settings.hotkey_ptt, "Space");
+
+    // Re-arm recording and press Ctrl+Backspace -> modified Backspace records "Ctrl+Backspace"
+    // rather than clearing or getting stuck.
+    let (hk_out_mod_bs, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_mod_bs =
+        find_topmost_rect(&hk_out_mod_bs, "Record").expect("Record button before Ctrl+Backspace");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_mod_bs.center(), sz);
+    let mut mod_bs_in = raw_input_sized(sz.0, sz.1);
+    mod_bs_in.events.push(Event::Key {
+        key: Key::Backspace,
+        physical_key: Some(Key::Backspace),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        },
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, mod_bs_in, 0.016);
+    assert_eq!(
+        ws.settings_draft.settings.hotkey_ptt, "Ctrl+Backspace",
+        "Ctrl+Backspace must record as a valid modified hotkey instead of clearing"
+    );
+    let mut mod_bs_up = raw_input_sized(sz.0, sz.1);
+    mod_bs_up.events.push(Event::Key {
+        key: Key::Backspace,
+        physical_key: Some(Key::Backspace),
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, mod_bs_up, 0.016);
 
     // Re-arm recording and press ArrowUp -> captures "Up" and does NOT switch settings tabs via rail nav.
     let (hk_out_arrow, _) = run_shell_frame(
@@ -5885,6 +5937,33 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
     assert!(
         focus_cancel_acts.contains(&UiAction::SetHotkeyRecording(false)),
         "canceling recording via TextEdit focus must emit SetHotkeyRecording(false): {focus_cancel_acts:?}"
+    );
+
+    // Re-arm recording and lose window focus -> must cancel recording and emit SetHotkeyRecording(false).
+    let (hk_out_blur, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect_blur =
+        find_topmost_rect(&hk_out_blur, "Record").expect("Record button before window blur");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect_blur.center(), sz);
+    assert_eq!(
+        ws.settings_draft.recording_hotkey_id.as_deref(),
+        Some("hk-ptt")
+    );
+    let mut blur_in = raw_input_sized(sz.0, sz.1);
+    blur_in.focused = false;
+    let (_, blur_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, blur_in, 0.016);
+    assert!(
+        ws.settings_draft.recording_hotkey_id.is_none(),
+        "losing window focus must cancel active hotkey recording"
+    );
+    assert!(
+        blur_acts.contains(&UiAction::SetHotkeyRecording(false)),
+        "losing window focus must emit SetHotkeyRecording(false): {blur_acts:?}"
     );
 
     // Re-arm recording and press Ctrl+Shift+M -> captures "Ctrl+Shift+M".

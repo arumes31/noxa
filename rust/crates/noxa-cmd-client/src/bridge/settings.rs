@@ -532,6 +532,27 @@ impl ClientUiBridge {
         }
     }
 
+    /// Restores suspended global hotkeys whenever Settings/Hotkeys is no longer
+    /// actively visible (e.g. replaced by Updater/Confirm/None or minimized/hidden
+    /// to tray) so global PTT/mute/deafen can never stay permanently dead.
+    pub(super) fn sync_hotkey_recording_suspension(&mut self) {
+        let still_recording_visible = self.ui_state.dialog == DialogState::Settings
+            && self.ui_state.settings_draft.active_tab == SettingsTab::HotkeysPtt
+            && !self.host.is_hidden()
+            && !self.host.is_minimized();
+        if !still_recording_visible {
+            self.ui_state.settings_draft.recording_hotkey_id = None;
+            self.ui_state.settings_draft.awaiting_hotkey_release = false;
+        }
+        let wants_suspension = self.ui_state.settings_draft.recording_hotkey_id.is_some()
+            || self.ui_state.settings_draft.awaiting_hotkey_release;
+        if self.ui_state.settings_draft.hotkeys_suspended
+            && (!still_recording_visible || !wants_suspension)
+        {
+            self.action_set_hotkey_recording(false);
+        }
+    }
+
     pub(super) fn action_preview_gaming_overlay(&mut self, mut settings: Settings) {
         if !self.gaming_overlay.available() {
             self.push_toast(
@@ -2014,6 +2035,128 @@ mod tests {
         assert!(
             bridge.app().get_settings().download_folder.is_empty(),
             "ungranted download_folder must not be persisted"
+        );
+    }
+
+    #[test]
+    fn bridge_hotkey_recording_restores_on_dialog_replace_and_hide() {
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+
+        use noxa_client::desktop::{
+            HotkeyBackend, HotkeyPressCallback, HotkeyRegistrationHandle, HotkeySpec,
+        };
+
+        use crate::bridge::{BridgeConfig, ClientUiBridge};
+        use crate::host::{DesktopWindowHost, HeadlessWindowHost};
+
+        struct MockHandle {
+            action: String,
+            active: Arc<Mutex<BTreeSet<String>>>,
+        }
+        impl HotkeyRegistrationHandle for MockHandle {
+            fn stop(&self) {
+                self.active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.action);
+            }
+        }
+
+        struct MockHotkeyBackend {
+            active: Arc<Mutex<BTreeSet<String>>>,
+        }
+        impl HotkeyBackend for MockHotkeyBackend {
+            fn passive_available(&self) -> bool {
+                false
+            }
+            fn register(
+                &self,
+                action: &str,
+                _spec: &HotkeySpec,
+                _on_press: HotkeyPressCallback,
+            ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String> {
+                self.active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(action.to_owned());
+                Ok(Arc::new(MockHandle {
+                    action: action.to_owned(),
+                    active: Arc::clone(&self.active),
+                }))
+            }
+        }
+
+        let active = Arc::new(Mutex::new(BTreeSet::new()));
+        let host = Arc::new(HeadlessWindowHost::default());
+        let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as _);
+        cfg.hotkeys_backend = Some(Arc::new(MockHotkeyBackend {
+            active: Arc::clone(&active),
+        }));
+        let mut bridge = ClientUiBridge::new(cfg);
+
+        // Save PTT, mute, and deafen bindings -> backend has all three registered.
+        let mut saved = bridge.app().get_settings();
+        saved.hotkey_ptt = "Space".to_owned();
+        saved.hotkey_mute = "Ctrl+M".to_owned();
+        saved.hotkey_deafen = "Ctrl+D".to_owned();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(saved)));
+        let expected: BTreeSet<String> = ["ptt", "mute_toggle", "deafen_toggle"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            *active.lock().unwrap_or_else(|e| e.into_inner()),
+            expected,
+            "all three supported hotkeys must be registered before recording"
+        );
+
+        // 1. Arm recording on Hotkeys tab -> backend unregisters all hotkeys.
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::HotkeysPtt));
+        bridge.ui_state_mut().settings_draft.recording_hotkey_id = Some("hk-ptt".to_owned());
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(true));
+        assert!(
+            active.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "global hotkeys must be unregistered while recording"
+        );
+
+        // Replace Settings with Updater without rendering the settings view -> drain_events restores all hotkeys.
+        bridge.ui_state_mut().dialog = DialogState::Updater;
+        bridge.drain_events();
+        assert!(
+            bridge
+                .ui_state()
+                .settings_draft
+                .recording_hotkey_id
+                .is_none()
+        );
+        assert!(!bridge.ui_state().settings_draft.hotkeys_suspended);
+        assert_eq!(
+            *active.lock().unwrap_or_else(|e| e.into_inner()),
+            expected,
+            "replacing Settings with Updater + drain_events must restore all hotkeys"
+        );
+
+        // 2. Arm recording again and hide window to tray -> drain_events cancels recording & restores hotkeys.
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::HotkeysPtt));
+        bridge.ui_state_mut().settings_draft.recording_hotkey_id = Some("hk-mute".to_owned());
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(true));
+        assert!(active.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        host.hide_to_tray();
+        bridge.drain_events();
+        assert!(
+            bridge
+                .ui_state()
+                .settings_draft
+                .recording_hotkey_id
+                .is_none()
+        );
+        assert!(!bridge.ui_state().settings_draft.hotkeys_suspended);
+        assert_eq!(
+            *active.lock().unwrap_or_else(|e| e.into_inner()),
+            expected,
+            "hiding window while recording + drain_events must restore all hotkeys"
         );
     }
 }

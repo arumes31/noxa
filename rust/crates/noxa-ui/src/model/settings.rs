@@ -149,6 +149,10 @@ pub struct SettingsDraft {
     /// Active hotkey field currently recording key presses (e.g. `"hk-ptt"`).
     #[serde(skip)]
     pub recording_hotkey_id: Option<String>,
+    /// True after a key-down ends recording until all keys are released, keeping
+    /// global PTT suspended so releasing the captured chord cannot transmit audio.
+    #[serde(skip)]
+    pub awaiting_hotkey_release: bool,
     /// True while the bridge has temporarily suspended global OS hotkeys during recording.
     #[serde(skip)]
     pub hotkeys_suspended: bool,
@@ -225,6 +229,7 @@ impl std::fmt::Debug for SettingsDraft {
             .field("save_conflict", &self.save_conflict)
             .field("hotkey_errors", &self.hotkey_errors)
             .field("recording_hotkey_id", &self.recording_hotkey_id)
+            .field("awaiting_hotkey_release", &self.awaiting_hotkey_release)
             .field("hotkeys_suspended", &self.hotkeys_suspended)
             .field("start_with_windows", &self.start_with_windows)
             .field(
@@ -296,6 +301,7 @@ impl SettingsDraft {
             save_conflict: false,
             hotkey_errors: std::collections::BTreeMap::new(),
             recording_hotkey_id: None,
+            awaiting_hotkey_release: false,
             hotkeys_suspended: false,
             start_with_windows: false,
             start_with_windows_supported: cfg!(target_os = "windows"),
@@ -347,6 +353,7 @@ impl SettingsDraft {
         self.highlighted_setting = None;
         self.highlight_scroll_frames = 0;
         self.recording_hotkey_id = None;
+        self.awaiting_hotkey_release = false;
         self.overlay_placement_notice = None;
         self.save_status_is_error = false;
         self.save_conflict = false;
@@ -361,6 +368,7 @@ impl SettingsDraft {
         self.highlighted_setting = None;
         self.highlight_scroll_frames = 0;
         self.recording_hotkey_id = None;
+        self.awaiting_hotkey_release = false;
         self.overlay_placement_notice = None;
         self.save_status_is_error = false;
         self.save_conflict = false;

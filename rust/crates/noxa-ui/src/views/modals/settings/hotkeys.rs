@@ -159,6 +159,9 @@ fn egui_key_to_hotkey_name(key: Key, from_physical: bool) -> Option<&'static str
         Key::Space => "Space",
         Key::Tab => "Tab",
         Key::Enter => "Enter",
+        Key::Escape => "Escape",
+        Key::Backspace => "Backspace",
+        Key::Delete => "Delete",
         Key::Insert => "Insert",
         Key::Home => "Home",
         Key::End => "End",
@@ -349,19 +352,23 @@ fn hotkey_input_with_validation(
     row: HotkeyRowCtx<'_>,
     value: &mut String,
     recording_id: &mut Option<String>,
+    awaiting_release: &mut bool,
 ) -> bool {
     let mut changed = false;
     let is_recording = recording_id.as_deref() == Some(row.id);
 
     if is_recording {
-        if ui.ctx().egui_wants_keyboard_input() {
-            // Another text field (e.g. Settings search or another hotkey box) took focus;
-            // cancel recording instead of stealing keystrokes into this slot.
+        if !ui.ctx().input(|i| i.focused) || ui.ctx().egui_wants_keyboard_input() {
+            // Window lost focus or another text field (e.g. Settings search or
+            // another hotkey box) took focus; cancel recording so global hotkeys
+            // are immediately restored and keystrokes are never stolen.
             *recording_id = None;
+            *awaiting_release = false;
         } else {
             match capture_egui_hotkey(ui.ctx()) {
                 Some(CapturedHotkey::Cancel) => {
                     *recording_id = None;
+                    *awaiting_release = true;
                 }
                 Some(CapturedHotkey::Clear) => {
                     if !value.is_empty() {
@@ -369,6 +376,7 @@ fn hotkey_input_with_validation(
                         changed = true;
                     }
                     *recording_id = None;
+                    *awaiting_release = true;
                 }
                 Some(CapturedHotkey::Spec(spec)) => {
                     if *value != spec {
@@ -376,6 +384,7 @@ fn hotkey_input_with_validation(
                         changed = true;
                     }
                     *recording_id = None;
+                    *awaiting_release = true;
                 }
                 None => {}
             }
@@ -389,6 +398,7 @@ fn hotkey_input_with_validation(
                 if still_recording {
                     if button(ui, theme, "Press a key… (Esc)", ButtonVariant::Primary).clicked() {
                         *recording_id = None;
+                        *awaiting_release = false;
                     }
                 } else {
                     if text_input_with_width(
@@ -406,6 +416,7 @@ fn hotkey_input_with_validation(
                             }
                         });
                         *recording_id = Some(row.id.to_owned());
+                        *awaiting_release = false;
                     }
                     if !value.is_empty()
                         && button(ui, theme, "Clear", ButtonVariant::Ghost).clicked()
@@ -464,6 +475,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     let compact_err = draft.hotkey_errors.get("compact_toggle").cloned();
     let s = &mut draft.settings;
     let recording_id = &mut draft.recording_hotkey_id;
+    let awaiting_release = &mut draft.awaiting_hotkey_release;
 
     setting_row(
         ui,
@@ -482,6 +494,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 },
                 &mut s.hotkey_ptt,
                 recording_id,
+                awaiting_release,
             ) {
                 draft.dirty = true;
             }
@@ -524,6 +537,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 },
                 &mut s.hotkey_mute,
                 recording_id,
+                awaiting_release,
             ) {
                 draft.dirty = true;
             }
@@ -546,6 +560,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 },
                 &mut s.hotkey_deafen,
                 recording_id,
+                awaiting_release,
             ) {
                 draft.dirty = true;
             }
@@ -568,6 +583,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 },
                 &mut s.hotkey_compact,
                 recording_id,
+                awaiting_release,
             ) {
                 draft.dirty = true;
             }
@@ -576,7 +592,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new(
-            "Note: Numpad keys (Numpad0–9, NumpadSubtract/Multiply/Divide/Decimal), IntlBackslash (< / >), CapsLock, Pause, PrintScreen, and media/volume keys cannot be distinguished by the recorder yet — type their key name directly into the field.",
+            "Note: Numpad keys (Numpad0–9, NumpadSubtract/Multiply/Divide/Decimal), Win+ chords, IntlBackslash (< / >), CapsLock, Pause, PrintScreen, and media/volume keys cannot be distinguished by the recorder yet — type their key name directly into the field.",
         )
         .size(theme.typography.xs)
         .color(theme.colors.text_faint),

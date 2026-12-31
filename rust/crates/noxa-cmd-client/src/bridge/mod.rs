@@ -940,6 +940,7 @@ impl ClientUiBridge {
         self.drain_audio_ends();
         self.forget_new_webhook();
         self.end_left_recording();
+        self.sync_hotkey_recording_suspension();
         if count > 0 {
             self.apply_privacy_view();
         }

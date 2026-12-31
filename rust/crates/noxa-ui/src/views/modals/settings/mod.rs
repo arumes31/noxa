@@ -748,7 +748,8 @@ pub(super) fn render_settings_modal(
 ) {
     // Capture a pre-edit snapshot if the modal was opened directly via state mutation.
     state.settings_draft.begin_edit();
-    let was_recording_hotkey = state.settings_draft.recording_hotkey_id.is_some();
+    let was_recording_hotkey = state.settings_draft.recording_hotkey_id.is_some()
+        || state.settings_draft.awaiting_hotkey_release;
 
     let c = &theme.colors;
     let closed = modal_frame(
@@ -1169,8 +1170,17 @@ pub(super) fn render_settings_modal(
         actions.push(UiAction::CloseDialog);
     }
 
-    let now_recording_hotkey =
-        state.dialog == DialogState::Settings && state.settings_draft.recording_hotkey_id.is_some();
+    if state.settings_draft.awaiting_hotkey_release
+        && (state.dialog != DialogState::Settings
+            || state.settings_draft.active_tab != SettingsTab::HotkeysPtt
+            || ctx.input(|i| !i.focused || (i.keys_down.is_empty() && !i.modifiers.any())))
+    {
+        state.settings_draft.awaiting_hotkey_release = false;
+    }
+
+    let now_recording_hotkey = state.dialog == DialogState::Settings
+        && (state.settings_draft.recording_hotkey_id.is_some()
+            || state.settings_draft.awaiting_hotkey_release);
     if was_recording_hotkey != now_recording_hotkey {
         actions.push(UiAction::SetHotkeyRecording(now_recording_hotkey));
     }
@@ -1205,6 +1215,7 @@ fn render_settings_tab_body(
 ) {
     if tab != SettingsTab::HotkeysPtt {
         state.settings_draft.recording_hotkey_id = None;
+        state.settings_draft.awaiting_hotkey_release = false;
     }
     match tab {
         SettingsTab::AccountIdentity => account::render(ui, theme, state, actions),
