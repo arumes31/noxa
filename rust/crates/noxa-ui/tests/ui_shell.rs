@@ -621,6 +621,7 @@ fn headless_renders_workspace_10k_messages_dm_stage_and_all_modals() {
         color_hex: "#34d9ef".to_owned(),
         member_count: 3,
         capabilities: vec![("channel.create".to_owned(), true)],
+        ..Default::default()
     });
     state.admin_panel.bans.push(BanEntry {
         id: "ban-1".to_owned(),
@@ -2992,6 +2993,7 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         color_hex: "#34d9ef".to_owned(),
         member_count: 2,
         capabilities: vec![("kick".to_owned(), true)],
+        ..Default::default()
     }];
     state.admin_panel.invite_channel_id = 0;
     state.admin_panel.invite_access_kind.clear();
