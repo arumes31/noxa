@@ -1,6 +1,6 @@
 //! One server tab: connection, channel tree, members and per-tab view state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::call::{ActiveCallState, StageLayout, StageSideTab, VideoTileState};
@@ -319,6 +319,9 @@ pub struct ServerTabState {
     /// may manage roles, so everybody else gets the answer when they try.
     #[serde(default)]
     pub moderation_rights: Option<ModerationRights>,
+    /// Channels in which the user may delete the messages of others.
+    #[serde(default)]
+    pub moderated_channels: BTreeSet<i64>,
 }
 
 impl ServerTabState {

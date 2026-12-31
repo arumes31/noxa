@@ -1177,24 +1177,33 @@ impl ClientUiBridge {
                 msg_id,
             }
         };
+        let other = srv.messages.iter().find(|m| m.id == msg_id && !m.is_self);
+        let other = other.map(|m| m.author_name.clone());
         let id = format!("delete-msg-{msg_id}");
         self.pending_confirm = Some((id.clone(), action));
-        if self.app.get_settings().skip_own_delete_confirm {
+        if other.is_none() && self.app.get_settings().skip_own_delete_confirm {
             self.action_confirm_dialog_result(id, true);
             return;
         }
-        let body = if direct {
-            "This removes the message on every device of both of you. This cannot be undone."
-        } else {
-            "This removes the message for everyone. This cannot be undone."
+        let body = match &other {
+            Some(name) => format!(
+                "This removes the message of {} for everyone. This cannot be undone.",
+                sanitize_display_text(name)
+            ),
+            None if direct => {
+                "This removes the message on every device of both of you. This cannot be undone."
+                    .to_owned()
+            }
+            None => "This removes the message for everyone. This cannot be undone.".to_owned(),
         };
         self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
             id,
             title: "Delete message?".to_owned(),
-            body: body.to_owned(),
+            body,
             confirm_label: "Delete".to_owned(),
             danger: true,
-            dont_ask_again: Some(false),
+            // Deleting what somebody else wrote always asks.
+            dont_ask_again: other.is_none().then_some(false),
         });
     }
 
@@ -1533,6 +1542,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn ensure_channel_history_loaded(&mut self, tab_id: &str, channel_id: i64) {
+        self.load_message_rights(tab_id, channel_id);
         let key = (tab_id.to_owned(), channel_id);
         if self.channel_history_loaded.contains(&key)
             || self.channel_history_in_flight.contains(&key)

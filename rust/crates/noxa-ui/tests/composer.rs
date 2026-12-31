@@ -594,3 +594,31 @@ fn a_new_direct_message_lists_people() {
         assert_eq!(screen.state.dialog, DialogState::None);
     }
 }
+
+#[test]
+fn moderators_can_delete_messages_of_others_only_in_their_channels() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.srv().messages = vec![ChatMessageItem {
+        id: 7,
+        author_name: "Eve".to_owned(),
+        text: "Hello".to_owned(),
+        ..Default::default()
+    }];
+    let mut offered = |moderated: i64, dm: Option<&str>| {
+        screen.srv().moderated_channels = [moderated].into();
+        if dm.is_some() {
+            screen.srv().center_mode = CenterViewMode::DirectMessages;
+        }
+        screen.srv().active_dm_id = dm.map(str::to_owned);
+        let pos = screen.rect("Hello").center();
+        screen.frame(vec![Event::PointerMoved(pos)]);
+        let (out, _) = screen.frame(vec![Event::PointerMoved(pos)]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let has = |label| nodes.iter().any(|(_, n)| n.label() == Some(label));
+        assert!(!has("Edit message"));
+        has("Delete message")
+    };
+    assert!(offered(2, None));
+    assert!(!offered(3, None), "another channel");
+    assert!(!offered(2, Some("dm-1")), "a private chat");
+}

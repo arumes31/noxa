@@ -133,6 +133,11 @@ pub enum ChatOutcome {
         request: u64,
         answer: EncryptionAnswer,
     },
+    MessageRights {
+        tab_id: String,
+        channel_id: i64,
+        moderator: bool,
+    },
     Staged {
         tab_id: String,
         conversation: ConversationKey,
@@ -520,6 +525,19 @@ impl ClientUiBridge {
         match outcome {
             ChatOutcome::Encryption { request, answer } => {
                 self.outcome_encryption(request, answer);
+            }
+            ChatOutcome::MessageRights {
+                tab_id,
+                channel_id,
+                moderator,
+            } => {
+                if let Some(srv) = self.chat_tab_mut(&tab_id) {
+                    if moderator {
+                        srv.moderated_channels.insert(channel_id);
+                    } else {
+                        srv.moderated_channels.remove(&channel_id);
+                    }
+                }
             }
             ChatOutcome::Staged {
                 tab_id,

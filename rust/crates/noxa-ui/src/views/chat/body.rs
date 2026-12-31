@@ -347,6 +347,8 @@ pub(super) fn render_chat_body_and_composer(
             && same_window
     };
 
+    let moderates = !bubble_mode
+        && matches!(srv.visible_conversation(), ConversationKey::Channel(id) if srv.moderated_channels.contains(&id));
     let editing = publish_editing(ui, srv);
     // Private messages never get previews, also not in the chat next to a call.
     let private = bubble_mode || srv.center_mode == CenterViewMode::DirectMessages;
@@ -518,6 +520,7 @@ pub(super) fn render_chat_body_and_composer(
                                     msg,
                                     grouped,
                                     allow_thread_drawer,
+                                    msg.can_delete() || moderates && msg.can_moderate(),
                                     LinkContext {
                                         tab_id: &srv.tab_id,
                                         message_id: msg.id,

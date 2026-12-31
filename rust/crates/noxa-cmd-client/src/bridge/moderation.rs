@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use noxa_authorization::Capability;
-use noxa_netproto::RoleState;
+use noxa_netproto::{DiscussionRequest, RoleState};
 use noxa_ui::{BAN_DURATIONS, DialogState, ModerationDialog, ModerationKind, ModerationRights};
 
 use super::ClientUiBridge;
+use super::chat_tools::ChatOutcome;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 
 impl ClientUiBridge {
@@ -38,6 +39,33 @@ impl ClientUiBridge {
                     .await;
                 wake_repaint(&repaint);
             }
+        });
+    }
+
+    /// Asks whether the user may delete the messages of others in a channel. The
+    /// answer comes with its list of threads, for everybody who may read it.
+    pub(super) fn load_message_rights(&mut self, tab_id: &str, channel_id: i64) {
+        let asked = (tab_id.to_owned(), channel_id);
+        if channel_id <= 0 || self.message_rights_asked.as_ref() == Some(&asked) {
+            return;
+        }
+        self.message_rights_asked = Some(asked);
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
+        let tab_id = tab_id.to_owned();
+        self.spawn_task(async move {
+            let request = DiscussionRequest {
+                action: "list".to_owned(),
+                channel_id,
+                ..Default::default()
+            };
+            let result = app.discussion_for_tab(&tab_id, request).await;
+            report
+                .send(ChatOutcome::MessageRights {
+                    tab_id,
+                    channel_id,
+                    moderator: result.is_ok_and(|r| r.can_moderate),
+                })
+                .await;
         });
     }
 
