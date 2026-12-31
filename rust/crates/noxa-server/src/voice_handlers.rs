@@ -3052,27 +3052,33 @@ pub async fn handle_recording_control(
                     }
                 }
             };
-            // Ends an older notice first: from the check below to set_owner nothing
-            // may wait, so a ban either fails the check or finds the owner.
             recordings.finish_notice(server, msg.channel_id, None).await;
-            // Re-verify recording authorization and session validity after the
-            // async recorder start finishes so a revocation racing start never
-            // leaves an unauthorized recording running.
-            if let Err(err) =
-                server.require_role_access(client, msg.channel_id, &Capability::RECORD_CHANNEL)
-            {
-                let _ = recorder.stop(msg.channel_id).await;
+            // The owner is known before the last check: a ban on another thread
+            // then either finds the owner or has already ended the session.
+            recordings.set_owner(msg.channel_id, client.user_id());
+            let access = server
+                .require_role_access(client, msg.channel_id, &Capability::RECORD_CHANNEL)
+                .and_then(|_| {
+                    if client.rules_blocked() {
+                        return Err(AuthzError::RoleForbidden);
+                    }
+                    Ok(())
+                });
+            if let Err(err) = access {
+                recordings.mark_revoked(msg.channel_id);
+                match recorder.stop(msg.channel_id).await {
+                    Ok(()) | Err(BackendError::NotFound) => recordings.clear_owner(msg.channel_id),
+                    // Stays revoked: nothing more is recorded, and the next
+                    // policy change tries to stop it again.
+                    Err(err) => tracing::warn!(
+                        channel_id = msg.channel_id,
+                        error = %err,
+                        "refused recording could not be stopped"
+                    ),
+                }
                 drop(rec_guard);
                 return server.send_role_error(client, origin, err).await;
             }
-            if client.rules_blocked() {
-                let _ = recorder.stop(msg.channel_id).await;
-                drop(rec_guard);
-                return server
-                    .send_role_error(client, origin, AuthzError::RoleForbidden)
-                    .await;
-            }
-            recordings.set_owner(msg.channel_id, client.user_id());
             recordings
                 .start_notice(server, msg.channel_id, client.unique_id(), started.done)
                 .await;

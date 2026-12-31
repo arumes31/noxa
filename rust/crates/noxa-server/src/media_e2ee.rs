@@ -651,7 +651,6 @@ impl RecordingNotice {
 /// Manages active channel recording notices, owners, and completion watchers
 /// (`recording_notice.go`).
 pub struct RecordingNoticeManager {
-    recording_mu: Arc<tokio::sync::Mutex<()>>,
     notices: Arc<Mutex<HashMap<i64, Arc<RecordingNotice>>>>,
     owners: Arc<RecordingOwnershipTracker>,
     stop_tx: watch::Sender<bool>,
@@ -669,7 +668,6 @@ impl RecordingNoticeManager {
     pub fn new() -> Self {
         let (stop_tx, _) = watch::channel(false);
         Self {
-            recording_mu: Arc::new(tokio::sync::Mutex::new(())),
             notices: Arc::new(Mutex::new(HashMap::new())),
             owners: Arc::new(RecordingOwnershipTracker::new()),
             stop_tx,
@@ -679,7 +677,7 @@ impl RecordingNoticeManager {
 
     #[must_use]
     pub fn lock_handle(&self) -> &Arc<tokio::sync::Mutex<()>> {
-        &self.recording_mu
+        self.owners.lifecycle()
     }
 
     /// Owner store shared with the media guard and the ban paths.
@@ -764,7 +762,8 @@ impl RecordingNoticeManager {
         recorder: Option<&Arc<dyn MediaRecorderBackend>>,
         eval: &noxa_authorization::RoleEvaluator,
     ) {
-        for (channel_id, owner_uid) in self.owners.snapshot() {
+        for recording in self.owners.snapshot() {
+            let (channel_id, owner_uid) = (recording.channel_id, recording.owner_user_id);
             if eval
                 .evaluate(
                     owner_uid,
@@ -775,7 +774,12 @@ impl RecordingNoticeManager {
             {
                 continue;
             }
-            self.mark_revoked(channel_id);
+            self.owners.revoke(recording);
+            let _guard = self.lock_handle().lock().await;
+            if !self.owners.revoke(recording) {
+                // It is over; a new one in this channel is not touched.
+                continue;
+            }
             let stop_res = if let Some(rec) = recorder {
                 rec.stop(channel_id).await
             } else if let Some(rec) = server.deps.recorder.as_ref() {
@@ -797,14 +801,9 @@ impl RecordingNoticeManager {
                 }
             };
             if stopped {
-                let _guard = self.recording_mu.lock().await;
-                // Re-verify owner still matches before finalizing in case a new
-                // authorized owner started a fresh recording concurrently.
-                if self.owner(channel_id) == Some(owner_uid) {
-                    self.set_stop_actor(channel_id, "system".to_string());
-                    self.finish_notice(server, channel_id, None).await;
-                    self.clear_owner(channel_id);
-                }
+                self.set_stop_actor(channel_id, "system".to_string());
+                self.finish_notice(server, channel_id, None).await;
+                self.clear_owner(channel_id);
             }
         }
     }
@@ -831,7 +830,7 @@ impl RecordingNoticeManager {
         if let Some(mut done) = done_rx {
             let mut stop_rx = self.stop_tx.subscribe();
             let srv = Arc::clone(server);
-            let recording_mu = Arc::clone(&self.recording_mu);
+            let recording_mu = Arc::clone(self.lock_handle());
             let notices = Arc::clone(&self.notices);
             let owners = Arc::clone(&self.owners);
             let handle = tokio::spawn(async move {

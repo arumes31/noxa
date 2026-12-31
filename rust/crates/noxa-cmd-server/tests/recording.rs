@@ -7,8 +7,8 @@
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -27,8 +27,9 @@ use noxa_netproto::{
 use noxa_recorder::{ChannelRecorder, Config as RecorderConfig};
 use noxa_server::{
     AuthBackend, BackendError, Client, ContentServerHooks, Deps, InMemoryRoleAuthority,
-    MediaE2eeConfig, MediaExtension, MediaRecorderBackend, RecordingBackend, RolesAdminExtension,
-    TcpServer, WebRtcMediaVoiceBackend, read_frame_limit_async, write_frame_async,
+    MediaE2eeConfig, MediaExtension, MediaRecorderBackend, RecordingBackend, RoleAuthorityBackend,
+    RolesAdminExtension, TcpServer, WebRtcMediaVoiceBackend, read_frame_limit_async,
+    write_frame_async,
 };
 use noxa_state::{Channel as StateChannel, Client as StateClient, Manager as StateManager};
 use noxa_store::Store;
@@ -80,16 +81,52 @@ impl AuthBackend for GuestAuth {
     }
 }
 
-/// Wraps the real recorder; `fail` makes every stop fail.
+/// Wraps the real recorder; `fail` makes every stop fail. With `together` set,
+/// a stop fails unless that many stops run at the same time.
 struct FailingStop {
     inner: Arc<ChannelRecorderBackend>,
     fail: AtomicBool,
+    together: AtomicU64,
+    running: AtomicU64,
+}
+
+type PolicyReadHook = Box<dyn FnMut() + Send>;
+
+/// The role policy, with a hook that runs whenever somebody reads it.
+struct WatchedAuthority {
+    inner: Arc<InMemoryRoleAuthority>,
+    on_read: Arc<Mutex<Option<PolicyReadHook>>>,
+}
+
+#[async_trait]
+impl RoleAuthorityBackend for WatchedAuthority {
+    fn evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        if let Some(hook) = self.on_read.lock().unwrap().as_mut() {
+            hook();
+        }
+        self.inner.evaluator()
+    }
+    async fn refresh_if_changed(&self, user_id: i64, idle: bool) -> Result<(), AuthzError> {
+        self.inner.refresh_if_changed(user_id, idle).await
+    }
 }
 
 impl RecordingBackend for FailingStop {
     fn stop(&self, channel_id: i64) -> Result<(), BackendError> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(BackendError::Internal("ffmpeg does not exit".into()));
+        }
+        let together = self.together.load(Ordering::SeqCst);
+        if together > 0 {
+            self.running.fetch_add(1, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while self.running.load(Ordering::SeqCst) < together {
+                if std::time::Instant::now() > deadline {
+                    return Err(BackendError::Internal("stopped alone".into()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return Ok(());
         }
         RecordingBackend::stop(self.inner.as_ref(), channel_id)
     }
@@ -148,6 +185,7 @@ struct Setup {
     server: Arc<TcpServer>,
     speaker: String,
     recording_client: Arc<Client>,
+    on_policy_read: Arc<Mutex<Option<PolicyReadHook>>>,
     _conns: Vec<DuplexStream>,
 }
 
@@ -188,6 +226,8 @@ impl Setup {
         let stop = Arc::new(FailingStop {
             inner: Arc::clone(&backend),
             fail: AtomicBool::new(false),
+            together: AtomicU64::new(0),
+            running: AtomicU64::new(0),
         });
 
         let mut media = MediaExtension::builder();
@@ -218,6 +258,7 @@ impl Setup {
             ),
             tokio::runtime::Handle::current(),
         );
+        let on_policy_read = Arc::new(Mutex::new(None));
         let mut cfg = Config::default();
         cfg.allow_anonymous = true;
         let server = TcpServer::new(
@@ -226,7 +267,10 @@ impl Setup {
                 auth: Some(Arc::new(GuestAuth)),
                 state: Some(Arc::clone(&state)),
                 broadcast: Some(broadcaster),
-                authority: Some(authority),
+                authority: Some(Arc::new(WatchedAuthority {
+                    inner: authority,
+                    on_read: Arc::clone(&on_policy_read),
+                })),
                 recorder: Some(Arc::clone(&stop) as Arc<dyn RecordingBackend>),
                 extension_dispatcher: Some(Arc::clone(&media) as _),
                 ..Default::default()
@@ -318,11 +362,18 @@ impl Setup {
             server,
             speaker: reply.client_id,
             recording_client,
+            on_policy_read,
             _conns: vec![conn, rec_conn],
         })
     }
 
     async fn start_recording(&self) {
+        self.request_recording().await;
+        assert_eq!(self.recorder.session_count(), 1, "recording did not start");
+        assert_eq!(self.media.recordings().owner(1), Some(RECORDER_USER));
+    }
+
+    async fn request_recording(&self) {
         let frame = encode(
             MSG_RECORDING_CONTROL,
             &RecordingControl {
@@ -335,8 +386,6 @@ impl Setup {
             .dispatch(&self.recording_client, &frame)
             .await
             .unwrap();
-        assert_eq!(self.recorder.session_count(), 1, "recording did not start");
-        assert_eq!(self.media.recordings().owner(1), Some(RECORDER_USER));
     }
 
     async fn assert_stopped(&self) {
@@ -409,6 +458,81 @@ async fn ban_and_lost_permission_stop_the_recording_and_report_a_failed_stop() {
         .await
         .unwrap();
     s.assert_stopped().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ban_while_a_recording_starts_finds_its_owner() {
+    let Some(s) = Setup::new("start").await else {
+        return;
+    };
+    // The ban comes with the last look at the policy, after the capture began.
+    let found = Arc::new(Mutex::new(None));
+    let (result, recorder) = (Arc::clone(&found), Arc::clone(&s.recorder));
+    let (client, media) = (Arc::clone(&s.recording_client), Arc::clone(&s.media));
+    *s.on_policy_read.lock().unwrap() = Some(Box::new(move || {
+        let mut result = result.lock().unwrap();
+        if result.is_none() && recorder.session_count() == 1 {
+            client.revoke_session();
+            *result = Some(
+                media
+                    .recordings()
+                    .ownership()
+                    .revoke_for_owner(RECORDER_USER),
+            );
+        }
+    }));
+    s.request_recording().await;
+    assert_eq!(
+        *found.lock().unwrap(),
+        Some(vec![1]),
+        "the ban saw no owner"
+    );
+    s.assert_stopped().await;
+    assert!(!s.media.recordings().is_revoked(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_stop_spares_the_next_recording_of_the_channel() {
+    let Some(s) = Setup::new("late").await else {
+        return;
+    };
+    s.start_recording().await;
+    let recordings = s.media.recordings();
+    let busy = recordings.lock_handle().lock().await;
+    let content = Arc::clone(&s.content);
+    let ban = tokio::spawn(async move {
+        content
+            .revoke_banned_recordings("u-rec", RECORDER_USER)
+            .await
+    });
+    while !recordings.is_revoked(1) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The recording of the banned user ends and somebody else starts one.
+    recordings.set_owner(1, RECORDER_USER + 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(busy);
+    assert!(!ban.await.unwrap());
+    assert_eq!(s.recorder.session_count(), 1, "stopped the new recording");
+    assert_eq!(recordings.owner(1), Some(RECORDER_USER + 1));
+    assert!(!recordings.is_revoked(1), "the new recording stays silent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_recordings_of_a_banned_user_stop_side_by_side() {
+    let Some(s) = Setup::new("many").await else {
+        return;
+    };
+    for channel_id in 1..=4 {
+        s.media.recordings().set_owner(channel_id, RECORDER_USER);
+    }
+    s.stop.together.store(4, Ordering::SeqCst);
+    assert!(
+        !s.content
+            .revoke_banned_recordings("u-rec", RECORDER_USER)
+            .await,
+        "the stops waited for each other"
+    );
 }
 
 /// Live opus or VP8 as RTP from ffmpeg, forwarded into the router.
