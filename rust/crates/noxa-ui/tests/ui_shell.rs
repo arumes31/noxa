@@ -5090,3 +5090,98 @@ fn moderation_dialog_returns_reason_and_duration_and_the_block_list_removes_peop
         blocked: false,
     }));
 }
+
+#[test]
+fn p16_identity_delete_confirmation_notes_found_and_missing_backup_file() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::new(Theme::from_id(ThemeId::Midnight));
+    let mut ws = sample_workspace_state(1);
+    let sz = (1280.0, 900.0);
+
+    ws.dialog = DialogState::Settings;
+    ws.settings_draft.active_tab = SettingsTab::AccountIdentity;
+    ws.settings_draft.identities = vec![
+        LocalIdentityItem {
+            id: "alpha".to_owned(),
+            name: "Alpha".to_owned(),
+            unique_id: "UIDALPHA1111".to_owned(),
+            active: true,
+            exported_at: "2026-12-30T10:00:00Z".to_owned(),
+            protection: "dpapi".to_owned(),
+            ..Default::default()
+        },
+        LocalIdentityItem {
+            id: "beta".to_owned(),
+            name: "Beta".to_owned(),
+            unique_id: "UIDBETA2222".to_owned(),
+            active: false,
+            exported_at: "2026-12-30T11:00:00Z".to_owned(),
+            protection: "dpapi".to_owned(),
+            ..Default::default()
+        },
+    ];
+    ws.settings_draft.backup_files = vec![noxa_ui::IdentityBackupFile {
+        path: r"C:\cfg\identity-backup-UIDALPHA11-20261230-100000Z.noxaid".to_owned(),
+        filename: "identity-backup-UIDALPHA11-20261230-100000Z.noxaid".to_owned(),
+        modified: "2026-12-30 10:00 UTC".to_owned(),
+    }];
+
+    // 1. Alpha has a matching backup file -> shows "Known backup file:" and no missing-file warning.
+    ws.settings_draft.confirm_delete_identity_id = Some("alpha".to_owned());
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (alpha_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(
+            &alpha_out,
+            r"Known backup file: C:\cfg\identity-backup-UIDALPHA11-20261230-100000Z.noxaid",
+        )
+        .is_some(),
+        "delete confirmation must show the known backup file path when present"
+    );
+    assert!(
+        find_ak_node_rect(
+            &alpha_out,
+            "Warning: this identity was exported before, but no matching backup file was found in the local backup folder.",
+        )
+        .is_none(),
+        "missing-backup warning must not appear when a matching backup file is present"
+    );
+
+    // 2. Beta was exported before, but its backup file is missing -> must warn clearly.
+    ws.settings_draft.confirm_delete_identity_id = Some("beta".to_owned());
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (beta_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(
+            &beta_out,
+            "Warning: this identity was exported before, but no matching backup file was found in the local backup folder.",
+        )
+        .is_some(),
+        "delete confirmation must warn when a backed-up identity's backup file cannot be found"
+    );
+}

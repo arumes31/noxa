@@ -206,12 +206,25 @@ fn rebase_changed_settings_fields(
         return draft.clone();
     };
 
-    for (k, draft_val) in draft_map {
+    for (k, draft_val) in &draft_map {
         if k == "settings_base" {
             continue;
         }
-        if base_map.get(&k) != Some(&draft_val) {
-            fresh_map.insert(k, draft_val);
+        if base_map.get(k) != Some(draft_val) {
+            fresh_map.insert(k.clone(), draft_val.clone());
+        }
+    }
+    // Fields with `skip_serializing_if` vanish from `draft_map` when reset back to
+    // their default value (e.g. `identity_key_protection` "off" -> "", `disable_quic`
+    // true -> false, `hide_lobby_presence` true -> false, cleared `display_name`).
+    // Remove keys present in `base_map` and absent from `draft_map` so deserializing
+    // `fresh_map` restores those edited defaults without touching concurrent edits.
+    for k in base_map.keys() {
+        if k == "settings_base" {
+            continue;
+        }
+        if !draft_map.contains_key(k) {
+            fresh_map.remove(k);
         }
     }
 
@@ -881,10 +894,13 @@ impl ClientUiBridge {
                 }
                 self.sync_voice_controllers();
                 let new_protection_off = saved.identity_key_protection.eq_ignore_ascii_case("off");
-                let protection_res = if new_protection_off != prev_protection_off {
+                let protection_res = if new_protection_off != prev_protection_off
+                    || self.identity_protection_apply_pending
+                {
                     let res = self
                         .app
                         .apply_identity_protection_mode(&saved.identity_key_protection);
+                    self.identity_protection_apply_pending = res.is_err();
                     self.refresh_local_identities();
                     res
                 } else {
@@ -1398,6 +1414,175 @@ mod tests {
             bridge.app().identity_uid(),
             uid_b,
             "restoring backup B must recover identity B's exact UID"
+        );
+    }
+
+    #[test]
+    fn rebase_changed_settings_fields_preserves_edits_reset_to_default() {
+        let base = Settings {
+            identity_key_protection: "off".to_owned(),
+            disable_quic: true,
+            hide_lobby_presence: true,
+            display_name: "Alice".to_owned(),
+            sound_volume: 100,
+            ..Default::default()
+        };
+
+        let mut draft = base.clone();
+        draft.identity_key_protection.clear(); // Off -> Auto (omitted by skip_serializing_if)
+        draft.disable_quic = false;
+        draft.hide_lobby_presence = false;
+        draft.display_name.clear();
+
+        let mut fresh = base.clone();
+        fresh.sound_volume = 135;
+        fresh.blocked_users.push("u-concurrent".to_owned());
+        fresh.active_identity = "work".to_owned();
+
+        let rebased = rebase_changed_settings_fields(&base, &draft, &fresh);
+        assert!(
+            rebased.identity_key_protection.is_empty(),
+            "identity_key_protection reset to default (Auto) must survive reload"
+        );
+        assert!(
+            !rebased.disable_quic,
+            "disable_quic reset to false must survive reload"
+        );
+        assert!(
+            !rebased.hide_lobby_presence,
+            "hide_lobby_presence reset to false must survive reload"
+        );
+        assert!(
+            rebased.display_name.is_empty(),
+            "cleared display_name must survive reload"
+        );
+        assert_eq!(
+            rebased.sound_volume, 135,
+            "unrelated concurrent sound_volume edit must survive reload"
+        );
+        assert_eq!(
+            rebased.blocked_users,
+            vec!["u-concurrent".to_owned()],
+            "unrelated concurrent blocked_users edit must survive reload"
+        );
+        assert_eq!(
+            rebased.active_identity, "work",
+            "concurrently set skip_serializing_if field untouched by draft must survive reload"
+        );
+    }
+
+    #[test]
+    fn failed_identity_protection_apply_retries_on_next_save() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use noxa_client::app::AppConfig;
+        use noxa_client::identity::IdentityManager;
+        use noxa_client::keyprotect::{KeyProtectError, KeyProtector};
+        use zeroize::Zeroizing;
+
+        use crate::bridge::{BridgeConfig, ClientUiBridge};
+        use crate::host::HeadlessWindowHost;
+
+        struct FlakyProtector {
+            fail_protect: Arc<AtomicBool>,
+        }
+        impl KeyProtector for FlakyProtector {
+            fn available(&self) -> bool {
+                true
+            }
+            fn protection_name(&self) -> &str {
+                "MockDPAPI"
+            }
+            fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, KeyProtectError> {
+                if self.fail_protect.load(Ordering::SeqCst) {
+                    return Err(KeyProtectError("transient DPAPI error".to_owned()));
+                }
+                Ok(plain.iter().map(|b| b ^ 0x5A).collect())
+            }
+            fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyProtectError> {
+                Ok(Zeroizing::new(blob.iter().map(|b| b ^ 0x5A).collect()))
+            }
+        }
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "noxa-p16-retry-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp test dir");
+        let _tmp_guard = TempDirGuard(root.clone());
+
+        let fail_protect = Arc::new(AtomicBool::new(true));
+        let protector = Arc::new(FlakyProtector {
+            fail_protect: Arc::clone(&fail_protect),
+        });
+        let mgr = IdentityManager::new(&root, "", "off", Some(protector));
+
+        let mut cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        cfg.app_config = AppConfig {
+            settings: Settings {
+                identity_key_protection: "off".to_owned(),
+                ..Default::default()
+            },
+            settings_path: Some(root.join("settings.json")),
+            config_dir: Some(root),
+            identity_manager: Some(mgr),
+            ..Default::default()
+        };
+        let mut bridge = ClientUiBridge::new(cfg);
+
+        // First save switches Off -> Auto while protector fails.
+        let mut next = bridge.app().get_settings();
+        next.identity_key_protection.clear();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(next)));
+        assert!(
+            bridge.ui_state().settings_draft.save_status_is_error,
+            "failed key protection apply must surface error status"
+        );
+        assert!(
+            bridge.identity_protection_apply_pending,
+            "failed key protection apply must mark retry pending"
+        );
+        assert!(
+            bridge
+                .ui_state()
+                .settings_draft
+                .identities
+                .iter()
+                .all(|i| i.protection != "dpapi"),
+            "identity should remain plaintext after failed protect"
+        );
+
+        // Protector recovers; next Save keeps the same Auto mode and must retry protection.
+        fail_protect.store(false, Ordering::SeqCst);
+        let retry = bridge.app().get_settings();
+        assert!(retry.identity_key_protection.is_empty());
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(retry)));
+        assert!(
+            !bridge.ui_state().settings_draft.save_status_is_error,
+            "retried key protection apply should succeed and clear error status"
+        );
+        assert!(
+            !bridge.identity_protection_apply_pending,
+            "successful retry must clear pending flag"
+        );
+        assert!(
+            bridge
+                .ui_state()
+                .settings_draft
+                .identities
+                .iter()
+                .all(|i| i.protection == "dpapi"),
+            "retried save must protect all local identities on disk: {:?}",
+            bridge.ui_state().settings_draft.identities
         );
     }
 }

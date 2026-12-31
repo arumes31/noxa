@@ -402,6 +402,18 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                                 )
                                 .wrap(),
                             );
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(
+                                        "Warning: this identity was exported before, but no matching backup file was found in the local backup folder.",
+                                    )
+                                    .size(theme.typography.xs)
+                                    .strong()
+                                    .color(c.danger),
+                                )
+                                .wrap(),
+                            );
                         }
                         ui.horizontal(|ui| {
                             if button(ui, theme, "Confirm Delete", ButtonVariant::Danger).clicked()
