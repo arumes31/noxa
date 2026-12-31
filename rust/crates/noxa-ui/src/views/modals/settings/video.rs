@@ -82,6 +82,11 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         ui.add_space(8.0);
     }
 
+    let named = |name: &String| crate::voice_model::AudioDeviceItem {
+        id: name.clone(),
+        name: name.clone(),
+    };
+    let cameras: Vec<_> = draft.camera_devices.iter().map(named).collect();
     setting_row_gated(
         ui,
         theme,
@@ -89,12 +94,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Video capture device for camera streams.",
         avail,
         |ui| {
-            if device_dropdown(
-                ui,
-                "set-camera-device",
-                &mut s.camera_device_id,
-                &draft.camera_devices,
-            ) {
+            if device_dropdown(ui, "set-camera-device", &mut s.camera_device_id, &cameras) {
                 draft.dirty = true;
             }
         },

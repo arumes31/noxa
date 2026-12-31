@@ -19,6 +19,7 @@ use egui::{
 use crate::audio_catalog::SpeechLocale;
 use crate::model::{DialogState, SettingsTab, UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
+use crate::voice_model::AudioDeviceItem;
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, modal_frame, paint_icon, search_input,
 };
@@ -52,55 +53,66 @@ pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatur
     overlay_chat_peek: false,
 };
 
+const SYSTEM_DEFAULT: &str = "System Default";
+
+/// The name of every device; the second of two with the same name gets a number.
+fn device_labels(devices: &[AudioDeviceItem]) -> Vec<String> {
+    let label = |(i, device): (usize, &AudioDeviceItem)| {
+        let same = devices[..i].iter().filter(|d| d.name == device.name);
+        match same.count() {
+            0 => sanitize_display_text(&device.name),
+            before => format!("{} ({})", sanitize_display_text(&device.name), before + 1),
+        }
+    };
+    devices.iter().enumerate().map(label).collect()
+}
+
+/// Which entry a saved value means: an ID, or a name saved by an earlier version.
+fn saved_device(saved: &str, devices: &[AudioDeviceItem]) -> Option<usize> {
+    let by_id = devices.iter().position(|d| d.id == saved);
+    by_id.or_else(|| devices.iter().position(|d| d.name == saved))
+}
+
+fn saved_device_label(saved: &str, devices: &[AudioDeviceItem]) -> String {
+    if saved.is_empty() || saved == SYSTEM_DEFAULT {
+        return SYSTEM_DEFAULT.to_owned();
+    }
+    match saved_device(saved, devices) {
+        Some(i) => device_labels(devices).swap_remove(i),
+        // An ID says nothing to people.
+        None if saved.starts_with('{') => "Saved device (disconnected)".to_owned(),
+        None if devices.is_empty() => sanitize_display_text(saved),
+        None => format!("{} (disconnected)", sanitize_display_text(saved)),
+    }
+}
+
+/// Stores the ID of the chosen device, or nothing for the default one.
 fn device_dropdown(
     ui: &mut Ui,
     id_salt: impl egui::AsIdSalt,
     selected: &mut String,
-    devices: &[String],
+    devices: &[AudioDeviceItem],
 ) -> bool {
-    let mut changed = false;
-    let display = if selected.is_empty() {
-        "System Default".to_owned()
-    } else {
-        sanitize_display_text(selected)
-    };
+    let mut chosen = None;
     egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(display)
+        .selected_text(saved_device_label(selected, devices))
         .width(210.0)
         .show_ui(ui, |ui| {
-            let mut choices: Vec<String> = Vec::with_capacity(devices.len() + 1);
-            choices.push("System Default".to_owned());
-            for d in devices {
-                if d != "System Default" && !choices.iter().any(|existing| existing == d) {
-                    choices.push(d.clone());
-                }
+            let default = selected.is_empty() || selected == SYSTEM_DEFAULT;
+            if ui.selectable_label(default, SYSTEM_DEFAULT).clicked() {
+                chosen = Some(String::new());
             }
-            if !selected.is_empty()
-                && selected != "System Default"
-                && !choices.iter().any(|d| d == selected)
-            {
-                choices.push(selected.clone());
-            }
-            for dev in &choices {
-                let is_default = dev == "System Default";
-                let is_selected = if is_default {
-                    selected.is_empty() || selected == "System Default"
-                } else {
-                    selected == dev
-                };
-                if ui
-                    .selectable_label(is_selected, sanitize_display_text(dev))
-                    .clicked()
-                {
-                    *selected = if is_default {
-                        String::new()
-                    } else {
-                        dev.clone()
-                    };
-                    changed = true;
+            let current = saved_device(selected, devices);
+            for (i, label) in device_labels(devices).into_iter().enumerate() {
+                if ui.selectable_label(current == Some(i), label).clicked() {
+                    chosen = Some(devices[i].id.clone());
                 }
             }
         });
+    let changed = chosen.is_some();
+    if let Some(id) = chosen {
+        *selected = id;
+    }
     changed
 }
 
@@ -1254,4 +1266,30 @@ pub(super) fn setting_row_gated(
         );
     }
     ui.separator();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_are_shown_by_name_and_found_by_id() {
+        let device = |id: &str, name: &str| AudioDeviceItem {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        let devices = [device("{a}.{1}", "Headset"), device("{a}.{2}", "Headset")];
+        for (saved, label) in [
+            ("", "System Default"),
+            ("System Default", "System Default"),
+            ("{a}.{1}", "Headset"),
+            ("{a}.{2}", "Headset (2)"),
+            // Saved by an earlier version.
+            ("Headset", "Headset"),
+            ("Webcam", "Webcam (disconnected)"),
+            ("{a}.{3}", "Saved device (disconnected)"),
+        ] {
+            assert_eq!(saved_device_label(saved, &devices), label, "{saved}");
+        }
+    }
 }

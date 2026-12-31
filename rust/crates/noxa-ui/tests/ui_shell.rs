@@ -3835,8 +3835,10 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
     let mut state = sample_workspace_state(2);
     state.dialog = DialogState::Settings;
     state.settings_draft.active_tab = SettingsTab::AppearanceThemes;
-    state.settings_draft.capture_devices = vec!["USB Studio Mic".to_owned()];
-    state.settings_draft.playback_devices = vec!["Headphones".to_owned()];
+    state.voice.input_devices = vec![noxa_ui::AudioDeviceItem {
+        id: "{0.0.1}.{mic}".to_owned(),
+        name: "USB Studio Mic".to_owned(),
+    }];
     state.settings_draft.camera_devices = vec!["HD Webcam".to_owned()];
 
     // 1. Appearance tab: Window opacity slider, UI font size slider (accessible names),
@@ -3997,10 +3999,10 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
         "Reset Defaults on Account must reset auto_away_minutes"
     );
 
-    // 3. Audio tab: System Default remains available even when capture_devices is non-empty,
+    // 3. Audio tab: System Default remains available even with other devices,
     //    and Output volume / VAD threshold sliders have accessible names.
     state.settings_draft.active_tab = SettingsTab::AudioVoice;
-    state.settings_draft.settings.capture_device_id = "USB Studio Mic".to_owned();
+    state.settings_draft.settings.capture_device_id = "{0.0.1}.{mic}".to_owned();
     let (audio_out, _) = run_shell_frame(
         &ctx,
         &mut shell,

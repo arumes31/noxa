@@ -59,7 +59,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                 ui,
                 "set-capture-device",
                 &mut s.capture_device_id,
-                &draft.capture_devices,
+                &state.voice.input_devices,
             ) {
                 draft.dirty = true;
             }
@@ -76,7 +76,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                 ui,
                 "set-playback-device",
                 &mut s.playback_device_id,
-                &draft.playback_devices,
+                &state.voice.output_devices,
             ) {
                 draft.dirty = true;
             }
