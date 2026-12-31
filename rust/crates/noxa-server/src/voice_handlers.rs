@@ -33,7 +33,7 @@ use noxa_webrtc::{
     PeerConnectedCallback, PeerError, PublisherAccess, PublisherGuardFn, SLOT_SCREEN,
     StreamRouteDiagnostics, StreamRouteRequest, StreamTimingDiagnostics, StreamTimingRequest,
     UpstreamTimingSession, VideoPublication, Voice as WebRtcVoice, native_peer_id, now_time,
-    unix_milli,
+    system_time, unix_milli,
 };
 use serde::Serialize;
 
@@ -756,7 +756,7 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
             slot: slot.to_string(),
             generation,
             session,
-            sampled_at: unix_milli(now_time()),
+            sampled_at: unix_milli(system_time()),
             ..Default::default()
         })
     }
@@ -847,7 +847,7 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
             return Err("stream route unavailable".to_string());
         }
         Ok(StreamRouteDiagnostics {
-            sampled_at: unix_milli(now_time()),
+            sampled_at: unix_milli(system_time()),
             publisher_id: req.publisher_id.clone(),
             slot: req.slot.clone(),
             generation: req.generation,

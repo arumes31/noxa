@@ -14,7 +14,7 @@ use noxa_gocompat_time::Time;
 use noxa_webrtc::{
     MILLISECOND, MIME_TYPE_VP8, MediaCommit, MediaDelivery, MediaWriteError, RtpPacket, SLOT_CAM,
     SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, ScopedTrackWriter, TrackWriter, now_time,
-    parse_vp8_descriptor,
+    parse_vp8_descriptor, system_time,
 };
 use serde::{Deserialize, Serialize};
 
@@ -590,8 +590,8 @@ impl WorkerState {
         self.manifest_name = name.clone();
         self.manifest_created = true;
 
-        let started = now_time();
-        self.started = started;
+        self.started = now_time();
+        let started = system_time();
         *self
             .capture
             .file_path
@@ -799,7 +799,7 @@ impl WorkerState {
         }
 
         if self.manifest_created {
-            self.manifest.ended_at = Some(format_rfc3339_nano_utc(now_time()));
+            self.manifest.ended_at = Some(format_rfc3339_nano_utc(system_time()));
             if let Some(ref err) = self.result {
                 self.manifest.error = err.to_string();
             }
