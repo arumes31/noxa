@@ -2101,7 +2101,10 @@ impl TcpServer {
             match tokio::time::timeout_at(give_up, self.lease_role_session(client)).await {
                 Ok(Ok(policy)) => return Some(policy),
                 _ if client.is_closed() || self.is_stopping() => return None,
-                Ok(Err(AuthzError::DeadlineExceeded | AuthzError::Unavailable(_))) => {
+                // `timeout_at` lets an answer that is there at once pass.
+                Ok(Err(AuthzError::DeadlineExceeded | AuthzError::Unavailable(_)))
+                    if tokio::time::Instant::now() < give_up =>
+                {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Ok(Err(_)) | Err(_) => {

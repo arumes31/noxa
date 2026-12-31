@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::chat_keys::ChatKeyManager;
 use crate::content_ext::ChatContentExtension;
+use crate::e2e_handlers::{MAX_SEALS, seal_in_turn};
 use crate::hub::{
     Client, DispatchError, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
     ERR_CODE_PERMISSION_DENIED, ERR_CODE_UNAVAILABLE, EVENT_CHANNEL_DELETED, EVENT_CHANNEL_UPDATED,
@@ -1148,7 +1149,7 @@ impl ChatContentExtension {
 }
 
 /// Performs one scope-key rotation and fans out the new generation to eligible
-/// online members and subscribers with bounded concurrency, strictly outside
+/// online members and subscribers, a few keys sealed at once, strictly outside
 /// `role_metadata_mu`. The key changes at once; a delivery waits for a running
 /// policy change. Returns `false` when the rotation must be tried again.
 async fn do_rotate_and_redistribute(
@@ -1159,17 +1160,22 @@ async fn do_rotate_and_redistribute(
     let Some((generation, recipients)) = rotate(server, chat_keys, scope).await else {
         return false;
     };
+    let turns = Arc::new(tokio::sync::Semaphore::new(MAX_SEALS));
     let Some(srv) = server.upgrade_self() else {
         for (client, pub_key) in recipients {
-            seal_and_deliver(server, chat_keys, &client, scope, generation, &pub_key).await;
+            seal_and_deliver(
+                server, chat_keys, &turns, &client, scope, generation, &pub_key,
+            )
+            .await;
         }
         return true;
     };
     let mut fanout = tokio::task::JoinSet::new();
     for (client, pub_key) in recipients {
-        let (srv, keys) = (Arc::clone(&srv), chat_keys.cloned());
+        let (srv, keys, turns) = (Arc::clone(&srv), chat_keys.cloned(), Arc::clone(&turns));
         fanout.spawn(async move {
-            seal_and_deliver(&srv, keys.as_ref(), &client, scope, generation, &pub_key).await;
+            let keys = keys.as_ref();
+            seal_and_deliver(&srv, keys, &turns, &client, scope, generation, &pub_key).await;
         });
     }
     while fanout.join_next().await.is_some() {}
@@ -1177,7 +1183,6 @@ async fn do_rotate_and_redistribute(
 }
 
 const ROTATE_LIMIT: Duration = Duration::from_secs(10);
-const SEAL_LIMIT: Duration = Duration::from_secs(30);
 
 /// Rotates the key and lists who gets it, with their public keys. `None` when the
 /// rotation failed. Once the key is new, slow sealing must not lead to yet
@@ -1245,6 +1250,7 @@ async fn rotate(
 async fn seal_and_deliver(
     server: &TcpServer,
     chat_keys: Option<&Arc<ChatKeyManager>>,
+    turns: &tokio::sync::Semaphore,
     client: &Client,
     scope: i64,
     generation: Option<u32>,
@@ -1265,11 +1271,11 @@ async fn seal_and_deliver(
             Ok(None)
         }
     };
-    let error = match tokio::time::timeout(SEAL_LIMIT, sealing).await {
-        Ok(Ok(Some(key))) => return server.deliver_sealed_key(client, scope, &key).await,
-        Ok(Ok(None)) => return,
-        Ok(Err(err)) => err,
-        Err(_) => "timed out".to_string(),
+    let error = match seal_in_turn(turns, sealing).await {
+        Some(Ok(Some(key))) => return server.deliver_sealed_key(client, scope, &key).await,
+        Some(Ok(None)) => return,
+        Some(Err(err)) => err,
+        None => "timed out".to_string(),
     };
     tracing::warn!(client_id = %client.id(), scope, %error, "sealing rotated scope key failed");
 }
