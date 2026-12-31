@@ -22,6 +22,7 @@ noxa-auth = { path = "../noxa-auth" }
 noxa-authorization = { path = "../noxa-authorization" }
 noxa-client = { path = "../noxa-client" }
 noxa-client-audio = { path = "../noxa-client-audio" }
+noxa-client-media = { path = "../noxa-client-media" }
 noxa-client-updater = { path = "../noxa-client-updater" }
 noxa-client-win32 = { path = "../noxa-client-win32" }
 noxa-e2ee = { path = "../noxa-e2ee" }
@@ -50,6 +51,7 @@ async-trait = "0.1.95"
 noxa-auth = { path = "../noxa-auth" }
 noxa-broadcast = { path = "../noxa-broadcast" }
 noxa-chatcrypto = { path = "../noxa-chatcrypto" }
+noxa-client-audio = { path = "../noxa-client-audio", features = ["test-support"] }
 noxa-config = { path = "../noxa-config" }
 noxa-linkpreview = { path = "../noxa-linkpreview" }
 noxa-server = { path = "../noxa-server" }

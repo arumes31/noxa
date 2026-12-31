@@ -141,6 +141,7 @@ pub(super) fn identity_entry_to_ui(entry: IdentityEntry) -> LocalIdentityItem {
         error: entry.error,
     }
 }
+use super::voice_session::Command as VoiceCommand;
 
 /// Filters out unhandled global hotkeys (`whisper_reply_hotkey`, `hotkey_zen`,
 /// `hotkey_compact`) before registering Win32 system-wide hotkeys so noXa never
@@ -284,8 +285,8 @@ impl ClientUiBridge {
     pub(super) fn apply_hotkey_event(&mut self, event: HotkeyEvent) {
         match event {
             HotkeyEvent::Triggered(action) => match action.as_str() {
-                "ptt_down" => self.dispatch_ui_action(UiAction::SetPttActive(true)),
-                "ptt_up" => self.dispatch_ui_action(UiAction::SetPttActive(false)),
+                "ptt_down" => self.show_push_to_talk(true),
+                "ptt_up" => self.show_push_to_talk(false),
                 "mute_toggle" => self.dispatch_ui_action(UiAction::ToggleMicMute),
                 "deafen_toggle" => self.dispatch_ui_action(UiAction::ToggleDeafen),
                 "compact_toggle" => self.action_toggle_compact_mode(false),
@@ -370,6 +371,7 @@ impl ClientUiBridge {
         if tab == SettingsTab::AccountIdentity {
             self.refresh_local_identities();
         }
+        self.voice.send(VoiceCommand::RefreshDevices);
         if tab == SettingsTab::DevicesE2eeTrust
             && self.app.connected()
             && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
@@ -892,6 +894,7 @@ impl ClientUiBridge {
                 } else {
                     self.ui_state.settings_draft.save_status = Some("Saved".to_owned());
                 }
+                self.voice.send(VoiceCommand::Settings(Box::new(saved)));
                 self.sync_voice_controllers();
                 let new_protection_off = saved.identity_key_protection.eq_ignore_ascii_case("off");
                 let protection_res = if new_protection_off != prev_protection_off

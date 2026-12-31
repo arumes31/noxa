@@ -119,6 +119,7 @@ impl ClientUiBridge {
             }
             "channel_created" => self.server_event_channel_created(origin_tab_id, data),
             "channel_updated" => self.server_event_channel_updated(origin_tab_id, data),
+            "member_voice_changed" => self.project_member_voice_changed(origin_tab_id, data),
             "channel_deleted" => self.server_event_channel_deleted(origin_tab_id, data),
             "poll_changed" => self.server_event_poll_changed(origin_tab_id, data),
             "kicked" => self.server_event_kicked(origin_tab_id, data),
@@ -606,6 +607,7 @@ impl ClientUiBridge {
             UiAction::SelectStageAudioSource(tile_id) => {
                 self.action_select_stage_audio_source(tile_id)
             }
+            UiAction::Voice(action) => self.action_voice(action),
             UiAction::VerifyCallSafetyNumber => self.action_verify_call_safety_number(),
             UiAction::VerifyDeviceSafetyNumber {
                 device_id,

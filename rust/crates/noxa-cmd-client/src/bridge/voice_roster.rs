@@ -205,6 +205,11 @@ impl VoiceRoster {
         self.clients.get(client_id)
     }
 
+    pub(super) fn nickname(&self, unique_id: &str) -> Option<String> {
+        let client = self.clients.values().find(|c| c.unique_id == unique_id)?;
+        Some(client.nickname.clone()).filter(|name| !name.is_empty())
+    }
+
     pub(super) fn channel_audio(&self, channel: i64) -> ChannelAudio {
         self.audio.get(&channel).copied().unwrap_or_default()
     }

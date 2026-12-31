@@ -3277,6 +3277,7 @@ dependencies = [
  "noxa-chatcrypto",
  "noxa-client",
  "noxa-client-audio",
+ "noxa-client-media",
  "noxa-client-updater",
  "noxa-client-win32",
  "noxa-config",

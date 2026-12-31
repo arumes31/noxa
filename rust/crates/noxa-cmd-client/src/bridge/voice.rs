@@ -2,20 +2,28 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use noxa_client::desktop::{GamingOverlaySnapshot, GamingOverlaySpeaker, Source};
-use noxa_client::runtime::{set_audio_state, set_screen_share, set_video_quality};
+use noxa_client::runtime::{set_screen_share, set_video_quality};
+use noxa_client::settings::Settings;
+use noxa_client_audio::{AudioFlow, MicCheckMode};
+use noxa_client_media::MediaReason;
 use noxa_ui::{
-    ActiveCallState, CallConnectionPhase, CenterViewMode, ComposerScope, DialogState,
-    ScreenShareSourceItem, SettingsTab, SpeechLocale, StageLayout, StreamQuality, ToastTone,
-    UiAction,
+    ActiveCallState, AudioDeviceItem, CallConnectionPhase, CenterViewMode, ComposerScope,
+    ConfirmDialogState, DialogState, SafetyNumberTarget, ScreenShareSourceItem, SettingsTab,
+    SpeechLocale, StageLayout, StreamQuality, ToastTone, UiAction, VoiceAction,
+    VoiceDiagnosticsSummary, VoiceUiState,
 };
 use serde_json::Value;
 
-use super::ClientUiBridge;
 use super::channels::{is_own_client, member_index};
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::parse_json_payload;
+use super::voice_session::{
+    Command, DEFAULT_DEVICE_NAME, MicCheckCommand, Notice, VoiceStatus, lock, reason_text,
+};
+use super::{ClientUiBridge, PendingConfirmAction};
 
 impl ClientUiBridge {
     pub(super) fn event_muted(&mut self, origin_tab_id: Option<&str>, payload: &Value) {
@@ -182,22 +190,25 @@ impl ClientUiBridge {
         let is_self = uid.is_empty()
             || is_own_client(&self_cid, &self_uid, raw_cid.unwrap_or_default(), &uid);
 
+        // The echo of our own choice may be older than the choice.
+        let chosen =
+            is_self && self.voice.active() && self.tab_muted_fallback.contains_key(&tab_id);
         let srv = &mut self.ui_state.servers[idx];
         if !uid.is_empty()
             && let Some(pos) = member_index(&srv.members, &uid, raw_cid)
         {
             let m = &mut srv.members[pos];
-            if let Some(v) = muted {
+            if let Some(v) = muted.filter(|_| !chosen) {
                 m.muted = v;
             }
             if let Some(v) = server_muted {
                 m.server_muted = v;
             }
-            if let Some(v) = deafened {
+            if let Some(v) = deafened.filter(|_| !chosen) {
                 m.deafened = v;
             }
         }
-        if is_self {
+        if is_self && !chosen {
             let entry = self
                 .tab_muted_fallback
                 .entry(tab_id.clone())
@@ -233,11 +244,6 @@ impl ClientUiBridge {
                 .iter_mut()
                 .find(|s| s.tab_id == tab_id)
         {
-            if let Some(call) = srv.active_call.as_mut()
-                && call.connection_phase == CallConnectionPhase::Connecting
-            {
-                call.connection_phase = CallConnectionPhase::Connected;
-            }
             let call_clone = srv.active_call.clone();
             self.committed_voice
                 .insert(tab_id, (channel_id, call_clone));
@@ -260,6 +266,7 @@ impl ClientUiBridge {
                 .iter_mut()
                 .find(|s| s.tab_id == tab_id)
         {
+            self.join_intent = None;
             srv.voice_channel_id = prev_voice_channel_id;
             srv.active_call = prev_active_call.clone();
             for ch in &mut srv.channels {
@@ -365,6 +372,8 @@ impl ClientUiBridge {
         } else {
             None
         };
+        self.join_intent = Some((tab_id.clone(), channel_id, Instant::now()));
+        self.voice.send(Command::Stay);
         self.sync_voice_controllers();
         if self.app.connected() {
             let app = Arc::clone(&self.app);
@@ -446,8 +455,6 @@ impl ClientUiBridge {
                 }
                 now_muted = call.mic_muted;
                 now_deafened = call.deafened;
-                self.tab_muted_fallback
-                    .insert(tab_id.clone(), (now_muted, now_deafened));
             } else {
                 let entry = self
                     .tab_muted_fallback
@@ -462,11 +469,7 @@ impl ClientUiBridge {
             }
         }
         self.app.set_muted(now_muted);
-        if let Some(cm) = self.tab_or_active_cm(&tab_id) {
-            let _ = self.spawn_task(async move {
-                let _ = set_audio_state(&cm, now_muted, now_deafened).await;
-            });
-        }
+        self.choose_audio(tab_id, now_muted, now_deafened);
         self.sync_voice_controllers();
         self.cue(if now_muted { "mic_off" } else { "mic_on" });
     }
@@ -494,8 +497,6 @@ impl ClientUiBridge {
                     call.mic_muted = self.pre_deafen_muted.remove(&tab_id).unwrap_or(false);
                 }
                 now_muted = call.mic_muted;
-                self.tab_muted_fallback
-                    .insert(tab_id.clone(), (now_muted, now_deafened));
             } else {
                 let entry = self
                     .tab_muted_fallback
@@ -522,11 +523,7 @@ impl ClientUiBridge {
             // Stop any in-progress local audio cues immediately when deafened.
             self.stop_audio();
         }
-        if let Some(cm) = self.tab_or_active_cm(&tab_id) {
-            let _ = self.spawn_task(async move {
-                let _ = set_audio_state(&cm, now_muted, now_deafened).await;
-            });
-        }
+        self.choose_audio(tab_id, now_muted, now_deafened);
         self.sync_voice_controllers();
         self.cue(if now_deafened {
             "deafen_on"
@@ -535,18 +532,43 @@ impl ClientUiBridge {
         });
     }
 
+    /// Keeps the user's choice and passes it on: in a channel to the server
+    /// too, in a private call only to the microphone and the output.
+    fn choose_audio(&mut self, tab: String, muted: bool, deafened: bool) {
+        let private = self
+            .ui_state
+            .active_server()
+            .and_then(|s| s.active_call.as_ref())
+            .is_some_and(|c| c.is_private_call);
+        if private {
+            self.voice.send(Command::CallAudio { muted, deafened });
+            return;
+        }
+        self.tab_muted_fallback
+            .insert(tab.clone(), (muted, deafened));
+        self.voice.send(Command::Audio {
+            tab,
+            muted,
+            deafened,
+        });
+    }
+
     pub(super) fn action_set_ptt_active(&mut self, active: bool) {
-        if let Some(srv) = self.ui_state.active_server_mut() {
-            if let Some(call) = srv.active_call.as_mut() {
-                call.ptt_active = active;
-            }
-            if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
-                me.speaking = active;
-            }
+        self.voice.send(Command::PushToTalk(active));
+        self.show_push_to_talk(active);
+    }
+
+    pub(super) fn show_push_to_talk(&mut self, active: bool) {
+        if let Some(srv) = self.ui_state.active_server_mut()
+            && let Some(call) = srv.active_call.as_mut()
+        {
+            call.ptt_active = active;
         }
         self.app.set_ptt(active);
         self.sync_voice_controllers();
-        self.cue(if active { "ptt_on" } else { "ptt_off" });
+        if self.app.get_settings().activation_mode == "ptt" {
+            self.cue(if active { "ptt_on" } else { "ptt_off" });
+        }
     }
 
     pub(super) fn action_toggle_camera(&mut self) {
@@ -658,6 +680,18 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_disconnect_voice(&mut self) {
+        let private = self
+            .ui_state
+            .active_server()
+            .and_then(|s| s.active_call.as_ref())
+            .filter(|c| c.is_private_call)
+            .map(|c| c.call_id.clone());
+        if let Some(call_id) = private {
+            self.action_decline_private_call(call_id);
+            return;
+        }
+        // The microphone closes now, not when the server has answered.
+        self.voice.send(Command::Leave);
         let tab_id = if let Some(srv) = self.ui_state.active_server_mut() {
             let tid = srv.tab_id.clone();
             srv.voice_channel_id = 0;
@@ -681,11 +715,15 @@ impl ClientUiBridge {
         if self.app.connected() {
             let app = Arc::clone(&self.app);
             let tid = tab_id.unwrap_or_default();
+            let voice = self.voice.clone();
             let _ = self.spawn_task(async move {
-                if !tid.is_empty() {
-                    let _ = app.join_channel_for_tab(&tid, 0).await;
+                let left = if !tid.is_empty() {
+                    app.join_channel_for_tab(&tid, 0).await
                 } else {
-                    let _ = app.join_channel(0).await;
+                    app.join_channel(0).await
+                };
+                if let Err(error) = left {
+                    voice.send(Command::StillThere(error));
                 }
             });
         }
@@ -700,49 +738,71 @@ impl ClientUiBridge {
         }
         self.ui_state.settings_draft.begin_edit();
         self.ui_state.settings_draft.active_tab = SettingsTab::NetworkDiagnostics;
+        self.voice.send(Command::RefreshDevices);
         self.ui_state.dialog = DialogState::Settings;
     }
 
     pub(super) fn action_accept_private_call(&mut self, call_id: String) {
-        if let Some(srv) = self.ui_state.active_server_mut()
-            && let Some(call) = srv.active_call.as_mut()
-            && call.call_id == call_id
-        {
-            call.incoming_ringing = false;
+        let ringing = self
+            .ui_state
+            .active_server()
+            .and_then(|s| s.active_call.as_ref())
+            .is_some_and(|c| c.call_id == call_id && c.incoming_ringing);
+        if ringing {
+            self.leave_for_call(PendingConfirmAction::AcceptCall { call_id });
         }
-        self.sync_voice_controllers();
     }
 
     pub(super) fn action_start_private_call(&mut self, peer_uid: String, video: bool) {
-        let peer_label = self
+        let Some(srv) = self.ui_state.active_server() else {
+            return;
+        };
+        let conversation = srv
+            .dm_conversations
+            .iter()
+            .find(|d| d.peer_uid == peer_uid || d.id == peer_uid);
+        let (target, conversation) = match conversation {
+            Some(d) if d.is_group => (String::new(), d.id.clone()),
+            Some(d) if !d.peer_uid.is_empty() => (d.peer_uid.clone(), String::new()),
+            _ => (peer_uid, String::new()),
+        };
+        if video {
+            self.push_toast(
+                "Video call",
+                "The camera is not available yet, so this is a voice call.",
+                ToastTone::Info,
+            );
+        }
+        self.leave_for_call(PendingConfirmAction::StartCall {
+            target,
+            conversation,
+        });
+    }
+
+    /// Asks before a private call takes the user out of a voice channel.
+    fn leave_for_call(&mut self, action: PendingConfirmAction) {
+        if !self.app.connected() || !self.voice.active() {
+            self.push_toast("Private call", "Not connected.", ToastTone::Error);
+            return;
+        }
+        let in_channel = self
             .ui_state
             .active_server()
-            .and_then(|s| {
-                s.dm_conversations
-                    .iter()
-                    .find(|d| d.peer_uid == peer_uid || d.id == peer_uid)
-                    .map(|d| d.title.clone())
-                    .or_else(|| {
-                        s.members
-                            .iter()
-                            .find(|m| m.unique_id == peer_uid)
-                            .map(|m| m.nickname.clone())
-                    })
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| peer_uid.clone());
-        let safe_label = noxa_ui::sanitize_display_text(&peer_label);
-        self.push_toast(
-            if video {
-                "Video call unavailable"
-            } else {
-                "Voice call unavailable"
-            },
-            &format!(
-                "Direct private calls to {safe_label} are not yet supported by the native voice backend; join a voice channel to call."
-            ),
-            ToastTone::Warn,
-        );
+            .is_some_and(|s| s.voice_channel_id > 0);
+        let id = "leave-voice-for-call".to_owned();
+        self.pending_confirm = Some((id.clone(), action));
+        if in_channel {
+            self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
+                id,
+                title: "Leave the voice channel for this private call?".to_owned(),
+                body: "Your channel microphone will stop before the private call starts."
+                    .to_owned(),
+                confirm_label: "Leave and call".to_owned(),
+                danger: false,
+            });
+        } else {
+            self.action_confirm_dialog_result(id, true);
+        }
     }
 
     pub(super) fn action_decline_private_call(&mut self, call_id: String) {
@@ -754,6 +814,7 @@ impl ClientUiBridge {
         {
             srv.active_call = None;
         }
+        self.voice.send(Command::EndCall(call_id));
         self.sync_voice_controllers();
     }
 
@@ -819,17 +880,391 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_verify_call_safety_number(&mut self) {
-        if let Some(srv) = self.ui_state.active_server_mut()
-            && let Some(call) = srv.active_call.as_mut()
-        {
-            call.e2ee_verified = true;
+    /// The number in the open dialog, if it is that of a call.
+    pub(super) fn compared_call_number(&self) -> Option<String> {
+        match &self.ui_state.dialog {
+            DialogState::SafetyNumber {
+                fingerprint,
+                target: SafetyNumberTarget::Call,
+                ..
+            } => Some(fingerprint.clone()),
+            _ => None,
         }
-        self.push_toast(
-            "Safety number verified",
-            "Peer call encryption key marked verified.",
-            ToastTone::Success,
-        );
+    }
+
+    /// Shows the number to compare. Only the button inside that dialog marks
+    /// the contact as verified, and only for the number it showed.
+    pub(super) fn action_verify_call_safety_number(&mut self) {
+        let compared = self
+            .comparing_call
+            .take()
+            .or_else(|| self.compared_call_number());
+        let view = lock(&self.voice.shared).status.call.clone();
+        let Some((peer, number)) = view.and_then(|call| match (&*call.peers, call.safety_number) {
+            ([peer], Some(number)) => Some((peer.clone(), number)),
+            _ => None,
+        }) else {
+            self.push_toast(
+                "Safety number",
+                "There is no safety number to compare: the contact's key is not known yet, or this is not a call between two.",
+                ToastTone::Warn,
+            );
+            return;
+        };
+        if compared.as_deref() == Some(number.as_str()) {
+            self.ui_state.dialog = DialogState::None;
+            let saved = self.change_settings(|s| {
+                s.e2ee_verified.insert(peer.clone(), number.clone());
+            });
+            match saved {
+                Ok(()) => self.push_toast(
+                    "Safety number verified",
+                    "This contact is marked as verified on this device.",
+                    ToastTone::Success,
+                ),
+                Err(error) => self.push_toast("Safety number", &error, ToastTone::Error),
+            }
+            self.poll_voice();
+            return;
+        }
+        let verified = self.app.get_settings().e2ee_verified.get(&peer) == Some(&number);
+        self.ui_state.dialog = DialogState::SafetyNumber {
+            peer_name: self.call_peer_name(&peer),
+            fingerprint: number,
+            verified,
+            target: SafetyNumberTarget::Call,
+        };
+    }
+
+    /// Saves a change made outside the settings page, without touching what
+    /// is being edited there.
+    fn change_settings(&mut self, change: impl Fn(&mut Settings)) -> Result<(), String> {
+        let saved = self.app.update_settings(&change)?;
+        *lock(&self.settings_snapshot) = saved.clone();
+        let draft = &mut self.ui_state.settings_draft;
+        change(&mut draft.settings);
+        if let Some(committed) = &mut draft.committed_snapshot {
+            change(committed);
+        }
+        self.voice.send(Command::Settings(Box::new(saved)));
+        Ok(())
+    }
+
+    pub(super) fn action_voice(&mut self, action: VoiceAction) {
+        let check = |command| Command::MicCheck(command);
+        let command = match action {
+            VoiceAction::Retry => Command::Retry,
+            VoiceAction::SetPrioritySpeaker(active) => Command::PrioritySpeaker(active),
+            VoiceAction::RefreshDevices => Command::RefreshDevices,
+            VoiceAction::StartMicTest { loopback } => {
+                self.voice
+                    .send(check(MicCheckCommand::Start(MicCheckMode::Test)));
+                check(MicCheckCommand::Loopback(loopback))
+            }
+            VoiceAction::SetMicLoopback(on) => check(MicCheckCommand::Loopback(on)),
+            VoiceAction::RecordMicSample => check(MicCheckCommand::Start(MicCheckMode::Record)),
+            VoiceAction::CalibrateMic => check(MicCheckCommand::Start(MicCheckMode::Calibration)),
+            VoiceAction::PlayMicSample => check(MicCheckCommand::Play),
+            VoiceAction::StopMicCheck => check(MicCheckCommand::Stop),
+            VoiceAction::SetWhisper(active) => {
+                if active {
+                    // The server refuses it, and nobody else has the keys.
+                    let why = reason_text(MediaReason::WhisperUnavailable);
+                    self.push_toast("Whisper", why, ToastTone::Warn);
+                }
+                return;
+            }
+            VoiceAction::SetUserVolume { unique_id, percent } => {
+                let percent = percent.clamp(0, 200);
+                self.change_user(move |s| {
+                    if percent == 100 {
+                        s.user_volumes.remove(&unique_id);
+                    } else {
+                        s.user_volumes.insert(unique_id.clone(), percent);
+                    }
+                });
+                return;
+            }
+            VoiceAction::SetUserMuted { unique_id, muted } => {
+                self.change_user(move |s| {
+                    s.muted_users.retain(|id| *id != unique_id);
+                    if muted {
+                        s.muted_users.push(unique_id.clone());
+                    }
+                });
+                return;
+            }
+        };
+        self.voice.send(command);
+    }
+
+    fn change_user(&mut self, change: impl Fn(&mut Settings)) {
+        if let Err(error) = self.change_settings(change) {
+            self.push_toast("Settings error", &error, ToastTone::Error);
+        }
+    }
+
+    pub(super) fn project_member_voice_changed(
+        &mut self,
+        origin_tab_id: Option<&str>,
+        data: &Value,
+    ) {
+        let Some(idx) = self.resolve_target_tab_idx(origin_tab_id) else {
+            return;
+        };
+        let client_id = data.get("client_id").and_then(Value::as_str);
+        let members = &mut self.ui_state.servers[idx].members;
+        if let Some(member) = members
+            .iter_mut()
+            .find(|m| Some(m.client_id.as_str()) == client_id)
+            && let Some(muted) = data.get("muted").and_then(Value::as_bool)
+        {
+            member.server_muted = muted;
+        }
+    }
+
+    /// A join this user asked for has arrived: it ends deafening. A move by
+    /// somebody else never does.
+    pub(super) fn settle_join(&mut self, tab: &str, channel: i64) {
+        let Some((wanted_tab, wanted, at)) = self.join_intent.take() else {
+            return;
+        };
+        if wanted_tab != tab || self.replaying_tabs.contains(tab) {
+            self.join_intent = Some((wanted_tab, wanted, at));
+            return;
+        }
+        let asked = wanted == channel && at.elapsed() < Duration::from_secs(30);
+        let deafened = self.tab_muted_fallback.get(tab).is_some_and(|a| a.1);
+        if channel == 0 || !asked || !deafened {
+            return;
+        }
+        let muted = self.pre_deafen_muted.remove(tab).unwrap_or(false);
+        self.tab_muted_fallback
+            .insert(tab.to_owned(), (muted, false));
+        if let Some(srv) = self.ui_state.servers.iter_mut().find(|s| s.tab_id == tab) {
+            if let Some(call) = &mut srv.active_call {
+                (call.mic_muted, call.deafened) = (muted, false);
+            }
+            if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
+                (me.muted, me.deafened) = (muted, false);
+            }
+        }
+        self.voice.send(Command::Audio {
+            tab: tab.to_owned(),
+            muted,
+            deafened: false,
+        });
+    }
+
+    fn call_peer_name(&self, uid: &str) -> String {
+        let srv = self.ui_state.active_server();
+        let name = srv.and_then(|s| {
+            let member = s.members.iter().find(|m| m.unique_id == uid);
+            member.map(|m| m.nickname.clone()).or_else(|| {
+                let dm = s.dm_conversations.iter().find(|d| d.peer_uid == uid);
+                dm.map(|d| d.title.clone())
+            })
+        });
+        let name = name.filter(|n| !n.is_empty());
+        name.unwrap_or_else(|| super::helpers::shorten_uid(uid))
+    }
+
+    /// Shows what the voice session reports; it is the only source for
+    /// "connected", levels and who can be heard.
+    pub(super) fn poll_voice(&mut self) {
+        if !self.voice.active() {
+            return;
+        }
+        let (status, notices) = {
+            let mut shared = lock(&self.voice.shared);
+            (shared.status.clone(), std::mem::take(&mut shared.notices))
+        };
+        for notice in notices {
+            self.show_voice_notice(notice);
+        }
+        self.show_audio_devices(&status.ui);
+        self.show_private_call(&status);
+        let mut changed = self.ui_state.voice.transmitting != status.ui.transmitting;
+        let vad = self.app.get_settings().activation_mode != "ptt";
+        if let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == status.tab)
+        {
+            let here = |channel: i64| match &status.call {
+                Some(_) => false,
+                None => channel > 0 && channel == status.channel,
+            };
+            if let Some(speaking) = &status.speaking {
+                for member in &mut srv.members {
+                    let now = speaking.contains(&member.client_id);
+                    if (here(member.voice_channel_id)
+                        || status.call.is_some() && now
+                        || member.is_self)
+                        && member.speaking != now
+                    {
+                        member.speaking = now;
+                        changed = true;
+                    }
+                }
+            } else if let Some(me) = srv.members.iter_mut().find(|m| m.is_self)
+                && std::mem::take(&mut me.speaking)
+            {
+                // Without media nobody hears us, whatever was reported.
+                changed = true;
+            }
+            if let Some(call) = &mut srv.active_call {
+                let receiving = status
+                    .speaking
+                    .as_ref()
+                    .is_some_and(|speaking| speaking.len() > usize::from(status.ui.transmitting));
+                call.connection_phase = status.phase;
+                call.mic_level = status.mic_level;
+                call.ptt_mode = !vad;
+                call.media_direction = match (status.ui.transmitting, receiving) {
+                    (true, true) => "sending and receiving",
+                    (true, false) => "sending",
+                    (false, true) => "receiving",
+                    (false, false) => "",
+                }
+                .to_owned();
+                let network = &status.ui.network;
+                call.diagnostics = VoiceDiagnosticsSummary {
+                    rtt_ms: network.rtt_ms.unwrap_or(0.0).round() as u32,
+                    jitter_ms: network.jitter_ms,
+                    packet_loss_pct: network.loss_in_pct.max(network.loss_out_pct),
+                    codec: if network.path.is_empty() {
+                        String::new()
+                    } else {
+                        "Opus".to_owned()
+                    },
+                    bitrate_kbps: network.kbps_in + network.kbps_out,
+                    e2ee_epoch: status.key_epoch,
+                };
+            }
+        }
+        self.ui_state.voice = status.ui;
+        if changed {
+            self.sync_voice_controllers();
+        }
+    }
+
+    fn show_private_call(&mut self, status: &VoiceStatus) {
+        let shown = self.shown_call.take();
+        let Some(view) = &status.call else {
+            // Ended by somebody else or replaced by a channel.
+            for srv in &mut self.ui_state.servers {
+                let ended =
+                    |c: &ActiveCallState| c.is_private_call && Some(&c.call_id) == shown.as_ref();
+                if srv.active_call.as_ref().is_some_and(ended) {
+                    srv.active_call = None;
+                }
+            }
+            return;
+        };
+        self.shown_call = Some(view.id.clone());
+        let names: Vec<String> = view.peers.iter().map(|p| self.call_peer_name(p)).collect();
+        let verified = match (&*view.peers, &view.safety_number) {
+            ([peer], Some(number)) => {
+                self.app.get_settings().e2ee_verified.get(peer) == Some(number)
+            }
+            _ => false,
+        };
+        let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == status.tab)
+        else {
+            return;
+        };
+        let group = srv
+            .dm_conversations
+            .iter()
+            .find(|d| !view.conversation.is_empty() && d.id == view.conversation);
+        let label = group.map_or_else(|| names.join(", "), |d| d.title.clone());
+        let same = srv
+            .active_call
+            .as_ref()
+            .is_some_and(|c| c.is_private_call && c.call_id == view.id);
+        if !same {
+            srv.active_call = Some(ActiveCallState {
+                call_id: view.id.clone(),
+                is_private_call: true,
+                ..ActiveCallState::default()
+            });
+        }
+        if let Some(call) = &mut srv.active_call {
+            call.label = if view.waiting && !view.incoming {
+                format!("{label} · Ringing…")
+            } else {
+                label
+            };
+            call.incoming_ringing = view.incoming;
+            call.duration_secs = view.seconds;
+            call.safety_number.clone_from(&view.safety_number);
+            call.e2ee_verified = verified;
+        }
+    }
+
+    fn show_voice_notice(&mut self, notice: Notice) {
+        match notice {
+            Notice::Toast(title, text, tone) => self.push_toast(title, &text, tone),
+            Notice::IncomingCall { caller, name } => {
+                let text = format!("Incoming private call from {name}");
+                self.push_toast("Private call", &text, ToastTone::Info);
+                self.play_sound_cue("poke");
+                let tab = self.ui_state.active_server().map(|s| s.tab_id.clone());
+                self.maybe_show_native_toast(
+                    &tab.unwrap_or_default(),
+                    &caller,
+                    "Private call",
+                    &text,
+                    false,
+                );
+            }
+            Notice::DeviceReplaced(flow) => {
+                let (which, saved) = match flow {
+                    AudioFlow::Capture => (
+                        "microphone",
+                        self.change_settings(|s| s.capture_device_id.clear()),
+                    ),
+                    AudioFlow::Render => (
+                        "output",
+                        self.change_settings(|s| s.playback_device_id.clear()),
+                    ),
+                };
+                if let Err(error) = saved {
+                    tracing::warn!(%error, "the default audio device was not saved");
+                }
+                self.push_toast(
+                    "Audio device",
+                    &format!(
+                        "The {which} saved by the old client is not known here. The Windows default is used; you can choose another one in the settings."
+                    ),
+                    ToastTone::Info,
+                );
+            }
+        }
+    }
+
+    /// The lists of the settings page show names.
+    fn show_audio_devices(&mut self, voice: &VoiceUiState) {
+        let names = |devices: &[AudioDeviceItem]| {
+            let default = std::iter::once(DEFAULT_DEVICE_NAME.to_owned());
+            let names: Vec<String> = default
+                .chain(devices.iter().map(|d| d.name.clone()))
+                .collect();
+            names
+        };
+        let draft = &mut self.ui_state.settings_draft;
+        if self.ui_state.voice.input_devices != voice.input_devices {
+            draft.capture_devices = names(&voice.input_devices);
+        }
+        if self.ui_state.voice.output_devices != voice.output_devices {
+            draft.playback_devices = names(&voice.output_devices);
+        }
     }
 
     pub(super) fn release_capture_lease_for_tab(&mut self, tab_id: &str) {

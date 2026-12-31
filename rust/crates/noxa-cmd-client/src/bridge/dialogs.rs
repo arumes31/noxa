@@ -8,6 +8,7 @@ use noxa_ui::DialogState;
 
 use super::chat_tools::ChatOutcome;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
+use super::voice_session::Command as VoiceCommand;
 use super::{ClientUiBridge, PendingConfirmAction};
 
 impl ClientUiBridge {
@@ -58,6 +59,16 @@ impl ClientUiBridge {
             match action {
                 // Handled above: it needs no connection.
                 PendingConfirmAction::OpenInvite(_) => {}
+                PendingConfirmAction::StartCall {
+                    target,
+                    conversation,
+                } => self.voice.send(VoiceCommand::StartCall {
+                    target,
+                    conversation,
+                }),
+                PendingConfirmAction::AcceptCall { call_id } => {
+                    self.voice.send(VoiceCommand::AcceptCall(call_id));
+                }
                 PendingConfirmAction::DeleteChannel {
                     tab_id,
                     channel_id,
