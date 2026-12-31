@@ -1107,7 +1107,11 @@ impl<L: CallLink> Call<L> {
                     }
                 }
                 PeerEvent::Frame(frame) => {
-                    let _ = self.played.try_send(frame);
+                    if let Err(full) = self.played.try_send(frame)
+                        && let Some(c) = self.connections.get_mut(&id)
+                    {
+                        c.peer.frame_dropped(&full.into_inner());
+                    }
                 }
                 PeerEvent::KeyframeNeeded(slot) => self.emit(CallEvent::KeyframeNeeded(slot)),
                 PeerEvent::TargetBitrate => self.report_bitrate(),
