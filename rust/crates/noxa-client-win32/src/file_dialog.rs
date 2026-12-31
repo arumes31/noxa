@@ -364,24 +364,45 @@ mod system {
     }
 }
 
+/// Between two paths of zenity's answer. A file name may hold a line break, but
+/// no dialog returns a path with `//` in it.
+#[cfg(any(not(target_os = "windows"), test))]
+const SEPARATOR: &str = "//\n";
+
+/// The paths in a dialog program's answer, which ends with one line break.
+#[cfg(any(not(target_os = "windows"), test))]
+fn chosen_paths(answer: &str) -> Result<Vec<PathBuf>, String> {
+    let answer = answer.strip_suffix('\n').unwrap_or(answer);
+    answer
+        .split(SEPARATOR)
+        .map(|path| {
+            if path.starts_with('/') {
+                Ok(PathBuf::from(path))
+            } else {
+                Err("The file dialog gave no usable file name.".to_owned())
+            }
+        })
+        .collect()
+}
+
 #[cfg(not(target_os = "windows"))]
 mod system {
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::FileKind;
+    use super::{FileKind, SEPARATOR, chosen_paths};
 
-    /// Runs the first dialog program that is installed; `None` on cancel.
-    fn ask(zenity: &[&str], kdialog: &[&str]) -> Result<Option<String>, String> {
+    /// Runs the first dialog program that is installed; empty on cancel.
+    fn ask(zenity: &[&str], kdialog: &[&str]) -> Result<Vec<PathBuf>, String> {
         for (program, args) in [("zenity", zenity), ("kdialog", kdialog)] {
             match Command::new(program).args(args).output() {
                 Ok(out) if out.status.success() => {
                     let text = String::from_utf8(out.stdout)
                         .map_err(|_| "the file name is not valid text".to_owned())?;
-                    return Ok(Some(text.trim_end_matches('\n').to_owned()));
+                    return chosen_paths(&text);
                 }
-                Ok(_) => return Ok(None),
+                Ok(_) => return Ok(Vec::new()),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e.to_string()),
             }
@@ -397,15 +418,15 @@ mod system {
         };
         let title = format!("--title={title}");
         let filter = format!("--file-filter={patterns}");
-        let mut zenity = vec!["--file-selection", &title, &filter, "--separator=\n"];
-        let mut kdialog = vec![&*title, "--getopenfilename", ".", patterns];
+        let separator = format!("--separator={SEPARATOR}");
+        let mut zenity = vec!["--file-selection", &title, &filter, &separator];
+        // shortcut: one file at a time, because kdialog separates several only
+        // by line breaks; revisit when it offers another separator.
+        let kdialog = [&*title, "--getopenfilename", ".", patterns];
         if kind == FileKind::Any {
             zenity.push("--multiple");
-            kdialog.extend(["--multiple", "--separate-output"]);
         }
-        Ok(ask(&zenity, &kdialog)?
-            .map(|text| text.lines().map(PathBuf::from).collect())
-            .unwrap_or_default())
+        ask(&zenity, &kdialog)
     }
 
     pub(super) fn save_file(title: &str, name: &str) -> Result<Option<PathBuf>, String> {
@@ -413,7 +434,7 @@ mod system {
         let file = format!("--filename={name}");
         let zenity = ["--file-selection", "--save", &title, &file];
         let kdialog = [&*title, "--getsavefilename", name];
-        Ok(ask(&zenity, &kdialog)?.map(PathBuf::from))
+        Ok(ask(&zenity, &kdialog)?.pop())
     }
 
     pub(super) fn open_file(path: &Path) -> Result<(), String> {
@@ -462,6 +483,22 @@ mod tests {
         ] {
             assert!(!is_dangerous_file(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn line_breaks_in_file_names_add_no_other_files() {
+        let paths = |answer: &str| chosen_paths(answer).unwrap();
+        // A folder named "x" + line break: must not become "/etc/passwd".
+        assert_eq!(
+            paths("/tmp/x\n/etc/passwd\n"),
+            [Path::new("/tmp/x\n/etc/passwd")]
+        );
+        assert_eq!(
+            paths("/a/one\ntwo//\n/b/three\n\n"),
+            [Path::new("/a/one\ntwo"), Path::new("/b/three\n")]
+        );
+        assert!(chosen_paths("/a//\nb\n").is_err());
+        assert!(chosen_paths("\n").is_err());
     }
 
     #[test]
