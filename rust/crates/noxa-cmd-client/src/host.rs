@@ -24,9 +24,9 @@ use noxa_client::settings::load_settings_at;
 use noxa_client::tofu::KnownServers;
 use noxa_client_updater::recovery::stop_updated_client;
 use noxa_client_updater::{
-    AppliedClientUpdate, CancelToken, Error as UpdaterError, ExclusiveRename, OsProcessLauncher,
-    ProcessLauncher, RecoveryManager, StartupConfirmation, StartupVerificationConfig,
-    UpdateReadiness, UpdaterConfig, UpdaterEngine, canonical_executable, confirm_update_readiness,
+    AppliedClientUpdate, CancelToken, Error as UpdaterError, ExclusiveRename, ProcessLauncher,
+    RecoveryManager, StartupConfirmation, StartupVerificationConfig, UpdateReadiness,
+    UpdaterConfig, UpdaterEngine, WindowHandoff, canonical_executable, confirm_update_readiness,
     decline_incoming_handover, hash_update_executable, plain_windows_path,
     restored_child_environment, try_lock_target_install,
 };
@@ -626,7 +626,7 @@ pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Res
         &mut handle,
         &current_exe,
         &env,
-        &OsProcessLauncher,
+        &noxa_client_win32::ForegroundLauncher,
         noxa_client_win32::default_exclusive_rename(),
         out,
     )
@@ -1019,7 +1019,9 @@ where
 
     let updater = Some(Arc::new(
         UpdaterEngine::new(UpdaterConfig::default())
-            .with_exclusive_rename(noxa_client_win32::default_exclusive_rename()),
+            .with_exclusive_rename(noxa_client_win32::default_exclusive_rename())
+            .with_launcher(Arc::new(noxa_client_win32::ForegroundLauncher))
+            .with_window_backend(Arc::new(noxa_client_win32::Win32WindowPlacement)),
     ));
 
     let audio_cues = AudioCueResolver::discover(cfg.assets_dir.as_deref());
@@ -1211,6 +1213,7 @@ where
         cfg,
         Arc::clone(&host) as Arc<dyn DesktopWindowHost>,
         audio_playback,
+    let update_window = getenv(noxa_client_updater::UPDATE_WINDOW_ENV);
         getenv,
     ))?;
 
@@ -1249,6 +1252,11 @@ where
     }
 
     let rt_handle = runtime.handle().clone();
+    host.set_update_window(WindowHandoff::new(
+        update_window,
+        pending_startup_confirmation.is_some(),
+    ));
+
     let on_first_frame: Option<Box<dyn FnOnce() + Send>> =
         pending_startup_confirmation.map(|confirmation| {
             let rt = rt_handle.clone();
