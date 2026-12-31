@@ -183,6 +183,8 @@ impl AuthBackend for OneUser {
 
 pub struct TestServer {
     pub script: Arc<Script>,
+    pub addr: String,
+    pub fingerprint: String,
     server: Arc<TcpServer>,
     dir: PathBuf,
 }
@@ -206,6 +208,12 @@ pub struct TestClient {
 
 impl TestClient {
     pub fn new(prefix: &str) -> Self {
+        Self::with(prefix, |cfg| {
+            cfg.app_config.settings.reconnect_on_loss = false;
+        })
+    }
+
+    pub fn with(prefix: &str, change: impl FnOnce(&mut BridgeConfig)) -> Self {
         let dir = temp_dir(prefix);
         let identities = IdentityManager::new(&dir, "default", "off", None);
         let (identity, _) = identities.active_identity().expect("client identity");
@@ -220,7 +228,6 @@ impl TestClient {
         let host = Arc::new(HeadlessWindowHost::default());
         let mut settings = default_settings();
         settings.disable_quic = true;
-        settings.reconnect_on_loss = false;
         let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
         cfg.app_config = AppConfig {
             settings,
@@ -230,6 +237,7 @@ impl TestClient {
             identity_manager: Some(identities),
             ..AppConfig::default()
         };
+        change(&mut cfg);
         Self {
             bridge: ClientUiBridge::new(cfg),
             host,
@@ -292,22 +300,44 @@ impl TestClient {
         cfg.tls_enabled = true;
         cfg.quic_enabled = false;
         cfg.dev_mode = true;
+        cfg.allow_anonymous = true;
         let server = TcpServer::new(cfg, deps);
         server.use_tls_material(cert, fingerprint.clone());
         let run = Arc::clone(&server);
         tokio::spawn(async move { run.start().await });
         server.wait_started().await;
         let addr = server.local_addr().expect("server address").to_string();
-        self.known.trust(&addr, &fingerprint).expect("trust server");
+        let server = TestServer {
+            script,
+            addr: addr.clone(),
+            fingerprint,
+            server,
+            dir,
+        };
+        let tab_id = self.join(&server, &addr, false).await;
+        (server, tab_id)
+    }
 
+    /// Connects a new tab to a running server through `addr`.
+    pub async fn join(&mut self, server: &TestServer, addr: &str, guest: bool) -> String {
+        let addr = addr.to_owned();
+        self.known
+            .trust(&addr, &server.fingerprint)
+            .expect("trust server");
+
+        let name = if guest { "Guest" } else { "Owner" }.to_owned();
         self.bridge.dispatch_ui_action(UiAction::ConnectSubmit {
             addr: addr.clone(),
-            nickname: self.user.nickname.clone(),
-            display_name: self.user.display_name.clone(),
-            password: PASSWORD.to_owned(),
+            nickname: name.clone(),
+            display_name: name,
+            password: if guest {
+                String::new()
+            } else {
+                PASSWORD.to_owned()
+            },
             server_password: String::new(),
             remember_password: false,
-            guest_mode: false,
+            guest_mode: guest,
         });
         let want = addr.clone();
         self.until("the connection", 20, move |bridge| {
@@ -317,13 +347,7 @@ impl TestClient {
         })
         .await;
         let tab = self.bridge.ui_state().active_server().unwrap();
-        let tab_id = tab.tab_id.clone();
-        let server = TestServer {
-            script,
-            server,
-            dir,
-        };
-        (server, tab_id)
+        tab.tab_id.clone()
     }
 
     /// Handles events until `done`; fails with the visible messages when it takes too long.
