@@ -638,7 +638,7 @@ pub(crate) mod win32_impl {
     use std::io;
     use std::mem;
     use std::ptr;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -668,11 +668,11 @@ pub(crate) mod win32_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateIconFromResourceEx, DestroyIcon, EnumWindows, FlashWindow, GW_OWNER, GWL_EXSTYLE,
-        GWL_STYLE, GetClassNameW, GetSystemMetrics, GetWindow, GetWindowLongW,
-        GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, InternalGetWindowText, IsWindow,
-        IsWindowVisible, LWA_ALPHA, PostMessageW, SM_CXICON, SM_CXSMICON,
-        SetLayeredWindowAttributes, SetWindowLongW, WM_SETICON, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-        WS_OVERLAPPEDWINDOW,
+        GWL_STYLE, GetClassNameW, GetLayeredWindowAttributes, GetSystemMetrics, GetWindow,
+        GetWindowLongW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL,
+        InternalGetWindowText, IsWindow, IsWindowVisible, LWA_ALPHA, PostMessageW, SM_CXICON,
+        SM_CXSMICON, SetLayeredWindowAttributes, SetWindowLongW, WM_SETICON, WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
 
     use super::{is_excluded_window_class, is_overlay_hwnd, to_wide_nul};
@@ -1177,15 +1177,42 @@ pub(crate) mod win32_impl {
         Ok(())
     }
 
+    /// Whether `hwnd` still is a window of this process.
+    #[allow(unsafe_code)]
+    fn is_our_window(hwnd: HWND) -> bool {
+        let mut pid = 0;
+        // SAFETY: writes the process ID of the window, or nothing when it is gone.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        // SAFETY: returns the current process ID.
+        pid == unsafe { GetCurrentProcessId() }
+    }
+
+    /// Called for every frame, so it searches the window only once.
     #[allow(unsafe_code)]
     pub(super) fn set_main_window_opacity(alpha: u8) -> Result<(), String> {
-        let hwnd = find_main_window(true);
+        static MAIN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(ptr::null_mut());
+        let mut hwnd = MAIN.load(Ordering::Relaxed);
+        if hwnd.is_null() || !is_our_window(hwnd) {
+            hwnd = find_main_window(true);
+            // Before it is shown the search can still find another one.
+            // SAFETY: `IsWindowVisible` is a read-only query.
+            if unsafe { IsWindowVisible(hwnd) } != 0 {
+                MAIN.store(hwnd, Ordering::Relaxed);
+            }
+        }
         if hwnd.is_null() {
             return Err("no window yet".to_owned());
         }
         // SAFETY: `GetWindowLongW`/`SetWindowLongW` with `GWL_EXSTYLE` operate on
         // the low 32-bit extended style flags (including `WS_EX_LAYERED`).
         let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        let (mut now, mut flags) = (0, 0);
+        // SAFETY: writes the two locals; fails for a window without the style.
+        let known =
+            unsafe { GetLayeredWindowAttributes(hwnd, ptr::null_mut(), &mut now, &mut flags) } != 0;
+        if style & WS_EX_LAYERED != 0 && known && flags & LWA_ALPHA != 0 && now == alpha {
+            return Ok(());
+        }
         if style & WS_EX_LAYERED == 0 {
             unsafe {
                 SetWindowLongW(hwnd, GWL_EXSTYLE, (style | WS_EX_LAYERED) as i32);
