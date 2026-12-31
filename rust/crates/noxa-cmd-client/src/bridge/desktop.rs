@@ -15,6 +15,7 @@ use crate::host::DesktopWindowHost;
 
 use super::ClientUiBridge;
 use super::events::BridgeEvent;
+use super::settings::supported_hotkey_settings;
 
 /// Snapshot of the last tray presentation pushed to [`BridgeTrayBackend`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -159,11 +160,12 @@ impl DesktopHooks for BridgeDesktopHooks {
     }
 
     fn apply_hotkey_profile(&self, profile: &str) {
-        let settings = self
-            .settings_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let settings = supported_hotkey_settings(
+            &self
+                .settings_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         let _ = self.hotkeys.apply_hotkey_profile(profile, &settings);
     }
 
