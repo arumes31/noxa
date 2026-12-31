@@ -323,8 +323,10 @@ impl PinnedCallKeys {
 
 impl CallPeerKeyResolver for PinnedCallKeys {
     fn peer_pub_key(&self, uid: &str) -> Option<[u8; 32]> {
-        let key = self.wait(self.contacts.lookup_peer_pub_key(&self.cm, uid))??;
-        self.ours(key).ok()
+        let asked = self
+            .contacts
+            .lookup_peer_pub_key_on(&self.cm, self.epoch, uid);
+        self.ours(self.wait(asked)??).ok()
     }
 
     fn verify_own_key(
@@ -349,8 +351,11 @@ impl CallPeerKeyResolver for PinnedCallKeys {
     }
 
     fn dm_device_list(&self, uid: &str, force: bool) -> Result<Vec<DmTrustedDevice>, String> {
+        let asked = self
+            .contacts
+            .dm_device_list_on(&self.cm, self.epoch, uid, force);
         let devices = self
-            .wait(self.contacts.dm_device_list(&self.cm, uid, force))
+            .wait(asked)
             .ok_or_else(|| "device list unavailable".to_owned())??;
         self.ours(devices)
     }
@@ -381,17 +386,32 @@ mod tests {
 
     use super::*;
 
+    #[derive(Default)]
     struct Contacts {
         devices: HashMap<String, Vec<DmTrustedDevice>>,
+        /// The connection of each lookup.
+        asked: std::sync::Mutex<Vec<u64>>,
     }
 
     impl E2eeAppHook for Contacts {
-        fn dm_device_list<'a>(
+        fn lookup_peer_pub_key_on<'a>(
             &'a self,
             _: &'a ConnManager,
+            epoch: u64,
+            _: &'a str,
+        ) -> BoxFuture<'a, Option<[u8; 32]>> {
+            self.asked.lock().unwrap().push(epoch);
+            Box::pin(async { Some([7; 32]) })
+        }
+
+        fn dm_device_list_on<'a>(
+            &'a self,
+            _: &'a ConnManager,
+            epoch: u64,
             uid: &'a str,
             _: bool,
         ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
+            self.asked.lock().unwrap().push(epoch);
             Box::pin(async move {
                 // Reaching the timer proves that the runtime is usable here.
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -417,7 +437,7 @@ mod tests {
         ) -> Result<OlmDirectoryResult, RatchetError> {
             Err(RatchetError::uncoded("offline"))
         }
-        fn device_key(&self, _: &str, _: &str, _: bool) -> Result<[u8; 32], RatchetError> {
+        fn device_key(&self, _: u64, _: &str, _: &str, _: bool) -> Result<[u8; 32], RatchetError> {
             Err(RatchetError::uncoded("offline"))
         }
     }
@@ -537,6 +557,7 @@ mod tests {
                         first: false,
                     }],
                 )]),
+                ..Contacts::default()
             });
             let asked = Arc::clone(&asked);
             let ask: PeerChangeConfirmer = Arc::new(move |_, _, _, _| {
@@ -617,7 +638,13 @@ mod tests {
         ) -> Result<OlmDirectoryResult, RatchetError> {
             self.note(format!("{request:?}"))
         }
-        fn device_key(&self, who: &str, _: &str, _: bool) -> Result<[u8; 32], RatchetError> {
+        fn device_key(
+            &self,
+            _: u64,
+            who: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<[u8; 32], RatchetError> {
             self.note(who.to_owned())
         }
     }
@@ -682,10 +709,10 @@ mod tests {
             };
             secure(cm.current_epoch());
             let pins = Arc::new(DmTrustStore::new(&dir, Arc::new(DeletionFence::new())));
-            let contacts = Arc::new(Contacts {
-                devices: HashMap::new(),
-            });
-            let keys = Arc::new(PinnedCallKeys::new(Arc::clone(&cm), contacts, pins, None));
+            let old = cm.current_epoch();
+            let contacts = Arc::new(Contacts::default());
+            let hook = Arc::clone(&contacts) as Arc<dyn E2eeAppHook>;
+            let keys = Arc::new(PinnedCallKeys::new(Arc::clone(&cm), hook, pins, None));
             let media = ConnLink::new(Arc::clone(&cm), Arc::clone(&ratchet));
             let link = ConnCallLink::new(media, "call-1".to_owned(), Arc::clone(&keys));
 
@@ -753,6 +780,17 @@ mod tests {
             let record = &call.participants[1].public_key;
             assert!(keys.verify_peer_record(&b_uid, record).is_err());
             assert!(!dir.join("dm-identities").exists());
+            // Contacts are looked up on the call's own connection only, and an
+            // answer counts only there.
+            let late = tokio::task::spawn_blocking(move || {
+                (
+                    keys.peer_pub_key("b-account"),
+                    keys.dm_device_list("b-account", true),
+                )
+            });
+            let (key, devices) = late.await.unwrap();
+            assert!(key.is_none() && devices.is_err());
+            assert_eq!(*contacts.asked.lock().unwrap(), [old, old]);
             ratchet.close();
             let _ = std::fs::remove_dir_all(&dir);
         });

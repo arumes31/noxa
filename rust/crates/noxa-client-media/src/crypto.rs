@@ -51,13 +51,21 @@ impl Slot {
 /// One epoch's key material, indexed by [`Slot`].
 pub type SlotKeys = [Zeroizing<[u8; 32]>; 4];
 
+#[derive(Default)]
+struct Watch {
+    /// The first and the last frame since one opened.
+    unreadable: Option<(Instant, Instant)>,
+    /// A frame opened since [`MediaCrypto::watch_again`].
+    opened: bool,
+}
+
 /// All keys of one session. Own frames are also decryptable under the own
 /// client ID, for the server's echo test.
 pub struct MediaCrypto {
     send: [Encryptor; 4],
     receive: HashMap<(String, Slot), Decryptor>,
-    /// When frames without a key came from a client: the first and the last.
-    missing: HashMap<String, (Instant, Instant)>,
+    /// Clients that sent something we could not open.
+    watched: HashMap<String, Watch>,
 }
 
 impl Default for MediaCrypto {
@@ -71,7 +79,7 @@ impl MediaCrypto {
         Self {
             send: std::array::from_fn(|_| Encryptor::new()),
             receive: HashMap::new(),
-            missing: HashMap::new(),
+            watched: HashMap::new(),
         }
     }
 
@@ -142,39 +150,48 @@ impl MediaCrypto {
 
     pub(crate) fn forget_receive(&mut self, client: &str) {
         self.receivers(client, Decryptor::forget);
-        self.missing.remove(client);
+        self.watched.remove(client);
     }
 
     /// Removes every key; retired epochs can still never return.
     pub(crate) fn forget_all(&mut self) {
         self.send.iter_mut().for_each(Encryptor::forget);
         self.receive.values_mut().for_each(Decryptor::forget);
-        self.missing.clear();
+        self.watched.clear();
     }
 
-    /// Clients that have been sending for `long` without a key we know.
-    pub(crate) fn missing_for(&self, long: Duration) -> impl Iterator<Item = &str> {
-        let missing = self.missing.iter();
-        missing
-            .filter(move |(_, (first, last))| *last - *first >= long)
-            .map(|(client, _)| client.as_str())
+    /// Clients that have been sending for `long` without one frame we can open.
+    pub(crate) fn unreadable_for(&self, long: Duration) -> impl Iterator<Item = &str> {
+        self.watched.iter().filter_map(move |(client, w)| {
+            let (first, last) = w.unreadable?;
+            (last - first >= long).then_some(client.as_str())
+        })
     }
 
-    /// Starts the watch for missing keys again.
-    pub(crate) fn forget_missing(&mut self) {
-        self.missing.clear();
+    /// Whether a frame of a watched client has opened since.
+    pub(crate) fn opened(&self, client: &str) -> bool {
+        self.watched.get(client).is_some_and(|w| w.opened)
     }
 
-    fn note_missing(&mut self, client: &str, now: Instant) {
-        if let Some((first, last)) = self.missing.get_mut(client) {
-            // Old frames of another conversation do not count.
-            if now.saturating_duration_since(*last) > MISSING_GAP {
-                *first = now;
+    pub(crate) fn watch_again(&mut self) {
+        let all = self.watched.values_mut();
+        all.for_each(|w| *w = Watch::default());
+    }
+
+    fn note_unreadable(&mut self, client: &str, now: Instant) {
+        if !self.watched.contains_key(client) {
+            if self.watched.len() >= MAX_PUBLICATIONS {
+                return;
             }
-            *last = now;
-        } else if self.missing.len() < MAX_PUBLICATIONS {
-            self.missing.insert(client.to_owned(), (now, now));
+            self.watched.insert(client.to_owned(), Watch::default());
         }
+        let watch = self.watched.get_mut(client).expect("just added");
+        // Old frames of another conversation do not count.
+        let first = match watch.unreadable {
+            Some((first, last)) if now.saturating_duration_since(last) <= MISSING_GAP => first,
+            _ => now,
+        };
+        watch.unreadable = Some((first, now));
     }
 
     /// Whether own frames can currently be encrypted.
@@ -209,9 +226,18 @@ impl MediaCrypto {
             .ok_or(DropReason::NoKey)
             .and_then(|d| d.decrypt(codec, frame, now));
         match &result {
-            Err(DropReason::NoKey) => self.note_missing(client, now),
-            Ok(_) if !self.missing.is_empty() => {
-                self.missing.remove(client);
+            // A publisher that started over numbers its keys from the start
+            // again: our old key in that place fails, or is too old.
+            Err(DropReason::NoKey | DropReason::Unauthenticated | DropReason::Stale) => {
+                self.note_unreadable(client, now);
+            }
+            Ok(_) => {
+                if let Some(watch) = self.watched.get_mut(client) {
+                    *watch = Watch {
+                        unreadable: None,
+                        opened: true,
+                    };
+                }
             }
             _ => {}
         }

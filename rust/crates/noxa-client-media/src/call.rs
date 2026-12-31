@@ -8,7 +8,7 @@
 //! number, and nothing here claims that.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use noxa_client::e2ee::MediaKeyEvent;
@@ -255,7 +255,8 @@ struct Boot {
 
 enum Note {
     Boot(Result<Boot, MediaReason>),
-    Opened(String, Result<PrivateCallDescription, String>),
+    /// With [`Call::visit`] of the sender when the signal arrived.
+    Opened(String, u64, Result<PrivateCallDescription, String>),
     /// A description (`true`) or a candidate batch of this peer was sent.
     Sent(u64, bool, Result<(), String>),
     Lease(u64, Result<(u64, Vec<IceServer>), String>),
@@ -263,6 +264,8 @@ enum Note {
 
 struct Outgoing {
     peer: u64,
+    /// Gone with the connection: its signals are not for the next one.
+    alive: Weak<()>,
     target: String,
     reply: bool,
     kind: &'static str,
@@ -285,6 +288,7 @@ struct Trickle {
 struct Connection {
     uid: String,
     client: String,
+    alive: Arc<()>,
     /// The participant's separate connection for a native screen share.
     screen: bool,
     peer: Peer,
@@ -301,6 +305,7 @@ struct Connection {
 
 struct Held {
     from: String,
+    visit: u64,
     description: PrivateCallDescription,
     until: Instant,
 }
@@ -324,6 +329,9 @@ struct Call<L> {
     held: VecDeque<Held>,
     /// When each participant's signal allowance is full again.
     allowance: HashMap<String, Instant>,
+    /// How often each account's session in this call has ended. What was sent
+    /// before that is not for the account's next connection.
+    visits: HashMap<String, u64>,
 
     tick_at: Instant,
     net_tx: mpsc::Sender<NetMsg>,
@@ -332,7 +340,7 @@ struct Call<L> {
     notes: mpsc::UnboundedReceiver<Note>,
     key_tx: mpsc::UnboundedSender<KeyResult>,
     key_results: mpsc::UnboundedReceiver<KeyResult>,
-    incoming: mpsc::Sender<CallSignal>,
+    incoming: mpsc::Sender<(u64, CallSignal)>,
     outgoing: mpsc::Sender<Outgoing>,
     tasks: JoinSet<()>,
 
@@ -354,21 +362,24 @@ impl<L: CallLink> Call<L> {
         let (note_tx, notes) = mpsc::unbounded_channel();
         let (key_tx, key_results) = mpsc::unbounded_channel();
         let (incoming, mut signals) =
-            mpsc::channel::<CallSignal>(MAX_CONVERSATION_MEMBERS * SIGNAL_BURST as usize);
+            mpsc::channel::<(u64, CallSignal)>(MAX_CONVERSATION_MEMBERS * SIGNAL_BURST as usize);
         let (outgoing, mut sends) = mpsc::channel::<Outgoing>(MAX_SIGNALS);
         let mut tasks = JoinSet::new();
         // One worker each way: an offer never overtakes its candidates, and
         // the account's signal allowance is used one at a time.
         let (opening, opened) = (Arc::clone(&link), note_tx.clone());
         tasks.spawn(async move {
-            while let Some(signal) = signals.recv().await {
+            while let Some((visit, signal)) = signals.recv().await {
                 let from = signal.from.clone();
-                let _ = opened.send(Note::Opened(from, opening.open(signal).await));
+                let _ = opened.send(Note::Opened(from, visit, opening.open(signal).await));
             }
         });
         let (sending, sent) = (Arc::clone(&link), note_tx.clone());
         tasks.spawn(async move {
             while let Some(m) = sends.recv().await {
+                if m.alive.strong_count() == 0 {
+                    continue;
+                }
                 let description = m.kind != "candidates";
                 let result = sending.describe(m.target, m.reply, m.kind, m.payload);
                 let _ = sent.send(Note::Sent(m.peer, description, result.await));
@@ -394,6 +405,7 @@ impl<L: CallLink> Call<L> {
             next_id: 0,
             held: VecDeque::new(),
             allowance: HashMap::new(),
+            visits: HashMap::new(),
             tick_at: Instant::now() + TICK,
             net_tx,
             net,
@@ -532,16 +544,14 @@ impl<L: CallLink> Call<L> {
         for id in gone {
             self.connections.remove(&id);
         }
-        // What somebody sent before leaving is not for their next connection.
+        for was in before {
+            let uid = was.unique_id;
+            if !self.accepted(&uid) || self.client_of(&uid) != was.client_id {
+                *self.visits.entry(uid).or_default() += 1;
+            }
+        }
         let mut held = std::mem::take(&mut self.held);
-        held.retain(|h| {
-            let was = before.iter().find(|m| m.unique_id == h.from);
-            !self.blocked.contains(&h.from)
-                && self.call.participant(&h.from).is_some()
-                && was.is_none_or(|m| {
-                    self.accepted(&h.from) && self.client_of(&h.from) == m.client_id
-                })
-        });
+        held.retain(|h| self.may_signal(&h.from) && self.visit(&h.from) == h.visit);
         self.held = held;
         let call = &self.call;
         self.allowance
@@ -584,7 +594,7 @@ impl<L: CallLink> Call<L> {
             .partition::<VecDeque<Held>, _>(|h| self.accepted(&h.from));
         self.held = waiting;
         for h in ready {
-            self.description(h.from, h.description, now).await;
+            self.description(h.from, h.visit, h.description, now).await;
         }
         Ok(())
     }
@@ -618,6 +628,7 @@ impl<L: CallLink> Call<L> {
             Connection {
                 uid: uid.to_owned(),
                 client: self.client_of(uid),
+                alive: Arc::new(()),
                 screen,
                 peer,
                 offering: false,
@@ -647,6 +658,7 @@ impl<L: CallLink> Call<L> {
         };
         let message = Outgoing {
             peer: id,
+            alive: Arc::downgrade(&c.alive),
             target: c.uid.clone(),
             reply: c.screen,
             kind,
@@ -679,6 +691,10 @@ impl<L: CallLink> Call<L> {
         !self.blocked.contains(uid) && self.call.participant(uid).is_some()
     }
 
+    fn visit(&self, uid: &str) -> u64 {
+        self.visits.get(uid).copied().unwrap_or(0)
+    }
+
     /// Takes a received signal. What a participant sends too much is dropped:
     /// nobody may end the call for the others or fill our queues.
     fn signal(&mut self, signal: CallSignal, now: Instant) {
@@ -695,18 +711,29 @@ impl<L: CallLink> Call<L> {
             return;
         }
         *full = next;
-        if self.incoming.try_send(signal).is_err() {
+        let visit = self.visit(&signal.from);
+        if self.incoming.try_send((visit, signal)).is_err() {
             tracing::debug!("too many call signals wait");
         }
     }
 
-    async fn description(&mut self, from: String, d: PrivateCallDescription, now: Instant) {
+    async fn description(
+        &mut self,
+        from: String,
+        visit: u64,
+        d: PrivateCallDescription,
+        now: Instant,
+    ) {
+        if self.visit(&from) != visit {
+            return;
+        }
         if self.keys.is_none() || !self.accepted(&from) {
             // It can overtake the call state that accepts its sender.
             let theirs = self.held.iter().filter(|h| h.from == from).count();
             if theirs < SIGNAL_BURST as usize && self.may_signal(&from) {
                 self.held.push_back(Held {
                     from,
+                    visit,
                     description: d,
                     until: now + HOLD,
                 });
@@ -929,9 +956,11 @@ impl<L: CallLink> Call<L> {
                     }
                 }
             }
-            Note::Opened(from, Ok(description)) => self.description(from, description, now).await,
+            Note::Opened(from, visit, Ok(description)) => {
+                self.description(from, visit, description, now).await;
+            }
             // Someone's forgery or a key change must not end the call.
-            Note::Opened(_, Err(e)) => tracing::warn!("a call signal was refused: {e}"),
+            Note::Opened(_, _, Err(e)) => tracing::warn!("a call signal was refused: {e}"),
             Note::Sent(id, _, Err(e)) => {
                 if self.connections.contains_key(&id) {
                     self.fail(id, CallEnd::Signaling(e));
@@ -1641,6 +1670,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signals_never_reach_the_next_connection_of_an_account() {
+        let turn = Turn::start(Vec::new()).await;
+        let (mut session, _out) = by_hand(call("again"));
+        session.servers = turn.servers("b", false);
+        let start = Clock::now();
+        let scope = MediaScope::Call("again".to_owned());
+        let keys = KeyEngine::start(who("b"), scope, "again", session.roster(), start);
+        session.keys = Some(keys.unwrap());
+        // An offer that ends the call if it is applied.
+        let offer = || CallSignal {
+            call_id: "again".to_owned(),
+            from: "a".to_owned(),
+            to: "b".to_owned(),
+            body: r#"{"type":"offer","sdp":"no description"}"#.to_owned(),
+        };
+        let change = |session: &mut Call<Link>, state: &str, client: &str| {
+            let mut now = call("again");
+            now.revision = session.call.revision + 1;
+            now.participants[0].state = state.to_owned();
+            now.participants[0].client_id = client.to_owned();
+            session.call_changed(now, HashSet::new(), start);
+        };
+        let id = session.add_connection("a", false, start.mono).await;
+        session.send(id.unwrap(), "answer", "old".to_owned());
+        // One waits to be opened, one was opened while the sender was away.
+        session.command(Command::Signal(offer()), start);
+        change(&mut session, "left", "client-a");
+        let note = session.notes.recv().await.unwrap();
+        session.note(note, start).await;
+        change(&mut session, "accepted", "client-a");
+        session.command(Command::Signal(offer()), start);
+        change(&mut session, "accepted", "client-a2");
+        let note = session.notes.recv().await.unwrap();
+        session.note(note, start).await;
+        session.connect(start.mono).await.unwrap();
+        assert_eq!(session.closed, None);
+
+        let id = session.main("a").unwrap();
+        session.send(id, "answer", "new".to_owned());
+        assert!(matches!(
+            session.notes.recv().await,
+            Some(Note::Sent(of, true, Ok(()))) if of == id
+        ));
+        let said = session.link.said.lock().unwrap().clone();
+        assert_eq!(said, [(false, "answer".to_owned(), "new".to_owned())]);
+
+        // The new session is heard.
+        session.command(Command::Signal(offer()), start);
+        let note = session.notes.recv().await.unwrap();
+        session.note(note, start).await;
+        assert!(matches!(session.closed, Some(CallEnd::Signaling(_))));
+    }
+
+    #[tokio::test]
     async fn a_waiting_signal_ends_with_its_time_or_its_sender() {
         let (mut session, _out) = by_hand(with_c("held", "accepted"));
         let start = Clock::now();
@@ -1651,7 +1734,7 @@ mod tests {
         for from in ["stranger", "a", "c"] {
             for _ in 0..100 {
                 session
-                    .description(from.to_owned(), offer(), start.mono)
+                    .description(from.to_owned(), 0, offer(), start.mono)
                     .await;
             }
         }
@@ -1680,7 +1763,7 @@ mod tests {
         let keys = KeyEngine::start(who("b"), scope, "held", session.roster(), start);
         session.keys = Some(keys.unwrap());
         session
-            .description("c".to_owned(), offer(), start.mono)
+            .description("c".to_owned(), 1, offer(), start.mono)
             .await;
         session.connect(start.mono + HOLD / 2).await.unwrap();
         assert_eq!(of(&session, "c"), 1);
