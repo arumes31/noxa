@@ -1026,7 +1026,7 @@ impl ClientUiBridge {
         self.poll_voice();
         self.watch_mic_check();
         self.sync_admin_panel_active_tab();
-        self.drain_audio_ends();
+        count += self.drain_audio_ends();
         self.forget_new_webhook();
         self.end_left_recording();
         if count > 0 {
