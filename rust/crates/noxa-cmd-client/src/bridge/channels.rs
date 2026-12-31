@@ -12,11 +12,13 @@ use noxa_ui::{
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::cues::{Notice, display_name};
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::parse_json_payload;
+use super::presence::{JoinEvent, PresenceClient, PresenceSnapshot};
 use super::{ChatScope, ClientUiBridge, PendingConfirmAction};
 
-fn presence_from_str(status: &str) -> PresenceStatus {
+pub(super) fn presence_from_str(status: &str) -> PresenceStatus {
     match status.to_ascii_lowercase().as_str() {
         "away" => PresenceStatus::Away,
         "busy" | "dnd" => PresenceStatus::Busy,
@@ -92,11 +94,46 @@ impl ClientUiBridge {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned(),
-                    kind: ChannelKind::Voice,
+                    kind: if data.get("text_only").and_then(Value::as_bool) == Some(true) {
+                        ChannelKind::Text
+                    } else {
+                        ChannelKind::Voice
+                    },
                     ..Default::default()
                 });
             }
         }
+    }
+
+    /// The server leaves out fields that are empty, zero or false.
+    pub(super) fn server_event_channel_updated(
+        &mut self,
+        origin_tab_id: Option<&str>,
+        data: &Value,
+    ) {
+        let int = |key: &str| data.get(key).and_then(Value::as_i64).unwrap_or(0);
+        let id = int("channel_id");
+        let Some(idx) = self.resolve_target_tab_idx(origin_tab_id) else {
+            return;
+        };
+        let channels = &mut self.ui_state.servers[idx].channels;
+        let Some(ch) = channels.iter_mut().find(|c| c.id == id) else {
+            return;
+        };
+        if let Some(name) = data
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+        {
+            ch.name = sanitize_display_text(name);
+        }
+        ch.topic = sanitize_display_text(data.get("topic").and_then(Value::as_str).unwrap_or(""));
+        ch.recording = data.get("recording").and_then(Value::as_bool) == Some(true);
+        ch.user_limit = u32::try_from(int("max_clients")).unwrap_or(0);
+        ch.slow_mode_secs = u32::try_from(int("slow_mode_seconds")).unwrap_or(0);
+        // shortcut: siblings keep their order until the next snapshot, upgrade
+        // when `ChannelTreeItem` carries an order index.
+        ch.parent_id = int("parent_id");
     }
 
     pub(super) fn server_event_channel_deleted(
@@ -184,6 +221,8 @@ impl ClientUiBridge {
         });
         self.channel_history_loaded
             .retain(|(t, c)| t != &tab_id || !gone(c));
+        let news = self.presence_mut(&tab_id).channels_removed(&removed);
+        self.announce_presence(&tab_id, news);
         if left_voice {
             self.release_capture_lease_for_tab(&tab_id);
             self.record_committed_voice(&tab_id, 0, committed_call);
@@ -201,25 +240,90 @@ impl ClientUiBridge {
     }
 
     pub(super) fn server_event_kicked(&mut self, origin_tab_id: Option<&str>, data: &Value) {
-        let reason = data
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("Removed from channel or server");
+        let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or("");
+        let flag = |key: &str| data.get(key).and_then(Value::as_bool) == Some(true);
+        let (ban, from_server) = (flag("ban"), flag("from_server"));
         let Some(idx) = self.resolve_target_tab_idx(origin_tab_id) else {
             return;
         };
         let tab_id = self.ui_state.servers[idx].tab_id.clone();
         let (self_cid, _) = self.self_ids_for_tab(&tab_id, origin_tab_id);
-        let target_cid = data.get("client_id").and_then(Value::as_str).unwrap_or("");
-        if !self_cid.is_empty() && target_cid == self_cid {
+        let target_cid = text("client_id");
+        let is_self = !self_cid.is_empty() && target_cid == self_cid;
+        let speaker = self
+            .cues
+            .presence
+            .get(&tab_id)
+            .and_then(|p| p.clients.get(target_cid).cloned());
+        let mut body = match (is_self, ban, from_server) {
+            (true, true, _) => "You were banned from the server.",
+            (true, _, true) => "You were kicked from the server.",
+            (true, ..) => "You were removed from the channel.",
+            (_, true, _) => "Client banned",
+            _ => "Client kicked",
+        }
+        .to_owned();
+        let reason = sanitize_display_text(text("reason"));
+        if !reason.is_empty() {
+            body.push_str(&format!(" Reason: {reason}"));
+        }
+        self.notify(Notice {
+            tab_id: &tab_id,
+            event: "kick",
+            title: if ban { "Banned" } else { "Kicked" },
+            body: &body,
+            tone: ToastTone::Warn,
+            effect: Some(if ban { "ban" } else { "kick" }),
+            speech: (!is_self && !ban).then_some(if from_server {
+                "user_kicked"
+            } else {
+                "user_kicked_channel"
+            }),
+            speech_key: serde_json::json!([
+                data.get("client_id"),
+                data.get("channel_id"),
+                data.get("by_client_id"),
+                data.get("reason")
+            ])
+            .to_string(),
+            speaker: speaker.as_ref(),
+            silent: is_self,
+            ..Default::default()
+        });
+        if is_self && !self.replaying_tabs.contains(&tab_id) {
+            if from_server || ban {
+                self.reconnect_disabled_tabs.insert(tab_id.clone());
+                self.cancel_tab_reconnect(&tab_id);
+            }
+            if idx == self.ui_state.active_server_idx {
+                self.say(if ban {
+                    "banned"
+                } else if from_server {
+                    "kicked"
+                } else {
+                    "kicked_channel"
+                });
+            }
+        }
+        if self.app.get_settings().sys_kick {
+            let reason = if reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({reason})")
+            };
+            let who = speaker.as_ref().map_or_else(
+                || format!("client {}", sanitize_display_text(target_cid)),
+                display_name,
+            );
+            self.push_system_line(&tab_id, &format!("{who} was kicked{reason}"));
+        }
+        if is_self {
             let srv = &mut self.ui_state.servers[idx];
             srv.voice_channel_id = 0;
             srv.active_call = None;
             self.release_capture_lease_for_tab(&tab_id);
             self.record_committed_voice(&tab_id, 0, None);
             self.sync_voice_controllers();
-            self.push_toast("Kicked", reason, ToastTone::Warn);
-            self.play_sound_cue("ban");
         }
     }
 
@@ -302,6 +406,53 @@ impl ClientUiBridge {
             connecting: bool,
             #[serde(default)]
             status: String,
+            #[serde(default)]
+            status_message: String,
+            #[serde(default)]
+            presence_token: String,
+            #[serde(default)]
+            updating: bool,
+            #[serde(default)]
+            reconnecting: bool,
+            #[serde(default)]
+            lost_aloud: bool,
+            #[serde(default)]
+            on_mobile: bool,
+            #[serde(default)]
+            priority_speaker: bool,
+        }
+        impl SnapClient {
+            fn presence(&self, channel_id: i64) -> PresenceClient {
+                PresenceClient {
+                    client_id: self.client_id.clone(),
+                    unique_id: self.unique_id.clone(),
+                    nickname: self.nickname.clone(),
+                    channel_id: if self.channel_id > 0 {
+                        self.channel_id
+                    } else {
+                        channel_id
+                    },
+                    token: self.presence_token.clone(),
+                    updating: self.updating,
+                    reconnecting: self.reconnecting,
+                    lost_aloud: self.lost_aloud,
+                }
+            }
+        }
+        #[derive(Deserialize)]
+        struct SnapOwnMove {
+            #[serde(default)]
+            channel_id: i64,
+            #[serde(default)]
+            forced: bool,
+        }
+        fn collect(nodes: &[SnapChannel], out: &mut PresenceSnapshot) {
+            for ch in nodes {
+                out.has_home_channel |= ch.system_kind == "home";
+                out.clients
+                    .extend(ch.clients.iter().map(|c| c.presence(ch.id)));
+                collect(&ch.children, out);
+            }
         }
         #[derive(Deserialize, Default)]
         struct Snap {
@@ -313,6 +464,14 @@ impl ClientUiBridge {
             root_channels: Vec<SnapChannel>,
             #[serde(default, deserialize_with = "null_default")]
             unassigned_clients: Vec<SnapClient>,
+            #[serde(default)]
+            own_channel_move: Option<SnapOwnMove>,
+            #[serde(default, deserialize_with = "null_default")]
+            departures: HashMap<String, String>,
+            #[serde(default, deserialize_with = "null_default")]
+            reconnected: HashSet<String>,
+            #[serde(default, deserialize_with = "null_default")]
+            returned: HashSet<String>,
         }
 
         let Ok(snap) = serde_json::from_value::<Snap>(obj) else {
@@ -419,6 +578,11 @@ impl ClientUiBridge {
                         streaming: m.sharing,
                         connecting: m.connecting,
                         is_self,
+                        status_message: sanitize_display_text(&m.status_message),
+                        updating: m.updating,
+                        reconnecting: m.reconnecting,
+                        on_mobile: m.on_mobile,
+                        priority_speaker: m.priority_speaker,
                         ..Default::default()
                     });
                 }
@@ -500,11 +664,31 @@ impl ClientUiBridge {
                 streaming: m.sharing,
                 connecting: m.connecting,
                 is_self,
+                status_message: sanitize_display_text(&m.status_message),
+                updating: m.updating,
+                reconnecting: m.reconnecting,
+                on_mobile: m.on_mobile,
+                priority_speaker: m.priority_speaker,
                 ..Default::default()
             });
         }
 
         self.client_id_to_uid.insert(tab_id.clone(), client_map);
+        let mut roster = PresenceSnapshot {
+            self_id: flat_members
+                .iter()
+                .find(|m| m.is_self)
+                .map_or_else(|| self_cid.clone(), |m| m.client_id.clone()),
+            own_move: snap.own_channel_move.map(|m| (m.channel_id, m.forced)),
+            departures: snap.departures,
+            reconnected: snap.reconnected,
+            returned: snap.returned,
+            ..Default::default()
+        };
+        collect(&snap.root_channels, &mut roster);
+        roster
+            .clients
+            .extend(snap.unassigned_clients.iter().map(|c| c.presence(0)));
 
         let srv = &mut self.ui_state.servers[target_idx];
         srv.connected = true;
@@ -570,6 +754,10 @@ impl ClientUiBridge {
             self.ui_state.show_login = false;
         }
         self.sync_voice_controllers();
+        let now = self.cues.now();
+        let news = self.presence_mut(&tab_id).snapshot(roster, now);
+        self.announce_presence(&tab_id, news);
+        self.roster_changed(&tab_id);
         if !tab_id.is_empty() && self.app.connected() {
             if active_channel_id > 0 {
                 self.ensure_channel_history_loaded(&tab_id, active_channel_id);
@@ -631,12 +819,13 @@ impl ClientUiBridge {
         if channel_id > 0 && !tab_id.is_empty() && self.app.connected() {
             self.ensure_channel_history_loaded(&tab_id, channel_id);
         }
-        self.play_sound_cue(if channel_id > 0 {
-            "own_channel_join"
-        } else {
-            "own_channel_leave"
-        });
         self.sync_voice_controllers();
+        let (self_cid, _) = self.self_ids_for_tab(&tab_id, origin_tab_id);
+        let now = self.cues.now();
+        let news = self
+            .presence_mut(&tab_id)
+            .moved(&self_cid, channel_id, "", "", true, now);
+        self.announce_presence(&tab_id, news);
     }
 
     pub(super) fn project_user_joined(&mut self, origin_tab_id: Option<&str>, payload: &Value) {
@@ -675,9 +864,36 @@ impl ClientUiBridge {
         }
         let nickname =
             sanitize_display_text(obj.get("nickname").and_then(Value::as_str).unwrap_or(&uid));
-        let channel_id = obj.get("channel_id").and_then(Value::as_i64).unwrap_or(0);
         let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
         let is_self = is_own_client(&self_cid, &self_uid, raw_cid.unwrap_or_default(), &uid);
+        let flag = |key: &str| obj.get(key).and_then(Value::as_bool) == Some(true);
+        let given_channel = obj.get("channel_id").and_then(Value::as_i64);
+        let client_id = raw_cid.unwrap_or(&uid).to_owned();
+        let arrival = JoinEvent {
+            client: PresenceClient {
+                client_id: client_id.clone(),
+                unique_id: uid.clone(),
+                nickname: nickname.clone(),
+                channel_id: given_channel.unwrap_or(0),
+                token: obj
+                    .get("presence_token")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                ..Default::default()
+            },
+            has_channel: given_channel.is_some(),
+            reconnected: flag("reconnected"),
+            returned: flag("returned"),
+            resumed: flag("resumed"),
+            is_self,
+            name: &nickname,
+        };
+        let now = self.cues.now();
+        let presence = self.presence_mut(&tab_id);
+        let news = presence.joined(arrival, now);
+        // The server omits the channel of a member that keeps its place.
+        let channel_id = presence.clients.get(&client_id).map_or(0, |c| c.channel_id);
 
         let srv = &mut self.ui_state.servers[target_idx];
         if let Some(pos) = member_index(&srv.members, &uid, raw_cid) {
@@ -701,10 +917,9 @@ impl ClientUiBridge {
                 ..Default::default()
             });
         }
-        if !is_self {
-            self.play_sound_cue("user_join");
-        }
         self.sync_voice_controllers();
+        self.announce_presence(&tab_id, news);
+        self.roster_changed(&tab_id);
     }
 
     pub(super) fn project_user_left(&mut self, origin_tab_id: Option<&str>, payload: &Value) {
@@ -740,8 +955,14 @@ impl ClientUiBridge {
                 map.retain(|_, v| v != &uid);
             }
         }
-        self.play_sound_cue("user_leave");
         self.sync_voice_controllers();
+        let now = self.cues.now();
+        let reason = obj.get("reason").and_then(Value::as_str).unwrap_or("");
+        let news = self
+            .presence_mut(&tab_id)
+            .left(raw_cid.unwrap_or(&uid), reason, now);
+        self.announce_presence(&tab_id, news);
+        self.member_gone(&tab_id, raw_cid.unwrap_or_default());
     }
 
     pub(super) fn project_user_moved(&mut self, origin_tab_id: Option<&str>, payload: &Value) {
@@ -768,12 +989,10 @@ impl ClientUiBridge {
             .get(&tab_id)
             .copied()
             .unwrap_or((false, false));
-        let mut prev_member_ch = 0i64;
         let self_moved = {
             let srv = &mut self.ui_state.servers[idx];
             if let Some(pos) = member_index(&srv.members, &uid, raw_cid) {
                 let m = &mut srv.members[pos];
-                prev_member_ch = m.voice_channel_id;
                 m.voice_channel_id = channel_id;
             }
             if is_self {
@@ -808,15 +1027,18 @@ impl ClientUiBridge {
             }
             self.record_committed_voice(&tid, channel_id, committed_call);
         }
-        let my_voice_ch = self.ui_state.servers[idx].voice_channel_id;
-        if is_self {
-            self.play_sound_cue("own_channel_switch");
-        } else if my_voice_ch > 0 && channel_id == my_voice_ch && prev_member_ch != my_voice_ch {
-            self.play_sound_cue("user_move_in");
-        } else if my_voice_ch > 0 && prev_member_ch == my_voice_ch && channel_id != my_voice_ch {
-            self.play_sound_cue("user_move_out");
-        }
         self.sync_voice_controllers();
+        let text = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or("");
+        let now = self.cues.now();
+        let news = self.presence_mut(&tab_id).moved(
+            raw_cid.unwrap_or(&uid),
+            channel_id,
+            text("by_client_id"),
+            text("presence_token"),
+            is_self,
+            now,
+        );
+        self.announce_presence(&tab_id, news);
     }
 
     pub(super) fn outcome_channel_deleted(

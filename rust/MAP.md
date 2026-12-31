@@ -1176,9 +1176,12 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `ClientUiBridge` lives in `src/bridge/`: `mod.rs` holds the struct,
   constructor, accessors and event drain; `dispatch.rs` holds the exhaustive
   event, outcome and `UiAction` matches, which only route to the area modules
-  (`account`, `admin`, `channels`, `chat`, `connection`, `desktop`, `dialogs`,
-  `direct_messages`, `files`, `notifications`, `settings`, `tabs`, `updater`,
-  `voice`); `events.rs` and `helpers.rs` are shared. New behaviour goes into
+  (`account`, `activity`, `admin`, `channels`, `chat`, `connection`, `desktop`,
+  `dialogs`, `direct_messages`, `files`, `groups`, `notifications`, `polls`,
+  `settings`, `tabs`, `updater`, `voice`); `events.rs` and `helpers.rs` are
+  shared. `presence.rs` compares rosters to tell joins, leaves and (forced)
+  moves apart, `speech.rs` holds the spoken announcements and their queue, and
+  `cues.rs` joins both with the notification settings. New behaviour goes into
   an area module.
 - `noxa-cmd-server` (Phase 6 Wave 6E-2, `cmd/server/`): final runnable server
   binary (`noxa-server`) composing `noxa-server` (Waves 6A–6E-1 via

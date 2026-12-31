@@ -108,12 +108,16 @@ impl ClientUiBridge {
                     .cloned()
             })
             .unwrap_or_else(|| cid.to_owned());
+        let mut was_sharing = false;
         if (!uid.is_empty() || !cid.is_empty())
             && let Some(m) = self.ui_state.servers[idx].members.iter_mut().find(|m| {
                 (!uid.is_empty() && m.unique_id == uid) || (!cid.is_empty() && m.client_id == cid)
             })
         {
-            m.streaming = sharing;
+            was_sharing = std::mem::replace(&mut m.streaming, sharing);
+        }
+        if !cid.is_empty() {
+            self.screen_share_news(&tab_id, cid, sharing, was_sharing);
         }
     }
 
@@ -143,7 +147,11 @@ impl ClientUiBridge {
         if !uid.is_empty()
             && let Some(pos) = member_index(&self.ui_state.servers[idx].members, &uid, raw_cid)
         {
-            self.ui_state.servers[idx].members[pos].speaking = speaking;
+            let member = &mut self.ui_state.servers[idx].members[pos];
+            member.speaking = speaking;
+            if member.is_self && speaking {
+                self.note_activity();
+            }
         }
         self.sync_voice_controllers();
     }
@@ -266,7 +274,6 @@ impl ClientUiBridge {
             &error,
             ToastTone::Error,
         );
-        self.play_sound_cue("server_error");
     }
 
     pub(super) fn outcome_screen_share_sources_loaded(
@@ -353,7 +360,6 @@ impl ClientUiBridge {
             None
         };
         self.sync_voice_controllers();
-        self.play_sound_cue("own_channel_join");
         if self.app.connected() {
             let app = Arc::clone(&self.app);
             let tx = self.event_tx.clone();
@@ -455,7 +461,7 @@ impl ClientUiBridge {
             });
         }
         self.sync_voice_controllers();
-        self.play_sound_cue(if now_muted { "mic_off" } else { "mic_on" });
+        self.cue(if now_muted { "mic_off" } else { "mic_on" });
     }
 
     pub(super) fn action_toggle_deafen(&mut self, already_toggled: bool) {
@@ -507,7 +513,7 @@ impl ClientUiBridge {
         self.app.set_muted(now_muted);
         if now_deafened {
             // Stop any in-progress local audio cues immediately when deafened.
-            self.audio_playback.stop_all();
+            self.stop_audio();
         }
         if let Some(cm) = self.tab_or_active_cm(&tab_id) {
             let _ = self.spawn_task(async move {
@@ -515,7 +521,7 @@ impl ClientUiBridge {
             });
         }
         self.sync_voice_controllers();
-        self.play_sound_cue_force(if now_deafened {
+        self.cue(if now_deafened {
             "deafen_on"
         } else {
             "deafen_off"
@@ -533,7 +539,7 @@ impl ClientUiBridge {
         }
         self.app.set_ptt(active);
         self.sync_voice_controllers();
-        self.play_sound_cue(if active { "ptt_on" } else { "ptt_off" });
+        self.cue(if active { "ptt_on" } else { "ptt_off" });
     }
 
     pub(super) fn action_toggle_camera(&mut self) {
@@ -665,7 +671,6 @@ impl ClientUiBridge {
             self.record_committed_voice(tid, 0, None);
         }
         self.sync_voice_controllers();
-        self.play_sound_cue("own_channel_leave");
         if self.app.connected() {
             let app = Arc::clone(&self.app);
             let tid = tab_id.unwrap_or_default();
@@ -842,19 +847,6 @@ impl ClientUiBridge {
         self.voice_seq_by_tab.insert(tab_id.to_owned(), seq);
         self.committed_voice
             .insert(tab_id.to_owned(), (voice_channel_id, active_call));
-    }
-
-    pub(super) fn is_active_server_deafened(&self) -> bool {
-        let Some(srv) = self.ui_state.active_server() else {
-            return false;
-        };
-        if let Some(call) = srv.active_call.as_ref() {
-            call.deafened
-        } else {
-            self.tab_muted_fallback
-                .get(&srv.tab_id)
-                .is_some_and(|(_, deafened)| *deafened)
-        }
     }
 
     fn spawn_screen_share_source_scan(&mut self) {

@@ -140,6 +140,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
                 image_blocked: false,
             }),
             receipt: Some(DeliveryReceipt::Read),
+            ..Default::default()
         })
         .collect();
 
@@ -225,6 +226,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
             e2ee_state: E2eeBadgeState::Verified,
             typing_peers: vec!["Bob".to_owned()],
             disappearing_ttl_secs: Some(3600),
+            ..Default::default()
         }],
         active_call: Some(ActiveCallState {
             call_id: "call-1".to_owned(),
@@ -2566,6 +2568,7 @@ fn wave4_arctic_settings_overlay_grid_spotlight_search_2col_admin_notifications_
         body: "Please check #lobby".to_owned(),
         timestamp: "12:05".to_owned(),
         unread: true,
+        ..Default::default()
     });
 
     // 1. Arctic Settings: Gaming Overlay 16:9 preview + clickable 3x3 anchor grid

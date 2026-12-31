@@ -4,14 +4,12 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use noxa_client::desktop::{NativeToastActivation, NativeToastRequest};
-use noxa_client::settings::is_in_dnd_quiet_hours;
-use noxa_ui::{
-    CenterViewMode, ComposerScope, DialogState, NotificationEntry, SpeechLocale, ToastTone,
-    sanitize_display_text,
-};
+use noxa_ui::{CenterViewMode, ComposerScope, DialogState, ToastTone};
 use serde_json::Value;
 
 use super::ClientUiBridge;
+use super::cues::dnd_active;
+use super::helpers::current_unix_ms;
 
 fn generate_toast_token(seq: u64) -> String {
     use std::collections::hash_map::RandomState;
@@ -222,28 +220,22 @@ impl ClientUiBridge {
         self.refresh_active_server_messages();
     }
 
-    pub(super) fn push_notification(&mut self, title: &str, body: &str, timestamp: &str) {
-        const MAX_NOTIFICATIONS: usize = 100;
-        let id = self.next_toast_id.fetch_add(1, Ordering::Relaxed);
-        self.ui_state.unread_notifications = self.ui_state.unread_notifications.saturating_add(1);
-        self.ui_state.notifications.insert(
-            0,
-            NotificationEntry {
-                id,
-                title: sanitize_display_text(title),
-                body: sanitize_display_text(body),
-                timestamp: sanitize_display_text(timestamp),
-                unread: true,
-            },
-        );
-        if self.ui_state.notifications.len() > MAX_NOTIFICATIONS {
-            self.ui_state.notifications.truncate(MAX_NOTIFICATIONS);
-        }
-    }
-
+    /// Shows a pop-up; do not disturb only lists it in the notification center.
     pub(super) fn push_toast(&mut self, title: &str, body: &str, tone: ToastTone) {
+        if dnd_active(&self.app.get_settings(), current_unix_ms()) {
+            let tab_id = self.active_tab_id();
+            self.record_only(&tab_id, "toast", title, body);
+            return;
+        }
         let id = self.next_toast_id.fetch_add(1, Ordering::Relaxed);
         self.ui_state.push_toast(id, title, body, tone);
+    }
+
+    /// A pop-up about the connection, which has its own switch.
+    pub(super) fn push_connection_toast(&mut self, title: &str, body: &str, tone: ToastTone) {
+        if self.app.get_settings().notify_connection {
+            self.push_toast(title, body, tone);
+        }
     }
 
     pub(super) fn maybe_show_native_toast(
@@ -255,13 +247,7 @@ impl ClientUiBridge {
         replyable: bool,
     ) {
         let settings = self.app.get_settings();
-        let now_minute = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| ((d.as_secs() / 60) % 1440) as u16)
-            .unwrap_or(0);
-        if settings.dnd_enabled
-            || is_in_dnd_quiet_hours(&settings.dnd_from, &settings.dnd_to, now_minute)
-            || settings.windows_notifications == Some(false)
+        if dnd_active(&settings, current_unix_ms()) || settings.windows_notifications == Some(false)
         {
             return;
         }
@@ -312,51 +298,6 @@ impl ClientUiBridge {
             let _ = self
                 .balloon_notifier
                 .notify(effective_title, effective_body);
-        }
-    }
-
-    pub(super) fn play_sound_cue(&self, key: &str) {
-        if let Some(srv) = self.ui_state.active_server()
-            && self.replaying_tabs.contains(&srv.tab_id)
-        {
-            return;
-        }
-        if self.is_active_server_deafened() {
-            return;
-        }
-        let settings = self.app.get_settings();
-        if settings.dnd_enabled {
-            return;
-        }
-        self.play_sound_cue_force(key);
-    }
-
-    pub(super) fn play_sound_cue_force(&self, key: &str) {
-        let settings = self.app.get_settings();
-        if !settings.effects_enabled || !settings.play_sounds {
-            return;
-        }
-        if let Some(cue) = self.audio_cues.resolve_sound(key) {
-            let vol = (settings.sound_volume.clamp(0, 200) as f32) / 100.0;
-            if let Err(err) = self.audio_playback.play_cue(&cue, cue.gain * vol) {
-                tracing::warn!(cue = key, error = %err, "sound cue playback failed");
-            }
-        } else {
-            tracing::warn!(cue = key, "unknown sound cue key");
-        }
-    }
-
-    pub(super) fn play_speech_cue(&self, key: &str) {
-        let settings = self.app.get_settings();
-        if !settings.spoken_messages || settings.dnd_enabled || self.is_active_server_deafened() {
-            return;
-        }
-        let locale = SpeechLocale::from_code(&settings.speech_language);
-        if let Some(cue) = self.audio_cues.resolve_speech(locale, key) {
-            let vol = (settings.speech_volume.clamp(0, 200) as f32) / 100.0;
-            if let Err(err) = self.audio_playback.play_cue(&cue, cue.gain * vol) {
-                tracing::warn!(cue = key, error = %err, "speech cue playback failed");
-            }
         }
     }
 

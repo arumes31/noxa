@@ -14,7 +14,7 @@ use noxa_client::runtime::EventSink;
 use noxa_client_updater::UpdateInfo;
 use noxa_netproto::{
     AuditLogResponse, BanListResponse, ChannelInviteResult, ChatHistoryResponse,
-    ConversationResult, DeviceInfo, PollState, RoleState, WebhookResult,
+    ConversationResult, DeviceInfo, PollState, RoleState, SpokenNameData, WebhookResult,
 };
 use noxa_ui::{
     ActiveCallState, ConversationKey, ReplyPreview, ScreenShareSourceItem, UpdaterPhase,
@@ -22,6 +22,7 @@ use noxa_ui::{
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use super::cues::NameRequest;
 use super::tabs::extract_payload_tab_id;
 
 /// High-bit namespace base for locally decrypted Olm ratchet messages so their
@@ -268,6 +269,39 @@ pub enum BridgeAsyncOutcome {
         tab_id: String,
         new_revision: Option<i64>,
         result: Result<String, String>,
+    },
+    AvatarLoaded {
+        tab_id: String,
+        unique_id: String,
+        image: Vec<u8>,
+    },
+    ReadReceiptSent {
+        tab_id: String,
+        peer: String,
+        sent: bool,
+    },
+    GroupNewsLoaded {
+        tab_id: String,
+        group: Box<noxa_netproto::Conversation>,
+        messages: Vec<noxa_netproto::ConversationMessage>,
+        message_id: i64,
+        invitation: bool,
+    },
+    DiscussionNewsLoaded {
+        tab_id: String,
+        channel_id: i64,
+        thread_id: i64,
+        title: Option<String>,
+    },
+    StatusSet {
+        tab_id: String,
+        status: String,
+        automatic: bool,
+        result: Result<(), String>,
+    },
+    SpokenNameLoaded {
+        request: NameRequest,
+        result: Result<SpokenNameData, String>,
     },
     PollLoaded {
         tab_id: String,

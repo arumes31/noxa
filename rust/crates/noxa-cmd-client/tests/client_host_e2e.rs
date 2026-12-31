@@ -574,6 +574,9 @@ async fn bridge_projection_actions_controllers_settings_and_shutdown() {
 
     bridge.dispatch_ui_action(UiAction::ToggleDeafen);
     assert!(!bridge.tray().status().deafened);
+    // Undeafening leaves the microphone muted, which silences message sounds.
+    bridge.dispatch_ui_action(UiAction::ToggleMicMute);
+    assert!(!bridge.tray().status().muted);
     audio.clear();
 
     // 5. Chat & DM projection + NativeToastManager + audio cues (strict scope separation)
@@ -1291,6 +1294,77 @@ async fn live_loopback_tls13_connect_tofu_snapshot_chat_disconnect() {
 
     let final_frame = host.step_frame(&mut bridge, 2, 1.0 / 60.0, [1280.0, 800.0]);
     assert!(final_frame.shapes_count > 0);
+
+    // A guest sees typing in the server chat, unless the writer hides it.
+    let guest_dir = temp_test_dir("live-guest");
+    let guest_host = Arc::new(HeadlessWindowHost::default());
+    let mut guest_cfg = BridgeConfig::with_host(guest_host as Arc<dyn DesktopWindowHost>);
+    guest_cfg.app_config = AppConfig {
+        settings: {
+            let mut s = default_settings();
+            s.disable_quic = true;
+            s
+        },
+        settings_path: Some(guest_dir.join("settings.json")),
+        config_dir: Some(guest_dir.clone()),
+        known_servers: Some(Arc::clone(&known_servers)),
+        identity_manager: Some(IdentityManager::new(&guest_dir, "default", "off", None)),
+        ..AppConfig::default()
+    };
+    let mut guest = ClientUiBridge::new(guest_cfg);
+    guest.dispatch_ui_action(UiAction::ConnectSubmit {
+        addr: addr.clone(),
+        nickname: "Guest".to_owned(),
+        display_name: "Guest".to_owned(),
+        password: String::new(),
+        server_password: String::new(),
+        remember_password: false,
+        guest_mode: true,
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !guest
+        .ui_state()
+        .active_server()
+        .is_some_and(|s| s.connected && !s.channels.is_empty())
+    {
+        guest.drain_events();
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "guest did not connect: {:?}",
+            guest.ui_state().login.error
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    guest.dispatch_ui_action(UiAction::SetComposerScope(ComposerScope::Server));
+    bridge.dispatch_ui_action(UiAction::SetComposerScope(ComposerScope::Server));
+    for (hide, draft) in [(true, "secret"), (false, "open")] {
+        bridge
+            .app()
+            .update_settings(|s| s.hide_chat_activity = hide)
+            .unwrap();
+        bridge
+            .ui_state_mut()
+            .active_server_mut()
+            .unwrap()
+            .composer_text = String::new();
+        bridge.drain_events();
+        bridge
+            .ui_state_mut()
+            .active_server_mut()
+            .unwrap()
+            .composer_text = draft.to_owned();
+        let mut seen = false;
+        for _ in 0..75 {
+            bridge.drain_events();
+            guest.drain_events();
+            let srv = guest.ui_state().active_server().unwrap();
+            seen |= srv.channel_typing_peers == ["RustDesktop"];
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(seen, !hide, "hide_chat_activity = {hide}");
+    }
+    guest.shutdown().await;
+    let _ = std::fs::remove_dir_all(&guest_dir);
 
     // 6. Disconnect via UiAction::CloseServerTab(0) and shut down cleanly
     bridge.dispatch_ui_action(UiAction::CloseServerTab(0));

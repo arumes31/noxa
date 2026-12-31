@@ -2,23 +2,28 @@
 //! and `noxa-client-updater`) and `noxa-ui::NoxaUiShell` / `UiState` / `UiAction`.
 
 mod account;
+mod activity;
 mod admin;
 mod channels;
 mod chat;
 mod chat_tools;
 mod connection;
+mod cues;
 mod desktop;
 mod dialogs;
 mod direct_messages;
 mod dispatch;
 mod events;
 mod files;
+mod groups;
 mod helpers;
 mod moderation;
 mod notifications;
 mod polls;
+mod presence;
 mod privacy;
 mod settings;
+mod speech;
 mod tabs;
 mod updater;
 mod voice;
@@ -258,6 +263,8 @@ pub struct ClientUiBridge {
     conversations_loaded_tabs: HashSet<String>,
     conversation_history_loaded: HashSet<(String, String)>,
     replaying_tabs: HashSet<String>,
+    cues: cues::Cues,
+    activity: activity::Activity,
     /// Running poll requests; `true` asks for another refresh afterwards.
     poll_in_flight: HashMap<(String, u64), bool>,
     seen_ratchet_keys: HashMap<String, HashSet<String>>,
@@ -614,6 +621,8 @@ impl ClientUiBridge {
             conversations_loaded_tabs: HashSet::new(),
             conversation_history_loaded: HashSet::new(),
             replaying_tabs: HashSet::new(),
+            cues: cues::Cues::new(),
+            activity: activity::Activity::default(),
             poll_in_flight: HashMap::new(),
             seen_ratchet_keys: HashMap::new(),
             ratchet_msg_lookup: HashMap::new(),
@@ -877,6 +886,8 @@ impl ClientUiBridge {
             count += 1;
             self.project_local_ratchet_message(Some(&ev.tab_id), *ev.record, ev.is_new);
         }
+        self.pump_activity();
+        self.pump_cues();
         self.sync_admin_panel_active_tab();
         self.drain_audio_ends();
         self.end_left_recording();

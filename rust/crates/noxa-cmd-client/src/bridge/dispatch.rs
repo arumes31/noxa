@@ -4,7 +4,7 @@
 
 use noxa_client::tofu::TrustStatus;
 use noxa_client_win32::FileKind;
-use noxa_ui::{DialogState, ToastTone, UiAction};
+use noxa_ui::{DeliveryReceipt, DialogState, ToastTone, UiAction};
 use serde_json::Value;
 
 use super::ClientUiBridge;
@@ -39,7 +39,8 @@ impl ClientUiBridge {
             "chat_key_bundle" => self.install_chat_key_bundle_event(origin_tab_id, payload),
             "role_state" | "roles" => self.project_role_state_event(origin_tab_id, payload),
             "auth_ok" => self.event_auth_ok(origin_tab_id),
-            "auth_error" | "servererror" => self.event_auth_error(name, payload),
+            "auth_error" => self.event_auth_error(name, payload),
+            "servererror" => self.event_server_error(origin_tab_id, payload),
             "tofu_mismatch" => self.project_tofu_prompt(payload, TrustStatus::Mismatch),
             "tofu_first_use" => self.project_tofu_prompt(payload, TrustStatus::Unknown),
             "server_rules" => self.project_server_rules(origin_tab_id, payload),
@@ -75,6 +76,7 @@ impl ClientUiBridge {
             "toast" => self.event_toast(origin_tab_id, payload),
             "ft_progress" => self.project_ft_progress(origin_tab_id, payload),
             "app_closing" => self.event_app_closing(),
+            "device_revoked" => self.event_device_revoked(origin_tab_id, payload),
             "olm_pending" => self.event_olm_pending(origin_tab_id),
             _ => {
                 // Other informational events (`tab_replay_done`, `subscriptions`,
@@ -115,9 +117,8 @@ impl ClientUiBridge {
             "audio_state" | "audio_state_changed" => {
                 self.project_audio_state_changed(origin_tab_id, data);
             }
-            "channel_created" | "channel_updated" => {
-                self.server_event_channel_created(origin_tab_id, data)
-            }
+            "channel_created" => self.server_event_channel_created(origin_tab_id, data),
+            "channel_updated" => self.server_event_channel_updated(origin_tab_id, data),
             "channel_deleted" => self.server_event_channel_deleted(origin_tab_id, data),
             "poll_changed" => self.server_event_poll_changed(origin_tab_id, data),
             "kicked" => self.server_event_kicked(origin_tab_id, data),
@@ -125,6 +126,29 @@ impl ClientUiBridge {
             "server_shutdown_scheduled" => {
                 self.server_event_server_shutdown_scheduled(origin_tab_id, data)
             }
+            "server_shutdown" => self.server_event_server_shutdown(origin_tab_id),
+            "poke" => self.server_event_poke(origin_tab_id, data),
+            "whisper" => self.server_event_whisper(origin_tab_id, data),
+            "typing" => self.server_event_typing(origin_tab_id, data),
+            "conversation_typing" => self.server_event_conversation_typing(origin_tab_id, data),
+            "conversation_read" => self.server_event_conversation_read(origin_tab_id, data),
+            "conversation_changed" => self.server_event_conversation_changed(origin_tab_id, data),
+            "discussion_changed" => self.server_event_discussion_changed(origin_tab_id, data),
+            "dm_delivered" => {
+                self.server_event_receipt(origin_tab_id, data, DeliveryReceipt::Delivered);
+            }
+            "dm_read" => self.server_event_receipt(origin_tab_id, data, DeliveryReceipt::Read),
+            "status_changed" => self.server_event_status_changed(origin_tab_id, data),
+            "nickname_changed" => self.server_event_nickname_changed(origin_tab_id, data),
+            "avatar_changed" => self.server_event_avatar_changed(origin_tab_id, data),
+            "emoji_added" | "emoji_removed" | "emoji_renamed" => {
+                self.server_event_emojis_changed(origin_tab_id);
+            }
+            "priority_speaker_changed" => self.server_event_priority_speaker(origin_tab_id, data),
+            "stream_watch_started" => {
+                self.server_event_stream_watch_started(origin_tab_id, data);
+            }
+            "announcement" => self.server_event_announcement(origin_tab_id, data),
             _ => {}
         }
     }
@@ -330,6 +354,36 @@ impl ClientUiBridge {
                 new_revision,
                 result,
             } => self.outcome_channel_deleted(tab_id, new_revision, result),
+            BridgeAsyncOutcome::AvatarLoaded {
+                tab_id,
+                unique_id,
+                image,
+            } => self.outcome_avatar_loaded(&tab_id, unique_id, image),
+            BridgeAsyncOutcome::ReadReceiptSent { tab_id, peer, sent } => {
+                self.outcome_read_receipt_sent(tab_id, peer, sent)
+            }
+            BridgeAsyncOutcome::GroupNewsLoaded {
+                tab_id,
+                group,
+                messages,
+                message_id,
+                invitation,
+            } => self.outcome_group_news_loaded(tab_id, *group, messages, message_id, invitation),
+            BridgeAsyncOutcome::DiscussionNewsLoaded {
+                tab_id,
+                channel_id,
+                thread_id,
+                title,
+            } => self.outcome_discussion_news_loaded(&tab_id, channel_id, thread_id, title),
+            BridgeAsyncOutcome::StatusSet {
+                tab_id,
+                status,
+                automatic,
+                result,
+            } => self.outcome_status_set(&tab_id, &status, automatic, result),
+            BridgeAsyncOutcome::SpokenNameLoaded { request, result } => {
+                self.outcome_spoken_name_loaded(request, result)
+            }
             BridgeAsyncOutcome::PollLoaded {
                 tab_id,
                 message_id,
@@ -473,6 +527,13 @@ impl ClientUiBridge {
                 channel_name,
             } => self.action_delete_channel_prompt(channel_id, channel_name),
             UiAction::CopyText(text) => self.action_copy_text(text),
+            UiAction::DismissAnnouncement => self.action_dismiss_announcement(),
+            UiAction::DismissPokes => self.action_dismiss_pokes(),
+            UiAction::SetStatus { status, message } => self.action_set_status(&status, message),
+            UiAction::ClosePoll(message_id) => {
+                let tab_id = self.active_tab_id();
+                self.request_poll(&tab_id, message_id, "close", Vec::new());
+            }
             UiAction::ToggleCompactMode => self.action_toggle_compact_mode(already_toggled),
             UiAction::ToggleDnd => self.action_toggle_dnd(),
             UiAction::ToggleAlwaysOnTop => self.action_toggle_always_on_top(),

@@ -65,6 +65,24 @@ pub struct NotificationEntry {
     pub body: String,
     pub timestamp: String,
     pub unread: bool,
+    #[serde(default)]
+    pub tab_id: String,
+    /// Kind, as in the notification matrix (`mention`, `dm`, `poke`, ...).
+    #[serde(default)]
+    pub event: String,
+    /// Channel message it is about; 0 for none.
+    #[serde(default)]
+    pub message_id: u64,
+}
+
+/// One poke waiting to be read.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PokeEntry {
+    pub tab_id: String,
+    pub client_id: String,
+    pub nickname: String,
+    pub message: String,
+    pub timestamp: String,
 }
 
 /// Confirmation dialog payload.

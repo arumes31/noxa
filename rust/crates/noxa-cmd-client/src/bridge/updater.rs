@@ -284,6 +284,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn outcome_update_apply_failed(&mut self, error: String) {
+        self.cues.updating = false;
         self.ui_state.updater.phase = UpdaterPhase::Error;
         self.ui_state.updater.cancelling = false;
         self.ui_state.updater.error_message = Some(error.clone());
@@ -463,7 +464,9 @@ impl ClientUiBridge {
             app: Arc::clone(&self.app),
         };
         let tx = self.event_tx.clone();
+        let announcement = self.say_updating();
         if !self.spawn_task(async move {
+            tokio::time::sleep(announcement).await;
             if let Err(err) = updater.apply_and_restart(&reconnect, &hooks).await {
                 let _ = tx
                     .send(BridgeEvent::AsyncOutcome(

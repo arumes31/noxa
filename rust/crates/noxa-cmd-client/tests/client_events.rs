@@ -3,10 +3,13 @@
 
 use std::sync::Arc;
 
+use noxa_client::ChannelOverride;
+use noxa_cmd_client::audio_cues::RecordingAudioPlayback;
 use noxa_cmd_client::bridge::{BridgeAsyncOutcome, BridgeConfig, BridgeEvent, ClientUiBridge};
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_ui::{
-    ComposerScope, ConnectionOverlayState, MemberEntry, ReplyPreview, ServerTabState, UiAction,
+    ComposerScope, ConnectionOverlayState, DeliveryReceipt, MemberEntry, PresenceStatus,
+    ReplyPreview, ServerTabState, UiAction,
 };
 use serde_json::{Value, json};
 
@@ -27,6 +30,7 @@ fn bridge_with(cfg: impl FnOnce(&mut BridgeConfig)) -> ClientUiBridge {
             ..Default::default()
         })
         .to_vec();
+    bridge.ui_state_mut().settings_draft.identity_uid = "me-uid".to_owned();
     bridge
 }
 
@@ -299,4 +303,431 @@ fn member<'a>(bridge: &'a ClientUiBridge, client_id: &str) -> &'a MemberEntry {
         .iter()
         .find(|m| m.client_id == client_id)
         .expect("member")
+}
+
+/// Runs the event loop for `ms`, as the frames of the window would.
+async fn frames(bridge: &mut ClientUiBridge, ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        bridge.drain_events();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+fn with_sound() -> (ClientUiBridge, Arc<RecordingAudioPlayback>) {
+    let audio = Arc::new(RecordingAudioPlayback::new());
+    let playback = Arc::clone(&audio);
+    let mut bridge = bridge_with(|cfg| cfg.audio_playback = playback);
+    bridge
+        .app()
+        .update_settings(|s| s.language = "en".into())
+        .unwrap();
+    bridge.drain_events();
+    audio.clear();
+    (bridge, audio)
+}
+
+fn heard(audio: &RecordingAudioPlayback) -> Vec<String> {
+    let cues = audio.played();
+    audio.clear();
+    cues.into_iter()
+        .map(|(cue, _)| {
+            let path = cue.relative_asset_path;
+            if path.is_empty() {
+                cue.id.to_owned()
+            } else {
+                path
+            }
+        })
+        .collect()
+}
+
+fn room(own_channel: i64, bob_channel: Option<i64>) -> Value {
+    let mut channels = vec![
+        json!({"id": 1, "name": "A", "clients": []}),
+        json!({"id": 2, "name": "B", "clients": []}),
+    ];
+    let mut put = |channel: i64, client: Value| {
+        let i = usize::try_from(channel - 1).unwrap();
+        channels[i]["clients"].as_array_mut().unwrap().push(client);
+    };
+    put(
+        own_channel,
+        json!({"client_id": "me", "unique_id": "me-uid", "nickname": "Me", "is_self": true}),
+    );
+    if let Some(ch) = bob_channel {
+        put(
+            ch,
+            json!({"client_id": "bob", "unique_id": "bob-uid", "nickname": "Bob"}),
+        );
+    }
+    Value::Array(channels)
+}
+
+#[tokio::test]
+async fn presence_is_spoken_for_changes_but_not_for_the_first_snapshot() {
+    let (mut bridge, audio) = with_sound();
+    snapshot(&mut bridge, room(1, Some(1)));
+    frames(&mut bridge, 1500).await;
+    // Only the own channel is announced, not everyone already in it.
+    assert_eq!(heard(&audio), ["speech/en/channel_join.wav"]);
+    assert!(bridge.ui_state().notifications.is_empty());
+
+    event(
+        &mut bridge,
+        "user_moved",
+        json!({"client_id": "bob", "unique_id": "bob-uid", "channel_id": 2}),
+    );
+    frames(&mut bridge, 400).await;
+    let left = heard(&audio);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].contains("/en/"), "{left:?}");
+    assert_eq!(bridge.ui_state().notifications.len(), 1);
+
+    // The snapshot that confirms the move is no second departure.
+    snapshot(&mut bridge, room(1, Some(2)));
+    frames(&mut bridge, 400).await;
+    assert_eq!(heard(&audio), Vec::<String>::new());
+    assert_eq!(bridge.ui_state().notifications.len(), 1);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn blocked_users_and_muted_channels_make_no_sound() {
+    let (mut bridge, audio) = with_sound();
+    bridge
+        .app()
+        .update_settings(|s| s.blocked_users.push("bob-uid".into()))
+        .unwrap();
+    snapshot(&mut bridge, room(1, Some(2)));
+    frames(&mut bridge, 1500).await;
+    heard(&audio);
+    event(
+        &mut bridge,
+        "user_moved",
+        json!({"client_id": "bob", "unique_id": "bob-uid", "channel_id": 1}),
+    );
+    frames(&mut bridge, 400).await;
+    assert_eq!(heard(&audio), Vec::<String>::new());
+    assert_eq!(bridge.ui_state().notifications.len(), 1);
+
+    let chat = |id: i64, channel: i64| json!({"id": id, "channel_id": channel, "from": "Eve", "from_unique_id": "eve", "text": "x"});
+    bridge
+        .app()
+        .update_settings(|s| {
+            let over = ChannelOverride {
+                muted: true,
+                ..Default::default()
+            };
+            s.channel_notify.insert("tab-a.example:1#2".into(), over);
+        })
+        .unwrap();
+    event(&mut bridge, "chat", chat(1, 2));
+    assert_eq!(heard(&audio), Vec::<String>::new());
+    assert_eq!(tab(&bridge).unread_count, 0);
+    event(&mut bridge, "chat", chat(2, 1));
+    assert_eq!(heard(&audio).len(), 1);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn do_not_disturb_lists_a_poke_without_sound_or_popup() {
+    let (mut bridge, audio) = with_sound();
+    let poke = json!({"from_client_id": "bob", "from_nickname": "Bob", "message": "hey"});
+    event(&mut bridge, "poke", poke.clone());
+    frames(&mut bridge, 300).await;
+    assert_eq!(heard(&audio).len(), 1);
+    assert_eq!(bridge.ui_state().incoming_pokes[0].message, "hey");
+    assert_eq!(
+        bridge.ui_state().notifications[0].body,
+        "poke from Bob: hey"
+    );
+
+    bridge.dispatch_ui_action(UiAction::DismissPokes);
+    bridge.dispatch_ui_action(UiAction::SnoozeNotifications(30));
+    event(&mut bridge, "poke", poke);
+    frames(&mut bridge, 300).await;
+    assert_eq!(heard(&audio), Vec::<String>::new());
+    assert!(bridge.ui_state().incoming_pokes.is_empty());
+    assert_eq!(bridge.ui_state().notifications.len(), 2);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn typing_shows_in_the_open_channel_until_the_message_arrives() {
+    let mut bridge = bridge_with(|_| {});
+    snapshot(&mut bridge, room(1, Some(1)));
+    bridge.dispatch_ui_action(UiAction::SelectChannel(1));
+    let typing = |channel: i64, client: &str, uid: &str| json!({"client_id": client, "unique_id": uid, "nickname": uid, "channel_id": channel});
+    event(&mut bridge, "typing", typing(1, "bob", "bob-uid"));
+    event(&mut bridge, "typing", typing(2, "eve", "eve-uid"));
+    event(&mut bridge, "typing", typing(1, "me", "me-uid"));
+    assert_eq!(tab(&bridge).channel_typing_peers, ["bob-uid"]);
+    event(
+        &mut bridge,
+        "chat",
+        json!({"id": 5, "channel_id": 1, "from": "Bob", "from_unique_id": "bob-uid", "text": "hi"}),
+    );
+    assert!(tab(&bridge).channel_typing_peers.is_empty());
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn receipts_move_an_own_direct_message_forward_only() {
+    let mut bridge = bridge_with(|_| {});
+    snapshot(&mut bridge, room(1, None));
+    event(
+        &mut bridge,
+        "chat",
+        json!({"id": 7, "direct": true, "from": "Me", "from_unique_id": "me-uid",
+            "to_unique_id": "bob-uid", "text": "hi", "client_msg_id": "m1"}),
+    );
+    bridge.dispatch_ui_action(UiAction::SelectDmConversation("bob-uid".into()));
+    let receipt = |b: &ClientUiBridge| tab(b).messages[0].receipt;
+    event(
+        &mut bridge,
+        "dm_delivered",
+        json!({"client_msg_id": "other"}),
+    );
+    assert_ne!(receipt(&bridge), Some(DeliveryReceipt::Delivered));
+    event(&mut bridge, "dm_delivered", json!({"client_msg_id": "m1"}));
+    assert_eq!(receipt(&bridge), Some(DeliveryReceipt::Delivered));
+    event(&mut bridge, "dm_read", json!({"client_msg_id": "m1"}));
+    event(&mut bridge, "dm_delivered", json!({"client_msg_id": "m1"}));
+    assert_eq!(receipt(&bridge), Some(DeliveryReceipt::Read));
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn member_events_update_the_roster() {
+    let mut bridge = bridge_with(|_| {});
+    snapshot(&mut bridge, room(1, Some(1)));
+    event(
+        &mut bridge,
+        "status_changed",
+        json!({"client_id": "bob", "status": "away", "message": "lunch"}),
+    );
+    event(
+        &mut bridge,
+        "nickname_changed",
+        json!({"client_id": "bob", "nickname": "Bobby"}),
+    );
+    event(
+        &mut bridge,
+        "priority_speaker_changed",
+        json!({"client_id": "bob", "channel_id": 1, "active": true}),
+    );
+    let bob = member(&bridge, "bob");
+    assert_eq!(bob.presence, PresenceStatus::Away);
+    assert_eq!(
+        (bob.status_message.as_str(), bob.nickname.as_str()),
+        ("lunch", "Bobby")
+    );
+    assert!(bob.priority_speaker);
+    event(
+        &mut bridge,
+        "channel_updated",
+        json!({"channel_id": 1, "recording": true, "topic": "t"}),
+    );
+    let ch = &tab(&bridge).channels[0];
+    assert_eq!(
+        (ch.recording, ch.topic.as_str(), ch.name.as_str()),
+        (true, "t", "A")
+    );
+    event(&mut bridge, "channel_updated", json!({"channel_id": 1}));
+    assert!(!tab(&bridge).channels[0].recording);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn dismissed_announcement_stays_away_until_its_text_changes() {
+    let mut bridge = bridge_with(|_| {});
+    event(&mut bridge, "announcement", json!({"text": "Maintenance"}));
+    assert_eq!(tab(&bridge).announcement.as_deref(), Some("Maintenance"));
+    bridge.dispatch_ui_action(UiAction::DismissAnnouncement);
+    event(&mut bridge, "announcement", json!({"text": "Maintenance"}));
+    assert_eq!(tab(&bridge).announcement, None);
+    event(&mut bridge, "announcement", json!({"text": "Done"}));
+    assert_eq!(tab(&bridge).announcement.as_deref(), Some("Done"));
+    event(
+        &mut bridge,
+        "announcement",
+        json!({"text": "Soon", "transient": true}),
+    );
+    assert_eq!(tab(&bridge).announcement.as_deref(), Some("Done"));
+    event(&mut bridge, "announcement", json!({"text": ""}));
+    assert_eq!(tab(&bridge).announcement, None);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mention_is_one_notification_and_counts_in_the_channel() {
+    let mut bridge = bridge_with(|_| {});
+    snapshot(&mut bridge, room(1, Some(1)));
+    event(
+        &mut bridge,
+        "chat",
+        json!({"id": 5, "channel_id": 2, "from": "Bob", "from_unique_id": "bob-uid",
+            "text": "@Me hi", "mentions": ["me-uid"]}),
+    );
+    let ui = bridge.ui_state();
+    assert_eq!(ui.notifications.len(), 1);
+    assert_eq!(ui.notifications[0].event, "mention");
+    let ch = tab(&bridge).channels.iter().find(|c| c.id == 2).unwrap();
+    assert_eq!((ch.unread_count, ch.mention_count), (1, 1));
+    // Deleting the message takes its notification along.
+    event(
+        &mut bridge,
+        "chat_deleted",
+        json!({"message_id": 5, "channel_id": 2}),
+    );
+    assert!(bridge.ui_state().notifications.is_empty());
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_replayed_tab_lists_history_without_announcing_it() {
+    let (mut bridge, audio) = with_sound();
+    let app_event = |b: &mut ClientUiBridge, name: &str| {
+        b.apply_app_event_for_tab(Some(TAB), name, &json!(TAB));
+    };
+    app_event(&mut bridge, "tab_reset");
+    snapshot(&mut bridge, room(1, Some(2)));
+    event(
+        &mut bridge,
+        "user_moved",
+        json!({"client_id": "bob", "unique_id": "bob-uid", "channel_id": 1}),
+    );
+    event(
+        &mut bridge,
+        "poke",
+        json!({"from_nickname": "Bob", "message": "old"}),
+    );
+    app_event(&mut bridge, "tab_replay_done");
+    frames(&mut bridge, 500).await;
+    assert_eq!(heard(&audio), Vec::<String>::new());
+    assert!(bridge.ui_state().incoming_pokes.is_empty());
+    assert!(bridge.ui_state().toasts.is_empty());
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_ban_names_the_reason_and_stops_reconnecting() {
+    let (mut bridge, audio) = with_sound();
+    snapshot(&mut bridge, room(1, None));
+    event(
+        &mut bridge,
+        "kicked",
+        json!({"client_id": "me", "ban": true, "from_server": true, "reason": "spam"}),
+    );
+    frames(&mut bridge, 400).await;
+    assert_eq!(heard(&audio).len(), 1);
+    assert_eq!(
+        bridge.ui_state().notifications[0].body,
+        "You were banned from the server. Reason: spam"
+    );
+    bridge.apply_app_event_for_tab(Some(TAB), "tab_disconnected", &json!(TAB));
+    assert!(!tab(&bridge).reconnecting);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_muted_microphone_silences_everything_but_pokes_and_mute_feedback() {
+    let (mut bridge, audio) = with_sound();
+    snapshot(&mut bridge, room(1, Some(2)));
+    frames(&mut bridge, 1500).await;
+    heard(&audio);
+    bridge.dispatch_ui_action(UiAction::ToggleMicMute);
+    // Long enough for the announcement to end; it outranks the poke.
+    frames(&mut bridge, 2500).await;
+    let feedback = heard(&audio);
+    assert_eq!(feedback.len(), 1, "{feedback:?}");
+
+    event(
+        &mut bridge,
+        "chat",
+        json!({"id": 9, "direct": true, "from": "Bob", "from_unique_id": "bob-uid", "text": "hi"}),
+    );
+    event(
+        &mut bridge,
+        "user_moved",
+        json!({"client_id": "bob", "unique_id": "bob-uid", "channel_id": 1}),
+    );
+    frames(&mut bridge, 300).await;
+    assert_eq!(heard(&audio), Vec::<String>::new());
+    assert_eq!(bridge.ui_state().notifications.len(), 2);
+
+    event(&mut bridge, "poke", json!({"from_nickname": "Bob"}));
+    frames(&mut bridge, 300).await;
+    assert_eq!(heard(&audio).len(), 1);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn quiet_hours_silence_sounds_speech_and_popups() {
+    let (mut bridge, audio) = with_sound();
+    snapshot(&mut bridge, room(1, Some(2)));
+    frames(&mut bridge, 1500).await;
+    heard(&audio);
+    let secs = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let local = secs / 60 + noxa_client_win32::local_offset_minutes(secs);
+    let clock = |m: i64| format!("{:02}:{:02}", m.rem_euclid(1440) / 60, m.rem_euclid(60));
+    bridge
+        .app()
+        .update_settings(|s| {
+            s.dnd_from = clock(local - 1);
+            s.dnd_to = clock(local + 10);
+        })
+        .unwrap();
+    event(
+        &mut bridge,
+        "user_moved",
+        json!({"client_id": "bob", "unique_id": "bob-uid", "channel_id": 1}),
+    );
+    event(
+        &mut bridge,
+        "chat",
+        json!({"id": 3, "channel_id": 1, "from": "Bob", "from_unique_id": "bob-uid", "text": "x"}),
+    );
+    event(
+        &mut bridge,
+        "server_shutdown_scheduled",
+        json!({"seconds": 60}),
+    );
+    frames(&mut bridge, 400).await;
+    assert_eq!(heard(&audio), Vec::<String>::new());
+    assert!(bridge.ui_state().toasts.is_empty());
+    assert_eq!(bridge.ui_state().notifications.len(), 3);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn join_and_connection_popups_have_their_own_switches() {
+    for on in [true, false] {
+        let mut bridge = bridge_with(|_| {});
+        bridge
+            .app()
+            .update_settings(|s| {
+                s.notify_join_leave = on;
+                s.notify_connection = on;
+            })
+            .unwrap();
+        snapshot(&mut bridge, room(1, Some(2)));
+        bridge.ui_state_mut().toasts.clear();
+        event(
+            &mut bridge,
+            "user_moved",
+            json!({"client_id": "bob", "unique_id": "bob-uid", "channel_id": 1}),
+        );
+        assert_eq!(bridge.ui_state().toasts.len(), usize::from(on));
+        bridge.apply_app_event_for_tab(Some(TAB), "tab_disconnected", &json!(TAB));
+        assert_eq!(bridge.ui_state().toasts.len(), 2 * usize::from(on));
+        bridge.shutdown().await;
+    }
 }

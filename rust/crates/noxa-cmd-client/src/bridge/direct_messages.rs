@@ -15,6 +15,7 @@ use noxa_ui::{
 };
 use serde_json::Value;
 
+use super::activity::preview_line;
 use super::channels::initials_of;
 use super::chat::current_view_scope;
 use super::chat_tools::message_preview;
@@ -189,6 +190,7 @@ impl ClientUiBridge {
         let (clean_text, attachments) = extract_file_attachments(&plain);
         let preview = message_preview(&plain);
         let editable = rec.is_self && !is_group && !rec.logical_id.is_empty();
+        let (ttl, _, expired) = noxa_client::ratchet::ratchet_body_disappearing(&rec.body);
         let item = ChatMessageItem {
             id,
             author_uid: rec.sender.clone(),
@@ -201,6 +203,7 @@ impl ClientUiBridge {
             e2ee_state: E2eeBadgeState::Encrypted,
             attachments,
             read_only: !editable,
+            unquotable: ttl > 0 || expired,
             ..Default::default()
         };
         let msg_scope = ChatScope::Dm(dm_id.clone());
@@ -278,10 +281,11 @@ impl ClientUiBridge {
                 srv.unread_count = srv.unread_count.saturating_add(1);
             }
             let title = sanitize_display_text(&author_name);
-            self.push_notification(&title, &preview, "");
-            self.push_toast(&title, &preview, ToastTone::Info);
-            self.maybe_show_native_toast(&tab_id, &dm_id, &title, &preview, true);
-            self.play_sound_cue("dm");
+            if !is_group || !self.is_conversation_muted(&dm_id) {
+                let preview = preview_line(&plain);
+                self.notify_message(&tab_id, &dm_id, &title, &preview, "", 0);
+            }
+            self.clear_typing(&tab_id, &rec.sender);
         }
         if is_new {
             self.sync_unread_tray();
@@ -506,7 +510,13 @@ impl ClientUiBridge {
                 ..Default::default()
             });
         }
-        if !is_self {
+        let client_msg_id = obj
+            .get("client_msg_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if is_self {
+            self.track_own_dm(tab_id, client_msg_id, id);
+        } else {
             if !view_matches {
                 srv.unread_count = srv.unread_count.saturating_add(1);
             }
@@ -517,10 +527,13 @@ impl ClientUiBridge {
                 .find(|d| d.id == dm_id)
                 .map(|d| d.last_timestamp.clone())
                 .unwrap_or_default();
-            self.push_notification(&title, &text, &ts_label);
-            self.push_toast(&title, &text, ToastTone::Info);
-            self.maybe_show_native_toast(tab_id, &dm_id, &title, &text, true);
-            self.play_sound_cue("dm");
+            self.dm_received(tab_id, author_uid, client_msg_id);
+            if obj.get("offline").and_then(Value::as_bool) == Some(true) {
+                self.batch_offline_dm(tab_id, &dm_id, &title);
+            } else {
+                let preview = preview_line(&text);
+                self.notify_message(tab_id, &dm_id, &title, &preview, &ts_label, 0);
+            }
         }
         self.sync_unread_tray();
     }
@@ -552,6 +565,7 @@ impl ClientUiBridge {
     ) {
         match result {
             Ok(res) => {
+                self.catch_up_groups(&tab_id, &res.conversations);
                 self.merge_conversations_list(&tab_id, res.conversations);
             }
             Err(err) => {
@@ -893,6 +907,7 @@ impl ClientUiBridge {
                 } else {
                     String::new()
                 };
+                let unquotable = entry.deleted || entry.redacted || entry.expired || entry.ttl > 0;
                 let raw_body = if entry.deleted || entry.redacted {
                     "[Message deleted]".to_owned()
                 } else {
@@ -941,6 +956,7 @@ impl ClientUiBridge {
                     },
                     attachments,
                     read_only: true,
+                    unquotable,
                     ..Default::default()
                 });
             }
@@ -949,7 +965,7 @@ impl ClientUiBridge {
         self.refresh_active_server_messages();
     }
 
-    fn merge_conversations_list(
+    pub(super) fn merge_conversations_list(
         &mut self,
         tab_id: &str,
         conversations: Vec<noxa_netproto::Conversation>,
@@ -1002,7 +1018,7 @@ impl ClientUiBridge {
         }
     }
 
-    fn merge_conversation_history(
+    pub(super) fn merge_conversation_history(
         &mut self,
         tab_id: &str,
         conversation_id: &str,
