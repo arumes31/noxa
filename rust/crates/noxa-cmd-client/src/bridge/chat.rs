@@ -31,6 +31,7 @@ use super::helpers::{
     shorten_uid,
 };
 use super::polls::poll_from_text;
+use super::subscriptions::subscribe;
 use super::{ChatScope, ClientUiBridge, PendingConfirmAction};
 
 pub(super) fn extract_message_text(payload: &Value) -> String {
@@ -1542,6 +1543,7 @@ impl ClientUiBridge {
         if self.channel_history_loaded.contains(&key)
             || self.channel_history_in_flight.contains(&key)
         {
+            self.follow_channel(tab_id, channel_id);
             return;
         }
         self.fetch_channel_history_for_tab(tab_id, channel_id, 0);
@@ -1552,11 +1554,16 @@ impl ClientUiBridge {
         if !self.channel_history_in_flight.insert(key.clone()) {
             return;
         }
+        let follow = self.wants_subscription(tab_id, channel_id);
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         let tid = tab_id.to_owned();
         if !self.spawn_task(async move {
+            if follow {
+                // First, because the answer brings the key of the channel.
+                subscribe(&app, &tid, channel_id).await;
+            }
             let result = app
                 .chat_history_for_tab(&tid, channel_id, before_id, CHANNEL_PAGE as i64)
                 .await;
