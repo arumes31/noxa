@@ -13,8 +13,9 @@ use rustix::event::{PollFd, PollFlags, poll};
 /// Blocking UDP socket whose receive waits for a limited time, so that a media
 /// loop can run its timers in between.
 ///
-/// Windows can lose a datagram that arrives while a receive with a socket read
-/// timeout gives up. There the socket never blocks and the wait is separate.
+/// On Windows a datagram that arrives while a receive with a socket read timeout
+/// gives up can be lost, and its length is written to the stack after the call
+/// has returned. There the socket never blocks and the wait is separate.
 #[derive(Debug)]
 pub struct TimedUdpSocket {
     socket: UdpSocket,

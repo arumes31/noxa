@@ -8,6 +8,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use noxa_traffic::udp::TimedUdpSocket;
+
 use crate::tofu::{join_host_port, normalize_server_addr, split_host_port};
 
 /// Default noXa control-channel port (`client/srv.go`).
@@ -362,18 +364,18 @@ fn send_dns_query(
     };
     let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("bind udp socket: {e}"))?;
     let timeout = remaining_budget(deadline, RESOLV_QUERY_TIMEOUT)?;
-    sock.set_read_timeout(Some(timeout))
-        .map_err(|e| format!("set udp read timeout: {e}"))?;
     sock.set_write_timeout(Some(timeout))
         .map_err(|e| format!("set udp write timeout: {e}"))?;
     sock.connect(ns)
         .map_err(|e| format!("connect nameserver {ns}: {e}"))?;
     sock.send(query)
         .map_err(|e| format!("send dns query to {ns}: {e}"))?;
+    let sock =
+        TimedUdpSocket::new(sock, timeout).map_err(|e| format!("set udp read timeout: {e}"))?;
 
     let mut buf = vec![0u8; 4096];
-    let n = sock
-        .recv(&mut buf)
+    let (n, _) = sock
+        .recv_from(&mut buf)
         .map_err(|e| format!("recv dns response from {ns}: {e}"))?;
     buf.truncate(n);
 
