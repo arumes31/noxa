@@ -666,7 +666,7 @@ impl ToastBackend for Win32ToastBackend {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
-mod win32_impl {
+pub(crate) mod win32_impl {
     use std::collections::HashMap;
     use std::io;
     use std::mem;
@@ -1164,7 +1164,7 @@ mod win32_impl {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn find_main_window(include_hidden: bool) -> HWND {
+    pub(crate) fn find_main_window(include_hidden: bool) -> HWND {
         // SAFETY: `GetCurrentProcessId` returns the current process ID.
         let pid = unsafe { GetCurrentProcessId() };
         let mut search = WindowSearch {

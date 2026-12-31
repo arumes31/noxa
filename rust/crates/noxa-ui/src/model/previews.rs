@@ -1,10 +1,10 @@
-//! Loaded link previews of one server tab.
+//! Loaded link previews and the inline video player of one server tab.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use egui::{ColorImage, TextureHandle};
+use egui::{ColorImage, LayerId, Rect, TextureHandle};
 
 use super::links::PreviewKey;
 
@@ -73,11 +73,35 @@ impl std::fmt::Debug for PreviewEntry {
     }
 }
 
+/// The one playing video. It exists only after the user pressed play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoPlayer {
+    pub message_id: u64,
+    /// Exact 11-character YouTube ID.
+    pub video_id: String,
+    /// Opened by "Open in browser".
+    pub url: String,
+}
+
+/// Where the video was drawn in this frame, in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerArea {
+    pub rect: Rect,
+    /// Part of `rect` inside the scroll area.
+    pub clip: Rect,
+    pub layer: LayerId,
+}
+
 /// Previews of one server tab. Disabled until the host confirms the privacy setting.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct LinkPreviews {
     pub enabled: bool,
     pub entries: HashMap<PreviewKey, PreviewEntry>,
+    pub player: Option<VideoPlayer>,
+    /// Set while the video is on screen; the host takes it after every frame.
+    pub player_area: Option<PlayerArea>,
+    /// Scrolls the chat to the video once.
+    pub reveal_player: bool,
     /// Picture shown full size.
     pub lightbox: Option<PreviewKey>,
 }

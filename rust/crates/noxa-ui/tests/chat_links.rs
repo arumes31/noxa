@@ -83,11 +83,11 @@ impl Harness {
         (out, actions)
     }
 
-    /// Id and bounds of the accessible node with this role and name.
+    /// Id and bounds of the topmost accessible node with this role and name.
     fn find(&mut self, role: Role, name: &str) -> Option<(egui::accesskit::NodeId, Rect)> {
         let (out, _) = self.frame(vec![]);
         let update = out.platform_output.accesskit_update?;
-        update.nodes.iter().find_map(|(id, node)| {
+        let nodes = update.nodes.iter().filter_map(|(id, node)| {
             let matches =
                 node.role() == role && (node.label() == Some(name) || node.value() == Some(name));
             let b = node.bounds().filter(|_| matches)?;
@@ -96,7 +96,8 @@ impl Harness {
                 Pos2::new(b.x1 as f32, b.y1 as f32),
             );
             Some((*id, rect))
-        })
+        });
+        nodes.min_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()))
     }
 
     fn node(&mut self, role: Role, name: &str) -> Option<Rect> {
@@ -516,4 +517,123 @@ fn cards_of_two_providers_with_the_same_id_open_their_own_page() {
     let post = h.node(Link, "Open post on X: X post").unwrap();
     let actions = h.click(post.center(), PointerButton::Primary);
     assert_eq!(opened(&actions), ["https://x.com/i/status/12345"]);
+}
+
+#[test]
+fn a_video_plays_in_the_chat_only_after_the_click() {
+    let mut h = Harness::new(&[VIDEO, "https://youtu.be/aqz-KE-bpKQ"]);
+    assert!(h.node(Role::Button, "Play YouTube video").is_none(), "off");
+    h.previews().enabled = true;
+    h.frame(vec![]);
+    let first = h.node(Role::Button, "Play YouTube video").unwrap();
+    h.frame(vec![Event::PointerMoved(first.center())]);
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.previews().player, None, "resting on it plays nothing");
+
+    let actions = h.click(first.center(), PointerButton::Primary);
+    assert!(opened(&actions).is_empty(), "the browser stays closed");
+    let playing = h.previews().player.clone().unwrap();
+    assert_eq!(playing.message_id, 1);
+    h.previews().player_area = None;
+    h.frame(vec![]);
+    let area = h.previews().player_area.take().unwrap();
+    assert!((area.rect.aspect_ratio() - 16.0 / 9.0).abs() < 0.01 && area.rect.width() <= 640.0);
+    assert!(area.rect.contains_rect(area.clip));
+
+    // Only one video plays: starting the other one ends this one.
+    h.click_node(Role::Button, "Play YouTube video");
+    let second = h.previews().player.clone().unwrap();
+    assert_eq!(second.video_id, "aqz-KE-bpKQ");
+    h.frame(vec![]);
+    h.click_node(Role::Button, "Stop video");
+    assert_eq!(h.previews().player, None);
+    h.previews().player_area = None;
+    h.frame(vec![]);
+    assert_eq!(h.previews().player_area, None);
+
+    h.click_node(Role::Button, "Play YouTube video");
+    h.frame(vec![]);
+    let actions = h.click_node(Role::Button, "Open in browser");
+    assert_eq!(opened(&actions).len(), 1);
+    assert_eq!(h.previews().player, None);
+}
+
+#[test]
+fn a_video_follows_scrolling_and_ends_at_the_edge_of_the_chat() {
+    let mut texts = vec![VIDEO];
+    texts.extend(["filler"; 40]);
+    texts.push(VIDEO);
+    let mut h = Harness::new(&texts);
+    h.previews().enabled = true;
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    h.click_node(Role::Button, "Play YouTube video");
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    let start = h.previews().player_area.take().unwrap();
+    let mut cut = false;
+    let mut last_top = start.rect.top();
+    for _ in 0..60 {
+        h.frame(vec![
+            Event::PointerMoved(start.rect.center()),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 40.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let Some(area) = h.previews().player_area.take() else {
+            break;
+        };
+        assert!(area.rect.top() >= last_top, "follows the messages");
+        last_top = area.rect.top();
+        cut |= area.clip.is_positive() && area.clip.height() < area.rect.height();
+    }
+    assert!(cut, "is cut off at the edge");
+    h.frame(vec![]);
+    let area = h.previews().player_area.take();
+    assert!(area.is_none_or(|a| !a.clip.is_positive()), "scrolled away");
+    assert!(h.previews().player.is_some(), "but not stopped");
+    // Full screen ends with this, also when the chat is at its end.
+    h.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -100_000.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    }]);
+    for _ in 0..60 {
+        h.frame(vec![]);
+    }
+    h.previews().player.as_mut().unwrap().message_id = 1;
+    h.previews().player_area = None;
+    h.frame(vec![]);
+    let area = h.previews().player_area.take();
+    assert!(area.is_none_or(|a| !a.clip.is_positive()), "at the end");
+    h.previews().reveal_player = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let area = h.previews().player_area.take().unwrap();
+    assert!(area.clip.height() > 100.0, "back in view");
+}
+
+#[test]
+fn headings_and_tables_keep_their_links() {
+    let mut h = Harness::new(&[
+        "# See [docs](https://a.example/docs)\n| Name | Page |\n|---|---|\n| **one** | https://a.example/one |",
+    ]);
+    let title = h.node(Link, "docs").unwrap();
+    let cell = h.node(Link, "https://a.example/one").unwrap();
+    assert!(title.height() > cell.height(), "headings are larger");
+    let actions = h.click(cell.center(), PointerButton::Primary);
+    assert_eq!(opened(&actions), ["https://a.example/one"]);
+    let one = h.node(Role::Label, "one").unwrap();
+    assert!((one.center().y - cell.center().y).abs() < 3.0, "same row");
+    assert!(one.right() < cell.left());
 }

@@ -3,15 +3,14 @@
 use egui::{CornerRadius, Id, Ui, vec2};
 
 use super::link_preview::{LinkContext, link_hover_card};
-use crate::model::{
-    UiAction, autolink_len, has_hover_card, is_link_boundary, link_host, markdown_link,
-    sanitize_display_text,
-};
+use crate::model::markdown::{Block, Kind, Look, Span, parse_blocks, parse_spans};
+use crate::model::{UiAction, has_hover_card, link_host, sanitize_display_text};
 use crate::theme::Theme;
 use crate::widgets::{Icon, icon_button_sized};
 
-/// Render selectable message text with fenced code blocks (with Copy button),
-/// inline `` `code` ``, `**bold**`, `@mention` accent pills, and clickable links.
+/// Render selectable message text with fenced code blocks (with Copy button), headings,
+/// tables, inline `` `code` ``, `**bold**`, `*italic*`, `__underline__`, `~~struck~~`,
+/// `@mention` accent pills, and clickable links.
 /// Without `link` (private messages) no link is ever looked up.
 pub(super) fn render_rich_message_body(
     ui: &mut Ui,
@@ -24,8 +23,9 @@ pub(super) fn render_rich_message_body(
     // Fast path for plain text without markdown syntax or mentions
     if !text.contains("```")
         && !text.contains('`')
-        && !text.contains("**")
-        && !text.contains('@')
+        && !text.contains(['*', '@', '#', '|'])
+        && !text.contains("__")
+        && !text.contains("~~")
         && !text.contains("://")
     {
         ui.add(
@@ -46,7 +46,7 @@ pub(super) fn render_rich_message_body(
         if let Some(start) = rest.find("```") {
             let before = &rest[..start];
             if !before.trim().is_empty() {
-                render_inline_formatted_text(ui, theme, before, link.as_deref_mut(), actions);
+                render_blocks(ui, theme, before, link.as_deref_mut(), actions);
             }
             let after_open = &rest[start + 3..];
             if let Some(end) = after_open.find("```") {
@@ -61,17 +61,11 @@ pub(super) fn render_rich_message_body(
                     rest = stripped;
                 }
             } else {
-                render_inline_formatted_text(
-                    ui,
-                    theme,
-                    &rest[start..],
-                    link.as_deref_mut(),
-                    actions,
-                );
+                render_blocks(ui, theme, &rest[start..], link.as_deref_mut(), actions);
                 break;
             }
         } else {
-            render_inline_formatted_text(ui, theme, rest, link.as_deref_mut(), actions);
+            render_blocks(ui, theme, rest, link.as_deref_mut(), actions);
             break;
         }
     }
@@ -132,134 +126,172 @@ fn render_code_block(
         });
 }
 
-/// One run of message text with a single look.
-#[derive(Debug, PartialEq, Eq)]
-enum Span<'a> {
-    Text(&'a str),
-    Bold(&'a str),
-    Code(&'a str),
-    Mention(&'a str),
-    Link {
-        label: &'a str,
-        url: &'a str,
-        bold: bool,
-        image: bool,
-    },
-}
-
-/// Splits `text` into formatted runs. With `bold`, only links are looked for.
-fn parse_spans(text: &str, bold: bool) -> Vec<Span<'_>> {
-    let plain = |run| {
-        if bold {
-            Span::Bold(run)
-        } else {
-            Span::Text(run)
-        }
-    };
-    let bytes = text.as_bytes();
-    let mut spans = Vec::new();
-    let mut i = 0usize;
-    let mut plain_start = 0usize;
-    while i < bytes.len() {
-        let rest = &text[i..];
-        // What starts here, and how many bytes it takes.
-        let mut found: Option<(Vec<Span<'_>>, usize)> = None;
-        if matches!(bytes[i], b'[' | b'!')
-            && let Some(link) = markdown_link(rest)
-        {
-            let label = if link.label.is_empty() {
-                link.url
-            } else {
-                link.label
-            };
-            let span = Span::Link {
-                label,
-                url: link.url,
-                bold,
-                image: link.image,
-            };
-            found = Some((vec![span], link.len));
-        } else if matches!(bytes[i], b'h' | b'H')
-            && is_link_boundary(text, i)
-            && let Some(len) = autolink_len(rest)
-        {
-            let url = &rest[..len];
-            let span = Span::Link {
-                label: url,
-                url,
-                bold,
-                image: false,
-            };
-            found = Some((vec![span], len));
-        } else if !bold
-            && bytes[i] == b'`'
-            && let Some(end) = rest[1..].find('`')
-            && end > 0
-        {
-            found = Some((vec![Span::Code(&rest[1..=end])], end + 2));
-        } else if !bold
-            && let Some(inner) = rest.strip_prefix("**")
-            && let Some(end) = inner.find("**")
-            && end > 0
-        {
-            found = Some((parse_spans(&inner[..end], true), end + 4));
-        } else if !bold && bytes[i] == b'@' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-            let name = rest[1..]
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                .count();
-            if name > 0 {
-                found = Some((vec![Span::Mention(&rest[..=name])], name + 1));
-            }
-        }
-        match found {
-            Some((run, len)) => {
-                if i > plain_start {
-                    spans.push(plain(&text[plain_start..i]));
-                }
-                spans.extend(run);
-                i += len;
-                plain_start = i;
-            }
-            None => i += rest.chars().next().map_or(1, char::len_utf8),
-        }
-    }
-    if plain_start < text.len() {
-        spans.push(plain(&text[plain_start..]));
-    }
-    spans
-}
-
-fn render_inline_formatted_text(
+fn render_blocks(
     ui: &mut Ui,
     theme: &Theme,
     text: &str,
     mut link: Option<&mut LinkContext<'_>>,
     actions: &mut Vec<UiAction>,
 ) {
-    let c = &theme.colors;
-    let fmt = |span: &Span<'_>| {
-        let mut format = egui::TextFormat {
-            font_id: theme.typography.body_font(theme.typography.body),
-            color: c.text,
-            ..Default::default()
-        };
-        match span {
-            Span::Text(_) | Span::Link { .. } => {}
-            Span::Bold(_) => format.font_id = theme.typography.bold_font(theme.typography.body),
-            Span::Code(_) => {
-                format.font_id = theme.typography.mono_font(theme.typography.sm);
-                format.color = c.accent;
-                format.background = c.bg_panel;
+    let size = theme.typography.body;
+    for block in parse_blocks(text) {
+        match block {
+            Block::Text(run) => {
+                let style = (size, Look::default());
+                render_inline(ui, theme, run, style, link.as_deref_mut(), actions);
             }
-            Span::Mention(_) => {
-                format.font_id = theme.typography.semibold_font(theme.typography.body);
-                format.color = c.accent;
-                format.background = c.accent_dim;
+            Block::Heading(level, title) => {
+                let scale = match level {
+                    1 => 1.3,
+                    2 => 1.18,
+                    3 => 1.08,
+                    _ => 1.0,
+                };
+                let bold = Look {
+                    bold: true,
+                    ..Default::default()
+                };
+                render_inline(
+                    ui,
+                    theme,
+                    title,
+                    (size * scale, bold),
+                    link.as_deref_mut(),
+                    actions,
+                );
             }
+            Block::Table(rows) => render_table(ui, theme, &rows, link.as_deref_mut(), actions),
         }
-        format
+    }
+}
+
+/// Wider columns wrap; tables wider than the chat scroll sideways.
+const MAX_COLUMN: f32 = 320.0;
+
+fn render_table(
+    ui: &mut Ui,
+    theme: &Theme,
+    rows: &[Vec<String>],
+    mut link: Option<&mut LinkContext<'_>>,
+    actions: &mut Vec<UiAction>,
+) {
+    let c = &theme.colors;
+    let size = theme.typography.body * 0.93;
+    let pad = vec2(8.0, 3.0);
+    let look = |row: usize| Look {
+        bold: row == 0,
+        ..Default::default()
     };
+    let mut widths = vec![0.0f32; rows.first().map_or(0, Vec::len)];
+    for (r, row) in rows.iter().enumerate() {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            let mut job = egui::text::LayoutJob::default();
+            for span in parse_spans(cell, look(r)) {
+                job.append(span.text, 0.0, span_format(theme, &span, size));
+            }
+            // One point more, so that rounding never breaks the last word.
+            let text = ui.fonts_mut(|f| f.layout_job(job)).size().x.ceil() + 1.0;
+            *width = width.max(text.clamp(8.0, MAX_COLUMN));
+        }
+    }
+    let id = ui.next_auto_id();
+    ui.push_id(id, |ui| {
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            let origin = ui.cursor().min;
+            let total = widths.iter().map(|w| w + 2.0 * pad.x).sum::<f32>();
+            let header = ui.painter().add(egui::Shape::Noop);
+            let mut lines = vec![origin.y];
+            for (r, row) in rows.iter().enumerate() {
+                let top = lines[r];
+                let mut bottom = top + size + 2.0 * pad.y;
+                let mut x = origin.x;
+                for (width, cell) in widths.iter().zip(row) {
+                    let area = egui::Rect::from_min_size(
+                        egui::pos2(x, top) + pad,
+                        vec2(*width, f32::INFINITY),
+                    );
+                    let used = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                            let style = (size, look(r));
+                            render_inline(ui, theme, cell, style, link.as_deref_mut(), actions);
+                        })
+                        .response
+                        .rect;
+                    if !cell.is_empty() {
+                        bottom = bottom.max(used.bottom() + pad.y);
+                    }
+                    x += width + 2.0 * pad.x;
+                }
+                lines.push(bottom);
+            }
+            let bottom = lines[rows.len()];
+            let table = egui::Rect::from_min_max(origin, egui::pos2(origin.x + total, bottom));
+            let head = egui::Rect::from_min_max(table.min, egui::pos2(table.right(), lines[1]));
+            ui.painter()
+                .set(header, egui::Shape::rect_filled(head, 0.0, c.bg_panel));
+            for y in lines {
+                ui.painter().hline(table.x_range(), y, c.border_stroke());
+            }
+            let mut x = table.left();
+            ui.painter().vline(x, table.y_range(), c.border_stroke());
+            for width in &widths {
+                x += width + 2.0 * pad.x;
+                ui.painter().vline(x, table.y_range(), c.border_stroke());
+            }
+            ui.advance_cursor_after_rect(table);
+        });
+    });
+}
+
+fn span_format(theme: &Theme, span: &Span<'_>, size: f32) -> egui::TextFormat {
+    let (c, fonts) = (&theme.colors, &theme.typography);
+    let (font_id, color, background) = match span.kind {
+        Kind::Code => (
+            fonts.mono_font(size * fonts.sm / fonts.body),
+            c.accent,
+            c.bg_panel,
+        ),
+        Kind::Mention => (fonts.semibold_font(size), c.accent, c.accent_dim),
+        Kind::Text | Kind::Link { .. } => {
+            let font = if span.look.bold {
+                fonts.bold_font(size)
+            } else {
+                fonts.body_font(size)
+            };
+            let link = matches!(span.kind, Kind::Link { .. });
+            (
+                font,
+                if link { c.accent } else { c.text },
+                egui::Color32::TRANSPARENT,
+            )
+        }
+    };
+    let line = |on: bool| {
+        if on {
+            egui::Stroke::new(1.0, color)
+        } else {
+            egui::Stroke::NONE
+        }
+    };
+    egui::TextFormat {
+        font_id,
+        color,
+        background,
+        italics: span.look.italic,
+        underline: line(span.look.underline),
+        strikethrough: line(span.look.strike),
+        ..Default::default()
+    }
+}
+
+fn render_inline(
+    ui: &mut Ui,
+    theme: &Theme,
+    text: &str,
+    (size, look): (f32, Look),
+    mut link: Option<&mut LinkContext<'_>>,
+    actions: &mut Vec<UiAction>,
+) {
     let show = |ui: &mut Ui, job: &mut egui::text::LayoutJob| {
         if !job.is_empty() {
             ui.add(
@@ -270,28 +302,21 @@ fn render_inline_formatted_text(
         }
     };
 
-    let spans = parse_spans(text, false);
-    let has_links = spans.iter().any(|s| matches!(s, Span::Link { .. }));
+    let spans = parse_spans(text, look);
+    let has_links = spans.iter().any(|s| matches!(s.kind, Kind::Link { .. }));
     let mut render = |ui: &mut Ui| {
         let mut job = egui::text::LayoutJob::default();
         for span in &spans {
-            match *span {
-                Span::Text(run) | Span::Bold(run) | Span::Code(run) | Span::Mention(run) => {
-                    job.append(run, 0.0, fmt(span));
-                }
-                Span::Link {
-                    label,
-                    url,
-                    bold,
-                    image,
-                } => {
-                    show(ui, &mut job);
-                    let context = link
-                        .as_deref_mut()
-                        .filter(|_| !image && has_hover_card(url));
-                    render_link(ui, theme, (label, url, bold), context, actions);
-                }
-            }
+            let format = span_format(theme, span, size);
+            let Kind::Link { url, image } = span.kind else {
+                job.append(span.text, 0.0, format);
+                continue;
+            };
+            show(ui, &mut job);
+            let context = link
+                .as_deref_mut()
+                .filter(|_| !image && has_hover_card(url));
+            render_link(ui, theme, (span.text, url, format), context, actions);
         }
         show(ui, &mut job);
     };
@@ -313,20 +338,14 @@ fn render_inline_formatted_text(
 fn render_link(
     ui: &mut Ui,
     theme: &Theme,
-    (label, url, bold): (&str, &str, bool),
+    (label, url, format): (&str, &str, egui::TextFormat),
     link: Option<&mut LinkContext<'_>>,
     actions: &mut Vec<UiAction>,
 ) {
-    let font = if bold {
-        theme.typography.bold_font(theme.typography.body)
-    } else {
-        theme.typography.body_font(theme.typography.body)
-    };
-    let resp = ui.link(
-        egui::RichText::new(label)
-            .font(font.clone())
-            .color(theme.colors.accent),
-    );
+    let font = format.font_id.clone();
+    let mut job = egui::text::LayoutJob::default();
+    job.append(label, 0.0, format);
+    let resp = ui.link(job);
     let resp = match link {
         Some(link) if link.previews.enabled => {
             resp.on_hover_ui(|ui| link_hover_card(ui, theme, url, link, actions))
@@ -406,44 +425,6 @@ pub(super) fn link_menu_items(ui: &mut Ui, actions: &mut Vec<UiAction>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn spans_keep_text_around_links() {
-        assert_eq!(
-            parse_spans(
-                "Hi @bob, **see https://a.example/x** or [docs](https://b.example).",
-                false
-            ),
-            [
-                Span::Text("Hi "),
-                Span::Mention("@bob"),
-                Span::Text(", "),
-                Span::Bold("see "),
-                Span::Link {
-                    label: "https://a.example/x",
-                    url: "https://a.example/x",
-                    bold: true,
-                    image: false
-                },
-                Span::Text(" or "),
-                Span::Link {
-                    label: "docs",
-                    url: "https://b.example",
-                    bold: false,
-                    image: false
-                },
-                Span::Text("."),
-            ]
-        );
-        assert_eq!(
-            parse_spans("`https://a.example` é", false),
-            [Span::Code("https://a.example"), Span::Text(" é")]
-        );
-        assert_eq!(
-            parse_spans("[x](javascript:alert(1))", false),
-            [Span::Text("[x](javascript:alert(1))")]
-        );
-    }
 
     #[test]
     fn labels_that_name_another_site_are_marked() {

@@ -25,6 +25,7 @@ use tracing::{info, warn};
 
 use crate::bridge::ClientUiBridge;
 use crate::host::{DesktopWindowHost, HeadlessRunSummary};
+use crate::video_host::VideoHost;
 
 /// Default ADR-001 initial window size in logical points.
 pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
@@ -444,6 +445,7 @@ pub struct NoxaEframeApp {
     initial_opacity_applied: bool,
     window_icon_refreshed_on_focus: bool,
     prev_viewport_minimized: bool,
+    video: VideoHost,
     on_first_frame: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -465,6 +467,7 @@ impl NoxaEframeApp {
             initial_opacity_applied: false,
             window_icon_refreshed_on_focus: false,
             prev_viewport_minimized: false,
+            video: VideoHost::default(),
             on_first_frame: None,
         }
     }
@@ -499,6 +502,7 @@ impl NoxaEframeApp {
         for action in actions {
             bridge.dispatch_rendered_ui_action(action);
         }
+        self.video.sync(ui.ctx(), bridge);
         let persisted_opacity = if !self.initial_opacity_applied {
             Some(normalize_window_opacity(
                 bridge.app().get_settings().window_opacity,
@@ -578,6 +582,10 @@ impl eframe::App for NoxaEframeApp {
             bridge.ui_state_mut().window_maximized = maximized;
         }
 
+        if ctx.input(|i| i.viewport().visible()) == Some(false) {
+            self.video.window_hidden();
+        }
+
         if let Some(minimized) = ctx.input(|i| i.viewport().minimized) {
             let became_minimized = minimized && !self.prev_viewport_minimized;
             self.prev_viewport_minimized = minimized;
@@ -629,6 +637,7 @@ impl eframe::App for NoxaEframeApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.video = VideoHost::default();
         self.shutdown_bridge();
         info!("noxa-client native eframe window closed");
     }
