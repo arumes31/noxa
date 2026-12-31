@@ -71,6 +71,11 @@ pub const CONTROL_TTL_SECONDS: u64 = 120;
 pub const PENDING: Duration = ms(15_000);
 pub const MEMBERSHIP_SETTLE: Duration = ms(5_000);
 const STATUS_THROTTLE: Duration = ms(250);
+/// How long somebody sends without a key we know before it counts as lost.
+const KEY_LOST: Duration = ms(5_000);
+/// The wait after asking for a lost key; it doubles with every try.
+const ASK_AGAIN: Duration = ms(10_000);
+const MAX_ASKS: u32 = 4;
 const RETRY_REKEY_MAX: Duration = ms(2_000);
 
 /// The monotonic and the wall clock at one moment.
@@ -107,6 +112,12 @@ impl MediaScope {
             scope_type: scope_type.to_owned(),
             id,
         }
+    }
+
+    /// The voice channel a control is for.
+    pub(crate) fn channel_of(event: &MediaKeyEvent) -> Option<Self> {
+        let scope = Self::Channel(event.scope.id.parse().ok()?);
+        (scope.valid() && scope.wire() == event.scope).then_some(scope)
     }
 
     fn valid(&self) -> bool {
@@ -333,6 +344,11 @@ fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, String> {
     Ok(out)
 }
 
+fn new_session() -> Result<String, String> {
+    let id = URL_SAFE_NO_PAD.encode(&random::<16>()?[..]);
+    Ok(format!("{id}.{RATCHET_FEATURE}"))
+}
+
 fn uuid_v4() -> Result<String, String> {
     let mut b = random::<16>()?;
     b[6] = b[6] & 0x0f | 0x40;
@@ -360,8 +376,9 @@ fn issued(id: &Id) -> u64 {
     map.get(id).copied().unwrap_or(0)
 }
 
-/// Holds controls that arrive before the engine runs, the newest per
-/// publisher device, for one channel join.
+/// Holds controls that arrive before the engine runs in their scope, the
+/// newest per publisher device: the server may deliver a key for the next
+/// channel before we hear that we were moved there.
 #[derive(Default)]
 pub struct KeyInbox {
     pending: BTreeMap<(String, String, String), (Instant, MediaKeyEvent)>,
@@ -407,12 +424,13 @@ impl KeyInbox {
         Ok(())
     }
 
-    /// Takes everything that has not expired.
-    pub fn drain(&mut self, clock: Clock) -> Vec<MediaKeyEvent> {
-        std::mem::take(&mut self.pending)
-            .into_values()
-            .filter(|(at, e)| Self::fresh(e, *at, clock))
-            .map(|(_, e)| e)
+    /// Takes everything for `scope` that has not expired.
+    pub fn drain(&mut self, scope: &MediaScope, clock: Clock) -> Vec<MediaKeyEvent> {
+        let scope = scope.wire();
+        self.pending
+            .extract_if(.., |_, (_, e)| e.scope == scope)
+            .filter(|(_, (at, e))| Self::fresh(e, *at, clock))
+            .map(|(_, (_, e))| e)
             .collect()
     }
 }
@@ -655,6 +673,10 @@ pub struct KeyEngine {
     status_at: Option<Instant>,
     error: String,
     ignored: BTreeMap<&'static str, u64>,
+
+    /// Tries to get a lost key, per client, and when the next one may run.
+    asks: BTreeMap<String, u32>,
+    ask_at: Instant,
 }
 
 impl KeyEngine {
@@ -687,10 +709,7 @@ impl KeyEngine {
             return Err("encrypted media needs a signed-in device".to_owned());
         }
         let own_id = (own.principal.clone(), own.device.clone());
-        let session = format!(
-            "{}.{RATCHET_FEATURE}",
-            URL_SAFE_NO_PAD.encode(&random::<16>()?[..])
-        );
+        let session = new_session()?;
         let now = clock.mono;
         let mut engine = Self {
             crypto,
@@ -735,6 +754,8 @@ impl KeyEngine {
             status_at: Some(now),
             error: String::new(),
             ignored: BTreeMap::new(),
+            asks: BTreeMap::new(),
+            ask_at: now,
         };
         engine.schedule(Reason::Start, Duration::ZERO, now);
         engine.handle_timeout(clock);
@@ -811,6 +832,8 @@ impl KeyEngine {
             self.publishers.remove(&client);
             self.crypto.forget_receive(&client);
         }
+        let named = |client: &String| self.roster.iter().any(|m| m.client_id == *client);
+        self.asks.retain(|client, _| named(client));
         self.drain_pending(clock);
         let recipients = self.current_recipients();
         let ids: BTreeSet<Id> = recipients.iter().map(Recipient::id).collect();
@@ -1428,6 +1451,44 @@ impl KeyEngine {
         result
     }
 
+    /// Members whose key got lost: they send, but not under a key we have.
+    fn lost(&self) -> Vec<String> {
+        let clients = self.crypto.missing_for(KEY_LOST);
+        let sends_keys = |client: &&str| {
+            let mut each = recipients_of_each(&self.roster, &self.own, &self.scope);
+            each.any(|r| r.client_id == *client && !self.revoked.contains(&r.id()))
+        };
+        clients
+            .filter(|c| self.asks.get(*c).is_none_or(|n| *n < MAX_ASKS))
+            .filter(sends_keys)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Nobody repeats a control that was delivered and then lost. Every client,
+    /// the web one too, sends its key again to a device with a new session.
+    /// shortcut: all members answer, not only the one whose key is missing;
+    /// add a request to the protocol if channels get so big that it matters.
+    fn ask_for_lost_keys(&mut self, clock: Clock) {
+        let now = clock.mono;
+        if self.ask_at > now || self.is_invisible() {
+            return;
+        }
+        let lost = self.lost();
+        let Some(tries) = lost.iter().map(|c| self.asks.get(c).unwrap_or(&0)).max() else {
+            return;
+        };
+        self.ask_at = now + ASK_AGAIN * 2u32.pow(*tries);
+        let Ok(session) = new_session() else { return };
+        tracing::debug!("asking again for the keys of {} members", lost.len());
+        self.session = session;
+        self.crypto.forget_missing();
+        for client in lost {
+            *self.asks.entry(client).or_default() += 1;
+        }
+        self.schedule(Reason::Renewal, DEBOUNCE, now);
+    }
+
     /// The roster names this device for this client, in this scope.
     fn bound(&self, client: &str, principal: &str, device: &str) -> bool {
         self.roster
@@ -1507,6 +1568,7 @@ impl KeyEngine {
             return self.ignore("install");
         }
         state.installed = epoch;
+        self.asks.remove(&client);
         if previous != 0 {
             // Installing already retired what is older than MAX_EPOCHS keys.
             let mut theirs = self.grace.iter().filter(|g| g.1 == client);
@@ -1647,6 +1709,7 @@ impl KeyEngine {
             self.run_retry,
             self.settle_at,
             self.status_at,
+            (!self.is_invisible() && !self.lost().is_empty()).then_some(self.ask_at),
             retry,
             activation,
         ]
@@ -1684,6 +1747,7 @@ impl KeyEngine {
         if self.settle_at.take_if(|at| *at <= now).is_some() {
             self.check_membership(now);
         }
+        self.ask_for_lost_keys(clock);
         if self
             .retry
             .as_ref()

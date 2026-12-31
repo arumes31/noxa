@@ -909,11 +909,16 @@ impl<L: CallLink> Call<L> {
                 self.generation = boot.generation;
                 self.servers = boot.servers;
                 let scope = MediaScope::Call(self.call.id.clone());
-                let keys =
-                    KeyEngine::start(boot.identity, scope, &self.connection, self.roster(), clock);
+                let keys = KeyEngine::start(
+                    boot.identity,
+                    scope.clone(),
+                    &self.connection,
+                    self.roster(),
+                    clock,
+                );
                 match keys {
                     Ok(mut keys) => {
-                        for event in self.early_keys.drain(clock) {
+                        for event in self.early_keys.drain(&scope, clock) {
                             let _ = keys.receive(event, clock);
                         }
                         self.keys = Some(keys);

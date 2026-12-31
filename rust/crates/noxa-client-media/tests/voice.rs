@@ -29,6 +29,10 @@ struct Server {
     name: String,
     voice: Arc<Voice>,
     udp: String,
+    /// Every key that was handed over: from, to, channel.
+    keys: Mutex<Vec<[String; 3]>>,
+    /// The next key like this is accepted and then lost.
+    lose: Mutex<Option<[String; 3]>>,
     /// Whose path loses video packets.
     lossy: Mutex<HashMap<String, Lossy>>,
     clients: Mutex<HashMap<String, VoiceHandle>>,
@@ -52,6 +56,8 @@ impl Server {
             name: udp.clone(),
             voice: Arc::clone(&voice),
             udp,
+            keys: Mutex::default(),
+            lose: Mutex::default(),
             lossy: Mutex::default(),
             clients: Mutex::default(),
             roster: Mutex::default(),
@@ -187,7 +193,12 @@ impl MediaLink for Link {
         let target = request.device.strip_prefix("device-").unwrap();
         let handle = self.server.client(target).ok_or("device_unavailable")?;
         let (user, device) = (self.server.user(&self.id), format!("device-{}", self.id));
-        handle.media_key(delivered(&request, &user, &device));
+        let key = [&self.id, target, &request.scope.id].map(str::to_owned);
+        let lost = self.server.lose.lock().unwrap().take_if(|l| *l == key);
+        if lost.is_none() {
+            handle.media_key(delivered(&request, &user, &device));
+        }
+        self.server.keys.lock().unwrap().push(key);
         Ok(())
     }
 }
@@ -794,5 +805,52 @@ async fn lost_video_packets_are_sent_again_in_both_directions() {
         println!("{seen}");
         // Without repairs most frames are missing. A busy machine may be late once.
         assert!(lost >= 30 && missing * 10 <= times.len(), "{seen}");
+    }
+}
+
+/// Two members are moved to channel 6. What the third party of the story, the
+/// server, tells them may overtake each other, and a key may be lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_member_hears_the_others_in_every_order_of_events() {
+    for order in [
+        "key first",
+        "roster, key, move",
+        "move, key, roster",
+        "lost",
+    ] {
+        let server = Server::start();
+        let two = Client::join(&server, "2", None);
+        let three = Client::join(&server, "3", None);
+        all_hear(&[&two, &three], 20).await;
+        let before = server.roster.lock().unwrap().clone();
+        let mut roster = before.clone();
+        for m in &mut roster {
+            m.scope = MediaScope::Channel(6);
+        }
+        for c in [&two, &three] {
+            server.voice.leave_channel(&c.id, CHANNEL);
+            server.voice.join_channel(&c.id, 6);
+        }
+        let key = ["2", "3", "6"].map(str::to_owned);
+        if order == "lost" {
+            *server.lose.lock().unwrap() = Some(key.clone());
+        }
+        if order.starts_with("roster") {
+            three.handle.set_roster(roster.clone());
+        }
+        if order.starts_with("move") {
+            let mut old = before;
+            old[1].scope = MediaScope::Channel(6);
+            three.handle.move_channel(6, old);
+        }
+        two.handle.move_channel(6, roster.clone());
+        until(order, 10, || server.keys.lock().unwrap().contains(&key)).await;
+        if order.starts_with("move") {
+            three.handle.set_roster(roster);
+        } else {
+            three.handle.move_channel(6, roster);
+        }
+        println!("{order}");
+        all_hear(&[&two, &three], 20).await;
     }
 }

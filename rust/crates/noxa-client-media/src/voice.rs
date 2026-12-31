@@ -472,7 +472,7 @@ impl<L: VoiceLink> Voice<L> {
             let scope = MediaScope::Channel(self.channel);
             let mut keys = KeyEngine::start(
                 boot.identity,
-                scope,
+                scope.clone(),
                 &self.connection,
                 self.roster.clone(),
                 clock,
@@ -481,7 +481,7 @@ impl<L: VoiceLink> Voice<L> {
                 self.close(MediaReason::Invisible);
                 return Ok(());
             }
-            for event in self.early_keys.drain(clock) {
+            for event in self.early_keys.drain(&scope, clock) {
                 let _ = keys.receive(event, clock);
             }
             self.keys = Some(keys);
@@ -541,12 +541,13 @@ impl<L: VoiceLink> Voice<L> {
                 }
             }
             Command::MediaKey(event) => {
-                let result = match &mut self.keys {
-                    Some(keys) => keys.receive(event, clock).map(|_| ()),
-                    None => {
-                        let scope = MediaScope::Channel(self.channel);
-                        self.early_keys.receive(event, &scope, clock)
-                    }
+                let scope = MediaScope::channel_of(&event);
+                let here = scope == Some(MediaScope::Channel(self.channel));
+                let result = match (&mut self.keys, scope) {
+                    (Some(keys), _) if here => keys.receive(event, clock).map(|_| ()),
+                    // Its room may be the one we are being moved to.
+                    (_, Some(scope)) => self.early_keys.receive(event, &scope, clock),
+                    (_, None) => Err("scope"),
                 };
                 if let Err(reason) = result {
                     tracing::debug!("media key not used: {reason}");
@@ -609,15 +610,20 @@ impl<L: VoiceLink> Voice<L> {
         self.channel = channel;
         self.roster.clone_from(&roster);
         self.speaking.clear();
-        self.early_keys = KeyInbox::default();
         self.watch = SpeakerWatch::default();
         if self.rebuild.at().is_none() {
             self.rebuild = Rebuild::default();
         }
         if let Some(keys) = self.keys.take() {
-            match keys.rescope(MediaScope::Channel(channel), roster, clock) {
+            let scope = MediaScope::Channel(channel);
+            match keys.rescope(scope.clone(), roster, clock) {
                 Ok(keys) if keys.is_invisible() => self.close(MediaReason::Invisible),
-                Ok(keys) => self.keys = Some(keys),
+                Ok(mut keys) => {
+                    for event in self.early_keys.drain(&scope, clock) {
+                        let _ = keys.receive(event, clock);
+                    }
+                    self.keys = Some(keys);
+                }
                 Err(e) => {
                     tracing::error!("voice keys for the new channel: {e}");
                     self.close(MediaReason::Unavailable);
