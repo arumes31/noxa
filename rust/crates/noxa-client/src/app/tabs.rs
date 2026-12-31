@@ -473,6 +473,11 @@ impl EventSink for TabSink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .upgrade();
+        if name == "device_event"
+            && let Some(cm) = owner.clone().or_else(|| app.tab_cm_by_id(&self.tab_id))
+        {
+            app.check_linked_device(&cm, &payload);
+        }
         app.relay_tab_event_from(&self.tab_id, owner.as_ref(), name, payload);
     }
 }

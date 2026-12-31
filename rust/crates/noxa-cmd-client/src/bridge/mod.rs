@@ -114,6 +114,9 @@ enum PendingConfirmAction {
     AcceptCall {
         call_id: String,
     },
+    TrustContactKey {
+        request_id: String,
+    },
     SecureRecovery {
         tab_id: String,
         cancel: bool,
@@ -1144,6 +1147,7 @@ impl ClientUiBridge {
             self.apply_privacy_view();
         }
         self.sync_link_previews();
+        self.show_contact_key_change();
         count
     }
 

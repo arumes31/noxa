@@ -44,6 +44,8 @@ pub const MAX_DECLINED_RECORDS: usize = 4096;
 
 /// Default timeout for waiting on a user confirmation dialog (`peerConfirmationTimeout`).
 pub const PEER_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a declined identity is not asked about again by itself.
+const DECLINE_QUIET: Duration = Duration::from_secs(10 * 60);
 
 /// Persisted trust pin for one `(local_identity, server, peer_uid)` triple
 /// (`dmIdentityPin`).
@@ -151,6 +153,17 @@ impl PeerConfirmationRegistry {
     pub fn lookup(&self, id: &str) -> Option<ContactIdentityChange> {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.pending.get(id).map(|p| p.change.clone())
+    }
+
+    /// The oldest change that still waits for the user.
+    #[must_use]
+    pub fn first(&self) -> Option<ContactIdentityChange> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.pending
+            .values()
+            .map(|p| &p.change)
+            .min_by_key(|c| c.request_id.parse::<u64>().unwrap_or(u64::MAX))
+            .cloned()
     }
 
     /// Removes a pending request without answering it.
@@ -382,6 +395,24 @@ impl DmTrustStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&key)
+    }
+
+    /// Whether the user declined the contact's waiting new identity within the
+    /// last ten minutes (`recentlyDeclined`).
+    #[must_use]
+    pub fn recently_declined(&self, target: &PinTarget, uid: &str) -> bool {
+        let Ok(pin) = self.read_pin(&target.path) else {
+            return false;
+        };
+        let Ok(record) = parse_key_record(&pin.pending, uid) else {
+            return false;
+        };
+        let key = format!("{}\x00{}", target.path.display(), record.fingerprint());
+        self.declined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < DECLINE_QUIET)
     }
 
     /// Verifies `encoded` against the persistent trust pin at `target`

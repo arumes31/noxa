@@ -469,6 +469,12 @@ impl World {
         there.adopt_imported_identity(backup, "Ada").unwrap();
     }
 
+    /// Ends a device of Ada, as signing it out does.
+    pub async fn sign_out(&self, device: &str) {
+        let gone = self.store.revoke_device(&self.ada.0, device, "user");
+        gone.await.unwrap();
+    }
+
     /// A second device of Ada in `folder`, approved by the one in `ada`.
     pub async fn approve_second_device(&self, first_device: String, folder: &str) {
         let (first, _) = identity(&self.dir, "ada").active_identity().unwrap();

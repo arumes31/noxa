@@ -12,6 +12,7 @@ pub mod chat_tools;
 mod contact_trust;
 pub mod conversations;
 pub mod files;
+mod passkey_devices;
 pub mod previews;
 mod secure_recovery;
 pub mod social_polls;
@@ -31,12 +32,12 @@ use cap_std::fs::Dir;
 use noxa_connectionbenchmark::BenchmarkResult;
 use noxa_netproto::{
     AvatarData, ChatSend, ClientInfoQuery, ClientInfoResponse, DEVICE_ACTION_LIST,
-    DEVICE_ACTION_REVOKE, DeviceInfo, DeviceResult, IceCandidate, IceServer, JoinChannel,
-    MSG_AVATAR_SET, MSG_CLIENT_INFO_QUERY, MSG_CLIENT_INFO_RESPONSE, MSG_DEVICE_REQUEST,
-    MSG_DEVICE_RESULT, MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER, MSG_SCREEN_SHARE,
-    MSG_SERVER_RULES_ACCEPT, MSG_VIDEO_QUALITY, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER,
-    MSG_WHISPER_SET, MediaControlSaved, MediaLimits, MoveClient, ServerRulesAccept, WebRTCAnswer,
-    WebRTCOffer, decode, key_fingerprint,
+    DEVICE_ACTION_REVOKE, DeviceInfo, DeviceRequest, DeviceResult, IceCandidate, IceServer,
+    JoinChannel, MSG_AVATAR_SET, MSG_CLIENT_INFO_QUERY, MSG_CLIENT_INFO_RESPONSE,
+    MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER,
+    MSG_SCREEN_SHARE, MSG_SERVER_RULES_ACCEPT, MSG_VIDEO_QUALITY, MSG_WEBRTC_ANSWER,
+    MSG_WEBRTC_OFFER, MSG_WHISPER_SET, MediaControlSaved, MediaLimits, MoveClient,
+    ServerRulesAccept, WebRTCAnswer, WebRTCOffer, decode, key_fingerprint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -285,6 +286,13 @@ pub trait E2eeAppHook: Send + Sync {
     }
     fn dm_disappearing_ttl(&self, _cm: &ConnManager, _peer: &str) -> i64 {
         0
+    }
+    /// Endorsements for devices that signed in with a passkey of this account.
+    fn passkey_endorsements<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+    ) -> BoxFuture<'a, Vec<DeviceRequest>> {
+        Box::pin(async { Vec::new() })
     }
     /// The encryption state of `cm` and the safety number with `peer`.
     fn diagnostics<'a>(
@@ -884,6 +892,7 @@ impl App {
         let (app, cm) = (Arc::clone(self), Arc::clone(cm));
         runtime.spawn(async move {
             app.register_device(&cm).await;
+            app.approve_passkey_devices(&cm).await;
             if let Some(ref h) = app.ratchet_hook {
                 h.on_authenticated(&cm);
             }
