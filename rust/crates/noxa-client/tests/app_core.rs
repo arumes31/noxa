@@ -1164,8 +1164,8 @@ async fn chat_attachments_metadata_stages_roundtrip_and_atomic_save() {
         }
     });
 
-    // Prepare the data-port streams of two downloads.
-    for _ in 0..2 {
+    // Prepare the data-port streams of three downloads.
+    for _ in 0..3 {
         let stored_for_download = Arc::clone(&stored_blob);
         let (dl_client, mut dl_server) = tokio::io::duplex(64 * 1024);
         dialer.push_stream(dl_client);
@@ -1193,10 +1193,6 @@ async fn chat_attachments_metadata_stages_roundtrip_and_atomic_save() {
             .unwrap();
         });
     }
-    // A download that never gets data.
-    let (idle_client, _idle_server) = tokio::io::duplex(64);
-    dialer.push_stream(idle_client);
-
     let (cm, ctrl_srv) =
         make_connected_cm("tab-att", "127.0.0.1:12333", "", Default::default(), None);
     spawn_mock_control_server(ctrl_srv, |frame| {
@@ -1258,14 +1254,18 @@ async fn chat_attachments_metadata_stages_roundtrip_and_atomic_save() {
     assert_eq!(fetch.await.unwrap(), b"secret attachment contents");
     assert!(received.load(Ordering::Relaxed) > 0);
 
-    // Canceling ends the download while it waits for the server.
+    // Canceling ends the download while it waits for the server's answer.
     let (canceled, result) = tokio::join!(
         biased;
-        app.fetch_attachment_for_tab(&tab, "open-2", location, st_name, key_b64, &|_| {}),
+        app.fetch_attachment_for_tab(&tab, "open-2", location.clone(), st_name, key_b64, &|_| {}),
         async { app.cancel_transfer_for_tab(&tab, "open-2") },
     );
     assert_eq!(canceled.unwrap_err(), ERR_TRANSFER_CANCELED);
     result.unwrap();
+
+    // The connection stays, and the late answer does not disturb the next file.
+    let fetch = app.fetch_attachment_for_tab(&tab, "open-3", location, st_name, key_b64, &|_| {});
+    assert_eq!(fetch.await.unwrap(), b"secret attachment contents");
 }
 
 // =============================================================================
