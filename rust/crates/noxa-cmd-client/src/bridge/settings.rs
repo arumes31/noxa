@@ -1050,15 +1050,12 @@ impl ClientUiBridge {
         let repaint_ctx = Arc::clone(&self.repaint_ctx);
         let tid = tab_id.clone();
         if !self.spawn_task(async move {
-            let summary = match app.probe_tab_rtt_samples(&tid, 5).await {
-                Ok(report) => {
-                    let voice = app.run_voice_benchmark(&tid).await;
-                    format!(
-                        "{}\n{}",
-                        format_control_benchmark_report(&report),
-                        format_voice_benchmark(&voice)
-                    )
-                }
+            let summary = match app.run_connection_benchmark(&tid, 5).await {
+                Ok((report, voice)) => format!(
+                    "{}\n{}",
+                    format_control_benchmark_report(&report),
+                    format_voice_benchmark(&voice)
+                ),
                 Err(err) => format!("Benchmark failed: {}", noxa_ui::redact_error_secrets(&err)),
             };
             let _ = tx

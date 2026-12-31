@@ -326,6 +326,7 @@ pub struct AppConfig {
     pub quic_dialer: Option<Arc<dyn QuicDialer>>,
     pub srv_lookup: Option<SrvLookupFn>,
     pub close_timeout: Duration,
+    pub benchmarks: ConnectionBenchmarkManager,
 }
 
 impl Default for AppConfig {
@@ -346,6 +347,7 @@ impl Default for AppConfig {
             quic_dialer: None,
             srv_lookup: None,
             close_timeout: CLOSE_NOTIFICATION_TIMEOUT,
+            benchmarks: ConnectionBenchmarkManager::default(),
         }
     }
 }
@@ -465,6 +467,7 @@ pub struct App {
     pub(crate) quic_dialer: Option<Arc<dyn QuicDialer>>,
     pub(crate) srv_lookup: Option<SrvLookupFn>,
     close_timeout: Duration,
+    benchmarks: ConnectionBenchmarkManager,
 
     active_cm: Mutex<Option<Arc<ConnManager>>>,
     pub(crate) tabs_mu: Mutex<TabsState>,
@@ -527,6 +530,7 @@ impl App {
             quic_dialer: cfg.quic_dialer,
             srv_lookup: cfg.srv_lookup,
             close_timeout: cfg.close_timeout,
+            benchmarks: cfg.benchmarks,
             active_cm: Mutex::new(None),
             tabs_mu: Mutex::new(TabsState::default()),
             publish_seq: PublishSequencer::default(),
@@ -1249,6 +1253,7 @@ impl App {
     /// close timers, blocks new connections, and flushes daily logs (`shutdown`).
     pub async fn shutdown(&self) {
         self.cancel_close_notification();
+        self.benchmarks.cancel_all();
         let managers = {
             let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let mut list = Vec::with_capacity(st.tabs.len());
@@ -1514,12 +1519,36 @@ impl App {
         })
     }
 
+    /// Measures the control connection of `tab_id`, then the voice path of the
+    /// same connection.
+    pub async fn run_connection_benchmark(
+        &self,
+        tab_id: &str,
+        count: usize,
+    ) -> Result<(ControlBenchmarkReport, Result<BenchmarkResult, String>), String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        let epoch = cm.current_epoch();
+        let report = self.probe_tab_rtt_samples(tab_id, count).await?;
+        let voice = self.run_voice_benchmark(tab_id, cm, epoch).await;
+        Ok((report, voice))
+    }
+
     /// Sends test sound to the server's echo channel for 20 seconds. A separate
     /// guest session does it, so the user's channel and microphone stay as they
     /// are. Fails with [`ERR_CONNECTION_BENCHMARK_E2EE_RUNTIME`] when the server
     /// takes encrypted voice only.
-    pub async fn run_voice_benchmark(&self, tab_id: &str) -> Result<BenchmarkResult, String> {
-        let cm = self.require_tab_cm(tab_id)?;
+    async fn run_voice_benchmark(
+        &self,
+        tab_id: &str,
+        cm: Arc<ConnManager>,
+        epoch: u64,
+    ) -> Result<BenchmarkResult, String> {
+        let same = self
+            .require_tab_cm(tab_id)
+            .is_ok_and(|now| Arc::ptr_eq(&now, &cm));
+        if !same || !cm.is_epoch_active(epoch) {
+            return Err("not tested, because the connection changed during the test".to_owned());
+        }
         let password = {
             let st = self.tabs_mu.lock().unwrap_or_else(|e| e.into_inner());
             let tab = st.tabs.get(tab_id).filter(|t| Arc::ptr_eq(&t.cm, &cm));
@@ -1527,7 +1556,7 @@ impl App {
                 .map(|p| p.server_password.clone())
                 .unwrap_or_default()
         };
-        ConnectionBenchmarkManager::default()
+        self.benchmarks
             .run(tab_id, cm, Zeroizing::new(password))
             .await
     }
