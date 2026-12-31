@@ -6,9 +6,9 @@ use egui::{
 use noxa_client::Settings;
 use noxa_client::app::SavedMessageReference;
 use noxa_ui::{
-    CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel, ComposerScope,
-    DialogState, DmConversationItem, NoxaUiShell, OlderMessages, ServerTabState, Theme, UiAction,
-    UiState, UploadItem,
+    BlockedPerson, CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel,
+    ComposerScope, DialogState, DmConversationItem, MemberEntry, NoxaUiShell, OlderMessages,
+    ServerTabState, Theme, UiAction, UiState, UploadItem,
 };
 
 const TOOLS: [&str; 6] = [
@@ -494,4 +494,41 @@ fn saved_messages_are_filtered_moved_and_opened() {
     screen.typing(" later ");
     let moved = screen.click("Move");
     assert!(moved.contains(&UiAction::MoveSavedMessage(saved(8, "later").1)));
+}
+
+#[test]
+fn a_new_direct_message_lists_people() {
+    let person = |uid: &str, name: &str| BlockedPerson {
+        unique_id: uid.to_owned(),
+        name: name.to_owned(),
+    };
+    let member = |uid: &str, name: &str, is_self| MemberEntry {
+        unique_id: uid.to_owned(),
+        nickname: name.to_owned(),
+        is_self,
+        ..Default::default()
+    };
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.srv().members = vec![member("me", "Myself", true), member("eve", "Eve", false)];
+    let open = |query: &str| DialogState::NewDirectMessage {
+        query: query.to_owned(),
+        contacts: vec![person("eve", "Eve again"), person("zoe", "Zoë")],
+    };
+    for (query, label, uid) in [
+        ("", "Eve", "eve"),
+        ("ZOË", "Zoë", "zoe"),
+        (
+            "account-1234",
+            "Use account ID account-1234",
+            "account-1234",
+        ),
+    ] {
+        screen.state.dialog = open(query);
+        let actions = screen.click(label);
+        assert!(
+            actions.contains(&UiAction::OpenMemberDm(uid.to_owned())),
+            "{label}"
+        );
+        assert_eq!(screen.state.dialog, DialogState::None);
+    }
 }

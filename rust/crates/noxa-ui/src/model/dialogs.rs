@@ -175,6 +175,11 @@ pub enum DialogState {
     Confirm(ConfirmDialogState),
     Moderation(ModerationDialog),
     BlockedPeople,
+    /// Person picker for a new private chat, with the contacts that are away.
+    NewDirectMessage {
+        query: String,
+        contacts: Vec<BlockedPerson>,
+    },
     /// Bookmarks, of one collection or of all.
     SavedMessages {
         collection: Option<String>,

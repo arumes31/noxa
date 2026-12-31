@@ -65,7 +65,10 @@ pub fn render(
         DialogState::Admin => render_admin_modal(ctx, theme, state, actions),
         DialogState::UnifiedSearch => render_unified_search_modal(ctx, theme, state, actions),
         DialogState::QuickSwitcher { query } => {
-            render_quick_switcher_modal(ctx, theme, state, query, actions);
+            render_quick_switcher_modal(ctx, theme, state, query, None, actions);
+        }
+        DialogState::NewDirectMessage { query, contacts } => {
+            render_quick_switcher_modal(ctx, theme, state, query, Some(contacts), actions);
         }
         DialogState::Updater => render_updater_modal(ctx, theme, state, actions, anim),
         DialogState::Notifications => render_notifications_modal(ctx, theme, state, actions),
