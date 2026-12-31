@@ -37,7 +37,8 @@ use crate::{Codec, EncodedFrame, ReceivedFrame, TransportStats};
 
 const TICK: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Both offered at once: how long the answer to the offer that stands may take.
+/// Both offered at once: after how long without an answer the offer that stands
+/// goes out again, and then after twice that time.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 const CANDIDATE_DELAY: Duration = Duration::from_millis(150);
 const CANDIDATE_BATCH: usize = 16;
@@ -298,9 +299,9 @@ struct Connection {
     screen: bool,
     peer: Peer,
     offering: bool,
-    /// Our first offer stood against theirs. Without an answer until then,
-    /// ours never arrived: they had blocked us.
-    answer_by: Option<Instant>,
+    /// Our first offer stands against theirs, but may never have arrived: they
+    /// had blocked us. When it is sent again, and how long that waited.
+    answer_by: Option<(Instant, Duration)>,
     sends_added: bool,
     trickle: Trickle,
     care: RelayCare,
@@ -817,8 +818,8 @@ impl<L: CallLink> Call<L> {
                 if c.offering {
                     // Both offered: the lower account's offer stands.
                     if self.uid.as_str() < from {
-                        if c.peer.remote_sdp().is_none() {
-                            c.answer_by.get_or_insert(now + ANSWER_TIMEOUT);
+                        if c.peer.remote_sdp().is_none() && c.answer_by.is_none() {
+                            c.answer_by = Some((now + ANSWER_TIMEOUT, ANSWER_TIMEOUT));
                         }
                         return Ok(());
                     }
@@ -1188,9 +1189,6 @@ impl<L: CallLink> Call<L> {
                 let _ = self.events.send(CallEvent::Keys(status));
             }
         }
-        // `connect` offers again.
-        self.connections
-            .retain(|_, c| c.answer_by.is_none_or(|at| at > now));
         if let Err(end) = self.connect(now).await {
             return self.close(end);
         }
@@ -1208,7 +1206,15 @@ impl<L: CallLink> Call<L> {
                 let uid = c.uid.clone();
                 return self.close(CallEnd::ConnectFailed(uid));
             }
+            // The same offer with its candidates: a late answer fits as well.
+            let again = c.answer_by.filter(|(at, _)| *at <= now).map(|(_, wait)| {
+                c.answer_by = Some((now + wait * 2, wait * 2));
+                c.peer.local_sdp()
+            });
             let care = c.care.poll(c.peer.relay_ready(), now);
+            if let Some(sdp) = again.flatten() {
+                self.send(id, "offer", sdp);
+            }
             self.relay_care(id, care);
         }
         self.send_candidates(now);
@@ -1237,6 +1243,7 @@ impl<L: CallLink> Call<L> {
                 Some(c.peer.poll_timeout(now)),
                 c.care.at(),
                 c.connect_by,
+                c.answer_by.map(|(at, _)| at),
                 c.trickle.send_at,
             ];
             at = more.into_iter().flatten().fold(at, Instant::min);
