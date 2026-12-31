@@ -305,13 +305,11 @@ impl TcpServer {
             let Some(client) = self.client_by_id(&sc.client_id) else {
                 continue;
             };
-            let allowed = self
-                .require_role_access(&client, channel_id, &Capability::VIEW_CHANNEL)
-                .is_ok();
-            if allowed {
-                out.push(client);
-            } else {
-                revoked.push(client);
+            match self.require_role_access(&client, channel_id, &Capability::VIEW_CHANNEL) {
+                Ok(_) => out.push(client),
+                Err(AuthzError::RoleForbidden) => revoked.push(client),
+                // A running policy change takes nobody's subscription away.
+                Err(_) => {}
             }
         }
         for c in revoked {
@@ -353,10 +351,13 @@ impl TcpServer {
             }
         }
         for id in recipients {
+            // While the policy changes there is nothing to check against yet.
+            // The writer task waits for the new one and checks it anyway.
             if let Some(client) = self.client_by_id(&id)
-                && self
-                    .require_role_access(&client, channel_id, &Capability::VIEW_CHANNEL)
-                    .is_ok()
+                && !matches!(
+                    self.require_role_access(&client, channel_id, &Capability::VIEW_CHANNEL),
+                    Err(AuthzError::RoleForbidden)
+                )
             {
                 let _ = bc.broadcast_to_client(&client.id(), &guarded);
             }

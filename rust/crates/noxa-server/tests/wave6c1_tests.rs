@@ -1301,10 +1301,11 @@ struct FakeAuth {
 impl AuthBackend for FakeAuth {
     async fn authenticate_identifier(
         &self,
-        _identifier: &str,
+        identifier: &str,
         _password: &str,
     ) -> Result<Option<User>, BackendError> {
-        Ok(None)
+        let users = self.users.lock().unwrap();
+        Ok(users.values().find(|u| u.nickname == identifier).cloned())
     }
 
     async fn authenticate_identity_challenge(
@@ -2048,6 +2049,461 @@ async fn channels_join_password_text_only_leave_and_deletion() {
         .await;
     assert_eq!(*h.hooks.tombstoned.lock().unwrap(), vec![10]);
     assert_eq!(h.keys.current(10).await, Err(ChatKeyError::NoScopeKey));
+}
+
+/// A policy store whose reads take as long as a busy database.
+#[derive(Clone)]
+struct SlowPolicyStore(Arc<Mutex<RolePolicy>>);
+
+impl noxa_authorization::PolicyBackend for SlowPolicyStore {
+    fn role_policy(
+        &self,
+        _ctx: &dyn noxa_authorization::Context,
+    ) -> Result<RolePolicy, noxa_authorization::Error> {
+        std::thread::sleep(Duration::from_millis(50));
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn change_role_policy(
+        &self,
+        _ctx: &dyn noxa_authorization::Context,
+        _actor_id: i64,
+        _change: &noxa_authorization::RoleChange,
+    ) -> Result<RolePolicy, noxa_authorization::Error> {
+        Err(noxa_authorization::Error::RoleForbidden)
+    }
+}
+
+type EditPolicy = Box<dyn FnOnce(&mut RolePolicy) + Send>;
+
+/// The production authority in front of a server. Its reconciliation sends an
+/// event and evaluates the new rights, as the real one does.
+struct PolicyServer {
+    server: Arc<TcpServer>,
+    authority: Arc<dyn noxa_server::RolePolicyAuthority>,
+    gate: Arc<dyn RoleAuthorityBackend>,
+    store: SlowPolicyStore,
+}
+
+impl PolicyServer {
+    fn new(h: &TestHarness) -> Self {
+        let store = SlowPolicyStore(Arc::new(Mutex::new(default_policy())));
+        let slot = Arc::new(std::sync::OnceLock::<std::sync::Weak<TcpServer>>::new());
+        let target = Arc::clone(&slot);
+        let inner = noxa_authorization::Authority::new(
+            &noxa_authorization::Background,
+            store.clone(),
+            move |_: &dyn noxa_authorization::Context,
+                  _: &noxa_authorization::RoleEvaluator,
+                  after: &noxa_authorization::RoleEvaluator| {
+                if let Some(server) = target.get().and_then(std::sync::Weak::upgrade) {
+                    server.broadcast_event("channel_updated", &serde_json::json!({}));
+                    server.broadcast_to_admins(
+                        "user_status_changed",
+                        &serde_json::json!({}),
+                        "nobody",
+                        Some(after),
+                    );
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let authority = Arc::new(noxa_server::FullAuthorityHandle::new(Arc::new(inner)));
+        let mut cfg = Config::default();
+        cfg.chat_rate_msgs = 10_000;
+        let server = TcpServer::new(
+            cfg,
+            Deps {
+                auth: Some(Arc::clone(&h.auth) as Arc<dyn AuthBackend>),
+                state: Some(Arc::clone(&h.state)),
+                broadcast: Some(Broadcaster::new(
+                    Some(Arc::clone(&h.state)),
+                    Observers::default(),
+                )),
+                authority: Some(Arc::clone(&authority) as Arc<dyn RoleAuthorityBackend>),
+                extension_dispatcher: Some(Arc::clone(&h.ext) as Arc<dyn ExtensionDispatcher>),
+                ..Default::default()
+            },
+        );
+        server.mark_running_for_external();
+        assert!(slot.set(Arc::downgrade(&server)).is_ok());
+        Self {
+            server,
+            gate: Arc::clone(&authority) as Arc<dyn RoleAuthorityBackend>,
+            authority,
+            store,
+        }
+    }
+
+    /// Starts a policy change and returns once it runs. It ends, with `edit`
+    /// applied, when the sender is used, and is stuck while the sender lives.
+    async fn begin_change(
+        &self,
+        edit: EditPolicy,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<Result<RolePolicy, noxa_authorization::Error>>,
+    ) {
+        let (entered, has_entered) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (authority, store) = (Arc::clone(&self.authority), self.store.clone());
+        let revision = store.0.lock().unwrap().revision;
+        let task = tokio::spawn(async move {
+            authority
+                .change_lifecycle_policy_validated(
+                    revision,
+                    None,
+                    Box::new(move || {
+                        Box::pin(async move {
+                            let _ = entered.send(());
+                            let _ = released.await;
+                            let mut policy = store.0.lock().unwrap();
+                            policy.revision += 1;
+                            edit(&mut policy);
+                            Ok(policy.clone())
+                        })
+                    }),
+                )
+                .await
+        });
+        has_entered.await.unwrap();
+        (release, task)
+    }
+
+    async fn login(&self, h: &TestHarness, name: &str, user_id: i64) -> DuplexStream {
+        h.auth.users.lock().unwrap().insert(
+            name.into(),
+            User {
+                id: user_id,
+                unique_id: name.into(),
+                nickname: name.into(),
+                display_name: name.into(),
+                is_bot: false,
+            },
+        );
+        let (mut page, server_side) = duplex(4 * 1024 * 1024);
+        let server = Arc::clone(&self.server);
+        let addr = format!("203.0.{user_id}.2:5000");
+        tokio::spawn(async move {
+            let info = noxa_server::ExternalConnInfo::web_socket(&addr, "https://voice.example");
+            let _ = server.serve_external_conn(server_side, info).await;
+        });
+        page_send(
+            &mut page,
+            noxa_netproto::MSG_AUTHENTICATE,
+            &noxa_netproto::Authenticate {
+                client_version: "0.7.1".into(),
+                username: name.into(),
+                password: "pw".into(),
+                authorization_models: vec![noxa_netproto::AUTHORIZATION_MODEL_ROLES_V1.into()],
+                ..Default::default()
+            },
+        )
+        .await;
+        page
+    }
+}
+
+async fn page_send<T: WireEncode>(page: &mut DuplexStream, mt: MessageType, msg: &T) {
+    noxa_server::write_frame_async(page, &encode(mt, msg).unwrap())
+        .await
+        .unwrap();
+}
+
+async fn next_of(rx: &mut DuplexStream, wanted: &[MessageType]) -> Frame {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let f = read_next_frame(rx).await;
+            if wanted.iter().any(|mt| mt.raw() == f.msg_type) {
+                return f;
+            }
+        }
+    })
+    .await
+    .expect("an answer in time")
+}
+
+fn join_general() -> JoinChannel {
+    JoinChannel {
+        ack_requested: true,
+        channel_id: 10,
+        password: String::new(),
+    }
+}
+
+/// The first person in the last free public channel makes the server add
+/// another one, which changes the policy. Everybody who joins at that moment
+/// waits for it, as in Go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joins_at_the_same_moment_wait_for_a_policy_change() {
+    let h = make_harness(None);
+    let p = PolicyServer::new(&h);
+    let mut members: Vec<_> = (0..4)
+        .map(|i| {
+            let (cid, uid) = (format!("c-{i}"), format!("u-{i}"));
+            attach_client(&h, &cid, &uid, &uid, 10 + i, "203.0.113.5:5000", false)
+        })
+        .collect();
+    // Several changes in a row, so joins also meet one that starts later.
+    let (mut release, mut change) = p.begin_change(Box::new(|_| {})).await;
+    let mut joins = tokio::task::JoinSet::new();
+    for m in &members {
+        let (server, client) = (Arc::clone(&p.server), Arc::clone(&m.client));
+        joins.spawn(async move {
+            send_msg(&server, &client, MSG_JOIN_CHANNEL, &join_general()).await;
+        });
+    }
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        release.send(()).unwrap();
+        change.await.unwrap().unwrap();
+        (release, change) = p.begin_change(Box::new(|_| {})).await;
+    }
+    release.send(()).unwrap();
+    change.await.unwrap().unwrap();
+    while let Some(done) = joins.join_next().await {
+        done.unwrap();
+    }
+    for (i, m) in members.iter_mut().enumerate() {
+        let answer = next_of(&mut m.rx, &[MSG_CHANNEL_JOINED, MSG_ERROR]).await;
+        let text = String::from_utf8_lossy(&answer.payload);
+        assert_eq!(answer.msg_type, MSG_CHANNEL_JOINED.raw(), "{i}: {text}");
+        let channel = h.state.get_client(&format!("c-{i}")).unwrap().channel_id;
+        assert_eq!(channel, 10);
+    }
+}
+
+/// Rights taken away by the change count for a request that waited for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_waited_is_judged_by_the_new_rights() {
+    let h = make_harness(None);
+    let p = PolicyServer::new(&h);
+    let mut stripped = attach_client(&h, "c-1", "u-1", "One", 11, "203.0.113.5:5000", false);
+    let banned = attach_client(&h, "c-2", "u-2", "Two", 12, "203.0.113.6:5000", false);
+    let mut typist = attach_client(&h, "c-3", "u-3", "Three", 13, "203.0.113.7:5000", false);
+    let (key_id, key) = h.keys.ensure_scope(0).await.unwrap();
+    let (release, change) = p
+        .begin_change(Box::new(|policy| {
+            for role in &mut policy.roles {
+                role.permissions
+                    .retain(|c| *c != Capability::CONNECT && *c != Capability::SEND_MESSAGES);
+            }
+        }))
+        .await;
+    let mut waiting = tokio::task::JoinSet::new();
+    for client in [&stripped.client, &banned.client] {
+        let (server, client) = (Arc::clone(&p.server), Arc::clone(client));
+        waiting.spawn(async move {
+            send_msg(&server, &client, MSG_JOIN_CHANNEL, &join_general()).await;
+        });
+    }
+    let (server, client) = (Arc::clone(&p.server), Arc::clone(&typist.client));
+    waiting.spawn(async move {
+        let chat = ChatSend {
+            ack_requested: true,
+            text: seal_scope_body(&key, "too late").unwrap(),
+            enc: true,
+            key_id,
+            client_msg_id: "late".into(),
+            ..Default::default()
+        };
+        send_msg(&server, &client, MSG_CHAT_SEND, &chat).await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    banned.client.revoke_session();
+    release.send(()).unwrap();
+    change.await.unwrap().unwrap();
+    while let Some(done) = waiting.join_next().await {
+        done.unwrap();
+    }
+    for rx in [&mut stripped.rx, &mut typist.rx] {
+        let f = next_of(rx, &[MSG_CHANNEL_JOINED, MSG_CHAT_ACCEPTED, MSG_ERROR]).await;
+        let err: WireError = decode(Some(&f)).unwrap();
+        assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
+    }
+    for id in ["c-1", "c-2"] {
+        assert_eq!(h.state.get_client(id).unwrap().channel_id, 0);
+    }
+}
+
+/// Two members talk while 20 others sign in and roles change: every message
+/// arrives once and in order. The sign-ins themselves succeed as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_chat_message_is_lost_during_logins_and_policy_changes() {
+    const MESSAGES: usize = 200;
+    let h = make_harness(None);
+    let p = Arc::new(PolicyServer::new(&h));
+    let mut pages = [p.login(&h, "ann", 11).await, p.login(&h, "ben", 12).await];
+    for page in &mut pages {
+        next_of(page, &[noxa_netproto::MSG_SNAPSHOT]).await;
+        page_send(page, MSG_JOIN_CHANNEL, &join_general()).await;
+        next_of(page, &[MSG_CHANNEL_JOINED]).await;
+    }
+    let (key_id, key) = h.keys.ensure_scope(10).await.unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut senders = Vec::new(); // each returns its half, which keeps the connection
+    for (who, page) in pages.into_iter().enumerate() {
+        let (mut rx, mut tx) = tokio::io::split(page);
+        let key = key.clone();
+        senders.push(tokio::spawn(async move {
+            for n in 0..MESSAGES {
+                let id = format!("m-{who}-{n:04}");
+                let chat = ChatSend {
+                    channel_id: "10".into(),
+                    text: seal_scope_body(&key, &id).unwrap(),
+                    enc: true,
+                    key_id,
+                    client_msg_id: id,
+                    ..Default::default()
+                };
+                let frame = encode(MSG_CHAT_SEND, &chat).unwrap();
+                noxa_server::write_frame_async(&mut tx, &frame)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tx
+        }));
+        tasks.spawn(async move {
+            let mut seen: [Vec<String>; 2] = Default::default();
+            let mut errors = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            while seen.iter().map(Vec::len).sum::<usize>() < 2 * MESSAGES {
+                let next = read_frame_limit_async(&mut rx, 1 << 20);
+                let Ok(Ok(f)) = tokio::time::timeout_at(deadline, next).await else {
+                    break;
+                };
+                let text = String::from_utf8_lossy(&f.payload).into_owned();
+                if f.msg_type == MSG_ERROR.raw() {
+                    errors.push(text.clone());
+                }
+                if f.msg_type == MSG_EVENT.raw()
+                    && let Some(at) = text.find("m-0-").or_else(|| text.find("m-1-"))
+                {
+                    let id = text[at..at + 8].to_string();
+                    seen[usize::from(id.starts_with("m-1"))].push(id);
+                }
+            }
+            for (from, got) in seen.iter().enumerate() {
+                let all: Vec<_> = (0..MESSAGES).map(|n| format!("m-{from}-{n:04}")).collect();
+                assert!(
+                    *got == all,
+                    "member {who} got {} of {MESSAGES} messages from {from}, last {:?}, errors {errors:?}",
+                    got.len(),
+                    got.last()
+                );
+            }
+        });
+    }
+    let logins = Arc::clone(&p);
+    let mut others = Vec::new();
+    for i in 0..20 {
+        let mut page = logins.login(&h, &format!("guest{i}"), 100 + i).await;
+        if i % 4 == 0 {
+            let (release, change) = p
+                .begin_change(Box::new(|policy| policy.roles[0].name.push('x')))
+                .await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            release.send(()).unwrap();
+            change.await.unwrap().unwrap();
+        }
+        let auth: noxa_netproto::AuthResponse = decode(Some(
+            &next_of(&mut page, &[noxa_netproto::MSG_AUTH_RESPONSE]).await,
+        ))
+        .unwrap();
+        assert!(auth.ok, "login {i}: {}", auth.reason);
+        next_of(&mut page, &[noxa_netproto::MSG_SNAPSHOT]).await;
+        others.push(page);
+    }
+    while let Some(done) = tasks.join_next().await {
+        done.unwrap();
+    }
+}
+
+/// A message can still be lost when a queue fills up in spite of its size or
+/// when a policy change fails, but never silently: the server closes the
+/// connection, and the client loads the history when it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_who_lost_a_message_is_disconnected() {
+    for (messages, change_fails) in [(noxa_broadcast::CLIENT_BUFFER_SIZE + 10, false), (1, true)] {
+        let h = make_harness(None);
+        let p = PolicyServer::new(&h);
+        let mut page = p.login(&h, "ann", 11).await;
+        next_of(&mut page, &[noxa_netproto::MSG_SNAPSHOT]).await;
+        page_send(&mut page, MSG_JOIN_CHANNEL, &join_general()).await;
+        next_of(&mut page, &[MSG_CHANNEL_JOINED]).await;
+
+        let (release, change) = p.begin_change(Box::new(|_| {})).await;
+        let chat = serde_json::to_vec(&serde_json::json!({"type": "chat", "data": {}})).unwrap();
+        for _ in 0..messages {
+            p.server.broadcast_channel_scoped(10, &chat);
+        }
+        if change_fails {
+            change.abort();
+        } else {
+            release.send(()).unwrap();
+            change.await.unwrap().unwrap();
+        }
+        let closed = async { while read_frame_limit_async(&mut page, 1 << 20).await.is_ok() {} };
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .unwrap_or_else(|_| panic!("still connected, change fails: {change_fails}"));
+    }
+}
+
+/// A cancelled change closes access until a reload; whoever waited for it gets
+/// the usual error at once. A change that hangs costs a request ten seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_policy_change_always_ends() {
+    let h = make_harness(None);
+    let p = PolicyServer::new(&h);
+    let mut m = attach_client(&h, "c-1", "u-1", "One", 11, "203.0.113.5:5000", false);
+    let refused = async |m: &mut ConnectedClient| {
+        let f = next_of(&mut m.rx, &[MSG_CHANNEL_JOINED, MSG_ERROR]).await;
+        let err: WireError = decode(Some(&f)).unwrap();
+        assert_eq!(err.code, ERR_CODE_UNAVAILABLE);
+        assert_eq!(err.message, "authorization service unavailable");
+    };
+
+    let (_never, hanging) = p.begin_change(Box::new(|_| {})).await;
+    // A voice packet does not wait for it.
+    let started = std::time::Instant::now();
+    assert!(p.gate.try_evaluator().is_err());
+    assert!(started.elapsed() < Duration::from_millis(100));
+    send_msg(&p.server, &m.client, MSG_JOIN_CHANNEL, &join_general()).await;
+    let waited = started.elapsed();
+    assert!(waited > Duration::from_secs(9) && waited < Duration::from_secs(13));
+    refused(&mut m).await;
+
+    let (server, client) = (Arc::clone(&p.server), Arc::clone(&m.client));
+    let join = tokio::spawn(async move {
+        send_msg(&server, &client, MSG_JOIN_CHANNEL, &join_general()).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    hanging.abort();
+    tokio::time::timeout(Duration::from_secs(2), join)
+        .await
+        .expect("no wait for a change that was cancelled")
+        .unwrap();
+    refused(&mut m).await;
+
+    p.authority.reload().await.unwrap();
+    send_msg(&p.server, &m.client, MSG_JOIN_CHANNEL, &join_general()).await;
+    next_of(&mut m.rx, &[MSG_CHANNEL_JOINED]).await;
+}
+
+/// Most logins find the policy unchanged. Reading it must not close it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_check_does_not_close_the_authority() {
+    let h = make_harness(None);
+    let p = PolicyServer::new(&h);
+    let login = Arc::clone(&p.gate);
+    let login = tokio::spawn(async move { login.refresh_if_changed(99, true).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!login.is_finished());
+    assert!(p.gate.evaluator().is_ok());
+    assert!(p.gate.try_evaluator().is_ok());
+    login.await.unwrap().unwrap();
 }
 
 #[tokio::test]

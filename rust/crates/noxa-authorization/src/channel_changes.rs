@@ -1,6 +1,7 @@
 //! A change of the channel tree as far as the policy sees it.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -146,7 +147,7 @@ pub fn apply_channel_tree_change(
             std::iter::successors(Some(channel), |ch| validated.channels.get(&ch.parent_id));
         valid(chain.take(MAX_DEPTH + 1).count() <= MAX_DEPTH)?;
     }
-    Ok(validated.policy)
+    Ok(Arc::unwrap_or_clone(validated.policy))
 }
 
 impl RoleEvaluator {

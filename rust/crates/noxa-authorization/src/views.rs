@@ -129,7 +129,7 @@ pub fn revoked_read_scopes(before: &RoleEvaluator, after: &RoleEvaluator) -> Vec
     let mut scopes = BTreeSet::from([0]);
     for evaluator in [before, after] {
         users.extend(evaluator.members.keys());
-        for (id, channel) in &evaluator.channels {
+        for (id, channel) in evaluator.channels.iter() {
             scopes.insert(*id);
             users.extend(
                 channel
@@ -187,6 +187,6 @@ impl RoleEvaluator {
             }
             left -= count;
         }
-        Ok(p.clone())
+        Ok(RolePolicy::clone(p))
     }
 }

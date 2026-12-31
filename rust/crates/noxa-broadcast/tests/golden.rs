@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use noxa_broadcast::{Broadcaster, ChannelNode, Error, Observers, build_snapshot};
+use noxa_broadcast::{
+    Broadcaster, CLIENT_BUFFER_SIZE, ChannelNode, Error, Observers, build_snapshot,
+};
 use noxa_state::{Channel, Client, Manager};
 
 fn fmt_tree(nodes: &[ChannelNode]) -> String {
@@ -25,12 +27,17 @@ fn fmt_tree(nodes: &[ChannelNode]) -> String {
         .join("|")
 }
 
+/// Go's queue had 16 entries. Filling the rest first leaves that many free, so
+/// the recorded lines still apply.
+const FILLER: usize = CLIENT_BUFFER_SIZE - 16;
+
 #[tokio::test]
 async fn golden() {
     let text = include_str!("../../../golden/broadcast/golden.txt");
     let sm = Arc::new(Manager::new());
     let b = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
     let mut receivers = std::collections::BTreeMap::new();
+    let mut fillers = 0;
     let mut count = 0usize;
 
     for (index, line) in text.lines().enumerate() {
@@ -100,6 +107,10 @@ async fn golden() {
                 let id = fields[1];
                 let res = match b.register(id) {
                     Ok(rx) => {
+                        for _ in 0..FILLER {
+                            b.broadcast_to_client(id, b"filler").unwrap();
+                            fillers += 1;
+                        }
                         receivers.insert(id.to_owned(), rx);
                         "ok".to_owned()
                     }
@@ -129,7 +140,9 @@ async fn golden() {
                 let st = b.stats();
                 format!(
                     "send_event\t{ev}\t{payload}\t{}\t{}\t{}",
-                    st.clients, st.delivered, st.dropped
+                    st.clients,
+                    st.delivered - fillers,
+                    st.dropped
                 )
             }
             "drain" => {
@@ -137,7 +150,9 @@ async fn golden() {
                 let rx = receivers.get_mut(id).unwrap();
                 let mut msgs = Vec::new();
                 while let Ok(msg) = rx.try_recv() {
-                    msgs.push(String::from_utf8(msg).unwrap());
+                    if msg != b"filler" {
+                        msgs.push(String::from_utf8(msg).unwrap());
+                    }
                 }
                 format!("drain\t{id}\t{}", msgs.join("|"))
             }

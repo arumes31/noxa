@@ -237,6 +237,10 @@ impl ChatContentExtension {
         // Channel 0 is the connected lobby: leaving requires no join permission.
         if msg.channel_id == 0 {
             let (rotated_scope, ack_res) = {
+                let _policy = match server.lease_role_session(client).await {
+                    Ok(lease) => lease,
+                    Err(err) => return server.send_role_error(client, origin, err).await,
+                };
                 let _meta = server.role_metadata_mu.lock().await;
                 let _action = client.lock_role_action().await;
                 if let Err(err) = server.require_role_session(client) {
@@ -262,11 +266,18 @@ impl ChatContentExtension {
         }
 
         // Pre-check CONNECT, channel existence, text_only, rules, and password requirement.
-        let evaluator =
-            match server.require_role_access(client, msg.channel_id, &Capability::CONNECT) {
-                Ok(e) => e,
-                Err(err) => return server.send_role_error(client, origin, err).await,
-            };
+        let evaluator = match server.lease_role_session(client).await {
+            Ok(lease) => lease.evaluator.clone(),
+            Err(err) => return server.send_role_error(client, origin, err).await,
+        };
+        if !evaluator
+            .evaluate(client.user_id(), msg.channel_id, &Capability::CONNECT)
+            .allowed
+        {
+            return server
+                .send_role_error(client, origin, AuthzError::RoleForbidden)
+                .await;
+        }
         let Some(ch) = sm.get_channel(msg.channel_id) else {
             return server
                 .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
@@ -390,7 +401,12 @@ impl ChatContentExtension {
         }
 
         // Re-check policy and commit under role_metadata_mu + client.lock_role_action().
+        // The lease keeps a policy change out until the join is done.
         let (rotated_scope, ack_res) = {
+            let _policy = match server.lease_role_session(client).await {
+                Ok(lease) => lease,
+                Err(err) => return server.send_role_error(client, origin, err).await,
+            };
             let _meta = server.role_metadata_mu.lock().await;
             let _action = client.lock_role_action().await;
             let evaluator =
@@ -788,14 +804,14 @@ impl ChatContentExtension {
         };
 
         let move_res: Result<Option<i64>, AuthzError> = async {
+            let policy = server.lease_role_session(client).await?;
             let _meta = server.role_metadata_mu.lock().await;
-            let evaluator = server.role_evaluator()?;
             if client.session_revoked() || client.rules_blocked() {
                 return Err(AuthzError::RoleForbidden);
             }
             self.move_role_member_locked(
                 server,
-                &evaluator,
+                &policy.evaluator,
                 client.user_id(),
                 &client.unique_id(),
                 &client.id(),
@@ -1150,6 +1166,10 @@ async fn do_rotate_and_redistribute(
     chat_keys: Option<&ChatKeyManager>,
     scope: i64,
 ) {
+    // Skipping the rotation would leave the departed member a valid key.
+    if let Some(authority) = server.deps.authority.as_ref() {
+        let _ = authority.wait_for_policy_change().await;
+    }
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         // Fail closed when the role policy snapshot is unavailable so keys are
         // never distributed without checking VIEW_CHANNEL.

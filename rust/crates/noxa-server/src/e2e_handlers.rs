@@ -851,6 +851,10 @@ impl TcpServer {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&channel_id);
+                    // Nobody would get the new key while the policy changes.
+                    if let Some(authority) = srv.deps.authority.as_ref() {
+                        let _ = authority.wait_for_policy_change().await;
+                    }
                     srv.do_rotate_scope_key(channel_id).await;
                 }
             });

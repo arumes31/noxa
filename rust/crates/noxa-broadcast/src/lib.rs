@@ -17,8 +17,9 @@ use std::time::Duration;
 use noxa_state::Manager;
 use tokio::sync::{Notify, mpsc};
 
-/// Per-client outbound channel capacity.
-pub const CLIENT_BUFFER_SIZE: usize = 16;
+/// Per-client outbound channel capacity. When a policy change ends, all chat
+/// that waited for it arrives at once; Go's 16 entries lost some of it.
+pub const CLIENT_BUFFER_SIZE: usize = 256;
 
 /// Default grace period before a stuck full queue triggers overflow.
 pub const DEFAULT_OVERFLOW_GRACE: Duration = Duration::from_secs(2);

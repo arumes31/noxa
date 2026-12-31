@@ -305,6 +305,18 @@ where
         self.refresh(ctx, true, 0, None)
     }
 
+    /// Whether the published policy is open and equals the stored one.
+    pub fn is_current(&self, ctx: &dyn Context) -> bool {
+        if ctx.check().is_err() {
+            return false;
+        }
+        let Ok(p) = self.backend.role_policy(ctx) else {
+            return false;
+        };
+        let (_gate, state) = self.shared();
+        state.evaluator.is_some() && p.revision == state.revision && p == state.policy
+    }
+
     /// Takes in a registration made offline before an account is admitted.
     /// One assignment of the default role skips reconciliation only when
     /// `no_live_session` says the admitted user has no live native session
@@ -328,14 +340,8 @@ where
         // A login refresh is frequent and mostly finds nothing new. Compare
         // under a shared lease first, so it does not close the packet gate
         // (and drop voice for every session) just to read the database.
-        if !force
-            && ctx.check().is_ok()
-            && let Ok(p) = self.backend.role_policy(ctx)
-        {
-            let (_gate, state) = self.shared();
-            if state.evaluator.is_some() && p.revision == state.revision && p == state.policy {
-                return Ok(());
-            }
+        if !force && self.is_current(ctx) {
+            return Ok(());
         }
         let (_gate, mut state) = self.exclusive();
         ctx.check()?;

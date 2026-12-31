@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -244,13 +245,14 @@ pub struct RoleDecision {
 }
 
 /// A validated, private snapshot. It never changes, so it can be read from
-/// many threads.
+/// many threads. A clone shares it: the voice path takes one per packet, and a
+/// policy with role icons is megabytes large.
 #[derive(Clone, Debug)]
 pub struct RoleEvaluator {
-    pub(crate) policy: RolePolicy,
-    pub(crate) roles: HashMap<i64, Role>,
-    pub(crate) members: HashMap<i64, Vec<i64>>,
-    pub(crate) channels: HashMap<i64, ChannelPolicy>,
+    pub(crate) policy: Arc<RolePolicy>,
+    pub(crate) roles: Arc<HashMap<i64, Role>>,
+    pub(crate) members: Arc<HashMap<i64, Vec<i64>>>,
+    pub(crate) channels: Arc<HashMap<i64, ChannelPolicy>>,
 }
 
 fn valid_color(color: &str) -> bool {
@@ -378,10 +380,10 @@ impl RoleEvaluator {
         }
         validate_channel_ancestry(&channels)?;
         Ok(Self {
-            policy: p,
-            roles,
-            members,
-            channels,
+            policy: Arc::new(p),
+            roles: Arc::new(roles),
+            members: Arc::new(members),
+            channels: Arc::new(channels),
         })
     }
 

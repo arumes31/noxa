@@ -1982,6 +1982,13 @@ pub trait RoleAuthorityBackend: Send + Sync {
         Ok(RolePolicyLease::new(self.evaluator()?, None))
     }
 
+    /// Waits until no policy change is running or queued. While one runs,
+    /// [`Self::evaluator`] refuses; callers wait here first, holding no lock.
+    /// Fails when the change takes too long.
+    async fn wait_for_policy_change(&self) -> Result<(), AuthzError> {
+        Ok(())
+    }
+
     /// Refreshes policy if `user_id` changed externally and has no live sessions.
     async fn refresh_if_changed(
         &self,
@@ -2023,14 +2030,11 @@ where
         + 'static,
 {
     fn evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
-        self.inner.with_policy(&Background, |e| {
-            RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
-        })
+        self.inner.with_policy(&Background, |e| Ok(e.clone()))
     }
 
     fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
-        self.inner
-            .try_with_policy(|e| RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from))
+        self.inner.try_with_policy(|e| Ok(e.clone()))
     }
 
     async fn refresh_if_changed(

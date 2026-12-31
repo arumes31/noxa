@@ -1541,6 +1541,7 @@ impl TcpServer {
             .map(|a| (a.principal.as_str(), a.user_id))
             .collect();
 
+        // The caller holds a policy lease, so no change can be running.
         let evaluator = if self.deps.authority.is_some() {
             match self.role_evaluator() {
                 Ok(eval) => Some(eval),

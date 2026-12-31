@@ -263,9 +263,18 @@ where
         if self.closed.load(Ordering::Acquire) {
             return Err(AuthzError::Unavailable(None));
         }
-        self.inner.with_policy(&Background, |e| {
-            RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
-        })
+        self.inner.with_policy(&Background, |e| Ok(e.clone()))
+    }
+
+    /// The voice packet gate. `evaluator` waits while a role change writes to
+    /// the database, which would stall the media threads for that long.
+    fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        let mut current = Err(AuthzError::Busy);
+        self.try_with_policy(Box::new(|e| {
+            current = Ok(e.clone());
+            Ok(())
+        }))?;
+        current
     }
 
     async fn acquire_shared_policy_lease(
@@ -276,6 +285,13 @@ where
             guard.evaluator,
             Some(guard._permit),
         ))
+    }
+
+    async fn wait_for_policy_change(&self) -> Result<(), AuthzError> {
+        tokio::time::timeout(ROLE_POLICY_LEASE_TIMEOUT, self.policy_gate.read())
+            .await
+            .map(drop)
+            .map_err(|_| AuthzError::DeadlineExceeded)
     }
 
     async fn refresh_if_changed(
@@ -292,6 +308,17 @@ where
         user_id: i64,
         no_live_session: Arc<dyn Fn(i64) -> bool + Send + Sync>,
     ) -> Result<(), AuthzError> {
+        // Most logins find nothing new. Finding that out must not close the
+        // authority, which would fail the requests of everybody else meanwhile.
+        if !self.closed.load(Ordering::Acquire) {
+            let inner = Arc::clone(&self.inner);
+            let current = tokio::task::spawn_blocking(move || {
+                inner.is_current(&DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT))
+            });
+            if current.await.unwrap_or(false) {
+                return Ok(());
+            }
+        }
         let _permit = tokio::time::timeout(
             ROLE_POLICY_LEASE_TIMEOUT,
             Arc::clone(&self.policy_gate).write_owned(),
@@ -349,15 +376,8 @@ where
         if self.closed.load(Ordering::Acquire) {
             return Err(AuthzError::Unavailable(None));
         }
-        let inner = Arc::clone(&self.inner);
-        let evaluator = tokio::task::spawn_blocking(move || {
-            let ctx = DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT);
-            inner.with_policy(&ctx, |e| {
-                RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
-            })
-        })
-        .await
-        .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))??;
+        // The permit keeps every writer of `inner` out, so this cannot block.
+        let evaluator = self.inner.with_policy(&Background, |e| Ok(e.clone()))?;
         Ok(SharedPolicyGuard {
             evaluator,
             _permit: permit,
@@ -380,9 +400,7 @@ where
         let inner = Arc::clone(&self.inner);
         let evaluator = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT);
-            inner.with_exclusive_policy(&ctx, |e| {
-                RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
-            })
+            inner.with_exclusive_policy(&ctx, |e| Ok(e.clone()))
         })
         .await
         .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))??;
@@ -603,6 +621,13 @@ impl RoleAuthorityBackend for InMemoryRoleAuthority {
             guard.evaluator,
             Some(guard._permit),
         ))
+    }
+
+    async fn wait_for_policy_change(&self) -> Result<(), AuthzError> {
+        tokio::time::timeout(ROLE_POLICY_LEASE_TIMEOUT, self.policy_gate.read())
+            .await
+            .map(drop)
+            .map_err(|_| AuthzError::DeadlineExceeded)
     }
 
     async fn refresh_if_changed(

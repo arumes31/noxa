@@ -39,7 +39,7 @@ use crate::config_overview::{
     EVENT_NICKNAME_CHANGED, EVENT_SHUTDOWN_SCHEDULED, SPEECH_SYNTHESIS_BURST,
     SPEECH_SYNTHESIS_WINDOW,
 };
-use crate::deps::{Deps, RoleAuthorityBackend};
+use crate::deps::{Deps, RoleAuthorityBackend, RolePolicyLease};
 use crate::devices::{DeviceLinks, DeviceSessionIndex};
 use crate::e2e_handlers::{ChatKeyManager, KEY_LOOKUP_WINDOW, KEY_LOOKUPS_PER_WINDOW};
 use crate::olm::{MediaSeatTracker, OlmBudgets, OlmDoorbells};
@@ -1995,6 +1995,24 @@ impl TcpServer {
         Ok(evaluator)
     }
 
+    /// Waits for a running policy change and keeps the next one out while the
+    /// lease lives. Take it before `role_metadata_mu`, never twice.
+    pub(crate) async fn lease_role_session(
+        &self,
+        client: &Client,
+    ) -> Result<RolePolicyLease, AuthzError> {
+        let authority = self
+            .deps
+            .authority
+            .as_ref()
+            .ok_or(AuthzError::Unavailable(None))?;
+        let lease = authority.acquire_shared_policy_lease().await?;
+        if client.session_revoked() {
+            return Err(AuthzError::RoleForbidden);
+        }
+        Ok(lease)
+    }
+
     pub(crate) fn require_role_access(
         &self,
         client: &Client,
@@ -2601,6 +2619,14 @@ impl TcpServer {
                     | "position"
             );
 
+        // A policy change delays the event; without the wait it would be lost.
+        // A client whose queue fills up meanwhile is closed and reconnects.
+        let policy = loop {
+            match self.lease_role_session(client).await {
+                Err(AuthzError::DeadlineExceeded) if !client.is_closed() => {}
+                policy => break policy,
+            }
+        };
         let _meta = if metadata {
             Some(self.role_metadata_mu.lock().await)
         } else {
@@ -2609,18 +2635,17 @@ impl TcpServer {
         if client.session_revoked() || client.is_closed() {
             return false;
         }
-        let evaluator = match self.role_evaluator() {
-            Ok(e) => e,
+        let evaluator = match policy.as_ref() {
+            Ok(policy) => &policy.evaluator,
+            // As in Go: an event that cannot be checked is not skipped silently.
+            // The client reconnects and loads what it missed.
             Err(_) => {
-                if is_resync {
-                    self.close_overflowed_client(&client.id());
-                    return false;
-                }
-                return true;
+                self.close_overflowed_client(&client.id());
+                return false;
             }
         };
         let Some(frame) = self
-            .role_broadcast_frame_async(client, payload, &evaluator)
+            .role_broadcast_frame_async(client, payload, evaluator)
             .await
         else {
             return true;
