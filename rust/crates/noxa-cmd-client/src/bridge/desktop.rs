@@ -287,3 +287,49 @@ impl ClientUiBridge {
         self.push_toast("Copied", "Copied to clipboard.", ToastTone::Info);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use noxa_client::desktop::{HotkeyEvent, NoopTaskbarBackend, UnsupportedHotkeyBackend};
+
+    use super::*;
+
+    #[test]
+    fn a_server_profile_does_not_bring_back_shortcuts_without_a_function() {
+        let bound = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&bound);
+        let hotkeys = HotkeyManager::new(
+            Arc::new(UnsupportedHotkeyBackend),
+            Arc::new(move |event| {
+                if let HotkeyEvent::Binding(binding) = event
+                    && !binding.spec.is_empty()
+                {
+                    sink.lock().unwrap().push(binding.action);
+                }
+            }),
+        );
+        hotkeys.set_allow_registration(false);
+        let settings = Settings {
+            hotkey_mute: "Ctrl+M".to_owned(),
+            whisper_reply_hotkey: "Ctrl+R".to_owned(),
+            ..Settings::default()
+        };
+        let host = Arc::new(crate::host::HeadlessWindowHost::default());
+        let tray = BridgeTrayBackend::new(Arc::clone(&host) as _, mpsc::channel(1).0);
+        let hooks = BridgeDesktopHooks::new(
+            host,
+            Arc::new(TrayController::new(
+                tray,
+                Arc::new(NoopTaskbarBackend),
+                false,
+                false,
+            )),
+            hotkeys,
+            Arc::new(Mutex::new(settings)),
+        );
+        hooks.apply_hotkey_profile("game");
+        let bound = bound.lock().unwrap();
+        assert!(bound.contains(&"mute_toggle".to_owned()));
+        assert!(!bound.contains(&"whisper_reply".to_owned()), "{bound:?}");
+    }
+}
