@@ -894,7 +894,8 @@ impl ClientUiBridge {
                 } else {
                     self.ui_state.settings_draft.save_status = Some("Saved".to_owned());
                 }
-                self.voice.send(VoiceCommand::Settings(Box::new(saved)));
+                self.voice
+                    .send(VoiceCommand::Settings(Box::new(saved.clone())));
                 self.sync_voice_controllers();
                 let new_protection_off = saved.identity_key_protection.eq_ignore_ascii_case("off");
                 let protection_res = if new_protection_off != prev_protection_off

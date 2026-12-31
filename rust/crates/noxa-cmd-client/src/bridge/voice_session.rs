@@ -308,6 +308,8 @@ pub(super) struct Session {
     error: Option<String>,
     invisible: bool,
     attempt: usize,
+    /// Why the last attempt ended.
+    closed: Option<MediaReason>,
     retry: Option<Instant>,
     /// Names the session in the diagnostics the server collects.
     id: String,
@@ -326,6 +328,7 @@ impl Session {
             error: None,
             invisible: false,
             attempt: 0,
+            closed: None,
             retry: None,
             id: format!("rust-{:016x}", random()),
         }
@@ -352,6 +355,12 @@ impl Session {
             return error.clone();
         }
         if !self.connected() {
+            // One failed attempt is normal right after a login.
+            if self.attempt > 1
+                && let Some(reason) = self.closed.filter(|r| *r != MediaReason::Closed)
+            {
+                return format!("{} Trying again…", reason_text(reason));
+            }
             let has = |state| self.links.values().any(|s| *s == state);
             let text = if has(LinkState::Unstable) {
                 "The connection is unstable. Trying again…"
@@ -370,6 +379,11 @@ impl Session {
         }
         .to_owned()
     }
+}
+
+/// Which keys were already taken counts per receiving device.
+pub(super) fn connection_name(tab: &str, cm: &ConnManager) -> String {
+    format!("{tab}/{}", cm.session_snapshot().device_id)
 }
 
 /// Unpredictable, but not for secrets.
@@ -883,6 +897,7 @@ impl Actor {
         let ratchet = match ratchet {
             Ok(ratchet) => ratchet,
             Err(error) => {
+                tracing::warn!(%error, "secure voice is not ready");
                 let reason = match error.as_str() {
                     ERR_RATCHET_GUEST => MediaReason::KeylessGuest,
                     ERR_RATCHET_SERVER_OUTDATED => MediaReason::ServerOutdated,
@@ -899,6 +914,7 @@ impl Actor {
         let (Some(cm), Some(session)) = (self.cm(), &mut self.session) else {
             return;
         };
+        let connection = connection_name(&self.tab, &cm);
         let link = ConnLink::new(cm, ratchet);
         let generation = self.generation;
         let place = session.place.clone();
@@ -908,7 +924,7 @@ impl Actor {
                 session.speakers.clear();
                 let config = VoiceConfig {
                     channel,
-                    connection: self.tab.clone(),
+                    connection,
                     roster: session.members.clone(),
                     publish: vec![(Slot::Mic, Codec::Opus)],
                     relay_only: self.relay_only,
@@ -1076,6 +1092,7 @@ impl Actor {
         session.target = None;
         session.links.clear();
         session.keys = None;
+        session.closed = Some(reason);
         if online {
             let wait = RETRY[session.attempt.min(RETRY.len() - 1)];
             session.attempt += 1;
@@ -1127,6 +1144,7 @@ impl Actor {
                 session.links.insert(String::new(), state);
                 if state == LinkState::Connected {
                     session.attempt = 0;
+                    session.closed = None;
                 }
             }
             VoiceEvent::Tracks(tracks) => {

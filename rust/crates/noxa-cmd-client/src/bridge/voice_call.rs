@@ -21,7 +21,7 @@ use noxa_ui::ToastTone;
 use serde_json::Value;
 
 use super::voice_session::{
-    Actor, Note, Notice, Place, Session, Target, lock, message, reason_text,
+    Actor, Note, Notice, Place, Session, Target, connection_name, lock, message, reason_text,
 };
 
 const POLL: Duration = Duration::from_secs(2);
@@ -374,7 +374,7 @@ impl Actor {
         let config = CallConfig {
             call: call.session.clone(),
             uid: call.uid.clone(),
-            connection: self.tab.clone(),
+            connection: connection_name(&self.tab, &call.cm),
             blocked,
             publish: vec![(Slot::Mic, Codec::Opus)],
         };

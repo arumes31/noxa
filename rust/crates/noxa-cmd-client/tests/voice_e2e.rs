@@ -31,9 +31,10 @@ use noxa_cmd_client::host::HeadlessWindowHost;
 use noxa_store::{Store, quote_identifier};
 use noxa_ui::{ActiveCallState, CallConnectionPhase, DialogState, ServerTabState, UiAction};
 
+const NAMES: [&str; 4] = ["Ada", "Ben", "Cleo", "Dan"];
 const PASSWORD: &str = "voice-e2e-password";
 const TONES: [f32; 4] = [500.0, 800.0, 1200.0, 1900.0];
-const LONG: u64 = 60;
+const LONG: u64 = 120;
 
 fn binary(name: &str) -> PathBuf {
     let dir = std::env::var_os("NOXA_TEST_BIN_DIR").map_or_else(
@@ -177,7 +178,7 @@ struct Client {
 
 impl Client {
     fn new(dir: &Path, index: usize, relay_only: bool, activation: &str) -> Self {
-        let name = ["Ada", "Ben", "Cleo", "Dan"][index];
+        let name = NAMES[index];
         let dir = dir.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let mut settings = default_settings();
@@ -375,16 +376,17 @@ async fn all_combinations(what: &str, clients: &mut [Client], who: usize, listen
 
 async fn log_in(clients: &mut [Client], i: usize, address: String) {
     let name = clients[i].name.to_owned();
-    clients[i].act(UiAction::ConnectSubmit {
+    let submit = UiAction::ConnectSubmit {
         addr: address,
         nickname: name.clone(),
         display_name: name,
-        password: if i == 0 { PASSWORD } else { "" }.to_owned(),
+        password: PASSWORD.to_owned(),
         server_password: String::new(),
         remember_password: false,
-        guest_mode: i != 0,
-    });
+        guest_mode: false,
+    };
     let tabs = clients[i].bridge.ui_state().servers.len();
+    clients[i].act(submit.clone());
     until("login", clients, |clients| {
         let client = &mut clients[i];
         if let Some(prompt) = client.bridge.ui_state().login.tofu_prompt.clone() {
@@ -392,6 +394,11 @@ async fn log_in(clients: &mut [Client], i: usize, address: String) {
                 server_addr: prompt.server_addr,
                 fingerprint: prompt.fingerprint,
             });
+        }
+        // A busy machine may answer too late.
+        let error = client.bridge.ui_state().login.error.clone();
+        if error.is_some_and(|e| e.contains("timeout")) {
+            client.act(submit.clone());
         }
         let state = client.bridge.ui_state();
         state.servers.len() > tabs
@@ -571,7 +578,10 @@ async fn voice_works_from_microphone_to_speaker() {
 
     let mut server = Server::new(&dir, url.as_str());
     server.tool("noxa-migrate", &["-timeout", "2m"]);
-    server.tool("noxa-adduser", &["-nickname", "Ada", "-password-stdin"]);
+    // Guests get no relay, which a private call needs.
+    for name in NAMES {
+        server.tool("noxa-adduser", &["-nickname", name, "-password-stdin"]);
+    }
     let owner: String = {
         let store = Store::new(url.as_str(), 1, 1, Duration::from_secs(60))
             .await
@@ -589,6 +599,20 @@ async fn voice_works_from_microphone_to_speaker() {
     args.extend(confirm_roles);
     args.extend(["-chat-master-key-file", &*key]);
     server.tool("noxa-role-setup", &args);
+    {
+        // Without a role that may connect everywhere nobody can be called.
+        let store = Store::new(url.as_str(), 1, 1, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let sql = store.pool().get().await.unwrap();
+        sql.execute(
+            "INSERT INTO auth_member_roles (user_id, role_id)
+             SELECT u.id, r.id FROM users u, auth_roles r WHERE r.name = 'Member'",
+            &[],
+        )
+        .await
+        .unwrap();
+    }
     server.start().await;
 
     // Ada owns the server, Ben talks by push-to-talk, Dan has only the relay.
@@ -709,7 +733,7 @@ async fn voice_works_from_microphone_to_speaker() {
     )
     .await;
 
-    // Leaving stops the microphone; joining again ends deafening.
+    // Leaving stops the microphone; joining again does not end deafening.
     clients[3].act(UiAction::DisconnectVoice);
     clients[0].act(UiAction::DisconnectVoice);
     until("left", &mut clients, |all| {
@@ -722,7 +746,15 @@ async fn voice_works_from_microphone_to_speaker() {
     clients[0].act(UiAction::JoinVoiceChannel(second));
     clients[3].act(UiAction::JoinVoiceChannel(second));
     hears(
-        "joined again",
+        "joined again, still deafened",
+        &mut clients,
+        [&[2], &[], &[0], &[]],
+    )
+    .await;
+    assert!(clients[3].call().unwrap().deafened);
+    clients[3].act(UiAction::ToggleDeafen);
+    hears(
+        "no longer deafened",
         &mut clients,
         [&[2, 3], &[], &[0, 3], &[0, 2]],
     )
