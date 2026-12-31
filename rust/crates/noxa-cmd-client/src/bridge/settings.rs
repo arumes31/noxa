@@ -206,12 +206,25 @@ fn rebase_changed_settings_fields(
         return draft.clone();
     };
 
-    for (k, draft_val) in draft_map {
+    for (k, draft_val) in &draft_map {
         if k == "settings_base" {
             continue;
         }
-        if base_map.get(&k) != Some(&draft_val) {
-            fresh_map.insert(k, draft_val);
+        if base_map.get(k) != Some(draft_val) {
+            fresh_map.insert(k.clone(), draft_val.clone());
+        }
+    }
+    // Fields with `skip_serializing_if` vanish from `draft_map` when reset back to
+    // their default value (e.g. `identity_key_protection` "off" -> "", `disable_quic`
+    // true -> false, `hide_lobby_presence` true -> false, cleared `display_name`).
+    // Remove keys present in `base_map` and absent from `draft_map` so deserializing
+    // `fresh_map` restores those edited defaults without touching concurrent edits.
+    for k in base_map.keys() {
+        if k == "settings_base" {
+            continue;
+        }
+        if !draft_map.contains_key(k) {
+            fresh_map.remove(k);
         }
     }
 
@@ -881,15 +894,22 @@ impl ClientUiBridge {
                 }
                 self.sync_voice_controllers();
                 let new_protection_off = saved.identity_key_protection.eq_ignore_ascii_case("off");
-                let protection_res = if new_protection_off != prev_protection_off {
+                let protection_res = if new_protection_off != prev_protection_off
+                    || self.identity_protection_apply_pending
+                    || self
+                        .app
+                        .identity_protection_needs_apply(&saved.identity_key_protection)
+                {
                     let res = self
                         .app
                         .apply_identity_protection_mode(&saved.identity_key_protection);
+                    self.identity_protection_apply_pending = res.is_err();
                     self.refresh_local_identities();
                     res
                 } else {
                     Ok(())
                 };
+                self.ui_state.settings_draft.save_conflict = false;
                 if let Err(err) = protection_res {
                     let msg = format!("Settings saved, but key protection update failed: {err}");
                     self.ui_state.settings_draft.save_status_is_error = true;
@@ -897,7 +917,6 @@ impl ClientUiBridge {
                     self.push_toast("Key protection", &msg, ToastTone::Warn);
                 } else {
                     self.ui_state.settings_draft.save_status_is_error = false;
-                    self.ui_state.settings_draft.save_conflict = false;
                     self.push_toast("Settings", "Settings saved.", ToastTone::Success);
                 }
             }
@@ -1398,6 +1417,281 @@ mod tests {
             bridge.app().identity_uid(),
             uid_b,
             "restoring backup B must recover identity B's exact UID"
+        );
+    }
+
+    #[test]
+    fn rebase_changed_settings_fields_preserves_edits_reset_to_default() {
+        let base = Settings {
+            identity_key_protection: "off".to_owned(),
+            disable_quic: true,
+            hide_lobby_presence: true,
+            display_name: "Alice".to_owned(),
+            sound_volume: 100,
+            ..Default::default()
+        };
+
+        let mut draft = base.clone();
+        draft.identity_key_protection.clear(); // Off -> Auto (omitted by skip_serializing_if)
+        draft.disable_quic = false;
+        draft.hide_lobby_presence = false;
+        draft.display_name.clear();
+
+        let mut fresh = base.clone();
+        fresh.sound_volume = 135;
+        fresh.blocked_users.push("u-concurrent".to_owned());
+        fresh.active_identity = "work".to_owned();
+
+        let rebased = rebase_changed_settings_fields(&base, &draft, &fresh);
+        assert!(
+            rebased.identity_key_protection.is_empty(),
+            "identity_key_protection reset to default (Auto) must survive reload"
+        );
+        assert!(
+            !rebased.disable_quic,
+            "disable_quic reset to false must survive reload"
+        );
+        assert!(
+            !rebased.hide_lobby_presence,
+            "hide_lobby_presence reset to false must survive reload"
+        );
+        assert!(
+            rebased.display_name.is_empty(),
+            "cleared display_name must survive reload"
+        );
+        assert_eq!(
+            rebased.sound_volume, 135,
+            "unrelated concurrent sound_volume edit must survive reload"
+        );
+        assert_eq!(
+            rebased.blocked_users,
+            vec!["u-concurrent".to_owned()],
+            "unrelated concurrent blocked_users edit must survive reload"
+        );
+        assert_eq!(
+            rebased.active_identity, "work",
+            "concurrently set skip_serializing_if field untouched by draft must survive reload"
+        );
+    }
+
+    #[test]
+    fn failed_identity_protection_apply_retries_on_next_save() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use noxa_client::app::AppConfig;
+        use noxa_client::identity::IdentityManager;
+        use noxa_client::keyprotect::{KeyProtectError, KeyProtector};
+        use zeroize::Zeroizing;
+
+        use crate::bridge::{BridgeConfig, ClientUiBridge};
+        use crate::host::HeadlessWindowHost;
+
+        struct FlakyProtector {
+            fail_protect: Arc<AtomicBool>,
+        }
+        impl KeyProtector for FlakyProtector {
+            fn available(&self) -> bool {
+                true
+            }
+            fn protection_name(&self) -> &str {
+                "MockDPAPI"
+            }
+            fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, KeyProtectError> {
+                if self.fail_protect.load(Ordering::SeqCst) {
+                    return Err(KeyProtectError("transient DPAPI error".to_owned()));
+                }
+                Ok(plain.iter().map(|b| b ^ 0x5A).collect())
+            }
+            fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyProtectError> {
+                Ok(Zeroizing::new(blob.iter().map(|b| b ^ 0x5A).collect()))
+            }
+        }
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "noxa-p16-retry-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp test dir");
+        let _tmp_guard = TempDirGuard(root.clone());
+
+        let fail_protect = Arc::new(AtomicBool::new(true));
+        let protector = Arc::new(FlakyProtector {
+            fail_protect: Arc::clone(&fail_protect),
+        });
+        let mgr = IdentityManager::new(&root, "", "off", Some(Arc::clone(&protector) as _));
+
+        let mut cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        cfg.app_config = AppConfig {
+            settings: Settings {
+                identity_key_protection: "off".to_owned(),
+                ..Default::default()
+            },
+            settings_path: Some(root.join("settings.json")),
+            config_dir: Some(root.clone()),
+            identity_manager: Some(mgr),
+            ..Default::default()
+        };
+        let mut bridge = ClientUiBridge::new(cfg);
+        // Create a second (inactive) identity so restart auto-upgrade of only the active
+        // identity cannot mask an out-of-sync inactive identity on disk.
+        bridge.dispatch_ui_action(UiAction::CreateIdentity("Work".to_owned()));
+        assert_eq!(bridge.ui_state().settings_draft.identities.len(), 2);
+
+        // 1. First save switches Off -> Auto while protector fails.
+        bridge.ui_state_mut().settings_draft.save_conflict = true;
+        let mut next = bridge.app().get_settings();
+        next.identity_key_protection.clear();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(next)));
+        assert!(
+            bridge.ui_state().settings_draft.save_status_is_error,
+            "failed key protection apply must surface error status"
+        );
+        assert!(
+            !bridge.ui_state().settings_draft.save_conflict,
+            "successful settings save must clear stale save_conflict even when key protection fails"
+        );
+        assert!(
+            bridge.identity_protection_apply_pending,
+            "failed key protection apply must mark retry pending"
+        );
+        assert!(
+            !bridge.ui_state().settings_draft.identities.is_empty(),
+            "expected at least one local identity"
+        );
+        assert!(
+            bridge
+                .ui_state()
+                .settings_draft
+                .identities
+                .iter()
+                .all(|i| i.protection != "dpapi"),
+            "identities should remain plaintext after failed protect"
+        );
+
+        // 2. Simulate app restart with persisted Auto mode while inactive identity is still
+        //    plaintext on disk; next Save must detect the on-disk mismatch and protect all keys.
+        drop(bridge);
+        fail_protect.store(false, Ordering::SeqCst);
+        let restarted_mgr = IdentityManager::new(&root, "", "auto", Some(protector));
+        let mut restarted_cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        restarted_cfg.app_config = AppConfig {
+            settings: Settings {
+                identity_key_protection: String::new(),
+                ..Default::default()
+            },
+            settings_path: Some(root.join("settings.json")),
+            config_dir: Some(root.clone()),
+            identity_manager: Some(restarted_mgr),
+            ..Default::default()
+        };
+        let mut restarted = ClientUiBridge::new(restarted_cfg);
+        assert!(
+            !restarted.identity_protection_apply_pending,
+            "fresh bridge starts with pending = false"
+        );
+        assert!(
+            restarted
+                .ui_state()
+                .settings_draft
+                .identities
+                .iter()
+                .any(|i| i.protection != "dpapi"),
+            "inactive identity must still be plaintext before the retried Save"
+        );
+        let retry = restarted.app().get_settings();
+        assert!(retry.identity_key_protection.is_empty());
+        restarted.dispatch_ui_action(UiAction::SaveSettings(Box::new(retry)));
+        assert!(
+            !restarted.ui_state().settings_draft.save_status_is_error,
+            "retried key protection apply should succeed and clear error status"
+        );
+        assert!(
+            !restarted.identity_protection_apply_pending,
+            "successful retry must clear pending flag"
+        );
+        assert_eq!(restarted.ui_state().settings_draft.identities.len(), 2);
+        assert!(
+            restarted
+                .ui_state()
+                .settings_draft
+                .identities
+                .iter()
+                .all(|i| i.protection == "dpapi"),
+            "retried save after restart must protect all local identities on disk: {:?}",
+            restarted.ui_state().settings_draft.identities
+        );
+        assert!(
+            !restarted.app().identity_protection_needs_apply(""),
+            "fully protected identities must no longer report protection mismatch"
+        );
+
+        // 3. Partially protected inactive identity (signing key DPAPI-protected, X25519 key
+        //    still plaintext) must still be detected and re-protected on Save.
+        let work_id = restarted
+            .ui_state()
+            .settings_draft
+            .identities
+            .iter()
+            .find(|i| !i.active)
+            .expect("inactive Work identity")
+            .id
+            .clone();
+        let work_path = root.join("identities").join(format!("{work_id}.json"));
+        let mut raw_val: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&work_path).expect("read protected Work identity"),
+        )
+        .expect("parse Work identity JSON");
+        assert!(
+            raw_val["private_key"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("dpapi:v1:")),
+            "signing key must be DPAPI-protected"
+        );
+        assert!(
+            raw_val["x25519_private"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("dpapi:v1:")),
+            "x25519_private must be DPAPI-protected before tampering"
+        );
+        // Replace x25519_private with a plaintext 32-byte key (base64) while keeping private_key protected.
+        raw_val["x25519_private"] =
+            serde_json::Value::String("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned());
+        std::fs::write(
+            &work_path,
+            serde_json::to_vec_pretty(&raw_val).expect("serialize partial identity"),
+        )
+        .expect("write partially protected identity");
+        assert!(
+            restarted.app().identity_protection_needs_apply(""),
+            "partially protected identity (plaintext x25519_private) must report mismatch"
+        );
+        let save_partial = restarted.app().get_settings();
+        restarted.dispatch_ui_action(UiAction::SaveSettings(Box::new(save_partial)));
+        assert!(
+            !restarted.ui_state().settings_draft.save_status_is_error,
+            "saving settings must heal partially protected identity"
+        );
+        let healed_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&work_path).expect("read healed Work identity"))
+                .expect("parse healed Work identity JSON");
+        assert!(
+            healed_val["x25519_private"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("dpapi:v1:")),
+            "x25519_private must be DPAPI-protected after Save: {healed_val}"
+        );
+        assert!(
+            !restarted.app().identity_protection_needs_apply(""),
+            "healed identity must no longer report protection mismatch"
         );
     }
 }

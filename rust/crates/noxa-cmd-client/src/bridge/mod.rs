@@ -286,6 +286,7 @@ pub struct ClientUiBridge {
     pending_connect: Option<PendingConnectContext>,
     /// Server of the login form and the "remember" value last derived for it.
     remember_hint: (String, bool),
+    identity_protection_apply_pending: bool,
     active_capture_lease: Option<(String, String)>,
     clipboard_last_copied: Option<String>,
     in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -639,6 +640,7 @@ impl ClientUiBridge {
             pending_confirm: None,
             pending_connect: None,
             remember_hint: (String::new(), false),
+            identity_protection_apply_pending: false,
             active_capture_lease: None,
             clipboard_last_copied: None,
             in_flight_tasks: Vec::new(),
