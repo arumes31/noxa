@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use noxa_netproto::IceServer;
+use noxa_traffic::udp::TimedUdpSocket;
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtc::media_stream::MediaStreamTrack;
@@ -400,7 +401,7 @@ type LocalCandidateCallback = Arc<dyn Fn(LocalCandidate) + Send + Sync>;
 
 struct PeerInner {
     state: Mutex<PeerState>,
-    socket: RwLock<Option<UdpSocket>>,
+    socket: RwLock<Option<TimedUdpSocket>>,
     local_addrs: Vec<SocketAddr>,
     local_candidate_lines: Vec<String>,
     ssrc: u32,
@@ -621,8 +622,7 @@ impl RtcMediaPeer {
         let bound_addr = socket
             .local_addr()
             .map_err(|e| format!("reading benchmark UDP local addr: {e}"))?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(5)))
+        let socket = TimedUdpSocket::new(socket, Duration::from_millis(5))
             .map_err(|e| format!("setting benchmark UDP read timeout: {e}"))?;
 
         let local_addrs =

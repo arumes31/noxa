@@ -3489,6 +3489,7 @@ dependencies = [
  "noxa-broadcast",
  "noxa-netproto",
  "noxa-tlscert",
+ "noxa-traffic",
  "noxa-version",
  "noxa-webrtc",
  "rtc",
@@ -3826,6 +3827,7 @@ dependencies = [
  "noxa-mediacc-gcc",
  "noxa-nativesender-sendertest",
  "noxa-netproto",
+ "noxa-traffic",
  "rtc",
 ]
 
@@ -3840,6 +3842,7 @@ dependencies = [
  "noxa-framecrypt",
  "noxa-gocompat-time",
  "noxa-nativesender",
+ "noxa-traffic",
  "rtc",
  "sha2",
 ]
@@ -4110,6 +4113,7 @@ name = "noxa-traffic"
 version = "0.7.1"
 dependencies = [
  "getrandom 0.4.4",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "socket2",

@@ -17,6 +17,10 @@ socket2 = "0.6.7"
 # MIT; background checkpoint loop, flush gate and async I/O wrappers.
 tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
+[target.'cfg(windows)'.dependencies]
+# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; safe WSAPoll.
+rustix = { version = "1.1.7", features = ["event"] }
+
 [dev-dependencies]
 serde_json = "1"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "test-util"] }

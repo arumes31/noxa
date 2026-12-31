@@ -15,6 +15,7 @@ use noxa_mediacc_gcc::{
     wall_now,
 };
 use noxa_netproto::IceServer;
+use noxa_traffic::udp::TimedUdpSocket;
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtc::media_stream::MediaStreamTrack;
@@ -800,7 +801,7 @@ struct Callbacks {
 
 struct TransportInner {
     state: Mutex<RtcState>,
-    socket: RwLock<Option<UdpSocket>>,
+    socket: RwLock<Option<TimedUdpSocket>>,
     local_addrs: Vec<SocketAddr>,
     local_candidate_lines: Vec<String>,
     video_ssrc: u32,
@@ -1018,8 +1019,7 @@ impl RtcPeerTransport {
         let bound_addr = socket
             .local_addr()
             .map_err(|e| Error::Transport(format!("reading native sender UDP addr: {e}")))?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(5)))
+        let socket = TimedUdpSocket::new(socket, Duration::from_millis(5))
             .map_err(|e| Error::Transport(format!("setting UDP read timeout: {e}")))?;
 
         let local_addrs = discover_local_addrs(bound_addr, cfg.include_loopback);

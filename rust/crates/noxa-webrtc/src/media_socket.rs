@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use noxa_traffic::Counter;
+use noxa_traffic::udp::TimedUdpSocket;
 
 use crate::rtp::{MEDIA_SOCKET_WRITE_TIMEOUT, MILLISECOND};
 
@@ -29,6 +30,9 @@ pub const VOICE_TOS: u8 = 46 << 2;
 pub fn is_voice_rtp(b: &[u8]) -> bool {
     b.len() >= 12 && (b[0] >> 6) == 2 && (b[1] & 0x7f) == MEDIA_OPUS_PAYLOAD_TYPE
 }
+
+/// How long a receive waits for a datagram, so that callers can run their timers.
+const READ_TIMEOUT: Duration = Duration::from_millis(5);
 
 struct GateWaiter {
     granted: bool,
@@ -179,11 +183,10 @@ pub type MediaSocketShapeFn = Arc<
 /// Shared or per-peer UDP media socket with voice-priority serialization,
 /// traffic metering, and chaos fault/shape hooks.
 pub struct MediaUdpSocket {
-    socket: RwLock<Option<UdpSocket>>,
+    socket: RwLock<Option<TimedUdpSocket>>,
     local_addr: SocketAddr,
     traffic: Option<Arc<Counter>>,
     gate: SocketWriteGate,
-    last_write_timeout: Mutex<Option<Duration>>,
     /// Set after the socket refused a marked packet; voice then goes out unmarked.
     #[cfg(target_os = "linux")]
     dscp_disabled: std::sync::atomic::AtomicBool,
@@ -196,7 +199,6 @@ impl MediaUdpSocket {
     pub fn bind(addr: SocketAddr, traffic: Option<Arc<Counter>>) -> io::Result<Self> {
         let socket = UdpSocket::bind(addr)?;
         let local_addr = socket.local_addr()?;
-        socket.set_read_timeout(Some(Duration::from_millis(5)))?;
         // Room for paced video bursts, so a full kernel queue does not hold up
         // voice. The operating system may clamp it.
         if let Err(err) =
@@ -209,11 +211,10 @@ impl MediaUdpSocket {
             );
         }
         Ok(Self {
-            socket: RwLock::new(Some(socket)),
+            socket: RwLock::new(Some(TimedUdpSocket::new(socket, READ_TIMEOUT)?)),
             local_addr,
             traffic,
             gate: SocketWriteGate::new(),
-            last_write_timeout: Mutex::new(None),
             #[cfg(target_os = "linux")]
             dscp_disabled: std::sync::atomic::AtomicBool::new(false),
             fault: Mutex::new(None),
@@ -228,7 +229,7 @@ impl MediaUdpSocket {
         let sock = guard
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "udp socket closed"))?;
-        let sock = socket2::SockRef::from(sock);
+        let sock = socket2::SockRef::from(sock.get_ref());
         sock.set_recv_buffer_size(MEDIA_RECEIVE_BUFFER_BYTES)?;
         sock.recv_buffer_size()
     }
@@ -246,14 +247,6 @@ impl MediaUdpSocket {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-    }
-
-    pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
-        let guard = self.socket.read().unwrap_or_else(|e| e.into_inner());
-        let sock = guard
-            .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "udp socket closed"))?;
-        sock.set_read_timeout(dur)
     }
 
     pub fn set_fault(&self, fault: Option<MediaSocketFaultFn>) {
@@ -341,19 +334,9 @@ impl MediaUdpSocket {
             let sock = guard
                 .as_ref()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "udp socket closed"))?;
-            // Quantize to millisecond granularity so uncontended writes reuse
-            // the cached socket write timeout without a per-packet setsockopt.
-            let quantized = Duration::from_millis(remaining.as_millis().max(1) as u64);
-            let mut cached = self
-                .last_write_timeout
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if *cached != Some(quantized) && sock.set_write_timeout(Some(quantized)).is_ok() {
-                *cached = Some(quantized);
-            }
-            drop(cached);
+            sock.set_write_timeout(remaining);
             #[cfg(target_os = "linux")]
-            if voice && let Some(result) = self.send_voice_marked(sock, data, addr) {
+            if voice && let Some(result) = self.send_voice_marked(sock.get_ref(), data, addr) {
                 return result;
             }
             sock.send_to(data, addr)
