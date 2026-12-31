@@ -1319,6 +1319,18 @@ impl ClientUiBridge {
     }
 
     fn show_private_call(&mut self, status: &VoiceStatus) {
+        // The dialog shows a copy: it closes when the call's contact or number
+        // is another one.
+        let number = status.call.as_ref().and_then(|c| c.safety_number.clone());
+        let open = self.compared_call_number();
+        if open.is_some() && open != number {
+            self.ui_state.dialog = DialogState::None;
+            self.push_toast(
+                "Safety number",
+                "The call ended or its safety number changed. Compare it again.",
+                ToastTone::Warn,
+            );
+        }
         let shown = self.shown_call.take();
         let Some(view) = &status.call else {
             // Ended by somebody else or replaced by a channel.
@@ -1605,6 +1617,7 @@ impl ClientUiBridge {
 mod tests {
     use super::*;
     use crate::bridge::BridgeConfig;
+    use crate::bridge::voice_call::CallView;
     use crate::host::{DesktopWindowHost, HeadlessWindowHost};
 
     /// A microphone test that runs while its page is shown.
@@ -1658,6 +1671,37 @@ mod tests {
             let (mut bridge, host) = testing();
             leave(&mut bridge, &host);
             assert_eq!(settle(&mut bridge).await, MicCheckPhase::Idle, "{way}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_safety_number_dialog_closes_when_the_call_has_another_number() {
+        let call = |peer: &str, number: Option<&str>| CallView {
+            id: "call".to_owned(),
+            peers: vec![peer.to_owned()],
+            safety_number: number.map(str::to_owned),
+            comparison: format!("v2 me {peer}"),
+            ..CallView::default()
+        };
+        let changes = [
+            ("another contact", Some(call("eve", None))),
+            ("another number", Some(call("ben", Some("33333 44444")))),
+            ("the end of the call", None),
+        ];
+        for (change, next) in changes {
+            let (mut bridge, _) = testing();
+            let show = |bridge: &mut ClientUiBridge, call| {
+                lock(&bridge.voice.shared).status.call = call;
+                bridge.poll_voice();
+            };
+            show(&mut bridge, Some(call("ben", Some("11111 22222"))));
+            bridge.action_verify_call_safety_number();
+            show(&mut bridge, Some(call("ben", Some("11111 22222"))));
+            let open = bridge.compared_call_number();
+            assert_eq!(open.as_deref(), Some("11111 22222"));
+            show(&mut bridge, next);
+            assert_eq!(bridge.ui_state.dialog, DialogState::None, "{change}");
+            assert!(bridge.app.get_settings().e2ee_verified.is_empty());
         }
     }
 
