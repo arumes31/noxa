@@ -5,12 +5,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use noxa_config::TurnConfig;
 use noxa_traffic::Counter;
 use noxa_turn::{
-    ATTR_DATA, ATTR_ERROR_CODE, ATTR_LIFETIME, ATTR_MESSAGE_INTEGRITY, ATTR_NONCE, ATTR_REALM,
-    ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME, ATTR_XOR_MAPPED_ADDRESS, ATTR_XOR_PEER_ADDRESS,
-    ATTR_XOR_RELAYED_ADDRESS, AUTHORIZATION_LEASE, CREDENTIAL_LIFETIME, Error, Generator,
-    LimitedTcpListener, MAX_PENDING_PER_SOURCE, METHOD_ALLOCATE_ERROR, METHOD_ALLOCATE_REQUEST,
-    METHOD_ALLOCATE_SUCCESS, METHOD_CHANNEL_BIND_ERROR, METHOD_CHANNEL_BIND_REQUEST,
-    METHOD_CHANNEL_BIND_SUCCESS, METHOD_CREATE_PERMISSION_ERROR, METHOD_CREATE_PERMISSION_REQUEST,
+    ATTR_DATA, ATTR_ERROR_CODE, ATTR_LIFETIME, ATTR_MESSAGE_INTEGRITY,
+    ATTR_MESSAGE_INTEGRITY_SHA256, ATTR_NONCE, ATTR_REALM, ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME,
+    ATTR_XOR_MAPPED_ADDRESS, ATTR_XOR_PEER_ADDRESS, ATTR_XOR_RELAYED_ADDRESS, AUTHORIZATION_LEASE,
+    CREDENTIAL_LIFETIME, Error, Generator, LimitedTcpListener, MAX_PENDING_PER_SOURCE,
+    METHOD_ALLOCATE_ERROR, METHOD_ALLOCATE_REQUEST, METHOD_ALLOCATE_SUCCESS,
+    METHOD_CHANNEL_BIND_ERROR, METHOD_CHANNEL_BIND_REQUEST, METHOD_CHANNEL_BIND_SUCCESS,
+    METHOD_CREATE_PERMISSION_ERROR, METHOD_CREATE_PERMISSION_REQUEST,
     METHOD_CREATE_PERMISSION_SUCCESS, METHOD_DATA_INDICATION, METHOD_REFRESH_ERROR,
     METHOD_REFRESH_REQUEST, METHOD_REFRESH_SUCCESS, Manager, PortRangeConfig, ProxyListener,
     RawTcpListener, STUN_MAGIC_COOKIE, StunMessage, TurnClient, credentials, decode_channel_data,
@@ -555,6 +556,23 @@ fn critical_1_rejects_post_message_integrity_attributes_duplicates_and_bad_finge
     let mut bad_cookie = refresh.encode_signed(Some(&key), false).unwrap();
     bad_cookie[4] ^= 0x01;
     assert!(!verify_message_integrity(&bad_cookie, &key));
+}
+
+#[test]
+fn a_request_with_both_integrity_tags_is_accepted() {
+    let key = generate_auth_key("alice", "noxa", "pw");
+    let mut refresh = StunMessage::new(METHOD_REFRESH_REQUEST, [5u8; 12]);
+    refresh.push_attr(ATTR_USERNAME, b"alice".to_vec());
+    let mut both = refresh.encode_signed(Some(&key), false).unwrap();
+    append_raw_stun_attr(&mut both, ATTR_MESSAGE_INTEGRITY_SHA256, &[7u8; 32]);
+    assert!(verify_message_integrity(&both, &key));
+    let decoded = StunMessage::decode(&both).unwrap();
+    assert!(decoded.get_attr(ATTR_MESSAGE_INTEGRITY_SHA256).is_none());
+
+    // Nothing else may follow, before or after it.
+    append_raw_stun_attr(&mut both, ATTR_LIFETIME, &0u32.to_be_bytes());
+    assert!(!verify_message_integrity(&both, &key));
+    assert!(StunMessage::decode(&both).is_err());
 }
 
 #[tokio::test]

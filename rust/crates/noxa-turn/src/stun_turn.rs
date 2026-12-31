@@ -51,6 +51,9 @@ pub const METHOD_CHANNEL_BIND_ERROR: u16 = 0x0119;
 // STUN / TURN attribute types.
 pub const ATTR_USERNAME: u16 = 0x0006;
 pub const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
+/// Newer clients put it after the SHA-1 tag (RFC 8489). This server checks the
+/// SHA-1 tag and skips this one.
+pub const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001C;
 pub const ATTR_ERROR_CODE: u16 = 0x0009;
 pub const ATTR_CHANNEL_NUMBER: u16 = 0x000C;
 pub const ATTR_LIFETIME: u16 = 0x000D;
@@ -229,6 +232,10 @@ impl StunMessage {
                 if kind == ATTR_MESSAGE_INTEGRITY {
                     return Err(Error::invalid("duplicate STUN MESSAGE-INTEGRITY attribute"));
                 }
+                if kind == ATTR_MESSAGE_INTEGRITY_SHA256 {
+                    pos = val_start + ((len + 3) & !3);
+                    continue;
+                }
                 if kind != ATTR_FINGERPRINT {
                     return Err(Error::invalid(
                         "unexpected STUN attribute after MESSAGE-INTEGRITY",
@@ -316,8 +323,8 @@ pub fn compute_message_integrity(msg_without_mi: &[u8], key: &[u8]) -> [u8; 20] 
 
 /// Verifies RFC 5389 `MESSAGE-INTEGRITY` on raw STUN wire bytes in constant
 /// time, rejecting malformed headers, duplicate `MESSAGE-INTEGRITY`, any
-/// attribute after `MESSAGE-INTEGRITY` other than a single valid trailing
-/// `FINGERPRINT`, and invalid `FINGERPRINT` CRC-32 values.
+/// attribute after `MESSAGE-INTEGRITY` other than its SHA-256 variant and a
+/// single valid trailing `FINGERPRINT`, and invalid `FINGERPRINT` CRC-32 values.
 #[must_use]
 pub fn verify_message_integrity(raw: &[u8], key: &[u8]) -> bool {
     if raw.len() < STUN_HEADER_LEN {
@@ -352,7 +359,7 @@ pub fn verify_message_integrity(raw: &[u8], key: &[u8]) -> bool {
         if seen_fp {
             return false;
         }
-        if mi.is_some() && kind != ATTR_FINGERPRINT {
+        if mi.is_some() && kind != ATTR_FINGERPRINT && kind != ATTR_MESSAGE_INTEGRITY_SHA256 {
             return false;
         }
         if kind == ATTR_MESSAGE_INTEGRITY {
