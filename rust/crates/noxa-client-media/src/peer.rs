@@ -702,9 +702,7 @@ impl Peer {
             }
             self.add_local_candidates();
         }
-        self.pc
-            .local_description()
-            .map(|d| d.sdp)
+        self.local_sdp()
             .ok_or_else(|| "no local description".to_owned())
     }
 
@@ -744,6 +742,11 @@ impl Peer {
     pub(crate) fn answer(&mut self, restarted: bool) -> Result<String, String> {
         let answer = self.pc.create_answer(None).map_err(|e| e.to_string())?;
         self.apply_local(answer, restarted)
+    }
+
+    /// With all candidates found so far.
+    pub(crate) fn local_sdp(&self) -> Option<String> {
+        self.pc.local_description().map(|d| d.sdp)
     }
 
     pub(crate) fn remote_sdp(&self) -> Option<&str> {
