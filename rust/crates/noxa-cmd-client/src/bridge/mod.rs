@@ -364,8 +364,9 @@ pub struct ClientUiBridge {
     in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
     chat_tools: chat_tools::ChatTools,
     voice: VoiceManager,
-    /// What the running microphone test was started with.
-    tested: Option<(String, bool, bool)>,
+    /// What the running microphone test was started with
+    /// `(capture_device_id, playback_device_id, echo_cancellation, noise_suppression)`.
+    tested: Option<(String, String, bool, bool)>,
     /// The tab whose `active_call` shows a live private call.
     shown_call: Option<String>,
     /// The channel this user asked to join, in which tab and when.

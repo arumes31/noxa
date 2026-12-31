@@ -1597,7 +1597,11 @@ impl Actor {
                     // Before the start, whose failure may be told at once.
                     {
                         let check = &mut lock(&shared).status.ui.mic_check;
-                        (check.phase, check.error) = (phase.unwrap_or_default(), None);
+                        (check.phase, check.error, check.loopback) =
+                            (phase.unwrap_or_default(), None, false);
+                        if mode == MicCheckMode::Calibration {
+                            check.suggested_threshold = None;
+                        }
                     }
                     start(&mut mic, mode, capture, &playback.device_id).map(|_| ())
                 }
@@ -1606,6 +1610,7 @@ impl Actor {
                 MicCheckCommand::Stop => {
                     mic.stop_playback();
                     mic.stop();
+                    lock(&shared).status.ui.mic_check.loopback = false;
                     Ok(())
                 }
             };
@@ -1816,6 +1821,7 @@ fn mic_check_event(ui: &mut VoiceUiState, event: MicCheckEvent) {
         }
         MicCheckEvent::PlaybackFinished | MicCheckEvent::Stopped => {
             check.phase = MicCheckPhase::Idle;
+            check.loopback = false;
             (check.level, check.seconds_left) = (0.0, 0);
         }
     }
