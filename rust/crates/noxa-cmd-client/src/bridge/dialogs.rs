@@ -36,6 +36,7 @@ impl ClientUiBridge {
         self.auto_install_download_active = false;
         self.cancel_update_countdown();
         self.ui_state.dialog = DialogState::None;
+        self.forget_new_webhook();
     }
 
     pub(super) fn action_confirm_dialog_result(&mut self, id: String, confirmed: bool) {

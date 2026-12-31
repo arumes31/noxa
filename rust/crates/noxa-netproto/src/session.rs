@@ -111,7 +111,7 @@ pub struct WebhookEntry {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct WebhookResult {
     pub action: String,
     pub channel_id: i64,
@@ -119,6 +119,18 @@ pub struct WebhookResult {
     pub id: i64,
     pub token: String,
     pub health_port: i64,
+}
+
+impl fmt::Debug for WebhookResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookResult")
+            .field("action", &self.action)
+            .field("channel_id", &self.channel_id)
+            .field("hooks", &self.hooks)
+            .field("id", &self.id)
+            .field("health_port", &self.health_port)
+            .finish_non_exhaustive()
+    }
 }
 
 // --- media_e2ee.go ---

@@ -1,6 +1,7 @@
 //! Administration panel tabs, rows and panel state.
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// Admin / server management modal tab.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +71,26 @@ pub struct WebhookEntry {
     pub enabled: bool,
 }
 
+/// Address and token of a webhook that was just created. The server gives the
+/// token out once, so it is neither saved nor printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewWebhook {
+    pub id: i64,
+    pub name: String,
+    pub token: Zeroizing<String>,
+    /// Port of the server's internal HTTP listener.
+    pub health_port: i64,
+}
+
+impl std::fmt::Debug for NewWebhook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewWebhook")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Admin / Roles / Moderation / Audit / Webhooks / Invites modal state.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminPanelState {
@@ -82,6 +103,8 @@ pub struct AdminPanelState {
     pub audit_filter: String,
     pub webhooks: Vec<WebhookEntry>,
     pub new_webhook_name: String,
+    #[serde(skip)]
+    pub new_webhook: Option<NewWebhook>,
     pub invite_channel_id: i64,
     /// Kind chosen for the next invite.
     pub invite_access_kind: String,

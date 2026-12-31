@@ -935,6 +935,7 @@ impl ClientUiBridge {
         self.pump_cues();
         self.sync_admin_panel_active_tab();
         self.drain_audio_ends();
+        self.forget_new_webhook();
         self.end_left_recording();
         if count > 0 {
             self.apply_privacy_view();

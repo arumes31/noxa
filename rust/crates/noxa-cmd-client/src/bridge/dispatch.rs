@@ -354,6 +354,11 @@ impl ClientUiBridge {
                 ban_id,
                 result,
             } => self.outcome_ban_revoked(&tab_id, &ban_id, result),
+            BridgeAsyncOutcome::WebhookCreated {
+                tab_id,
+                name,
+                result,
+            } => self.outcome_webhook_created(tab_id, name, result),
             BridgeAsyncOutcome::WebhookRevoked {
                 tab_id,
                 hook_id,

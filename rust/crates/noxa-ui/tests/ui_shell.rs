@@ -5598,3 +5598,30 @@ fn channel_dialog_sends_the_form_and_wipes_the_password() {
     run_shell_frame(&ctx, &mut shell, &mut state, input, 0.2);
     assert!(state.channel_form.password.is_empty());
 }
+
+#[test]
+fn a_new_webhook_shows_its_address_and_token_to_copy() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    let size = (1400.0, 900.0);
+    state.dialog = DialogState::Admin;
+    state.admin_panel.active_tab = AdminTab::Webhooks;
+    state.admin_panel.new_webhook = Some(noxa_ui::NewWebhook {
+        id: 3,
+        name: "ci".to_owned(),
+        token: "the-token".to_owned().into(),
+        health_port: 8080,
+    });
+    for (label, copied) in [("Copy path", "/hooks/3"), ("Copy token", "the-token")] {
+        let mut out = None;
+        for _ in 0..3 {
+            let input = raw_input_sized(size.0, size.1);
+            out = Some(run_shell_frame(&ctx, &mut shell, &mut state, input, 0.2).0);
+        }
+        let button = find_ak_node_rect(&out.unwrap(), label).expect(label);
+        let actions = click_at(&ctx, &mut shell, &mut state, button.center(), size).1;
+        assert!(actions.contains(&UiAction::CopyText(copied.to_owned())));
+    }
+}

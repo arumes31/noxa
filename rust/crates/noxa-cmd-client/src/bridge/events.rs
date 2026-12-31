@@ -255,6 +255,11 @@ pub enum BridgeAsyncOutcome {
         tab_id: String,
         result: Result<AuditLogResponse, String>,
     },
+    WebhookCreated {
+        tab_id: String,
+        name: String,
+        result: Result<WebhookResult, String>,
+    },
     WebhooksLoaded {
         tab_id: String,
         channel_id: i64,

@@ -15,7 +15,7 @@ use noxa_netproto::{
     WebhookEntry, WebhookResult, encode,
 };
 use noxa_server::{BackendError, BanAdminStore};
-use noxa_ui::{AdminTab, BanEntry, ToastTone, UiAction};
+use noxa_ui::{AdminTab, BanEntry, DialogState, ToastTone, UiAction};
 use support::{CHANNEL, Reply, TestClient};
 
 const INVITE_URL: &str = "noxa://server/invite/10#token";
@@ -260,7 +260,7 @@ async fn a_new_webhook_belongs_to_the_channel_on_screen() {
         ..Default::default()
     };
     let loaded = BridgeAsyncOutcome::WebhooksLoaded {
-        tab_id: tab,
+        tab_id: tab.clone(),
         channel_id: CHANNEL,
         result: Ok(list),
     };
@@ -272,6 +272,51 @@ async fn a_new_webhook_belongs_to_the_channel_on_screen() {
             hooks.iter().any(|h| h.name == "ci")
         })
         .await;
+
+    // The token is in its own field and nowhere else.
+    let token = "t".repeat(43);
+    let state = client.bridge.ui_state();
+    let hook = state.admin_panel.new_webhook.as_ref().unwrap();
+    assert_eq!((hook.id, hook.token.as_str()), (3, token.as_str()));
+    assert!(!format!("{state:?}").contains(&token));
+    assert!(!serde_json::to_string(state).unwrap().contains(&token));
+
+    client.bridge.dispatch_ui_action(UiAction::CloseDialog);
+    assert!(client.bridge.ui_state().admin_panel.new_webhook.is_none());
+
+    // An answer after the dialog was closed does not bring a token back.
+    let late = |tab_id: &str| {
+        BridgeEvent::AsyncOutcome(BridgeAsyncOutcome::WebhookCreated {
+            tab_id: tab_id.to_owned(),
+            name: "late".to_owned(),
+            result: Ok(WebhookResult {
+                action: "create".to_owned(),
+                channel_id: CHANNEL,
+                id: 4,
+                token: token.clone(),
+                ..Default::default()
+            }),
+        })
+    };
+    assert!(!format!("{:?}", late(&tab)).contains(&token));
+    sender.try_send(late(&tab)).unwrap();
+    client.bridge.drain_events();
+    let state = client.bridge.ui_state();
+    assert!(state.admin_panel.new_webhook.is_none());
+    assert!(!format!("{state:?}").contains(&token));
+
+    // Nor does one for another server tab; closing without an action erases too.
+    let b = &mut client.bridge;
+    b.dispatch_ui_action(UiAction::OpenAdminPanel(AdminTab::Webhooks));
+    sender.try_send(late("another")).unwrap();
+    b.drain_events();
+    assert!(b.ui_state().admin_panel.new_webhook.is_none());
+    sender.try_send(late(&tab)).unwrap();
+    b.drain_events();
+    assert!(b.ui_state().admin_panel.new_webhook.is_some());
+    b.ui_state_mut().dialog = DialogState::None;
+    b.drain_events();
+    assert!(b.ui_state().admin_panel.new_webhook.is_none());
     client.close().await;
     server.stop().await;
 }

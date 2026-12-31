@@ -9,8 +9,8 @@ use noxa_netproto::{
     WebhookRequest, WebhookResult,
 };
 use noxa_ui::{
-    AdminRoleEntry, AdminTab, AuditLogEntry, BanEntry, DialogState, ToastTone, WebhookEntry,
-    sanitize_display_text,
+    AdminRoleEntry, AdminTab, AuditLogEntry, BanEntry, DialogState, NewWebhook, ToastTone,
+    WebhookEntry, sanitize_display_text,
 };
 use serde_json::Value;
 
@@ -398,6 +398,43 @@ impl ClientUiBridge {
         }
     }
 
+    pub(super) fn outcome_webhook_created(
+        &mut self,
+        tab_id: String,
+        name: String,
+        result: Result<WebhookResult, String>,
+    ) {
+        let hook = match result {
+            Ok(res) => NewWebhook {
+                id: res.id,
+                name,
+                token: res.token.into(),
+                health_port: res.health_port,
+            },
+            Err(err) => return self.outcome_mutation_notice("Webhooks".to_owned(), Err(err)),
+        };
+        self.sync_admin_panel_active_tab();
+        if self.ui_state.dialog != DialogState::Admin || self.admin_panel_tab_id != Some(tab_id) {
+            let text = format!(
+                "Created webhook {}, but its token was not shown because the dialog was closed. \
+                 Revoke it and create a new one.",
+                hook.name
+            );
+            self.push_toast("Webhooks", &text, ToastTone::Warn);
+            return;
+        }
+        let text = format!("Created webhook {}", hook.name);
+        self.ui_state.admin_panel.new_webhook = Some(hook);
+        self.outcome_mutation_notice("Webhooks".to_owned(), Ok(text));
+    }
+
+    /// The token of a new webhook is gone once its dialog is.
+    pub(super) fn forget_new_webhook(&mut self) {
+        if self.ui_state.dialog != DialogState::Admin {
+            self.ui_state.admin_panel.new_webhook = None;
+        }
+    }
+
     pub(super) fn outcome_webhook_revoked(
         &mut self,
         tab_id: String,
@@ -416,6 +453,10 @@ impl ClientUiBridge {
                         .webhooks
                         .retain(|h| h.id != hook_id);
                     self.webhook_channel_by_id.remove(&hook_id);
+                    self.ui_state
+                        .admin_panel
+                        .new_webhook
+                        .take_if(|h| h.id.to_string() == hook_id);
                 }
                 self.push_toast("Webhooks", &msg, ToastTone::Success);
             }
@@ -684,22 +725,13 @@ impl ClientUiBridge {
                         name: name.clone(),
                     },
                 )
-                .await
-                .map(|res| {
-                    if res.token.is_empty() {
-                        format!("Created webhook {name}")
-                    } else {
-                        format!(
-                            "Created webhook {name} — copy token now (shown once): /hooks/{} token={}",
-                            res.id, res.token
-                        )
-                    }
-                });
+                .await;
             let created = result.is_ok();
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(
-                    BridgeAsyncOutcome::MutationNotice {
-                        title: "Webhooks".to_owned(),
+                    BridgeAsyncOutcome::WebhookCreated {
+                        tab_id: tab_id.clone(),
+                        name,
                         result,
                     },
                 ))
@@ -889,6 +921,7 @@ impl ClientUiBridge {
         ap.bans.clear();
         ap.audit_entries.clear();
         ap.webhooks.clear();
+        ap.new_webhook = None;
         ap.invite_url.clear();
         ap.invite_active = false;
         ap.invite_access_kind.clear();
