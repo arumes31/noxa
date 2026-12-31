@@ -1429,13 +1429,21 @@ impl TcpServer {
         };
         self.announce_client_versions(&mut resp);
 
-        let can_view = self
-            .role_evaluator()
-            .map(|e| {
-                e.evaluate(client.user_id(), 0, &Capability::VIEW_CHANNEL)
-                    .allowed
-            })
-            .unwrap_or(self.deps.authority.is_none());
+        // Keeps a policy change out until the client has its first state. A
+        // login that met one got no chat keys, or was cut off at the snapshot.
+        let policy = match self.deps.authority {
+            Some(_) => Some(
+                self.lease_role_session(client)
+                    .await
+                    .map_err(|e| DispatchError::Protocol(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let can_view = policy.as_ref().is_none_or(|p| {
+            p.evaluator
+                .evaluate(client.user_id(), 0, &Capability::VIEW_CHANNEL)
+                .allowed
+        });
         if can_view {
             self.attach_chat_keys_and_motd(client, &mut resp).await;
         }
@@ -1516,6 +1524,7 @@ impl TcpServer {
         if client.session_revoked() {
             return Err(DispatchError::Protocol("session revoked".into()));
         }
+        drop(policy);
         // Arm the rules gate after identity and the tree reach the client.
         // Post-auth extension hooks (such as offline spool replay) run in
         // `transport.rs` immediately after `auth_deadline` is cleared so slow

@@ -96,6 +96,16 @@ impl TcpServer {
                 .await;
         }
 
+        // As in Go, a request that meets a policy change (a new public channel,
+        // an edited role) waits for it instead of failing.
+        if client.is_authed()
+            && !matches!(mt, MSG_PING | MSG_PONG | MSG_GOODBYE)
+            && let Some(authority) = self.deps.authority.as_ref()
+            && let Err(err) = authority.wait_for_policy_change().await
+        {
+            return self.send_role_error(client, mt, err).await;
+        }
+
         match mt {
             MSG_AUTHENTICATE => self.handle_authenticate(client, mt, frame).await,
             MSG_AUTH_SIGNATURE => self.handle_auth_signature(client, mt, frame).await,

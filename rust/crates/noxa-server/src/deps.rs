@@ -1982,6 +1982,13 @@ pub trait RoleAuthorityBackend: Send + Sync {
         Ok(RolePolicyLease::new(self.evaluator()?, None))
     }
 
+    /// Waits until no policy change is running or queued. While one runs,
+    /// [`Self::evaluator`] refuses; callers wait here first, holding no lock.
+    /// Fails when the change takes too long.
+    async fn wait_for_policy_change(&self) -> Result<(), AuthzError> {
+        Ok(())
+    }
+
     /// Refreshes policy if `user_id` changed externally and has no live sessions.
     async fn refresh_if_changed(
         &self,

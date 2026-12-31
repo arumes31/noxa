@@ -463,10 +463,13 @@ impl ChatContentExtension {
                     .await;
             }
         };
-        let evaluator = match server.require_role_session(client) {
-            Ok(e) => e,
+        // Kept until the message is delivered: a policy change that starts in
+        // between would make a later check fail and the message disappear.
+        let policy = match server.lease_role_session(client).await {
+            Ok(policy) => policy,
             Err(err) => return server.send_role_error(client, origin, err).await,
         };
+        let evaluator = policy.evaluator.clone();
         if !msg.to_unique_id.is_empty() && !msg.to_client_id.is_empty() {
             return server
                 .send_error_for(
