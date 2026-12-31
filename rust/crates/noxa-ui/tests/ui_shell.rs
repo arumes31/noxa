@@ -6234,6 +6234,41 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         );
     }
 
+    // Unsupported egui keys (e.g. BrowserBack / F25) must also disarm the
+    // recorder with feedback instead of staying armed and stealing the next key.
+    {
+        let (hk_out_unsup, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        );
+        let rec_rect = find_topmost_rect(&hk_out_unsup, "Record").expect("Record before unsup");
+        let _ = click_at(&ctx, &mut shell, &mut ws, rec_rect.center(), sz);
+        let mut unsup_in = raw_input_sized(sz.0, sz.1);
+        unsup_in.events.push(Event::Key {
+            key: Key::BrowserBack,
+            physical_key: Some(Key::BrowserBack),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_shell_frame(&ctx, &mut shell, &mut ws, unsup_in, 0.016);
+        assert!(
+            ws.settings_draft.recording_hotkey_id.is_none(),
+            "unsupported key must disarm hotkey recorder"
+        );
+        assert!(
+            ws.settings_draft
+                .hotkey_capture_notice
+                .as_ref()
+                .is_some_and(|(slot, msg)| slot == "hk-ptt" && msg.contains("cannot be captured")),
+            "unsupported key must show capture notice: {:?}",
+            ws.settings_draft.hotkey_capture_notice
+        );
+    }
+
     // Tab and Shift+Tab must be captured by the recorder even though egui's
     // focus traversal inspects Tab during `begin_pass`.
     for (mods, expected) in [

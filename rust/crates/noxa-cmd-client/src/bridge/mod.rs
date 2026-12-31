@@ -390,10 +390,11 @@ pub struct ClientUiBridge {
     /// `BridgeDesktopHooks::apply_hotkey_profile` on `App` worker threads so
     /// neither can clobber `hotkeys_reapplying` or re-register while suspended.
     hotkey_apply_lock: Arc<Mutex<()>>,
-    /// Currently suppressed recorded PTT chord spec (e.g. `"Space"`), tracked
-    /// independently of the active hotkey profile so switching away to another
-    /// profile (e.g. `"F8"`) and back before release still suppresses `"Space"`.
-    suppressed_ptt_spec: Arc<Mutex<Option<String>>>,
+    /// Currently suppressed recorded/active PTT chord specs (e.g. `["F8", "Space"]`),
+    /// tracked independently of the active hotkey profile so switching profiles
+    /// while one or more chords remain physically held still suppresses each until
+    /// it is released.
+    suppressed_ptt_specs: Arc<Mutex<Vec<String>>>,
     /// Draft PTT spec recorded while still held when exiting the Hotkeys tab
     /// before saving (e.g. recorded `Space` over committed `F8`, switched tabs
     /// or dialog temporarily replaced, then clicked Apply while `Space` remained held).
@@ -506,7 +507,7 @@ impl ClientUiBridge {
         let hotkeys_reapplying = Arc::new(AtomicBool::new(false));
         let hk_reapplying = Arc::clone(&hotkeys_reapplying);
         let hotkey_apply_lock = Arc::new(Mutex::new(()));
-        let suppressed_ptt_spec = Arc::new(Mutex::new(None::<String>));
+        let suppressed_ptt_specs = Arc::new(Mutex::new(Vec::<String>::new()));
         let hk_tx = event_tx.clone();
         let hk_repaint = Arc::clone(&repaint_ctx);
         let hk_backend = cfg
@@ -638,7 +639,7 @@ impl ClientUiBridge {
             Arc::clone(&ptt_awaiting_release),
             Arc::clone(&hotkeys_reapplying),
             Arc::clone(&hotkey_apply_lock),
-            Arc::clone(&suppressed_ptt_spec),
+            Arc::clone(&suppressed_ptt_specs),
         );
 
         cfg.app_config.event_sink = Some(Arc::clone(&event_sink) as Arc<dyn EventSink>);
@@ -842,7 +843,7 @@ impl ClientUiBridge {
             ptt_awaiting_release,
             hotkeys_reapplying,
             hotkey_apply_lock,
-            suppressed_ptt_spec,
+            suppressed_ptt_specs,
             recorded_ptt_guard_spec: None,
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
