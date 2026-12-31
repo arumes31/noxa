@@ -84,6 +84,8 @@ pub(crate) mod fake {
         pub(crate) speakers: Vec<&'static str>,
         /// Every microphone ever opened, in order.
         pub(crate) opened: Vec<String>,
+        /// Privacy settings block every microphone.
+        pub(crate) denied: bool,
         /// The next read or write fails although the device is still there.
         pub(crate) glitch: bool,
         /// The speaker that played last.
@@ -101,6 +103,7 @@ pub(crate) mod fake {
                 microphones: Vec::new(),
                 speakers: Vec::new(),
                 opened: Vec::new(),
+                denied: false,
                 glitch: false,
                 playing: String::new(),
                 tone: 0.0,
@@ -133,6 +136,9 @@ pub(crate) mod fake {
     impl FakeDevices {
         fn open(&self, flow: AudioFlow, id: &str, channels: u16) -> Result<FakeStream, AudioError> {
             let mut world = lock(&self.0);
+            if flow == AudioFlow::Capture && world.denied {
+                return Err(AudioError::Denied);
+            }
             let list = world.list(flow);
             let found = if id.is_empty() {
                 list.first()

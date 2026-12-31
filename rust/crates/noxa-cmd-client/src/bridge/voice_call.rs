@@ -210,7 +210,15 @@ impl Actor {
                     }
                 }
             }
-            Err(error) => self.tell(TITLE, format!("Call failed: {error}"), ToastTone::Error),
+            Err(error) => {
+                // The server does not say which of these it is.
+                let why = if error.contains("no available participants") {
+                    "This person is not available, or may not take calls on this server."
+                } else {
+                    &error
+                };
+                self.tell(TITLE, format!("Call failed: {why}"), ToastTone::Error);
+            }
         }
     }
 

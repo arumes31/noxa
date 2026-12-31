@@ -99,6 +99,8 @@ pub(super) enum Command {
     /// The user wants to be in a channel (again).
     Stay,
     Retry,
+    /// The computer woke up from sleep.
+    Resumed,
     PrioritySpeaker(bool),
     RefreshDevices,
     MicCheck(MicCheckCommand),
@@ -645,6 +647,13 @@ impl Actor {
                 }
                 if self.session.as_ref().is_some_and(|s| s.target.is_none()) {
                     self.boot();
+                }
+            }
+            // Private calls notice a dead connection by themselves.
+            Command::Resumed => {
+                let target = self.session.as_ref().and_then(|s| s.target.as_ref());
+                if let Some(Target::Voice(handle)) = target {
+                    handle.resumed();
                 }
             }
             Command::Leave => {

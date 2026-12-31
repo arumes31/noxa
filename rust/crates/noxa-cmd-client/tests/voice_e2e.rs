@@ -29,7 +29,9 @@ use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::HeadlessWindowHost;
 use noxa_store::{Store, quote_identifier};
-use noxa_ui::{ActiveCallState, CallConnectionPhase, DialogState, ServerTabState, UiAction};
+use noxa_ui::{
+    ActiveCallState, CallConnectionPhase, DialogState, MicrophoneState, ServerTabState, UiAction,
+};
 
 const NAMES: [&str; 4] = ["Ada", "Ben", "Cleo", "Dan"];
 const PASSWORD: &str = "voice-e2e-password";
@@ -332,7 +334,12 @@ async fn agree(what: &str, clients: &mut [Client], who: usize, listener: usize) 
         clients[listener].devices.forget_heard();
         rest(clients, Duration::from_millis(500)).await;
         let call = clients[who].call();
+        let ready = matches!(
+            clients[who].bridge.ui_state().voice.microphone,
+            MicrophoneState::Ready { .. }
+        );
         let shown = clients[who].live()
+            && ready
             && call.is_some_and(|c| c.ptt_active && !c.mic_muted && !c.deafened);
         let sound = clients[listener].devices.heard();
         let heard = !sound.is_empty() && level(&sound, TONES[who]) > 0.01;
@@ -659,6 +666,21 @@ async fn voice_works_from_microphone_to_speaker() {
     .await;
     clients[1].act(UiAction::SetPttActive(false));
 
+    // After sleep voice connects anew: the server gets another offer.
+    let offers = || {
+        let log = std::fs::read_to_string(dir.join("server.log")).unwrap();
+        log.matches("webrtc offer handled").count()
+    };
+    let before = offers();
+    clients[0].bridge.voice_waker()();
+    until("a new offer", &mut clients, |_| offers() > before).await;
+    hears(
+        "after sleep",
+        &mut clients,
+        [&[2, 3], &[0, 2, 3], &[0, 3], &[0, 2]],
+    )
+    .await;
+
     // Mute and deafen.
     clients[2].act(UiAction::ToggleMicMute);
     clients[3].act(UiAction::ToggleDeafen);
@@ -833,6 +855,64 @@ async fn voice_works_from_microphone_to_speaker() {
     })
     .await;
     all_combinations("in the channel", &mut clients, 1, 2).await;
+
+    // The microphone goes away while Ben talks. No other one opens by itself.
+    let microphone = |what: &'static str, wanted: MicrophoneState| {
+        (what, move |all: &mut [Client]| {
+            all[1].bridge.ui_state().voice.microphone == wanted
+        })
+    };
+    let ready = |device: &str| MicrophoneState::Ready {
+        device: device.to_owned(),
+    };
+    let retry = || UiAction::Voice(noxa_ui::VoiceAction::Retry);
+    clients[1].act(press());
+    assert!(agree("before the loss", &mut clients, 1, 2).await);
+    clients[1].devices.set_microphones(&["headset"]);
+    let lost = MicrophoneState::Disconnected {
+        device: "microphone".to_owned(),
+    };
+    let (what, seen) = microphone("unplugged", lost);
+    until(what, &mut clients, seen).await;
+    assert!(!agree("unplugged", &mut clients, 1, 2).await);
+    hears(
+        "without a microphone Ben still listens",
+        &mut clients,
+        [&[], &[2], &[], &[]],
+    )
+    .await;
+
+    // Windows refuses it, then there is none at all.
+    clients[1].devices.deny_microphones(true);
+    clients[1].act(retry());
+    let (what, seen) = microphone("denied", MicrophoneState::Denied);
+    until(what, &mut clients, seen).await;
+    assert!(!agree("denied", &mut clients, 1, 2).await);
+    clients[1].devices.deny_microphones(false);
+    clients[1].devices.set_microphones(&[]);
+    clients[1].act(retry());
+    let (what, seen) = microphone("missing", MicrophoneState::Missing);
+    until(what, &mut clients, seen).await;
+    assert!(!agree("missing", &mut clients, 1, 2).await);
+    clients[1].act(UiAction::SetPttActive(false));
+
+    // The user chooses another one, which then really is the one in use.
+    clients[1]
+        .devices
+        .set_microphones(&["microphone", "headset"]);
+    save(&mut clients[1], &|s| {
+        s.capture_device_id = "headset".to_owned();
+    });
+    let (what, seen) = microphone("another one", ready("headset"));
+    until(what, &mut clients, seen).await;
+    all_combinations("with the headset", &mut clients, 1, 2).await;
+    clients[1].act(press());
+    assert!(agree("talking into the headset", &mut clients, 1, 2).await);
+    save(&mut clients[1], &|s| s.capture_device_id = String::new());
+    let (what, seen) = microphone("the default one again", ready("microphone"));
+    until(what, &mut clients, seen).await;
+    agree("changed while talking", &mut clients, 1, 2).await;
+    clients[1].act(UiAction::SetPttActive(false));
 
     let ben = unique_id(&clients, "Ben");
     let ring = |uid: &str| UiAction::StartPrivateCall {

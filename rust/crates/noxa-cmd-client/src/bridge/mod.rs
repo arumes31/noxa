@@ -785,6 +785,13 @@ impl ClientUiBridge {
         &self.app
     }
 
+    /// To be called, from any thread, when the computer woke up from sleep:
+    /// voice then connects anew at once instead of waiting for a timeout.
+    pub fn voice_waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let voice = self.voice.clone();
+        move || voice.send(voice_session::Command::Resumed)
+    }
+
     #[must_use]
     pub fn shell(&self) -> &NoxaUiShell {
         &self.shell

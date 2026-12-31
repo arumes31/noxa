@@ -28,12 +28,14 @@ impl PretendDevices {
         }))))
     }
 
-    pub fn plug_microphone(&self, plugged: bool) {
-        lock(&self.0.0).microphones = if plugged {
-            vec!["microphone"]
-        } else {
-            Vec::new()
-        };
+    /// The microphones that are plugged in, the default one first.
+    pub fn set_microphones(&self, names: &[&'static str]) {
+        lock(&self.0.0).microphones = names.to_vec();
+    }
+
+    /// Whether the privacy settings block opening a microphone.
+    pub fn deny_microphones(&self, denied: bool) {
+        lock(&self.0.0).denied = denied;
     }
 
     /// The last two seconds that were played, at 48 kHz.
