@@ -6341,6 +6341,34 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
             "{spec}: {actions:?}"
         );
     }
+    // Escape and Delete win over a key that follows in the same frame, but
+    // Win+Delete is a shortcut: egui does not see the Win key.
+    for (key, spec, expected) in [
+        (Key::Escape, "F9", "Win+E"),
+        (Key::Delete, "Win+Delete", "Win+Delete"),
+        (Key::Delete, "F9", ""),
+    ] {
+        let mut all_up = raw_input_sized(sz.0, sz.1);
+        all_up.events.push(Event::WindowFocused(false));
+        run_shell_frame(&ctx, &mut shell, &mut ws, all_up, 0.016);
+        ws.settings_draft.awaiting_hotkey_release = false;
+        ws.settings_draft.recording_hotkey_id = Some("hk-ptt".to_owned());
+        ws.settings_draft.native_hotkey_capture = Some(NativeHotkeyCapture {
+            pressed: Some(spec.to_owned()),
+            held: true,
+        });
+        let mut raw = raw_input_sized(sz.0, sz.1);
+        raw.events.push(Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_shell_frame(&ctx, &mut shell, &mut ws, raw, 0.016);
+        assert!(ws.settings_draft.recording_hotkey_id.is_none());
+        assert_eq!(ws.settings_draft.settings.hotkey_ptt, expected);
+    }
     ws.settings_draft.native_hotkey_capture = None;
 
     // Tab and Shift+Tab must be captured by the recorder even though egui's
