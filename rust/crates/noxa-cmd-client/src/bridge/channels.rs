@@ -217,6 +217,7 @@ impl ClientUiBridge {
         for m in &mut srv.members {
             if removed.contains(&m.voice_channel_id) {
                 m.voice_channel_id = 0;
+                m.priority_speaker = false;
             }
         }
         let left_voice = removed.contains(&srv.voice_channel_id);
@@ -1117,6 +1118,8 @@ impl ClientUiBridge {
             if let Some(pos) = member_index(&srv.members, &uid, raw_cid) {
                 let m = &mut srv.members[pos];
                 m.voice_channel_id = channel_id;
+                // The server forgets it without saying so.
+                m.priority_speaker &= channel_id > 0;
             }
             if is_self {
                 srv.voice_channel_id = channel_id;
