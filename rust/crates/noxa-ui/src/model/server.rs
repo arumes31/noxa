@@ -79,6 +79,9 @@ pub struct ChannelTreeItem {
     pub is_current_voice: bool,
     #[serde(default)]
     pub access_denied: bool,
+    /// Whether the local user may change who has access.
+    #[serde(default)]
+    pub can_manage_access: bool,
     #[serde(default)]
     pub slow_mode_secs: u32,
     #[serde(default)]

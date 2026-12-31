@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::admin::AdminPanelState;
 use super::call::{CallConnectionPhase, ScreenSharePickerState};
+use super::channel_access::ChannelAccessState;
 use super::channel_form::ChannelFormState;
 use super::dialogs::{
     BlockedPerson, DialogState, NotificationEntry, PokeEntry, ToastItem, ToastTone,
@@ -50,6 +51,7 @@ pub struct UiState {
     /// QR code of the number in `DialogState::Encryption`.
     #[serde(skip)]
     pub safety_qr: Option<std::sync::Arc<egui::ColorImage>>,
+    pub channel_access: ChannelAccessState,
     pub toasts: Vec<ToastItem>,
     pub blocked_people: Vec<BlockedPerson>,
     /// Bookmarks of the active server with their labels.
@@ -88,6 +90,7 @@ impl Default for UiState {
             dialog: DialogState::None,
             channel_form: ChannelFormState::default(),
             safety_qr: None,
+            channel_access: ChannelAccessState::default(),
             toasts: Vec::new(),
             blocked_people: Vec::new(),
             saved_messages: Vec::new(),

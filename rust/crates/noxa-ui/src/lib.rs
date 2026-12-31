@@ -41,9 +41,11 @@ pub use audio_catalog::{
     sound_cues_in_category, speech_catalog,
 };
 pub use model::{
-    ActiveCallState, AdminPanelState, AdminRoleEntry, AdminTab, AttachmentContent, AttachmentItem,
-    AttachmentSource, AttachmentView, AuditLogEntry, BAN_DURATIONS, BanEntry, BlockedPerson,
-    CallConnectionPhase, CenterViewMode, ChannelFormKind, ChannelFormState, ChannelKind,
+    AccessAction, AccessCell, AccessChoice, AccessEffect, AccessImpact, AccessPreset,
+    AccessQuestion, AccessRole, AccessRow, AccessRule, AccessSubject, ActiveCallState,
+    AdminPanelState, AdminRoleEntry, AdminTab, AttachmentContent, AttachmentItem, AttachmentSource,
+    AttachmentView, AuditLogEntry, BAN_DURATIONS, BanEntry, BlockedPerson, CallConnectionPhase,
+    CenterViewMode, ChannelAccessState, ChannelFormKind, ChannelFormState, ChannelKind,
     ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerDraft,
     ComposerPanel, ComposerScope, ConfirmDialogState, ConnectSplashState, ConnectionOverlayState,
     ConnectionQuality, ConversationKey, DeliveryReceipt, DialogState, DiscussionMode,
