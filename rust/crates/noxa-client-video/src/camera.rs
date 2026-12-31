@@ -79,6 +79,9 @@ pub struct CameraSettings {
     /// "" is the default camera.
     pub device_id: String,
     pub format: CameraFormat,
+    /// The server's limits. A border may make the picture larger than `format`,
+    /// but not larger than these.
+    pub limits: MediaLimits,
     pub effect: CameraEffect,
     /// Mirrors the local preview only, never what is sent.
     pub mirror_preview: bool,
@@ -112,6 +115,7 @@ impl CameraSettings {
                 height,
                 fps: if s.camera_fps > 0 { s.camera_fps } else { 30 },
             },
+            limits,
             effect,
             mirror_preview: s.camera_mirror_preview,
         }
@@ -133,11 +137,11 @@ pub fn start_camera(
         CameraEffect::None => settings.format.fps,
         _ => settings.format.fps.min(EFFECT_FPS),
     };
+    let limit = |max: i64| i32::try_from(max).unwrap_or(i32::MAX);
     let config = PipelineConfig {
         codec,
-        // The format is within the server's limits; a border must be too.
-        max_width: settings.format.width,
-        max_height: settings.format.height,
+        max_width: limit(settings.limits.video_max_width),
+        max_height: limit(settings.limits.video_max_height),
         fps,
         bitrate,
         mirror_preview: settings.mirror_preview,
