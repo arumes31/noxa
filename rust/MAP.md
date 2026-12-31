@@ -252,8 +252,8 @@ feature `deterministic-for-parity` outside a dev-dependency.
   serde's, matching Go's JSON tags, `omitempty`, `json:"-"` and `null`-is-zero
   semantics, checked against Go-printed vectors in
   `rust/authorization-rs/proof/constants.txt` (same serde differences as
-  `noxa-olmdir`: empty slices on `Role`/`RoleMember`/`ChannelPolicy`/`RolePolicy`/`RoleChange`/`MemberIdentity`
-  write `null`, while empty slices on `MemberAccessImpact`/`RoleAccessImpact`/`ChannelAccessImpact`/`MemberPage`
+  `noxa-olmdir`: empty slices on `Role`/`RoleMember`/`ChannelPolicy`/`RolePolicy`/`RoleChange`
+  write `null`, while empty slices on `MemberAccessImpact`/`RoleAccessImpact`/`ChannelAccessImpact`/`MemberPage`/`MemberIdentity`
   always write `[]` to match Go's runtime constructors and frontend `Array.isArray` checks;
   top-level `null`, `-0`, duplicate object keys, lone UTF-16 surrogates, and
   `RoleDecision` with missing/null/unknown `Reason` are refused; field names

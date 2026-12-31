@@ -63,10 +63,8 @@ pub struct MemberIdentity {
     pub unique_id: String,
     #[serde(deserialize_with = "go_json::null_is_zero")]
     pub nickname: String,
-    #[serde(
-        deserialize_with = "go_json::list",
-        serialize_with = "go_json::write_list"
-    )]
+    // Clients read this without a check, so a member without a role has [].
+    #[serde(deserialize_with = "go_json::list")]
     pub role_ids: Vec<i64>,
     #[serde(deserialize_with = "go_json::null_is_zero")]
     pub manageable: bool,

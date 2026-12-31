@@ -524,7 +524,8 @@ async fn tabs_replay_badges_isolation_and_reconnect_helpers() {
     remember_reconnect_channel(
         &mut ch,
         "snapshot",
-        r#"{"root_channels":[{"clients":[{"client_id":"c1","channel_id":7}],"children":[]}]}"#,
+        // The Go server writes null for an empty list.
+        r#"{"root_channels":[{"clients":null,"children":[{"clients":[{"client_id":"c1","channel_id":7}],"children":null}]}],"unassigned_clients":null}"#,
         "c1",
     );
     assert_eq!(ch, 7);

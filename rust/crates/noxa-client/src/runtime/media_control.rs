@@ -276,6 +276,8 @@ pub async fn video_stream_control(
     ] {
         match raw.get(key) {
             Some(v) if !v.is_null() => {}
+            // Rust servers up to 0.7.64 write null for an empty list.
+            Some(_) if matches!(key, "streams") => {}
             _ => return Err("incomplete video stream acknowledgement".to_owned()),
         }
     }
@@ -807,6 +809,8 @@ pub fn validate_media_control_reply(frame: &Frame, want: &MediaControlSaved) -> 
     ] {
         match raw.get(key) {
             Some(v) if !v.is_null() => {}
+            // Rust servers up to 0.7.64 write null for an empty list.
+            Some(_) if matches!(key, "unique_ids" | "channel_ids") => {}
             _ => return Err("incomplete media control acknowledgement".to_owned()),
         }
     }

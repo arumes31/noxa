@@ -438,7 +438,7 @@ pub struct FileListResponse {
 }
 
 wire_struct!(FileListResponse {
-    entries: "entries",
+    entries: "entries"(array),
     folders: "folders"(omit),
     used_bytes: "used_bytes",
     quota_bytes: "quota_bytes",
@@ -498,7 +498,9 @@ pub struct FileVersionsResponse {
     pub entries: Vec<FileEntry>,
 }
 
-wire_struct!(FileVersionsResponse { entries: "entries" });
+wire_struct!(FileVersionsResponse {
+    entries: "entries"(array)
+});
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileLink {
@@ -762,7 +764,9 @@ pub struct EmojiListResponse {
     pub emojis: Vec<EmojiEntry>,
 }
 
-wire_struct!(EmojiListResponse { emojis: "emojis" });
+wire_struct!(EmojiListResponse {
+    emojis: "emojis"(array)
+});
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmojiGet {
@@ -1046,7 +1050,7 @@ pub struct ChatHistoryResponse {
 
 wire_struct!(ChatHistoryResponse {
     channel_id: "channel_id",
-    messages: "messages",
+    messages: "messages"(array),
     around_id: "around_id"(omit),
     after_id: "after_id"(omit),
     keys: "keys"(omit),
@@ -1134,7 +1138,7 @@ pub struct ChatPinsResponse {
 
 wire_struct!(ChatPinsResponse {
     channel_id: "channel_id",
-    pins: "pins",
+    pins: "pins"(array),
     keys: "keys"(omit),
     refused: "refused"(omit),
     truncated: "truncated"(omit),
@@ -1161,7 +1165,7 @@ pub struct ChatKeyBundle {
 
 wire_struct!(ChatKeyBundle {
     channel_id: "channel_id",
-    keys: "keys",
+    keys: "keys"(array),
     refused: "refused"(omit),
     truncated: "truncated"(omit),
 });
@@ -1295,7 +1299,7 @@ pub struct SubscriptionState {
 }
 
 wire_struct!(SubscriptionState {
-    channel_ids: "channel_ids",
+    channel_ids: "channel_ids"(array),
 });
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1444,7 +1448,7 @@ pub struct AuditLogResponse {
 }
 
 wire_struct!(AuditLogResponse {
-    entries: "entries",
+    entries: "entries"(array),
     capabilities: "capabilities"(omit),
 });
 
@@ -1479,7 +1483,9 @@ pub struct BanListResponse {
     pub bans: Vec<BanEntry>,
 }
 
-wire_struct!(BanListResponse { bans: "bans" });
+wire_struct!(BanListResponse {
+    bans: "bans"(array)
+});
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BanRemove {
@@ -1506,7 +1512,7 @@ pub struct BanPage {
 }
 
 wire_struct!(BanPage {
-    bans: "bans",
+    bans: "bans"(array),
     next_before_id: "next_before_id"(omit),
 });
 
@@ -1550,7 +1556,9 @@ pub struct Complaints {
     pub entries: Vec<ComplaintEntry>,
 }
 
-wire_struct!(Complaints { entries: "entries" });
+wire_struct!(Complaints {
+    entries: "entries"(array)
+});
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComplaintClear {
@@ -1592,7 +1600,7 @@ pub struct ComplaintPage {
 }
 
 wire_struct!(ComplaintPage {
-    entries: "entries",
+    entries: "entries"(array),
     next_after_id: "next_after_id"(omit),
 });
 

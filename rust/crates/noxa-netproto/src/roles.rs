@@ -163,9 +163,9 @@ wire_struct!(RoleChannelState {
     can_create_temporary: "can_create_temporary",
     can_manage_access: "can_manage_access",
     everyone_id: "everyone_id",
-    roles: "roles",
-    grantable_capabilities: "grantable_capabilities",
-    destinations: "destinations",
+    roles: "roles"(array),
+    grantable_capabilities: "grantable_capabilities"(array),
+    destinations: "destinations"(array),
 });
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -311,7 +311,7 @@ wire_struct!(RoleState {
     actor_id: "actor_id",
     policy: "policy",
     capabilities: "capabilities",
-    manageable_role_ids: "manageable_role_ids",
+    manageable_role_ids: "manageable_role_ids"(array),
     grantable_capabilities: "grantable_capabilities",
 });
 

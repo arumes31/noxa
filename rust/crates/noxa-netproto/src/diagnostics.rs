@@ -1034,7 +1034,7 @@ wire_struct!(VideoStreamDiagnostics {
     session: "session"(str_u64),
     sampled_at: "sampled_at",
     sender_report: "sender_report",
-    layers: "layers",
+    layers: "layers"(array),
     forwarding: "forwarding",
 });
 
@@ -1077,7 +1077,7 @@ wire_struct!(VideoStreamResult {
     revision: "revision"(str_u64),
     session: "session"(str_u64),
     active: "active",
-    streams: "streams",
+    streams: "streams"(array),
     jpeg: "jpeg"(bytes_omit),
     preview_at: "preview_at",
     diagnostics: "diagnostics"(omit),
@@ -1211,15 +1211,15 @@ wire_struct!(VideoOperatorPublication {
     slot: "slot",
     generation: "generation"(str_u64),
     channel_id: "channel_id",
-    layers: "layers",
+    layers: "layers"(array),
     sender_report: "sender_report",
-    viewers: "viewers",
+    viewers: "viewers"(array),
     viewers_truncated: "viewers_truncated",
 });
 
 wire_struct!(VideoOperatorDiagnostics {
     sampled_at: "sampled_at",
-    publications: "publications",
+    publications: "publications"(array),
     truncated: "truncated",
 });
 
@@ -1266,7 +1266,7 @@ wire_struct!(VoiceMediaPath {
 
 wire_struct!(VoiceTransportDiagnostics {
     connection_state: "connection_state",
-    receiver_reports: "receiver_reports",
+    receiver_reports: "receiver_reports"(array),
     paths: "paths"(omit),
 });
 

@@ -3630,9 +3630,10 @@ async fn finding3_screen_share_rejects_revoked_and_rules_blocked_even_when_inact
         client_id: "c-ss".to_string(),
         unique_id: "alice".to_string(),
         user_id: 2,
-        channel_id: 1,
         ..Default::default()
     });
+    // Only a move makes the client a member that receives broadcasts.
+    state.move_client("c-ss", 1).unwrap();
     let mut ch_rx = bc.register("c-ss").unwrap();
 
     // Active=true without SHARE_SCREEN is forbidden.
@@ -3648,6 +3649,24 @@ async fn finding3_screen_share_rejects_revoked_and_rules_blocked_even_when_inact
     let err: WireError = decode(Some(&recv_frame(&mut alice_rx).await)).unwrap();
     assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
     assert!(ch_rx.try_recv().is_err());
+
+    // The answer names the session; clients refuse one that does not.
+    let ss_ack = encode(
+        MSG_SCREEN_SHARE,
+        &ScreenShare {
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.dispatch(&alice, &ss_ack).await.unwrap();
+    let saved: noxa_netproto::MediaControlSaved =
+        decode(Some(&recv_frame(&mut alice_rx).await)).unwrap();
+    assert_eq!(saved.client_id, alice.id());
+    tokio::time::timeout(Duration::from_secs(5), ch_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
 
     // Rules-blocked session trying active=false must be rejected & NOT broadcast.
     alice.set_rules_pending(true);

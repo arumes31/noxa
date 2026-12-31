@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 use crate::login_passwords::LoginPasswords;
 use crate::runtime::session_control::join_channel_acknowledged;
 use crate::runtime::{ConnConfig, ConnError, ConnManager, ConnectCredentials, EventSink};
-use crate::settings::Bookmark;
+use crate::settings::{Bookmark, deserialize_null_default};
 
 use super::App;
 use super::assets::apply_avatar_override_on;
@@ -335,16 +335,16 @@ pub fn remember_reconnect_channel(
     if name == "snapshot" {
         #[derive(Deserialize)]
         struct Snapshot {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_default")]
             root_channels: Vec<ChannelNode>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_default")]
             unassigned_clients: Vec<ClientEntry>,
         }
         #[derive(Deserialize)]
         struct ChannelNode {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_default")]
             clients: Vec<ClientEntry>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_default")]
             children: Vec<ChannelNode>,
         }
         #[derive(Deserialize)]

@@ -990,7 +990,7 @@ wire_struct!(Conversation {
     owner: "owner",
     revision: "revision",
     epoch: "epoch",
-    members: "members",
+    members: "members"(array),
     read_message_id: "read_message_id",
     latest_message_id: "latest_message_id",
     unread_count: "unread_count",
@@ -1036,8 +1036,8 @@ wire_struct!(ConversationMessage {
 
 wire_struct!(ConversationResult {
     action: "action",
-    conversations: "conversations",
-    messages: "messages",
+    conversations: "conversations"(array),
+    messages: "messages"(array),
     message_id: "message_id"(omit),
 });
 
@@ -1068,7 +1068,7 @@ wire_struct!(DiscussionThread {
     channel_id: "channel_id",
     root_message_id: "root_message_id"(omit),
     title: "title",
-    tags: "tags",
+    tags: "tags"(array),
     author: "author",
     archived: "archived",
     pinned: "pinned",
@@ -1087,9 +1087,9 @@ wire_struct!(DiscussionResult {
     message_id: "message_id"(omit),
     forum: "forum",
     auto_archive_hours: "auto_archive_hours",
-    tags: "tags",
-    threads: "threads",
-    messages: "messages",
+    tags: "tags"(array),
+    threads: "threads"(array),
+    messages: "messages"(array),
     keys: "keys"(omit),
     refused: "refused"(omit),
     has_more: "has_more",
@@ -1103,8 +1103,8 @@ wire_struct!(MessageBulkDelete {
 });
 
 wire_struct!(MessageBulkDeleteResult {
-    deleted: "deleted",
-    not_found: "not_found",
+    deleted: "deleted"(array),
+    not_found: "not_found"(array),
 });
 
 wire_struct!(IntegrationScopesQuery {
@@ -1120,7 +1120,7 @@ wire_struct!(IntegrationScopesSet {
 wire_struct!(IntegrationScopes {
     unique_id: "unique_id",
     full: "full",
-    scopes: "scopes",
+    scopes: "scopes"(array),
 });
 
 wire_struct!(PollDefinition {
@@ -1139,7 +1139,7 @@ wire_struct!(PollRequest {
 wire_struct!(PollState {
     action: "action",
     message_id: "message_id",
-    counts: "counts",
+    counts: "counts"(array),
     // Clients refuse a poll without a list here, also an empty one.
     choices: "choices"(array),
     total_voters: "total_voters",
