@@ -13,6 +13,7 @@ pub mod bridge;
 pub mod cli;
 pub mod e2ee_hooks;
 pub mod host;
+pub mod instance;
 pub mod native_window;
 pub mod quic_dialer;
 
@@ -24,7 +25,7 @@ pub use audio_cues::{
 pub use bridge::{
     BRIDGE_EVENT_CHANNEL_CAPACITY, BridgeAsyncOutcome, BridgeConfig, BridgeDesktopHooks,
     BridgeEvent, BridgeEventSink, BridgeTrayBackend, ClientUiBridge, LOCAL_RATCHET_MSG_ID_BASE,
-    LocalRatchetBridgeEvent, TraySnapshot,
+    LocalRatchetBridgeEvent, TraySnapshot, UpdateSession,
 };
 pub use cli::{
     CliCommand, ClientDiagnostics, ClientLaunchConfig, DesktopCapabilities, ProtocolUrl, USAGE,
@@ -39,6 +40,7 @@ pub use host::{
     run_native_client_app_on_runtime, run_native_client_app_with, run_update_supervisor,
     run_update_supervisor_with,
 };
+pub use instance::LaunchInbox;
 pub use native_window::{
     DEFAULT_WINDOW_SIZE, EframeWindowHost, MIN_WINDOW_SIZE, NoxaEframeApp, build_native_options,
     build_native_options_with_tray, run_eframe_host, run_eframe_host_with_ready_hook,

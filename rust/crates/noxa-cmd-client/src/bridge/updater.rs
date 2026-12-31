@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use noxa_client_updater::{CancelToken, UpdateInfo, UpdatePhase};
 use noxa_ui::{DialogState, ToastTone, UiAction, UpdaterPhase};
@@ -10,6 +11,19 @@ use serde_json::Value;
 use super::events::{BridgeAsyncOutcome, BridgeEvent};
 use super::helpers::parse_json_payload;
 use super::{BridgeRestartHooks, ClientUiBridge};
+
+/// Time to cancel an automatic restart (`createUpdateCountdown` in `updater.js`).
+const RESTART_COUNTDOWN: Duration = Duration::from_secs(3);
+
+/// Automatic restart into a staged update.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum UpdateRestart {
+    #[default]
+    Off,
+    /// The user is in a voice channel or call, or works in another dialog.
+    Waiting,
+    Countdown(Instant),
+}
 
 impl ClientUiBridge {
     /// Triggers a one-time quiet background update check on desktop startup
@@ -260,11 +274,19 @@ impl ClientUiBridge {
                     self.ui_state.updater.downloaded_bytes = self.ui_state.updater.total_bytes;
                 }
                 self.ui_state.updater.error_message = None;
-                let should_auto_restart = std::mem::take(&mut self.auto_install_download_active)
+                let auto_install = std::mem::take(&mut self.auto_install_download_active)
                     && self.app.get_settings().updates_auto_install
                     && !self.update_restored;
-                if should_auto_restart {
-                    self.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+                if auto_install || self.ui_state.dialog == DialogState::Updater {
+                    self.update_restart = UpdateRestart::Waiting;
+                    self.poll_update_restart();
+                    if self.ui_state.updater.restart_waits_for_call {
+                        self.push_toast(
+                            "Update ready",
+                            "noXa restarts after you leave the call. Open the update to restart now.",
+                            ToastTone::Info,
+                        );
+                    }
                 } else {
                     self.push_toast(
                         "Update ready",
@@ -283,9 +305,83 @@ impl ClientUiBridge {
         }
     }
 
+    fn in_voice_or_call(&self) -> bool {
+        self.ui_state.servers.iter().any(|srv| {
+            (srv.connected || srv.reconnecting)
+                && (srv.voice_channel_id > 0 || srv.active_call.is_some())
+        })
+    }
+
+    /// Drives the automatic restart: never while the user talks, and always with
+    /// a visible countdown that closing the dialog cancels.
+    pub(super) fn poll_update_restart(&mut self) {
+        if self.update_restart == UpdateRestart::Off {
+            return;
+        }
+        if self.ui_state.updater.phase != UpdaterPhase::ReadyToRestart {
+            self.stop_update_restart();
+            return;
+        }
+        let in_call = self.in_voice_or_call();
+        self.ui_state.updater.restart_waits_for_call = in_call;
+        let now = Instant::now();
+        match self.update_restart {
+            _ if in_call => {
+                self.update_restart = UpdateRestart::Waiting;
+                self.ui_state.updater.countdown_secs = None;
+            }
+            UpdateRestart::Waiting => {
+                if matches!(
+                    self.ui_state.dialog,
+                    DialogState::None | DialogState::Updater
+                ) {
+                    self.ui_state.dialog = DialogState::Updater;
+                    self.update_restart = UpdateRestart::Countdown(now + RESTART_COUNTDOWN);
+                    self.ui_state.updater.countdown_secs = Some(RESTART_COUNTDOWN.as_secs_f32());
+                }
+            }
+            UpdateRestart::Countdown(_) if self.ui_state.dialog != DialogState::Updater => {
+                self.stop_update_restart();
+            }
+            UpdateRestart::Countdown(deadline) if now >= deadline => {
+                self.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+            }
+            UpdateRestart::Countdown(deadline) => {
+                self.ui_state.updater.countdown_secs = Some((deadline - now).as_secs_f32());
+            }
+            UpdateRestart::Off => {}
+        }
+    }
+
+    fn stop_update_restart(&mut self) {
+        self.update_restart = UpdateRestart::Off;
+        self.ui_state.updater.countdown_secs = None;
+        self.ui_state.updater.restart_waits_for_call = false;
+    }
+
+    /// Closing the dialog cancels a running countdown. While a call holds the
+    /// restart back, it only hides the notice.
+    pub(super) fn cancel_update_countdown(&mut self) {
+        if matches!(self.update_restart, UpdateRestart::Countdown(_)) {
+            self.stop_update_restart();
+        }
+    }
+
     pub(super) fn outcome_update_apply_failed(&mut self, error: String) {
         self.cues.updating = false;
-        self.ui_state.updater.phase = UpdaterPhase::Error;
+        let still_staged = self.updater.as_ref().is_some_and(|updater| {
+            if updater.phase() == UpdatePhase::Restored {
+                // The same release would fail again: offer it, but never install
+                // it automatically in this run.
+                self.update_restored = true;
+            }
+            updater.recovery().pending().is_some()
+        });
+        self.ui_state.updater.phase = if still_staged {
+            UpdaterPhase::ReadyToRestart
+        } else {
+            UpdaterPhase::Error
+        };
         self.ui_state.updater.cancelling = false;
         self.ui_state.updater.error_message = Some(error.clone());
         self.push_toast("Update restart failed", &error, ToastTone::Error);
@@ -445,6 +541,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_restart_to_apply_update(&mut self) {
+        self.stop_update_restart();
         let Some(updater) = self.updater.clone() else {
             let err = "Auto-updater is not configured for this build.";
             self.ui_state.updater.phase = UpdaterPhase::Error;
@@ -457,6 +554,10 @@ impl ClientUiBridge {
             self.ui_state.updater.phase = UpdaterPhase::Error;
             self.ui_state.updater.error_message = Some(err.to_owned());
             self.push_toast("Update restart failed", err, ToastTone::Error);
+            return;
+        }
+        if let Err(err) = self.capture_session_for_update() {
+            self.outcome_update_apply_failed(err);
             return;
         }
         let reconnect = Arc::clone(&self.reconnect_coordinator);
@@ -481,6 +582,9 @@ impl ClientUiBridge {
             self.ui_state.updater.phase = UpdaterPhase::Error;
             self.ui_state.updater.error_message = Some(err.to_owned());
             self.push_toast("Update restart failed", err, ToastTone::Error);
+        } else {
+            self.ui_state.updater.phase = UpdaterPhase::Installing;
+            self.ui_state.updater.error_message = None;
         }
     }
 
@@ -492,7 +596,8 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_dismiss_updater(&mut self) {
-        self.ui_state.updater.visible = false;
+        self.cancel_update_countdown();
+        self.ui_state.updater.visible = self.update_restart == UpdateRestart::Waiting;
         self.ui_state.updater.auto_install_secs = None;
         self.auto_install_download_active = false;
         if self.ui_state.dialog == DialogState::Updater {

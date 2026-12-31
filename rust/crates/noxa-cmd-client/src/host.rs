@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use egui::{RawInput, Rect, pos2};
 use noxa_client::desktop::{
-    BalloonNotifier, CaptureBoost, CpuSampler, DisplayCapturePower, FileSingleInstanceLock,
-    GamingOverlayController, StartupMode, StartupRequest, TrayBackend, UPDATE_SUPERVISOR_ARGUMENT,
+    BalloonNotifier, CaptureBoost, CpuSampler, DisplayCapturePower, GamingOverlayController,
+    SecondInstanceData, StartupMode, StartupRequest, TrayBackend, UPDATE_SUPERVISOR_ARGUMENT,
     WINDOW_TITLE, build_window_launch_options, capture_launch, detect_startup_mode,
     prepare_startup,
 };
@@ -22,12 +22,15 @@ use noxa_client::security::external_url::external_url;
 use noxa_client::security::logrotate::DailyLogWriter;
 use noxa_client::settings::load_settings_at;
 use noxa_client::tofu::KnownServers;
+use noxa_client_updater::recovery::stop_updated_client;
 use noxa_client_updater::{
     AppliedClientUpdate, CancelToken, Error as UpdaterError, ExclusiveRename, OsProcessLauncher,
     ProcessLauncher, RecoveryManager, StartupConfirmation, StartupVerificationConfig,
-    UpdateReadiness, UpdaterConfig, UpdaterEngine, confirm_update_readiness,
-    hash_update_executable, restored_child_environment,
+    UpdateReadiness, UpdaterConfig, UpdaterEngine, canonical_executable, confirm_update_readiness,
+    decline_incoming_handover, hash_update_executable, plain_windows_path,
+    restored_child_environment, try_lock_target_install,
 };
+use noxa_client_win32::{InstanceLink, ProcessIdentity, WatchedProcess};
 use noxa_ui::UiAction;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::{info, warn};
@@ -38,6 +41,10 @@ use crate::audio_cues::{
 use crate::bridge::{BridgeConfig, ClientUiBridge};
 use crate::cli::{CliCommand, ClientDiagnostics, ClientLaunchConfig, USAGE, parse_cli_args};
 use crate::e2ee_hooks::HostE2eeHooks;
+use crate::instance::{
+    ClaimSlot, LaunchInbox, PREVIOUS_VERSION_TIMEOUT, adopt_when_free, instance_id,
+    sweep_update_leftovers, try_claim,
+};
 use crate::native_window::{EframeWindowHost, run_eframe_host_with_ready_hook};
 use crate::quic_dialer::QuinnQuicDialer;
 
@@ -367,6 +374,10 @@ pub const MAX_SUPERVISOR_PLAN_BYTES: usize = 64 * 1024;
 /// Maximum allowed timeout duration (10 minutes) in an [`UpdateSupervisorPlan`]
 /// to prevent `Instant::now() + timeout` overflow panics.
 pub const MAX_SUPERVISOR_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+/// Bounds how long the supervisor waits for the old client to close, and all
+/// attempts to start a restored one (`updateHandoffTimeout` in the Go client).
+const SUPERVISOR_HANDOFF_TIMEOUT: Duration = Duration::from_secs(90);
+const RESTORED_START_ATTEMPTS: u32 = 6;
 
 mod sha256_serde {
     use super::*;
@@ -418,6 +429,10 @@ pub struct UpdateSupervisorPlan {
     pub old_hash: [u8; 32],
     #[serde(alias = "newHash", with = "sha256_serde")]
     pub new_hash: [u8; 32],
+    /// The client that hands over; it must have closed before its replacement
+    /// starts, because both use the same data.
+    #[serde(default)]
+    pub parent: Option<ProcessIdentity>,
     #[serde(default, alias = "armedAddress")]
     pub armed_address: String,
     #[serde(default, alias = "armedNonce")]
@@ -499,11 +514,11 @@ impl UpdateSupervisorPlan {
         reject_symlink_and_require_regular_file(&self.target, "target executable")?;
         reject_symlink_and_require_regular_file(&self.previous, "previous backup executable")?;
 
-        let target_canon = std::fs::canonicalize(&self.target)
+        let target_canon = canonical_executable(&self.target)
             .map_err(|e| format!("target executable invalid: {e}"))?;
-        let previous_canon = std::fs::canonicalize(&self.previous)
+        let previous_canon = canonical_executable(&self.previous)
             .map_err(|e| format!("previous backup executable invalid: {e}"))?;
-        let expected_canon = std::fs::canonicalize(expected_target_exe)
+        let expected_canon = canonical_executable(expected_target_exe)
             .map_err(|e| format!("current executable invalid: {e}"))?;
         if target_canon != expected_canon {
             return Err(
@@ -538,17 +553,22 @@ impl UpdateSupervisorPlan {
         {
             return Err("invalid updater-owned backup path".to_owned());
         }
-        let actual_new = hash_update_executable(&target_canon)
+        self.validate_files(&target_canon, &previous_canon)?;
+        Ok((target_canon, previous_canon))
+    }
+
+    fn validate_files(&self, target: &Path, previous: &Path) -> Result<(), String> {
+        let actual_new = hash_update_executable(target)
             .map_err(|e| format!("hash replacement executable: {e}"))?;
         if actual_new != self.new_hash {
             return Err("verified replacement executable changed".to_owned());
         }
-        let actual_old = hash_update_executable(&previous_canon)
+        let actual_old = hash_update_executable(previous)
             .map_err(|e| format!("hash previous executable: {e}"))?;
         if actual_old != self.old_hash {
             return Err("verified previous executable changed".to_owned());
         }
-        Ok((target_canon, previous_canon))
+        Ok(())
     }
 
     fn timing(&self) -> StartupVerificationConfig {
@@ -589,12 +609,17 @@ pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Res
         target_os = "linux",
         target_os = "windows"
     )))?;
+    let log_dir = noxa_client::fs_util::user_config_dir().map(|dir| dir.join("noxa"));
+    let _log_guard = log_dir
+        .and_then(|dir| DailyLogWriter::new(&dir, "client.log"))
+        .ok()
+        .map(attach_daily_log_writer);
     let current_exe =
         std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
     let stdin = std::io::stdin();
     let mut handle = stdin.lock();
     let env: Vec<(String, String)> = std::env::vars().collect();
-    run_update_supervisor_with(
+    let result = run_update_supervisor_with(
         args,
         &mut handle,
         &current_exe,
@@ -603,7 +628,11 @@ pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Res
         noxa_client_win32::default_exclusive_rename(),
         out,
     )
-    .await
+    .await;
+    if let Err(err) = &result {
+        warn!(error = %err, "update supervisor failed");
+    }
+    result
 }
 
 /// Injectable variant of [`run_update_supervisor`] for deterministic lifecycle
@@ -646,6 +675,13 @@ pub async fn run_update_supervisor_with(
     };
 
     let (target_canon, previous_canon) = plan.validate(expected_target_exe)?;
+    // The old client renamed its running image to the backup, so its process
+    // must report that path. Opened before the acknowledgement below, while the
+    // old client certainly still runs.
+    let parent = plan
+        .parent
+        .map(|identity| WatchedProcess::open(identity, &previous_canon))
+        .transpose()?;
 
     if !plan.armed_address.is_empty() || !plan.armed_nonce.is_empty() {
         confirm_update_readiness(
@@ -657,6 +693,20 @@ pub async fn run_update_supervisor_with(
         .map_err(|e| format!("confirm update supervisor armed state: {e}"))?;
     }
 
+    if let Some(parent) = parent {
+        let exited = tokio::task::spawn_blocking(move || parent.wait(SUPERVISOR_HANDOFF_TIMEOUT))
+            .await
+            .map_err(|e| format!("wait for the previous client: {e}"))??;
+        if !exited {
+            return Err("the previous client did not close; its executable is retained".to_owned());
+        }
+        plan.validate_files(&target_canon, &previous_canon)?;
+    }
+    // Held until the outcome is known, so no client removes the backup meanwhile.
+    let _install_lock = target_canon
+        .parent()
+        .and_then(|dir| try_lock_target_install(dir).ok().flatten());
+
     let recovery = RecoveryManager::new().with_exclusive_rename(renamer);
     recovery.set_pending_for_test(Some(AppliedClientUpdate {
         target: target_canon.clone(),
@@ -664,7 +714,9 @@ pub async fn run_update_supervisor_with(
         old_hash: plan.old_hash,
         new_hash: plan.new_hash,
         handoff: false,
-        retain_failed_image: false,
+        // This process runs from that image, and a restored Go client reads it to
+        // identify its parent.
+        retain_failed_image: true,
     }));
 
     let timing = plan.timing();
@@ -701,6 +753,8 @@ pub async fn run_update_supervisor_with(
     }
 }
 
+/// Starts the restored client, up to six times with growing pauses: the failed
+/// one may still hold its data for a moment.
 async fn launch_restored_client(
     target_canon: &Path,
     expected_old_hash: [u8; 32],
@@ -708,19 +762,49 @@ async fn launch_restored_client(
     launcher: &dyn ProcessLauncher,
     timing: StartupVerificationConfig,
 ) -> Result<(), String> {
-    let actual = hash_update_executable(target_canon)
-        .map_err(|e| format!("verify restored executable hash: {e}"))?;
-    if actual != expected_old_hash {
-        return Err("restored executable hash mismatch".to_owned());
+    let deadline = tokio::time::Instant::now() + SUPERVISOR_HANDOFF_TIMEOUT;
+    let mut attempt = 0;
+    loop {
+        let actual = hash_update_executable(target_canon)
+            .map_err(|e| format!("verify restored executable hash: {e}"))?;
+        if actual != expected_old_hash {
+            return Err("restored executable hash mismatch".to_owned());
+        }
+        attempt += 1;
+        let err = match launch_restored_attempt(target_canon, base_env, launcher, timing).await {
+            Ok(()) => return Ok(()),
+            // Never start a second client beside one that still runs.
+            Err(RestoredStartError::StillRunning(err)) => return Err(err),
+            Err(RestoredStartError::Stopped(err)) => err,
+        };
+        warn!(attempt, error = %err, "update supervisor: restored client did not start");
+        let pause = Duration::from_secs(1 << (attempt - 1));
+        if attempt == RESTORED_START_ATTEMPTS || tokio::time::Instant::now() + pause >= deadline {
+            return Err(format!("{err} (after {attempt} attempts)"));
+        }
+        tokio::time::sleep(pause).await;
     }
-    let readiness = UpdateReadiness::bind()
-        .await
-        .map_err(|e| format!("bind restored readiness listener: {e}"))?;
+}
+
+enum RestoredStartError {
+    Stopped(String),
+    StillRunning(String),
+}
+
+async fn launch_restored_attempt(
+    target_canon: &Path,
+    base_env: &[(String, String)],
+    launcher: &dyn ProcessLauncher,
+    timing: StartupVerificationConfig,
+) -> Result<(), RestoredStartError> {
+    let readiness = UpdateReadiness::bind().await.map_err(|e| {
+        RestoredStartError::Stopped(format!("bind restored readiness listener: {e}"))
+    })?;
     let restored_env =
         restored_child_environment(base_env, &readiness.address(), readiness.nonce());
     let mut child = launcher
         .spawn(target_canon, &restored_env)
-        .map_err(|e| format!("spawn restored executable: {e}"))?;
+        .map_err(|e| RestoredStartError::Stopped(format!("spawn restored executable: {e}")))?;
     let child_pid = child.pid();
     let cancel = CancelToken::with_timeout(timing.startup_timeout);
     let wait_res = tokio::select! {
@@ -729,17 +813,25 @@ async fn launch_restored_client(
         }
         status = child.wait() => {
             match status {
-                Ok(code) => Err(format!("restored app exited before startup completed (status {code})")),
+                Ok(code) => {
+                    return Err(RestoredStartError::Stopped(format!(
+                        "restored app exited before startup completed (status {code})"
+                    )));
+                }
                 Err(e) => Err(format!("restored app wait failed: {e}")),
             }
         }
     };
-    if let Err(err) = wait_res {
-        cancel.cancel();
-        let _ = child.kill().await;
-        return Err(err);
+    let Err(err) = wait_res else {
+        return Ok(());
+    };
+    cancel.cancel();
+    match stop_updated_client(&mut *child, timing.stop_timeout).await {
+        Ok(()) => Err(RestoredStartError::Stopped(err)),
+        Err(stop_err) => Err(RestoredStartError::StillRunning(format!(
+            "{err}; could not stop it: {stop_err}"
+        ))),
     }
-    Ok(())
 }
 
 /// Prepared host startup resources shared between native `eframe` and headless runs.
@@ -751,7 +843,7 @@ pub struct PreparedClientSession {
     /// Deferred post-update readiness handshake for native `eframe` mode;
     /// confirmed only after the first successful GPU frame render.
     pub pending_startup_confirmation: Option<StartupConfirmation>,
-    _single_instance_guard: Option<FileSingleInstanceLock>,
+    _single_instance_guard: ClaimSlot,
     _log_guard: Option<DailyLogGuard>,
 }
 
@@ -819,28 +911,43 @@ where
 
     let log_guard = log_writer.map(attach_daily_log_writer);
 
-    let lock_path = data_dir.join("noxa-client.lock");
-    let single_instance_guard = if single_instance_enabled {
-        match FileSingleInstanceLock::try_acquire(&lock_path) {
-            Ok(Some(lock)) => Some(lock),
-            Ok(None) => {
-                warn!(path = %lock_path.display(), "another noxa-client instance holds the lock");
-                return Ok(PreparedClientSession {
-                    data_dir,
-                    single_instance_acquired: false,
-                    start_hidden,
-                    bridge: None,
-                    pending_startup_confirmation: None,
-                    _single_instance_guard: None,
-                    _log_guard: log_guard,
-                });
-            }
-            Err(err) => return Err(format!("acquire single-instance lock: {err}")),
-        }
-    } else {
-        None
+    let single_instance_guard = ClaimSlot::default();
+    let not_started = |log_guard| PreparedClientSession {
+        data_dir: data_dir.clone(),
+        single_instance_acquired: false,
+        start_hidden,
+        bridge: None,
+        pending_startup_confirmation: None,
+        _single_instance_guard: ClaimSlot::default(),
+        _log_guard: log_guard,
     };
-    let single_instance_acquired = single_instance_guard.is_some();
+    if decline_incoming_handover(&getenv, u64::from(std::process::id())).await {
+        info!("declined the live handover; the previous version restarts into this one");
+        return Ok(not_started(log_guard));
+    }
+
+    let lock_path = data_dir.join("noxa-client.lock");
+    let instance = instance_id(cfg.data_dir.as_deref());
+    let launch_inbox = Arc::new(LaunchInbox::default());
+    if single_instance_enabled {
+        let Some(claim) = try_claim(&lock_path, &instance, &launch_inbox)? else {
+            warn!(path = %lock_path.display(), "another noxa-client instance is running");
+            let launch = SecondInstanceData {
+                args: cfg.raw_args.clone(),
+                working_directory: std::env::current_dir()
+                    .map(|dir| dir.display().to_string())
+                    .unwrap_or_default(),
+            };
+            if !InstanceLink::notify_first(&instance, &launch) {
+                warn!("the running client did not take over this start");
+            }
+            return Ok(not_started(log_guard));
+        };
+        *single_instance_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(claim);
+    }
+    let single_instance_acquired = single_instance_enabled;
 
     if cfg.headless {
         info!(
@@ -896,7 +1003,10 @@ where
     bridge_cfg.app_config.srv_lookup = Some(noxa_client_win32::default_srv_lookup());
     bridge_cfg.audio_cues = audio_cues;
     bridge_cfg.audio_playback = audio_playback;
-    bridge_cfg.updater = updater;
+    bridge_cfg.updater = updater.clone();
+    bridge_cfg.launch_inbox = Some(Arc::clone(&launch_inbox));
+    bridge_cfg.update_launch_envelope =
+        getenv(noxa_client_updater::UPDATE_RECONNECT_ENV).filter(|_| started_after_update);
     bridge_cfg.update_restored = confirmation.update_restored();
     bridge_cfg.launch_hidden = start_hidden;
     bridge_cfg.initial_server_addr = cfg.initial_server_addr().map(str::to_owned);
@@ -906,7 +1016,7 @@ where
     if !cfg.headless {
         let platform = noxa_client_win32::build_platform_backends(None);
         if cfg.data_dir.is_none()
-            && let Ok(exe) = std::env::current_exe()
+            && let Ok(exe) = std::env::current_exe().map(|exe| plain_windows_path(&exe))
             && let Some(exe_str) = exe.to_str()
         {
             let _ = platform
@@ -944,10 +1054,34 @@ where
         }
     }
 
+    if !single_instance_enabled && let Some(updater) = &updater {
+        // The previous version still runs: no connection until its data is free.
+        updater.transition().set_startup_pending(true);
+        let updater = Arc::clone(updater);
+        let host = Arc::clone(&host);
+        let slot = Arc::clone(&single_instance_guard);
+        let inbox = Arc::clone(&launch_inbox);
+        tokio::spawn(async move {
+            adopt_when_free(
+                &lock_path,
+                &instance,
+                &inbox,
+                &slot,
+                PREVIOUS_VERSION_TIMEOUT,
+                || updater.transition().set_startup_pending(false),
+                || host.close(),
+            )
+            .await;
+        });
+    }
+    if cfg.data_dir.is_none() {
+        tokio::spawn(sweep_update_leftovers());
+    }
+
     let bridge = ClientUiBridge::new(bridge_cfg);
     if !cfg.headless
         && cfg.data_dir.is_none()
-        && let Ok(exe) = std::env::current_exe()
+        && let Ok(exe) = std::env::current_exe().map(|exe| plain_windows_path(&exe))
         && let Some(exe_str) = exe.to_str()
     {
         let _ = bridge.toasts().init(exe_str, "");

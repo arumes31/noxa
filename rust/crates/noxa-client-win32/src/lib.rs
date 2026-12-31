@@ -13,6 +13,7 @@ pub mod dns;
 pub mod file_dialog;
 pub mod gaming_overlay;
 pub mod hotkeys;
+pub mod instance_link;
 pub mod keyprotect;
 pub mod locale;
 #[cfg(target_os = "windows")]
@@ -20,6 +21,7 @@ mod media;
 pub mod native_capture;
 pub mod opus_loader;
 pub mod opus_voice;
+pub mod process_watch;
 pub mod rename;
 pub mod system;
 pub mod tray;
@@ -53,6 +55,7 @@ pub use dns::default_srv_lookup;
 pub use file_dialog::{FileDialogs, FileKind, SystemFileDialogs, is_dangerous_file};
 pub use gaming_overlay::Win32GamingOverlayBackend;
 pub use hotkeys::Win32HotkeyBackend;
+pub use instance_link::{InstanceLink, SecondInstanceCallback};
 pub use keyprotect::Win32KeyProtector;
 pub use locale::{local_offset_minutes, system_language_code};
 pub use native_capture::{
@@ -64,6 +67,7 @@ pub use opus_loader::{
     PINNED_OPUS_DLL_SHA256_RAW, parse_sha256_pin, pinned_opus_sha256, verify_opus_file_sha256,
     verify_sha256_bytes,
 };
+pub use process_watch::{ProcessIdentity, WatchedProcess, current_process_identity};
 pub use rename::{Win32ExclusiveRename, recovery_windows_extended_path};
 pub use system::{
     Win32BalloonBackend, Win32CpuTimeBackend, Win32DesktopIntegrationBackend,

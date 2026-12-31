@@ -10,15 +10,15 @@
 
 #[cfg(target_os = "windows")]
 use std::collections::HashSet;
+use std::sync::Mutex;
 #[cfg(target_os = "windows")]
 use std::sync::OnceLock;
-use std::sync::{Arc, Mutex};
 
 use noxa_client::desktop::{
     BalloonBackend, CpuTimeBackend, DesktopIntegrationBackend, DisplayCapturePowerBackend,
-    PriorityBoostBackend, SecondInstanceData, SilentBalloonData, SystemTimes, TaskbarBackend,
-    ToastActivationCallback, ToastBackend, TrayIconKey, WinToast, WinToastAppData, WinToastError,
-    WindowControlBackend, plan_wintoast_registration,
+    PriorityBoostBackend, SilentBalloonData, SystemTimes, TaskbarBackend, ToastActivationCallback,
+    ToastBackend, TrayIconKey, WinToast, WinToastAppData, WinToastError, WindowControlBackend,
+    plan_wintoast_registration,
 };
 
 // ---------------------------------------------------------------------------
@@ -227,7 +227,10 @@ impl DesktopIntegrationBackend for Win32DesktopIntegrationBackend {
                     noxa_client::desktop::AUTOSTART_VALUE_NAME,
                 );
             }
-            let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+            // An update may have started this process through a verbatim path.
+            let exe = noxa_client_updater::plain_windows_path(
+                &std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?,
+            );
             let exe_str = exe
                 .to_str()
                 .ok_or_else(|| "executable path is not valid UTF-8".to_owned())?;
@@ -280,14 +283,6 @@ impl DesktopIntegrationBackend for Win32DesktopIntegrationBackend {
             let _ = exe;
             Ok(())
         }
-    }
-
-    fn try_adopt_single_instance(
-        &self,
-        _unique_id: &str,
-        _on_second_instance: Arc<dyn Fn(SecondInstanceData) + Send + Sync>,
-    ) -> bool {
-        true
     }
 }
 
