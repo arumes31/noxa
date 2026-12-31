@@ -475,14 +475,14 @@ impl ClientUiBridge {
             return;
         };
 
-        let previous_capabilities = self
-            .ui_state
-            .admin_panel
-            .roles
+        // The switches already changed the row, so undo to what the server last confirmed.
+        let previous_capabilities: Vec<(String, bool)> = capabilities
             .iter()
-            .find(|r| r.id == role_id)
-            .map(|r| r.capabilities.clone())
-            .unwrap_or_default();
+            .map(|(name, _)| {
+                let granted = existing_role.permissions.iter().any(|p| p.as_str() == name);
+                (name.clone(), granted)
+            })
+            .collect();
         if let Some(role) = self
             .ui_state
             .admin_panel
@@ -547,83 +547,146 @@ impl ClientUiBridge {
                 self.push_toast("Roles", &err, ToastTone::Error);
             }
         } else {
-            self.server_roles_by_tab
-                .entry(tab_id)
-                .or_default()
-                .insert(updated_role.id, updated_role);
+            self.outcome_role_update_completed(
+                tab_id,
+                role_id,
+                updated_role,
+                previous_capabilities,
+                Err("Not connected.".to_owned()),
+            );
         }
     }
 
-    pub(super) fn action_revoke_ban(&mut self, ban_id: String) {
-        self.ui_state.admin_panel.bans.retain(|b| b.id != ban_id);
-        if self.app.connected()
-            && let Ok(parsed_id) = ban_id.parse::<i64>()
-            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
-        {
-            let app = Arc::clone(&self.app);
-            let tx = self.event_tx.clone();
-            let _ = self.spawn_task(async move {
-                let result = app
-                    .remove_role_ban_for_tab(&tab_id, parsed_id)
-                    .await
-                    .map(|_| format!("Revoked ban #{parsed_id}"));
-                let _ = tx
-                    .send(BridgeEvent::AsyncOutcome(
-                        BridgeAsyncOutcome::MutationNotice {
-                            title: "Moderation".to_owned(),
-                            result,
-                        },
-                    ))
-                    .await;
-            });
+    /// Tab the open admin panel acts on; tells the user when it is offline.
+    fn connected_admin_tab(&mut self, title: &str) -> Option<String> {
+        let tab_id = self
+            .app
+            .connected()
+            .then(|| self.ui_state.active_server().map(|s| s.tab_id.clone()))
+            .flatten();
+        if tab_id.is_none() {
+            self.push_toast(title, "Not connected.", ToastTone::Error);
         }
+        tab_id
+    }
+
+    /// Lifts a ban. The row stays until the server has confirmed the removal.
+    pub(super) fn action_revoke_ban(&mut self, ban_id: String) {
+        let Ok(parsed_id) = ban_id.parse::<i64>() else {
+            self.push_toast("Moderation", "Invalid ban.", ToastTone::Error);
+            return;
+        };
+        let Some(tab_id) = self.connected_admin_tab("Moderation") else {
+            return;
+        };
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let result = app
+                .remove_role_ban_for_tab(&tab_id, parsed_id)
+                .await
+                .map(|_| format!("Revoked ban #{parsed_id}"));
+            let removed = result.is_ok();
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::MutationNotice {
+                        title: "Moderation".to_owned(),
+                        result,
+                    },
+                ))
+                .await;
+            if removed {
+                let result = app.ban_list_for_tab(&tab_id).await;
+                let _ = tx
+                    .send(BridgeEvent::AsyncOutcome(BridgeAsyncOutcome::BansLoaded {
+                        tab_id,
+                        result,
+                    }))
+                    .await;
+            }
+            wake_repaint(&repaint);
+        });
     }
 
     pub(super) fn action_create_webhook(&mut self, name: String) {
-        let channel_id = self
-            .ui_state
-            .active_server()
-            .map_or(1, |s| s.active_channel_id.max(1));
-        if self.app.connected()
-            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
-        {
-            let app = Arc::clone(&self.app);
-            let tx = self.event_tx.clone();
-            let _ = self.spawn_task(async move {
+        let Some(tab_id) = self.connected_admin_tab("Webhooks") else {
+            return;
+        };
+        // The list on screen belongs to this channel, even if another one was opened since.
+        let channel_id = self.webhooks_channel_id;
+        if channel_id <= 0 {
+            self.push_toast(
+                "Webhooks",
+                "Select a channel before creating a webhook.",
+                ToastTone::Warn,
+            );
+            return;
+        }
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let result = app
+                .webhook_for_tab(
+                    &tab_id,
+                    WebhookRequest {
+                        action: "create".to_owned(),
+                        channel_id,
+                        id: 0,
+                        name: name.clone(),
+                    },
+                )
+                .await
+                .map(|res| {
+                    if res.token.is_empty() {
+                        format!("Created webhook {name}")
+                    } else {
+                        format!(
+                            "Created webhook {name} — copy token now (shown once): /hooks/{} token={}",
+                            res.id, res.token
+                        )
+                    }
+                });
+            let created = result.is_ok();
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::MutationNotice {
+                        title: "Webhooks".to_owned(),
+                        result,
+                    },
+                ))
+                .await;
+            if created {
                 let result = app
                     .webhook_for_tab(
                         &tab_id,
                         WebhookRequest {
-                            action: "create".to_owned(),
+                            action: "list".to_owned(),
                             channel_id,
                             id: 0,
-                            name: name.clone(),
+                            name: String::new(),
                         },
                     )
-                    .await
-                    .map(|res| {
-                        if res.token.is_empty() {
-                            format!("Created webhook {name}")
-                        } else {
-                            format!(
-                                "Created webhook {name} — copy token now (shown once): /hooks/{} token={}",
-                                res.id, res.token
-                            )
-                        }
-                    });
+                    .await;
                 let _ = tx
                     .send(BridgeEvent::AsyncOutcome(
-                        BridgeAsyncOutcome::MutationNotice {
-                            title: "Webhooks".to_owned(),
+                        BridgeAsyncOutcome::WebhooksLoaded {
+                            tab_id,
+                            channel_id,
                             result,
                         },
                     ))
                     .await;
-            });
-        }
+            }
+            wake_repaint(&repaint);
+        });
     }
 
     pub(super) fn action_revoke_webhook(&mut self, hook_id: String) {
+        if self.connected_admin_tab("Webhooks").is_none() {
+            return;
+        }
         if let Ok(parsed_id) = hook_id.parse::<i64>()
             && self.app.connected()
             && let Some((tab_id, active_ch_id)) = self
@@ -680,77 +743,88 @@ impl ClientUiBridge {
         channel_id: i64,
         access_kind: String,
     ) {
-        if self.app.connected()
-            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
-        {
-            let normalized_access = match access_kind.as_str() {
-                "guest" => "guest".to_owned(),
-                _ => "member".to_owned(),
-            };
-            let app = Arc::clone(&self.app);
-            let tx = self.event_tx.clone();
-            let repaint = Arc::clone(&self.repaint_ctx);
-            let _ = self.spawn_task(async move {
-                let result = app
-                    .channel_invite_for_tab(
-                        &tab_id,
-                        ChannelInviteRequest {
-                            action: "regenerate".to_owned(),
-                            channel_id,
-                            access: normalized_access,
-                            token: String::new(),
-                        },
-                    )
-                    .await;
+        let Some(tab_id) = self.connected_admin_tab("Channel invite") else {
+            return;
+        };
+        let normalized_access = match access_kind.as_str() {
+            "guest" => "guest".to_owned(),
+            _ => "member".to_owned(),
+        };
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let result = app
+                .channel_invite_for_tab(
+                    &tab_id,
+                    ChannelInviteRequest {
+                        action: "regenerate".to_owned(),
+                        channel_id,
+                        access: normalized_access,
+                        token: String::new(),
+                    },
+                )
+                .await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::ChannelInviteLoaded {
+                        tab_id,
+                        channel_id,
+                        notify_on_success: true,
+                        result,
+                    },
+                ))
+                .await;
+            wake_repaint(&repaint);
+        });
+    }
+
+    /// Revokes the invite. The link stays visible until the server has confirmed.
+    pub(super) fn action_revoke_channel_invite(&mut self, channel_id: i64) {
+        let Some(tab_id) = self.connected_admin_tab("Channel invite") else {
+            return;
+        };
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let result = app
+                .channel_invite_for_tab(
+                    &tab_id,
+                    ChannelInviteRequest {
+                        action: "revoke".to_owned(),
+                        channel_id,
+                        access: String::new(),
+                        token: String::new(),
+                    },
+                )
+                .await;
+            let notice = result
+                .as_ref()
+                .map(|_| "Channel invite revoked".to_owned())
+                .map_err(Clone::clone);
+            if result.is_ok() {
                 let _ = tx
                     .send(BridgeEvent::AsyncOutcome(
                         BridgeAsyncOutcome::ChannelInviteLoaded {
                             tab_id,
                             channel_id,
-                            notify_on_success: true,
+                            notify_on_success: false,
                             result,
                         },
                     ))
                     .await;
-                wake_repaint(&repaint);
-            });
-        }
-    }
-
-    pub(super) fn action_revoke_channel_invite(&mut self, channel_id: i64) {
-        self.ui_state.admin_panel.invite_url.clear();
-        self.ui_state.admin_panel.invite_active = false;
-        if self.app.connected()
-            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
-        {
-            self.invite_url_cache.remove(&(tab_id.clone(), channel_id));
-            let app = Arc::clone(&self.app);
-            let tx = self.event_tx.clone();
-            let repaint = Arc::clone(&self.repaint_ctx);
-            let _ = self.spawn_task(async move {
-                let result = app
-                    .channel_invite_for_tab(
-                        &tab_id,
-                        ChannelInviteRequest {
-                            action: "revoke".to_owned(),
-                            channel_id,
-                            access: String::new(),
-                            token: String::new(),
-                        },
-                    )
-                    .await
-                    .map(|_| "Channel invite revoked".to_owned());
-                let _ = tx
-                    .send(BridgeEvent::AsyncOutcome(
-                        BridgeAsyncOutcome::MutationNotice {
-                            title: "Channel invite".to_owned(),
-                            result,
-                        },
-                    ))
-                    .await;
-                wake_repaint(&repaint);
-            });
-        }
+            }
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::MutationNotice {
+                        title: "Channel invite".to_owned(),
+                        result: notice,
+                    },
+                ))
+                .await;
+            wake_repaint(&repaint);
+        });
     }
 
     pub(super) fn sync_admin_panel_active_tab(&mut self) {
