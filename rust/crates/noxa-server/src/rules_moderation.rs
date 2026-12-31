@@ -674,7 +674,7 @@ impl ChatContentExtension {
         (result, final_err)
     }
 
-    async fn remove_role_session_locked(
+    pub(crate) async fn remove_role_session_locked(
         &self,
         server: &TcpServer,
         target: &Arc<Client>,
