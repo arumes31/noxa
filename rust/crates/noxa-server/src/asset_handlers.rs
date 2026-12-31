@@ -2255,7 +2255,7 @@ impl FilesAssetsExtension {
             }
         };
         if changed {
-            server.broadcast_event(
+            server.broadcast_user_event(
                 EVENT_AVATAR_CHANGED,
                 &UserEvent {
                     client_id: client.id(),

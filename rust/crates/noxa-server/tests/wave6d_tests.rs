@@ -4960,6 +4960,10 @@ async fn cr_gh_major6_conversation_remove_ends_group_call_and_rejects_signal() {
         }
     };
     let call_id = started.call.unwrap().id;
+    // The group list shows this call as running.
+    let running = media_ext.private_calls().conversation_call_snapshot().await;
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].conversation_id, group_id);
 
     let accept = encode(
         MSG_CALL_REQUEST,

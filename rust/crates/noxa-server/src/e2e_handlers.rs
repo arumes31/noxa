@@ -2,21 +2,14 @@
 //! scope key rotation/sealing, and asynchronous X3DH prekey handlers
 //! (port of `internal/server/e2e.go`, `prekeys.go`, and `chatkeys.go`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use blake2::digest::consts::U24;
-use blake2::{Blake2b, Digest};
-use crypto_secretbox::aead::{Aead, KeyInit};
-use crypto_secretbox::{Nonce, XSalsa20Poly1305};
 use noxa_auth::{load_public_key, source_address_key};
 use noxa_authorization::{Capability, Error as AuthzError};
-use noxa_chatcrypto::KekRing;
 use noxa_e2ee::{
     PreKeyBundle as E2eePreKeyBundle, equal_fingerprint, parse_key_record, verify_pre_key_bundle,
 };
@@ -26,20 +19,13 @@ use noxa_netproto::{
     MSG_PRE_KEY_BUNDLE, MessageType, PreKeyBundle, PreKeyPublish, PreKeyQuery, decode,
 };
 use noxa_store::{PreKey as StorePreKey, PreKeyBundle as StorePreKeyBundle};
-use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{Zeroize, Zeroizing};
 
-use crate::deps::{BackendError, ChatKeySealer, ScopeKeyStore};
+use crate::chat_keys::MAX_KEYS_PER_RESPONSE;
+use crate::deps::{BackendError, ChatKeySealer};
 use crate::hub::{
     Client, DispatchError, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,
     ERR_CODE_UNAVAILABLE, GLOBAL_CHAT_SCOPE, TcpServer,
 };
-
-/// Maximum retired generations cached in RAM per scope (`maxArchivalGenerations`).
-pub const MAX_ARCHIVAL_GENERATIONS: usize = 64;
-
-/// Maximum key IDs served in one `ChatKeyRequest` (`maxKeysPerResponse`).
-pub const MAX_KEYS_PER_RESPONSE: usize = 64;
 
 /// Maximum one-time prekeys accepted in a single `PreKeyPublish`.
 pub const MAX_PUBLISHED_ONE_TIME_PREKEYS: usize = 100;
@@ -65,424 +51,11 @@ pub(crate) async fn seal_in_turn<T>(
     tokio::time::timeout(SEAL_LIMIT, sealing).await.ok()
 }
 
-// --- Pure-Rust NaCl box.SealAnonymous & secretbox (zero new crates) ---
-
-fn anonymous_nonce(ephemeral_public: &[u8; 32], recipient_public: &[u8; 32]) -> [u8; 24] {
-    let mut hasher = Blake2b::<U24>::new();
-    hasher.update(ephemeral_public);
-    hasher.update(recipient_public);
-    let digest = hasher.finalize();
-    let mut nonce = [0u8; 24];
-    nonce.copy_from_slice(&digest);
-    nonce
-}
-
-/// Seals `plaintext` anonymously to `recipient_public` (`nacl/box.SealAnonymous`).
-pub fn box_seal_anonymous(
-    plaintext: &[u8],
-    recipient_public: &[u8; 32],
-) -> Result<Vec<u8>, String> {
-    let mut eph_priv_raw = Zeroizing::new([0u8; 32]);
-    getrandom::fill(eph_priv_raw.as_mut()).map_err(|e| format!("generating ephemeral key: {e}"))?;
-    let eph_secret = StaticSecret::from(*eph_priv_raw);
-    let eph_pub = *PublicKey::from(&eph_secret).as_bytes();
-    let shared = eph_secret.diffie_hellman(&PublicKey::from(*recipient_public));
-    if !shared.was_contributory() {
-        return Err("non-contributory X25519 public key".to_string());
-    }
-    let zero_nonce = [0u8; 16];
-    let mut derived = salsa20::hsalsa::<salsa20::cipher::consts::U10>(
-        shared.as_bytes().into(),
-        (&zero_nonce).into(),
-    );
-    let mut sym = Zeroizing::new([0u8; 32]);
-    sym.copy_from_slice(&derived);
-    derived.as_mut_slice().zeroize();
-
-    let nonce = anonymous_nonce(&eph_pub, recipient_public);
-    let cipher = XSalsa20Poly1305::new((&*sym).into());
-    let sealed = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext)
-        .map_err(|_| "anonymous box seal failed".to_string())?;
-    let mut out = Vec::with_capacity(32 + sealed.len());
-    out.extend_from_slice(&eph_pub);
-    out.extend_from_slice(&sealed);
-    Ok(out)
-}
-
-/// Encrypts `plaintext` with XSalsa20-Poly1305 (`nacl/secretbox.Seal`).
-pub fn secretbox_seal(plaintext: &[u8], nonce: &[u8; 24], key: &[u8; 32]) -> Vec<u8> {
-    let cipher = XSalsa20Poly1305::new(key.into());
-    cipher
-        .encrypt(Nonce::from_slice(nonce), plaintext)
-        .expect("secretbox encryption does not fail for bounded messages")
-}
-
-/// Decrypts `ciphertext` with XSalsa20-Poly1305 (`nacl/secretbox.Open`).
-#[must_use]
-pub fn secretbox_open(ciphertext: &[u8], nonce: &[u8; 24], key: &[u8; 32]) -> Option<Vec<u8>> {
-    if ciphertext.len() < 16 {
-        return None;
-    }
-    let cipher = XSalsa20Poly1305::new(key.into());
-    cipher.decrypt(Nonce::from_slice(nonce), ciphertext).ok()
-}
-
-// --- Per-scope ChatKeyManager (port of chatkeys.go) ---
-
-struct ScopeEntry {
-    loaded: bool,
-    deleted: bool,
-    cur_id: u32,
-    cur_key: Zeroizing<[u8; 32]>,
-    old: HashMap<u32, Zeroizing<[u8; 32]>>,
-    old_lru: VecDeque<u32>,
-}
-
-impl Default for ScopeEntry {
-    fn default() -> Self {
-        Self {
-            loaded: false,
-            deleted: false,
-            cur_id: 0,
-            cur_key: Zeroizing::new([0u8; 32]),
-            old: HashMap::new(),
-            old_lru: VecDeque::new(),
-        }
-    }
-}
-
-impl fmt::Debug for ScopeEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ScopeEntry")
-            .field("loaded", &self.loaded)
-            .field("deleted", &self.deleted)
-            .field("cur_id", &self.cur_id)
-            .field("cur_key", &"[REDACTED]")
-            .field("old_count", &self.old.len())
-            .finish()
-    }
-}
-
-/// Generates, wraps with `KekRing`, persists in `ScopeKeyStore`, rotates, and
-/// seals per-scope symmetric chat keys (`chatKeyManager` in `chatkeys.go`).
-pub struct ChatKeyManager {
-    scopes: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<ScopeEntry>>>>,
-    store: Arc<dyn ScopeKeyStore>,
-    kek: Arc<KekRing>,
-}
-
-impl fmt::Debug for ChatKeyManager {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ChatKeyManager")
-            .field("kek_newest_id", &self.kek.newest_id())
-            .finish()
-    }
-}
-
-impl ChatKeyManager {
-    #[must_use]
-    pub fn new(store: Arc<dyn ScopeKeyStore>, kek: Arc<KekRing>) -> Self {
-        Self {
-            scopes: Mutex::new(HashMap::new()),
-            store,
-            kek,
-        }
-    }
-
-    fn entry(&self, scope: i64) -> Arc<tokio::sync::Mutex<ScopeEntry>> {
-        let mut map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            map.entry(scope)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(ScopeEntry::default()))),
-        )
-    }
-
-    async fn load_locked(&self, e: &mut ScopeEntry, scope: i64) -> Result<(), BackendError> {
-        if e.deleted {
-            return Err(BackendError::NotFound);
-        }
-        if e.loaded {
-            return Ok(());
-        }
-        let row = self.store.current_scope_key(scope).await?;
-        if let Some(row) = row {
-            let unwrapped = self.kek.unwrap(row.kek_id, &row.wrapped).map_err(|err| {
-                BackendError::Internal(format!("unwrapping scope {scope}: {err}"))
-            })?;
-            e.cur_id = row.key_id;
-            *e.cur_key = unwrapped;
-        }
-        e.loaded = true;
-        Ok(())
-    }
-
-    async fn mint_locked(
-        &self,
-        e: &mut ScopeEntry,
-        scope: i64,
-    ) -> Result<(u32, Zeroizing<[u8; 32]>), BackendError> {
-        if e.deleted {
-            return Err(BackendError::NotFound);
-        }
-        let id = self.store.alloc_scope_key_id(scope).await?;
-        let mut key = Zeroizing::new([0u8; 32]);
-        getrandom::fill(key.as_mut())
-            .map_err(|err| BackendError::Internal(format!("generating scope key: {err}")))?;
-        let (kek_id, wrapped) = self
-            .kek
-            .wrap(&key)
-            .map_err(|err| BackendError::Internal(format!("wrapping scope key: {err}")))?;
-        self.store
-            .insert_scope_key(scope, id, &wrapped, kek_id)
-            .await?;
-        e.cur_id = id;
-        *e.cur_key = *key;
-        e.loaded = true;
-        Ok((id, key))
-    }
-
-    fn cache_old_locked(e: &mut ScopeEntry, id: u32, key: [u8; 32]) {
-        if id == 0 {
-            return;
-        }
-        if !e.old.contains_key(&id) {
-            e.old_lru.push_back(id);
-        }
-        e.old.insert(id, Zeroizing::new(key));
-        while e.old_lru.len() > MAX_ARCHIVAL_GENERATIONS {
-            if let Some(oldest) = e.old_lru.pop_front() {
-                e.old.remove(&oldest);
-            }
-        }
-    }
-
-    fn evict_if_empty(
-        &self,
-        scope: i64,
-        entry: &Arc<tokio::sync::Mutex<ScopeEntry>>,
-        e: &ScopeEntry,
-    ) {
-        if e.deleted || e.cur_id != 0 || !e.old.is_empty() {
-            return;
-        }
-        let mut map = self.scopes.lock().unwrap_or_else(|err| err.into_inner());
-        if map.get(&scope).is_some_and(|cur| Arc::ptr_eq(cur, entry))
-            && Arc::strong_count(entry) == 2
-        {
-            map.remove(&scope);
-        }
-    }
-
-    /// Number of currently cached scope entries (for observability & tests).
-    #[must_use]
-    pub fn cached_scope_count(&self) -> usize {
-        self.scopes
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .len()
-    }
-
-    /// Returns the scope's current generation, minting generation 1 if absent.
-    pub async fn ensure_scope(
-        &self,
-        scope: i64,
-    ) -> Result<(u32, Zeroizing<[u8; 32]>), BackendError> {
-        let entry = self.entry(scope);
-        let mut e = entry.lock().await;
-        self.load_locked(&mut e, scope).await?;
-        if e.cur_id != 0 {
-            return Ok((e.cur_id, e.cur_key.clone()));
-        }
-        self.mint_locked(&mut e, scope).await
-    }
-
-    /// Returns the scope's current generation without minting.
-    pub async fn current(&self, scope: i64) -> Result<(u32, Zeroizing<[u8; 32]>), BackendError> {
-        let entry = self.entry(scope);
-        let mut e = entry.lock().await;
-        if let Err(err) = self.load_locked(&mut e, scope).await {
-            self.evict_if_empty(scope, &entry, &e);
-            return Err(err);
-        }
-        if e.cur_id == 0 {
-            self.evict_if_empty(scope, &entry, &e);
-            return Err(BackendError::NotFound);
-        }
-        Ok((e.cur_id, e.cur_key.clone()))
-    }
-
-    /// Returns a specific generation of `scope`, loading from store on cache miss.
-    pub async fn at(
-        &self,
-        scope: i64,
-        generation: u32,
-    ) -> Result<Zeroizing<[u8; 32]>, BackendError> {
-        if generation == 0 {
-            return Err(BackendError::NotFound);
-        }
-        let entry = self.entry(scope);
-        let mut e = entry.lock().await;
-        if let Err(err) = self.load_locked(&mut e, scope).await {
-            self.evict_if_empty(scope, &entry, &e);
-            return Err(err);
-        }
-        if e.cur_id == generation {
-            return Ok(e.cur_key.clone());
-        }
-        if let Some(cached) = e.old.get(&generation) {
-            return Ok(cached.clone());
-        }
-        let row = match self.store.get_scope_key(scope, generation).await {
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                self.evict_if_empty(scope, &entry, &e);
-                return Err(BackendError::NotFound);
-            }
-            Err(err) => {
-                self.evict_if_empty(scope, &entry, &e);
-                return Err(err);
-            }
-        };
-        let key = self
-            .kek
-            .unwrap(row.kek_id, &row.wrapped)
-            .map_err(|err| BackendError::Internal(format!("unwrapping scope {scope}: {err}")))?;
-        Self::cache_old_locked(&mut e, generation, key);
-        Ok(Zeroizing::new(key))
-    }
-
-    /// Rotates `scope` to a new key generation and caches the retired one.
-    pub async fn rotate(&self, scope: i64) -> Result<(u32, Zeroizing<[u8; 32]>), BackendError> {
-        let entry = self.entry(scope);
-        let mut e = entry.lock().await;
-        self.load_locked(&mut e, scope).await?;
-        if e.cur_id == 0 {
-            return self.mint_locked(&mut e, scope).await;
-        }
-        let id = self.store.alloc_scope_key_id(scope).await?;
-        let mut key = Zeroizing::new([0u8; 32]);
-        getrandom::fill(key.as_mut())
-            .map_err(|err| BackendError::Internal(format!("generating scope key: {err}")))?;
-        let (kek_id, wrapped) = self
-            .kek
-            .wrap(&key)
-            .map_err(|err| BackendError::Internal(format!("wrapping scope key: {err}")))?;
-        self.store
-            .rotate_scope_key(scope, id, &wrapped, kek_id)
-            .await?;
-        let old_id = e.cur_id;
-        let old_key = *e.cur_key;
-        Self::cache_old_locked(&mut e, old_id, old_key);
-        e.cur_id = id;
-        *e.cur_key = *key;
-        Ok((id, key))
-    }
-
-    /// Seals one specific generation of `scope` for `member_pub_b64` via
-    /// `box_seal_anonymous`.
-    pub async fn seal_for(
-        &self,
-        scope: i64,
-        generation: u32,
-        member_pub_b64: &str,
-    ) -> Result<ChannelKey, BackendError> {
-        let pub_raw = STANDARD
-            .decode(member_pub_b64)
-            .map_err(|_| BackendError::Internal("invalid X25519 public key".into()))?;
-        let pub_arr: [u8; 32] = pub_raw
-            .try_into()
-            .map_err(|_| BackendError::Internal("invalid X25519 public key".into()))?;
-        let key = self.at(scope, generation).await?;
-        let sealed = box_seal_anonymous(&*key, &pub_arr).map_err(BackendError::Internal)?;
-        Ok(ChannelKey {
-            channel_id: scope,
-            key_id: generation,
-            sealed_key: STANDARD.encode(sealed),
-        })
-    }
-
-    /// Encrypts plaintext with the scope's current generation.
-    pub async fn seal(&self, scope: i64, plain: &str) -> Result<(u32, String), BackendError> {
-        let (id, key) = self.current(scope).await?;
-        let mut nonce = [0u8; 24];
-        getrandom::fill(&mut nonce)
-            .map_err(|err| BackendError::Internal(format!("generating nonce: {err}")))?;
-        let sealed = secretbox_seal(plain.as_bytes(), &nonce, &key);
-        let mut combined = Vec::with_capacity(24 + sealed.len());
-        combined.extend_from_slice(&nonce);
-        combined.extend_from_slice(&sealed);
-        Ok((id, STANDARD.encode(combined)))
-    }
-
-    /// Decrypts a scope-encrypted message body (`base64(nonce || secretbox)`).
-    pub async fn open(
-        &self,
-        scope: i64,
-        generation: u32,
-        blob_b64: &str,
-    ) -> Result<String, BackendError> {
-        let key = self.at(scope, generation).await?;
-        let raw = STANDARD
-            .decode(blob_b64)
-            .map_err(|_| BackendError::Internal("invalid scope ciphertext".into()))?;
-        if raw.len() < 24 {
-            return Err(BackendError::Internal("invalid scope ciphertext".into()));
-        }
-        let nonce: [u8; 24] = raw[..24].try_into().expect("24 bytes");
-        let plain = secretbox_open(&raw[24..], &nonce, &key)
-            .ok_or_else(|| BackendError::Internal("scope decryption failed".into()))?;
-        String::from_utf8(plain)
-            .map_err(|_| BackendError::Internal("scope decryption failed".into()))
-    }
-
-    /// Zeroizes and marks a deleted channel scope as unavailable.
-    pub async fn forget_deleted_scope(&self, scope: i64) {
-        if scope <= 0 {
-            return;
-        }
-        let entry = {
-            let map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&scope).cloned()
-        };
-        if let Some(entry) = entry {
-            let mut e = entry.lock().await;
-            e.deleted = true;
-            e.cur_id = 0;
-            e.cur_key.zeroize();
-            e.old.clear();
-            e.old_lru.clear();
-            e.loaded = true;
-        }
-    }
-}
-
-#[async_trait]
-impl ChatKeySealer for ChatKeyManager {
-    fn configured(&self) -> bool {
-        true
-    }
-
-    async fn seal_current_for(
-        &self,
-        scope: i64,
-        x25519_public_key: &str,
-    ) -> Result<Option<ChannelKey>, BackendError> {
-        let (generation, _) = self.ensure_scope(scope).await?;
-        let ck = self.seal_for(scope, generation, x25519_public_key).await?;
-        Ok(Some(ck))
-    }
-
-    async fn rotate_scope_key(&self, scope: i64) -> bool {
-        self.rotate(scope).await.is_ok()
-    }
-}
-
 impl TcpServer {
     /// Handles `MsgKeyPublish` (`handleKeyPublish` in `e2e.go`).
     pub async fn handle_key_publish(
         &self,
-        client: &Client,
+        client: &Arc<Client>,
         origin: MessageType,
         frame: &Frame,
     ) -> Result<(), DispatchError> {
@@ -586,6 +159,13 @@ impl TcpServer {
             self.deliver_scope_key_optional(client, sc.channel_id)
                 .await?;
         }
+        // Messages sealed to this key could not be replayed at login: the
+        // session had not named its key yet.
+        if client.user_id() > 0
+            && let Some(ext) = self.deps.extension_dispatcher.as_ref()
+        {
+            ext.on_authenticated(self, client, client.user_id()).await;
+        }
         Ok(())
     }
 
@@ -636,7 +216,7 @@ impl TcpServer {
     /// custom `deps.chat_key_sealer` is available.
     #[must_use]
     pub(crate) fn has_chat_key_manager(&self) -> bool {
-        self.chat_keys.is_some()
+        self.deps.chat_keys.is_some()
             || self
                 .deps
                 .chat_key_sealer
@@ -652,7 +232,7 @@ impl TcpServer {
         scope: i64,
         x25519_pub: &str,
     ) -> Result<Option<ChannelKey>, DispatchError> {
-        if let Some(mgr) = self.chat_keys.as_ref() {
+        if let Some(mgr) = self.deps.chat_keys.as_ref() {
             return mgr
                 .seal_current_for(scope, x25519_pub)
                 .await
@@ -961,7 +541,7 @@ impl TcpServer {
         let Some(sm) = self.deps.state.as_ref() else {
             return true;
         };
-        if let Some(mgr) = self.chat_keys.as_ref() {
+        if let Some(mgr) = self.deps.chat_keys.as_ref() {
             if let Err(err) = mgr.rotate(channel_id).await {
                 tracing::warn!(channel_id, error = %err, "chat key rotation failed");
                 return false;
@@ -1071,7 +651,7 @@ impl TcpServer {
                 )
                 .await;
         };
-        let Some(mgr) = self.chat_keys.as_ref() else {
+        let Some(mgr) = self.deps.chat_keys.as_ref() else {
             return self
                 .send_error_for(
                     client,
@@ -1421,9 +1001,15 @@ impl TcpServer {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
     use super::*;
     use crate::deps::{Deps, StaticRoleAuthority};
     use crate::transport::read_frame_limit_async;
+    use crate::{ChatKeyManager, ScopeKeyStore};
     use noxa_authorization::{ChannelPolicy, Role, RolePolicy};
     use noxa_chatcrypto::load_kek_ring;
     use noxa_config::Config;
@@ -1529,8 +1115,11 @@ mod tests {
             Deps {
                 state: Some(state.clone()),
                 authority: Some(Arc::new(StaticRoleAuthority::new(policy))),
-                scope_keys: Some(Arc::new(TestScopeKeys::default())),
-                chat_kek: Some(kek),
+                chat_keys: Some(Arc::new(ChatKeyManager::new(
+                    Some(Arc::new(TestScopeKeys::default())),
+                    Some(kek),
+                    None,
+                ))),
                 ..Default::default()
             },
         );

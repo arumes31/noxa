@@ -50,7 +50,7 @@ use noxa_linkpreview::{
     HttpRequest, HttpResponse, Service as LinkPreviewService, Transport, TransportFuture,
 };
 use noxa_server::{
-    AuthBackend, BackendError, ChatContentExtension, ChatKeyManager, ChatKeySealer, ChatStore,
+    AuthBackend, BackendError, ChatContentExtension, ChatKeyManager, ChatStore,
     CompositeExtensionDispatcher, ContentStoreError, Deps, ExtensionDispatcher,
     FilesAssetsExtension, ScopeKeyStore, StaticRoleAuthority, TcpServer,
 };
@@ -1243,9 +1243,7 @@ async fn live_loopback_tls13_connect_tofu_snapshot_chat_disconnect() {
             auth: Some(auth),
             state: Some(Arc::clone(&sm)),
             broadcast: Some(bc),
-            scope_keys: Some(Arc::clone(&scope_keys) as Arc<dyn ScopeKeyStore>),
-            chat_kek: Some(kek),
-            chat_key_sealer: Some(Arc::clone(&chat_keys) as Arc<dyn ChatKeySealer>),
+            chat_keys: Some(Arc::clone(&chat_keys)),
             authority: Some(authority),
             extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
             ..Deps::default()
@@ -5559,9 +5557,7 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
             auth: Some(Arc::clone(&auth) as Arc<dyn AuthBackend>),
             state: Some(Arc::clone(&sm)),
             broadcast: Some(bc),
-            scope_keys: Some(Arc::clone(&scope_keys) as Arc<dyn ScopeKeyStore>),
-            chat_kek: Some(Arc::clone(&kek)),
-            chat_key_sealer: Some(Arc::clone(&chat_keys) as Arc<dyn ChatKeySealer>),
+            chat_keys: Some(Arc::clone(&chat_keys)),
             authority: Some(Arc::clone(&authority) as _),
             extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
             ..Deps::default()
@@ -5745,9 +5741,7 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
                 Some(Arc::clone(&sm)),
                 Observers::default(),
             )),
-            scope_keys: Some(scope_keys as Arc<dyn ScopeKeyStore>),
-            chat_kek: Some(kek),
-            chat_key_sealer: Some(chat_keys as Arc<dyn ChatKeySealer>),
+            chat_keys: Some(chat_keys),
             authority: Some(authority),
             extension_dispatcher: Some(ext as Arc<dyn ExtensionDispatcher>),
             ..Deps::default()
@@ -6243,9 +6237,7 @@ async fn bare_hostname_srv_failover_and_tofu_pinning_e2e() {
             auth: Some(auth),
             state: Some(Arc::clone(&sm)),
             broadcast: Some(bc),
-            scope_keys: Some(Arc::clone(&scope_keys) as Arc<dyn ScopeKeyStore>),
-            chat_kek: Some(kek),
-            chat_key_sealer: Some(Arc::clone(&chat_keys) as Arc<dyn ChatKeySealer>),
+            chat_keys: Some(Arc::clone(&chat_keys)),
             authority: Some(authority),
             ..Deps::default()
         },
@@ -6799,9 +6791,7 @@ async fn live_link_previews_only_for_channels_and_only_when_enabled() {
             auth: Some(auth),
             state: Some(Arc::clone(&sm)),
             broadcast: Some(bc),
-            scope_keys: Some(Arc::clone(&scope_keys) as Arc<dyn ScopeKeyStore>),
-            chat_kek: Some(kek),
-            chat_key_sealer: Some(Arc::clone(&chat_keys) as Arc<dyn ChatKeySealer>),
+            chat_keys: Some(Arc::clone(&chat_keys)),
             authority: Some(authority),
             extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
             ..Deps::default()

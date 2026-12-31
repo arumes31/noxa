@@ -847,15 +847,13 @@ impl RecordingNoticeManager {
                 if !completed {
                     if let Some(audit) = srv.deps.audit.as_ref() {
                         let target = channel_id.to_string();
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(3),
-                            audit.audit_scoped(
-                                "system",
-                                "recording_cleanup_incomplete",
-                                &target,
-                                "capture completion was not confirmed at shutdown",
-                                &[channel_id],
-                            ),
+                        crate::shield::audit_with_detail(
+                            audit,
+                            "system",
+                            "recording_cleanup_incomplete",
+                            &target,
+                            "capture completion was not confirmed at shutdown",
+                            &[channel_id],
                         )
                         .await;
                     }
@@ -929,11 +927,7 @@ async fn publish_notice_inner(server: &TcpServer, channel_id: i64, actor: &str, 
     };
     if let Some(audit) = server.deps.audit.as_ref() {
         let target = channel_id.to_string();
-        let _ = tokio::time::timeout(
-            Duration::from_secs(3),
-            audit.audit_scoped(actor, action, &target, "", &[channel_id]),
-        )
-        .await;
+        crate::shield::audit_with_detail(audit, actor, action, &target, "", &[channel_id]).await;
     }
     broadcast_channel_updated(server, channel_id);
 }

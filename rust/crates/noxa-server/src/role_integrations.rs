@@ -813,7 +813,7 @@ impl RoleIntegrationBridge {
         };
         let _text_guard = if sealed_setting(key) || key == "server_name" || key == "server_rules" {
             Some(
-                self.ext
+                self.server
                     .server_text_mu
                     .lock_timeout(Duration::from_secs(10))
                     .await

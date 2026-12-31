@@ -15,11 +15,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_auth::source_address_key;
 use noxa_netproto::{
-    CONTROL_CLOSE_AUTH_TIMEOUT, CONTROL_CLOSE_LOCAL, CONTROL_CLOSE_PREAUTH_REJECTED,
-    CONTROL_CLOSE_PROTOCOL_ERROR, CONTROL_CLOSE_READ_TIMEOUT, CONTROL_CLOSE_SERVER_INACTIVITY,
-    CONTROL_CLOSE_SHUTDOWN, CONTROL_CLOSE_WRITE_TIMEOUT, ControlCloseReason, Frame, FrameError,
-    MAX_FRAME_SIZE, MAX_PAYLOAD_SIZE, MSG_HANDOVER_COMMIT, MSG_PING, MessageType, Ping,
-    control_read_close_reason, control_write_close_reason,
+    CONTROL_CLOSE_AUTH_TIMEOUT, CONTROL_CLOSE_EOF, CONTROL_CLOSE_LOCAL,
+    CONTROL_CLOSE_PREAUTH_REJECTED, CONTROL_CLOSE_PROTOCOL_ERROR, CONTROL_CLOSE_READ_TIMEOUT,
+    CONTROL_CLOSE_SERVER_INACTIVITY, CONTROL_CLOSE_SHUTDOWN, CONTROL_CLOSE_WRITE_TIMEOUT,
+    ControlCloseReason, Frame, FrameError, MAX_FRAME_SIZE, MAX_PAYLOAD_SIZE, MSG_HANDOVER_COMMIT,
+    MSG_PING, MessageType, Ping, control_read_close_reason, control_write_close_reason,
 };
 use noxa_quicconn::{CLOSE_LINGER as QUIC_CLOSE_LINGER, QuicConn, quinn};
 use noxa_tlscert::{
@@ -1034,6 +1034,9 @@ impl TcpServer {
                         reason = CONTROL_CLOSE_AUTH_TIMEOUT;
                     }
                     close_reason = Some(reason);
+                    if reason != CONTROL_CLOSE_EOF && reason != CONTROL_CLOSE_LOCAL {
+                        tracing::warn!(client_id = %client.id(), %reason, "read frame error");
+                    }
                     break;
                 }
             };
@@ -1166,6 +1169,7 @@ impl TcpServer {
             .or(close_reason)
             .unwrap_or(CONTROL_CLOSE_LOCAL);
         client.set_read_close(final_reason);
+        tracing::info!(client_id = %client.id(), reason = %final_reason, "client disconnected");
         self.metrics_sink()
             .inc_control_disconnect(info.transport_label, final_reason.as_str());
         guard.metrics_recorded = true;

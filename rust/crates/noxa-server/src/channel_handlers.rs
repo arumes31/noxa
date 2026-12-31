@@ -25,6 +25,8 @@ use zeroize::Zeroizing;
 
 use crate::chat_keys::ChatKeyManager;
 use crate::content_ext::ChatContentExtension;
+use crate::content_store::ContentStoreError;
+use crate::deps::BackendError;
 use crate::e2e_handlers::{MAX_SEALS, seal_in_turn};
 use crate::hub::{
     Client, DispatchError, ERR_CODE_CONFLICT, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND,
@@ -140,11 +142,13 @@ impl ChatContentExtension {
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire_owned().await;
                     let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(err) = rec.stop(channel_id) {
-                            tracing::debug!(
+                        if let Err(err) = rec.stop(channel_id)
+                            && !matches!(err, BackendError::NotFound)
+                        {
+                            tracing::warn!(
                                 channel_id,
                                 error = %err,
-                                "stopping deleted channel recording"
+                                "stopping deleted channel recording failed"
                             );
                         }
                     })
@@ -162,18 +166,30 @@ impl ChatContentExtension {
                 keys.forget_deleted_scope(channel_id).await;
             }
             if let Some(hooks) = self.extra_hooks.as_ref() {
-                let _ = tokio::time::timeout(
+                let failure = match tokio::time::timeout(
                     Duration::from_secs(5),
                     hooks.delete_channel_data(channel_id),
                 )
-                .await;
+                .await
+                {
+                    Ok(Ok(())) => None,
+                    Ok(Err(err)) => Some(err.to_string()),
+                    Err(_) => Some("timed out".to_string()),
+                };
+                if let Some(error) = failure {
+                    tracing::warn!(channel_id, error, "removing deleted channel files failed");
+                }
             }
             if let Some(assets) = self.emoji_store.as_ref() {
                 let assets = Arc::clone(assets);
                 let icon_name = channel_id.to_string();
-                let _ =
+                if let Ok(Err(err)) =
                     tokio::task::spawn_blocking(move || assets.remove_image("icons", &icon_name))
-                        .await;
+                        .await
+                    && !matches!(err, ContentStoreError::NotFound)
+                {
+                    tracing::warn!(channel_id, error = %err, "removing deleted channel icon failed");
+                }
             }
         }
     }
@@ -549,7 +565,7 @@ impl ChatContentExtension {
             None
         };
         let _ = server.send_subscription_state(client).await;
-        server.broadcast_event(
+        server.broadcast_user_event(
             EVENT_USER_MOVED,
             &UserEvent {
                 client_id: cid.clone(),
@@ -654,7 +670,7 @@ impl ChatContentExtension {
             }
             let _ = server.send_subscription_state(&target_client).await;
         }
-        server.broadcast_event(
+        server.broadcast_user_event(
             EVENT_USER_MOVED,
             &UserEvent {
                 client_id: client_id.to_string(),

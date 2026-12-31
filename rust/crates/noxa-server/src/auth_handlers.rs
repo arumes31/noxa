@@ -1555,7 +1555,7 @@ impl TcpServer {
             if hidden {
                 self.broadcast_to_admins(EVENT_USER_JOINED, &join_ev, &id.unique_id, None);
             } else {
-                self.broadcast_event(EVENT_USER_JOINED, &join_ev);
+                self.broadcast_user_event(EVENT_USER_JOINED, &join_ev);
             }
             if let Some(member) = self
                 .deps
@@ -1591,7 +1591,7 @@ impl TcpServer {
         if hidden {
             self.broadcast_to_admins(EVENT_USER_JOINED, &join_ev, &id.unique_id, None);
         } else {
-            self.broadcast_event(EVENT_USER_JOINED, &join_ev);
+            self.broadcast_user_event(EVENT_USER_JOINED, &join_ev);
         }
         Ok(())
     }
@@ -1636,13 +1636,20 @@ impl TcpServer {
         if pub_key.is_empty() {
             return;
         }
-        if let Ok(Some(ck)) = self
+        match self
             .seal_current_scope_key(GLOBAL_CHAT_SCOPE, &pub_key)
             .await
         {
-            resp.chat_keys = vec![ck];
-        } else {
-            return;
+            Ok(Some(ck)) => resp.chat_keys = vec![ck],
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(
+                    client_id = %client.id(),
+                    error = %err,
+                    "global chat key unavailable at auth"
+                );
+                return;
+            }
         }
         if let Some((motd, motd_gen)) = self.server_setting_sealed("motd").await
             && !motd.is_empty()

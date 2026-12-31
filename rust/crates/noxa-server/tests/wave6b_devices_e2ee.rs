@@ -75,7 +75,7 @@ use noxa_olmdir::{
     Bundle as OlmBundle, Key as OlmKey, PROTOCOL as OLM_PROTOCOL, Reset as OlmReset,
     VERSION as OLM_VERSION, server_binding,
 };
-use noxa_server::e2e_handlers::ChatKeyManager;
+use noxa_server::chat_keys::{ChatKeyError, ChatKeyManager};
 use noxa_server::{
     AuditStore, AuthBackend, BackendError, ChannelBackend, ChatKeySealer, Client, ComplaintStore,
     ConversationMembersBackend, DEVICE_IDLE_REVOKE, Deps, DeviceMessageStore, DeviceStore,
@@ -2403,13 +2403,14 @@ async fn e2e_key_publish_chat_keys_rotation_guest_gate_and_prekeys() {
         &[10],
     );
 
+    let mgr = Arc::new(ChatKeyManager::new(Some(scope_store), Some(kek), None));
+
     let server = TcpServer::new(
         Config::default(),
         Deps {
             auth: Some(auth.clone()),
             state: Some(state.clone()),
-            scope_keys: Some(scope_store.clone()),
-            chat_kek: Some(kek.clone()),
+            chat_keys: Some(Arc::clone(&mgr)),
             prekeys: Some(prekeys.clone()),
             audit: Some(audit.clone()),
             authority: Some(authority),
@@ -2418,7 +2419,6 @@ async fn e2e_key_publish_chat_keys_rotation_guest_gate_and_prekeys() {
     );
 
     // ChatKeyManager seal/open & rotation archival test.
-    let mgr = ChatKeyManager::new(scope_store, kek);
     let (gen1, _) = mgr.ensure_scope(10).await.unwrap();
     assert_eq!(gen1, 1);
     let (enc_gen, cipher) = mgr.seal(10, "hello channel").await.unwrap();
@@ -4036,15 +4036,15 @@ async fn finding15_and_19_optional_scope_delivery_propagates_unavailable_and_cha
     let scope_store = Arc::new(MemScopeKeys::default());
     let kek_b64 = STANDARD.encode([0x4bu8; 32]);
     let kek = Arc::new(load_kek_ring(Path::new(""), &kek_b64, false).unwrap());
-    let mgr = ChatKeyManager::new(scope_store, kek);
+    let mgr = ChatKeyManager::new(Some(scope_store), Some(kek), None);
     for scope in 1..=50 {
         assert!(matches!(
             mgr.current(scope).await,
-            Err(BackendError::NotFound)
+            Err(ChatKeyError::NoScopeKey)
         ));
         assert!(matches!(
             mgr.at(scope, 1).await,
-            Err(BackendError::NotFound)
+            Err(ChatKeyError::NoScopeKey)
         ));
     }
     assert_eq!(
@@ -4491,8 +4491,11 @@ async fn coderabbit_scope_key_rechecks_authz_after_seal_and_sealer_precedence() 
         Config::default(),
         Deps {
             state: Some(state.clone()),
-            scope_keys: Some(scope_store),
-            chat_kek: Some(kek),
+            chat_keys: Some(Arc::new(ChatKeyManager::new(
+                Some(scope_store),
+                Some(kek),
+                None,
+            ))),
             chat_key_sealer: Some(sealer.clone()),
             ..Default::default()
         },

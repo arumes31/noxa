@@ -485,11 +485,10 @@ impl ChatContentExtension {
             return Ok(());
         }
 
-        let calls = self
-            .extra_hooks
-            .as_ref()
-            .map(|h| h.conversation_call_snapshot())
-            .unwrap_or_default();
+        let calls = match self.extra_hooks.as_ref() {
+            Some(hooks) => hooks.conversation_call_snapshot().await,
+            None => Vec::new(),
+        };
 
         if is_read {
             // Deliver inside the store's membership read transaction so a

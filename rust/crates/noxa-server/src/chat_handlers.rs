@@ -990,7 +990,8 @@ impl ChatContentExtension {
                     .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "target user not found")
                     .await;
             }
-            Err(_) => {
+            Err(err) => {
+                tracing::warn!(client_id = %client.id(), error = %err, "user lookup failed");
                 return server
                     .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, "user lookup failed")
                     .await;
@@ -1054,6 +1055,7 @@ impl ChatContentExtension {
                     .send_error_for(client, origin, ERR_CODE_UNAVAILABLE, &err.to_string())
                     .await;
             }
+            tracing::warn!(client_id = %client.id(), error = %err, "spooling message failed");
             return server
                 .send_error_for(
                     client,
@@ -1063,6 +1065,11 @@ impl ChatContentExtension {
                 )
                 .await;
         }
+        tracing::info!(
+            client_id = %client.id(),
+            to_unique_id = %msg.to_unique_id,
+            "message spooled for offline user"
+        );
         self.echo_accepted_direct(server, client, msg, payload)
             .await?;
         self.push_direct(client, &msg.to_unique_id);
@@ -1270,7 +1277,11 @@ impl ChatContentExtension {
                 .await
             {
                 Ok(Ok(p)) => p,
-                _ => return (after_id, false),
+                Ok(Err(err)) => {
+                    tracing::warn!(client_id = %client.id(), error = %err, "loading spooled messages failed");
+                    return (after_id, false);
+                }
+                Err(_) => return (after_id, false),
             };
             let page_len = page.len();
             if let Some(last) = page.last() {
@@ -1345,11 +1356,16 @@ impl ChatContentExtension {
             }
             let frame = Frame::new(MSG_EVENT.raw(), payload);
             let write_ceiling = ROLE_WRITE_CEILING.min(rem);
-            if server
+            if let Err(err) = server
                 .write_frame_with_ceiling(client, &frame, write_ceiling)
                 .await
-                .is_err()
             {
+                tracing::warn!(
+                    client_id = %client.id(),
+                    message_id = m.id,
+                    error = %err,
+                    "delivering spooled message failed"
+                );
                 if await_receipt {
                     self.spool_await
                         .lock()
@@ -1380,6 +1396,7 @@ impl ChatContentExtension {
                 Ok(Ok(()))
             )
         {
+            tracing::warn!(client_id = %client.id(), "marking spooled messages delivered failed");
             return (after_id, false);
         }
         (after_id, more)

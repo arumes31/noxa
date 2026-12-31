@@ -864,15 +864,26 @@ impl ChatContentExtension {
             }
             st.generation
         };
-        let Ok((raw, _)) = chat_store.get_server_setting(CHAT_FILTERS_KEY).await else {
-            return (self.config_filters(server), true);
+        let raw = match chat_store.get_server_setting(CHAT_FILTERS_KEY).await {
+            Ok((raw, _)) => raw,
+            Err(err) => {
+                tracing::warn!(error = %err, "reading chat filter settings failed");
+                return (self.config_filters(server), true);
+            }
         };
         let (filters, from_config) = if raw.is_empty() {
             (self.config_filters(server), true)
         } else {
             match serde_json::from_str::<ChatFilters>(&raw) {
                 Ok(parsed) => (parsed, false),
-                Err(_) => (self.config_filters(server), true),
+                // A hand-edited row must not silently disable moderation.
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "stored chat filter document is malformed; using config defaults"
+                    );
+                    (self.config_filters(server), true)
+                }
             }
         };
         let mut st = self
@@ -1235,7 +1246,8 @@ impl ChatContentExtension {
             };
             let (id, inserted) = match store_res {
                 Ok(pair) => pair,
-                Err(_) => {
+                Err(err) => {
+                    tracing::warn!(error = %err, "storing chat message failed");
                     server.metrics_sink().inc_chat_message("rejected");
                     return server
                         .send_error_for(
@@ -3227,74 +3239,6 @@ impl ChatContentExtension {
 
     // --- Sealed Server Settings (MOTD / Announcement, chatx.go) ---
 
-    /// Returns a sealed setting `(ciphertext, key_id)`, re-sealing it under the
-    /// current global generation if retired or unsealed.
-    pub async fn server_setting_sealed_reseal(
-        &self,
-        key: &str,
-    ) -> Result<(String, u32), ContentStoreError> {
-        let Some(chat_store) = self.chat_store.as_ref() else {
-            return Ok((String::new(), 0));
-        };
-        let Some(_guard) = self
-            .server_text_mu
-            .lock_timeout(Duration::from_secs(5))
-            .await
-        else {
-            return Err(ContentStoreError::Unavailable(
-                "server text lock timed out".into(),
-            ));
-        };
-        let (v, generation) = chat_store.get_server_setting(key).await?;
-        if v.is_empty() {
-            return Ok((String::new(), 0));
-        }
-        let Some(keys) = self.chat_keys.as_ref().filter(|k| k.configured()) else {
-            return Err(ContentStoreError::Unavailable(
-                ChatKeyError::Unconfigured.to_string(),
-            ));
-        };
-        let (current_id, _) = keys
-            .current(GLOBAL_CHAT_SCOPE)
-            .await
-            .map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;
-        if generation == current_id {
-            return Ok((v, generation));
-        }
-        let plain = if generation != 0 {
-            keys.open(GLOBAL_CHAT_SCOPE, generation, &v)
-                .await
-                .map_err(|e| ContentStoreError::Unavailable(e.to_string()))?
-        } else {
-            v
-        };
-        let (id, ct) = keys
-            .seal(GLOBAL_CHAT_SCOPE, &plain)
-            .await
-            .map_err(|e| ContentStoreError::Unavailable(e.to_string()))?;
-        let _ = chat_store.set_server_setting(key, &ct, id).await;
-        Ok((ct, id))
-    }
-
-    /// Decrypts a sealed broadcast-text setting (or returns plaintext if `gen == 0`).
-    pub async fn server_setting_plain_open(&self, key: &str) -> String {
-        let Some(chat_store) = self.chat_store.as_ref() else {
-            return String::new();
-        };
-        let Ok((v, generation)) = chat_store.get_server_setting(key).await else {
-            return String::new();
-        };
-        if v.is_empty() || generation == 0 {
-            return v;
-        }
-        let Some(keys) = self.chat_keys.as_ref() else {
-            return String::new();
-        };
-        keys.open(GLOBAL_CHAT_SCOPE, generation, &v)
-            .await
-            .unwrap_or_default()
-    }
-
     /// Encrypts operator text under the global scope key (`sealGlobalText`).
     pub async fn seal_global_text(&self, value: &str) -> Result<(String, u32), ContentStoreError> {
         let Some(keys) = self.chat_keys.as_ref().filter(|k| k.configured()) else {
@@ -3328,7 +3272,8 @@ impl ChatContentExtension {
         };
         let _text_guard = if sealed_setting(key) || key == "server_name" || key == "server_rules" {
             Some(
-                self.server_text_mu
+                server
+                    .server_text_mu
                     .lock_timeout(Duration::from_secs(5))
                     .await
                     .ok_or_else(|| {

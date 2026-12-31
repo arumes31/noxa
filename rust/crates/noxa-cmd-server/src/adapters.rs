@@ -33,9 +33,9 @@ use noxa_health::{
 };
 use noxa_metrics::{METRICS_HANDLER_TIMEOUT, Metrics, Sink as MetricsSink};
 use noxa_netproto::{
-    AvatarGet, ConversationMember, ConversationRequest, FileLink, MSG_AVATAR_GET, MSG_CHAT_SEND,
-    MSG_CONVERSATION_REQUEST, MSG_FILE_LINK, MediaLimits, MediaLimitsChanged, MessageType,
-    PasskeyCertificate, ReadMarker, VoiceDiagnostics, encode,
+    AvatarGet, CallSession, ConversationMember, ConversationRequest, FileLink, MSG_AVATAR_GET,
+    MSG_CHAT_SEND, MSG_CONVERSATION_REQUEST, MSG_FILE_LINK, MediaLimits, MediaLimitsChanged,
+    MessageType, PasskeyCertificate, ReadMarker, VoiceDiagnostics, encode,
 };
 use noxa_recorder::{CancelToken, ChannelRecorder, TapRouter};
 use noxa_rules::{Acceptance, Pending as RulesPending, Service as RulesService, Settings};
@@ -318,7 +318,7 @@ impl AuthFailureRecorder for MetricsAuthFailureRecorder {
     }
 }
 
-// --- ChatKeySealer & ConversationMembersBackend Adapters ---
+// --- ConversationMembersBackend Adapters ---
 
 /// Bridges `Arc<PgContentStore>` to Wave 6B's [`ConversationMembersBackend`].
 pub struct PgConversationMembersAdapter {
@@ -507,6 +507,13 @@ impl ContentServerHooks for ServerContentHooks {
             .recordings()
             .ownership()
             .stop_for_owner(&srv, None, user_id)
+            .await
+    }
+
+    async fn conversation_call_snapshot(&self) -> Vec<CallSession> {
+        self.media
+            .private_calls()
+            .conversation_call_snapshot()
             .await
     }
 

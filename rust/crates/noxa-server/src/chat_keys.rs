@@ -265,6 +265,28 @@ impl ChatKeyManager {
         )
     }
 
+    /// Drops the cache entry of a scope that has no key, so lookups of made-up
+    /// scope ids do not grow the map.
+    fn evict_if_empty(&self, scope: i64, entry_arc: &Arc<AsyncMutex<ScopeEntry>>, e: &ScopeEntry) {
+        if e.deleted || e.cur_id != 0 || !e.old.is_empty() {
+            return;
+        }
+        let mut map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&scope)
+            .is_some_and(|cur| Arc::ptr_eq(cur, entry_arc))
+            && Arc::strong_count(entry_arc) == 2
+        {
+            map.remove(&scope);
+        }
+    }
+
+    /// Number of currently cached scope entries (for observability & tests).
+    #[must_use]
+    pub fn cached_scope_count(&self) -> usize {
+        self.scopes.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     async fn load_locked(&self, entry: &mut ScopeEntry, scope: i64) -> Result<(), ChatKeyError> {
         if entry.deleted {
             return Err(ChatKeyError::NoScopeKey);
@@ -369,7 +391,9 @@ impl ChatKeyManager {
     pub async fn current(&self, scope: i64) -> Result<(u32, Zeroizing<[u8; 32]>), ChatKeyError> {
         let entry_arc = self.entry(scope);
         let mut entry = entry_arc.lock().await;
-        self.load_locked(&mut entry, scope).await?;
+        let loaded = self.load_locked(&mut entry, scope).await;
+        self.evict_if_empty(scope, &entry_arc, &entry);
+        loaded?;
         if entry.cur_id == 0 {
             return Err(ChatKeyError::NoScopeKey);
         }
@@ -388,7 +412,9 @@ impl ChatKeyManager {
         }
         let entry_arc = self.entry(scope);
         let mut entry = entry_arc.lock().await;
-        self.load_locked(&mut entry, scope).await?;
+        let loaded = self.load_locked(&mut entry, scope).await;
+        self.evict_if_empty(scope, &entry_arc, &entry);
+        loaded?;
         if entry.cur_id == generation {
             return Ok(Zeroizing::new(entry.cur_key));
         }

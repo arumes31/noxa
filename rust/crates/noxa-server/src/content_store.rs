@@ -536,7 +536,7 @@ pub trait EmojiAssetStore: Send + Sync {
 #[async_trait]
 pub trait ContentServerHooks: Send + Sync {
     /// Snapshot of currently active private calls for conversation summaries.
-    fn conversation_call_snapshot(&self) -> Vec<CallSession> {
+    async fn conversation_call_snapshot(&self) -> Vec<CallSession> {
         Vec::new()
     }
 

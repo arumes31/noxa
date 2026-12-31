@@ -1581,8 +1581,12 @@ impl VoiceState {
             from_nickname,
             speaking,
         };
-        let Ok(payload) = event_envelope(EVENT_WHISPER, &ev) else {
-            return;
+        let payload = match event_envelope(EVENT_WHISPER, &ev) {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::error!(error = %err, "encoding whisper event failed");
+                return;
+            }
         };
         for target in targets {
             if target == client_id {
@@ -3444,15 +3448,13 @@ pub async fn handle_voice_queue(
                 .await;
             if moderating && let Some(audit) = server.deps.audit.as_ref() {
                 let detail = format!("action={}", request.action);
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    audit.audit_scoped(
-                        &uid,
-                        "voice_queue_moderated",
-                        &target,
-                        &detail,
-                        &[request.channel_id],
-                    ),
+                crate::shield::audit_with_detail(
+                    audit,
+                    &uid,
+                    "voice_queue_moderated",
+                    &target,
+                    &detail,
+                    &[request.channel_id],
                 )
                 .await;
             }
