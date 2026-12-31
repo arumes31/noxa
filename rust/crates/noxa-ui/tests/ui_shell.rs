@@ -637,6 +637,7 @@ fn headless_renders_workspace_10k_messages_dm_stage_and_all_modals() {
         expires_at: "Permanent".to_owned(),
     });
     state.admin_panel.audit_entries.push(AuditLogEntry {
+        id: 7,
         timestamp: "2026-12-28T12:00:00Z".to_owned(),
         actor: "Alice".to_owned(),
         action: "role.update".to_owned(),

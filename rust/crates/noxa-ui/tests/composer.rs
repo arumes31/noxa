@@ -7,10 +7,10 @@ use noxa_client::Settings;
 use noxa_client::app::{ContactVerification, SavedMessageReference};
 use noxa_client::e2ee::E2eeDiagnostics;
 use noxa_ui::{
-    BlockedPerson, CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel,
-    ComposerScope, DialogState, DmConversationItem, EmojiPanel, EncryptionDetails,
-    EncryptionDialog, MemberEntry, NoxaUiShell, OlderMessages, ReplyPreview, ServerEmoji,
-    ServerTabState, Theme, UiAction, UiState, UploadItem,
+    AdminTab, AuditLogEntry, BlockedPerson, CenterViewMode, ChannelTreeItem, ChatMessageItem,
+    ChatToolAction, ComposerPanel, ComposerScope, DialogState, DmConversationItem, EmojiPanel,
+    EncryptionDetails, EncryptionDialog, MemberEntry, NoxaUiShell, OlderMessages, ReplyPreview,
+    ServerEmoji, ServerTabState, Theme, UiAction, UiState, UploadItem,
 };
 
 const TOOLS: [&str; 6] = [
@@ -539,6 +539,34 @@ fn saved_messages_are_filtered_moved_and_opened() {
     screen.typing(" later ");
     let moved = screen.click("Move");
     assert!(moved.contains(&UiAction::MoveSavedMessage(saved(8, "later").1)));
+}
+
+#[test]
+fn older_audit_entries_can_be_loaded_until_there_are_none() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.state.dialog = DialogState::Admin;
+    let panel = &mut screen.state.admin_panel;
+    panel.active_tab = AdminTab::AuditLog;
+    panel.audit_entries = vec![AuditLogEntry {
+        id: 7,
+        actor: "Alice".to_owned(),
+        ..Default::default()
+    }];
+    // What the filter looks for can be in the older entries.
+    panel.audit_filter = "bob".to_owned();
+    let clicked = screen.click("Load older entries");
+    assert!(clicked.contains(&UiAction::LoadOlderAuditLog));
+    screen.state.admin_panel.audit_loading = true;
+    assert!(screen.click("Load older entries").is_empty());
+
+    screen.state.admin_panel.audit_complete = true;
+    let (out, _) = screen.frame(vec![]);
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+    assert!(
+        nodes
+            .iter()
+            .all(|(_, n)| n.label() != Some("Load older entries"))
+    );
 }
 
 #[test]

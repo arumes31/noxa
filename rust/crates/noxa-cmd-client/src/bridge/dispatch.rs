@@ -366,8 +366,13 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::BansLoaded { tab_id, result } => {
                 self.outcome_bans_loaded(tab_id, result)
             }
-            BridgeAsyncOutcome::AuditLogLoaded { tab_id, result } => {
-                self.outcome_audit_log_loaded(tab_id, result)
+            BridgeAsyncOutcome::AuditLogLoaded {
+                serial,
+                before_id,
+                tab_id,
+                result,
+            } => {
+                self.outcome_audit_log_loaded(serial, before_id, &tab_id, result);
             }
             BridgeAsyncOutcome::WebhooksLoaded {
                 tab_id,
@@ -811,6 +816,7 @@ impl ClientUiBridge {
                 self.load_admin_tab_data(tab);
             }
             UiAction::Roles(action) => self.action_roles(action),
+            UiAction::LoadOlderAuditLog => self.action_load_older_audit_log(),
             UiAction::SaveRolePermissions {
                 role_id,
                 capabilities,

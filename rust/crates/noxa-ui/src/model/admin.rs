@@ -69,6 +69,7 @@ pub struct BanEntry {
 /// Audit log row in the Admin panel.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditLogEntry {
+    pub id: i64,
     pub timestamp: String,
     pub actor: String,
     pub action: String,
@@ -116,6 +117,11 @@ pub struct AdminPanelState {
     pub ban_filter: String,
     pub audit_entries: Vec<AuditLogEntry>,
     pub audit_filter: String,
+    #[serde(default)]
+    pub audit_loading: bool,
+    /// The server has no older entries.
+    #[serde(default)]
+    pub audit_complete: bool,
     pub webhooks: Vec<WebhookEntry>,
     pub new_webhook_name: String,
     /// The server has not answered the last creation yet.

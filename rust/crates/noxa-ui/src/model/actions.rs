@@ -317,6 +317,7 @@ pub enum UiAction {
     LoadAdminTab(AdminTab),
     /// Something done in the Roles tab besides saving a role.
     Roles(super::RolesAction),
+    LoadOlderAuditLog,
     SaveRolePermissions {
         role_id: String,
         capabilities: Vec<(String, bool)>,
@@ -717,6 +718,7 @@ impl fmt::Debug for UiAction {
                 .field("name", name)
                 .finish(),
             Self::DeviceLink(v) => f.debug_tuple("DeviceLink").field(v).finish(),
+            Self::LoadOlderAuditLog => f.write_str("LoadOlderAuditLog"),
             Self::LoadAdminTab(v) => f.debug_tuple("LoadAdminTab").field(v).finish(),
             Self::Roles(v) => f.debug_tuple("Roles").field(v).finish(),
             Self::SaveRolePermissions {
