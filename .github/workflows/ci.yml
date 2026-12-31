@@ -344,18 +344,6 @@ jobs:
           cargo build --locked -p noxa-cmd-server -p noxa-cmd-migrate -p noxa-cmd-adduser -p noxa-cmd-role-setup
           cargo test --locked -p noxa-cmd-client --test device_registration --test olm_e2e --test olm_identities -- --test-threads=1
 
-      # Real clients against the real server: login, private messages, voice keys.
-      - name: Rust client and server tests
-        working-directory: rust
-        env:
-          NOXA_TEST_DATABASE_URL: postgres://noxa:noxa@localhost:5432/noxa?sslmode=disable
-          # Without the database these tests fail instead of being skipped.
-          NOXA_TEST_REQUIRE_DATABASE: "1"
-        run: |
-          set -euo pipefail
-          cargo build --locked -p noxa-cmd-server -p noxa-cmd-migrate -p noxa-cmd-adduser -p noxa-cmd-role-setup
-          cargo test --locked -p noxa-cmd-client --test device_registration --test olm_e2e --test olm_identities -- --test-threads=1
-
       - name: verify container entrypoint scripts
         run: sh scripts/test-container-entrypoints.sh
 
