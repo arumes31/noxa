@@ -73,6 +73,9 @@ pub struct NotificationEntry {
     /// Channel message it is about; 0 for none.
     #[serde(default)]
     pub message_id: u64,
+    /// Who caused it; blocking that person removes the entry.
+    #[serde(default)]
+    pub sender_uid: String,
 }
 
 /// One poke waiting to be read.

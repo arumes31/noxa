@@ -26,6 +26,7 @@ fn hidden_copy(message: &ChatMessageItem) -> ChatMessageItem {
         sent_at_ms: message.sent_at_ms,
         text: HIDDEN_MESSAGE.to_owned(),
         read_only: true,
+        unquotable: true,
         ..Default::default()
     }
 }
@@ -158,10 +159,46 @@ impl ClientUiBridge {
                 }
             }
         }
+        // A group's native pop-up may show their words too.
+        for ((_, scope), messages) in &self.scoped_messages {
+            if let ChatScope::Dm(id) = scope
+                && messages.iter().any(|m| m.author_uid == uid)
+            {
+                closed.push(id.clone());
+            }
+        }
         for id in closed {
             self.toasts.clear(&id);
         }
+        self.forget_notifications_of(uid);
         self.sync_unread_tray();
+    }
+
+    fn forget_notifications_of(&mut self, uid: &str) {
+        self.activity.forget_offline_of(uid);
+        let pokes = std::mem::take(&mut self.ui_state.incoming_pokes);
+        self.ui_state.incoming_pokes = pokes
+            .into_iter()
+            .filter(|p| self.resolve_member_uid(&p.tab_id, None, Some(&p.client_id)) != uid)
+            .collect();
+        let ui = &mut self.ui_state;
+        // Entries keep `unread` after the list was opened; the newest ones count.
+        let unread = ui
+            .notifications
+            .iter()
+            .take(ui.unread_notifications as usize)
+            .filter(|n| n.sender_uid == uid)
+            .count();
+        ui.unread_notifications = ui.unread_notifications.saturating_sub(unread as u32);
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut ui.notifications)
+            .into_iter()
+            .partition(|n| n.sender_uid == uid);
+        ui.notifications = kept;
+        ui.toasts.retain(|t| {
+            !removed
+                .iter()
+                .any(|n| n.title == t.title && n.body == sanitize_display_text(&t.body))
+        });
     }
 
     /// Undoes [`Self::apply_privacy_view`]. Channel messages that arrived while
@@ -280,6 +317,13 @@ fn hide_messages(srv: &mut ServerTabState, hidden: &HashSet<u64>, is_dm: bool) {
     if hidden.is_empty() {
         return;
     }
+    if srv
+        .reply_to
+        .as_ref()
+        .is_some_and(|r| hidden.contains(&r.message_id))
+    {
+        srv.reply_to = None;
+    }
     if !is_dm {
         srv.messages.retain(|m| !hidden.contains(&m.id));
     }
@@ -291,5 +335,33 @@ fn hide_messages(srv: &mut ServerTabState, hidden: &HashSet<u64>, is_dm: bool) {
         {
             reply.excerpt = HIDDEN_MESSAGE.to_owned();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::BridgeConfig;
+    use crate::host::HeadlessWindowHost;
+
+    #[tokio::test]
+    async fn a_reply_never_quotes_a_blocked_person() {
+        let host = Arc::new(HeadlessWindowHost::default());
+        let mut bridge = ClientUiBridge::new(BridgeConfig::with_host(host));
+        let message = ChatMessageItem {
+            id: 7,
+            author_uid: "eve".to_owned(),
+            text: "her words".to_owned(),
+            ..Default::default()
+        };
+        bridge
+            .scoped_messages
+            .insert(("a".to_owned(), ChatScope::Channel(1)), vec![message]);
+        for blocked in [false, true] {
+            bridge.action_set_user_blocked("eve".to_owned(), blocked);
+            let quote = bridge.quotable_message("a", ChatScope::Channel(1), 7);
+            assert_eq!(quote.is_none(), blocked);
+        }
+        bridge.shutdown().await;
     }
 }
