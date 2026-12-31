@@ -66,7 +66,7 @@ use tracing::{debug, info, warn};
 use crate::codec::{VideoBounds, admitted_video_formats};
 use crate::media_delivery::{MediaWriteError, TrackWriter};
 use crate::media_egress::{
-    EgressLookup, MediaEgressRegistry, MediaPacketKind, MediaTerminalDropReason,
+    EgressLookup, MediaEgressRegistry, MediaEgressStream, MediaPacketKind, MediaTerminalDropReason,
 };
 use crate::media_feedback::{
     RepairNackFilter, RepairReceiptToken, bounded_transport_feedback, observe_repair_receipt,
@@ -268,6 +268,17 @@ impl Interceptor for DeliverRtcp {
 
 /// Repairs the pacer released, waiting for the interceptor chain.
 type ReleasedRepairs = Arc<Mutex<VecDeque<rtc::rtp::Packet>>>;
+
+/// Packets that waited at a busy permission gate and are now on their way to
+/// the socket, by SSRC and sequence number.
+type LateWrites = Arc<Mutex<HashMap<(u32, u16), LateWrite>>>;
+
+pub(crate) struct LateWrite {
+    stream: std::sync::Weak<MediaEgressStream>,
+    /// Failures in a row before the guard counted the packet as sent.
+    earlier: u32,
+    voice: bool,
+}
 
 /// Coalescing ticket of a queued repair. The egress guard looks up the real
 /// ticket; the pacer only needs a non-zero one to spot duplicates.
@@ -677,6 +688,8 @@ struct EgressGuardInterceptor {
     /// Packets whose permission gate was locked, with the time they are dropped.
     held: VecDeque<(Instant, TaggedPacket)>,
     next_held_try: Option<Instant>,
+    late: LateWrites,
+    audio_ssrcs: HashSet<u32>,
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
 }
@@ -687,6 +700,7 @@ impl EgressGuardInterceptor {
         egress: Option<Arc<MediaEgressRegistry>>,
         bwe: Arc<SendSideBwe>,
         pacer: Arc<MediaPacer>,
+        late: LateWrites,
     ) -> Self {
         Self {
             peer_instance_id,
@@ -699,6 +713,8 @@ impl EgressGuardInterceptor {
             seq_tickets: HashMap::new(),
             held: VecDeque::new(),
             next_held_try: None,
+            late,
+            audio_ssrcs: HashSet::new(),
             read: VecDeque::new(),
             write: VecDeque::new(),
         }
@@ -876,7 +892,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for EgressGuardInterceptor {
             let busy = if blocked.contains(&ssrc) {
                 Some(msg)
             } else {
-                self.send(msg)
+                self.send_late(msg)
             };
             if let Some(msg) = busy {
                 blocked.insert(ssrc);
@@ -900,6 +916,36 @@ fn rtp_ssrc(msg: &TaggedPacket) -> Option<u32> {
 }
 
 impl EgressGuardInterceptor {
+    /// Sends a packet that waited. Its writer is gone, so the stream is noted
+    /// for [`PeerInner::send_datagrams`], which sees the result of the socket.
+    fn send_late(&mut self, msg: TaggedPacket) -> Option<TaggedPacket> {
+        let Packet::Rtp(packet) = &msg.message.packet else {
+            return self.send(msg);
+        };
+        let (ssrc, sequence_number) = (packet.header.ssrc, packet.header.sequence_number);
+        let primary = self.rtx_to_primary.get(&ssrc).copied().unwrap_or(ssrc);
+        let stream = self
+            .egress
+            .as_ref()
+            .and_then(|reg| reg.stream(&self.binding_id(primary)));
+        let earlier = stream.as_ref().map_or(0, |s| s.failures());
+        let queued = self.write.len();
+        let busy = self.send(msg);
+        if let Some(stream) = stream
+            && self.write.len() > queued
+        {
+            self.late.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                (ssrc, sequence_number),
+                LateWrite {
+                    stream: Arc::downgrade(&stream),
+                    earlier,
+                    voice: self.audio_ssrcs.contains(&ssrc),
+                },
+            );
+        }
+        busy
+    }
+
     /// Checks and sends one packet. Returns it when only a locked permission
     /// gate stopped it.
     fn send(&mut self, mut msg: TaggedPacket) -> Option<TaggedPacket> {
@@ -1038,6 +1084,9 @@ impl EgressGuardInterceptor {
 
 impl Interceptor for EgressGuardInterceptor {
     fn bind_local_stream(&mut self, info: &StreamInfo) {
+        if info.mime_type.to_ascii_lowercase().starts_with("audio/") {
+            self.audio_ssrcs.insert(info.ssrc);
+        }
         if let Some(id) = twcc_extension_id(info) {
             self.twcc_ext_by_ssrc.insert(info.ssrc, id);
             if let Some(rtx) = info.ssrc_rtx {
@@ -1051,6 +1100,11 @@ impl Interceptor for EgressGuardInterceptor {
 
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
         self.twcc_ext_by_ssrc.remove(&info.ssrc);
+        self.audio_ssrcs.remove(&info.ssrc);
+        self.late
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(ssrc, _), _| ssrc != info.ssrc && Some(ssrc) != info.ssrc_rtx);
         self.seq_tickets.remove(&info.ssrc);
         self.held.retain(|(_, msg)| {
             let ssrc = rtp_ssrc(msg);
@@ -1188,6 +1242,7 @@ pub(crate) fn build_rtc_peer_connection(
     bwe: Arc<SendSideBwe>,
     pacer: Arc<MediaPacer>,
     released_repairs: ReleasedRepairs,
+    late_writes: LateWrites,
 ) -> Result<RTCPeerConnection, PeerError> {
     let mut media = MediaEngine::default();
     register_media_engine_codecs(&mut media, enable_av1, bounds, policy)?;
@@ -1195,7 +1250,13 @@ pub(crate) fn build_rtc_peer_connection(
     let registry = Registry::new()
         .with(
             Slot::from(500),
-            EgressGuardInterceptor::new(peer_instance_id, egress, bwe, Arc::clone(&pacer)),
+            EgressGuardInterceptor::new(
+                peer_instance_id,
+                egress,
+                bwe,
+                Arc::clone(&pacer),
+                late_writes,
+            ),
         )
         .with(Slot::Pacer, RepairPacer::new(pacer, released_repairs))
         // Between the wire and the NACK generator on both legs.
@@ -1823,6 +1884,7 @@ pub(crate) struct PeerInner {
     bwe: Arc<SendSideBwe>,
     pacer: Arc<MediaPacer>,
     released_repairs: ReleasedRepairs,
+    late_writes: LateWrites,
     video_recovery: Mutex<VideoReceiverRecoveryState>,
     candidates: Mutex<CandidateState>,
     callbacks: Mutex<PeerCallbacks>,
@@ -1839,7 +1901,11 @@ impl PeerInner {
             if !self.remote_policy.permits(to.ip()) {
                 continue;
             }
-            if let Err(e) = self.socket.send_to(&data, to)
+            let sent = self.socket.send_to(&data, to);
+            if self.settle_late_write(&data, &sent) {
+                continue;
+            }
+            if let Err(e) = sent
                 && first_err.is_none()
             {
                 first_err = Some(PeerError::Send {
@@ -1852,6 +1918,39 @@ impl PeerInner {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Reports the socket result of a packet from [`LateWrites`] to its stream.
+    /// Returns false for any other datagram.
+    fn settle_late_write(&self, data: &[u8], sent: &std::io::Result<usize>) -> bool {
+        // SRTP leaves the header readable; payload types 64 to 95 are RTCP.
+        let [first, second, high, low, _, _, _, _, a, b, c, d, ..] = *data else {
+            return false;
+        };
+        if first >> 6 != 2 || (64..96).contains(&(second & 0x7f)) {
+            return false;
+        }
+        let ssrc = u32::from_be_bytes([a, b, c, d]);
+        let Some(write) = self
+            .late_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(ssrc, u16::from_be_bytes([high, low])))
+        else {
+            return false;
+        };
+        if let Err(e) = sent
+            && let Some(stream) = write.stream.upgrade()
+        {
+            let kind = crate::router::send_error_kind(e.kind(), e.raw_os_error());
+            // Several packets may have waited; the one before may have failed too.
+            let earlier = write.earlier.max(stream.failures());
+            if stream.transport_failed(earlier, kind, write.voice, now_time()) {
+                warn!(ssrc, error = %e,
+                    "webrtc: media output write failed; backing off and retrying");
+            }
+        }
+        true
     }
 
     fn send_datagrams_best_effort(&self, datagrams: Vec<(BytesMut, SocketAddr)>) {
@@ -2464,6 +2563,7 @@ impl PeerConnectionWrapper {
                 .is_some_and(|bwe| bwe.start_video_probe(demand))
         }));
         let released_repairs = ReleasedRepairs::default();
+        let late_writes = LateWrites::default();
         let pc = build_rtc_peer_connection(
             peer_instance_id,
             certificate,
@@ -2475,6 +2575,7 @@ impl PeerConnectionWrapper {
             Arc::clone(&bwe),
             Arc::clone(&pacer),
             Arc::clone(&released_repairs),
+            Arc::clone(&late_writes),
         )?;
         let sock_port = socket.local_addr().port();
         let local_candidate_addrs: Vec<SocketAddr> = local_candidate_lines
@@ -2527,6 +2628,7 @@ impl PeerConnectionWrapper {
             bwe,
             pacer,
             released_repairs,
+            late_writes,
             video_recovery: Mutex::default(),
             candidates: Mutex::new(CandidateState::default()),
             callbacks: Mutex::new(PeerCallbacks {
@@ -3386,7 +3488,7 @@ impl Drop for PeerConnectionWrapper {
 mod tests {
     use super::*;
     use crate::engine::{Engine, NetworkConfig};
-    use crate::media_egress::{MediaDelivery, MediaEgressStream, MediaTicket, ScopeCheckFn};
+    use crate::media_egress::{MediaDelivery, MediaTicket, ScopeCheckFn};
     use crate::media_pacer::PacedStreamConfig;
     use crate::rtp::{MIME_TYPE_VP8, SLOT_CAM};
     use rtc::rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
@@ -3724,6 +3826,44 @@ mod tests {
                 .iter()
                 .all(|p| p.header.sequence_number != 504)
         );
+        pair.close();
+    }
+
+    #[test]
+    fn a_packet_that_waited_reports_a_refusing_socket() {
+        let pair = connected_video_pair();
+        let failures = |count| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while pair.egress.failures() != count && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            pair.egress.failures() == count
+        };
+        for (sequence_number, count) in [(502, 1), (503, 2)] {
+            let tries = AtomicU64::new(0);
+            pair.srv_pc
+                .inner
+                .socket
+                .set_fault(Some(Arc::new(|_| Err(std::io::Error::other("refused")))));
+            pair.send(
+                sequence_number,
+                Some(Arc::new(move |_, _, commit| {
+                    let busy = tries.fetch_add(1, Ordering::AcqRel) < 1;
+                    if !busy {
+                        commit();
+                    }
+                    busy
+                })),
+            );
+            assert!(failures(count), "{count}: {}", pair.egress.failures());
+            // The next packet has to wait until the output may be used again.
+            pair.srv_pc.inner.socket.set_fault(None);
+            std::thread::sleep(Duration::from_millis(1_100));
+        }
+        pair.send(504, None);
+        assert!(pair.wait_received(504));
+        assert!(failures(0));
+        assert!(pair.srv_pc.inner.late_writes.lock().unwrap().is_empty());
         pair.close();
     }
 

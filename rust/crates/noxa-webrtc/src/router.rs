@@ -5538,7 +5538,7 @@ impl Router {
     }
 }
 
-fn send_error_kind(kind: std::io::ErrorKind, os_error: Option<i32>) -> WriteErrorKind {
+pub(crate) fn send_error_kind(kind: std::io::ErrorKind, os_error: Option<i32>) -> WriteErrorKind {
     use std::io::ErrorKind;
     match (kind, os_error) {
         (ErrorKind::TimedOut, _) => WriteErrorKind::Timeout,
