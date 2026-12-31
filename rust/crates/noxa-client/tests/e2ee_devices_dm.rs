@@ -41,9 +41,9 @@ use noxa_client::e2ee::{
     is_offered_disappear_option, mark_unconfirmed_devices, media_e2ee_status, media_e2ee_supported,
     media_key_event_from_control, media_key_status_line, normalize_dm_encryption,
     open_device_copy_with, open_dm, open_file, open_file_limited, open_history_chunk, open_scope,
-    own_direct_message_protocol, parse_device_x25519, passkey_rp_host, process_received_dm_change,
-    ratchet_body_disappearing, ratchet_chat_body_with, read_dm_pin, record_dm_change,
-    reopen_redaction_for_late_edit, resolve_revoke_signing_key, same_host,
+    own_device_listed, own_direct_message_protocol, parse_device_x25519, passkey_rp_host,
+    process_received_dm_change, ratchet_body_disappearing, ratchet_chat_body_with, read_dm_pin,
+    record_dm_change, reopen_redaction_for_late_edit, resolve_revoke_signing_key, same_host,
     seal_channel_key_anonymous, seal_dm, seal_file, seal_scope,
     sealed_attachment_size_for_plaintext, secretbox_seal, send_media_key_with,
     transferable_legacy_entry, transferable_ratchet_entry, unseal_channel_key,
@@ -3247,4 +3247,26 @@ fn regression_call_cache_epoch_media_debug_redaction_and_device_link_order() {
         )
         .is_err()
     );
+}
+
+/// Only a server that shares no signing key at all is excused.
+#[test]
+fn a_missing_key_of_this_device_passes_only_when_every_key_is_missing() {
+    let (own, _) = generate_identity_key_pair().unwrap();
+    let (phone, _) = generate_identity_key_pair().unwrap();
+    let list = |own_key: &str, phone_key: &str| {
+        [("desktop", own_key), ("phone", phone_key)].map(|(id, key)| DeviceInfo {
+            device_id: id.to_owned(),
+            ed25519_public: key.to_owned(),
+            current: id == "desktop",
+            ..Default::default()
+        })
+    };
+    let listed = |rows: &[DeviceInfo], id| own_device_listed(rows, id, &own);
+    assert!(listed(&list(&own, &phone), "desktop"));
+    assert!(listed(&list("", ""), "desktop"));
+    assert!(!listed(&list("", &phone), "desktop"));
+    assert!(!listed(&list(&phone, &phone), "desktop"));
+    assert!(!listed(&list(&own, &phone), "phone"));
+    assert!(!listed(&list(&own, &phone), ""));
 }

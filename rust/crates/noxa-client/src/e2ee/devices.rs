@@ -410,18 +410,21 @@ pub fn mark_trusted_devices(views: &mut [DeviceView], trusted: &[DmTrustedDevice
     }
 }
 
-/// Whether `list` shows this device, exactly once, with its real signing key.
-/// Servers that share no signing keys at all pass: nothing can be confirmed
-/// there anyway.
+/// Whether `list` shows the device `own_id` exactly once and with this
+/// device's real signing key. The list's own `current` flag proves nothing.
+/// Old servers share no signing key of any device; nothing can be confirmed
+/// there, so their lists pass.
 #[must_use]
-pub fn own_device_listed(list: &[DeviceInfo], own_ed25519: &str) -> bool {
-    let mut current = list.iter().filter(|d| d.current);
-    let (Some(own), None) = (current.next(), current.next()) else {
+pub fn own_device_listed(list: &[DeviceInfo], own_id: &str, own_ed25519: &str) -> bool {
+    if list.iter().all(|d| d.ed25519_public.is_empty()) {
+        return true;
+    }
+    let mut own = list.iter().filter(|d| d.device_id == own_id);
+    let (false, Some(own), None) = (own_id.is_empty(), own.next(), own.next()) else {
         return false;
     };
-    own.ed25519_public.is_empty()
-        || load_public_key(&own.ed25519_public)
-            .is_ok_and(|listed| load_public_key(own_ed25519).is_ok_and(|real| listed == real))
+    load_public_key(&own.ed25519_public)
+        .is_ok_and(|listed| load_public_key(own_ed25519).is_ok_and(|real| listed == real))
 }
 
 /// Builds a `DeviceActionEndorse` request after re-verifying the target device

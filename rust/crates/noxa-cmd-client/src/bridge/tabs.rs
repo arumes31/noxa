@@ -43,7 +43,7 @@ impl ClientUiBridge {
                 .position(|s| s.tab_id == tab_id)
         {
             if self.ui_state.active_server_idx != idx {
-                self.ui_state.settings_draft.linked_devices.clear();
+                self.ui_state.settings_draft.clear_linked_devices();
             }
             self.ui_state.active_server_idx = idx;
             if self.ui_state.login.rules_prompt.is_none()
@@ -80,7 +80,7 @@ impl ClientUiBridge {
                 self.sync_unread_tray();
                 self.sync_voice_controllers();
             } else {
-                self.ui_state.settings_draft.linked_devices.clear();
+                self.ui_state.settings_draft.clear_linked_devices();
             }
         }
     }
@@ -200,7 +200,7 @@ impl ClientUiBridge {
             srv.unread_count = 0;
             srv.has_mention = false;
             self.ui_state.active_server_idx = idx;
-            self.ui_state.settings_draft.linked_devices.clear();
+            self.ui_state.settings_draft.clear_linked_devices();
             self.clear_admin_panel_tab_data();
             self.pending_connect = None;
             self.ui_state.login.password.zeroize();
@@ -363,7 +363,7 @@ impl ClientUiBridge {
         self.committed_voice.remove(&removed.tab_id);
         self.voice_seq_by_tab.remove(&removed.tab_id);
         self.latest_send_seq_by_tab.remove(&removed.tab_id);
-        self.ui_state.settings_draft.linked_devices.clear();
+        self.ui_state.settings_draft.clear_linked_devices();
         self.release_capture_lease_for_tab(&removed.tab_id);
         if self.rules_prompt_tab_id.as_deref() == Some(removed.tab_id.as_str()) {
             self.rules_prompt_tab_id = None;
