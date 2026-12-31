@@ -118,6 +118,10 @@ enum PendingConfirmAction {
         tab_id: String,
         cancel: bool,
     },
+    /// Sends a picture whose details could not be removed.
+    SendWithDetails {
+        upload: String,
+    },
 }
 
 /// Optional dependency overrides for constructing a [`ClientUiBridge`].

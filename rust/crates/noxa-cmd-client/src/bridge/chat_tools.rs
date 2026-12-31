@@ -20,17 +20,19 @@ use noxa_client_audio::{
 use noxa_client_win32::{FileDialogs, FileKind};
 use noxa_netproto::{DiscussionRequest, DiscussionResult};
 use noxa_ui::{
-    AttachmentSource, ChatToolAction, ComposerPanel, ConversationKey, DiscussionsPanel, EmojiPanel,
-    PendingAttachment, RecorderPhase, ReplyPreview, ServerEmoji, ServerTabState, ToastTone,
-    UploadItem, VoicePlayback, VoiceRecorder, record_emoji_use, sanitize_display_text,
+    AttachmentSource, ChatToolAction, ComposerPanel, ConfirmDialogState, ConversationKey,
+    DialogState, DiscussionsPanel, EmojiPanel, PendingAttachment, RecorderPhase, ReplyPreview,
+    ServerEmoji, ServerTabState, ToastTone, UploadItem, VoicePlayback, VoiceRecorder,
+    record_emoji_use, sanitize_display_text,
 };
 use tokio::sync::mpsc;
 
-use super::ClientUiBridge;
 use super::chat::{Mark, quote_reply};
 use super::encryption::EncryptionAnswer;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::files::{decode_image, friendly_file_error};
+use super::{ClientUiBridge, PendingConfirmAction};
+use crate::picture_details::remove_picture_details;
 
 /// Files staged for one message.
 const MAX_STAGED: usize = 20;
@@ -73,6 +75,8 @@ pub(super) struct UploadJob {
     target: Target,
     name: String,
     source: AttachmentSource,
+    /// The user agreed to send a picture that could not be cleaned.
+    keep_details: bool,
     /// Duration and waveform of a voice message.
     voice: Option<(i64, String)>,
     token: Option<String>,
@@ -290,20 +294,31 @@ impl Reporter {
     }
 }
 
-async fn upload(app: &App, job: &UploadJob) -> Result<String, String> {
-    let source = job.source.clone();
-    let data = tokio::task::spawn_blocking(move || {
-        let bytes = match source {
-            AttachmentSource::Path(path) => {
-                let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-                if size > MAX_CHAT_ATTACHMENT_BYTES as u64 {
-                    return Err("attachment exceeds 25 MiB limit".to_owned());
-                }
-                std::fs::read(&path).map_err(|e| e.to_string())?
+/// Shown at a picture that waits for the user's answer.
+const DETAILS_STAY: &str = "The place and other details in this picture cannot be removed.";
+
+/// What is sent of a file: pictures go without the place they were taken at.
+fn read_source(source: AttachmentSource, keep_details: bool) -> Result<Vec<u8>, String> {
+    let bytes = match source {
+        AttachmentSource::Path(path) => {
+            let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+            if size > MAX_CHAT_ATTACHMENT_BYTES as u64 {
+                return Err("attachment exceeds 25 MiB limit".to_owned());
             }
-            AttachmentSource::Bytes(bytes) => bytes.to_vec(),
-        };
-        Ok(BASE64.encode(bytes))
+            std::fs::read(&path).map_err(|e| e.to_string())?
+        }
+        AttachmentSource::Bytes(bytes) => bytes.to_vec(),
+    };
+    if keep_details {
+        return Ok(bytes);
+    }
+    remove_picture_details(bytes).map_err(|_| DETAILS_STAY.to_owned())
+}
+
+async fn upload(app: &App, job: &UploadJob) -> Result<String, String> {
+    let (source, keep_details) = (job.source.clone(), job.keep_details);
+    let data = tokio::task::spawn_blocking(move || {
+        read_source(source, keep_details).map(|bytes| BASE64.encode(bytes))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -569,6 +584,9 @@ impl ClientUiBridge {
                         && let Some(upload) = srv.uploads.iter_mut().find(|u| u.id == id)
                     {
                         upload.error = Some(friendly_file_error(&error));
+                        if error == DETAILS_STAY {
+                            self.ask_about_details(id);
+                        }
                     }
                 }
             }
@@ -916,6 +934,7 @@ impl ClientUiBridge {
             target,
             name,
             source,
+            keep_details: false,
             voice,
             token: None,
             reply: None,
@@ -995,6 +1014,37 @@ impl ClientUiBridge {
             }
             upload.progress = None;
             self.run_jobs(vec![job], None);
+        }
+    }
+
+    /// One question at a time; "Try again" at the other pictures asks for them.
+    fn ask_about_details(&mut self, upload: String) {
+        let Some(job) = self.chat_tools.jobs.get(&upload) else {
+            return;
+        };
+        if self.ui_state.dialog != DialogState::None {
+            return;
+        }
+        let id = format!("send-details-{upload}");
+        self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
+            id: id.clone(),
+            title: "Send the picture with its details?".to_owned(),
+            body: format!(
+                "{} may say where and when it was taken. This kind of file cannot be cleaned, or \
+                 it is damaged. Everyone who gets it can read these details.",
+                sanitize_display_text(&job.name)
+            ),
+            confirm_label: "Send anyway".to_owned(),
+            danger: true,
+            dont_ask_again: None,
+        });
+        self.pending_confirm = Some((id, PendingConfirmAction::SendWithDetails { upload }));
+    }
+
+    pub(super) fn send_with_details(&mut self, upload: &str) {
+        if let Some(job) = self.chat_tools.jobs.get_mut(upload) {
+            job.keep_details = true;
+            self.retry_upload(upload);
         }
     }
 
@@ -1602,6 +1652,16 @@ pub(super) fn message_preview(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_photo_is_sent_without_its_place() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/photo-with-place.jpg");
+        let place = |bytes: &[u8]| bytes.windows(13).any(|w| w == b"PLACE-IN-EXIF");
+        let source = AttachmentSource::Path(path);
+        assert!(place(&read_source(source.clone(), true).unwrap()));
+        assert!(!place(&read_source(source, false).unwrap()));
+    }
 
     #[test]
     fn waveforms_survive_the_reference() {
