@@ -338,6 +338,7 @@ controls! {
     UiAction::DeleteMessage(_), UiAction::DeleteMessage(MESSAGE), none, Changes("ui.dialog");
     UiAction::VotePoll { .. }, UiAction::VotePoll { poll_id: text("20"), option_id: text("0") }, poll, Sends(MSG_POLL_REQUEST);
     UiAction::ClosePoll(_), UiAction::ClosePoll(20), poll, Sends(MSG_POLL_REQUEST);
+    UiAction::LoadPicture(_), UiAction::LoadPicture(text("file")), none, Elsewhere("chat_controls.rs");
     UiAction::OpenAttachment(_), UiAction::OpenAttachment(text("file")), none, Elsewhere("chat_controls.rs");
     UiAction::TriggerAttachFiles, UiAction::TriggerAttachFiles, channel, Changes("dialogs");
     UiAction::TriggerVoiceNote, UiAction::TriggerVoiceNote, channel, Changes("chat.panel");

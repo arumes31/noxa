@@ -7,6 +7,7 @@ use super::call::{ActiveCallState, StageLayout, StageSideTab, VideoTileState};
 use super::chat::{ChatMessageItem, DmConversationItem, ReplyPreview};
 use super::chat_tools::{AttachmentView, ComposerPanel, ServerEmoji, UploadItem, VoicePlayback};
 use super::draft::{ComposerDraft, ConversationKey, FailedSend, PendingAttachment};
+use super::pictures::Pictures;
 use super::previews::LinkPreviews;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -306,6 +307,9 @@ pub struct ServerTabState {
     pub older_messages: OlderMessages,
     #[serde(skip)]
     pub link_previews: LinkPreviews,
+    /// Decrypted pictures of messages.
+    #[serde(skip)]
+    pub pictures: Pictures,
     pub dm_conversations: Vec<DmConversationItem>,
     pub active_call: Option<ActiveCallState>,
     pub video_tiles: Vec<VideoTileState>,

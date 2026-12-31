@@ -139,6 +139,12 @@ pub enum ChatOutcome {
         mark: Mark,
         result: Result<(), String>,
     },
+    /// Without the picture when it cannot be shown.
+    PictureLoaded {
+        tab_id: String,
+        id: String,
+        picture: Option<noxa_ui::Picture>,
+    },
     Encryption {
         request: u64,
         answer: EncryptionAnswer,
@@ -743,6 +749,15 @@ impl ClientUiBridge {
                 id,
                 received,
             } => self.fetch_progress(&tab_id, &id, received),
+            ChatOutcome::PictureLoaded {
+                tab_id,
+                id,
+                picture,
+            } => {
+                if let Some(srv) = self.chat_tab_mut(&tab_id) {
+                    srv.pictures.finish(&id, picture);
+                }
+            }
             ChatOutcome::Opened {
                 tab_id,
                 id,
