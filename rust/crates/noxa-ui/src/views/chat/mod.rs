@@ -11,6 +11,7 @@
 mod attachments;
 mod body;
 mod composer;
+mod discussions;
 mod dm;
 mod files;
 mod header;
@@ -19,6 +20,7 @@ mod message_row;
 mod poll;
 mod rich_text;
 mod thread;
+mod tools;
 
 use egui::{Stroke, Ui, accesskit::Role};
 
@@ -34,6 +36,8 @@ use header::{
     render_recording_banner,
 };
 use thread::render_thread_drawer;
+pub use tools::poll_options;
+pub(crate) use tools::render_overlays;
 
 /// Render the center chat / Arctic DM / 5-column files pane.
 pub fn render(

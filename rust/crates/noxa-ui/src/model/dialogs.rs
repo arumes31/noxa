@@ -75,6 +75,9 @@ pub struct ConfirmDialogState {
     pub body: String,
     pub confirm_label: String,
     pub danger: bool,
+    /// "Don't ask again" when deleting an own message; `None` hides it.
+    #[serde(default)]
+    pub dont_ask_again: Option<bool>,
 }
 
 /// Target context for the E2EE Safety Number modal (`DialogState::SafetyNumber`).

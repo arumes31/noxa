@@ -1,16 +1,19 @@
 //! File chips, attachment cards and voice notes.
 
-use std::hash::{Hash, Hasher};
-
 use egui::{
     Align2, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2, WidgetInfo, accesskit::Role,
     pos2, vec2,
 };
 
 use super::files::file_kind_label;
-use crate::model::{AttachmentItem, UiAction, safe_unit_f32, sanitize_display_text};
+use super::tools::clock_time;
+use crate::model::{
+    AttachmentItem, ChatToolAction, UiAction, VoicePlayback, safe_unit_f32, sanitize_display_text,
+};
 use crate::theme::Theme;
-use crate::widgets::{BadgeTone, ButtonVariant, Icon, badge_pill, button, paint_icon};
+use crate::widgets::{
+    BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button_sized, paint_icon,
+};
 
 /// Arctic DM `.file-chip` card (`40x46` icon tile + name + `size · encrypted` + download chevron).
 pub(super) fn render_arctic_file_chip(
@@ -89,7 +92,21 @@ pub(super) fn render_arctic_file_chip(
     }
 }
 
-/// Voice Note player card with round play button, deterministic 22-bar waveform, and duration.
+/// Where the voice cards find the playback state of the visible server tab.
+fn playback_id() -> egui::Id {
+    egui::Id::unique("voice-playback")
+}
+
+pub(super) fn publish_playback(ui: &Ui, playback: Option<&VoicePlayback>) {
+    ui.data_mut(|d| match playback {
+        Some(p) => {
+            d.insert_temp(playback_id(), p.clone());
+        }
+        None => d.remove::<VoicePlayback>(playback_id()),
+    });
+}
+
+/// Voice message: play or pause, waveform to seek in, and the time.
 pub(super) fn render_voice_note_card(
     ui: &mut Ui,
     theme: &Theme,
@@ -98,14 +115,27 @@ pub(super) fn render_voice_note_card(
 ) {
     let c = &theme.colors;
     let safe_name = sanitize_display_text(&att.file_name);
-    let dur_text = att
+    let playback = ui
+        .data(|d| d.get_temp::<VoicePlayback>(playback_id()))
+        .filter(|p| p.attachment_id == att.id);
+    let known_ms = att
         .duration_secs
         .filter(|d| d.is_finite() && *d >= 0.0)
-        .map(|d| {
-            let secs = d.round() as u32;
-            format!("{}:{:02}", secs / 60, secs % 60)
-        })
-        .unwrap_or_else(|| "0:00".to_owned());
+        .map_or(0, |d| (d * 1000.0) as u64);
+    let (loading, playing, position, duration) =
+        playback.as_ref().map_or((false, false, 0, known_ms), |p| {
+            (
+                p.loading,
+                p.playing,
+                p.position_ms,
+                p.duration_ms.max(known_ms),
+            )
+        });
+    let share = if duration > 0 {
+        safe_unit_f32(position as f32 / duration as f32)
+    } else {
+        0.0
+    };
 
     egui::Frame::NONE
         .fill(c.bg_panel)
@@ -114,75 +144,122 @@ pub(super) fn render_voice_note_card(
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                // Round play button (icon-only -> tooltip)
                 let (play_r, play_resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                let label = if playing {
+                    "Pause voice note"
+                } else {
+                    "Play voice note"
+                };
                 play_resp.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, format!("Play voice note {safe_name}"))
+                    WidgetInfo::labeled(Role::Button, true, format!("{label} {safe_name}"))
                 });
                 if ui.is_rect_visible(play_r) {
-                    ui.painter().circle(
-                        play_r.center(),
-                        16.5,
-                        if play_resp.hovered() {
-                            c.accent_dim
-                        } else {
-                            c.bg_hover
-                        },
-                        c.border_stroke(),
-                    );
-                    let ctr = play_r.center();
-                    let tri = vec![
-                        pos2(ctr.x - 4.0, ctr.y - 6.0),
-                        pos2(ctr.x + 7.0, ctr.y),
-                        pos2(ctr.x - 4.0, ctr.y + 6.0),
-                    ];
+                    let fill = if play_resp.hovered() {
+                        c.accent_dim
+                    } else {
+                        c.bg_hover
+                    };
                     ui.painter()
-                        .add(egui::Shape::convex_polygon(tri, c.accent, Stroke::NONE));
+                        .circle(play_r.center(), 16.5, fill, c.border_stroke());
+                    let ctr = play_r.center();
+                    if loading {
+                        egui::Spinner::new()
+                            .size(16.0)
+                            .color(c.accent)
+                            .paint_at(ui, Rect::from_center_size(ctr, Vec2::splat(16.0)));
+                    } else if playing {
+                        for x in [-3.5, 3.5] {
+                            let bar =
+                                Rect::from_center_size(pos2(ctr.x + x, ctr.y), vec2(3.5, 12.0));
+                            ui.painter().rect_filled(bar, CornerRadius::ZERO, c.accent);
+                        }
+                    } else {
+                        let tri = vec![
+                            pos2(ctr.x - 4.0, ctr.y - 6.0),
+                            pos2(ctr.x + 7.0, ctr.y),
+                            pos2(ctr.x - 4.0, ctr.y + 6.0),
+                        ];
+                        ui.painter()
+                            .add(egui::Shape::convex_polygon(tri, c.accent, Stroke::NONE));
+                    }
                 }
                 if play_resp
                     .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Play voice note")
+                    .on_hover_text(label)
                     .clicked()
                 {
-                    actions.push(UiAction::OpenAttachment(att.id.clone()));
+                    actions.push(UiAction::ChatTool(ChatToolAction::ToggleVoice(
+                        att.id.clone(),
+                    )));
                 }
 
-                // 22-bar deterministic waveform
-                let wave_w = (ui.available_width() - 62.0).clamp(110.0, 220.0);
-                let (wave_r, _) = ui.allocate_exact_size(vec2(wave_w, 26.0), Sense::hover());
+                let wave_w = (ui.available_width() - 100.0).clamp(80.0, 220.0);
+                let sense = if playback.is_some() {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                };
+                let (wave_r, wave_resp) = ui.allocate_exact_size(vec2(wave_w, 26.0), sense);
                 if ui.is_rect_visible(wave_r) {
-                    let bars = 22usize;
+                    // A flat line without a recorded waveform; no made-up shape.
+                    let bars = if att.peaks.is_empty() {
+                        22
+                    } else {
+                        att.peaks.len()
+                    };
                     let step = wave_r.width() / bars as f32;
-                    let bar_w = (step * 0.54).clamp(2.0, 4.0);
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    att.id.hash(&mut h);
-                    let seed = h.finish();
+                    let bar_w = (step * 0.54).clamp(1.0, 4.0);
                     for i in 0..bars {
-                        let mix = seed
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add((i as u64 + 1).wrapping_mul(1442695040888963407));
-                        let amp = 0.24 + ((mix >> 48) as f32 / 65535.0) * 0.72;
-                        let bh = (wave_r.height() * amp).max(4.0);
+                        let amp = att.peaks.get(i).map_or(0.15, |p| f32::from(*p) / 100.0);
+                        let bh = (wave_r.height() * amp).max(3.0);
                         let bx = wave_r.left() + (i as f32 + 0.5) * step;
                         let r =
                             Rect::from_center_size(pos2(bx, wave_r.center().y), vec2(bar_w, bh));
+                        let played = (i as f32 + 0.5) / bars as f32 <= share;
                         ui.painter().rect_filled(
                             r,
                             CornerRadius::same(2),
-                            c.accent.gamma_multiply(0.68),
+                            c.accent.gamma_multiply(if played { 1.0 } else { 0.45 }),
                         );
                     }
                 }
+                if wave_resp.clicked()
+                    && let Some(at) = wave_resp.interact_pointer_pos()
+                {
+                    let to = safe_unit_f32((at.x - wave_r.left()) / wave_r.width());
+                    actions.push(UiAction::ChatTool(ChatToolAction::SeekVoice(to)));
+                }
 
+                let time = if playback.is_some() {
+                    format!("{} / {}", clock_time(position), clock_time(duration))
+                } else {
+                    clock_time(duration)
+                };
                 ui.label(
-                    egui::RichText::new(&dur_text)
+                    egui::RichText::new(time)
                         .font(theme.typography.mono_font(theme.typography.xs))
                         .color(c.text_faint),
                 );
+                if icon_button_sized(
+                    ui,
+                    theme,
+                    Icon::Download,
+                    "Save voice note",
+                    vec2(24.0, 24.0),
+                    false,
+                    false,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::OpenAttachment(att.id.clone()));
+                }
             });
-            if let Some(p) = att.upload_progress.or(att.download_progress) {
-                ui.add_space(4.0);
-                ui.add(egui::ProgressBar::new(safe_unit_f32(p)).show_percentage());
+            if let Some(error) = playback.and_then(|p| p.error) {
+                ui.label(
+                    egui::RichText::new(sanitize_display_text(&error))
+                        .size(theme.typography.xs)
+                        .color(c.danger),
+                );
             }
         });
 }

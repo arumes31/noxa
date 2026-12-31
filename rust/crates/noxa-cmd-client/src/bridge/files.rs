@@ -1,10 +1,169 @@
-//! File transfers and attachments.
+//! Attachments of messages: reading references, preview, save and open.
 
-use noxa_client::app::chat_attachments::split_file_ref;
-use noxa_ui::{AttachmentItem, ChatMessageItem, ToastTone, sanitize_display_text};
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use egui::ColorImage;
+use noxa_client::app::App;
+use noxa_client::app::chat_attachments::{
+    AttachmentLocation, ERR_CHAT_ATTACHMENT_DESTINATION_EXISTS, safe_attachment_filename,
+    split_file_ref, upload_error_stage, write_chat_attachment_atomically,
+};
+use noxa_client::app::conversations::conversation_attachment_location;
+use noxa_client::app::files::{ERR_TRANSFER_CANCELED, mark_downloaded};
+use noxa_client_win32::is_dangerous_file;
+use noxa_ui::{
+    AttachmentContent, AttachmentItem, AttachmentView, ChatMessageItem, FileKey, SaveState,
+    ToastTone, sanitize_display_text,
+};
 use serde_json::Value;
 
-use super::ClientUiBridge;
+use super::chat::current_view_scope;
+use super::chat_tools::{ChatOutcome, Reporter, decode_peaks};
+use super::{ChatScope, ClientUiBridge};
+
+/// `attachment-preview.js` TEXT_EXTS.
+const TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "md", "log", "csv", "tsv", "json", "yaml", "yml", "toml", "ini", "conf", "cfg", "xml",
+    "go", "js", "mjs", "ts", "tsx", "jsx", "py", "rb", "rs", "java", "kt", "c", "h", "cpp", "hpp",
+    "cs", "php", "sh", "bash", "ps1", "sql", "css", "scss", "html", "lua", "swift", "diff",
+    "patch",
+];
+/// `attachment-preview.js` TEXT_MAX_B64, in bytes.
+const MAX_TEXT_BYTES: usize = 384 * 1024;
+const MAX_IMAGE_SIDE: u32 = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewKind {
+    Image,
+    Text,
+}
+
+fn preview_kind(item: &AttachmentItem) -> Option<PreviewKind> {
+    let (_, extension) = item.file_name.rsplit_once('.')?;
+    let extension = extension.to_lowercase();
+    if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        return Some(PreviewKind::Image);
+    }
+    let fits = item.size_bytes <= MAX_TEXT_BYTES as u64;
+    (fits && TEXT_EXTENSIONS.contains(&extension.as_str())).then_some(PreviewKind::Text)
+}
+
+/// Decodes a picture within fixed limits and shrinks it to `max_side`.
+/// shortcut: shows the first frame of an animation, replace with the shared
+/// decoder of the link previews once that is merged.
+pub(super) fn decode_image(bytes: &[u8], max_side: u32) -> Result<ColorImage, String> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let mut picture = reader
+        .decode()
+        .map_err(|_| "This picture is damaged or too large to show.".to_owned())?;
+    if picture.width().max(picture.height()) > max_side {
+        picture = picture.thumbnail(max_side, max_side);
+    }
+    let picture = picture.to_rgba8();
+    let size = [picture.width() as usize, picture.height() as usize];
+    Ok(ColorImage::from_rgba_unmultiplied(size, picture.as_raw()))
+}
+
+/// Text for the preview; `None` for binary content (`decodeTextPreview`).
+fn decode_text(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > MAX_TEXT_BYTES || bytes.contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    Some(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// Says what went wrong with a file in words that help.
+pub(super) fn friendly_file_error(error: &str) -> String {
+    let error = match upload_error_stage(error) {
+        Some(_) => error.split_once("] ").map_or(error, |(_, rest)| rest),
+        None => error,
+    };
+    let lower = error.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if error == ERR_TRANSFER_CANCELED {
+        "Canceled.".to_owned()
+    } else if error == ERR_CHAT_ATTACHMENT_DESTINATION_EXISTS {
+        "A file with this name already exists there. Choose another name.".to_owned()
+    } else if has(&["file not found"]) {
+        "This file was deleted from the server.".to_owned()
+    } else if has(&[
+        "no space left",
+        "not enough space",
+        "disk is full",
+        "os error 112",
+    ]) {
+        "The disk is full.".to_owned()
+    } else if has(&["access is denied", "os error 5)", "os error 13"]) {
+        "The system does not allow access to this file or folder.".to_owned()
+    } else if has(&["permission denied"]) {
+        "You do not have the right to use files here.".to_owned()
+    } else {
+        sanitize_display_text(error)
+    }
+}
+
+/// What is needed to download one attachment. The key stays in memory.
+#[derive(Clone)]
+pub(super) struct AttachmentFetch {
+    tab_id: String,
+    id: String,
+    location: AttachmentLocation,
+    storage: String,
+    key: String,
+}
+
+fn transfer_id(purpose: &str, id: &str) -> String {
+    format!("chat-{purpose}-{id}")
+}
+
+impl AttachmentFetch {
+    pub(super) async fn run(
+        &self,
+        app: &App,
+        purpose: &str,
+        on_progress: &(dyn Fn(i64) + Send + Sync),
+    ) -> Result<Arc<[u8]>, String> {
+        let id = transfer_id(purpose, &self.id);
+        let (tab, at) = (&self.tab_id, self.location.clone());
+        app.fetch_attachment_for_tab(tab, &id, at, &self.storage, &self.key, on_progress)
+            .await
+            .map(Arc::from)
+    }
+
+    /// Like [`Self::run`], with progress in the attachment view.
+    async fn run_visibly(
+        &self,
+        app: &App,
+        purpose: &str,
+        report: &Reporter,
+    ) -> Result<Arc<[u8]>, String> {
+        let last = Mutex::new(None::<Instant>);
+        self.run(app, purpose, &|received| {
+            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            if last.is_none_or(|t| t.elapsed() > Duration::from_millis(100)) {
+                *last = Some(Instant::now());
+                report.try_send(ChatOutcome::FetchProgress {
+                    tab_id: self.tab_id.clone(),
+                    id: self.id.clone(),
+                    received,
+                });
+            }
+        })
+        .await
+    }
+}
 
 /// Parses `[file:storage#keyB64#meta#name]` tokens out of chat text into
 /// [`AttachmentItem`] entries so raw file encryption keys never render in chat.
@@ -34,6 +193,8 @@ pub(super) fn extract_file_attachments(body: &str) -> (String, Vec<AttachmentIte
                 is_voice_note: is_voice,
                 duration_secs: is_voice.then(|| (meta.duration_ms as f32) / 1000.0),
                 encrypted: !key_b64.is_empty(),
+                key: FileKey(key_b64.to_owned()),
+                peaks: decode_peaks(&meta.peaks),
                 ..Default::default()
             });
         } else {
@@ -50,7 +211,10 @@ impl ClientUiBridge {
         let Some(id) = payload.get("id").and_then(Value::as_str) else {
             return;
         };
-        let done = payload.get("done").and_then(Value::as_f64).unwrap_or(0.0);
+        let done = payload
+            .get("transferred")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
         let total = payload.get("total").and_then(Value::as_f64).unwrap_or(0.0);
         let pct = if total > 0.0 {
             Some((done / total).clamp(0.0, 1.0) as f32)
@@ -63,6 +227,7 @@ impl ClientUiBridge {
             .unwrap_or("upload");
         if let Some(idx) = self.resolve_target_tab_idx(origin_tab_id) {
             let tab_id = self.ui_state.servers[idx].tab_id.clone();
+            self.upload_progress(&tab_id, id, pct);
             let update_att = |msg: &mut ChatMessageItem| {
                 for att in &mut msg.attachments {
                     if att.id == id {
@@ -87,27 +252,378 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_open_attachment(&mut self, att_id: String) {
-        self.push_toast(
-            "Attachment",
-            &format!("Requested attachment {att_id}"),
-            ToastTone::Info,
-        );
+    /// An attachment by its ID, the conversation in view first.
+    fn find_attachment(&self, tab_id: &str, id: &str) -> Option<(ChatScope, AttachmentItem)> {
+        let find = |messages: &[ChatMessageItem]| {
+            let mut all = messages.iter().flat_map(|m| &m.attachments);
+            all.find(|a| a.id == id).cloned()
+        };
+        let srv = self.ui_state.servers.iter().find(|s| s.tab_id == tab_id)?;
+        if let Some(scope) = current_view_scope(srv)
+            && let Some(item) = find(&srv.messages)
+        {
+            return Some((scope, item));
+        }
+        self.scoped_messages
+            .iter()
+            .filter(|((tab, _), _)| tab == tab_id)
+            .find_map(|((_, scope), messages)| Some((scope.clone(), find(messages)?)))
     }
 
-    pub(super) fn action_trigger_attach_files(&mut self) {
-        self.push_toast(
-            "Attach files",
-            "File picker requires a native desktop file dialog backend.",
-            ToastTone::Info,
-        );
+    pub(super) fn attachment_fetch(&self, tab_id: &str, id: &str) -> Option<AttachmentFetch> {
+        let (scope, item) = self.find_attachment(tab_id, id)?;
+        let srv = self.ui_state.servers.iter().find(|s| s.tab_id == tab_id)?;
+        let channel = |channel_id| AttachmentLocation {
+            channel_id,
+            folder: String::new(),
+        };
+        let location = match scope {
+            ChatScope::Channel(channel_id) => channel(channel_id),
+            ChatScope::Dm(dm)
+                if srv
+                    .dm_conversations
+                    .iter()
+                    .any(|d| d.id == dm && d.is_group) =>
+            {
+                conversation_attachment_location(&dm).ok()?
+            }
+            ChatScope::Dm(_) => channel(0),
+        };
+        Some(AttachmentFetch {
+            tab_id: tab_id.to_owned(),
+            id: id.to_owned(),
+            location,
+            storage: item.id,
+            key: item.key.0,
+        })
     }
 
-    pub(super) fn action_trigger_voice_note(&mut self) {
-        self.push_toast(
-            "Voice note",
-            "Voice-note recording requires a live audio capture device.",
-            ToastTone::Info,
+    fn attachment_view(&mut self, tab_id: &str, id: &str) -> Option<&mut AttachmentView> {
+        self.chat_tab_mut(tab_id)?
+            .attachment_view
+            .as_mut()
+            .filter(|v| v.id == id)
+    }
+
+    pub(super) fn action_open_attachment(&mut self, id: String) {
+        let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) else {
+            return;
+        };
+        let (Some((_, item)), Some(fetch)) = (
+            self.find_attachment(&tab_id, &id),
+            self.attachment_fetch(&tab_id, &id),
+        ) else {
+            let text = "This file is not in a loaded conversation. Open its message first.";
+            self.push_toast("File", text, ToastTone::Warn);
+            return;
+        };
+        self.close_attachment();
+        let kind = preview_kind(&item);
+        if let Some(srv) = self.chat_tab_mut(&tab_id) {
+            srv.attachment_view = Some(AttachmentView {
+                id: id.clone(),
+                name: item.file_name,
+                size_bytes: item.size_bytes,
+                encrypted: item.encrypted,
+                content: match kind {
+                    Some(_) => AttachmentContent::Loading(None),
+                    None => AttachmentContent::Unsupported,
+                },
+                save: SaveState::Idle,
+            });
+        }
+        let Some(kind) = kind else {
+            return;
+        };
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
+        self.spawn_task(async move {
+            let (content, bytes) = match fetch.run_visibly(&app, "open", &report).await {
+                Ok(bytes) => {
+                    let data = Arc::clone(&bytes);
+                    let content = tokio::task::spawn_blocking(move || match kind {
+                        PreviewKind::Image => match decode_image(&data, MAX_IMAGE_SIDE) {
+                            Ok(image) => AttachmentContent::Image(Arc::new(image)),
+                            Err(error) => AttachmentContent::Failed(error),
+                        },
+                        PreviewKind::Text => decode_text(&data)
+                            .map_or(AttachmentContent::Unsupported, AttachmentContent::Text),
+                    })
+                    .await
+                    .unwrap_or(AttachmentContent::Unsupported);
+                    (content, Some(bytes))
+                }
+                Err(error) => (AttachmentContent::Failed(friendly_file_error(&error)), None),
+            };
+            report
+                .send(ChatOutcome::Opened {
+                    tab_id,
+                    id,
+                    content,
+                    bytes,
+                })
+                .await;
+        });
+    }
+
+    pub(super) fn attachment_opened(
+        &mut self,
+        tab_id: String,
+        id: String,
+        content: AttachmentContent,
+        bytes: Option<Arc<[u8]>>,
+    ) {
+        if let Some(view) = self.attachment_view(&tab_id, &id) {
+            view.content = content;
+            self.chat_tools.opened = bytes.map(|b| (tab_id, id, b));
+        }
+    }
+
+    pub(super) fn fetch_progress(&mut self, tab_id: &str, id: &str, received: i64) {
+        if let Some(view) = self.attachment_view(tab_id, id) {
+            let share = (view.size_bytes > 0)
+                .then(|| (received as f64 / view.size_bytes as f64).clamp(0.0, 1.0) as f32);
+            if let SaveState::Saving(progress) = &mut view.save {
+                *progress = share;
+            } else if let AttachmentContent::Loading(progress) = &mut view.content {
+                *progress = share;
+            }
+        }
+    }
+
+    pub(super) fn save_attachment(&mut self, id: String) {
+        let Some(dialogs) = self.file_dialogs() else {
+            return;
+        };
+        let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) else {
+            return;
+        };
+        if self.attachment_view(&tab_id, &id).is_none() {
+            self.action_open_attachment(id.clone());
+        }
+        let Some(view) = self.attachment_view(&tab_id, &id) else {
+            return;
+        };
+        view.save = SaveState::Saving(None);
+        let name = safe_attachment_filename(&view.name);
+        let report = self.reporter();
+        self.spawn_task(async move {
+            let picked =
+                tokio::task::spawn_blocking(move || dialogs.save_file("Save attachment", &name))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+            let outcome = match picked {
+                Ok(path) => ChatOutcome::SavePath { tab_id, id, path },
+                Err(error) => ChatOutcome::Saved {
+                    tab_id,
+                    id,
+                    result: Err(error),
+                },
+            };
+            report.send(outcome).await;
+        });
+    }
+
+    pub(super) fn save_to(&mut self, tab_id: &str, id: &str, path: Option<PathBuf>) {
+        let opened = self
+            .chat_tools
+            .opened
+            .as_ref()
+            .filter(|(tab, file, _)| tab == tab_id && file == id)
+            .map(|(_, _, bytes)| Arc::clone(bytes));
+        let fetch = self.attachment_fetch(tab_id, id);
+        // Closed or canceled while the dialog was open.
+        let Some(view) = self
+            .attachment_view(tab_id, id)
+            .filter(|v| matches!(v.save, SaveState::Saving(_)))
+        else {
+            return;
+        };
+        let (Some(path), Some(fetch)) = (path, fetch) else {
+            view.save = SaveState::Idle;
+            return;
+        };
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
+        let (tab_id, id) = (tab_id.to_owned(), id.to_owned());
+        self.spawn_task(async move {
+            let bytes = match opened {
+                Some(bytes) => Ok(bytes),
+                None => fetch.run_visibly(&app, "save", &report).await,
+            };
+            let result = match bytes {
+                Ok(bytes) => tokio::task::spawn_blocking(move || {
+                    write_chat_attachment_atomically(&path, &bytes)?;
+                    mark_downloaded(&path);
+                    Ok(path)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string())),
+                Err(error) => Err(error),
+            };
+            report.send(ChatOutcome::Saved { tab_id, id, result }).await;
+        });
+    }
+
+    pub(super) fn saved(&mut self, tab_id: &str, id: &str, result: Result<PathBuf, String>) {
+        let message = match &result {
+            Ok(_) => None,
+            Err(error) => Some(friendly_file_error(error)),
+        };
+        if let Some(view) = self.attachment_view(tab_id, id) {
+            view.save = match (result, message) {
+                (Ok(path), _) => SaveState::Saved(path),
+                (Err(_), message) => SaveState::Failed(message.unwrap_or_default()),
+            };
+        } else if let Some(message) = message
+            && message != "Canceled."
+        {
+            self.push_toast("File not saved", &message, ToastTone::Error);
+        }
+    }
+
+    pub(super) fn cancel_attachment(&mut self) {
+        let Some(srv) = self.ui_state.active_server_mut() else {
+            return;
+        };
+        let tab_id = srv.tab_id.clone();
+        let Some(view) = &mut srv.attachment_view else {
+            return;
+        };
+        let id = view.id.clone();
+        if matches!(view.save, SaveState::Saving(_)) {
+            view.save = SaveState::Idle;
+        }
+        if matches!(view.content, AttachmentContent::Loading(_)) {
+            view.content = AttachmentContent::Failed("Canceled.".to_owned());
+        }
+        self.cancel_attachment_transfers(&tab_id, &id);
+    }
+
+    fn cancel_attachment_transfers(&self, tab_id: &str, id: &str) {
+        for purpose in ["open", "save"] {
+            let id = transfer_id(purpose, id);
+            let _ = self.app.cancel_transfer_for_tab(tab_id, &id);
+        }
+    }
+
+    /// Ends the preview; a save that runs already goes on.
+    pub(super) fn close_attachment(&mut self) {
+        self.chat_tools.opened = None;
+        let Some(srv) = self.ui_state.active_server_mut() else {
+            return;
+        };
+        let tab_id = srv.tab_id.clone();
+        if let Some(view) = srv.attachment_view.take()
+            && matches!(view.content, AttachmentContent::Loading(_))
+        {
+            let id = transfer_id("open", &view.id);
+            let _ = self.app.cancel_transfer_for_tab(&tab_id, &id);
+        }
+    }
+
+    pub(super) fn open_saved_file(&mut self, confirmed: bool) {
+        let Some(view) = self
+            .ui_state
+            .active_server_mut()
+            .and_then(|s| s.attachment_view.as_mut())
+        else {
+            return;
+        };
+        let path = match &view.save {
+            SaveState::Saved(path) if !confirmed && is_dangerous_file(path) => {
+                view.save = SaveState::ConfirmOpen(path.clone());
+                return;
+            }
+            SaveState::Saved(path) => path.clone(),
+            SaveState::ConfirmOpen(path) if confirmed => path.clone(),
+            _ => return,
+        };
+        view.save = SaveState::Saved(path.clone());
+        let Some(dialogs) = self.file_dialogs() else {
+            return;
+        };
+        let report = self.reporter();
+        self.spawn_task(async move {
+            let result = tokio::task::spawn_blocking(move || dialogs.open_file(&path))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            report.send(ChatOutcome::OpenedFile(result)).await;
+        });
+    }
+
+    pub(super) fn show_saved_file(&mut self) {
+        let folder = self.ui_state.active_server().and_then(|srv| {
+            match &srv.attachment_view.as_ref()?.save {
+                SaveState::Saved(path) | SaveState::ConfirmOpen(path) => {
+                    Some(path.parent()?.to_path_buf())
+                }
+                _ => None,
+            }
+        });
+        if let Some(folder) = folder
+            && let Err(error) = self.host.open_local_folder(&folder)
+        {
+            self.push_toast("Show in folder", &error, ToastTone::Error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, size_bytes: u64) -> AttachmentItem {
+        AttachmentItem {
+            file_name: name.to_owned(),
+            size_bytes,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_safe_types_get_a_preview() {
+        assert_eq!(preview_kind(&file("a.PNG", 9)), Some(PreviewKind::Image));
+        assert_eq!(preview_kind(&file("a.rs", 9)), Some(PreviewKind::Text));
+        assert_eq!(preview_kind(&file("a.log", 9_000_000)), None);
+        assert_eq!(preview_kind(&file("a.exe", 9)), None);
+        assert_eq!(preview_kind(&file("png", 9)), None);
+    }
+
+    #[test]
+    fn text_previews_refuse_binary_content() {
+        let text = decode_text(b"\xef\xbb\xbfa\r\nb\rc").unwrap();
+        assert_eq!(text, "a\nb\nc");
+        assert_eq!(decode_text(b"a\0b"), None);
+        assert_eq!(decode_text(&[0xff, 0xfe]), None);
+        assert_eq!(decode_text(&vec![b'a'; MAX_TEXT_BYTES + 1]), None);
+    }
+
+    #[test]
+    fn pictures_are_shrunk_and_damage_is_reported() {
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::new(400, 100)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(
+            decode_image(png.get_ref(), 200).unwrap().resolution(),
+            [200, 50]
         );
+        assert!(decode_image(&png.get_ref()[..40], 200).is_err());
+        assert!(decode_image(b"not a picture", 200).is_err());
+    }
+
+    #[test]
+    fn errors_say_what_to_do() {
+        for (error, text) in [
+            ("file not found", "deleted from the server"),
+            ("permission denied", "right to use files"),
+            (
+                "There is not enough space on the disk. (os error 112)",
+                "disk is full",
+            ),
+            ("Access is denied. (os error 5)", "does not allow"),
+            (ERR_CHAT_ATTACHMENT_DESTINATION_EXISTS, "another name"),
+        ] {
+            assert!(friendly_file_error(error).contains(text), "{error}");
+        }
     }
 }

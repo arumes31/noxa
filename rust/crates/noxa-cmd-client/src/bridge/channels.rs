@@ -1006,6 +1006,7 @@ impl ClientUiBridge {
                 body: format!("Kick {nickname} from this server?"),
                 confirm_label: "Kick".to_owned(),
                 danger: true,
+                ..Default::default()
             });
         }
     }
@@ -1073,6 +1074,7 @@ impl ClientUiBridge {
                 body: format!("Delete channel \"{channel_name}\"? This cannot be undone."),
                 confirm_label: "Delete".to_owned(),
                 danger: true,
+                ..Default::default()
             });
         }
     }

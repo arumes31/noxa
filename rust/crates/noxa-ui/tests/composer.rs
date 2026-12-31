@@ -1,0 +1,370 @@
+//! Layout and typing behaviour of the message composer.
+
+use egui::{
+    Event, ImeEvent, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, vec2,
+};
+use noxa_client::Settings;
+use noxa_ui::{
+    CenterViewMode, ChannelTreeItem, ChatToolAction, ComposerPanel, ComposerScope,
+    DmConversationItem, NoxaUiShell, ServerTabState, Theme, UiAction, UiState, UploadItem,
+};
+
+const TOOLS: [&str; 6] = [
+    "Attach files",
+    "Record voice message",
+    "Discussions",
+    "Create poll",
+    "Open emoji picker",
+    "Send",
+];
+
+struct Screen {
+    ctx: egui::Context,
+    shell: NoxaUiShell,
+    state: UiState,
+    size: (f32, f32),
+    /// Extra zoom, as Windows display scaling applies it.
+    scale: f32,
+}
+
+impl Screen {
+    fn new(width: f32, height: f32, scale: f32) -> Self {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut state = UiState {
+            show_login: false,
+            ..UiState::default()
+        };
+        state.servers.push(ServerTabState {
+            tab_id: "tab-1".to_owned(),
+            connected: true,
+            active_channel_id: 2,
+            chat_max_bytes: 4096,
+            channels: vec![
+                ChannelTreeItem {
+                    id: 2,
+                    name: "general".to_owned(),
+                    ..Default::default()
+                },
+                ChannelTreeItem {
+                    id: 3,
+                    name: "random".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            dm_conversations: vec![
+                DmConversationItem {
+                    id: "dm-1".to_owned(),
+                    title: "Bob".to_owned(),
+                    ..Default::default()
+                },
+                DmConversationItem {
+                    id: "group-1".to_owned(),
+                    title: "Team".to_owned(),
+                    is_group: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let mut screen = Self {
+            ctx,
+            shell: NoxaUiShell::new(Theme::from_settings(&Settings::default())),
+            state,
+            size: (width, height),
+            scale,
+        };
+        for _ in 0..4 {
+            screen.frame(vec![]);
+        }
+        screen
+    }
+
+    fn srv(&mut self) -> &mut ServerTabState {
+        &mut self.state.servers[0]
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<UiAction>) {
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(self.size.0 / self.scale, self.size.1 / self.scale),
+            )),
+            events,
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(self.scale);
+        let mut actions = Vec::new();
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            actions = self.shell.render_ui(ui, &mut self.state, 0.016);
+        });
+        out.textures_delta.clear();
+        (out, actions)
+    }
+
+    fn rect(&mut self, label: &str) -> Rect {
+        // Panels take their height from the frame before.
+        self.frame(vec![]);
+        self.frame(vec![]);
+        let (out, _) = self.frame(vec![]);
+        let update = out.platform_output.accesskit_update.expect("accesskit");
+        let bounds = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+            .find_map(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no control \"{label}\""));
+        // AccessKit reports physical pixels.
+        let point = |x: f64, y: f64| Pos2::new(x as f32 / self.scale, y as f32 / self.scale);
+        Rect::from_min_max(point(bounds.x0, bounds.y0), point(bounds.x1, bounds.y1))
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) -> Vec<UiAction> {
+        self.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }])
+        .1
+    }
+
+    fn typing(&mut self, text: &str) -> Vec<UiAction> {
+        self.frame(vec![Event::Text(text.to_owned())]).1
+    }
+
+    fn click(&mut self, label: &str) -> Vec<UiAction> {
+        let pos = self.rect(label).center();
+        let mut all = Vec::new();
+        for pressed in [true, false] {
+            all.extend(
+                self.frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ])
+                .1,
+            );
+        }
+        all
+    }
+}
+
+fn sent(actions: &[UiAction]) -> Vec<String> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            UiAction::SendMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn one_centred_line_that_is_never_cut_off() {
+    for (width, height, scale) in [
+        (1280.0, 800.0, 1.0),
+        (960.0, 600.0, 1.0),
+        (1280.0, 800.0, 1.5),
+        (960.0, 600.0, 1.5),
+    ] {
+        let mut screen = Screen::new(width, height, scale);
+        // Smaller than the minimum window, there is no room for the details pane.
+        screen.srv().details_open = width / scale > 800.0;
+        for scope in [ComposerScope::Channel, ComposerScope::Server] {
+            screen.srv().composer_scope = scope;
+            for text in ["", "a longer message that takes some room in the line"] {
+                screen.srv().composer_text = text.to_owned();
+                let field = screen.rect("Message composer");
+                let right = width / scale;
+                let at = format!("{width}x{height} at {scale}, {scope:?}, {text:?}");
+                let mut previous = f32::MIN;
+                let selector = screen.rect(scope.label());
+                assert!(!selector.intersects(field.shrink(1.0)), "{at}");
+                for tool in TOOLS {
+                    let tool_rect = screen.rect(tool).shrink(1.0);
+                    assert!(!selector.intersects(tool_rect), "{tool} covers it: {at}");
+                    let rect = screen.rect(tool);
+                    assert!(rect.right() <= right - 8.0, "{tool} is cut off: {at}");
+                    assert!(rect.left() >= previous - 0.5, "{tool} overlaps: {at}");
+                    previous = rect.right();
+                    if field.bottom() > rect.top() + 1.0 {
+                        assert!(
+                            (rect.center().y - field.center().y).abs() < 1.5,
+                            "{tool} is not on the text line: {at}"
+                        );
+                        assert!(field.right() <= screen.rect(TOOLS[0]).left() + 0.5, "{at}");
+                    }
+                }
+                assert!(field.width() >= 60.0, "{at}: {field:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn attached_files_never_push_the_buttons_out_of_the_window() {
+    for (width, height, scale) in [(960.0, 600.0, 1.0), (1280.0, 800.0, 1.5)] {
+        let mut screen = Screen::new(width, height, scale);
+        screen.srv().details_open = true;
+        let conversation = screen.srv().visible_conversation();
+        let upload = |id: &str, progress, error: Option<&str>| UploadItem {
+            id: id.to_owned(),
+            conversation: conversation.clone(),
+            name: format!("{id} a rather long file name that does not fit.pdf"),
+            progress,
+            error: error.map(str::to_owned),
+        };
+        screen.srv().uploads = vec![
+            upload("one", Some(0.4), None),
+            upload(
+                "two",
+                None,
+                Some("You do not have the right to use files here."),
+            ),
+        ];
+        let right = width / scale - 8.0;
+        for label in ["Send", "Cancel upload", "Retry upload", "Remove file"] {
+            assert!(
+                screen.rect(label).right() <= right,
+                "{label} at {width} {scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn box_grows_with_the_text_and_stops_at_a_third_of_the_window() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    let empty = screen.rect("Message composer");
+    assert!((empty.height() - 36.0).abs() < 1.5, "{empty:?}");
+    screen.srv().composer_text = "one\ntwo\nthree\nfour".to_owned();
+    let four = screen.rect("Message composer");
+    assert!(four.height() > empty.height() + 30.0);
+    assert!(
+        (four.bottom() - empty.bottom()).abs() < 1.5,
+        "grows upwards"
+    );
+    screen.srv().composer_text = "line\n".repeat(200);
+    let send = screen.rect("Send");
+    let emoji = screen.rect("Open emoji picker");
+    assert!(
+        send.bottom() < 800.0 && send.top() > 800.0 * 0.5,
+        "{send:?}"
+    );
+    assert!((send.center().y - emoji.center().y).abs() < 1.5);
+}
+
+#[test]
+fn enter_sends_with_ctrl_and_alt_but_not_with_shift_or_while_composing() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    // The field has the focus after opening the chat and keeps it after sending.
+    for modifiers in [Modifiers::NONE, Modifiers::CTRL, Modifiers::ALT] {
+        screen.typing("hello");
+        assert_eq!(screen.srv().composer_text, "hello");
+        assert_eq!(sent(&screen.key(Key::Enter, modifiers)), ["hello"]);
+        assert_eq!(screen.srv().composer_text, "");
+        screen.frame(vec![]);
+    }
+    screen.typing("a");
+    assert!(sent(&screen.key(Key::Enter, Modifiers::SHIFT)).is_empty());
+    screen.typing("b");
+    assert_eq!(screen.srv().composer_text, "a\nb");
+
+    let ime = |text: &str| {
+        Event::Ime(ImeEvent::Preedit {
+            text: text.to_owned(),
+            active_range_chars: None,
+        })
+    };
+    screen.frame(vec![ime("に")]);
+    assert!(sent(&screen.key(Key::Enter, Modifiers::NONE)).is_empty());
+    screen.frame(vec![Event::Ime(ImeEvent::Commit("に".to_owned()))]);
+    assert_eq!(sent(&screen.key(Key::Enter, Modifiers::NONE)), ["a\nbに"]);
+}
+
+#[test]
+fn undo_paste_and_sent_history_work_per_conversation() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    for text in ["first", "second"] {
+        screen.typing(text);
+        screen.key(Key::Enter, Modifiers::NONE);
+        screen.frame(vec![]);
+    }
+    screen.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(screen.srv().composer_text, "second");
+    screen.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(screen.srv().composer_text, "first");
+    screen.key(Key::ArrowDown, Modifiers::NONE);
+    screen.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(screen.srv().composer_text, "");
+
+    screen.frame(vec![Event::Paste("pasted\ntext".to_owned())]);
+    assert_eq!(screen.srv().composer_text, "pasted\ntext");
+    screen.srv().active_channel_id = 3;
+    screen.frame(vec![]);
+    screen.frame(vec![]);
+    assert_eq!(screen.srv().composer_text, "");
+    // Undo here must not bring back what was written in the other channel.
+    screen.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(screen.srv().composer_text, "");
+    screen.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(screen.srv().composer_text, "");
+}
+
+#[test]
+fn chosen_emoji_goes_to_the_caret() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.typing("ab");
+    screen.key(Key::ArrowLeft, Modifiers::NONE);
+    screen.srv().composer_panel = ComposerPanel::Emoji(Default::default());
+    screen.frame(vec![]);
+    let actions = screen.click(":thumbsup:");
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        UiAction::ChatTool(ChatToolAction::EmojiUsed(e)) if e.starts_with('👍')
+    )));
+    screen.frame(vec![]);
+    let text = screen.srv().composer_text.clone();
+    assert!(
+        text.starts_with('a') && text.ends_with('b') && text.contains('👍'),
+        "{text}"
+    );
+    screen.typing("!");
+    assert!(screen.srv().composer_text.ends_with("!b"));
+}
+
+#[test]
+fn counter_uses_the_server_limit() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.srv().composer_text = "äö".to_owned();
+    screen.rect("2 characters · 4 / 4096 bytes");
+}
+
+#[test]
+fn direct_and_group_chats_keep_the_line_inside_the_window() {
+    for (width, scale) in [(1280.0, 1.0), (960.0, 1.0), (960.0, 1.5)] {
+        let mut screen = Screen::new(width, 600.0, scale);
+        for id in ["dm-1", "group-1"] {
+            screen.srv().center_mode = CenterViewMode::DirectMessages;
+            screen.srv().active_dm_id = Some(id.to_owned());
+            for tool in ["Attach files", "Record voice message", "Send a GIF", "Send"] {
+                let rect = screen.rect(tool);
+                assert!(
+                    rect.right() <= width / scale - 8.0,
+                    "{tool} {id} {width} {scale}"
+                );
+            }
+            screen.typing("hi");
+            assert_eq!(sent(&screen.key(Key::Enter, Modifiers::NONE)), ["hi"]);
+        }
+    }
+}

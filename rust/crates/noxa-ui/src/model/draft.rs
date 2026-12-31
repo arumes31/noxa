@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::chat::ReplyPreview;
+use super::chat_tools::ComposerPanel;
 use super::server::{CenterViewMode, ComposerScope, ServerTabState};
 
 /// The conversation of a server tab that the composer currently writes to.
@@ -35,7 +36,7 @@ impl ConversationKey {
 #[derive(Clone, PartialEq, Eq)]
 pub enum AttachmentSource {
     Path(PathBuf),
-    /// Pasted images and voice messages.
+    /// Pasted images.
     Bytes(Arc<[u8]>),
 }
 
@@ -55,10 +56,6 @@ pub struct PendingAttachment {
     pub name: String,
     pub size_bytes: u64,
     pub source: AttachmentSource,
-    /// Set for voice messages.
-    pub duration_ms: Option<u64>,
-    /// Why the last attempt to send it failed.
-    pub error: Option<String>,
 }
 
 /// A message that could not be sent while the composer already held newer text.
@@ -90,9 +87,7 @@ impl ServerTabState {
         };
         match (self.center_mode, self.composer_scope) {
             (CenterViewMode::DirectMessages, _) => direct(),
-            (CenterViewMode::Stage, _) | (_, ComposerScope::Channel) => {
-                ConversationKey::Channel(self.active_channel_id)
-            }
+            (_, ComposerScope::Channel) => ConversationKey::Channel(self.active_channel_id),
             (_, ComposerScope::Server) => ConversationKey::Server,
             (_, ComposerScope::Direct) => direct(),
         }
@@ -106,6 +101,7 @@ impl ServerTabState {
         if self.composer_key.as_ref() == Some(&key) {
             return;
         }
+        self.composer_focus = true;
         // Without an earlier key nothing was typed for another conversation yet.
         let Some(old) = self.composer_key.replace(key.clone()) else {
             return;
@@ -123,6 +119,9 @@ impl ServerTabState {
         };
         self.last_submitted_draft = None;
         self.active_thread_msg_id = None;
+        self.sent_recall = None;
+        self.composer_insert = None;
+        self.composer_panel = ComposerPanel::None;
         if draft != ComposerDraft::default() {
             self.drafts.insert(old, draft);
         }
@@ -136,6 +135,52 @@ impl ServerTabState {
             self.editing_msg_id = Some(id);
             self.editing_msg_text = text;
         }
+    }
+
+    /// Keeps a sent text for the arrow keys, per conversation and in memory only.
+    pub fn remember_sent(&mut self, text: &str) {
+        let text = text.trim();
+        self.sent_recall = None;
+        let key = self.visible_conversation();
+        let sent = self.sent_history.entry(key).or_default();
+        if text.is_empty() || sent.last().is_some_and(|last| last == text) {
+            return;
+        }
+        sent.push(text.to_owned());
+        if sent.len() > 100 {
+            sent.remove(0);
+        }
+    }
+
+    /// Shows the previous (`older`) or next text sent here; the unsent text
+    /// comes back after the newest one. Returns whether the text changed.
+    pub fn recall_sent(&mut self, older: bool) -> bool {
+        let key = self.visible_conversation();
+        let Some(sent) = self.sent_history.get(&key) else {
+            return false;
+        };
+        let (pos, unsent) = self
+            .sent_recall
+            .take()
+            .unwrap_or_else(|| (sent.len(), self.composer_text.clone()));
+        let next = if older {
+            pos.checked_sub(1)
+        } else {
+            Some(pos + 1)
+        };
+        let Some(next) = next.filter(|n| *n <= sent.len()) else {
+            if pos < sent.len() {
+                self.sent_recall = Some((pos, unsent));
+            }
+            return false;
+        };
+        if let Some(text) = sent.get(next) {
+            self.composer_text.clone_from(text);
+            self.sent_recall = Some((next, unsent));
+        } else {
+            self.composer_text = unsent;
+        }
+        true
     }
 
     /// Runs `f` on the draft of `key`, whether that conversation is visible or not.
@@ -222,8 +267,6 @@ mod tests {
             name: "a.txt".to_owned(),
             size_bytes: 3,
             source: AttachmentSource::Bytes(Arc::from(&b"abc"[..])),
-            duration_ms: None,
-            error: None,
         });
         srv
     }
@@ -242,10 +285,7 @@ mod tests {
                 s.center_mode = CenterViewMode::ChannelChat
             }),
             ("files", |s| s.center_mode = CenterViewMode::ChannelFiles),
-            ("stage", |s| {
-                s.center_mode = CenterViewMode::Stage;
-                s.composer_scope = ComposerScope::Direct;
-            }),
+            ("stage", |s| s.center_mode = CenterViewMode::Stage),
             ("server scope", |s| {
                 s.center_mode = CenterViewMode::ChannelChat;
                 s.composer_scope = ComposerScope::Server;

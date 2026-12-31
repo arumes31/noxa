@@ -3,6 +3,7 @@
 //! Keep arms to a single call: behaviour belongs in the area module.
 
 use noxa_client::tofu::TrustStatus;
+use noxa_client_win32::FileKind;
 use noxa_ui::{DialogState, ToastTone, UiAction};
 use serde_json::Value;
 
@@ -124,6 +125,7 @@ impl ClientUiBridge {
 
     pub(super) fn apply_async_outcome(&mut self, outcome: BridgeAsyncOutcome) {
         match outcome {
+            BridgeAsyncOutcome::Chat(outcome) => self.outcome_chat(outcome),
             BridgeAsyncOutcome::ConnectCompleted {
                 attempt_id,
                 reconnect_tab_id,
@@ -492,14 +494,11 @@ impl ClientUiBridge {
                 self.action_vote_poll(&poll_id, &option_id)
             }
             UiAction::OpenAttachment(att_id) => self.action_open_attachment(att_id),
-            UiAction::TriggerAttachFiles => self.action_trigger_attach_files(),
-            UiAction::TriggerVoiceNote => self.action_trigger_voice_note(),
-            UiAction::OpenCreatePoll => {
-                self.push_toast("Create poll", "Poll composer opened.", ToastTone::Info);
-            }
-            UiAction::OpenEmojiPicker => {
-                self.push_toast("Emoji", "Emoji picker opened.", ToastTone::Info);
-            }
+            UiAction::TriggerAttachFiles => self.pick_attachments(FileKind::Any),
+            UiAction::TriggerVoiceNote => self.open_voice_recorder(),
+            UiAction::OpenCreatePoll => self.open_poll_form(),
+            UiAction::OpenEmojiPicker => self.open_emoji_picker(),
+            UiAction::ChatTool(action) => self.action_chat_tool(action),
             UiAction::OpenLinkUrl(raw_url) => self.action_open_link_url(raw_url),
             UiAction::JumpToSearchHit {
                 channel_id,

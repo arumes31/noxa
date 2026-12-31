@@ -6,6 +6,7 @@ use noxa_client::Settings;
 
 use super::admin::AdminTab;
 use super::call::{StageLayout, StreamQuality};
+use super::chat_tools::ChatToolAction;
 use super::server::ComposerScope;
 use super::settings::SettingsTab;
 use crate::theme::ThemeId;
@@ -185,6 +186,7 @@ pub enum UiAction {
     TriggerVoiceNote,
     OpenCreatePoll,
     OpenEmojiPicker,
+    ChatTool(ChatToolAction),
     OpenLinkUrl(String),
     JumpToSearchHit {
         channel_id: i64,
@@ -460,6 +462,7 @@ impl fmt::Debug for UiAction {
             Self::TriggerAttachFiles => f.write_str("TriggerAttachFiles"),
             Self::TriggerVoiceNote => f.write_str("TriggerVoiceNote"),
             Self::OpenCreatePoll => f.write_str("OpenCreatePoll"),
+            Self::ChatTool(v) => f.debug_tuple("ChatTool").field(v).finish(),
             Self::OpenEmojiPicker => f.write_str("OpenEmojiPicker"),
             Self::OpenLinkUrl(v) => f.debug_tuple("OpenLinkUrl").field(v).finish(),
             Self::JumpToSearchHit {

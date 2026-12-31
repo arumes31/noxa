@@ -913,6 +913,7 @@ where
                 .desktop_integration
                 .register_desktop_integration(exe_str);
         }
+        bridge_cfg.file_dialogs = Some(Arc::new(noxa_client_win32::SystemFileDialogs));
         bridge_cfg.taskbar_backend = Some(platform.taskbar_backend);
         bridge_cfg.hotkeys_backend = Some(platform.hotkey_backend);
         bridge_cfg.desktop_integration = Some(platform.desktop_integration);

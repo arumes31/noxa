@@ -3268,11 +3268,13 @@ dependencies = [
  "eframe",
  "egui",
  "flate2",
+ "image",
  "noxa-auth",
  "noxa-authorization",
  "noxa-broadcast",
  "noxa-chatcrypto",
  "noxa-client",
+ "noxa-client-audio",
  "noxa-client-updater",
  "noxa-client-win32",
  "noxa-config",
@@ -4162,7 +4164,9 @@ version = "0.7.1"
 dependencies = [
  "egui",
  "noxa-client",
+ "noxa-netproto",
  "serde",
+ "serde_json",
  "zeroize",
 ]
 

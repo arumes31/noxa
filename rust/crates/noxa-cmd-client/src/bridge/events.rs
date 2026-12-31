@@ -117,6 +117,8 @@ impl fmt::Debug for BridgeEvent {
 /// Async task completions routed back onto the UI thread.
 #[derive(Debug)]
 pub enum BridgeAsyncOutcome {
+    /// Composer tools and attachments.
+    Chat(super::chat_tools::ChatOutcome),
     ConnectCompleted {
         attempt_id: u64,
         reconnect_tab_id: Option<String>,
