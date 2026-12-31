@@ -284,6 +284,263 @@ async fn fresh_install_migrations_schema_privileges_and_pii() {
     drop_scratch_db(&admin, &dbname).await;
 }
 
+/// A limit that only drops the waiting left the query running in PostgreSQL and
+/// gave its connection to the next caller, who then waited for it too.
+#[tokio::test]
+async fn an_abandoned_query_ends_and_its_connection_is_never_handed_out_busy() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_abandoned").await;
+    let other = Store::new(&dsn, 1, 1, Duration::from_secs(60))
+        .await
+        .expect("open the other store");
+    let blocker = other.pool().get().await.unwrap();
+    blocker
+        .batch_execute(
+            "CREATE TABLE t (n int); INSERT INTO t VALUES (1); SELECT pg_advisory_lock(7)",
+        )
+        .await
+        .unwrap();
+    let store = Store::new(&dsn, 2, 2, Duration::from_secs(60))
+        .await
+        .expect("open store");
+    let limit = Duration::from_millis(300);
+    let wait = "SELECT pg_advisory_xact_lock(7)";
+
+    // One waits inside a transaction that already changed a row, one outside.
+    let in_transaction = async {
+        let mut client = store.pool().get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute("UPDATE t SET n = 2", &[]).await.unwrap();
+        tx.execute(wait, &[]).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    let alone = async {
+        let client = store.pool().get().await.unwrap();
+        client.query_one(wait, &[]).await.unwrap();
+    };
+    let (first, second) = tokio::join!(
+        tokio::time::timeout(limit, in_transaction),
+        tokio::time::timeout(limit, alone),
+    );
+    assert!(first.is_err() && second.is_err(), "both must hit the limit");
+
+    // The lock is still held, and yet both connections answer at once.
+    let both = async {
+        let a = store.pool().get().await.unwrap();
+        let b = store.pool().get().await.unwrap();
+        let n: i32 = a.query_one("SELECT n FROM t", &[]).await.unwrap().get(0);
+        assert_eq!(n, 1, "the abandoned transaction was rolled back");
+        b.execute("UPDATE t SET n = 3", &[]).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(3), both)
+        .await
+        .expect("no connection is stuck on an abandoned query");
+    assert_eq!(store.stats().in_use, 0);
+    let busy: i64 = blocker
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+               AND (state <> 'idle' OR wait_event_type = 'Lock')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(busy, 0, "no query and no transaction is left in PostgreSQL");
+
+    drop(blocker);
+    other.close();
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+#[tokio::test]
+async fn many_requests_that_run_out_together_open_no_flood_of_connections() {
+    const POOL: usize = 8;
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_storm").await;
+    let other = Store::new(&dsn, 1, 1, Duration::from_secs(60))
+        .await
+        .expect("open the other store");
+    let blocker = other.pool().get().await.unwrap();
+    blocker
+        .batch_execute("SELECT pg_advisory_lock(7)")
+        .await
+        .unwrap();
+    let store = Arc::new(
+        Store::new(&dsn, POOL, POOL, Duration::from_secs(60))
+            .await
+            .expect("open store"),
+    );
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..40 {
+        let store = Arc::clone(&store);
+        requests.spawn(tokio::time::timeout(
+            Duration::from_millis(300),
+            async move {
+                let mut client = store.pool().get().await.unwrap();
+                let tx = client.transaction().await.unwrap();
+                tx.execute("SELECT pg_advisory_xact_lock(7)", &[])
+                    .await
+                    .unwrap();
+            },
+        ));
+    }
+    let answers = async {
+        while let Some(request) = requests.join_next().await {
+            request.unwrap().unwrap_err();
+        }
+        // Every place of the pool is usable again, all at once.
+        let mut held = Vec::new();
+        for _ in 0..POOL {
+            let client = store.pool().get().await.unwrap();
+            client.query_one("SELECT 1", &[]).await.unwrap();
+            held.push(client);
+        }
+    };
+    tokio::pin!(answers);
+    let mut most = 0;
+    let limit = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(limit);
+    loop {
+        tokio::select! {
+            () = &mut answers => break,
+            () = &mut limit => panic!("the pool stayed used up"),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+        assert!(store.stats().open_connections <= POOL);
+        let open: i64 = blocker
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        most = most.max(open);
+    }
+    // A closed connection may still be ending while its successor starts.
+    // The short connections that carry the cancellations are not listed here.
+    assert!(most <= 2 * POOL as i64, "{most} connections at once");
+
+    drop(blocker);
+    other.close();
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
+/// The task that ends an abandoned query is dropped with the runtime.
+#[test]
+fn a_shutdown_does_not_wait_for_abandoned_queries() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let outer = tokio::runtime::Runtime::new().unwrap();
+    let (admin, dbname, dsn) = outer.block_on(create_scratch_db(&base, "noxa_rs_shutdown"));
+    let other = outer
+        .block_on(Store::new(&dsn, 1, 1, Duration::from_secs(60)))
+        .unwrap();
+    let blocker = outer.block_on(other.pool().get()).unwrap();
+    outer
+        .block_on(blocker.batch_execute("SELECT pg_advisory_lock(7)"))
+        .unwrap();
+
+    let server = tokio::runtime::Runtime::new().unwrap();
+    server.block_on(async {
+        let store = Store::new(&dsn, 1, 1, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let client = store.pool().get().await.unwrap();
+        let wait = client.batch_execute("SELECT pg_advisory_xact_lock(7)");
+        tokio::time::timeout(Duration::from_millis(200), wait)
+            .await
+            .unwrap_err();
+        drop(client);
+        store.close();
+    });
+    drop(server);
+    // Had it waited, the query would have been cancelled by now.
+    let row = outer
+        .block_on(blocker.query_one(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event = 'advisory'",
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+
+    outer.block_on(async {
+        drop(blocker);
+        other.close();
+        drop_scratch_db(&admin, &dbname).await;
+    });
+}
+
+#[tokio::test]
+async fn ordinary_use_keeps_the_same_connection() {
+    let Some(base) = test_base_dsn() else {
+        return;
+    };
+    let (admin, dbname, dsn) = create_scratch_db(&base, "noxa_rs_reuse").await;
+    let store = Store::new(&dsn, 1, 1, Duration::from_secs(60))
+        .await
+        .expect("open store");
+    // Right after the drop, before any other task runs: back without a check.
+    let back = || assert_eq!(store.stats().in_use, 0);
+    let pid = async || -> i32 {
+        let client = store.pool().get().await.unwrap();
+        let row = client.query_one("SELECT pg_backend_pid()", &[]).await;
+        row.unwrap().get(0)
+    };
+    let first = pid().await;
+    back();
+    store.ping().await.unwrap();
+    back();
+    {
+        let mut client = store.pool().get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.batch_execute("CREATE TABLE kept (n int)").await.unwrap();
+        tx.commit().await.unwrap();
+        let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .unwrap();
+        tx.query("SELECT n FROM kept", &[]).await.unwrap();
+        tx.rollback().await.unwrap();
+        client.batch_execute("no such statement").await.unwrap_err();
+    }
+    back();
+    assert_eq!(pid().await, first);
+    {
+        let mut client = store.pool().get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.batch_execute("CREATE TABLE gone (n int)").await.unwrap();
+        // Dropped without an answer to its rollback, like after a `?`.
+    }
+    assert_eq!(store.stats().in_use, 1);
+    let client = store.pool().get().await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT to_regclass('gone') IS NULL AND to_regclass('kept') IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+
+    drop(client);
+    store.close();
+    drop_scratch_db(&admin, &dbname).await;
+}
+
 #[tokio::test]
 async fn conn_max_lifetime_retires_aged_pool_connections() {
     let Some(base) = test_base_dsn() else {
