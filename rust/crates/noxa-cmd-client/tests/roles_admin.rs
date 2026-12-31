@@ -168,9 +168,18 @@ async fn roles_are_created_ordered_edited_given_and_deleted() {
     let mut client = TestClient::new("roles-admin");
     let (server, _) = client.connect(|_| {}).await;
     let script = &server.script;
-    script.on(MSG_ROLE_QUERY, Reply::From(answer_state));
-    script.on(MSG_ROLE_CHANGE, Reply::From(answer_change));
-    script.on(MSG_ROLE_MEMBER_QUERY, Reply::From(answer_members));
+    script.on(
+        MSG_ROLE_QUERY,
+        Reply::With(Box::new(|r| answer_state(&r.payload))),
+    );
+    script.on(
+        MSG_ROLE_CHANGE,
+        Reply::With(Box::new(|r| answer_change(&r.payload))),
+    );
+    script.on(
+        MSG_ROLE_MEMBER_QUERY,
+        Reply::With(Box::new(|r| answer_members(&r.payload))),
+    );
 
     // "Manage Roles" of a member opens the tab with that member found.
     let show = RolesAction::ShowMember("anna".to_owned());
