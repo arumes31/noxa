@@ -152,7 +152,9 @@ impl<S: FileStore> Server<S> {
                     error = %err,
                     "transfer failed"
                 );
-                if !err.is_interrupted() {
+                // An uploader that was too slow can still be told why; a reader
+                // that takes no data cannot.
+                if !err.is_interrupted() || tr.direction == "upload" {
                     write_status_bounded(&mut stream, &mut cancel_rx, false, &err.to_string())
                         .await;
                     shutdown_bounded(&mut stream, &mut cancel_rx).await;
@@ -425,18 +427,15 @@ impl<S: FileStore> Server<S> {
                     }
                     drop(file);
 
-                    if *cancel_rx.borrow()
-                        || tr.revoked.load(Ordering::SeqCst)
-                        || self.channel_deleted(tr.channel_id)
-                    {
+                    // The file is complete, so a lost connection or a server
+                    // that stops no longer matters; `close` waits for the rest.
+                    if tr.revoked.load(Ordering::SeqCst) || self.channel_deleted(tr.channel_id) {
                         self.discard_partial(root, &tmp_path, resumable).await;
                         return Err(self.cancel_error(tr, "connection closed"));
                     }
 
                     let finalize_res = self
-                        .finalize_upload(
-                            tr, root, &tmp_path, final_path, received, &sum, resumable, cancel_rx,
-                        )
+                        .finalize_upload(tr, root, &tmp_path, final_path, received, &sum, resumable)
                         .await;
                     if let Err(err) = finalize_res {
                         self.discard_partial(root, &tmp_path, resumable).await;
@@ -578,7 +577,6 @@ impl<S: FileStore> Server<S> {
         size: i64,
         sum: &str,
         resumable: bool,
-        cancel_rx: &watch::Receiver<bool>,
     ) -> Result<(), Error> {
         let worker_guard = self.track_worker();
         let this = Arc::clone(self);
@@ -587,7 +585,6 @@ impl<S: FileStore> Server<S> {
         let tmp_path = tmp_path.to_owned();
         let final_path = final_path.to_owned();
         let sum = sum.to_owned();
-        let cancel_rx = cancel_rx.clone();
 
         tokio::spawn(async move {
             let _worker = worker_guard;
@@ -597,7 +594,6 @@ impl<S: FileStore> Server<S> {
             let tmp_inner = tmp_path.clone();
             let final_inner = final_path.clone();
             let sum_inner = sum.clone();
-            let cancel_inner = cancel_rx.clone();
 
             let res = this
                 .with_transfer_access(RequestContext::new(), &tr, move |ctx| {
@@ -612,7 +608,6 @@ impl<S: FileStore> Server<S> {
                                 size,
                                 &sum_inner,
                                 resumable,
-                                &cancel_inner,
                             )
                             .await
                     })
@@ -641,7 +636,6 @@ impl<S: FileStore> Server<S> {
         size: i64,
         sum: &str,
         resumable: bool,
-        cancel_rx: &watch::Receiver<bool>,
     ) -> Result<(), Error> {
         let _ops_write = Arc::clone(&self.file_ops_mu).write_owned().await;
         let store_timeout = self
@@ -674,10 +668,6 @@ impl<S: FileStore> Server<S> {
         if tr.revoked.load(Ordering::SeqCst) {
             cleanup_tmp(self, root, tmp_path).await;
             return Err(Error::AccessRevoked);
-        }
-        if *cancel_rx.borrow() {
-            cleanup_tmp(self, root, tmp_path).await;
-            return Err(Error::Interrupted("connection closed".into()));
         }
         let encrypted = is_encrypted_attachment(&tr.name);
         if let Err(err) = with_store_deadline(
@@ -1439,25 +1429,33 @@ fn frame_err_to_transfer_err(context: &str, err: FrameError) -> Error {
         FrameError::Eof { .. } | FrameError::UnexpectedEof { .. } | FrameError::Closed { .. } => {
             Error::Interrupted(format!("{context}: {err}"))
         }
-        FrameError::Io { source, .. } => {
-            if matches!(
-                source.kind(),
-                io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::NotConnected
-            ) {
-                Error::Interrupted(format!("{context}: {source}"))
-            } else {
-                Error::other(format!("{context}: {source}"))
-            }
-        }
+        // Whatever the socket reports, the bytes received so far are good.
+        FrameError::Io { source, .. } => Error::Interrupted(format!("{context}: {source}")),
         other => Error::other(format!("{context}: {other}")),
     }
 }
 
 async fn wait_true(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|&v| v).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_socket_error_keeps_a_partial_upload() {
+        for kind in [
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Other,
+        ] {
+            let err = FrameError::Io {
+                stage: "reading header",
+                source: kind.into(),
+            };
+            assert!(frame_err_to_transfer_err("reading chunk", err).is_interrupted());
+        }
+    }
 }

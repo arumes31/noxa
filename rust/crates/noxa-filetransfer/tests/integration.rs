@@ -3086,3 +3086,132 @@ async fn slow_download_of_a_user_outlives_the_connection_deadline() {
     drop(client);
     let _ = served.await;
 }
+
+/// Starts a resumable upload of `content` to channel 7 and sends its bytes.
+async fn send_resumable<S: AsyncWrite + Unpin>(
+    srv: &Server<FakeFileStore>,
+    conn: &mut S,
+    ctx: &RequestContext,
+    content: &[u8],
+    declared: &[u8],
+) -> String {
+    let sum = sha256_hex(declared);
+    let size = declared.len() as i64;
+    let (transfer_id, token, offset, resumable) = srv
+        .init_resumable_upload(ctx, 7, "", "late.bin", size, "uid-1", 0, &sum)
+        .await
+        .unwrap();
+    assert!(resumable && offset == 0);
+    let init = InitMsg {
+        token,
+        transfer_id,
+        offset: 0,
+    };
+    write_json_async(conn, FRAME_INIT, &init).await.unwrap();
+    send_chunks(conn, content).await;
+    resumable_partial_path(7, "", "late.bin", "uid-1", size, &sum)
+}
+
+/// Holds the last permission check of an upload until the test lets it go.
+struct HoldCheck {
+    hold: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+struct HoldGuard(Arc<HoldCheck>);
+
+impl AccessGuard for HoldGuard {
+    fn authorize<'a>(
+        &'a self,
+        ctx: RequestContext,
+        _principal: Principal,
+        scope: i64,
+        _direction: &'a str,
+        effect: GuardEffect<'a>,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            if self.0.hold.load(Ordering::SeqCst) {
+                self.0.entered.notify_one();
+                self.0.release.notified().await;
+            }
+            effect(ctx.with_mutation_rights(scope, "uid-1", false)).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_complete_upload_survives_a_server_that_stops() {
+    let dir = TempDir::new("late-stop");
+    let store = FakeFileStore::new();
+    let cfg = Config {
+        root_dir: dir.path().clone(),
+        ..Config::default()
+    };
+    let (addr, srv, handle) = start_plain_server(Arc::clone(&store), cfg).await;
+    let check = Arc::new(HoldCheck {
+        hold: AtomicBool::new(false),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    srv.set_access_guard(Some(Arc::new(HoldGuard(Arc::clone(&check)))));
+    let ctx = RequestContext::new()
+        .with_principal(Principal {
+            user_id: 42,
+            session_id: "s42".into(),
+        })
+        .with_mutation_rights(7, "uid-1", false);
+    let content = b"0123456789abcdef".repeat(4096);
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let partial = send_resumable(&srv, &mut conn, &ctx, &content, &content).await;
+    let partial = dir.path().join(partial);
+    let stored = || fs::metadata(&partial).map_or(0, |m| m.len());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while stored() != content.len() as u64 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the bytes arrive");
+
+    check.hold.store(true, Ordering::SeqCst);
+    let digest = DigestMsg {
+        sha256: sha256_hex(&content),
+    };
+    write_json_async(&mut conn, FRAME_DIGEST, &digest)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), check.entered.notified())
+        .await
+        .expect("the final check starts");
+    let stopping = Arc::clone(&srv);
+    let close = tokio::spawn(async move { stopping.close().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    check.release.notify_one();
+    close.await.unwrap();
+    handle.await.unwrap();
+    assert_eq!(store.added_count(), 1, "the complete file was thrown away");
+}
+
+#[tokio::test]
+async fn a_stalled_upload_is_told_why_and_keeps_its_bytes() {
+    let dir = TempDir::new("stalled");
+    let store = FakeFileStore::new();
+    let cfg = Config {
+        root_dir: dir.path().clone(),
+        ..Config::default()
+    };
+    let (addr, srv, handle) = start_plain_server(store, cfg).await;
+    srv.set_upload_idle_timeout(Duration::from_millis(300));
+    let content = b"0123456789abcdef".repeat(4096);
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let ctx = RequestContext::new();
+    let half = &content[..content.len() / 2];
+    let partial = send_resumable(&srv, &mut conn, &ctx, half, &content).await;
+    let status = read_status(&mut conn).await;
+    assert!(!status.ok && status.error.contains("timeout"), "{status:?}");
+    let kept = fs::metadata(dir.path().join(partial)).unwrap().len();
+    assert_eq!(kept, half.len() as u64);
+    srv.close().await;
+    handle.await.unwrap();
+}
