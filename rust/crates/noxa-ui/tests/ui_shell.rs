@@ -7297,6 +7297,13 @@ fn the_access_editor_saves_only_what_was_shown() {
         }],
         ..Default::default()
     };
+    let reset = UiAction::ChannelAccess(AccessAction::ResetAll);
+    assert!(!click(&mut state, "Reset rules").contains(&reset));
+    state.channel_access.can_reset = true;
+    // Shown although there are unsaved changes.
+    state.channel_access.kept = Some("Kept: Ash.".to_owned());
+    assert!(click(&mut state, "Reset rules").contains(&reset));
+    click(&mut state, "Kept: Ash.");
     let save = UiAction::ChannelAccess(AccessAction::Save);
     assert!(!click(&mut state, "Save").contains(&save));
     state.channel_access.reviewed = true;

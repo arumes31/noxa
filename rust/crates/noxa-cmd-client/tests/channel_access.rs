@@ -528,6 +528,9 @@ async fn resetting_all_rules_asks_before_it_follows_the_parent() {
     let own = rule(0, MEMBER, Capability::CONNECT, OverrideEffect::DENY);
     let policy = policy_with(vec![own]);
     let (mut client, server) = start_with("access-reset-all", &policy, Vec::new()).await;
+    client
+        .until("the members", 15, |b| b.ui_state().channel_access.can_reset)
+        .await;
     act(&mut client, AccessAction::ResetAll);
     let shown = view(&client);
     assert!(!shown.synced && !shown.dirty);
@@ -604,20 +607,22 @@ async fn resetting_all_rules_removes_those_of_members_the_user_may_manage() {
     let people = vec![member(MEMBER, "Robin", true), member(ADMIN, "Ash", false)];
     let (mut client, server) = start_with("access-reset-own", &policy, people).await;
     client
-        .until("the names", 15, |b| {
-            let subjects = &b.ui_state().channel_access.subjects;
-            subjects.iter().any(|s| s.label == "Robin")
-        })
+        .until("the names", 15, |b| b.ui_state().channel_access.can_reset)
         .await;
     act(&mut client, AccessAction::ResetAll);
     let shown = view(&client);
     assert_eq!(shown.question, None);
-    let notice = shown.notice.as_deref();
-    assert_eq!(notice, Some("Kept, because you may not change them: Ash."));
+    let kept = Some("Kept, because you may not change them: Ash.".to_owned());
+    assert_eq!(shown.kept, kept);
     let subjects: Vec<_> = shown.subjects.iter().map(|s| s.value).collect();
-    let kept = [AccessSubject::Role(EVERYONE), AccessSubject::Member(ADMIN)];
-    assert_eq!(subjects, kept);
+    let left = [AccessSubject::Role(EVERYONE), AccessSubject::Member(ADMIN)];
+    assert_eq!(subjects, left);
     assert_eq!(effect(&client, &Capability::SPEAK), AccessEffect::Inherit);
+    // The review does not hide it.
+    review_with(&mut client, &server, policy).await;
+    assert_eq!(view(&client).kept, kept);
+    act(&mut client, AccessAction::Discard);
+    assert_eq!(view(&client).kept, None);
     client.close().await;
     server.stop().await;
 }
@@ -657,6 +662,92 @@ async fn members_with_the_same_name_are_told_apart() {
     act(&mut client, deny);
     review_with(&mut client, &server, policy).await;
     assert!(view(&client).impact.iter().any(|i| i.name == names[2]));
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_are_reset_only_after_the_rights_over_their_members_are_known() {
+    let own = rule(0, MEMBER, Capability::SPEAK, OverrideEffect::DENY);
+    let mut policy = policy_with(vec![own]);
+    policy.channels[1].parent_id = 0;
+    let robin = vec![member(MEMBER, "Robin", true)];
+    let (mut client, server) = start_with("access-reset-early", &policy, robin).await;
+    client
+        .until("the members", 15, |b| b.ui_state().channel_access.can_reset)
+        .await;
+    let refused = refusal(MSG_ROLE_MEMBER_QUERY);
+    server.script.on(MSG_ROLE_MEMBER_QUERY, refused);
+    act(&mut client, AccessAction::Reload);
+    client
+        .until("the refusal", 15, |b| {
+            b.ui_state().channel_access.error.is_some()
+        })
+        .await;
+    assert!(!view(&client).can_reset);
+    act(&mut client, AccessAction::ResetAll);
+    assert!(!view(&client).dirty);
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_above_the_user_can_be_looked_at_but_not_changed() {
+    let people = vec![member(MEMBER, "Robin", false)];
+    let (mut client, server) = start_with("access-look", &policy(), people).await;
+    client.bridge.ui_state_mut().channel_access.search = "rob".to_owned();
+    act(&mut client, AccessAction::SearchMembers);
+    client
+        .until("the member", 15, |b| {
+            !b.ui_state().channel_access.found.is_empty()
+        })
+        .await;
+    assert!(view(&client).found[0].enabled);
+    choose_member(&mut client, MEMBER);
+    assert!(view(&client).subject_note.is_some());
+    assert!(view(&client).rules.iter().all(|rule| !rule.enabled));
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_says_how_many_found_members_it_leaves_out() {
+    const CHANGED: i64 = 5000;
+    let mut people: Vec<_> = (1000..1100)
+        .map(|id| member(id, &format!("Person {id}"), true))
+        .collect();
+    people.push(member(CHANGED, "Robin", true));
+    let own = rule(0, CHANGED, Capability::SPEAK, OverrideEffect::DENY);
+    let mut policy = policy_with(vec![own]);
+    policy.channels[1].parent_id = 0;
+    let (mut client, server) = start_with("access-left-out", &policy, people).await;
+    client
+        .until("the members", 15, |b| b.ui_state().channel_access.can_reset)
+        .await;
+    client.bridge.ui_state_mut().channel_access.search = "person".to_owned();
+    act(&mut client, AccessAction::SearchMembers);
+    client
+        .until("the search", 15, |b| {
+            b.ui_state().channel_access.found.len() == 100
+        })
+        .await;
+    act(&mut client, AccessAction::ResetAll);
+    let asked = review_with(&mut client, &server, policy).await;
+    assert_eq!(asked.user_ids.len(), 100);
+    let note = view(&client).impact_note.as_deref().unwrap();
+    assert!(note.ends_with("Not listed here: 1 more of the members found."));
+    assert!(view(&client).can_save());
+    // Saved is saved, also when the new rules cannot be loaded.
+    let saved = encode(MSG_ROLE_CHANGE_RESULT, &RoleChangeResult::default()).unwrap();
+    server.script.on(MSG_ROLE_CHANGE, Reply::Answer(saved));
+    server.script.on(MSG_ROLE_QUERY, refusal(MSG_ROLE_QUERY));
+    act(&mut client, AccessAction::Save);
+    client
+        .until("the failed reload", 15, |b| {
+            b.ui_state().channel_access.outdated
+        })
+        .await;
+    assert!(!view(&client).dirty);
     client.close().await;
     server.stop().await;
 }
