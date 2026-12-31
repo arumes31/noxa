@@ -11,7 +11,7 @@ globalThis.BroadcastChannel = class extends EventTarget {
     constructor() { super(); channels.push(this); }
     postMessage(data) { for (const channel of channels) if (channel !== this) channel.dispatchEvent(Object.assign(new Event("message"), { data })); }
 };
-const { Stores, currentFence, getSealed } = await import("../src/core/db.js");
+const { Stores, currentFence, getSealed, putSealed } = await import("../src/core/db.js");
 const { generateIdentity } = await import("../src/core/crypto.js");
 const { DirectMessages } = await import("../src/core/direct.js");
 // The instances of this file share one channel (one page); this is "another tab".
@@ -118,5 +118,37 @@ test("an archive replay announces a changed conversation once and an unchanged o
     assert.deepEqual(dm.conversations.get("gus").messages.map(m => m.body), ["edited", "hi"]);
     await dm.attachRatchet(consumer);
     assert.deepEqual(events, ["gus"], "nothing changed: no event");
+    dm.close();
+});
+
+test("another tab's copy of a new message never replaces it while its first save runs", async () => {
+    const peer = "ivy", now = Date.now() / 1000;
+    const { dm, project } = await tab();
+    // Holds the first save while it encrypts; later ones run.
+    const { encrypt } = crypto.subtle;
+    let release, held, first = true;
+    const gate = new Promise(r => { release = r; }), started = new Promise(r => { held = r; });
+    crypto.subtle.encrypt = async function (...args) { if (first) { first = false; held(); await gate; } return encrypt.apply(this, args); };
+    try {
+        const saved = project(record({ peer, sender: peer, logicalID: "i1", sentAt: now }));
+        await started;
+        const mine = dm.conversations.get(peer).messages[0];
+        assert.equal(mine.provenance, "authenticated");
+        await putSealed(Stores.dm, peer, { peer, nickname: "", messages: [{ ...mine, body: "copied", provenance: "transferred" }] });
+        const read = new Promise(r => dm.addEventListener("messages", r, { once: true }));
+        other.postMessage(peer);
+        await read;
+        const shown = () => dm.conversations.get(peer).messages.map(m => [m.body, m.provenance]);
+        assert.deepEqual(shown(), [["hi", "authenticated"]]);
+        release();
+        await saved;
+        // This save waits for the others.
+        await project(record({ peer, sender: peer, logicalID: "i2", sentAt: now + 1 }));
+        assert.deepEqual(shown(), [["hi", "authenticated"], ["hi", "authenticated"]]);
+        assert.deepEqual((await getSealed(Stores.dm, peer)).messages.map(m => m.provenance), ["authenticated", "authenticated"]);
+    } finally {
+        delete crypto.subtle.encrypt;
+        release();
+    }
     dm.close();
 });

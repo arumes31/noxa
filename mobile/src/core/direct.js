@@ -141,9 +141,11 @@ function afterClear(stored, copy, live = null) {
  * This tab's copy merged over another tab's stored one. synced (sameKey ->
  * JSON) is what this tab last read or stored: a message still equal to it is
  * unchanged here and takes the stored version, and a stored message this tab
- * never had is added. This tab's own changes and removals win.
+ * never had is added. This tab's own changes and removals win. saving: the keys
+ * this tab handed to a save that still runs. They only tell a removed message
+ * from a new one; whether a message is unchanged needs a finished save.
  */
-function mergeCopies(mine, stored, synced) {
+function mergeCopies(mine, stored, synced, saving) {
     if (!stored?.messages) return mine;
     const theirs = new Map(stored.messages.map(m => [sameKey(m), m])), have = new Set();
     const messages = mine.messages.map(m => {
@@ -151,7 +153,7 @@ function mergeCopies(mine, stored, synced) {
         have.add(key);
         return other && synced?.get(key) === json && JSON.stringify(other) !== json ? other : m;
     });
-    for (const [key, m] of theirs) if (!have.has(key) && !synced?.has(key)) messages.push(m);
+    for (const [key, m] of theirs) if (!have.has(key) && !synced?.has(key) && !saving?.has(key)) messages.push(m);
     return { ...mine, messages: messages.sort((a, b) => a.sentAt - b.sentAt).slice(-MAX_MESSAGES) };
 }
 
@@ -244,8 +246,8 @@ export class DirectMessages extends EventTarget {
     // When (seconds) this tab received each message as a new delivery (see afterClear).
     #live = new Map();
     #eraseTimer = 0;
-    // peer -> the copy this tab last handed to a write that still runs.
-    #unwritten = new Map();
+    // peer -> keys of the messages handed to the last write that still runs.
+    #saving = new Map();
     #writes = new Map();
     // peer -> what this tab last read or stored of it (see mergeCopies).
     #synced = new Map();
@@ -279,8 +281,9 @@ export class DirectMessages extends EventTarget {
     async #put(store, key, value) {
         this.#assertOpen();
         // Snapshot now: close() may flush immediately before retiring us.
-        const snapshot = structuredClone(value), synced = this.#known(key), stored = store === Stores.dm ? syncedCopy(snapshot) : null;
-        if (stored) this.#unwritten.set(key, stored);
+        const snapshot = structuredClone(value), synced = this.#synced.get(key), saving = this.#saving.get(key);
+        const keys = store === Stores.dm ? new Set(snapshot.messages.map(sameKey)) : null;
+        if (keys) this.#saving.set(key, keys);
         await this.#enqueue(store, key, async () => {
             const expected = await this.#fence;
             if (!expected) throw new Error("identity storage unavailable");
@@ -288,7 +291,7 @@ export class DirectMessages extends EventTarget {
             // A conversation is written over what is stored now, so a history
             // deletion or a newer message copy of another tab is never undone
             // by this tab's older copy.
-            const merge = stored => afterClear(stored, mergeCopies(snapshot, stored?.messages && afterClear(snapshot, stored), synced), this.#live);
+            const merge = stored => afterClear(stored, mergeCopies(snapshot, stored?.messages && afterClear(snapshot, stored), synced, saving), this.#live);
             const written = await updateSealed(store, key, merge, expected).catch(async error => {
                 if (error?.code !== "unreadable") throw error;
                 await putSealedIn(expected, store, key, snapshot);
@@ -305,13 +308,7 @@ export class DirectMessages extends EventTarget {
                 this.#emit("conversations");
             }
             tabs?.postMessage(key);
-        }).finally(() => { if (stored && this.#unwritten.get(key) === stored) this.#unwritten.delete(key); });
-    }
-
-    // What this tab read or stored of a conversation, with what its running
-    // writes add: a message removed meanwhile is not another tab's new one.
-    #known(peer) {
-        return new Map([...this.#unwritten.get(peer) || [], ...this.#synced.get(peer) || []]);
+        }).finally(() => { if (keys && this.#saving.get(key) === keys) this.#saving.delete(key); });
     }
 
     // Another tab stored this conversation: show what it stored. Changes this
@@ -324,11 +321,11 @@ export class DirectMessages extends EventTarget {
         let stored;
         try { stored = await this.#read(Stores.dm, peer); } finally { if (this.#saveTimers.has(peer)) this.#save(peer); }
         if (this.#closed || !stored?.peer) return;
-        const mine = this.conversations.get(peer), synced = this.#known(peer);
+        const mine = this.conversations.get(peer), synced = this.#synced.get(peer), saving = this.#saving.get(peer);
         this.#synced.set(peer, syncedCopy(stored));
         if (mine && (this.#saveTimers.has(peer) || this.#writes.has(JSON.stringify([Stores.dm, peer])))) {
             const base = afterClear(stored, mine, this.#live);
-            stored = mergeCopies(base, afterClear(base, stored), synced);
+            stored = mergeCopies(base, afterClear(base, stored), synced, saving);
             this.#save(peer);
         }
         this.conversations.set(peer, stored);
