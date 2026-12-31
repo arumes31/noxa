@@ -4118,3 +4118,364 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
         "End key on settings rail must jump to last category"
     );
 }
+
+#[test]
+fn p12_sidebar_details_and_review581_recheck_regressions() {
+    use noxa_ui::views::login::classify_login_error;
+    use noxa_ui::{PresenceStatus, Theme, ThemeId};
+
+    // 1. REVIEW-581 Defect A (multi-byte UTF-8 after marker must not panic),
+    //    Defect B (extended secret forms + preserve normal URL anchors),
+    //    and Defect C (TLS handshake timeout -> Network, not Certificate).
+    let nbsp_err = classify_login_error("auth failed password:\u{00A0} bearer \u{00A0}");
+    assert!(!nbsp_err.summary.is_empty());
+
+    let secrets = concat!(
+        "err password = p1 \"password\" : \"p2\" pwd=p3 passphrase: p4 ",
+        "api-key: p5 https://p6@host.example/ws ",
+        "https://docs.example/guide#install noxa://host.example/invite#p7 ",
+        "连接失败：noxa://host.example/invite#p8 “https://alice:p9@host.example ",
+        "session_token=p10 client_secret=p11 X-Api-Key: p12 ",
+        "Proxy-Authorization: Basic p13 \"client_secret\" : \"p14\" ",
+        "token=Bearer p15 Bearer \"p16\" Bearer 'p17'"
+    );
+    let redacted = classify_login_error(secrets);
+    for leaked in [
+        "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14",
+        "p15", "p16", "p17",
+    ] {
+        assert!(
+            !redacted.summary.contains(leaked),
+            "secret `{leaked}` leaked in summary: {:?}",
+            redacted.summary
+        );
+    }
+    assert!(
+        redacted
+            .summary
+            .contains("https://docs.example/guide#install"),
+        "normal documentation URL #anchor must not be over-redacted: {:?}",
+        redacted.summary
+    );
+    assert!(
+        redacted
+            .summary
+            .contains("noxa://host.example/invite#[redacted]"),
+        "noxa:// invite fragment must still be redacted: {:?}",
+        redacted.summary
+    );
+
+    let tls_hs_timeout = classify_login_error("TLS handshake timeout");
+    assert_eq!(
+        tls_hs_timeout.category, "Network",
+        "TLS handshake timeout must classify as Network, not Certificate"
+    );
+    assert_eq!(
+        classify_login_error("permission denied: approval timeout").category,
+        "Authorization",
+        "permission timeout must stay Authorization, not Network"
+    );
+    assert_ne!(
+        classify_login_error("passkey ceremony timeout").category,
+        "Network",
+        "generic non-network timeout must not be misclassified as Network"
+    );
+
+    // 2. REVIEW-581 Defect D & role color legibility: active widget fg_stroke must match
+    //    readable c.text in dark & light, and readable_role_color must lift dark / darken light.
+    for tid in [ThemeId::Midnight, ThemeId::Light] {
+        let theme = Theme::from_id(tid);
+        let visuals = theme.to_visuals();
+        assert_eq!(
+            visuals.widgets.active.fg_stroke.color, theme.colors.text,
+            "active widget text color must stay high-contrast c.text for {tid:?}"
+        );
+        let lifted_black = noxa_ui::theme::readable_role_color(egui::Color32::BLACK, &theme);
+        let adjusted_white = noxa_ui::theme::readable_role_color(egui::Color32::WHITE, &theme);
+        if theme.id.is_dark() {
+            assert!(
+                lifted_black.r() > 80 && lifted_black.g() > 80,
+                "near-black role color must be lifted on dark theme: {lifted_black:?}"
+            );
+        } else {
+            assert!(
+                adjusted_white.r() < 160 && adjusted_white.g() < 160,
+                "near-white role color must be darkened on light theme: {adjusted_white:?}"
+            );
+        }
+    }
+
+    // 3. REVIEW-581 #7: password error at 960x600 auto-expands Optional details and focuses password.
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut login_state = UiState {
+        show_login: true,
+        ..Default::default()
+    };
+    login_state.login.addr = "voice.example".to_owned();
+    login_state.login.nickname = "Daniel".to_owned();
+    login_state.login.error = Some("invalid credentials".to_owned());
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut login_state,
+        raw_input_sized(960.0, 600.0),
+        0.016,
+    );
+    // Run settle frames so ScrollArea measures the expanded card, applies scroll_to_me,
+    // and AccessKit reflects the final scrolled bounds + focus.
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut login_state,
+        raw_input_sized(960.0, 600.0),
+        0.016,
+    );
+    let (login_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut login_state,
+        raw_input_sized(960.0, 600.0),
+        0.016,
+    );
+    assert!(
+        login_state.login.options_expanded,
+        "password error must expand Optional details"
+    );
+    let pwd_rect = find_ak_node_rect(&login_out, "Account password")
+        .expect("Account password input must be rendered after expanding Optional details");
+    assert!(
+        pwd_rect.top() >= 0.0 && pwd_rect.bottom() <= 600.0,
+        "Account password input must scroll inside the 960x600 viewport, got {pwd_rect:?}"
+    );
+    let ak_focus = login_out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .map(|u| u.focus);
+    let pwd_is_focused = login_out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .is_some_and(|u| {
+            u.nodes.iter().any(|(id, node)| {
+                Some(*id) == ak_focus && node.label().is_some_and(|l| l == "Account password")
+            })
+        });
+    assert!(
+        pwd_is_focused,
+        "password error must specifically focus the Account password field"
+    );
+
+    // 4. P12 Sidebar & Room Details:
+    //    - #159 lobby member (voice_channel_id = 0) appears under Home channel
+    //    - #150 channel tree ArrowDown / ArrowLeft / ArrowRight / Shift+F10 keyboard navigation
+    //    - #153 text channel context menu
+    //    - #152 & #245 room access badges + own latency hidden on other members' cards
+    let mut ws = sample_workspace_state(2);
+    ws.servers[0].connected = true;
+    ws.servers[0].latency_ms = Some(24);
+    ws.servers[0].details_open = true;
+    let home_id = ws.servers[0].channels[0].id;
+    ws.servers[0].channels[0].system_kind = "home".to_owned();
+    ws.servers[0].channels[0].password_protected = true;
+    ws.servers[0].channels[0].slow_mode_secs = 10;
+    ws.servers[0].channels.push(ChannelTreeItem {
+        id: 25,
+        parent_id: home_id,
+        name: "SubRoom".to_owned(),
+        kind: ChannelKind::Voice,
+        depth: 1,
+        unread_count: 5,
+        ..Default::default()
+    });
+    ws.servers[0].channels.push(ChannelTreeItem {
+        id: 30,
+        parent_id: 0,
+        name: "announcements".to_owned(),
+        kind: ChannelKind::Text,
+        ..Default::default()
+    });
+    ws.servers[0].members.push(MemberEntry {
+        unique_id: "u-lobby".to_owned(),
+        client_id: "c-lobby".to_owned(),
+        nickname: "LobbyGuest".to_owned(),
+        avatar_initials: "LG".to_owned(),
+        presence: PresenceStatus::Online,
+        voice_channel_id: 0,
+        is_self: false,
+        ..Default::default()
+    });
+
+    let (ws_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&ws_out, "LobbyGuest").is_some(),
+        "online lobby member (voice_channel_id == 0) must render under Home channel"
+    );
+    assert!(
+        find_ak_node_rect(&ws_out, "Password protected").is_some()
+            && find_ak_node_rect(&ws_out, "Slow mode 10s").is_some(),
+        "room overview must show channel access summary badges"
+    );
+
+    // Focus Home channel row -> ArrowLeft collapses it -> ArrowRight expands it again ->
+    // ArrowDown advances by exactly 1 row (no double-move from Focus::end_pass).
+    let tab_id = ws.servers[0].tab_id.clone();
+    let home_row_id = egui::Id::unique(("sidebar-voice-ch", tab_id.as_str(), home_id));
+    ctx.memory_mut(|m| m.request_focus(home_row_id));
+    let mut left_key = raw_input_sized(1400.0, 900.0);
+    left_key.events.push(egui::Event::Key {
+        key: egui::Key::ArrowLeft,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, left_key, 0.016);
+    assert!(
+        ws.servers[0].channels[0].collapsed,
+        "ArrowLeft on expanded voice channel must collapse it"
+    );
+    let mut right_key = raw_input_sized(1400.0, 900.0);
+    right_key.events.push(egui::Event::Key {
+        key: egui::Key::ArrowRight,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, right_key, 0.016);
+    assert!(
+        !ws.servers[0].channels[0].collapsed,
+        "ArrowRight on collapsed voice channel must expand it"
+    );
+
+    // Shift+Enter on a focused non-current voice channel joins voice without triggering SelectChannel.
+    let sub_row_id = egui::Id::unique(("sidebar-voice-ch", tab_id.as_str(), 25i64));
+    ctx.memory_mut(|m| m.request_focus(sub_row_id));
+    // Run one settle frame so focus lock is armed on the focused row.
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let mut shift_enter_key = raw_input_sized(1400.0, 900.0);
+    shift_enter_key.events.push(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    });
+    let (_, se_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, shift_enter_key, 0.016);
+    assert!(
+        se_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::JoinVoiceChannel(25))),
+        "Shift+Enter on focused non-current voice channel must emit JoinVoiceChannel(25): {se_acts:?}"
+    );
+    assert!(
+        !se_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::SelectChannel(25))),
+        "Shift+Enter must not also emit SelectChannel(25): {se_acts:?}"
+    );
+
+    // Focus text channel -> Shift+F10 WITH pointer inside viewport opens context menu and keeps it visible on frame 2.
+    ctx.memory_mut(|m| {
+        m.request_focus(egui::Id::unique((
+            "sidebar-text-ch",
+            tab_id.as_str(),
+            30i64,
+        )));
+    });
+    let mut ctx_key = raw_input_sized(1400.0, 900.0);
+    ctx_key
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(600.0, 400.0)));
+    ctx_key.events.push(egui::Event::Key {
+        key: egui::Key::F10,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, ctx_key, 0.016);
+    let mut frame2_with_ptr = raw_input_sized(1400.0, 900.0);
+    frame2_with_ptr
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(600.0, 400.0)));
+    let (menu_out, _) = run_shell_frame(&ctx, &mut shell, &mut ws, frame2_with_ptr, 0.016);
+    assert!(
+        find_ak_node_rect(&menu_out, "Delete channel…").is_some(),
+        "Shift+F10 on focused text channel must stay open on frame 2 even when mouse pointer is inside viewport"
+    );
+
+    // Close menu via Escape, then inspect another member (is_self = false) -> must NOT show our Latency: 24 ms.
+    let mut esc_in = raw_input_sized(1400.0, 900.0);
+    esc_in.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, esc_in, 0.016);
+
+    ws.servers[0].selected_member_uid = Some("u-lobby".to_owned());
+    let (other_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&other_out, "Latency: 24 ms (good)").is_none(),
+        "other member's inspector card must never show our own local latency"
+    );
+
+    // Inspecting self (is_self = true) DOES show local latency.
+    let self_uid = ws.servers[0]
+        .members
+        .iter()
+        .find(|m| m.is_self)
+        .expect("sample workspace must have a self member")
+        .unique_id
+        .clone();
+    ws.servers[0].selected_member_uid = Some(self_uid);
+    let (self_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&self_out, "Latency: 24 ms (good)").is_some(),
+        "self member inspector card must still show own local latency"
+    );
+
+    // Disconnected voice dock must NOT show "good" quality label.
+    ws.servers[0].connected = false;
+    let (disc_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&disc_out, "good").is_none(),
+        "disconnected voice dock must not show 'good' connection quality"
+    );
+}

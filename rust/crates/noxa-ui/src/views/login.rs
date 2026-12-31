@@ -212,34 +212,44 @@ pub struct ClassifiedLoginError {
 pub(crate) fn redact_error_secrets(raw: &str) -> String {
     let mut out = sanitize_display_text(raw);
 
-    // 1. Redact URL userinfo passwords (`scheme://user:secret@host`) and URL
-    //    fragments (`noxa://host/invite#secret`) across all occurrences.
+    // 1. Redact URL userinfo credentials (`scheme://user:secret@host` and `scheme://token@host`)
+    //    and invite URL fragments (`noxa://host/invite#secret`, `https://host/invite/...#secret`).
     let mut url_from = 0;
     while let Some(scheme_rel) = out[url_from..].find("://") {
-        let after_scheme = url_from + scheme_rel + 3;
+        let scheme_sep = url_from + scheme_rel;
+        let scheme_start = out[url_from..scheme_sep]
+            .char_indices()
+            .rfind(|&(_, c)| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
+            .map_or(url_from, |(r, c)| url_from + r + c.len_utf8());
+        let is_noxa_scheme = out[scheme_start..scheme_sep].eq_ignore_ascii_case("noxa");
+        let after_scheme = scheme_sep + 3;
         let auth_end = out[after_scheme..]
             .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
             .map_or(out.len(), |r| after_scheme + r);
         let mut cursor = auth_end;
         if let Some(at_rel) = out[after_scheme..auth_end].rfind('@') {
             let at_idx = after_scheme + at_rel;
-            if let Some(colon_rel) = out[after_scheme..at_idx].find(':') {
-                let secret_start = after_scheme + colon_rel + 1;
-                if &out[secret_start..at_idx] != "[redacted]" {
-                    out.replace_range(secret_start..at_idx, "[redacted]");
-                    cursor = secret_start + "[redacted]".len() + 1;
-                }
+            let secret_start = match out[after_scheme..at_idx].find(':') {
+                Some(colon_rel) => after_scheme + colon_rel + 1,
+                None => after_scheme,
+            };
+            if secret_start < at_idx && &out[secret_start..at_idx] != "[redacted]" {
+                out.replace_range(secret_start..at_idx, "[redacted]");
+                cursor = secret_start + "[redacted]".len() + 1;
             }
         }
-        // Also redact `#<secret>` fragment at the end of the same URL (e.g. invite secrets).
+        // Only redact `#<secret>` fragment on noxa:// or /invite URLs so regular docs anchors stay readable.
         let url_end = out[cursor..]
             .find(|c: char| {
                 c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
             })
             .map_or(out.len(), |r| cursor + r);
         if let Some(hash_rel) = out[cursor..url_end].find('#') {
+            let path_part = &out[cursor..cursor + hash_rel];
+            let is_invite_url =
+                is_noxa_scheme || path_part.to_ascii_lowercase().contains("/invite");
             let frag_start = cursor + hash_rel + 1;
-            if frag_start < url_end && &out[frag_start..url_end] != "[redacted]" {
+            if is_invite_url && frag_start < url_end && &out[frag_start..url_end] != "[redacted]" {
                 out.replace_range(frag_start..url_end, "[redacted]");
                 url_from = frag_start + "[redacted]".len();
                 continue;
@@ -272,40 +282,22 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
         inv_from = tok_end.max(inv_idx + 6);
     }
 
-    // 2. Redact all occurrences of key=value, key: value, JSON "key": "value",
+    // 2. Redact key=value, key = value, key: value, JSON "key" : "value",
     //    `Authorization: <scheme> <credentials>`, and `Bearer <token>`.
-    const MARKERS: &[(&str, bool)] = &[
-        ("authorization:", true),
-        ("authorization=", true),
-        ("\"authorization\":", true),
-        ("bearer ", false),
-        ("server_password=", false),
-        ("server_password:", false),
-        ("\"server_password\":", false),
-        ("password=", false),
-        ("password:", false),
-        ("\"password\":", false),
-        ("passwd=", false),
-        ("passwd:", false),
-        ("\"passwd\":", false),
-        ("access_token=", false),
-        ("access_token:", false),
-        ("\"access_token\":", false),
-        ("refresh_token=", false),
-        ("refresh_token:", false),
-        ("\"refresh_token\":", false),
-        ("token=", false),
-        ("token:", false),
-        ("\"token\":", false),
-        ("secret=", false),
-        ("secret:", false),
-        ("\"secret\":", false),
-        ("api_key=", false),
-        ("api_key:", false),
-        ("\"api_key\":", false),
-        ("apikey=", false),
-        ("apikey:", false),
-        ("\"apikey\":", false),
+    const KEY_STEMS: &[(&str, bool)] = &[
+        ("authorization", true),
+        ("server_password", false),
+        ("password", false),
+        ("passwd", false),
+        ("passphrase", false),
+        ("pwd", false),
+        ("access_token", false),
+        ("refresh_token", false),
+        ("token", false),
+        ("secret", false),
+        ("api_key", false),
+        ("api-key", false),
+        ("apikey", false),
     ];
 
     const AUTH_SCHEMES: &[&str] = &[
@@ -321,16 +313,49 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
         "aws4-hmac-sha256",
     ];
 
-    for &(marker, is_auth_header) in MARKERS {
+    let next_char_boundary = |s: &str, idx: usize| -> usize {
+        if idx >= s.len() {
+            s.len()
+        } else {
+            idx + s[idx..].chars().next().map_or(1, char::len_utf8)
+        }
+    };
+
+    for &(stem, is_auth_header) in KEY_STEMS {
         let mut search_from = 0;
-        loop {
+        while search_from < out.len() {
             let lower = out.to_ascii_lowercase();
-            let Some(rel) = lower[search_from..].find(marker) else {
+            let Some(rel) = lower[search_from..].find(stem) else {
                 break;
             };
-            let after_marker = search_from + rel + marker.len();
+            let key_start = search_from + rel;
+            let key_end = key_start + stem.len();
+
+            // Require a non-alphanumeric boundary before the key stem so compound
+            // keys (`session_token=`, `client_secret=`, `X-Api-Key:`, `Proxy-Authorization:`)
+            // are still redacted while unrelated words are skipped.
+            let prev_char = out[..key_start].chars().next_back();
+            let valid_before = prev_char.is_none_or(|ch| !ch.is_alphanumeric());
+            if !valid_before {
+                search_from = key_end;
+                continue;
+            }
+
             let bytes = out.as_bytes();
-            let mut val_start = after_marker;
+            let mut sep_pos = key_end;
+            // Allow an optional closing quote around JSON/quoted keys (including compound
+            // keys such as `"client_secret" : "x"` or `"x-api-key": "x"`).
+            if sep_pos < bytes.len() && matches!(bytes[sep_pos], b'"' | b'\'') {
+                sep_pos += 1;
+            }
+            while sep_pos < bytes.len() && matches!(bytes[sep_pos], b' ' | b'\t') {
+                sep_pos += 1;
+            }
+            if sep_pos >= bytes.len() || !matches!(bytes[sep_pos], b'=' | b':') {
+                search_from = key_end;
+                continue;
+            }
+            let mut val_start = sep_pos + 1;
             while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
                 val_start += 1;
             }
@@ -363,7 +388,7 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
                             || matches!(c, '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\'')
                     })
                     .map_or(out.len(), |r| val_start + r);
-                if is_auth_header {
+                if is_auth_header || out[val_start..first_end].eq_ignore_ascii_case("bearer") {
                     let first_tok = out[val_start..first_end].to_ascii_lowercase();
                     if AUTH_SCHEMES.contains(&first_tok.as_str()) {
                         let mut cred_start = first_end;
@@ -372,15 +397,25 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
                             cred_start += 1;
                         }
                         if cred_start < bytes.len() {
-                            out[cred_start..]
-                                .find(|c: char| {
-                                    c.is_whitespace()
-                                        || matches!(
-                                            c,
-                                            '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\''
-                                        )
-                                })
-                                .map_or(out.len(), |r| cred_start + r)
+                            if matches!(bytes[cred_start], b'"' | b'\'') {
+                                let q = bytes[cred_start];
+                                cred_start += 1;
+                                out[cred_start..]
+                                    .find(|c: char| {
+                                        c as u32 == u32::from(q) || matches!(c, '\n' | '\r')
+                                    })
+                                    .map_or(out.len(), |r| cred_start + r)
+                            } else {
+                                out[cred_start..]
+                                    .find(|c: char| {
+                                        c.is_whitespace()
+                                            || matches!(
+                                                c,
+                                                '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\''
+                                            )
+                                    })
+                                    .map_or(out.len(), |r| cred_start + r)
+                            }
                         } else {
                             first_end
                         }
@@ -396,8 +431,63 @@ pub(crate) fn redact_error_secrets(raw: &str) -> String {
                 out.replace_range(val_start..val_end, "[redacted]");
                 search_from = val_start + "[redacted]".len();
             } else {
-                search_from = val_start.saturating_add(1).min(out.len());
+                search_from = next_char_boundary(&out, val_start);
             }
+        }
+    }
+
+    // 2b. Standalone `Bearer <token>` occurrences outside Authorization headers.
+    let mut bearer_from = 0;
+    while bearer_from < out.len() {
+        let lower = out.to_ascii_lowercase();
+        let Some(rel) = lower[bearer_from..].find("bearer ") else {
+            break;
+        };
+        let b_idx = bearer_from + rel;
+        let prev_ok = out[..b_idx]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
+        if !prev_ok {
+            bearer_from = b_idx + "bearer ".len();
+            continue;
+        }
+        let mut val_start = b_idx + "bearer ".len();
+        let bytes = out.as_bytes();
+        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+        if val_start >= bytes.len() {
+            break;
+        }
+        let quote = match bytes[val_start] {
+            b'"' | b'\'' => {
+                let q = bytes[val_start];
+                val_start += 1;
+                Some(q)
+            }
+            _ => None,
+        };
+        if out[val_start..].starts_with("[redacted]") {
+            bearer_from = val_start + "[redacted]".len();
+            continue;
+        }
+        let val_end = if let Some(q) = quote {
+            out[val_start..]
+                .find(|c: char| c as u32 == u32::from(q) || matches!(c, '\n' | '\r'))
+                .map_or(out.len(), |r| val_start + r)
+        } else {
+            out[val_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\'')
+                })
+                .map_or(out.len(), |r| val_start + r)
+        };
+        if val_end > val_start {
+            out.replace_range(val_start..val_end, "[redacted]");
+            bearer_from = val_start + "[redacted]".len();
+        } else {
+            bearer_from = next_char_boundary(&out, val_start);
         }
     }
 
@@ -494,7 +584,15 @@ fn is_network_reason(reason: &str) -> bool {
         || reason.contains("connection refused")
         || reason.contains("actively refused")
         || reason.contains("i/o timeout")
+        || reason.contains("handshake timeout")
+        || reason.contains("connection timeout")
+        || reason.contains("connect timeout")
+        || reason.contains("dial timeout")
+        || reason.contains("network timeout")
+        || reason.contains("read timeout")
+        || reason.contains("write timeout")
         || reason.contains("timed out")
+        || reason == "timeout"
         || reason.contains("context deadline exceeded")
         || reason.contains("network is unreachable")
 }
@@ -886,6 +984,7 @@ fn render_connect_form(
         }
     } else {
         state.login.error_category = None;
+        state.login.error_field = None;
         state.login.error_technical_details = None;
         ui.ctx().data_mut(|d| {
             d.remove::<String>(last_classified_key);
@@ -1098,28 +1197,45 @@ fn render_connect_form(
         }
         ui.add_space(18.0);
 
-        // Auto-expand optional details ONCE when a passkey prompt or password field error arrives
+        // Auto-expand optional details ONCE when a password field error or passkey prompt arrives
         // (never re-locking the accordion open on every frame if the user collapses it).
         let auto_expand_key = Id::unique("login-auto-expanded-reason");
-        let current_reason = if state.login.passkey_prompt.is_some() {
-            1u8
-        } else if state.login.error_field == Some(LoginErrorField::Password) {
+        let current_reason = if state.login.error_field == Some(LoginErrorField::Password) {
             2u8
         } else if state.login.error_field == Some(LoginErrorField::ServerPassword) {
             3u8
+        } else if state.login.passkey_prompt.is_some() {
+            1u8
         } else {
             0u8
         };
         let last_reason = ui
             .ctx()
             .data(|d| d.get_temp::<u8>(auto_expand_key).unwrap_or(0));
+        let scroll_err_frames_key = Id::unique("login-err-scroll-frames");
+        let focus_new_err_field = current_reason != last_reason && current_reason >= 2;
         if current_reason != last_reason {
             if current_reason != 0 {
                 state.login.options_expanded = true;
             }
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(auto_expand_key, current_reason));
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(auto_expand_key, current_reason);
+                if focus_new_err_field {
+                    // Run focus + scroll for 2 frames so ScrollArea has the expanded content height.
+                    d.insert_temp(scroll_err_frames_key, 2u8);
+                }
+            });
         }
+        let scroll_err_frames = ui
+            .ctx()
+            .data(|d| d.get_temp::<u8>(scroll_err_frames_key).unwrap_or(0));
+        if scroll_err_frames > 0 {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(scroll_err_frames_key, scroll_err_frames - 1);
+            });
+            ui.ctx().request_repaint();
+        }
+        let should_focus_err_field = focus_new_err_field || scroll_err_frames > 0;
 
         // Collapsible "Optional details" accordion row (`#login-options`)
         if optional_details_toggle(ui, theme, state.login.options_expanded, card_w).clicked() {
@@ -1173,6 +1289,13 @@ fn render_connect_form(
                 "Account password",
                 card_w,
             );
+            if should_focus_err_field && pwd_invalid {
+                pwd_resp.request_focus();
+                pwd_resp.scroll_to_me_animation(
+                    Some(egui::Align::Center),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
             if pwd_resp.changed() && state.login.error_field == Some(LoginErrorField::Password) {
                 state.login.error_field = None;
                 state.login.error = None;
@@ -1208,6 +1331,13 @@ fn render_connect_form(
                 "Server password",
                 card_w,
             );
+            if should_focus_err_field && spwd_invalid {
+                spwd_resp.request_focus();
+                spwd_resp.scroll_to_me_animation(
+                    Some(egui::Align::Center),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
             if spwd_resp.changed()
                 && state.login.error_field == Some(LoginErrorField::ServerPassword)
             {
@@ -1351,6 +1481,7 @@ fn render_connect_form(
                 ui.ctx().data_mut(|d| {
                     d.remove::<RememberOverride>(remember_override_key);
                     d.remove::<(String, String)>(pending_submit_pair_key);
+                    d.insert_temp(auto_expand_key, 0u8);
                     d.insert_temp(hint_dirty_key, false);
                 });
                 actions.push(UiAction::ConnectSubmit {

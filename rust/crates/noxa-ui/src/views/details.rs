@@ -12,7 +12,9 @@ use crate::model::{
     AdminTab, CenterViewMode, ComposerScope, MemberEntry, PresenceStatus, ServerTabState, UiAction,
     UiState, sanitize_display_text,
 };
-use crate::theme::{Theme, ThemeId, avatar_color_for_key, blend, parse_hex_color, rgb};
+use crate::theme::{
+    Theme, ThemeId, avatar_color_for_key, blend, parse_hex_color, readable_role_color, rgb,
+};
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button_sized, inline_icon,
     named_region, paint_avatar, paint_icon, paint_status_dot,
@@ -214,9 +216,7 @@ fn render_room_overview(
 ) {
     let c = &theme.colors;
     let active_ch_id = srv.active_channel_id;
-    let ch_info = srv
-        .active_channel()
-        .map(|ch| (ch.name.clone(), ch.topic.clone(), ch.locked, ch.recording));
+    let ch_info = srv.active_channel().cloned();
 
     let in_room: Vec<MemberEntry> = srv
         .members
@@ -247,13 +247,13 @@ fn render_room_overview(
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(16, 14))
                 .show(ui, |ui| {
-                    // 2. Room name + topic
-                    let (room_name, topic, locked, recording) = match ch_info {
-                        Some((name, topic, locked, recording)) => (
-                            sanitize_display_text(&name),
-                            sanitize_display_text(&topic),
-                            locked,
-                            recording,
+                    // 2. Room name + topic + access summary (`INTERFACE-GAPS.md` #245)
+                    let (room_name, topic, locked, recording) = match &ch_info {
+                        Some(ch) => (
+                            sanitize_display_text(&ch.name),
+                            sanitize_display_text(&ch.topic),
+                            ch.locked,
+                            ch.recording,
                         ),
                         None => (
                             "Room details".to_owned(),
@@ -276,6 +276,45 @@ fn render_room_overview(
                             badge_pill(ui, theme, "REC", BadgeTone::Danger);
                         }
                     });
+                    if let Some(ch) = &ch_info {
+                        let mut access_tags: Vec<(String, BadgeTone)> = Vec::new();
+                        if ch.kind == crate::model::ChannelKind::Text {
+                            access_tags.push(("Text channel".to_owned(), BadgeTone::Neutral));
+                        }
+                        if ch.password_protected {
+                            access_tags.push(("Password protected".to_owned(), BadgeTone::Warn));
+                        }
+                        if ch.locked {
+                            access_tags.push(("Locked".to_owned(), BadgeTone::Neutral));
+                        }
+                        if ch.access_denied {
+                            access_tags.push(("Access restricted".to_owned(), BadgeTone::Danger));
+                        }
+                        if ch.user_limit > 0 {
+                            let tone = if in_room.len() >= ch.user_limit as usize {
+                                BadgeTone::Warn
+                            } else {
+                                BadgeTone::Neutral
+                            };
+                            access_tags
+                                .push((format!("Limit {}/{}", in_room.len(), ch.user_limit), tone));
+                        }
+                        if ch.slow_mode_secs > 0 {
+                            access_tags.push((
+                                format!("Slow mode {}s", ch.slow_mode_secs),
+                                BadgeTone::Neutral,
+                            ));
+                        }
+                        if !access_tags.is_empty() {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                for (tag, tone) in &access_tags {
+                                    badge_pill(ui, theme, tag, *tone);
+                                }
+                            });
+                        }
+                    }
                     ui.add_space(6.0);
                     let subtitle = if !topic.is_empty() {
                         topic
@@ -533,7 +572,9 @@ fn render_member_group(
             let text_right = row_rect.right() - 26.0;
             let max_text_w = (text_right - text_left).max(40.0);
 
-            let name_col = parse_hex_color(&member.role_color_hex).unwrap_or(c.text);
+            let name_col = parse_hex_color(&member.role_color_hex)
+                .map(|col| readable_role_color(col, theme))
+                .unwrap_or(c.text);
             let mut name_job = egui::text::LayoutJob::single_section(
                 nick,
                 egui::TextFormat::simple(
@@ -665,11 +706,11 @@ fn render_member_inspector(
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 if !member.role_name.is_empty() {
-                                    badge_pill(
+                                    render_role_chip(
                                         ui,
                                         theme,
                                         &sanitize_display_text(&member.role_name),
-                                        BadgeTone::Accent,
+                                        &member.role_color_hex,
                                     );
                                 }
                                 if member.streaming {
@@ -727,6 +768,39 @@ fn render_member_inspector(
                             .size(theme.typography.xs)
                             .color(c.text_dim),
                         );
+                        if member.voice_channel_id > 0
+                            && let Some(ch) = srv
+                                .channels
+                                .iter()
+                                .find(|ch| ch.id == member.voice_channel_id)
+                        {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Channel: {}",
+                                    sanitize_display_text(&ch.name)
+                                ))
+                                .size(theme.typography.xs)
+                                .color(c.text_dim),
+                            );
+                        }
+                        if member.server_muted || member.muted || member.deafened {
+                            let audio_state = if member.deafened {
+                                "Deafened"
+                            } else if member.server_muted {
+                                "Server muted"
+                            } else {
+                                "Microphone muted"
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("Audio: {audio_state}"))
+                                    .size(theme.typography.xs)
+                                    .color(if member.server_muted || member.deafened {
+                                        c.danger
+                                    } else {
+                                        c.text_dim
+                                    }),
+                            );
+                        }
                         if !srv.server_version.is_empty() {
                             ui.label(
                                 egui::RichText::new(format!(
@@ -737,7 +811,13 @@ fn render_member_inspector(
                                 .color(c.text_faint),
                             );
                         }
-                        if let Some(ms) = srv.latency_ms {
+                        // Only show local RTT latency on the user's own card — never attribute
+                        // our own server ping to another member (`INTERFACE-GAPS.md` #152).
+                        if member.is_self
+                            && srv.connected
+                            && !srv.reconnecting
+                            && let Some(ms) = srv.latency_ms
+                        {
                             ui.label(
                                 egui::RichText::new(format!(
                                     "Latency: {ms} ms ({})",
@@ -774,11 +854,11 @@ fn render_member_inspector(
                                     .color(c.text_faint),
                             );
                         } else {
-                            badge_pill(
+                            render_role_chip(
                                 ui,
                                 theme,
                                 &sanitize_display_text(&member.role_name),
-                                BadgeTone::Neutral,
+                                &member.role_color_hex,
                             );
                         }
                         ui.add_space(6.0);
@@ -787,5 +867,24 @@ fn render_member_inspector(
                         }
                     });
                 });
+        });
+}
+
+fn render_role_chip(ui: &mut Ui, theme: &Theme, role_name: &str, role_color_hex: &str) {
+    let c = &theme.colors;
+    let role_col = parse_hex_color(role_color_hex)
+        .map(|col| readable_role_color(col, theme))
+        .unwrap_or(c.accent);
+    egui::Frame::NONE
+        .fill(role_col.gamma_multiply(0.16))
+        .stroke(Stroke::new(1.0, role_col.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(role_name)
+                    .font(theme.typography.semibold_font(theme.typography.xs))
+                    .color(role_col),
+            );
         });
 }

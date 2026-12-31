@@ -12,10 +12,10 @@ use egui::{
 
 use crate::animations::AnimationClock;
 use crate::model::{
-    AdminTab, CenterViewMode, ChannelKind, ConnectionQuality, MemberEntry, ServerTabState,
-    SettingsTab, UiAction, UiState, sanitize_display_text, server_initial,
+    AdminTab, CenterViewMode, ChannelKind, ConnectionQuality, MemberEntry, PresenceStatus,
+    ServerTabState, SettingsTab, UiAction, UiState, sanitize_display_text, server_initial,
 };
-use crate::theme::{Theme, avatar_color_for_key, parse_hex_color, rgb};
+use crate::theme::{Theme, avatar_color_for_key, parse_hex_color, readable_role_color, rgb};
 use crate::widgets::{
     ButtonVariant, ContextMenuItem, Icon, button, context_menu_items, icon_button_dock,
     icon_button_sized, inline_icon, named_region, paint_avatar, paint_icon, paint_noxa_logo_image,
@@ -25,6 +25,91 @@ use crate::widgets::{
 const LEAVE_VOICE_BG: Color32 = rgb(0x8a2635);
 const LEAVE_VOICE_HOVER: Color32 = rgb(0xac3043);
 const LEAVE_VOICE_BORDER: Color32 = rgb(0xb43d50);
+
+#[derive(Clone)]
+enum TreeRowKind {
+    VoiceChannel {
+        id: i64,
+        parent_id: i64,
+        collapsed: bool,
+        expandable: bool,
+        is_mine: bool,
+    },
+    Member {
+        uid: String,
+        channel_id: i64,
+    },
+    TextChannel {
+        id: i64,
+    },
+}
+
+struct TreeRowNav {
+    id: Id,
+    kind: TreeRowKind,
+    rect: Rect,
+}
+
+fn voice_ch_row_id(tab_id: &str, ch_id: i64) -> Id {
+    Id::unique(("sidebar-voice-ch", tab_id, ch_id))
+}
+
+fn member_row_id(tab_id: &str, ch_id: i64, uid: &str, client_id: &str) -> Id {
+    Id::unique(("sidebar-member", tab_id, ch_id, uid, client_id))
+}
+
+fn text_ch_row_id(tab_id: &str, ch_id: i64) -> Id {
+    Id::unique(("sidebar-text-ch", tab_id, ch_id))
+}
+
+fn show_row_context_menu(
+    resp: &egui::Response,
+    open_by_kbd: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    // Keep pointer-opened menus anchored to their opening pointer position even if the
+    // pointer later leaves the viewport, and keep keyboard-opened (`Shift+F10`) menus
+    // anchored to the focused row for their entire lifetime (`egui::Popup::position_of_id`).
+    let popup_id = egui::Popup::default_response_id(resp);
+    let open_by_ptr = resp.secondary_clicked() && resp.ctx.pointer_hover_pos().is_some();
+    let keep_ptr_anchor =
+        !open_by_kbd && (open_by_ptr || egui::Popup::position_of_id(&resp.ctx, popup_id).is_some());
+    let mut popup =
+        egui::Popup::menu(resp).open_memory(if resp.secondary_clicked() || open_by_kbd {
+            Some(egui::SetOpenCommand::Bool(true))
+        } else if resp.clicked() {
+            Some(egui::SetOpenCommand::Bool(false))
+        } else {
+            None
+        });
+    if keep_ptr_anchor {
+        popup = popup.at_pointer_fixed();
+    }
+    popup.show(add_contents);
+}
+
+fn member_hover_status(member: &MemberEntry) -> &'static str {
+    if member.deafened {
+        "Deafened"
+    } else if member.server_muted {
+        "Server muted"
+    } else if member.muted {
+        "Microphone muted"
+    } else if member.streaming {
+        "Streaming live"
+    } else if member.speaking {
+        "Speaking"
+    } else if member.voice_channel_id > 0 {
+        "In voice"
+    } else {
+        match member.presence {
+            PresenceStatus::Online => "Online (Lobby)",
+            PresenceStatus::Away => "Away",
+            PresenceStatus::Busy => "Busy",
+            PresenceStatus::Offline => "Offline",
+        }
+    }
+}
 
 /// Render the left sidebar panel for the active server tab.
 pub fn render(
@@ -376,7 +461,17 @@ pub fn render(
                                     ui.add_space(4.0);
                                 }
 
-                                let filter = srv.channel_filter.trim().to_ascii_lowercase();
+                                let filter = srv.channel_filter.trim().to_lowercase();
+
+                                // Locate the Home channel (`system_kind == "home"`) so lobby members
+                                // (`voice_channel_id == 0`) appear under Home (`INTERFACE-GAPS.md` #159).
+                                let home_channel_id = srv
+                                    .channels
+                                    .iter()
+                                    .find(|ch| {
+                                        ch.kind == ChannelKind::Voice && ch.system_kind == "home"
+                                    })
+                                    .map(|ch| ch.id);
 
                                 let mut voice_members: HashMap<i64, Vec<&MemberEntry>> =
                                     HashMap::new();
@@ -386,24 +481,48 @@ pub fn render(
                                             .entry(m.voice_channel_id)
                                             .or_default()
                                             .push(m);
+                                    } else if m.presence != PresenceStatus::Offline
+                                        && let Some(home_id) = home_channel_id
+                                    {
+                                        voice_members.entry(home_id).or_default().push(m);
                                     }
                                 }
                                 for list in voice_members.values_mut() {
                                     list.sort_by(|a, b| {
                                         a.nickname
-                                            .to_ascii_lowercase()
-                                            .cmp(&b.nickname.to_ascii_lowercase())
+                                            .to_lowercase()
+                                            .cmp(&b.nickname.to_lowercase())
                                             .then_with(|| a.unique_id.cmp(&b.unique_id))
                                     });
                                 }
 
                                 // Track parent->child voice channel links so leaf channels hide chevrons
+                                // and collapsed parents roll up descendant unread/mention counts (`#247`).
                                 let mut has_voice_children: HashSet<i64> = HashSet::new();
                                 let mut parent_by_id: HashMap<i64, i64> = HashMap::new();
                                 for ch in &srv.channels {
                                     parent_by_id.insert(ch.id, ch.parent_id);
                                     if ch.kind == ChannelKind::Voice && ch.parent_id > 0 {
                                         has_voice_children.insert(ch.parent_id);
+                                    }
+                                }
+                                let mut descendant_unread: HashMap<i64, (u32, u32)> =
+                                    HashMap::new();
+                                for ch in &srv.channels {
+                                    if ch.kind != ChannelKind::Voice
+                                        || (ch.unread_count == 0 && ch.mention_count == 0)
+                                    {
+                                        continue;
+                                    }
+                                    let mut visited = HashSet::from([ch.id]);
+                                    let mut cur = ch.parent_id;
+                                    let mut guard = 0;
+                                    while cur > 0 && visited.insert(cur) && guard < 64 {
+                                        let entry = descendant_unread.entry(cur).or_insert((0, 0));
+                                        entry.0 = entry.0.saturating_add(ch.unread_count);
+                                        entry.1 = entry.1.saturating_add(ch.mention_count);
+                                        cur = parent_by_id.get(&cur).copied().unwrap_or(0);
+                                        guard += 1;
                                     }
                                 }
 
@@ -418,15 +537,17 @@ pub fn render(
                                             .get(&ch.id)
                                             .map(Vec::as_slice)
                                             .unwrap_or(&[]);
-                                        if ch.name.to_ascii_lowercase().contains(&filter)
+                                        if ch.name.to_lowercase().contains(&filter)
                                             || members_here.iter().any(|m| {
-                                                m.nickname.to_ascii_lowercase().contains(&filter)
+                                                m.nickname.to_lowercase().contains(&filter)
                                             })
                                         {
                                             let mut cur = ch.id;
                                             let mut guard = 0;
-                                            while cur > 0 && guard < 16 {
-                                                visible_voice_ids.insert(cur);
+                                            while cur > 0 && guard < 64 {
+                                                if !visible_voice_ids.insert(cur) {
+                                                    break;
+                                                }
                                                 cur = parent_by_id.get(&cur).copied().unwrap_or(0);
                                                 guard += 1;
                                             }
@@ -439,6 +560,7 @@ pub fn render(
                                 let mut select_channel = None;
                                 let mut inspect_member = None;
                                 let mut deferred_actions: Vec<UiAction> = Vec::new();
+                                let mut tree_rows: Vec<TreeRowNav> = Vec::new();
                                 let mut hide_below: Option<u8> = None;
                                 let mut rendered_voice_count = 0usize;
 
@@ -471,12 +593,25 @@ pub fn render(
                                     // indent OUTSIDE the row fill, min-height 30, 14px/500 name,
                                     // leaf chevron hidden (12px alignment slot kept), no "0" count.
                                     let avail_w = ui.available_width();
-                                    let (outer_rect, row_resp) =
-                                        ui.allocate_exact_size(vec2(avail_w, 30.0), Sense::click());
+                                    let row_id = voice_ch_row_id(&srv.tab_id, ch.id);
+                                    let (outer_rect, _) =
+                                        ui.allocate_exact_size(vec2(avail_w, 30.0), Sense::hover());
+                                    let row_resp = ui.interact(outer_rect, row_id, Sense::click());
                                     let row_rect = Rect::from_min_max(
                                         pos2(outer_rect.left() + indent, outer_rect.top()),
                                         outer_rect.max,
                                     );
+                                    tree_rows.push(TreeRowNav {
+                                        id: row_id,
+                                        kind: TreeRowKind::VoiceChannel {
+                                            id: ch.id,
+                                            parent_id: ch.parent_id,
+                                            collapsed: ch.collapsed,
+                                            expandable,
+                                            is_mine,
+                                        },
+                                        rect: row_rect,
+                                    });
                                     let chev_rect = Rect::from_center_size(
                                         pos2(row_rect.left() + 12.0, row_rect.center().y),
                                         vec2(14.0, 14.0),
@@ -537,6 +672,14 @@ pub fn render(
                                             CornerRadius::same(4),
                                             fill,
                                         );
+                                        if row_resp.has_focus() {
+                                            ui.painter().rect_stroke(
+                                                row_rect.shrink(1.0),
+                                                CornerRadius::same(4),
+                                                Stroke::new(2.0, c.border_accent),
+                                                StrokeKind::Inside,
+                                            );
+                                        }
                                         if is_mine {
                                             let bar_r = Rect::from_min_max(
                                                 row_rect.min,
@@ -602,15 +745,20 @@ pub fn render(
                                             );
                                         }
 
-                                        // Right-aligned trailing indicators: count (hidden at 0), unread pill, recording dot
+                                        // Right-aligned trailing indicators: voice occupancy (excluding
+                                        // lobby users displayed under Home), unread pill, recording dot.
+                                        let voice_occupancy = members_here
+                                            .iter()
+                                            .filter(|m| m.voice_channel_id == ch.id)
+                                            .count();
                                         let mut right_x = row_rect.right() - 8.0;
-                                        if !members_here.is_empty() || ch.user_limit > 0 {
+                                        if voice_occupancy > 0 || ch.user_limit > 0 {
                                             let full = ch.user_limit > 0
-                                                && members_here.len() >= ch.user_limit as usize;
+                                                && voice_occupancy >= ch.user_limit as usize;
                                             let occ = if ch.user_limit > 0 {
-                                                format!("{}/{}", members_here.len(), ch.user_limit)
+                                                format!("{voice_occupancy}/{}", ch.user_limit)
                                             } else {
-                                                members_here.len().to_string()
+                                                voice_occupancy.to_string()
                                             };
                                             let occ_col = if full { c.warn } else { c.text_dim };
                                             let g_occ = ui.painter().layout_no_wrap(
@@ -630,18 +778,32 @@ pub fn render(
                                             right_x -= ow + 6.0;
                                         }
 
-                                        if ch.mention_count > 0 || ch.unread_count > 0 {
-                                            let count = if ch.mention_count > 0 {
-                                                ch.mention_count
+                                        let (display_unread, display_mentions) =
+                                            if ch.collapsed && filter.is_empty() {
+                                                let (du, dm) = descendant_unread
+                                                    .get(&ch.id)
+                                                    .copied()
+                                                    .unwrap_or((0, 0));
+                                                (
+                                                    ch.unread_count.saturating_add(du),
+                                                    ch.mention_count.saturating_add(dm),
+                                                )
                                             } else {
-                                                ch.unread_count
+                                                (ch.unread_count, ch.mention_count)
+                                            };
+
+                                        if display_mentions > 0 || display_unread > 0 {
+                                            let count = if display_mentions > 0 {
+                                                display_mentions
+                                            } else {
+                                                display_unread
                                             };
                                             let text = if count > 99 {
                                                 "99+".to_owned()
                                             } else {
                                                 count.to_string()
                                             };
-                                            let is_m = ch.mention_count > 0;
+                                            let is_m = display_mentions > 0;
                                             let fg = if is_m { c.accent } else { c.text_dim };
                                             let g_u = ui.painter().layout_no_wrap(
                                                 text,
@@ -732,10 +894,14 @@ pub fn render(
                                         } else if r.clicked() {
                                             select_channel = Some(ch.id);
                                         }
-                                        // Right-click channel context menu
+                                        // Right-click or Shift+F10 channel context menu (`INTERFACE-GAPS.md` #150)
+                                        let open_ctx_kbd = r.has_focus()
+                                            && ui.input_mut(|i| {
+                                                i.consume_key(egui::Modifiers::SHIFT, Key::F10)
+                                            });
                                         let ch_id = ch.id;
                                         let ch_name_menu = safe_ch_name.clone();
-                                        r.context_menu(|ui| {
+                                        show_row_context_menu(&r, open_ctx_kbd, |ui| {
                                             let mut items = vec![
                                                 ContextMenuItem {
                                                     id: if is_mine {
@@ -819,7 +985,10 @@ pub fn render(
                                     }
 
                                     // Render connected voice members beneath channel with 1px `#20313e` guide line
-                                    if !ch.collapsed && !members_here.is_empty() {
+                                    // (also show matching members inside collapsed channels while filtering).
+                                    if (!ch.collapsed || !filter.is_empty())
+                                        && !members_here.is_empty()
+                                    {
                                         let guide_x = row_rect.left() + 18.0;
                                         let mem_block_top = ui.cursor().top() + 2.0;
                                         let mut mem_block_bottom = mem_block_top;
@@ -833,10 +1002,18 @@ pub fn render(
                                             let is_inspected = srv.selected_member_uid.as_deref()
                                                 == Some(member.unique_id.as_str());
                                             let m_avail = ui.available_width();
-                                            let (m_outer, m_resp) = ui.allocate_exact_size(
-                                                vec2(m_avail, 36.0),
-                                                Sense::click(),
+                                            let m_row_id = member_row_id(
+                                                &srv.tab_id,
+                                                ch.id,
+                                                &member.unique_id,
+                                                &member.client_id,
                                             );
+                                            let (m_outer, _) = ui.allocate_exact_size(
+                                                vec2(m_avail, 36.0),
+                                                Sense::hover(),
+                                            );
+                                            let m_resp =
+                                                ui.interact(m_outer, m_row_id, Sense::click());
                                             m_resp.widget_info(|| {
                                                 WidgetInfo::selected(
                                                     Role::ListItem,
@@ -850,6 +1027,14 @@ pub fn render(
                                                 pos2(guide_x + 7.0, m_outer.top() + 1.0),
                                                 pos2(m_outer.right(), m_outer.bottom() - 1.0),
                                             );
+                                            tree_rows.push(TreeRowNav {
+                                                id: m_row_id,
+                                                kind: TreeRowKind::Member {
+                                                    uid: member.unique_id.clone(),
+                                                    channel_id: ch.id,
+                                                },
+                                                rect: m_rect,
+                                            });
                                             let m_hot = m_resp.hovered();
                                             if ui.is_rect_visible(m_rect) {
                                                 if is_inspected || m_hot {
@@ -877,8 +1062,11 @@ pub fn render(
                                                         .unwrap_or_else(|| {
                                                             avatar_color_for_key(&member.unique_id)
                                                         });
-                                                let show_plasma =
-                                                    member.speaking && !member.muted && is_mine;
+                                                let show_plasma = member.speaking
+                                                    && !member.muted
+                                                    && is_mine
+                                                    && member.voice_channel_id == ch.id
+                                                    && member.voice_channel_id > 0;
                                                 paint_avatar(
                                                     ui,
                                                     theme,
@@ -963,6 +1151,7 @@ pub fn render(
                                                     c.text_dim.gamma_multiply(pulse)
                                                 } else {
                                                     parse_hex_color(&member.role_color_hex)
+                                                        .map(|col| readable_role_color(col, theme))
                                                         .unwrap_or(c.text_dim)
                                                 };
                                                 let name_x = m_rect.left() + 40.0;
@@ -999,6 +1188,64 @@ pub fn render(
                                             if m_resp.clicked() {
                                                 inspect_member = Some(member.unique_id.clone());
                                             }
+                                            let open_m_ctx_kbd = m_resp.has_focus()
+                                                && ui.input_mut(|i| {
+                                                    i.consume_key(egui::Modifiers::SHIFT, Key::F10)
+                                                });
+                                            // Member hover card (`INTERFACE-GAPS.md` #243), suppressed
+                                            // while any popup/context menu is open so it never paints over menus.
+                                            let m_resp = if !egui::Popup::is_any_open(ui.ctx()) {
+                                                let hover_nick = safe_nick.clone();
+                                                let hover_role =
+                                                    sanitize_display_text(&member.role_name);
+                                                let hover_role_col =
+                                                    parse_hex_color(&member.role_color_hex)
+                                                        .map(|col| readable_role_color(col, theme));
+                                                let hover_status = member_hover_status(member);
+                                                let hover_uid = member.unique_id.clone();
+                                                m_resp.on_hover_ui(|ui| {
+                                                    ui.set_max_width(220.0);
+                                                    ui.label(
+                                                        egui::RichText::new(&hover_nick)
+                                                            .font(
+                                                                theme.typography.semibold_font(
+                                                                    theme.typography.sm,
+                                                                ),
+                                                            )
+                                                            .color(
+                                                                hover_role_col.unwrap_or(c.text),
+                                                            ),
+                                                    );
+                                                    if !hover_role.is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new(&hover_role)
+                                                                .size(theme.typography.xs)
+                                                                .color(
+                                                                    hover_role_col
+                                                                        .unwrap_or(c.accent),
+                                                                ),
+                                                        );
+                                                    }
+                                                    ui.label(
+                                                        egui::RichText::new(hover_status)
+                                                            .size(theme.typography.xs)
+                                                            .color(c.text_dim),
+                                                    );
+                                                    if !hover_uid.is_empty() {
+                                                        let short_uid: String =
+                                                            hover_uid.chars().take(16).collect();
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "UID: {short_uid}"
+                                                            ))
+                                                            .font(theme.typography.mono_font(10.5))
+                                                            .color(c.text_faint),
+                                                        );
+                                                    }
+                                                })
+                                            } else {
+                                                m_resp
+                                            };
 
                                             // Member right-click context menu
                                             let uid_menu = member.unique_id.clone();
@@ -1006,7 +1253,7 @@ pub fn render(
                                             let nick_menu = safe_nick.clone();
                                             let is_self_menu = member.is_self;
                                             let is_server_muted_menu = member.server_muted;
-                                            m_resp.context_menu(|ui| {
+                                            show_row_context_menu(&m_resp, open_m_ctx_kbd, |ui| {
                                                 let mut items = vec![ContextMenuItem {
                                                     id: "info".to_owned(),
                                                     label: "Member info".to_owned(),
@@ -1147,7 +1394,7 @@ pub fn render(
                                     .filter(|ch| ch.kind == ChannelKind::Text)
                                     .filter(|ch| {
                                         filter.is_empty()
-                                            || ch.name.to_ascii_lowercase().contains(&filter)
+                                            || ch.name.to_lowercase().contains(&filter)
                                     })
                                     .collect();
                                 if !text_channels.is_empty() {
@@ -1174,8 +1421,15 @@ pub fn render(
                                             && srv.center_mode != CenterViewMode::Stage
                                             && srv.active_channel_id == ch.id;
                                         let w = ui.available_width();
-                                        let (rect, resp) =
-                                            ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+                                        let t_row_id = text_ch_row_id(&srv.tab_id, ch.id);
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                                        let resp = ui.interact(rect, t_row_id, Sense::click());
+                                        tree_rows.push(TreeRowNav {
+                                            id: t_row_id,
+                                            kind: TreeRowKind::TextChannel { id: ch.id },
+                                            rect,
+                                        });
                                         resp.widget_info(|| {
                                             WidgetInfo::selected(
                                                 Role::Tab,
@@ -1197,6 +1451,14 @@ pub fn render(
                                                 CornerRadius::same(6),
                                                 fill,
                                             );
+                                            if resp.has_focus() {
+                                                ui.painter().rect_stroke(
+                                                    rect.shrink(1.0),
+                                                    CornerRadius::same(6),
+                                                    Stroke::new(2.0, c.border_accent),
+                                                    StrokeKind::Inside,
+                                                );
+                                            }
                                             paint_icon(
                                                 ui,
                                                 Icon::Hash,
@@ -1253,7 +1515,7 @@ pub fn render(
                                                 ),
                                             );
                                             let g_n = ui.painter().layout_no_wrap(
-                                                safe_ch_name,
+                                                safe_ch_name.clone(),
                                                 theme.typography.medium_font(13.5),
                                                 fg,
                                             );
@@ -1266,10 +1528,214 @@ pub fn render(
                                                 fg,
                                             );
                                         }
-                                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
-                                        {
+                                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                        if resp.clicked() {
                                             select_channel = Some(ch.id);
                                         }
+                                        let open_t_ctx_kbd = resp.has_focus()
+                                            && ui.input_mut(|i| {
+                                                i.consume_key(egui::Modifiers::SHIFT, Key::F10)
+                                            });
+                                        // Right-click / Shift+F10 text channel context menu (`INTERFACE-GAPS.md` #153)
+                                        let ch_id = ch.id;
+                                        let ch_name_menu = safe_ch_name.clone();
+                                        let can_delete = ch_id > 0 && ch.system_kind.is_empty();
+                                        show_row_context_menu(&resp, open_t_ctx_kbd, |ui| {
+                                            let mut items = vec![
+                                                ContextMenuItem {
+                                                    id: "open_chat".to_owned(),
+                                                    label: "Open channel chat".to_owned(),
+                                                    danger: false,
+                                                    enabled: true,
+                                                },
+                                                ContextMenuItem {
+                                                    id: "invites".to_owned(),
+                                                    label: "Channel invites…".to_owned(),
+                                                    danger: false,
+                                                    enabled: true,
+                                                },
+                                                ContextMenuItem {
+                                                    id: "copy_id".to_owned(),
+                                                    label: "Copy channel ID".to_owned(),
+                                                    danger: false,
+                                                    enabled: true,
+                                                },
+                                                ContextMenuItem {
+                                                    id: "copy_addr".to_owned(),
+                                                    label: "Copy server address".to_owned(),
+                                                    danger: false,
+                                                    enabled: true,
+                                                },
+                                            ];
+                                            if can_delete {
+                                                items.push(ContextMenuItem {
+                                                    id: "delete_ch".to_owned(),
+                                                    label: "Delete channel…".to_owned(),
+                                                    danger: true,
+                                                    enabled: true,
+                                                });
+                                            }
+                                            if let Some(act) = context_menu_items(ui, theme, &items)
+                                            {
+                                                match act.as_str() {
+                                                    "open_chat" => select_channel = Some(ch_id),
+                                                    "invites" => {
+                                                        select_channel = Some(ch_id);
+                                                        deferred_actions.push(
+                                                            UiAction::OpenAdminPanel(
+                                                                AdminTab::ChannelInvites,
+                                                            ),
+                                                        );
+                                                    }
+                                                    "copy_id" => deferred_actions.push(
+                                                        UiAction::CopyText(ch_id.to_string()),
+                                                    ),
+                                                    "copy_addr" => deferred_actions
+                                                        .push(UiAction::CopyText(srv.addr.clone())),
+                                                    "delete_ch" => deferred_actions.push(
+                                                        UiAction::DeleteChannelPrompt {
+                                                            channel_id: ch_id,
+                                                            channel_name: ch_name_menu.clone(),
+                                                        },
+                                                    ),
+                                                    _ => {}
+                                                }
+                                                ui.close();
+                                            }
+                                        });
+                                    }
+                                }
+
+                                // Channel tree keyboard navigation (`INTERFACE-GAPS.md` #150):
+                                // ArrowUp/Down/Left/Right, Home/End, Enter (Shift+Enter joins voice).
+                                if !tree_rows.is_empty()
+                                    && !egui::Popup::is_any_open(ui.ctx())
+                                    && let Some(focused_id) = ui.ctx().memory(|m| m.focused())
+                                    && let Some(pos) =
+                                        tree_rows.iter().position(|row| row.id == focused_id)
+                                {
+                                    // Lock directional arrow focus on the focused tree row so egui's
+                                    // `Focus::end_pass` does not ALSO advance focus a second time.
+                                    ui.ctx().memory_mut(|m| {
+                                        m.set_focus_lock_filter(
+                                            focused_id,
+                                            egui::EventFilter {
+                                                vertical_arrows: true,
+                                                horizontal_arrows: true,
+                                                ..Default::default()
+                                            },
+                                        );
+                                    });
+                                    // Consume `Shift+Enter` BEFORE unmodified `Enter` because egui's
+                                    // logical modifier matching lets `Modifiers::NONE` match `Shift+Enter`.
+                                    let (up, down, left, right, home, end, shift_enter, enter) = ui
+                                        .input_mut(|i| {
+                                            (
+                                                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                                                i.consume_key(
+                                                    egui::Modifiers::NONE,
+                                                    Key::ArrowDown,
+                                                ),
+                                                i.consume_key(
+                                                    egui::Modifiers::NONE,
+                                                    Key::ArrowLeft,
+                                                ),
+                                                i.consume_key(
+                                                    egui::Modifiers::NONE,
+                                                    Key::ArrowRight,
+                                                ),
+                                                i.consume_key(egui::Modifiers::NONE, Key::Home),
+                                                i.consume_key(egui::Modifiers::NONE, Key::End),
+                                                i.consume_key(egui::Modifiers::SHIFT, Key::Enter),
+                                                i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                                            )
+                                        });
+                                    let mut move_focus_idx: Option<usize> = None;
+                                    if down {
+                                        move_focus_idx = Some((pos + 1).min(tree_rows.len() - 1));
+                                    } else if up {
+                                        move_focus_idx = Some(pos.saturating_sub(1));
+                                    } else if home {
+                                        move_focus_idx = Some(0);
+                                    } else if end {
+                                        move_focus_idx = Some(tree_rows.len() - 1);
+                                    } else if left {
+                                        match &tree_rows[pos].kind {
+                                            TreeRowKind::VoiceChannel {
+                                                id,
+                                                parent_id,
+                                                collapsed,
+                                                expandable,
+                                                ..
+                                            } => {
+                                                if *expandable && !*collapsed {
+                                                    toggle_collapse = Some(*id);
+                                                } else if *parent_id > 0
+                                                    && let Some(p_idx) =
+                                                        tree_rows.iter().position(|r| {
+                                                            r.id == voice_ch_row_id(
+                                                                &srv.tab_id,
+                                                                *parent_id,
+                                                            )
+                                                        })
+                                                {
+                                                    move_focus_idx = Some(p_idx);
+                                                }
+                                            }
+                                            TreeRowKind::Member { channel_id, .. } => {
+                                                if let Some(p_idx) =
+                                                    tree_rows.iter().position(|r| {
+                                                        r.id == voice_ch_row_id(
+                                                            &srv.tab_id,
+                                                            *channel_id,
+                                                        )
+                                                    })
+                                                {
+                                                    move_focus_idx = Some(p_idx);
+                                                }
+                                            }
+                                            TreeRowKind::TextChannel { .. } => {}
+                                        }
+                                    } else if right {
+                                        if let TreeRowKind::VoiceChannel {
+                                            id,
+                                            collapsed,
+                                            expandable,
+                                            ..
+                                        } = tree_rows[pos].kind
+                                        {
+                                            if expandable && collapsed {
+                                                toggle_collapse = Some(id);
+                                            } else if expandable && pos + 1 < tree_rows.len() {
+                                                move_focus_idx = Some(pos + 1);
+                                            }
+                                        }
+                                    } else if shift_enter || enter {
+                                        match &tree_rows[pos].kind {
+                                            TreeRowKind::VoiceChannel { id, is_mine, .. } => {
+                                                if shift_enter && !*is_mine {
+                                                    join_voice = Some(*id);
+                                                    // Suppress egui's synthesized primary click on Shift+Enter.
+                                                    if select_channel == Some(*id) {
+                                                        select_channel = None;
+                                                    }
+                                                } else {
+                                                    select_channel = Some(*id);
+                                                }
+                                            }
+                                            TreeRowKind::Member { uid, .. } => {
+                                                inspect_member = Some(uid.clone());
+                                            }
+                                            TreeRowKind::TextChannel { id } => {
+                                                select_channel = Some(*id);
+                                            }
+                                        }
+                                    }
+                                    if let Some(next_idx) = move_focus_idx
+                                        && let Some(next_row) = tree_rows.get(next_idx)
+                                    {
+                                        ui.ctx().memory_mut(|m| m.request_focus(next_row.id));
+                                        ui.scroll_to_rect(next_row.rect, None);
                                     }
                                 }
 
@@ -1702,9 +2168,10 @@ fn render_voice_dock(
                         });
                     });
                 });
-                // Quality text (replaces chart icon button, matching Go `call-connection.css`)
+                // Quality text (replaces chart icon button, matching Go `call-connection.css`).
+                // Never show "good" while disconnected or reconnecting (`REVIEW-581.md`).
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if srv.latency_ms.is_some() {
+                    if srv.connected && !srv.reconnecting && srv.latency_ms.is_some() {
                         let q_col = match quality {
                             ConnectionQuality::Good => c.accent,
                             ConnectionQuality::Fair => c.warn,
