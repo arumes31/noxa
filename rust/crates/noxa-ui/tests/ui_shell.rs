@@ -6561,8 +6561,9 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
     // Win+Delete is a shortcut: egui does not see the Win key.
     for (key, spec, expected) in [
         (Key::Escape, "F9", "Win+E"),
+        (Key::Escape, "Win+Delete", "Win+E"),
         (Key::Delete, "Win+Delete", "Win+Delete"),
-        (Key::Delete, "F9", ""),
+        (Key::Delete, "Win+E", ""),
     ] {
         let mut all_up = raw_input_sized(sz.0, sz.1);
         all_up.events.push(Event::WindowFocused(false));
