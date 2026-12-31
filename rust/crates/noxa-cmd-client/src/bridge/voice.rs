@@ -685,7 +685,6 @@ impl ClientUiBridge {
             tab_id = srv.tab_id.clone();
             call.screen_sharing = false;
         }
-        self.release_capture_lease_for_tab(&tab_id);
         if let Some(cm) = self.tab_or_active_cm(&tab_id) {
             let _ = self.spawn_task(async move {
                 let _ = set_screen_share(&cm, false).await;
@@ -752,7 +751,6 @@ impl ClientUiBridge {
             None
         };
         if let Some(ref tid) = tab_id {
-            self.release_capture_lease_for_tab(tid);
             self.record_committed_voice(tid, 0, None);
         }
         self.sync_voice_controllers();
@@ -1534,18 +1532,6 @@ impl ClientUiBridge {
                     ToastTone::Info,
                 );
             }
-        }
-    }
-
-    pub(super) fn release_capture_lease_for_tab(&mut self, tab_id: &str) {
-        if self
-            .active_capture_lease
-            .as_ref()
-            .is_some_and(|(owner, _)| owner == tab_id)
-            && let Some((_, lease)) = self.active_capture_lease.take()
-        {
-            let _ = self.display_power.release(&lease);
-            self.priority_boost.set("capture", false);
         }
     }
 

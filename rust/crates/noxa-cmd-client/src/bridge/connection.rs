@@ -265,7 +265,6 @@ impl ClientUiBridge {
             None
         };
         if let Some(ref tid) = disconnected_tab_id {
-            self.release_capture_lease_for_tab(tid);
             self.saved.forget_refs(tid);
             self.record_committed_voice(tid, 0, None);
             self.channel_history_loaded.retain(|(t, _)| t != tid);

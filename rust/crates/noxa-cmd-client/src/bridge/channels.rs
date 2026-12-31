@@ -257,7 +257,6 @@ impl ClientUiBridge {
         let news = self.presence_mut(&tab_id).channels_removed(&removed);
         self.announce_presence(&tab_id, news);
         if left_voice {
-            self.release_capture_lease_for_tab(&tab_id);
             self.record_committed_voice(&tab_id, 0, committed_call);
             self.sync_voice_controllers();
         }
@@ -354,7 +353,6 @@ impl ClientUiBridge {
             let srv = &mut self.ui_state.servers[idx];
             srv.voice_channel_id = 0;
             srv.active_call = None;
-            self.release_capture_lease_for_tab(&tab_id);
             self.record_committed_voice(&tab_id, 0, None);
             self.sync_voice_controllers();
         }
@@ -832,7 +830,6 @@ impl ClientUiBridge {
                 me.deafened = me.self_deafened || me.server_deafened;
             }
         }
-        let mut cleared_channel_call = false;
         if self_voice_channel > 0 {
             let ch_label = srv
                 .channels
@@ -846,7 +843,6 @@ impl ClientUiBridge {
             call.deafened = self_deafened;
         } else if srv.active_call.as_ref().is_some_and(|c| !c.is_private_call) {
             srv.active_call = None;
-            cleared_channel_call = true;
         }
         let committed_call = srv.active_call.clone();
         self.tab_muted_fallback
@@ -857,9 +853,6 @@ impl ClientUiBridge {
                 muted: self_muted,
                 deafened: self_deafened,
             });
-        }
-        if cleared_channel_call {
-            self.release_capture_lease_for_tab(&tab_id);
         }
         self.record_committed_voice(&tab_id, self_voice_channel, committed_call);
         if active_channel_changed && is_active_tab {
@@ -931,9 +924,6 @@ impl ClientUiBridge {
                 srv.active_channel_id != prev_active,
             )
         };
-        if channel_id == 0 {
-            self.release_capture_lease_for_tab(&tab_id);
-        }
         self.record_committed_voice(&tab_id, channel_id, committed_call);
         if active_changed && is_active_tab {
             self.refresh_active_server_messages();
@@ -1149,9 +1139,6 @@ impl ClientUiBridge {
         };
         if let Some((tid, committed_call)) = self_moved {
             self.settle_join(&tid, channel_id);
-            if channel_id == 0 {
-                self.release_capture_lease_for_tab(&tid);
-            }
             self.record_committed_voice(&tid, channel_id, committed_call);
         }
         self.sync_voice_controllers();
