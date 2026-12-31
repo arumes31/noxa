@@ -34,6 +34,7 @@ zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 noxa-config = { path = "../noxa-config" }
+noxa-e2ee-durable = { path = "../noxa-e2ee-durable" }
 noxa-turn = { path = "../noxa-turn" }
 noxa-webrtc = { path = "../noxa-webrtc" }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "test-util"] }

@@ -3150,6 +3150,7 @@ dependencies = [
  "hkdf",
  "noxa-client",
  "noxa-config",
+ "noxa-e2ee-durable",
  "noxa-framecrypt",
  "noxa-mediacc-gcc",
  "noxa-nativesender",

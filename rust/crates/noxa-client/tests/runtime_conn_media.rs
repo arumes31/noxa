@@ -2230,6 +2230,7 @@ async fn private_calls_authentication_subconnections_key_binding_and_stop() {
     };
     send_private_call_description(
         &cm,
+        cm.current_epoch(),
         &resolver,
         "call-42",
         &b_uid,
@@ -2245,6 +2246,7 @@ async fn private_calls_authentication_subconnections_key_binding_and_stop() {
 
     send_private_call_screen_reply(
         &cm,
+        cm.current_epoch(),
         &resolver,
         "call-42",
         &b_uid,
@@ -2269,6 +2271,7 @@ async fn private_calls_authentication_subconnections_key_binding_and_stop() {
     let bob_body = seal_dm(&serde_json::to_string(&bob_ans).unwrap(), &a_pub, &b_priv).unwrap();
     let got_ans = open_private_call_description_for_conn(
         &cm,
+        cm.current_epoch(),
         &resolver,
         &CallSignal {
             call_id: "call-42".to_owned(),
