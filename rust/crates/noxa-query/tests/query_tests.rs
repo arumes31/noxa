@@ -45,8 +45,8 @@ use noxa_query::{
     RoleManagementBackend, RoleMediaLimitsBackend, RoleMemberDisconnectBackend,
     RoleMemberMoveBackend, RoleMemberRemovalBackend, RoleMetadataBackend, RoleRulesBackend,
     RoleTextBackend, RoleVoiceModerationBackend, Server, ServerConfigOptions, Session,
-    SshQuotaTracker, apply_ssh_env, command_allowed_by_scope, command_scope, error_line, escape,
-    exec_command, load_or_create_host_key, parse_command, unescape,
+    SshQuotaTracker, SshServer, apply_ssh_env, command_allowed_by_scope, command_scope, error_line,
+    escape, load_or_create_host_key, parse_command, unescape,
 };
 use noxa_state::Channel;
 use sha2::{Digest, Sha256};
@@ -1953,17 +1953,6 @@ async fn tls_loopback_query_integration() {
 
 #[tokio::test]
 async fn ssh_helpers_host_key_quotas_env_and_namespace() {
-    // 1. exec_command boundary tests.
-    let make = |decl: u32, body: &str| {
-        let mut out = decl.to_be_bytes().to_vec();
-        out.extend_from_slice(body.as_bytes());
-        out
-    };
-    assert_eq!(exec_command(&make(10, "clientlist")), "clientlist");
-    assert_eq!(exec_command(&[0, 0, 0]), "");
-    assert_eq!(exec_command(&make(11, "clientlist")), "");
-    assert_eq!(exec_command(&make(u32::MAX, "clientlist")), "");
-
     // 2. Host key stability, PKCS#8 round-trip, and POSIX 0600 enforcement.
     let dir = std::env::temp_dir().join(format!(
         "noxa-query-ssh-{}",
@@ -2330,4 +2319,275 @@ async fn concurrent_close_cancels_inflight_command_and_drains_without_hanging() 
         .expect("serve_listener exited")
         .unwrap()
         .unwrap();
+}
+
+/// Trusts any host key: these tests talk to a loopback listener they started.
+struct TestSshClient;
+
+impl russh::client::Handler for TestSshClient {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, russh::Error> {
+        Ok(true)
+    }
+}
+
+type TestSshHandle = russh::client::Handle<TestSshClient>;
+
+async fn start_ssh(
+    cfg: ServerConfigOptions,
+    setup_timeout: Duration,
+) -> (
+    SocketAddr,
+    Arc<Server>,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
+    let mut seed = [0u8; 32];
+    seed[0] = 7;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = Server::with_options(cfg, Some(Arc::new(FullMockBackend::default())));
+    let ssh = Arc::new(
+        SshServer::new(Arc::clone(&base), HostKey::from_seed(seed))
+            .with_setup_timeout(setup_timeout),
+    );
+    let handle = tokio::spawn(async move { ssh.serve_listener(listener).await });
+    (addr, base, handle)
+}
+
+async fn dial_ssh(addr: SocketAddr) -> TestSshHandle {
+    russh::client::connect(
+        Arc::new(russh::client::Config::default()),
+        addr,
+        TestSshClient,
+    )
+    .await
+    .unwrap()
+}
+
+async fn login_ssh(addr: SocketAddr) -> TestSshHandle {
+    let mut client = dial_ssh(addr).await;
+    let auth = client.authenticate_password("integration", "pw").await;
+    assert!(auth.unwrap().success());
+    client
+}
+
+/// Collects channel output until the server closes the channel.
+async fn ssh_output(channel: &mut russh::Channel<russh::client::Msg>) -> (String, Option<u32>) {
+    let mut out = Vec::new();
+    let mut status = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("ssh channel was not closed");
+    (String::from_utf8(out).unwrap(), status)
+}
+
+#[tokio::test]
+async fn ssh_exec_and_shell_run_commands_and_shutdown_ends_active_sessions() {
+    let (addr, base, handle) = start_ssh(
+        ServerConfigOptions::default(),
+        noxa_query::CHANNEL_SETUP_TIMEOUT,
+    )
+    .await;
+    let client = login_ssh(addr).await;
+
+    // Without the roles-v1 declaration the command is refused.
+    let mut channel = client.channel_open_session().await.unwrap();
+    channel.exec(true, "clientlist").await.unwrap();
+    let (out, status) = ssh_output(&mut channel).await;
+    assert!(out.contains("roles-v1"), "out={out:?}");
+    assert!(!out.contains("error id=0"), "out={out:?}");
+    assert_eq!(status, Some(0));
+
+    let mut channel = client.channel_open_session().await.unwrap();
+    channel
+        .set_env(true, "NOXA_AUTHORIZATION_MODEL", "roles-v1")
+        .await
+        .unwrap();
+    channel.exec(true, "clientlist").await.unwrap();
+    let (out, status) = ssh_output(&mut channel).await;
+    assert!(out.contains("error id=0"), "out={out:?}");
+    assert_eq!(status, Some(0));
+
+    // Window changes sent during a shell must not stall it.
+    let mut channel = client.channel_open_session().await.unwrap();
+    channel.request_shell(true).await.unwrap();
+    for i in 0..40 {
+        channel.window_change(80, 24 + i, 0, 0).await.unwrap();
+    }
+    channel.data(&b"version\nquit\n"[..]).await.unwrap();
+    let (out, _) = ssh_output(&mut channel).await;
+    assert!(out.starts_with("NOXA ServerQuery"), "out={out:?}");
+    assert!(out.contains("error id=0"), "out={out:?}");
+
+    // Closing the server does not wait for an idle shell.
+    let channel = client.channel_open_session().await.unwrap();
+    channel.request_shell(true).await.unwrap();
+    assert_eq!(base.active_connections(), 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        base.close().await;
+        handle.await.unwrap().unwrap();
+    })
+    .await
+    .expect("close blocked on an idle ssh session");
+    assert_eq!(base.active_connections(), 0);
+}
+
+#[tokio::test]
+async fn ssh_password_failures_lock_out_and_end_the_connection() {
+    let (addr, base, _handle) = start_ssh(
+        ServerConfigOptions {
+            max_login_failures: 2,
+            ..ServerConfigOptions::default()
+        },
+        noxa_query::CHANNEL_SETUP_TIMEOUT,
+    )
+    .await;
+    let mut client = dial_ssh(addr).await;
+    for _ in 0..2 {
+        let res = client.authenticate_password("integration", "wrong").await;
+        assert!(!res.is_ok_and(|r| r.success()));
+    }
+    // The connection is spent, even with the right password.
+    let res = client.authenticate_password("integration", "pw").await;
+    assert!(!res.is_ok_and(|r| r.success()));
+    // The lockout covers new connections and the shared account budget, but
+    // not the raw query namespace.
+    let mut client = dial_ssh(addr).await;
+    let res = client.authenticate_password("integration", "pw").await;
+    assert!(!res.is_ok_and(|r| r.success()));
+    assert!(!base.login_allowed(&login_failure_scope("ssh", "integration")));
+    assert!(!base.login_allowed(&account_password_scope("integration")));
+    assert!(base.login_allowed(&login_failure_scope("query", "integration")));
+    assert_eq!(base.active_connections(), 0);
+}
+
+#[tokio::test]
+async fn ssh_limits_channels_handshakes_and_idle_connections() {
+    let (addr, _base, _handle) = start_ssh(
+        ServerConfigOptions::default(),
+        noxa_query::CHANNEL_SETUP_TIMEOUT,
+    )
+    .await;
+    let client = login_ssh(addr).await;
+    let mut held = Vec::new();
+    for _ in 0..MAX_SSH_CHANNELS_PER_CONN {
+        held.push(client.channel_open_session().await.unwrap());
+    }
+    assert!(matches!(
+        client.channel_open_session().await,
+        Err(russh::Error::ChannelOpenFailure(
+            russh::ChannelOpenFailure::ResourceShortage
+        ))
+    ));
+
+    // Silent sockets fill the per-source handshake budget; the next is dropped.
+    let mut silent = Vec::new();
+    for _ in 0..MAX_SSH_HANDSHAKES_PER_SOURCE {
+        silent.push(TcpStream::connect(addr).await.unwrap());
+    }
+    for s in &mut silent {
+        let mut id = [0u8; 4];
+        s.read_exact(&mut id).await.unwrap();
+        assert_eq!(&id, b"SSH-");
+    }
+    let mut refused = TcpStream::connect(addr).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), refused.read_to_end(&mut buf))
+        .await
+        .expect("excess handshake was not dropped");
+    assert!(buf.is_empty());
+
+    // A channel without a shell or command is closed after the setup time.
+    let (addr, _base2, _handle2) =
+        start_ssh(ServerConfigOptions::default(), Duration::from_millis(100)).await;
+    let client = login_ssh(addr).await;
+    let mut channel = client.channel_open_session().await.unwrap();
+    assert_eq!(ssh_output(&mut channel).await, (String::new(), None));
+
+    // A login that never opens a channel is closed by the idle timeout.
+    let (addr, base, _handle3) = start_ssh(
+        ServerConfigOptions {
+            idle_timeout: Duration::from_millis(150),
+            ..ServerConfigOptions::default()
+        },
+        noxa_query::CHANNEL_SETUP_TIMEOUT,
+    )
+    .await;
+    let client = login_ssh(addr).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), client)
+        .await
+        .expect("idle ssh login was not closed");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while base.active_connections() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle login kept its query slot");
+}
+
+#[tokio::test]
+async fn ssh_peer_that_never_confirms_a_close_loses_its_connection() {
+    let (addr, base, _handle) =
+        start_ssh(ServerConfigOptions::default(), Duration::from_millis(500)).await;
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let (mut from_client, mut to_client) = tokio::io::split(far);
+    let (mut from_server, mut to_server) = TcpStream::connect(addr).await.unwrap().into_split();
+    let (mute_tx, mute) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+    });
+    // Swallows what the client sends once muted, its close confirmations too.
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+            if !*mute.borrow() {
+                to_server.write_all(&buf[..n]).await.unwrap();
+            }
+        }
+    });
+    let mut client = russh::client::connect_stream(
+        Arc::new(russh::client::Config::default()),
+        near,
+        TestSshClient,
+    )
+    .await
+    .unwrap();
+    let auth = client.authenticate_password("integration", "pw").await;
+    assert!(auth.unwrap().success());
+    let _channel = client.channel_open_session().await.unwrap();
+    assert_eq!(base.active_connections(), 1);
+    mute_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while base.active_connections() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an unconfirmed channel close was held forever");
+}
+
+#[test]
+fn host_key_accepts_the_openssh_format() {
+    use russh::keys::ssh_key::{LineEnding, private::Ed25519Keypair};
+    let key = russh::keys::PrivateKey::from(Ed25519Keypair::from_seed(&[9u8; 32]));
+    let pem = key.to_openssh(LineEnding::LF).unwrap();
+    let parsed = HostKey::parse(pem.as_bytes()).unwrap();
+    assert_eq!(
+        parsed.fingerprint_sha256(),
+        key.fingerprint(russh::keys::HashAlg::Sha256).to_string()
+    );
 }

@@ -49,6 +49,15 @@ pub struct Lease {
     pub expires_at: i64,
 }
 
+/// Windows reports an unreachable receiver of an earlier datagram on the next
+/// receive. That concerns one far side, never the whole socket.
+pub(crate) fn is_icmp_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+    )
+}
+
 /// Destination allowlist predicate (SSRF protection).
 pub type DestinationCheck = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
 
@@ -798,7 +807,10 @@ impl RelaySocket {
                 _ = wait_closed(&mut close_rx) => {
                     return Err(io::Error::new(io::ErrorKind::BrokenPipe, "relay closed"));
                 }
-                res = self.udp.recv_from(buf) => res?,
+                res = self.udp.recv_from(buf) => match res {
+                    Err(e) if is_icmp_error(&e) => continue,
+                    other => other?,
+                },
             };
             if let Some(counter) = &self.traffic
                 && let Ok(bytes) = i64::try_from(n)

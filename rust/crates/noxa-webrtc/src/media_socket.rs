@@ -184,6 +184,9 @@ pub struct MediaUdpSocket {
     traffic: Option<Arc<Counter>>,
     gate: SocketWriteGate,
     last_write_timeout: Mutex<Option<Duration>>,
+    /// Set after the socket refused a marked packet; voice then goes out unmarked.
+    #[cfg(target_os = "linux")]
+    dscp_disabled: std::sync::atomic::AtomicBool,
     fault: Mutex<Option<MediaSocketFaultFn>>,
     shape: Mutex<Option<MediaSocketShapeFn>>,
 }
@@ -194,15 +197,40 @@ impl MediaUdpSocket {
         let socket = UdpSocket::bind(addr)?;
         let local_addr = socket.local_addr()?;
         socket.set_read_timeout(Some(Duration::from_millis(5)))?;
+        // Room for paced video bursts, so a full kernel queue does not hold up
+        // voice. The operating system may clamp it.
+        if let Err(err) =
+            socket2::SockRef::from(&socket).set_send_buffer_size(MEDIA_SEND_BUFFER_BYTES)
+        {
+            tracing::warn!(
+                requested_bytes = MEDIA_SEND_BUFFER_BYTES,
+                error = %err,
+                "webrtc: UDP send buffer request failed"
+            );
+        }
         Ok(Self {
             socket: RwLock::new(Some(socket)),
             local_addr,
             traffic,
             gate: SocketWriteGate::new(),
             last_write_timeout: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            dscp_disabled: std::sync::atomic::AtomicBool::new(false),
             fault: Mutex::new(None),
             shape: Mutex::new(None),
         })
+    }
+
+    /// Asks for burst headroom on the shared socket and returns the size the
+    /// operating system granted (`media_receive_buffer.go`).
+    pub fn request_receive_buffer(&self) -> io::Result<usize> {
+        let guard = self.socket.read().unwrap_or_else(|e| e.into_inner());
+        let sock = guard
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "udp socket closed"))?;
+        let sock = socket2::SockRef::from(sock);
+        sock.set_recv_buffer_size(MEDIA_RECEIVE_BUFFER_BYTES)?;
+        sock.recv_buffer_size()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -264,6 +292,48 @@ impl MediaUdpSocket {
         self.send_raw(data, addr)
     }
 
+    /// Sends a voice packet with DSCP EF. `None` means the caller must send it
+    /// unmarked (`media_dscp_linux.go:writeVoiceMarked`).
+    #[cfg(target_os = "linux")]
+    fn send_voice_marked(
+        &self,
+        sock: &UdpSocket,
+        data: &[u8],
+        addr: SocketAddr,
+    ) -> Option<io::Result<usize>> {
+        use nix::errno::Errno;
+        use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrIn, sendmsg};
+        use std::os::fd::AsRawFd as _;
+        use std::sync::atomic::Ordering;
+
+        let SocketAddr::V4(dst) = addr else {
+            return None;
+        };
+        if !self.local_addr.is_ipv4() || self.dscp_disabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        match sendmsg(
+            sock.as_raw_fd(),
+            &[io::IoSlice::new(data)],
+            &[ControlMessage::Ipv4Tos(&VOICE_TOS)],
+            MsgFlags::empty(),
+            Some(&SockaddrIn::from(dst)),
+        ) {
+            Err(
+                Errno::ENOPROTOOPT
+                | Errno::EOPNOTSUPP
+                | Errno::EINVAL
+                | Errno::EAFNOSUPPORT
+                | Errno::EPERM
+                | Errno::EACCES,
+            ) => {
+                self.dscp_disabled.store(true, Ordering::Relaxed);
+                None
+            }
+            result => Some(result.map_err(io::Error::from)),
+        }
+    }
+
     fn send_raw(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
         let voice = is_voice_rtp(data);
         let n = self.gate.write_priority(voice, |remaining| {
@@ -282,6 +352,10 @@ impl MediaUdpSocket {
                 *cached = Some(quantized);
             }
             drop(cached);
+            #[cfg(target_os = "linux")]
+            if voice && let Some(result) = self.send_voice_marked(sock, data, addr) {
+                return result;
+            }
             sock.send_to(data, addr)
         })?;
         if let Some(ref counter) = self.traffic {
@@ -311,5 +385,57 @@ mod tests {
         assert!(!is_voice_rtp(&stun));
 
         assert!(!is_voice_rtp(&opus[..11]));
+    }
+
+    #[test]
+    fn socket_asks_for_larger_buffers() {
+        let plain = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let default = socket2::SockRef::from(&plain).recv_buffer_size().unwrap();
+        let media = MediaUdpSocket::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        assert!(media.request_receive_buffer().unwrap() > default);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_voice_packets_carry_dscp_ef() {
+        use nix::sys::socket::{
+            ControlMessageOwned, MsgFlags, SockaddrIn, recvmsg, setsockopt, sockopt,
+        };
+        use std::os::fd::AsRawFd as _;
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        setsockopt(&receiver, sockopt::IpRecvTos, &true).unwrap();
+        let media = MediaUdpSocket::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let mut packet = [0u8; 12];
+        packet[0] = 0x80;
+        for (payload_type, want) in [(MEDIA_OPUS_PAYLOAD_TYPE, VOICE_TOS), (96, 0)] {
+            packet[1] = payload_type;
+            media
+                .send_to(&packet, receiver.local_addr().unwrap())
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let mut iov = [io::IoSliceMut::new(&mut buf)];
+            let mut control = nix::cmsg_space!(u8);
+            let msg = recvmsg::<SockaddrIn>(
+                receiver.as_raw_fd(),
+                &mut iov,
+                Some(&mut control),
+                MsgFlags::empty(),
+            )
+            .unwrap();
+            let tos = msg.cmsgs().unwrap().find_map(|c| match c {
+                ControlMessageOwned::Ipv4Tos(tos) => Some(tos),
+                _ => None,
+            });
+            assert_eq!(tos, Some(want), "payload type {payload_type}");
+        }
+        assert!(
+            !media
+                .dscp_disabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 }

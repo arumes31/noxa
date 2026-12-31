@@ -21,17 +21,12 @@ use tokio::task::JoinHandle;
 use crate::Stats;
 use crate::nacl::random_bytes;
 use crate::protocol::{ControlWriter, ProtocolError, read_rtp_identifiers, read_webrtc_answer};
-
-/// Error returned when `-ice-relay-only` is requested; `noxa-webrtc` currently
-/// does not implement TURN relay-only ICE transport policy.
-pub const RELAY_ONLY_UNSUPPORTED_ERR: &str = "-ice-relay-only is not yet supported: noxa-webrtc does not implement TURN relay-only ICE transport policy";
+use crate::relay::TurnRelay;
 
 /// Extracts ICE server URLs from the server-supplied `IceServer` list.
 ///
-/// `noxa_webrtc::Engine::new_with_network` currently accepts URL strings only
-/// and does not perform authenticated TURN relay allocations; any TURN
-/// `username`/`credential` fields are preserved on the wire type for future
-/// `noxa-webrtc` TURN support and are not silently misconfigured as relay-only.
+/// `noxa_webrtc::Engine` does not allocate TURN relays; [`TurnRelay`] does that
+/// for `-ice-relay-only`.
 fn collect_ice_server_urls(supplied: &[IceServer]) -> Vec<String> {
     supplied
         .iter()
@@ -43,6 +38,7 @@ fn collect_ice_server_urls(supplied: &[IceServer]) -> Vec<String> {
 pub struct OpusPublisher {
     engine: Arc<Engine>,
     pc: Arc<PeerConnectionWrapper>,
+    relay: Option<Arc<TurnRelay>>,
     sender_task: Option<JoinHandle<()>>,
     cancel_tx: watch::Sender<bool>,
     drain_stop: Arc<AtomicBool>,
@@ -55,6 +51,12 @@ impl OpusPublisher {
     #[must_use]
     pub fn peer(&self) -> &Arc<PeerConnectionWrapper> {
         &self.pc
+    }
+
+    /// The TURN allocation in use with `-ice-relay-only`.
+    #[must_use]
+    pub fn relay(&self) -> Option<&Arc<TurnRelay>> {
+        self.relay.as_ref()
     }
 
     /// Stops the 20ms RTP sender task, stops the per-client remote-track drain
@@ -184,15 +186,16 @@ where
     W: AsyncWrite + Unpin,
     F: FnMut(&Frame) -> Result<(), ProtocolError>,
 {
-    if relay_only {
-        return Err(ProtocolError::Message(
-            RELAY_ONLY_UNSUPPORTED_ERR.to_owned(),
-        ));
-    }
-
     let ice_urls = collect_ice_server_urls(supplied);
-    let ice_refs: Vec<&str> = ice_urls.iter().map(String::as_str).collect();
-    let network = if loopback {
+    // The engine takes no credentials and refuses TURN URIs without them. It
+    // has no TURN client either: relaying is `TurnRelay`'s work.
+    let ice_refs: Vec<&str> = ice_urls
+        .iter()
+        .map(String::as_str)
+        .filter(|url| !url.starts_with("turn"))
+        .collect();
+    // With a relay the peer connection only talks to local sockets.
+    let network = if loopback || relay_only {
         NetworkConfig {
             udp_addr: "127.0.0.1:0".to_owned(),
             ..NetworkConfig::default()
@@ -284,13 +287,36 @@ where
         }
     };
 
-    let local_sdp = match pc.create_offer() {
+    let relay = if relay_only {
+        let mut cancelled = cancel_rx.clone();
+        let allocated = tokio::select! {
+            allocated = TurnRelay::allocate(supplied, pc.local_udp_addr()) => allocated,
+            Ok(_) = cancelled.wait_for(|&stop| stop) => {
+                Err(ProtocolError::Message("allocating a TURN relay: cancelled".to_owned()))
+            }
+        };
+        match allocated {
+            Ok(relay) => Some(relay),
+            Err(err) => {
+                cleanup(&drain_stop, drain_opt.take(), &pc, &engine);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut local_sdp = match pc.create_offer() {
         Ok(s) => s,
         Err(e) => {
             cleanup(&drain_stop, drain_opt.take(), &pc, &engine);
             return Err(ProtocolError::Message(e.to_string()));
         }
     };
+
+    if let Some(relay) = &relay {
+        local_sdp = relay.local_sdp(&local_sdp);
+    }
 
     if let Err(err) = writer
         .write_msg(
@@ -310,7 +336,7 @@ where
         return Err(err);
     }
 
-    let (answer, early_candidates, early_offer) =
+    let (mut answer, early_candidates, early_offer) =
         match read_webrtc_answer(reader, writer, Duration::from_secs(10), observe).await {
             Ok(v) => v,
             Err(err) => {
@@ -319,12 +345,21 @@ where
             }
         };
 
+    if let Some(relay) = &relay {
+        answer.sdp = relay.remote_sdp(&answer.sdp).await;
+    }
     if let Err(err) = pc.handle_answer(&answer.sdp) {
         cleanup(&drain_stop, drain_opt.take(), &pc, &engine);
         return Err(ProtocolError::Message(err.to_string()));
     }
 
-    for candidate in early_candidates {
+    for mut candidate in early_candidates {
+        if let Some(relay) = &relay {
+            let Some(stand_in) = relay.remote_candidate(&candidate.candidate).await else {
+                continue;
+            };
+            candidate.candidate = stand_in;
+        }
         if let Err(err) = pc.add_ice_candidate(
             &candidate.candidate,
             Some(&candidate.sdp_mid),
@@ -338,7 +373,7 @@ where
     // The server can publish a renegotiation offer before the initial answer
     // reaches this reader. Apply it only after the first exchange is stable.
     if let Some(offer_frame) = early_offer
-        && let Err(err) = answer_renegotiation(writer, &pc, &offer_frame).await
+        && let Err(err) = answer_renegotiation(writer, &pc, relay.as_deref(), &offer_frame).await
     {
         cleanup(&drain_stop, drain_opt.take(), &pc, &engine);
         return Err(err);
@@ -435,6 +470,7 @@ where
     Ok(OpusPublisher {
         engine,
         pc,
+        relay,
         sender_task: Some(sender_task),
         cancel_tx: local_cancel_tx,
         drain_stop,
@@ -448,13 +484,20 @@ where
 pub async fn answer_renegotiation<W: AsyncWrite + Unpin>(
     writer: &ControlWriter<W>,
     pc: &PeerConnectionWrapper,
+    relay: Option<&TurnRelay>,
     frame: &Frame,
 ) -> Result<(), ProtocolError> {
-    let offer: WebRTCOffer =
+    let mut offer: WebRTCOffer =
         decode(Some(frame)).map_err(|e| ProtocolError::Message(e.to_string()))?;
-    let answer_sdp = pc
+    if let Some(relay) = relay {
+        offer.sdp = relay.remote_sdp(&offer.sdp).await;
+    }
+    let mut answer_sdp = pc
         .handle_offer(&offer.sdp)
         .map_err(|e| ProtocolError::Message(e.to_string()))?;
+    if let Some(relay) = relay {
+        answer_sdp = relay.local_sdp(&answer_sdp);
+    }
     writer
         .write_msg(
             MSG_WEBRTC_ANSWER,

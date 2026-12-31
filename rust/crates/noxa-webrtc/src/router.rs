@@ -42,6 +42,7 @@ use crate::media_timing::SourceTimingTable;
 use crate::opus::ChannelAudio;
 use crate::peer::{
     ConnectionState, InboundRtcp, LocalTrack, MediaPolicy, PeerConnectionWrapper, RemoteTrack,
+    SignalingState,
 };
 use crate::peer_video_repair_rtt::VideoRepairRttHandle;
 use crate::rtp::{
@@ -65,6 +66,7 @@ use crate::video_ingress_dispatch::VideoIngressDispatch;
 use crate::video_limits::{VideoLimitsState, VideoPolicySnapshot};
 use crate::video_preview::VideoPreviewCache;
 use crate::video_reorder::{VIDEO_REPAIR_POLL, VideoReorder, adaptive_video_repair_wait};
+use crate::video_startup::{ReceiverRecoveryError, clamp_startup_demand};
 use crate::video_watch::{
     PublisherAccess, StartupOutputState, VideoPublication, VideoWatchError, VideoWatchManager,
     VideoWatchPairs, layer_fallback, quality_to_rid, watch_slot,
@@ -1798,13 +1800,16 @@ impl Router {
                 let Some(track) = weak_track.upgrade() else {
                     return Err(WriteErrorKind::Other);
                 };
-                let pkt = RtpPacket {
-                    header: hdr.clone(),
-                    payload: payload.to_vec(),
-                    padding_size: hdr.padding_size,
+                let written = if hdr.ssrc == track.ssrc() {
+                    track.write_rtp_packet(&RtpPacket {
+                        header: hdr.clone(),
+                        payload: payload.to_vec(),
+                        padding_size: hdr.padding_size,
+                    })
+                } else {
+                    track.write_repair(hdr, payload)
                 };
-                track
-                    .write_rtp_packet(&pkt)
+                written
                     .map(|()| hdr.marshal_size() + payload.len())
                     .map_err(|e| {
                         let msg = e.to_string();
@@ -3365,6 +3370,7 @@ impl Router {
                                 *src_ssrc,
                                 *src_ts,
                             );
+                            self.start_video_probe(pub_slot, kp, &out.delivery, now);
                             pub_slot.enqueue_ticketed(kp, ticket, now).unwrap_or(false)
                         } else {
                             false
@@ -3420,6 +3426,7 @@ impl Router {
                                 meta.source_ssrc,
                                 meta.source_ts,
                             );
+                            self.start_video_probe(pub_slot, bp, &meta.delivery, now);
                             let _ = pub_slot.enqueue_ticketed(bp, ticket, now);
                         }
                     }
@@ -3443,6 +3450,7 @@ impl Router {
                             pkt.header.ssrc,
                             pkt.header.timestamp,
                         );
+                        self.start_video_probe(pub_slot, &to_send, &out.delivery, now);
                         pub_slot.enqueue_ticketed(&to_send, ticket, now)
                     } else {
                         Ok(false)
@@ -4563,6 +4571,186 @@ impl Router {
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+
+    /// Starts the one-shot bandwidth probe of a viewer that has not received
+    /// video yet, at the measured rate of what it watches
+    /// (`video_startup.go:startVideoProbe`).
+    fn start_video_probe(
+        &self,
+        slot: &PubSlot,
+        packet: &RtpPacket,
+        delivery: &MediaDelivery,
+        now: Time,
+    ) {
+        if packet.payload.is_empty() || is_video_padding(packet) {
+            return;
+        }
+        let (Some(pacer), Some(egress)) = (&slot.pacer, &slot.egress) else {
+            return;
+        };
+        let ssrc = slot.track.ssrc();
+        if !egress.active() || !pacer.video_probe_pending(ssrc) {
+            return;
+        }
+        if let Some(demand) = self.video_startup_demand(delivery, now) {
+            pacer.start_video(ssrc, demand);
+        }
+    }
+
+    /// Measured incoming rate of everything the recipient watches, or `None`
+    /// while its transport cannot carry the probe or it may not receive this
+    /// stream (`video_startup.go:videoStartupDemand`).
+    fn video_startup_demand(&self, delivery: &MediaDelivery, now: Time) -> Option<i64> {
+        let recipient = delivery.recipient_id.as_str();
+        let channel_of = |st: &RouterState, client: &str| {
+            st.client_chan.get(client).copied().unwrap_or_default()
+        };
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if delivery.tap
+            || st.pub_peers.get(recipient)?.connection_state() != ConnectionState::Connected
+            || channel_of(&st, recipient) != delivery.recipient_channel_id
+            || channel_of(&st, &delivery.sender_id) != delivery.channel_id
+            || !self.publisher_allowed_locked(&st, recipient, &delivery.sender_id)
+        {
+            return None;
+        }
+        let watched = {
+            let watches = self.watch_mgr.read().unwrap_or_else(|e| e.into_inner());
+            if !watches.watch_allowed(delivery) {
+                return None;
+            }
+            watches.watched_streams(recipient)
+        };
+        let rates = watched.into_iter().filter_map(|(publisher, slot, pref)| {
+            if channel_of(&st, &publisher) != delivery.recipient_channel_id
+                || !self.publisher_allowed_locked(&st, recipient, &publisher)
+            {
+                return None;
+            }
+            let sources = st.video_sources.get(&publisher)?.get(&slot)?;
+            let layers: &[&str] = if sources.contains_key("") {
+                &[""]
+            } else {
+                layer_fallback(&pref)
+            };
+            layers.iter().find_map(|&rid| {
+                let ingress = st.video_ingress.get(&VideoIngressKey {
+                    publisher: publisher.clone(),
+                    slot: slot.clone(),
+                    rid: rid.to_owned(),
+                })?;
+                if sources.get(rid) != Some(&ingress.ssrc()) {
+                    return None;
+                }
+                let sample = ingress.stage_snapshot(now);
+                sample.bitrate_bps.filter(|_| !sample.stale)
+            })
+        });
+        Some(clamp_startup_demand(rates))
+    }
+
+    /// Replaces one outgoing video track whose decoder stalled at the viewer.
+    /// Audio and the transport stay as they are
+    /// (`video_receiver_recovery.go:ResetStreamReceiver`).
+    pub fn reset_stream_receiver(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        session: u64,
+        revision: u64,
+    ) -> Result<(), ReceiverRecoveryError> {
+        if (slot != SLOT_CAM && slot != SLOT_SCREEN)
+            || generation == 0
+            || session == 0
+            || revision == 0
+        {
+            return Err(ReceiverRecoveryError::WatchUnavailable);
+        }
+        let peer = self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .pub_peers
+            .get(subscriber)
+            .cloned()
+            .ok_or(ReceiverRecoveryError::WatchUnavailable)?;
+        let (result, hook) = {
+            // Signaling first, then the router, as everywhere else: an offer or
+            // answer must not be built from a half-replaced sender.
+            let _signaling = peer.lock_signaling();
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let before = self.receiver_reset_allowed_locked(
+                &st, &peer, subscriber, publisher, slot, generation, session, revision,
+            )?;
+            // Remove before add, and at once: only then is the transceiver reused.
+            let deferred = std::mem::replace(&mut st.defer_track_removals, false);
+            self.remove_slot_locked(&mut st, subscriber, publisher, slot);
+            let added = self.add_slot_locked(&mut st, subscriber, publisher, slot);
+            st.defer_track_removals = deferred;
+            peer.video_recovery()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_transceiver_growth(before, peer.transceiver_count());
+            // The old sender is gone either way, so negotiate even on failure.
+            let result = added
+                .then_some(())
+                .ok_or(ReceiverRecoveryError::CouldNotCreateOutput);
+            (result, st.on_renegotiate.clone())
+        };
+        if let Some(hook) = hook {
+            hook(subscriber);
+        }
+        result
+    }
+
+    /// Checks everything a receiver reset needs, spends one attempt and returns
+    /// the transceiver count before the replacement.
+    #[allow(clippy::too_many_arguments)]
+    fn receiver_reset_allowed_locked(
+        &self,
+        st: &RouterState,
+        peer: &Arc<PeerConnectionWrapper>,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        session: u64,
+        revision: u64,
+    ) -> Result<usize, ReceiverRecoveryError> {
+        let channel = st.client_chan.get(subscriber).copied().unwrap_or_default();
+        let current = st
+            .pub_peers
+            .get(subscriber)
+            .is_some_and(|p| Arc::ptr_eq(p, peer))
+            && channel > 0
+            && st.client_chan.get(publisher) == Some(&channel)
+            && self.publisher_allowed_locked(st, subscriber, publisher)
+            && self
+                .watch_mgr
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .watch_current(subscriber, publisher, slot, generation, session, revision);
+        let output = st
+            .pub_tracks
+            .get(subscriber)
+            .and_then(|publishers| publishers.get(publisher))
+            .and_then(|tracks| tracks.video.get(slot));
+        let (true, Some(output), SignalingState::Stable) =
+            (current, output, peer.signaling_state())
+        else {
+            return Err(ReceiverRecoveryError::WatchUnavailable);
+        };
+        if !peer.sender_negotiated(output.sender_id) {
+            return Err(ReceiverRecoveryError::NoActiveNegotiatedOutput);
+        }
+        peer.video_recovery()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_begin(now_time())?;
+        Ok(peer.transceiver_count())
+    }
 
     fn active_watch_locked(&self, subscriber: &str, publisher: &str, slot: &str) -> bool {
         let ws = watch_slot(slot);

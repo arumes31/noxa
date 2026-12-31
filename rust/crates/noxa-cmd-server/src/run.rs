@@ -23,7 +23,8 @@ use noxa_grpcserver::{Server as GrpcServer, ServerOptions as GrpcServerOptions};
 use noxa_health::{Server as HealthServer, require_secure_credentials, schema_version_handler};
 use noxa_metrics::{DbPoolStats, Metrics, Sink as MetricsSink};
 use noxa_query::{
-    Server as QueryServer, ServerConfigOptions as QueryServerOptions, load_or_create_host_key,
+    Server as QueryServer, ServerConfigOptions as QueryServerOptions, SshServer,
+    load_or_create_host_key,
 };
 use noxa_recorder::{CancelToken, ChannelRecorder, Observers as RecorderObservers};
 use noxa_retention::{
@@ -44,6 +45,7 @@ use noxa_server::{
 use noxa_state::Manager as StateManager;
 use noxa_store::{PIICipher, RoleProcessLease, Store, acquire_role_process_lease};
 use noxa_tlscert::Certificate as TlsCertificate;
+use noxa_traffic::listen::bind_tcp;
 use noxa_traffic::{Counter as TrafficCounter, Recorder as TrafficRecorder};
 use noxa_turn::{Manager as TurnManager, TurnServerHandle};
 use noxa_web::Server as WebServer;
@@ -115,8 +117,8 @@ pub async fn run() -> Result<(), String> {
 }
 
 /// Normalizes Go-style wildcard listen addresses (`":12333"`) into explicit
-/// IPv4 wildcard socket addresses (`"0.0.0.0:12333"`) so Tokio's bind APIs
-/// bind cleanly on Linux and Windows.
+/// dual-stack wildcard addresses (`"[::]:12333"`), which
+/// `noxa_traffic::listen` serves on IPv4 and IPv6.
 #[must_use]
 pub fn normalize_listen_addr(addr: &str) -> String {
     let trimmed = addr.trim();
@@ -124,9 +126,19 @@ pub fn normalize_listen_addr(addr: &str) -> String {
         && !port.is_empty()
         && !port.contains(':')
     {
-        return format!("0.0.0.0:{port}");
+        return format!("[::]:{port}");
     }
     trimmed.to_owned()
+}
+
+/// Media sockets (TURN and WebRTC) serve IPv4 only.
+fn normalize_ipv4_listen_addr(addr: &str) -> String {
+    let trimmed = addr.trim();
+    if trimmed.starts_with(':') {
+        normalize_listen_addr(trimmed).replacen("[::]", "0.0.0.0", 1)
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn normalize_config_listen_addrs(cfg: &mut Config) {
@@ -141,9 +153,9 @@ fn normalize_config_listen_addrs(cfg: &mut Config) {
         cfg.quic_addr = normalize_listen_addr(&cfg.quic_addr);
     }
     cfg.web.addr = normalize_listen_addr(&cfg.web.addr);
-    cfg.turn.listen_addr = normalize_listen_addr(&cfg.turn.listen_addr);
+    cfg.turn.listen_addr = normalize_ipv4_listen_addr(&cfg.turn.listen_addr);
     if !cfg.webrtc.udp_addr.is_empty() {
-        cfg.webrtc.udp_addr = normalize_listen_addr(&cfg.webrtc.udp_addr);
+        cfg.webrtc.udp_addr = normalize_ipv4_listen_addr(&cfg.webrtc.udp_addr);
     }
 }
 
@@ -1365,15 +1377,17 @@ async fn run_with_store_inner(
         Some(Arc::clone(&query_server) as Arc<dyn noxa_grpcserver::LoginLimiter>),
     );
 
-    if cfg.query_ssh_enabled {
+    let query_ssh = if cfg.query_ssh_enabled {
         let host_key = load_or_create_host_key(Path::new(&cfg.query_ssh_host_key))
             .map_err(|e| format!("loading ServerQuery SSH host key: {e}"))?;
-        tracing::warn!(
-            addr = %cfg.query_ssh_addr,
-            fingerprint = %host_key.fingerprint_sha256(),
-            "query_ssh_enabled is configured; host key verified, SSH-2 binary wire listener awaits ring-free SSH transport"
-        );
-    }
+        let fingerprint = host_key.fingerprint_sha256();
+        Some((
+            Arc::new(SshServer::new(Arc::clone(&query_server), host_key)),
+            fingerprint,
+        ))
+    } else {
+        None
+    };
 
     let web_server = if cfg.web.enabled {
         let ws = WebServer::new(
@@ -1493,7 +1507,7 @@ async fn run_with_store_inner(
         let qs = Arc::clone(&query_server);
         let addr = cfg.query_addr.clone();
         start_service(exits_tx.clone(), "ServerQuery server", async move {
-            let listener = tokio::net::TcpListener::bind(&addr)
+            let listener = bind_tcp(&addr)
                 .await
                 .map_err(|e| format!("query listen on {addr}: {e}"))?;
             let bound = listener
@@ -1504,12 +1518,37 @@ async fn run_with_store_inner(
             qs.serve_listener(listener).await.map_err(|e| e.to_string())
         });
     }
+    let mut query_ssh_task = None;
+    let query_ssh_ready_rx = if let Some((ssh, fingerprint)) = query_ssh {
+        let (tx, rx) = oneshot::channel::<SocketAddr>();
+        let addr = cfg.query_ssh_addr.clone();
+        query_ssh_task = Some(start_service(
+            exits_tx.clone(),
+            "ServerQuery SSH server",
+            async move {
+                let listener = bind_tcp(&addr)
+                    .await
+                    .map_err(|e| format!("query ssh listen on {addr}: {e}"))?;
+                let bound = listener
+                    .local_addr()
+                    .map_err(|e| format!("query ssh local addr: {e}"))?;
+                tracing::info!(addr = %bound, host_key = %fingerprint, "ServerQuery SSH listener started");
+                let _ = tx.send(bound);
+                ssh.serve_listener(listener)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+        ));
+        Some(rx)
+    } else {
+        None
+    };
     let (grpc_ready_tx, grpc_ready_rx) = oneshot::channel::<SocketAddr>();
     {
         let gs = Arc::clone(&grpc_server);
         let addr = cfg.grpc_addr.clone();
         start_service(exits_tx.clone(), "gRPC server", async move {
-            let listener = tokio::net::TcpListener::bind(&addr)
+            let listener = bind_tcp(&addr)
                 .await
                 .map_err(|e| format!("grpc listen on {addr}: {e}"))?;
             let bound = listener
@@ -1576,6 +1615,11 @@ async fn run_with_store_inner(
                 wait_oneshot_or_pend(rx).await;
             }
         };
+        let query_ssh_wait = async {
+            if let Some(rx) = query_ssh_ready_rx {
+                wait_oneshot_or_pend(rx).await;
+            }
+        };
         tokio::join!(
             wait_oneshot_or_pend(health_ready_rx),
             tcp_wait,
@@ -1584,6 +1628,7 @@ async fn run_with_store_inner(
             wait_oneshot_or_pend(ft_ready_rx),
             udp_wait,
             web_wait,
+            query_ssh_wait,
         );
     };
 
@@ -1703,6 +1748,18 @@ async fn run_with_store_inner(
         }
     }
     query_server.close().await;
+    // The SSH listener stops with the base query server.
+    if let Some(mut task) = query_ssh_task
+        && tokio::time::timeout(remaining(), &mut task).await.is_err()
+    {
+        task.abort();
+        run_err = join_shutdown_error(
+            run_err,
+            "ServerQuery SSH server",
+            Some("context deadline exceeded"),
+            false,
+        );
+    }
     match grpc_shutdown.await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {

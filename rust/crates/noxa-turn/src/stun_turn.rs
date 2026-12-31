@@ -747,6 +747,7 @@ impl TurnCore {
                 };
                 let (n, client_addr) = match recv {
                     Ok(pair) => pair,
+                    Err(e) if crate::managed::is_icmp_error(&e) => continue,
                     Err(_) => break,
                 };
                 if let Some(c) = &counter

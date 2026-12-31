@@ -26,9 +26,9 @@ use noxa_tlscert::{
     Certificate as TlsCertificate, ensure as ensure_tls_cert, provider as tls_provider,
 };
 use noxa_traffic::CountedIo;
+use noxa_traffic::listen::canonical;
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
@@ -478,7 +478,7 @@ impl TcpServer {
             (None, String::new())
         };
 
-        let listener = TcpListener::bind(&tcp_addr)
+        let listener = noxa_traffic::listen::bind_tcp(&tcp_addr)
             .await
             .map_err(|e| format!("tcp listen on {tcp_addr}: {e}"))?;
         let bound_addr = listener
@@ -508,6 +508,17 @@ impl TcpServer {
             tracing::info!(addr = %bound_addr, "TCP control listener started (plaintext!)");
         }
 
+        let file_root = self
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .file_root
+            .clone();
+        crate::avatar_cache::spawn_avatar_pruner(
+            crate::asset_handlers::AssetStorage::new(file_root),
+            self.stop_tx.subscribe(),
+        );
+
         let mut stop_rx = self.stop_tx.subscribe();
         loop {
             if *stop_rx.borrow() {
@@ -518,7 +529,7 @@ impl TcpServer {
                 res = listener.accept() => res,
             };
             let (tcp_stream, remote) = match accepted {
-                Ok(pair) => pair,
+                Ok((stream, remote)) => (stream, canonical(remote)),
                 Err(err) => {
                     if self.is_stopping() {
                         break;
@@ -632,30 +643,20 @@ impl TcpServer {
             && !port.is_empty()
             && !port.contains(':')
         {
-            Cow::Owned(format!("0.0.0.0:{port}"))
+            Cow::Owned(format!("[::]:{port}"))
         } else {
             Cow::Borrowed(trimmed)
         };
-        if let Ok(sock_addr) = normalized.parse::<SocketAddr>() {
-            return quinn::Endpoint::server(server_cfg, sock_addr)
-                .map_err(|e| format!("quic listen on {sock_addr}: {e}"));
-        }
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(normalized.as_ref())
+        let socket = noxa_traffic::listen::bind_udp(&normalized)
             .await
-            .map_err(|e| format!("resolving quic addr {addr}: {e}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("resolving quic addr {addr}: no addresses returned"));
-        }
-        let mut last_err = None;
-        for sock_addr in addrs {
-            match quinn::Endpoint::server(server_cfg.clone(), sock_addr) {
-                Ok(ep) => return Ok(ep),
-                Err(e) => last_err = Some((sock_addr, e)),
-            }
-        }
-        let (sock_addr, err) = last_err.expect("addrs is non-empty");
-        Err(format!("quic listen on {sock_addr}: {err}"))
+            .map_err(|e| format!("quic listen on {normalized}: {e}"))?;
+        quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_cfg),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|e| format!("quic listen on {normalized}: {e}"))
     }
 
     /// Binds a QUIC control listener on `addr` with `cert`, notifies `ready_tx`
@@ -725,7 +726,7 @@ impl TcpServer {
                 continue;
             }
 
-            let remote = incoming.remote_address();
+            let remote = canonical(incoming.remote_address());
             let remote_str = remote.to_string();
             let ip_key = source_address_key(&remote.ip().to_string());
             let (permit, conn_guard) = match self.admit_connection(&ip_key, "quic") {
@@ -816,7 +817,8 @@ impl TcpServer {
                 };
                 let counted = CountedIo::new(qconn, traffic);
                 let mut info = ExternalConnInfo::quic(remote_str);
-                info.remote_addr_fn = Some(Arc::new(move || conn_for_addr.remote_address()));
+                info.remote_addr_fn =
+                    Some(Arc::new(move || canonical(conn_for_addr.remote_address())));
                 srv.serve_admitted_stream(counted, info, permit, conn_guard, auth_deadline)
                     .await;
             });

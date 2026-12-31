@@ -1,6 +1,6 @@
 [package]
 name = "noxa-query"
-description = "TS3-style ServerQuery TCP/TLS line protocol server, roles-v1 command dispatch, and SSH session helpers (port of internal/query)"
+description = "TS3-style ServerQuery TCP/TLS line protocol server, roles-v1 command dispatch, and SSH front end (port of internal/query)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,8 +21,9 @@ noxa-gocompat-json = { path = "../noxa-gocompat-json" }
 noxa-gocompat-time = { path = "../noxa-gocompat-time" }
 noxa-metrics = { path = "../noxa-metrics" }
 noxa-netproto = { path = "../noxa-netproto" }
-noxa-safecast = { path = "../noxa-safecast" }
+noxa-traffic = { path = "../noxa-traffic" }
 noxa-version = { path = "../noxa-version" }
+russh = { version = "0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "kex-mlkem"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.3"

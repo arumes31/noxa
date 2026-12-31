@@ -12,6 +12,8 @@ publish.workspace = true
 getrandom = "0.4"
 # MIT OR Apache-2.0; JSON wire shape for Counts and Summary.
 serde = { version = "1", features = ["derive"] }
+# MIT OR Apache-2.0; dual-stack listener options.
+socket2 = "0.6.7"
 # MIT; background checkpoint loop, flush gate and async I/O wrappers.
 tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 

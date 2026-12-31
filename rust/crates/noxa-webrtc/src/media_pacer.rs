@@ -158,6 +158,8 @@ struct PacedStream {
     binding_id: String,
     twcc_id: u8,
     audio: bool,
+    /// The peer negotiated transport-wide feedback for this stream.
+    feedback: AtomicBool,
     rtx: Mutex<RtxBinding>,
 }
 
@@ -312,6 +314,9 @@ impl AudioRing {
 struct PacerInner {
     next_stream_id: u64,
     streams: HashMap<u32, Arc<PacedStream>>,
+    /// What signaling agreed per primary SSRC: the RTX SSRC (0 for none) and
+    /// whether transport-wide feedback is on. It can precede `add_stream`.
+    negotiated: HashMap<u32, (u32, bool)>,
     video: VideoRing,
     audio: AudioRing,
     bitrate: i64,
@@ -432,10 +437,11 @@ impl PacerInner {
     fn video_probe_eligible(&self, ssrc: u32) -> bool {
         !self.closed
             && self.start_video_probe.is_some()
-            && self
-                .streams
-                .get(&ssrc)
-                .is_some_and(|s| s.active.load(Ordering::Relaxed) && !s.audio && s.twcc_id != 0)
+            && self.streams.get(&ssrc).is_some_and(|s| {
+                s.active.load(Ordering::Relaxed)
+                    && !s.audio
+                    && (s.twcc_id != 0 || s.feedback.load(Ordering::Relaxed))
+            })
     }
 }
 
@@ -666,6 +672,7 @@ impl MediaPacer {
             inner: Mutex::new(PacerInner {
                 next_stream_id: 1,
                 streams: HashMap::new(),
+                negotiated: HashMap::new(),
                 video: VideoRing::default(),
                 audio: AudioRing::default(),
                 bitrate: MEDIA_INITIAL_BITRATE,
@@ -768,7 +775,7 @@ impl MediaPacer {
 
     /// Registers a primary stream (and optional RTX SSRC via `config.rtx_ssrc`).
     pub fn add_stream(&self, ssrc: u32, config: PacedStreamConfig, writer: RtpWriterFn) {
-        let rtx_ssrc = config.rtx_ssrc;
+        let rtx_ssrc;
         {
             let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.closed {
@@ -781,6 +788,13 @@ impl MediaPacer {
                     inner.streams.remove(&old_rtx);
                 }
             }
+            let (negotiated_rtx, feedback) =
+                inner.negotiated.get(&ssrc).copied().unwrap_or_default();
+            rtx_ssrc = if config.rtx_ssrc != 0 {
+                config.rtx_ssrc
+            } else {
+                negotiated_rtx
+            };
             let id = inner.next_stream_id;
             inner.next_stream_id += 1;
             let stream = Arc::new(PacedStream {
@@ -790,6 +804,7 @@ impl MediaPacer {
                 binding_id: config.binding_id,
                 twcc_id: config.twcc_id,
                 audio: config.audio,
+                feedback: AtomicBool::new(feedback),
                 rtx: Mutex::new(RtxBinding::default()),
             });
             inner.streams.insert(ssrc, stream);
@@ -797,6 +812,32 @@ impl MediaPacer {
         if rtx_ssrc != 0 {
             self.add_rtx(ssrc, rtx_ssrc);
         }
+    }
+
+    /// Records what signaling agreed for `ssrc`, before or after the stream is
+    /// added: its repair SSRC and transport-wide feedback.
+    pub fn bind_negotiated(&self, ssrc: u32, rtx: u32, feedback: bool) {
+        {
+            let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.closed {
+                return;
+            }
+            inner.negotiated.insert(ssrc, (rtx, feedback));
+            if let Some(stream) = inner.streams.get(&ssrc) {
+                stream.feedback.store(feedback, Ordering::Relaxed);
+            }
+        }
+        self.add_rtx(ssrc, rtx);
+    }
+
+    /// Forgets what signaling agreed for `ssrc`.
+    pub fn unbind_negotiated(&self, ssrc: u32) {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .negotiated
+            .remove(&ssrc);
     }
 
     /// Registers an RTX companion SSRC for an existing primary stream,
@@ -1045,6 +1086,17 @@ impl MediaPacer {
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         let estimate = inner.bitrate as f64 / 8.0;
         inner.source_overloaded(now, estimate)
+    }
+
+    /// Reports whether `ssrc` could still start the one-shot video probe.
+    pub fn video_probe_pending(&self, ssrc: u32) -> bool {
+        !self.shared.video_started.load(Ordering::Relaxed)
+            && self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .video_probe_eligible(ssrc)
     }
 
     /// Triggers the one-shot cold-recipient video probe if eligible

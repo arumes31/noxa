@@ -1530,7 +1530,8 @@ impl TcpServer {
         let Some(store) = self.deps.push_store.as_ref() else {
             return;
         };
-        if self.deps.push_sender.is_none() {
+        // This runs for every channel message; most mention nobody.
+        if self.deps.push_sender.is_none() || (mentioned.is_empty() && !body.contains('@')) {
             return;
         }
         let mut targets: HashSet<String> = HashSet::new();

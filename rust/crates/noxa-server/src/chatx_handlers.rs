@@ -1266,25 +1266,12 @@ impl ChatContentExtension {
         } else {
             channel_id.to_string()
         };
-        let push_targets: Vec<String> = if self.extra_hooks.is_some() {
-            let mut set = HashSet::new();
-            for u in &mentions {
-                set.insert(u.clone());
-            }
-            for u in &role_mentions {
-                set.insert(u.clone());
-            }
-            set.remove(&uid);
-            set.into_iter().collect()
-        } else {
-            Vec::new()
-        };
-        let sender_nick = client.nickname();
+        let mentioned: Vec<String> = mentions.iter().chain(&role_mentions).cloned().collect();
         let chat = ChatBroadcast {
             channel_id: channel_id_str,
             from_client_id: client.id(),
             from_unique_id: uid,
-            from: sender_nick.clone(),
+            from: client.nickname(),
             text: body_enc,
             enc: true,
             key_id,
@@ -1301,18 +1288,9 @@ impl ChatContentExtension {
         server
             .metrics_sink()
             .inc_chat_message(if channel_id == 0 { "global" } else { "channel" });
-        if !push_targets.is_empty()
-            && let Some(hooks) = self.extra_hooks.as_ref()
-        {
-            let tag = if channel_id == 0 {
-                "global".to_string()
-            } else {
-                format!("channel:{channel_id}")
-            };
-            for target_uid in &push_targets {
-                hooks.push_notify(target_uid, "mention", &tag, &sender_nick);
-            }
-        }
+        server
+            .push_mentions(client, channel_id, mention_body, &mentioned)
+            .await;
         self.acknowledge_chat(server, client, msg, CHAT_STORED, message_id)
             .await
     }

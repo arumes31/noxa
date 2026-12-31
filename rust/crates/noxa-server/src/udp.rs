@@ -282,7 +282,10 @@ impl UdpServer {
     /// Binds the UDP socket, spawns the bounded worker pool and idle bucket
     /// sweeper, and runs until [`Self::shutdown`] is called.
     pub async fn start(self: &Arc<Self>) -> Result<(), std::io::Error> {
-        let socket = match UdpSocket::bind(&self.cfg.udp_addr).await {
+        let socket = match noxa_traffic::listen::bind_udp(&self.cfg.udp_addr)
+            .await
+            .and_then(UdpSocket::from_std)
+        {
             Ok(s) => Arc::new(s),
             Err(err) => {
                 let _ = self.stop_tx.send_replace(true);
