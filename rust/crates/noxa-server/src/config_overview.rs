@@ -40,7 +40,8 @@ pub const SPEECH_SYNTHESIS_BURST: usize = 10;
 /// Sliding window for spoken-name synthesis rate limiting (10 minutes).
 pub const SPEECH_SYNTHESIS_WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// Best-effort write deadline for terminal events before closing a socket.
+/// Limit for a terminal event before closing a socket: waiting for the writes
+/// before it and writing it.
 pub const TERMINAL_EVENT_TIMEOUT: Duration = Duration::from_millis(150);
 
 // --- Persisted Server Config Loader (serverconfig.go) ---
@@ -796,15 +797,139 @@ impl TcpServer {
     /// Best-effort bounded write of a terminal `MsgEvent` directly to `client`
     /// before closing its connection (`sendTerminalEvent` in `terminal_events.go`).
     pub async fn send_terminal_event<T: Serialize>(&self, client: &Client, event: &str, data: &T) {
-        let Some(_guard) = client.wmu.try_lock() else {
-            return;
+        write_terminal_event(client, event, data).await;
+    }
+}
+
+/// Without this event the client takes the close for a lost connection and
+/// connects again, so it waits for a write that is under way.
+pub(crate) async fn write_terminal_event<T: Serialize>(client: &Client, event: &str, data: &T) {
+    let Ok(payload) = event_envelope(event, data) else {
+        return;
+    };
+    let frame = Frame::new(MSG_EVENT.raw(), payload);
+    let deadline = tokio::time::Instant::now() + TERMINAL_EVENT_TIMEOUT;
+    let sent = match client.wmu.lock_timeout(TERMINAL_EVENT_TIMEOUT).await {
+        Some(_guard) => {
+            let left = deadline.duration_since(tokio::time::Instant::now());
+            client.write_frame_with_timeout(&frame, left).await.is_ok()
+        }
+        None => false,
+    };
+    if !sent {
+        tracing::warn!(client_id = %client.id(), event, "client closed without being told why");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deps::Deps;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt as _, DuplexStream, duplex};
+
+    fn connected(server: &TcpServer, id: &str) -> (Arc<Client>, DuplexStream) {
+        let (ours, line) = duplex(4096);
+        let address = "127.0.0.1:1001".to_string();
+        let client = Client::new(
+            id.to_string(),
+            address,
+            false,
+            String::new(),
+            "tls",
+            Some(Box::new(ours)),
+        );
+        client.set_identity(id, id, 1, false);
+        server.register_client(&client);
+        (client, line)
+    }
+
+    async fn everything(mut line: DuplexStream) -> String {
+        let mut read = Vec::new();
+        line.read_to_end(&mut read).await.unwrap();
+        String::from_utf8_lossy(&read).into_owned()
+    }
+
+    /// A write that is just under way does not cost the client the reason, and
+    /// a client that is stuck keeps neither the caller nor the others.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_event_waits_for_a_write_under_way_but_not_long() {
+        let server = TcpServer::new(Config::default(), Deps::default());
+        let (busy, busy_line) = connected(&server, "busy");
+        let (stuck, stuck_line) = connected(&server, "stuck");
+        let _never_ends = stuck.wmu.lock().await;
+        let writes = busy.wmu.lock().await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(writes);
+        });
+
+        let started = tokio::time::Instant::now();
+        server.send_terminal_event(&stuck, "kicked", &()).await;
+        assert_eq!(started.elapsed().as_millis() / 10, 15);
+
+        server.shutdown(Duration::from_secs(5)).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert!(busy.is_closed() && stuck.is_closed());
+        assert!(everything(busy_line).await.contains("server_shutdown"));
+        assert_eq!(everything(stuck_line).await, "");
+    }
+
+    /// Kick and ban, by both of their ways: a write under way is waited for,
+    /// a stuck client is closed all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_removed_client_is_told_before_it_is_closed() {
+        use crate::rules_moderation::KickEvent;
+        let policy = noxa_authorization::RolePolicy {
+            revision: 1,
+            owner_id: 99,
+            everyone_id: 1,
+            roles: vec![noxa_authorization::Role {
+                id: 1,
+                name: "@everyone".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
         };
-        let Ok(payload) = event_envelope(event, data) else {
-            return;
-        };
-        let frame = Frame::new(MSG_EVENT.raw(), payload);
-        let _ = client
-            .write_frame_with_timeout(&frame, TERMINAL_EVENT_TIMEOUT)
-            .await;
+        let evaluator = noxa_authorization::RoleEvaluator::new(policy).unwrap();
+        let server = TcpServer::new(Config::default(), Deps::default());
+        let content = crate::content_ext::ChatContentExtension::default();
+        let roles = crate::role_admin_ext::RolesAdminExtension::default();
+        for (ban, stuck) in [(false, false), (true, false), (false, true), (true, true)] {
+            for by_roles in [false, true] {
+                let (client, line) = connected(&server, "c-1");
+                let writes = client.wmu.lock().await;
+                let free = Duration::from_millis(if stuck { 60_000 } else { 50 });
+                tokio::spawn(async move {
+                    tokio::time::sleep(free).await;
+                    drop(writes);
+                });
+                let reason = "be nice".to_string();
+                let event = KickEvent {
+                    from_server: true,
+                    ban,
+                    reason,
+                    ..Default::default()
+                };
+                let started = tokio::time::Instant::now();
+                if by_roles {
+                    roles
+                        .remove_role_session(&server, &client, &event, &evaluator)
+                        .await;
+                } else {
+                    content
+                        .remove_role_session_locked(&server, &client, &event)
+                        .await;
+                }
+                assert!(client.is_closed());
+                assert!(started.elapsed() < Duration::from_millis(200));
+                let told = everything(line).await;
+                assert_eq!(
+                    told.contains("be nice"),
+                    !stuck,
+                    "{ban} {stuck} {by_roles}: {told}"
+                );
+            }
+        }
     }
 }

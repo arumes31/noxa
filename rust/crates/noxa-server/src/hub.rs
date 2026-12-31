@@ -2101,7 +2101,10 @@ impl TcpServer {
             match tokio::time::timeout_at(give_up, self.lease_role_session(client)).await {
                 Ok(Ok(policy)) => return Some(policy),
                 _ if client.is_closed() || self.is_stopping() => return None,
-                Ok(Err(AuthzError::DeadlineExceeded | AuthzError::Unavailable(_))) => {
+                // `timeout_at` lets an answer that is there at once pass.
+                Ok(Err(AuthzError::DeadlineExceeded | AuthzError::Unavailable(_)))
+                    if tokio::time::Instant::now() < give_up =>
+                {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -3498,19 +3501,10 @@ impl TcpServer {
             // BEFORE closing sockets or signalling conn_stop_tx to read loops.
             let mut handles = Vec::with_capacity(authed.len());
             for c in authed {
-                let frame_payload = event_envelope("server_shutdown", &serde_json::json!({}));
                 handles.push(tokio::spawn(async move {
-                    if let Ok(payload) = frame_payload
-                        && let Some(_guard) = c.wmu.try_lock()
-                    {
-                        let frame = Frame::new(MSG_EVENT.raw(), payload);
-                        let _ = c
-                            .write_frame_with_timeout(
-                                &frame,
-                                crate::config_overview::TERMINAL_EVENT_TIMEOUT,
-                            )
-                            .await;
-                    }
+                    let nothing = serde_json::json!({});
+                    crate::config_overview::write_terminal_event(&c, "server_shutdown", &nothing)
+                        .await;
                 }));
             }
             let flush_budget =

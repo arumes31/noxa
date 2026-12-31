@@ -50,6 +50,21 @@ pub const KEY_LOOKUPS_PER_WINDOW: usize = 60;
 /// Window duration for public-key lookup rate limiting.
 pub const KEY_LOOKUP_WINDOW: Duration = Duration::from_secs(10);
 
+/// How many members' copies of a new chat key are sealed at once.
+pub(crate) const MAX_SEALS: usize = 16;
+
+const SEAL_LIMIT: Duration = Duration::from_secs(30);
+
+/// Runs `sealing` when it is its turn; the limit counts from then. `None` when
+/// it takes too long. Deliver afterwards, so that a slow client holds no turn.
+pub(crate) async fn seal_in_turn<T>(
+    turns: &tokio::sync::Semaphore,
+    sealing: impl Future<Output = T>,
+) -> Option<T> {
+    let _turn = turns.acquire().await.ok()?;
+    tokio::time::timeout(SEAL_LIMIT, sealing).await.ok()
+}
+
 // --- Pure-Rust NaCl box.SealAnonymous & secretbox (zero new crates) ---
 
 fn anonymous_nonce(ephemeral_public: &[u8; 32], recipient_public: &[u8; 32]) -> [u8; 24] {
@@ -881,7 +896,12 @@ impl TcpServer {
         });
     }
 
-    async fn deliver_rotated_scope_key(&self, client: &Client, channel_id: i64) {
+    async fn deliver_rotated_scope_key(
+        &self,
+        turns: &tokio::sync::Semaphore,
+        client: &Client,
+        channel_id: i64,
+    ) {
         if self.is_stopping() {
             return;
         }
@@ -896,7 +916,8 @@ impl TcpServer {
         if pub_key.is_empty() {
             return;
         }
-        if let Ok(Some(ck)) = self.seal_current_scope_key(channel_id, &pub_key).await {
+        let sealing = self.seal_current_scope_key(channel_id, &pub_key);
+        if let Some(Ok(Some(ck))) = seal_in_turn(turns, sealing).await {
             self.deliver_sealed_key(client, channel_id, &ck).await;
         }
     }
@@ -972,24 +993,22 @@ impl TcpServer {
                 recipients.push(client);
             }
         }
-        const MAX_ROTATE_FANOUT: usize = 16;
+        let turns = Arc::new(tokio::sync::Semaphore::new(MAX_SEALS));
         if let Some(srv) = self.weak_self().and_then(|w| w.upgrade()) {
-            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_ROTATE_FANOUT));
             let mut set = tokio::task::JoinSet::new();
             for client in recipients {
                 let srv = Arc::clone(&srv);
-                let sem = Arc::clone(&sem);
+                let turns = Arc::clone(&turns);
                 set.spawn(async move {
-                    let Ok(_permit) = sem.acquire_owned().await else {
-                        return;
-                    };
-                    srv.deliver_rotated_scope_key(&client, channel_id).await;
+                    srv.deliver_rotated_scope_key(&turns, &client, channel_id)
+                        .await;
                 });
             }
             while set.join_next().await.is_some() {}
         } else {
             for client in recipients {
-                self.deliver_rotated_scope_key(&client, channel_id).await;
+                self.deliver_rotated_scope_key(&turns, &client, channel_id)
+                    .await;
             }
         }
         tracing::debug!(channel_id, "chat key rotated");
@@ -1824,6 +1843,136 @@ mod tests {
         assert_eq!(sealer.0.load(Ordering::SeqCst), 1);
         let frame = read_frame_limit_async(&mut line, 64 * 1024).await.unwrap();
         assert_eq!(frame.msg_type, MSG_CHANNEL_KEY.raw());
+    }
+
+    /// Keys are sealed a few at a time. A key that is never sealed and clients
+    /// whose delivery has to wait keep the new key from nobody else.
+    #[tokio::test(start_paused = true)]
+    async fn few_keys_are_sealed_at_once_and_all_others_arrive() {
+        #[derive(Default)]
+        struct Counting(AtomicUsize, AtomicUsize);
+        #[async_trait]
+        impl ChatKeySealer for Counting {
+            fn configured(&self) -> bool {
+                true
+            }
+            async fn seal_current_for(
+                &self,
+                scope: i64,
+                key: &str,
+            ) -> Result<Option<ChannelKey>, BackendError> {
+                let now = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                self.1.fetch_max(now, Ordering::SeqCst);
+                if key == "stuck" {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                self.0.fetch_sub(1, Ordering::SeqCst);
+                Ok(Some(ChannelKey {
+                    channel_id: scope,
+                    key_id: 2,
+                    sealed_key: "sealed".to_string(),
+                }))
+            }
+            async fn rotate_scope_key(&self, _: i64) -> bool {
+                true
+            }
+        }
+        for of_server in [false, true] {
+            let sealer = Arc::new(Counting::default());
+            let (server, _client, _line) = server_with_member(Some(Arc::clone(&sealer) as _));
+            let state = server.deps.state.clone().unwrap();
+            let mut lines = Vec::new();
+            let mut held = Vec::new();
+            // They sort before "c-1": first the stuck one, then 20 busy ones.
+            for i in 0..60 {
+                let id = format!("a-{i:02}");
+                let (ours, theirs) = duplex(16 * 1024);
+                let client = Client::new(
+                    id.clone(),
+                    "127.0.0.1:1002".to_string(),
+                    false,
+                    String::new(),
+                    "tls",
+                    Some(Box::new(ours)),
+                );
+                client.set_identity("u1", "User1", 1, false);
+                client.set_x25519(if i == 0 { "stuck" } else { "key" });
+                server.register_client(&client);
+                state.add_client(StateClient {
+                    client_id: id.clone(),
+                    ..Default::default()
+                });
+                state.move_client(&id, 10).unwrap();
+                lines.push(theirs);
+                held.push(client);
+            }
+            let mut busy = Vec::new();
+            for client in &held[1..=20] {
+                busy.push(client.lock_role_request().await);
+            }
+            let rotating = Arc::clone(&server);
+            let rotation = tokio::spawn(async move {
+                if of_server {
+                    rotating.do_rotate_scope_key(10).await;
+                } else {
+                    crate::content_ext::ChatContentExtension::new()
+                        .rotate_and_redistribute_scope_key(&rotating, 10)
+                        .await;
+                }
+            });
+            for line in &mut lines[21..] {
+                let read = read_frame_limit_async(line, 64 * 1024);
+                // The rotation itself may start a minute later.
+                let limit = Duration::from_secs(120);
+                let frame = tokio::time::timeout(limit, read).await.unwrap().unwrap();
+                assert_eq!(frame.msg_type, MSG_CHANNEL_KEY.raw());
+            }
+            assert_eq!(sealer.1.load(Ordering::SeqCst), MAX_SEALS);
+            drop(busy);
+            for line in &mut lines[1..=20] {
+                read_frame_limit_async(line, 64 * 1024).await.unwrap();
+            }
+            rotation.await.unwrap();
+        }
+    }
+
+    /// A policy that is refused at once, for as long as one asks, still ends.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_answered_at_once_closes_the_client() {
+        struct Down;
+        #[async_trait]
+        impl crate::deps::RoleAuthorityBackend for Down {
+            fn evaluator(&self) -> Result<noxa_authorization::RoleEvaluator, AuthzError> {
+                Err(AuthzError::Unavailable(None))
+            }
+            async fn refresh_if_changed(&self, _: i64, _: bool) -> Result<(), AuthzError> {
+                Ok(())
+            }
+        }
+        let server = TcpServer::new(
+            Config::default(),
+            Deps {
+                authority: Some(Arc::new(Down)),
+                ..Default::default()
+            },
+        );
+        let (ours, _line) = duplex(1024);
+        let client = Client::new(
+            "c-1".to_string(),
+            "127.0.0.1:1001".to_string(),
+            false,
+            String::new(),
+            "tls",
+            Some(Box::new(ours)),
+        );
+        server.register_client(&client);
+        let started = tokio::time::Instant::now();
+        let limit = Duration::from_secs(600);
+        let lease = tokio::time::timeout(limit, server.lease_when_available(&client)).await;
+        assert!(lease.expect("it never gives up").is_none());
+        assert!(client.is_closed());
+        assert!((60..=121).contains(&started.elapsed().as_secs()));
     }
 
     /// What waits for a client that does not read is limited in time, counted
