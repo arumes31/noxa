@@ -30,7 +30,9 @@ const TYPING_DEBOUNCE_MS: u64 = 300;
 const TYPING_PING_MS: u64 = 2000;
 const TYPING_IDLE_MS: u64 = 3000;
 const OFFLINE_BATCH_MS: u64 = 700;
-const RECEIPT_RETRY_MS: u64 = 5000;
+/// Loading pictures nobody sees only costs traffic; `true` once a view draws them.
+const AVATARS_DRAWN: bool = false;
+pub(super) const RECEIPT_RETRY_MS: u64 = 5000;
 const JOIN_LEAVE_WINDOW_MS: u64 = 60_000;
 const JOIN_LEAVE_NAMES: usize = 20;
 const MAX_SYSTEM_LINES: usize = 200;
@@ -113,6 +115,15 @@ struct OfflineBatch {
     due: u64,
 }
 
+/// Own read position in a private group.
+#[derive(Default)]
+pub(super) struct GroupRead {
+    /// Newest position the server accepted.
+    pub(super) accepted: i64,
+    pub(super) in_flight: bool,
+    pub(super) retry_at: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Activity {
     typing: HashMap<TypingKey, BTreeMap<String, (String, u64)>>,
@@ -126,7 +137,7 @@ pub(super) struct Activity {
     pub(super) last_whisperer: Option<(String, String)>,
     pub(super) seen_group_news: VecDeque<(String, String, i64)>,
     pub(super) caught_up: HashMap<(String, String), i64>,
-    pub(super) group_reads: HashMap<(String, String), i64>,
+    pub(super) group_reads: HashMap<(String, String), GroupRead>,
     avatars_asked: HashSet<(String, String)>,
     pub(super) discussions_in_flight: HashSet<(String, i64)>,
     last_input: u64,
@@ -142,6 +153,12 @@ impl Activity {
         self.whispering.retain(|(t, _)| t != tab_id);
         self.avatars_asked.retain(|(t, _)| t != tab_id);
         self.auto_away.remove(tab_id);
+        // A request of the ended connection must not hold back the next one.
+        for ((t, _), read) in &mut self.group_reads {
+            if t == tab_id {
+                (read.in_flight, read.retry_at) = (false, 0);
+            }
+        }
     }
 
     /// Drops the summary of waiting messages of a person who is now blocked.
@@ -435,7 +452,7 @@ impl ClientUiBridge {
             .app
             .tab_cm_by_id(tab_id)
             .is_some_and(|cm| cm.connected());
-        if uids.is_empty() || !connected {
+        if !AVATARS_DRAWN || uids.is_empty() || !connected {
             return;
         }
         let asked = uids.clone();

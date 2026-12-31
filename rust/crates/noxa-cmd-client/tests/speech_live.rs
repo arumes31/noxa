@@ -9,17 +9,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use noxa_authorization::{Capability, ChannelPolicy, Role, RolePolicy};
-use noxa_client::Settings;
 use noxa_client::settings::{default_settings, load_settings_at};
+use noxa_client::{Contact, Settings};
 use noxa_cmd_client::audio_cues::{
     AudioCueKind, AudioCueResolver, AudioPlaybackBackend, RecordingAudioPlayback, ResolvedAudioCue,
     default_native_audio_playback,
 };
 use noxa_server::{
-    ChatContentExtension, CompositeExtensionDispatcher, InMemoryRoleAuthority, RolesAdminExtension,
+    BanWriteStore, ChatContentExtension, CompositeExtensionDispatcher, ContentStoreError, Deps,
+    InMemoryRoleAuthority, RolesAdminExtension,
 };
 use noxa_state::Channel;
-use noxa_ui::{UiAction, find_speech_cue};
+use noxa_ui::{MemberEntry, ModerationDialog, ModerationKind, UiAction, find_speech_cue};
 use support::{CHANNEL, TestClient};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -159,6 +160,45 @@ fn event_of(clip: &str) -> &str {
     })
 }
 
+/// Two channels, everyday rights, and the owner's administration.
+fn real_server(deps: &mut Deps) {
+    deps.state.as_ref().unwrap().add_channel(Channel {
+        channel_id: OTHER,
+        name: "Other".to_owned(),
+        ..Default::default()
+    });
+    let authority = Arc::new(InMemoryRoleAuthority::new(RolePolicy {
+        revision: 1,
+        owner_id: 42,
+        everyone_id: 1,
+        roles: vec![Role {
+            id: 1,
+            name: "@everyone".to_owned(),
+            permissions: vec![
+                Capability::CONNECT,
+                Capability::VIEW_CHANNEL,
+                Capability::POKE_MEMBERS,
+            ],
+            ..Default::default()
+        }],
+        channels: [CHANNEL, OTHER]
+            .map(|channel_id| ChannelPolicy {
+                channel_id,
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    }));
+    let mut content = ChatContentExtension::new();
+    content.ban_write_store = Some(Arc::new(NoBans));
+    // The order of the real server.
+    deps.extension_dispatcher = Some(Arc::new(CompositeExtensionDispatcher::new(vec![
+        Arc::new(RolesAdminExtension::new().with_authority(authority.clone())),
+        Arc::new(content),
+    ])));
+    deps.authority = Some(authority);
+}
+
 async fn everyday_events_are_spoken(settings: Settings, audible: bool) {
     let mut say = Session {
         log: Vec::new(),
@@ -167,39 +207,7 @@ async fn everyday_events_are_spoken(settings: Settings, audible: bool) {
     };
     let mut own = new_client("speech-own", &settings, &say.own_ear);
     let mut guest = new_client("speech-guest", &settings, &say.guest_ear);
-    let (server, _) = own
-        .connect(|deps| {
-            deps.state.as_ref().unwrap().add_channel(Channel {
-                channel_id: OTHER,
-                name: "Other".to_owned(),
-                ..Default::default()
-            });
-            let authority = Arc::new(InMemoryRoleAuthority::new(RolePolicy {
-                revision: 1,
-                owner_id: 42,
-                everyone_id: 1,
-                roles: vec![Role {
-                    id: 1,
-                    name: "@everyone".to_owned(),
-                    permissions: vec![Capability::CONNECT, Capability::VIEW_CHANNEL],
-                    ..Default::default()
-                }],
-                channels: [CHANNEL, OTHER]
-                    .map(|channel_id| ChannelPolicy {
-                        channel_id,
-                        ..Default::default()
-                    })
-                    .to_vec(),
-                ..Default::default()
-            }));
-            // The order of the real server.
-            deps.extension_dispatcher = Some(Arc::new(CompositeExtensionDispatcher::new(vec![
-                Arc::new(RolesAdminExtension::new().with_authority(authority.clone())),
-                Arc::new(ChatContentExtension::new()),
-            ])));
-            deps.authority = Some(authority);
-        })
-        .await;
+    let (server, _) = own.connect(real_server).await;
     let act = |client: &mut TestClient, action| client.bridge.dispatch_ui_action(action);
 
     say.step("connect", &mut own, &mut guest).await;
@@ -360,4 +368,203 @@ async fn a_user_of_the_go_client_hears_everyday_events() {
 #[ignore = "plays through the default audio device"]
 async fn everyday_events_are_audible() {
     everyday_events_are_spoken(default_settings(), true).await;
+}
+
+/// Takes every ban; the test only needs its effect on the sessions.
+struct NoBans;
+
+#[async_trait::async_trait]
+impl BanWriteStore for NoBans {
+    async fn insert_ban(
+        &self,
+        _unique_id: &str,
+        _guest_ip: &str,
+        _reason: &str,
+        _banned_by: Option<i64>,
+        _expires_at: Option<time::OffsetDateTime>,
+    ) -> Result<(), ContentStoreError> {
+        Ok(())
+    }
+}
+
+/// The only other member in the list of `client`.
+fn other(client: &TestClient) -> MemberEntry {
+    let srv = client.bridge.ui_state().active_server().unwrap();
+    let other = srv.members.iter().find(|m| !m.is_self);
+    other.expect("another member").clone()
+}
+
+fn remove(own: &mut TestClient, kind: ModerationKind) {
+    let who = other(own);
+    let tab_id = own
+        .bridge
+        .ui_state()
+        .active_server()
+        .unwrap()
+        .tab_id
+        .clone();
+    own.bridge
+        .dispatch_ui_action(UiAction::SubmitModeration(ModerationDialog {
+            tab_id,
+            client_id: who.client_id,
+            nickname: who.nickname,
+            kind,
+            reason: "test".to_owned(),
+            ban_seconds: 60,
+        }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rare_events_are_spoken() {
+    let mut say = Session {
+        log: Vec::new(),
+        own_ear: Speaker::new(false),
+        guest_ear: Speaker::new(false),
+    };
+    let settings = default_settings();
+    let mut own = new_client("speech-own", &settings, &say.own_ear);
+    let mut guest = new_client("speech-guest", &settings, &say.guest_ear);
+    let (server, _) = own.connect(real_server).await;
+    let act = |client: &mut TestClient, action| client.bridge.dispatch_ui_action(action);
+    act(&mut own, UiAction::JoinVoiceChannel(CHANNEL));
+    guest.join(&server, &server.addr, true).await;
+    act(&mut guest, UiAction::JoinVoiceChannel(CHANNEL));
+    say.step("start", &mut own, &mut guest).await;
+    say.log.clear();
+
+    let target = other(&guest);
+    act(
+        &mut guest,
+        UiAction::PokeMember {
+            client_id: target.client_id.clone(),
+            nickname: target.nickname,
+        },
+    );
+    say.step("guest pokes", &mut own, &mut guest).await;
+    assert_eq!(own.bridge.ui_state().incoming_pokes.len(), 1);
+    let from_channel = || ModerationKind::KickFromChannel {
+        channel_id: CHANNEL,
+    };
+    // A request nobody waits for: the refusal arrives as an error of its own.
+    let tab_id = guest
+        .bridge
+        .ui_state()
+        .active_server()
+        .unwrap()
+        .tab_id
+        .clone();
+    let cm = guest.bridge.app().tab_cm_by_id(&tab_id).unwrap();
+    let kick = noxa_netproto::KickClient {
+        client_id: target.client_id,
+        from_server: true,
+        ..Default::default()
+    };
+    cm.write(noxa_netproto::MSG_KICK_CLIENT, &kick)
+        .await
+        .unwrap();
+    say.step("guest may not kick", &mut own, &mut guest).await;
+
+    let who = other(&own);
+    let watch = Contact {
+        unique_id: who.unique_id,
+        notify_online: true,
+        ..Default::default()
+    };
+    own.bridge
+        .app()
+        .update_settings(|s| s.contacts = vec![watch])
+        .unwrap();
+    // The next look at the member list finds the watched contact.
+    act(&mut guest, UiAction::DisconnectVoice);
+    say.step("contact is there", &mut own, &mut guest).await;
+    act(&mut guest, UiAction::JoinVoiceChannel(CHANNEL));
+    say.step("guest joins again", &mut own, &mut guest).await;
+    remove(&mut own, from_channel());
+    say.step("out of the channel", &mut own, &mut guest).await;
+    remove(&mut own, ModerationKind::KickFromServer);
+    say.step("out of the server", &mut own, &mut guest).await;
+    guest.join(&server, &server.addr, true).await;
+    say.step("guest comes back", &mut own, &mut guest).await;
+    remove(&mut own, ModerationKind::Ban);
+    say.step("ban", &mut own, &mut guest).await;
+
+    // A port nobody listens on.
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    act(
+        &mut guest,
+        UiAction::ConnectSubmit {
+            addr: closed,
+            nickname: "Guest".to_owned(),
+            display_name: "Guest".to_owned(),
+            password: String::new(),
+            server_password: String::new(),
+            remember_password: false,
+            guest_mode: true,
+        },
+    );
+    say.step("no server there", &mut own, &mut guest).await;
+    tokio::join!(
+        server.stop(),
+        say.step("server stops", &mut own, &mut guest)
+    );
+    guest.bridge.app().ready_for_close_notifications();
+    act(&mut guest, UiAction::Quit);
+    say.step("client closes", &mut own, &mut guest).await;
+
+    for (what, own, guest) in &say.log {
+        println!("{what:28} | {:45} | {}", own.join(", "), guest.join(", "));
+    }
+    let heard: Vec<(&str, Vec<&str>, Vec<&str>)> = say
+        .log
+        .iter()
+        .map(|(what, own, guest)| {
+            let events = |clips: &[&'static str]| clips.iter().map(|c| event_of(c)).collect();
+            (*what, events(own), events(guest))
+        })
+        .collect();
+    let expected = [
+        ("guest pokes", vec!["poke"], vec![]),
+        ("guest may not kick", vec![], vec!["permission_denied"]),
+        (
+            "contact is there",
+            vec!["buddy_online"],
+            vec!["channel_leave"],
+        ),
+        ("guest joins again", vec!["user_join"], vec!["channel_join"]),
+        // Servers with roles tell the others only that someone left.
+        (
+            "out of the channel",
+            vec!["user_leave"],
+            vec!["kicked_channel"],
+        ),
+        ("out of the server", vec![], vec!["kicked"]),
+        ("guest comes back", vec![], vec!["connection_connected"]),
+        ("ban", vec![], vec!["banned"]),
+        ("no server there", vec![], vec!["connection_failed"]),
+        ("server stops", vec!["server_shutdown"], vec![]),
+        ("client closes", vec![], vec!["client_closing"]),
+    ];
+    assert_eq!(heard, expected);
+    own.close().await;
+    guest.close().await;
+}
+
+/// Nothing draws avatars yet, so none may be fetched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_avatar_is_loaded_before_a_view_draws_it() {
+    let mut own = TestClient::new("avatars");
+    let (server, _) = own.connect(|_| {}).await;
+    let end = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < end {
+        own.bridge.drain_events();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.script.count(noxa_netproto::MSG_AVATAR_GET), 0);
+    server.stop().await;
+    own.close().await;
 }

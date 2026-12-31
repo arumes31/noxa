@@ -315,6 +315,11 @@ pub enum BridgeAsyncOutcome {
         peer: String,
         sent: bool,
     },
+    GroupReadSent {
+        tab_id: String,
+        id: String,
+        accepted: Option<i64>,
+    },
     GroupNewsLoaded {
         tab_id: String,
         group: Box<noxa_netproto::Conversation>,

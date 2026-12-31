@@ -778,3 +778,44 @@ async fn join_and_connection_popups_have_their_own_switches() {
         bridge.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn a_deleted_encrypted_message_leaves_the_notification_list() {
+    let mut bridge = bridge_with(|_| {});
+    let chat = noxa_client::ratchet::RatchetRecord {
+        protocol: "noxa-olm-v1".to_owned(),
+        key: "k1".to_owned(),
+        logical_id: "op1".to_owned(),
+        scope: "direct".to_owned(),
+        peer: "bob".to_owned(),
+        sender: "bob".to_owned(),
+        purpose: "chat".to_owned(),
+        body: noxa_client::ratchet::ratchet_chat_body("the secret"),
+        sent_at: 1_700_000_000.0,
+        status: "received".to_owned(),
+        ..Default::default()
+    };
+    let delete = noxa_client::ratchet::RatchetRecord {
+        key: "k2".to_owned(),
+        logical_id: "op2".to_owned(),
+        purpose: "delete".to_owned(),
+        reference: "op1".to_owned(),
+        body: Vec::new(),
+        ..chat.clone()
+    };
+    let send = |bridge: &mut ClientUiBridge, record| {
+        let event = BridgeEvent::LocalRatchetMessage {
+            tab_id: TAB.to_owned(),
+            record: Box::new(record),
+            is_new: true,
+        };
+        bridge.event_sender().try_send(event).unwrap();
+        bridge.drain_events();
+    };
+    send(&mut bridge, chat);
+    assert!(bridge.ui_state().notifications[0].body.contains("secret"));
+    send(&mut bridge, delete);
+    assert!(bridge.ui_state().notifications.is_empty());
+    assert_eq!(bridge.ui_state().unread_notifications, 0);
+    bridge.shutdown().await;
+}

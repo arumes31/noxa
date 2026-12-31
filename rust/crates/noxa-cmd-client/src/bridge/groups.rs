@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use noxa_netproto::{Conversation, ConversationMessage, ConversationRequest, DiscussionRequest};
-use noxa_ui::sanitize_display_text;
+use noxa_ui::{CenterViewMode, sanitize_display_text};
 use serde_json::Value;
 
-use super::activity::{MAX_REMEMBERED, int_of, preview_line, str_of};
+use super::activity::{MAX_REMEMBERED, RECEIPT_RETRY_MS, int_of, preview_line, str_of};
 use super::cues::Notice;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::{current_unix_ms, format_unix_ms_timestamp};
@@ -102,31 +102,39 @@ impl ClientUiBridge {
         let news = messages.iter().find(|m| m.id == message_id);
         let sender_uid = news.map_or_else(String::new, |m| m.from_unique_id.clone());
         let own = news.is_some_and(|m| m.from_unique_id == self_uid);
+        let blocked = news.is_some_and(|m| self.is_blocked(&m.from_unique_id));
         if let Some(message) = news
             && message.enc_verified
-            && !self.is_blocked(&message.from_unique_id)
+            && !blocked
         {
             let sender = self
                 .member_name(&tab_id, "", &message.from_unique_id)
                 .unwrap_or_else(|| "Unknown member".to_owned());
             body = format!("{sender}: {}", preview_line(&message.body));
         }
+        // Answers may overtake each other; only the newest one describes the group.
+        let mut newest = true;
         if !member.pending {
-            self.activity
+            let seen = self
+                .activity
                 .caught_up
                 .entry((tab_id.clone(), id.clone()))
-                .and_modify(|seen| *seen = (*seen).max(message_id))
                 .or_insert(message_id);
+            newest = message_id >= *seen;
+            *seen = (*seen).max(message_id);
         }
-        self.merge_conversations_list(&tab_id, vec![group]);
+        if newest {
+            self.merge_conversations_list(&tab_id, vec![group]);
+        }
         self.merge_conversation_history(&tab_id, &id, messages);
         let reading = self.is_reading_dm(&tab_id, &id);
-        if let Some(dm) = self
-            .ui_state
-            .servers
-            .iter_mut()
-            .find(|s| s.tab_id == tab_id)
-            .and_then(|s| s.dm_conversations.iter_mut().find(|d| d.id == id))
+        if newest
+            && let Some(dm) = self
+                .ui_state
+                .servers
+                .iter_mut()
+                .find(|s| s.tab_id == tab_id)
+                .and_then(|s| s.dm_conversations.iter_mut().find(|d| d.id == id))
         {
             dm.last_preview.clone_from(&body);
             dm.last_timestamp = format_unix_ms_timestamp(current_unix_ms());
@@ -135,10 +143,51 @@ impl ClientUiBridge {
             }
         }
         self.sync_unread_tray();
-        if own || self.is_conversation_muted(&id) || reading {
+        if own || blocked || self.is_conversation_muted(&id) || reading {
             return;
         }
         self.notify_message(&tab_id, &id, &name, &body, "", &sender_uid);
+    }
+
+    /// Drops the groups a complete list of the server no longer names.
+    pub(super) fn drop_left_groups(&mut self, tab_id: &str, groups: &[Conversation]) {
+        let Some(srv) = self
+            .ui_state
+            .servers
+            .iter_mut()
+            .find(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        let mut left = Vec::new();
+        srv.dm_conversations.retain(|d| {
+            let keep = !d.is_group || groups.iter().any(|g| g.id == d.id);
+            if !keep {
+                left.push(d.id.clone());
+            }
+            keep
+        });
+        if left.is_empty() {
+            return;
+        }
+        if srv
+            .active_dm_id
+            .as_ref()
+            .is_some_and(|id| left.contains(id))
+        {
+            srv.active_dm_id = None;
+            if srv.center_mode == CenterViewMode::DirectMessages {
+                srv.messages.clear();
+            }
+        }
+        for id in left {
+            let key = (tab_id.to_owned(), id);
+            self.conversation_history_loaded.remove(&key);
+            self.activity.caught_up.remove(&key);
+            self.activity.group_reads.remove(&key);
+            self.scoped_messages.remove(&(key.0, ChatScope::Dm(key.1)));
+        }
+        self.sync_unread_tray();
     }
 
     /// Sums up group messages that arrived while this client was away.
@@ -188,21 +237,56 @@ impl ClientUiBridge {
                     .max()
             })
             .unwrap_or(0);
-        if newest <= self.activity.group_reads.get(&key).copied().unwrap_or(0) {
+        let now = self.cues.now();
+        let read = self.activity.group_reads.entry(key.clone()).or_default();
+        if newest <= read.accepted || read.in_flight || read.retry_at > now {
             return;
         }
-        self.activity.group_reads.insert(key, newest);
+        read.in_flight = true;
         let app = Arc::clone(&self.app);
-        let (tab, id) = (tab_id.to_owned(), id.to_owned());
-        self.spawn_task(async move {
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let (tab_id, id) = key.clone();
+        let spawned = self.spawn_task(async move {
             let request = ConversationRequest {
                 action: "mark_read".to_owned(),
-                id,
+                id: id.clone(),
                 read_message_id: newest,
                 ..Default::default()
             };
-            let _ = app.conversation_for_tab(&tab, request).await;
+            let accepted = app
+                .conversation_for_tab(&tab_id, request)
+                .await
+                .is_ok()
+                .then_some(newest);
+            let outcome = BridgeAsyncOutcome::GroupReadSent {
+                tab_id,
+                id,
+                accepted,
+            };
+            let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
+            wake_repaint(&repaint);
         });
+        if !spawned && let Some(read) = self.activity.group_reads.get_mut(&key) {
+            read.in_flight = false;
+        }
+    }
+
+    /// `accepted` is the read position the server took, `None` when it failed.
+    pub(super) fn outcome_group_read_sent(
+        &mut self,
+        tab_id: String,
+        id: String,
+        accepted: Option<i64>,
+    ) {
+        let retry_at = self.cues.now() + RECEIPT_RETRY_MS;
+        if let Some(read) = self.activity.group_reads.get_mut(&(tab_id, id)) {
+            read.in_flight = false;
+            match accepted {
+                Some(position) => read.accepted = read.accepted.max(position),
+                None => read.retry_at = retry_at,
+            }
+        }
     }
 
     pub(super) fn server_event_discussion_changed(&mut self, tab_id: Option<&str>, data: &Value) {
@@ -274,5 +358,136 @@ impl ClientUiBridge {
                 ..Default::default()
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use noxa_netproto::ConversationMember;
+
+    use super::*;
+
+    const TAB: &str = "t";
+
+    fn bridge() -> ClientUiBridge {
+        let host = Arc::new(crate::host::HeadlessWindowHost::default());
+        let mut bridge = ClientUiBridge::new(crate::bridge::BridgeConfig::with_host(host));
+        bridge.drain_events();
+        bridge.ui_state.settings_draft.identity_uid = "me".to_owned();
+        bridge.ui_state.servers = vec![noxa_ui::ServerTabState {
+            tab_id: TAB.to_owned(),
+            ..Default::default()
+        }];
+        bridge
+    }
+
+    fn group(id: &str, unread_count: i64) -> Conversation {
+        Conversation {
+            id: id.to_owned(),
+            name: format!("Group {id}"),
+            members: vec![ConversationMember {
+                unique_id: "me".to_owned(),
+                ..Default::default()
+            }],
+            unread_count,
+            ..Default::default()
+        }
+    }
+
+    fn message(id: i64, from: &str) -> ConversationMessage {
+        ConversationMessage {
+            id,
+            from_unique_id: from.to_owned(),
+            body: format!("text {id}"),
+            enc_verified: true,
+            ..Default::default()
+        }
+    }
+
+    fn news(bridge: &mut ClientUiBridge, id: i64, from: &str, unread: i64) {
+        let messages = vec![message(id, from)];
+        bridge.outcome_group_news_loaded(TAB.to_owned(), group("g", unread), messages, id, false);
+    }
+
+    #[tokio::test]
+    async fn a_blocked_person_in_a_group_is_no_news() {
+        let mut bridge = bridge();
+        let block = |s: &mut noxa_client::Settings| s.blocked_users = vec!["eve".to_owned()];
+        bridge.app.update_settings(block).unwrap();
+        news(&mut bridge, 1, "eve", 1);
+        assert!(bridge.ui_state.notifications.is_empty());
+        assert!(bridge.ui_state.toasts.is_empty());
+        news(&mut bridge, 2, "bob", 2);
+        assert_eq!(bridge.ui_state.notifications.len(), 1);
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_does_not_replace_newer_news() {
+        let mut bridge = bridge();
+        news(&mut bridge, 6, "bob", 2);
+        news(&mut bridge, 5, "bob", 1);
+        let dm = &bridge.ui_state.servers[0].dm_conversations[0];
+        assert!(dm.last_preview.ends_with("text 6"), "{}", dm.last_preview);
+        assert_eq!(dm.unread_count, 2);
+        let scope = (TAB.to_owned(), ChatScope::Dm("g".to_owned()));
+        assert_eq!(bridge.scoped_messages[&scope].len(), 2);
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_group_the_server_no_longer_lists_disappears_with_its_messages() {
+        let mut bridge = bridge();
+        news(&mut bridge, 1, "bob", 1);
+        bridge.merge_conversations_list(TAB, vec![group("other", 0)]);
+        let srv = &mut bridge.ui_state.servers[0];
+        srv.dm_conversations.push(noxa_ui::DmConversationItem {
+            id: "bob".to_owned(),
+            ..Default::default()
+        });
+        srv.active_dm_id = Some("g".to_owned());
+        srv.center_mode = CenterViewMode::DirectMessages;
+        bridge.refresh_active_server_messages();
+        assert_eq!(bridge.ui_state.servers[0].messages.len(), 1);
+        let list = noxa_netproto::ConversationResult {
+            conversations: vec![group("other", 0)],
+            ..Default::default()
+        };
+        bridge.outcome_conversations_loaded(TAB.to_owned(), Ok(list));
+        let srv = &bridge.ui_state.servers[0];
+        let ids: Vec<_> = srv.dm_conversations.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["other", "bob"]);
+        assert_eq!(srv.active_dm_id, None);
+        assert!(srv.messages.is_empty());
+        let scope = (TAB.to_owned(), ChatScope::Dm("g".to_owned()));
+        assert!(!bridge.scoped_messages.contains_key(&scope));
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_read_position_counts_only_once_the_server_took_it() {
+        let mut bridge = bridge();
+        news(&mut bridge, 7, "bob", 1);
+        let key = (TAB.to_owned(), "g".to_owned());
+        // No connection: the request fails.
+        bridge.mark_group_read(TAB, "g");
+        assert!(bridge.activity.group_reads[&key].in_flight);
+        while bridge.activity.group_reads[&key].in_flight {
+            tokio::task::yield_now().await;
+            bridge.drain_events();
+        }
+        let read = &bridge.activity.group_reads[&key];
+        assert_eq!(read.accepted, 0);
+        assert!(read.retry_at > bridge.cues.now(), "waits before it retries");
+        bridge.mark_group_read(TAB, "g");
+        assert!(!bridge.activity.group_reads[&key].in_flight);
+        // A new session tries at once.
+        bridge.session_ended(TAB);
+        bridge.mark_group_read(TAB, "g");
+        assert!(bridge.activity.group_reads[&key].in_flight);
+        bridge.outcome_group_read_sent(TAB.to_owned(), "g".to_owned(), Some(7));
+        bridge.mark_group_read(TAB, "g");
+        assert!(!bridge.activity.group_reads[&key].in_flight);
+        bridge.shutdown().await;
     }
 }

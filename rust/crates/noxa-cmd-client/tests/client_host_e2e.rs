@@ -5418,8 +5418,14 @@ async fn live_loopback_quic_connect_tofu_auth_chat_and_tcp_fallback() {
     //    excluded ranges that TCP ephemeral allocation can land inside.
     let (tcp_sentinel, addr) = {
         let mut chosen = None;
-        for _ in 0..64 {
-            let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp probe socket");
+        // Named ports below the range the system hands out: that one may be
+        // full of ports reserved for TCP.
+        let first = std::process::id() % 5000;
+        for step in 0..500 {
+            let port = 20_000 + u16::try_from((first + step * 17) % 10_000).unwrap();
+            let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) else {
+                continue;
+            };
             let local = udp.local_addr().expect("udp probe local addr");
             if let Ok(tcp) = tokio::net::TcpListener::bind(local).await {
                 drop(udp);
