@@ -554,6 +554,17 @@ impl ClientUiBridge {
     pub(super) fn restore_hotkeys_after_recording(&mut self, settings: &Settings) {
         let effective = supported_hotkey_settings(settings);
         let ui_awaiting = self.ui_state.settings_draft.awaiting_hotkey_release;
+        // Acquire `hotkey_apply_lock` BEFORE evaluating the active profile's
+        // PTT chord so a concurrent `BridgeDesktopHooks::apply_hotkey_profile`
+        // cannot switch profiles between computing `guard_ptt` and registering.
+        let apply_lock = Arc::clone(&self.hotkey_apply_lock);
+        let _apply_guard = apply_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let active_profile = self.hotkeys.active_profile();
+        let active_ptt_spec =
+            noxa_client::desktop::hotkey_profile_specs(&effective, &active_profile)
+                .get("ptt")
+                .cloned()
+                .unwrap_or_default();
         // If the user recorded a new draft PTT binding (e.g. `Space` over committed
         // `F8`), keeps it held, and leaves the Hotkeys tab before saving, remember
         // that draft spec so a subsequent Save/Apply still guards the held chord.
@@ -564,7 +575,7 @@ impl ClientUiBridge {
             .hotkey_ptt
             .trim()
             .to_owned();
-        if !draft_ptt.is_empty() && draft_ptt != effective.hotkey_ptt.trim() {
+        if !draft_ptt.is_empty() && draft_ptt != active_ptt_spec.trim() {
             let draft_held = match self.hotkeys.spec_chord_pressed(&draft_ptt) {
                 Some(pressed) => pressed,
                 None => ui_awaiting,
@@ -575,20 +586,34 @@ impl ClientUiBridge {
         }
         let guard_ptt = self.should_guard_ptt_release(&effective, ui_awaiting);
         {
-            let _apply_guard = self
-                .hotkey_apply_lock
+            let mut suppressed = self
+                .suppressed_ptt_spec
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            self.hotkeys_reapplying.store(true, Ordering::Release);
-            self.ptt_awaiting_release
-                .store(guard_ptt, Ordering::Release);
-            self.hotkeys.apply_settings_hotkeys(&effective);
-            self.hotkeys_reapplying.store(false, Ordering::Release);
-            self.ui_state.settings_draft.hotkeys_suspended = false;
-            self.ui_state.settings_draft.awaiting_hotkey_release = false;
-            self.hotkeys_suspended.store(false, Ordering::Release);
-            if guard_ptt && self.hotkeys.action_chord_pressed(&effective, "ptt") == Some(false) {
-                self.ptt_awaiting_release.store(false, Ordering::Release);
+            if guard_ptt && !active_ptt_spec.trim().is_empty() {
+                *suppressed = Some(active_ptt_spec.clone());
+            } else if let Some(ref spec) = *suppressed
+                && self.hotkeys.spec_chord_pressed(spec) == Some(false)
+            {
+                *suppressed = None;
+            }
+        }
+        self.hotkeys_reapplying.store(true, Ordering::Release);
+        self.ptt_awaiting_release
+            .store(guard_ptt, Ordering::Release);
+        self.hotkeys.apply_settings_hotkeys(&effective);
+        self.hotkeys_reapplying.store(false, Ordering::Release);
+        self.ui_state.settings_draft.hotkeys_suspended = false;
+        self.ui_state.settings_draft.awaiting_hotkey_release = false;
+        self.hotkeys_suspended.store(false, Ordering::Release);
+        if guard_ptt && self.hotkeys.action_chord_pressed(&effective, "ptt") == Some(false) {
+            self.ptt_awaiting_release.store(false, Ordering::Release);
+            let mut suppressed = self
+                .suppressed_ptt_spec
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if suppressed.as_deref() == Some(active_ptt_spec.as_str()) {
+                *suppressed = None;
             }
         }
     }
@@ -639,13 +664,26 @@ impl ClientUiBridge {
             self.ui_state.settings_draft.recording_hotkey_id = None;
             self.ui_state.settings_draft.awaiting_hotkey_release = false;
         }
-        // Clear pending draft PTT chord tracking once the user releases it
-        // (or leaves the Settings dialog completely).
+        // Clear pending draft PTT chord tracking only once the draft is no
+        // longer dirty (cancelled/saved) or the chord is physically released —
+        // NOT when another dialog (Updater/Confirm) temporarily replaces Settings.
         if let Some(ref spec) = self.recorded_ptt_guard_spec
-            && (self.ui_state.dialog != DialogState::Settings
+            && (!self.ui_state.settings_draft.dirty
                 || self.hotkeys.spec_chord_pressed(spec) == Some(false))
         {
             self.recorded_ptt_guard_spec = None;
+        }
+        // Clear tracked suppressed PTT chord once the OS confirms release.
+        {
+            let mut suppressed = self
+                .suppressed_ptt_spec
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref spec) = *suppressed
+                && self.hotkeys.spec_chord_pressed(spec) == Some(false)
+            {
+                *suppressed = None;
+            }
         }
         // Disarm the post-recording PTT release guard once the OS backend
         // confirms the bound PTT chord is no longer pressed (covers the case
@@ -2684,6 +2722,30 @@ mod tests {
         );
         verify_blocked_until_release(&mut bridge, &backend, "tab switch + apply new chord");
 
+        // Exit 4c: Committed PTT is F8, user records Space, Updater temporarily
+        // replaces Settings while Space stays held, user reopens Settings (dirty
+        // draft survives) and clicks Apply -> Space must still be guarded!
+        let mut f8_base2 = bridge.app().get_settings();
+        f8_base2.hotkey_ptt = "F8".to_owned();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(f8_base2)));
+        bridge.drain_events();
+        arm_and_hold_space(&mut bridge, &backend);
+        bridge.ui_state_mut().dialog = DialogState::Updater;
+        bridge.drain_events();
+        assert!(
+            bridge.recorded_ptt_guard_spec.is_some(),
+            "temporary Updater dialog replacing Settings must retain held draft PTT guard"
+        );
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AccountIdentity));
+        let apply_after_reopen = bridge.ui_state().settings_draft.settings.clone();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(apply_after_reopen)));
+        assert_eq!(bridge.app().get_settings().hotkey_ptt, "Space");
+        verify_blocked_until_release(
+            &mut bridge,
+            &backend,
+            "updater replace + reopen + apply new chord",
+        );
+
         // Exit 5a: Focus lost (UI emits SetHotkeyRecording(false)) while Space is still held.
         arm_and_hold_space(&mut bridge, &backend);
         bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
@@ -2737,12 +2799,14 @@ mod tests {
         );
         verify_blocked_until_release(&mut bridge, &backend, "profile switch");
 
-        // Switching to a profile whose PTT key (F8) is NOT held clears the guard cleanly.
+        // Switching to a profile whose PTT key (F8) is NOT held allows F8
+        // immediately while STILL remembering Space is held if we switch back
+        // to the Space profile before releasing Space!
         arm_and_hold_space(&mut bridge, &backend);
         bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
         assert!(!ptt_active(&bridge));
         bridge.desktop_hooks.apply_hotkey_profile("alt-key");
-        backend.set_key(VK_SPACE, false);
+        // F8 works immediately even while Space is still physically down.
         backend.set_key(VK_F8, true);
         backend.poll_all();
         bridge.drain_events();
@@ -2753,6 +2817,15 @@ mod tests {
         backend.set_key(VK_F8, false);
         backend.poll_all();
         bridge.drain_events();
+        assert!(!ptt_active(&bridge));
+        // Switching BACK to the Space profile while Space is STILL held must
+        // re-arm suppression so Space does not open the mic without a fresh press!
+        bridge.desktop_hooks.apply_hotkey_profile("default");
+        verify_blocked_until_release(
+            &mut bridge,
+            &backend,
+            "temporary profile switch F8 and back while Space held",
+        );
     }
 
     #[test]

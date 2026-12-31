@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use noxa_client::app::DesktopHooks;
 use noxa_client::desktop::{
-    HotkeyManager, TrayBackend, TrayController, TrayIconKey, TrayMenuState,
+    HotkeyManager, TrayBackend, TrayController, TrayIconKey, TrayMenuState, hotkey_profile_specs,
 };
 use noxa_client::settings::Settings;
 use noxa_ui::{ToastTone, UiAction};
@@ -128,6 +128,7 @@ pub struct BridgeDesktopHooks {
     ptt_awaiting_release: Arc<AtomicBool>,
     hotkeys_reapplying: Arc<AtomicBool>,
     hotkey_apply_lock: Arc<Mutex<()>>,
+    suppressed_ptt_spec: Arc<Mutex<Option<String>>>,
 }
 
 impl BridgeDesktopHooks {
@@ -147,6 +148,7 @@ impl BridgeDesktopHooks {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(None)),
         )
     }
 
@@ -161,6 +163,7 @@ impl BridgeDesktopHooks {
         ptt_awaiting_release: Arc<AtomicBool>,
         hotkeys_reapplying: Arc<AtomicBool>,
         hotkey_apply_lock: Arc<Mutex<()>>,
+        suppressed_ptt_spec: Arc<Mutex<Option<String>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             host,
@@ -171,6 +174,7 @@ impl BridgeDesktopHooks {
             ptt_awaiting_release,
             hotkeys_reapplying,
             hotkey_apply_lock,
+            suppressed_ptt_spec,
         })
     }
 }
@@ -209,17 +213,46 @@ impl DesktopHooks for BridgeDesktopHooks {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
-        let waiting = self.ptt_awaiting_release.load(Ordering::Acquire);
-        if waiting {
-            // Prevent the teardown's synthetic `ptt_up` from clearing
-            // `ptt_awaiting_release` while the recorded PTT chord is still held.
-            self.hotkeys_reapplying.store(true, Ordering::Release);
+        let mut suppressed = self
+            .suppressed_ptt_spec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref spec) = *suppressed
+            && self.hotkeys.spec_chord_pressed(spec) == Some(false)
+        {
+            *suppressed = None;
         }
-        let changed = self.hotkeys.apply_hotkey_profile(profile, &settings);
-        if waiting {
+        let waiting = self.ptt_awaiting_release.load(Ordering::Acquire);
+        let still_suppressed = suppressed.is_some();
+        let normalized_profile = if profile == "default" { "" } else { profile };
+        let new_ptt_spec = hotkey_profile_specs(&settings, normalized_profile)
+            .get("ptt")
+            .cloned()
+            .unwrap_or_default();
+        // Suppress the new profile's PTT chord whenever a recorded chord is
+        // still physically held (even across temporary switches to a profile
+        // with a different PTT key and back before release).
+        let guard_new_ptt = (waiting || still_suppressed)
+            && !new_ptt_spec.trim().is_empty()
+            && match self.hotkeys.spec_chord_pressed(&new_ptt_spec) {
+                Some(pressed) => pressed,
+                None => waiting || suppressed.as_deref() == Some(new_ptt_spec.as_str()),
+            };
+        if waiting || guard_new_ptt {
+            self.hotkeys_reapplying.store(true, Ordering::Release);
+            self.ptt_awaiting_release
+                .store(guard_new_ptt, Ordering::Release);
+        }
+        let _ = self.hotkeys.apply_hotkey_profile(profile, &settings);
+        if waiting || guard_new_ptt {
             self.hotkeys_reapplying.store(false, Ordering::Release);
-            if changed && self.hotkeys.action_chord_pressed(&settings, "ptt") == Some(false) {
+            if guard_new_ptt && self.hotkeys.action_chord_pressed(&settings, "ptt") == Some(false) {
                 self.ptt_awaiting_release.store(false, Ordering::Release);
+            }
+            if let Some(ref spec) = *suppressed
+                && self.hotkeys.spec_chord_pressed(spec) == Some(false)
+            {
+                *suppressed = None;
             }
         }
     }
