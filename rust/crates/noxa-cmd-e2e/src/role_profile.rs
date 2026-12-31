@@ -253,6 +253,7 @@ pub fn check_udp_addrs(addrs: &[SocketAddr], timeout: Duration) -> Result<(), St
         };
         let sock = match UdpSocket::bind(bind_addr).and_then(|s| {
             s.connect(target)?;
+            s.send(&[UDP_MSG_PING])?;
             TimedUdpSocket::new(s, attempt_timeout)
         }) {
             Ok(s) => s,
@@ -261,10 +262,6 @@ pub fn check_udp_addrs(addrs: &[SocketAddr], timeout: Duration) -> Result<(), St
                 continue;
             }
         };
-        if let Err(e) = sock.get_ref().send(&[UDP_MSG_PING]) {
-            last_err = Some(e);
-            continue;
-        }
         let mut buf = [0u8; 64];
         match sock.recv_from(&mut buf) {
             Ok((n, _)) if n >= 1 && buf[0] == UDP_MSG_PONG => return Ok(()),
