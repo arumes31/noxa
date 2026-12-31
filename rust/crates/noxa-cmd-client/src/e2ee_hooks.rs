@@ -20,9 +20,10 @@ use noxa_client::e2ee::{
     OwnDeviceRevocations, OwnRevocationsStore, PEER_CONFIRMATION_TIMEOUT, PinTarget, PubKeyCache,
     RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore,
     apply_device_revocations, build_dm_copies, build_list_devices_request,
-    compute_passkey_endorsements, contact_safety_number, media_key_event_from_control, open_device_copy_with, open_dm,
-    seal_dm, sync_own_revocations_on_start, verify_dm_devices, without_own_revoked_devices,
-    without_pinned_revocations, without_revoked_approvers,
+    compute_passkey_endorsements, contact_safety_number, media_key_event_from_control,
+    open_device_copy_with, open_dm, pinned_safety_number, seal_dm, sync_own_revocations_on_start,
+    verify_dm_devices, without_own_revoked_devices, without_pinned_revocations,
+    without_revoked_approvers,
 };
 use noxa_client::identity::Identity;
 use noxa_client::identity_local_data::DeletionFence;
@@ -597,15 +598,17 @@ impl HostE2eeHooks {
         let record = decode::<KeyResponse>(Some(&frame))
             .map_err(|e| e.to_string())?
             .public_key;
+        let (identity, own_uid) = (cm.identity()?, cm.session_snapshot().unique_id);
         let (me, target, uid) = (Arc::clone(self), target.clone(), uid.to_owned());
         let cm = Arc::clone(cm);
         // Waits for the answer of the user.
         tokio::task::spawn_blocking(move || {
             let wake = Arc::clone(&me);
-            let ask = me
-                .trust
-                .confirmations()
-                .frontend_confirmer(Arc::new(move |_| wake.repaint()), PEER_CONFIRMATION_TIMEOUT);
+            let ask = me.trust.confirmations().numbered_confirmer(
+                Arc::new(move |_| wake.repaint()),
+                PEER_CONFIRMATION_TIMEOUT,
+                move |uid, key| Some(pinned_safety_number(&identity, &own_uid, uid, key)?.0),
+            );
             let mut confirmed = false;
             me.trust
                 .verify_peer_record_at(&uid, &record, true, &target, Some(&ask), || {
@@ -2283,23 +2286,34 @@ mod tests {
         };
         let listed = Arc::new(Mutex::new([record(0, &ids[0]), record(1, &ids[1])]));
         let second = Identity::generate("ada").unwrap();
+        let ben_now = Mutex::new(ids[1].clone());
+        let ada_hooks = Mutex::new(Vec::new());
         let side = |i: usize, run: &str| {
             let dir = base.join(format!("{}{run}", names[i]));
             let settings = base.join(format!("{}.json", names[i]));
             let hooks = HostE2eeHooks::new(&dir, Arc::new(DeletionFence::new()));
+            let me = match i {
+                0 => {
+                    ada_hooks.lock().unwrap().push(Arc::clone(&hooks));
+                    if run == "-second" {
+                        second.clone()
+                    } else {
+                        ids[0].clone()
+                    }
+                }
+                _ => ben_now.lock().unwrap().clone(),
+            };
             let app = App::with_config(noxa_client::app::AppConfig {
                 settings: noxa_client::settings::load_settings_at(&settings),
                 settings_path: Some(settings),
                 config_dir: Some(dir),
-                e2ee_hook: Some(hooks),
+                e2ee_hook: Some(Arc::clone(&hooks) as Arc<dyn E2eeAppHook>),
                 ..Default::default()
             });
+            hooks.bind_app(&app);
             let cm = ConnManager::new(ConnConfig {
                 heartbeat_interval: Duration::ZERO,
-                identity: Some(match run {
-                    "-second" => second.clone(),
-                    _ => ids[i].clone(),
-                }),
+                identity: Some(me),
                 ..ConnConfig::default()
             });
             let caps = noxa_client::runtime::ConnCapabilities::default();
@@ -2456,12 +2470,32 @@ mod tests {
         cm.close_now();
 
         // The server lists another key for Ben: nothing is shown or accepted.
-        listed.lock().unwrap()[1] = record(1, &Identity::generate("ben").unwrap());
+        ben_cm.close_now();
+        *ben_now.lock().unwrap() = Identity::generate("ben").unwrap();
+        listed.lock().unwrap()[1] = record(1, &ben_now.lock().unwrap());
+        let (ben, ben_tab, ben_cm) = side(1, "-new");
+        let bens = ben.e2ee_diagnostics_for_tab(&ben_tab, "ada").await.unwrap();
         ada_cm.close_now();
         let (again, tab, cm) = side(0, "");
         assert!(again.e2ee_diagnostics_for_tab(&tab, "ben").await.is_err());
         let verified = again.verify_contact_for_tab(&tab, "ben", number).await;
         assert!(verified.is_err());
+        // The question shows what both encryption dialogs show: the number
+        // from before, and the one that Ben sees now.
+        let hooks = Arc::clone(ada_hooks.lock().unwrap().last().unwrap());
+        let mut asked = None;
+        for _ in 0..500 {
+            asked = hooks.trust_store().confirmations().first();
+            if asked.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let asked = asked.expect("the user is asked");
+        assert_eq!(asked.old_number, *number);
+        assert_eq!(asked.new_number, bens.safety_number);
+        assert_ne!(asked.old_number, asked.new_number);
+        hooks.trust_store().confirmations().shut_down();
         cm.close_now();
         // Trusted on a computer that never saw the old key: compare again.
         let (fresh, tab, cm) = side(0, "-fresh");

@@ -272,6 +272,10 @@ block. Rotating an encryption key under the same signing identity does
 not reset trust. A damaged or unwritable trust store fails closed. Retired identities
 cannot silently replace a confirmed identity through delayed message delivery.
 
+If you use two computers with one account, copy your identity to the second one
+(export the encrypted backup, then restore it there). With a separate identity on
+each, contacts are asked about a changed key every time you switch.
+
 Older peers publishing only unsigned encryption keys must update before an updated
 client can exchange private messages or calls with them. Unverifiable historical
 DM bindings are shown as unavailable rather than marked verified. This change does

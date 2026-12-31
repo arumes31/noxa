@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use noxa_authorization::ChannelChangeKind;
+use noxa_client::security::srv::canonical_server_destination;
 use noxa_netproto::RoleChannelChange;
 use noxa_ui::{ConfirmDialogState, DialogState, ToastTone, sanitize_display_text};
 
@@ -11,13 +12,6 @@ use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::shorten_uid;
 use super::voice_session::Command as VoiceCommand;
 use super::{ClientUiBridge, PendingConfirmAction};
-
-/// A fingerprint in groups of four, as people compare it.
-fn grouped(fingerprint: &str) -> String {
-    let chars: Vec<char> = fingerprint.chars().collect();
-    let groups: Vec<String> = chars.chunks(4).map(|c| c.iter().collect()).collect();
-    groups.join(" ")
-}
 
 impl ClientUiBridge {
     /// Shows the oldest contact whose key changed. It stays blocked until the
@@ -33,10 +27,12 @@ impl ClientUiBridge {
         else {
             return;
         };
+        // The same ID can be somebody else on another server.
         let name = self
             .ui_state
             .servers
             .iter()
+            .filter(|s| canonical_server_destination(&s.addr).is_ok_and(|a| a == change.server))
             .flat_map(|s| &s.members)
             .find(|m| m.unique_id == change.contact)
             .map_or_else(
@@ -53,11 +49,11 @@ impl ClientUiBridge {
                  blocked.\n\nUsually this is harmless: {name} reinstalled noXa or reset their \
                  keys. It can also mean that someone sits between you and {name} and is trying \
                  to read or change your conversation.\n\nCompare the new safety number with \
-                 {name} in person, by phone or on a video call. Trust it only when you both see \
-                 the same.\n\nPreviously trusted: {}\nNew: {}",
-                change.server,
-                grouped(&change.old_fingerprint),
-                grouped(&change.new_fingerprint),
+                 {name} in person, by phone or on a video call. {name} finds it behind the \
+                 shield button of the private chat with you. Trust it only when you both see \
+                 the same. {name} needs the newest version of noXa for it.\n\nPrevious safety \
+                 number: {}\nNew safety number: {}",
+                change.server, change.old_number, change.new_number,
             ),
             confirm_label: "I compared it, trust the new key".to_owned(),
             danger: true,

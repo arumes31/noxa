@@ -38,9 +38,9 @@ pub use chat_e2ee::{
     RequestFailure, SCOPE_KEY_RETRY, SCOPE_KEY_WAIT, ScopeDecryptWork, ScopeKeyStore,
     TrustResetHook, contact_safety_number, dm_history_key, finish_event_field, json_int64,
     json_uint32, open_dm, open_file, open_file_limited, open_scope, opened_chat_text,
-    parse_dm_public_key, present_chat, rewrap_chat, scope_of, seal_channel_key_anonymous, seal_dm,
-    seal_file, seal_scope, sealed_attachment_size_for_plaintext, signed_e2e_key_record,
-    unseal_channel_key, verified_mode,
+    parse_dm_public_key, pinned_safety_number, present_chat, rewrap_chat, scope_of,
+    seal_channel_key_anonymous, seal_dm, seal_file, seal_scope,
+    sealed_attachment_size_for_plaintext, signed_e2e_key_record, unseal_channel_key, verified_mode,
 };
 pub use device_revocations::{
     OwnDeviceRevocations, OwnRevocationsStore, own_revocations_path, read_own_revocations,

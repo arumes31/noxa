@@ -453,6 +453,7 @@ impl Drop for ClientUiBridge {
         self.ui_state.settings_draft.export_passphrase.zeroize();
         self.ui_state.settings_draft.restore_passphrase.zeroize();
         if let Some(ref hooks) = self.e2ee_hooks {
+            hooks.trust_store().confirmations().shut_down();
             let managers = hooks.detach_all();
             if !managers.is_empty() {
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -1178,6 +1179,9 @@ impl ClientUiBridge {
     /// Cleanly shuts down the underlying `App`, desktop controllers, and in-flight
     /// worker tasks.
     pub async fn shutdown(&mut self) {
+        if let Some(hooks) = &self.e2ee_hooks {
+            hooks.trust_store().confirmations().shut_down();
+        }
         self.voice.stop().await;
         for handle in self.in_flight_tasks.drain(..) {
             handle.abort();

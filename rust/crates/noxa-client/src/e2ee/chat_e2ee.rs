@@ -225,8 +225,20 @@ pub fn contact_safety_number(
     if record.public_key() != *encryption {
         return None;
     }
+    pinned_safety_number(id, own_uid, peer_uid, &record.fingerprint())
+}
+
+/// [`contact_safety_number`] for a signing key of which only the fingerprint is
+/// known, as in a pin. The caller vouches for its encryption key.
+#[must_use]
+pub fn pinned_safety_number(
+    id: &Identity,
+    own_uid: &str,
+    peer_uid: &str,
+    fingerprint: &str,
+) -> Option<(String, [u8; 32])> {
     let own = hex::encode(Sha256::digest(load_public_key(&id.public_key).ok()?));
-    safety_number(own_uid, &own, peer_uid, &record.fingerprint())
+    safety_number(own_uid, &own, peer_uid, fingerprint)
 }
 
 // --- Pure crypto & framing helpers -------------------------------------------
