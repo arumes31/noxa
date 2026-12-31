@@ -1846,3 +1846,9 @@ fn unimplemented_invitations_are_not_grantable() {
         assert!(capabilities().iter().all(|info| info.key != key), "{key}");
     }
 }
+
+#[test]
+fn a_member_without_a_role_has_an_empty_list() {
+    let json = serde_json::to_value(noxa_authorization::MemberIdentity::default()).unwrap();
+    assert_eq!(json["role_ids"], serde_json::json!([]));
+}

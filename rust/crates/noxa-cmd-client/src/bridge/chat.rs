@@ -117,6 +117,25 @@ pub(super) fn quote_reply(reply: &ReplyPreview, text: &str) -> String {
     format!("> {}: {excerpt}\n\n{text}", reply.author_name)
 }
 
+#[derive(Deserialize)]
+struct RawBundle {
+    #[serde(default)]
+    channel_id: i64,
+    // null when the server refused all of them.
+    keys: Option<Vec<RawChannelKey>>,
+    #[serde(default)]
+    refused: Vec<u32>,
+}
+#[derive(Deserialize)]
+struct RawChannelKey {
+    #[serde(default)]
+    channel_id: i64,
+    #[serde(default)]
+    key_id: u32,
+    #[serde(default)]
+    sealed_key: String,
+}
+
 impl ClientUiBridge {
     pub(super) fn server_event_chat(&mut self, origin_tab_id: Option<&str>, data: &Value) {
         let is_dm = data.get("direct").and_then(Value::as_bool).unwrap_or(false)
@@ -346,24 +365,6 @@ impl ClientUiBridge {
         let Some(cm) = self.cm_for_origin(origin_tab_id) else {
             return;
         };
-        #[derive(Deserialize)]
-        struct RawBundle {
-            #[serde(default)]
-            channel_id: i64,
-            #[serde(default)]
-            keys: Vec<RawChannelKey>,
-            #[serde(default)]
-            refused: Vec<u32>,
-        }
-        #[derive(Deserialize)]
-        struct RawChannelKey {
-            #[serde(default)]
-            channel_id: i64,
-            #[serde(default)]
-            key_id: u32,
-            #[serde(default)]
-            sealed_key: String,
-        }
         let Ok(raw) = serde_json::from_value::<RawBundle>(obj) else {
             return;
         };
@@ -371,6 +372,7 @@ impl ClientUiBridge {
             channel_id: raw.channel_id,
             keys: raw
                 .keys
+                .unwrap_or_default()
                 .into_iter()
                 .map(|k| ChannelKey {
                     channel_id: if k.channel_id != 0 {
@@ -1756,5 +1758,13 @@ mod tests {
         };
         let quoted = format!("> Alice: {}…\n\nyes", "ä".repeat(QUOTE_CHARS));
         assert_eq!(quote_reply(&long, "yes"), quoted);
+    }
+
+    #[test]
+    fn a_bundle_with_only_refused_keys_is_read() {
+        let raw: super::RawBundle =
+            serde_json::from_str(r#"{"channel_id":3,"keys":null,"refused":[2]}"#).unwrap();
+        assert!(raw.keys.is_none());
+        assert_eq!(raw.refused, [2]);
     }
 }

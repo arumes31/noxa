@@ -357,7 +357,7 @@ wire_struct!(CustomMetadataEntry {
 
 wire_struct!(CustomMetadataPage {
     unique_id: "unique_id",
-    entries: "entries",
+    entries: "entries"(array),
     next_after_key: "next_after_key"(omit),
 });
 

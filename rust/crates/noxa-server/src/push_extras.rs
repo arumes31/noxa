@@ -25,11 +25,11 @@ use noxa_netproto::{
     DEVICE_ACTION_PUSH_UNSUBSCRIBE, DEVICE_ACTION_READ, DEVICE_EVENT_READ, DeviceEvent,
     DeviceRequest, DeviceResult, Frame, MSG_ASSET_MUTATION_SAVED, MSG_AVATAR_DATA, MSG_AVATAR_SET,
     MSG_CHANNEL_ICON_DATA, MSG_CLIENT_INFO_RESPONSE, MSG_COMPLAINTS, MSG_DEVICE_RESULT,
-    MSG_MEDIA_CONTROL_SAVED, MSG_ROLE_CHANNEL_ICON_SAVED, MSG_SERVER_BANNER_DAT,
-    MSG_SERVER_BANNER_SET, MSG_SERVER_ICON_DATA, MSG_SERVER_ICON_SET, MediaControlSaved,
-    MessageType, PushFilters, PushPreferences, READ_SCOPE_CHANNEL, READ_SCOPE_DM, ReadMarker,
-    RoleChannelIconSaved, ScreenShare, ServerBannerData, ServerBannerGet, ServerBannerSet,
-    ServerIconData, ServerIconGet, ServerIconSet, WireDecode, WireEncode, clock_minutes, decode,
+    MSG_ROLE_CHANNEL_ICON_SAVED, MSG_SERVER_BANNER_DAT, MSG_SERVER_BANNER_SET,
+    MSG_SERVER_ICON_DATA, MSG_SERVER_ICON_SET, MediaControlSaved, MessageType, PushFilters,
+    PushPreferences, READ_SCOPE_CHANNEL, READ_SCOPE_DM, ReadMarker, RoleChannelIconSaved,
+    ScreenShare, ServerBannerData, ServerBannerGet, ServerBannerSet, ServerIconData, ServerIconGet,
+    ServerIconSet, WireDecode, WireEncode, clock_minutes, decode,
 };
 use noxa_store::PushSubscription;
 use noxa_webpush::{
@@ -47,6 +47,7 @@ use crate::hub::{
     Client, DispatchError, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,
     ERR_CODE_UNAVAILABLE, TcpServer, UserEvent, event_envelope,
 };
+use crate::media_e2ee::acknowledge_media_control;
 
 // --- Push constants (push.go) ---
 
@@ -2939,20 +2940,18 @@ impl TcpServer {
         bc.broadcast_to_channel(channel_id, &payload);
         // Drop global role_metadata_mu before the 5-second committed ack write.
         drop(_meta);
-        if msg.ack_requested {
-            self.write_committed_reply(
-                client,
-                MSG_MEDIA_CONTROL_SAVED,
-                &MediaControlSaved {
-                    operation: origin,
-                    active: msg.active,
-                    max_height: msg.max_height,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        }
-        Ok(())
+        acknowledge_media_control(
+            self,
+            client,
+            msg.ack_requested,
+            MediaControlSaved {
+                operation: origin,
+                active: msg.active,
+                max_height: msg.max_height,
+                ..Default::default()
+            },
+        )
+        .await
     }
 }
 

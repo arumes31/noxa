@@ -1617,3 +1617,53 @@ fn a_poll_without_a_vote_has_an_empty_list_of_choices() {
     let text = String::from_utf8(frame.payload).unwrap();
     assert!(text.contains(r#""choices":[]"#), "{text}");
 }
+
+/// The Go server sent [] here and never null; clients read these lists without
+/// a check. Every other list may be null when it is empty.
+#[test]
+fn empty_lists_of_answers_are_lists() {
+    use noxa_netproto::*;
+    macro_rules! check {
+        ($($ty:ident: $($field:literal)+;)+) => {$(
+            let frame = encode(MSG_ERROR, &$ty::default()).unwrap();
+            let json = String::from_utf8(frame.payload.clone()).unwrap();
+            $(assert!(json.contains(concat!("\"", $field, "\":[]")), "{} {json}", stringify!($ty));)+
+            decode::<$ty>(Some(&frame)).unwrap();
+        )+};
+    }
+    check! {
+        FileListResponse: "entries";
+        FileVersionsResponse: "entries";
+        EmojiListResponse: "emojis";
+        ChatHistoryResponse: "messages";
+        ChatPinsResponse: "pins";
+        ChatKeyBundle: "keys";
+        AuditLogResponse: "entries";
+        BanListResponse: "bans";
+        BanPage: "bans";
+        Complaints: "entries";
+        ComplaintPage: "entries";
+        SubscriptionState: "channel_ids";
+        IntegrationDeviceResult: "devices";
+        VideoStreamDiagnostics: "layers";
+        VideoStreamResult: "streams";
+        VideoOperatorPublication: "layers" "viewers";
+        VideoOperatorDiagnostics: "publications";
+        VoiceTransportDiagnostics: "receiver_reports";
+        Conversation: "members";
+        ConversationResult: "conversations" "messages";
+        DiscussionThread: "tags";
+        DiscussionResult: "tags" "threads" "messages";
+        MessageBulkDeleteResult: "deleted" "not_found";
+        IntegrationScopes: "scopes";
+        PollState: "counts";
+        RoleChannelState: "roles" "grantable_capabilities" "destinations";
+        RoleState: "manageable_role_ids";
+        MediaControlSaved: "unique_ids" "channel_ids";
+        WebhookResult: "hooks";
+        CustomMetadataPage: "entries";
+    }
+    let frame = encode(MSG_ERROR, &RoleState::default()).unwrap();
+    let json = String::from_utf8(frame.payload.clone()).unwrap();
+    assert!(json.contains(r#""channels":[]"#), "{json}");
+}

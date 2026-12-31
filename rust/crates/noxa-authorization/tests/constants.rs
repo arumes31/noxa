@@ -276,4 +276,20 @@ const JSON_DIFFERENT: &[(&str, &str, &str)] = &[
         r#"[]"#,
         r#"{"channel_id":0,"expected_revision":0,"search":"","after_id":0}"#,
     ),
+    // A member without a role: Go's store and server always set [].
+    (
+        "MemberIdentity",
+        r#"{}"#,
+        r#"{"user_id":0,"unique_id":"","nickname":"","role_ids":[],"manageable":false}"#,
+    ),
+    (
+        "MemberIdentity",
+        r#"{"user_id":null,"unique_id":null,"nickname":null,"role_ids":null,"manageable":null}"#,
+        r#"{"user_id":0,"unique_id":"","nickname":"","role_ids":[],"manageable":false}"#,
+    ),
+    (
+        "MemberPage",
+        r#"{"entries":[null,{"user_id":7,"nickname":"alice"}]}"#,
+        r#"{"revision":0,"entries":[{"user_id":0,"unique_id":"","nickname":"","role_ids":[],"manageable":false},{"user_id":7,"unique_id":"","nickname":"alice","role_ids":[],"manageable":false}],"more":false}"#,
+    ),
 ];

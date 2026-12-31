@@ -1365,7 +1365,7 @@ wire_struct!(RolePolicy {
     default_member_role_id: "default_member_role_id",
     roles: "roles",
     members: "members",
-    channels: "channels",
+    channels: "channels"(array),
 });
 
 wire_struct!(RoleChange {

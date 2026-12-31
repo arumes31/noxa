@@ -1067,7 +1067,7 @@ wire_struct!(IntegrationDeviceRequest {
 wire_struct!(IntegrationDeviceResult {
     action: "action",
     unique_id: "unique_id",
-    devices: "devices",
+    devices: "devices"(array),
     revoked: "revoked"(omit),
 });
 

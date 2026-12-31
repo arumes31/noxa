@@ -3649,6 +3649,24 @@ async fn finding3_screen_share_rejects_revoked_and_rules_blocked_even_when_inact
     assert_eq!(err.code, ERR_CODE_PERMISSION_DENIED);
     assert!(ch_rx.try_recv().is_err());
 
+    // The answer names the session; clients refuse one that does not.
+    let ss_ack = encode(
+        MSG_SCREEN_SHARE,
+        &ScreenShare {
+            ack_requested: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    server.dispatch(&alice, &ss_ack).await.unwrap();
+    let saved: noxa_netproto::MediaControlSaved =
+        decode(Some(&recv_frame(&mut alice_rx).await)).unwrap();
+    assert_eq!(saved.client_id, alice.id());
+    tokio::time::timeout(Duration::from_secs(5), ch_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
     // Rules-blocked session trying active=false must be rejected & NOT broadcast.
     alice.set_rules_pending(true);
     let ss_off = encode(

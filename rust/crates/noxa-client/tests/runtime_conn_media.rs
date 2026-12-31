@@ -1457,6 +1457,16 @@ async fn media_control_roster_limits_relay_spoken_names_positional_and_stream_di
     };
     let good_frame = encode(MSG_MEDIA_CONTROL_SAVED, &want_mc).unwrap();
     validate_media_control_reply(&good_frame, &want_mc).expect("valid reply");
+    let old_server = Frame::new(
+        MSG_MEDIA_CONTROL_SAVED.raw(),
+        br#"{"operation":21,"client_id":"self","active":false,"max_height":0,"quality":"","unique_ids":null,"channel_ids":null}"#.to_vec(),
+    );
+    let without_lists = MediaControlSaved {
+        unique_ids: Vec::new(),
+        channel_ids: Vec::new(),
+        ..want_mc.clone()
+    };
+    validate_media_control_reply(&old_server, &without_lists).expect("null lists");
     let bad_frame = Frame::new(
         MSG_MEDIA_CONTROL_SAVED.raw(),
         br#"{"operation":21,"client_id":"self","active":null,"max_height":0,"quality":"","unique_ids":["peer"],"channel_ids":[3]}"#.to_vec(),
