@@ -56,6 +56,7 @@ use crate::ratchet::ConversationSendResult;
 use crate::runtime::media_control::media_control;
 use crate::runtime::session_control::{join_channel_acknowledged, move_client_acknowledged};
 use crate::runtime::{BoxFuture, ConnManager, EventSink, QuicDialer, connection_security};
+use crate::security::log_redaction::redact_log_secrets;
 use crate::security::logrotate::DailyLogCache;
 use crate::security::srv::{SrvLookupFn, server_address};
 use crate::settings::{Settings, default_settings, format_auto_away_message};
@@ -83,6 +84,35 @@ pub const CRASH_LOG_NAME: &str = "crash.log";
 
 /// Maximum tail bytes returned by [`App::last_crash`].
 pub const MAX_CRASH_TAIL_BYTES: usize = 4000;
+
+/// Panics that repeat must not fill the disk.
+const MAX_CRASH_LOG_BYTES: u64 = 1 << 20;
+
+/// Appends one crash record to `crash.log` in `dir`. Usable from a panic hook:
+/// it takes no lock and does not go through the log.
+pub fn write_crash_log(dir: &Path, context: &str, message: &str) -> Result<(), String> {
+    let ts = OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
+    let line = format!("\n=== {ts}: panic in {context}: {message}\n");
+    let mut opts = OpenOptions::new();
+    opts.append(true).create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(dir.join(CRASH_LOG_NAME))
+        .map_err(|e| e.to_string())?;
+    if f.metadata()
+        .is_ok_and(|meta| meta.len() > MAX_CRASH_LOG_BYTES)
+    {
+        return Ok(());
+    }
+    f.write_all(&redact_log_secrets(line.as_bytes()))
+        .map_err(|e| e.to_string())
+}
 
 /// Bundled offline what's-new notes (`whatsNewNotes`).
 pub const WHATS_NEW_NOTES_0_4: &str = "Wave 6-8 highlights:\n\
@@ -2030,21 +2060,7 @@ impl App {
 
     /// Appends a timestamped crash record to `crash.log` (`guardCrash` disk half).
     pub fn record_crash_log(&self, context: &str, message: &str) -> Result<(), String> {
-        let dir = self.config_dir()?;
-        let ts = OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
-        let line = format!("\n=== {ts}: panic in {context}: {message}\n");
-        let path = dir.join(CRASH_LOG_NAME);
-        let mut opts = OpenOptions::new();
-        opts.append(true).create(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&path).map_err(|e| e.to_string())?;
-        f.write_all(line.as_bytes()).map_err(|e| e.to_string())
+        write_crash_log(&self.config_dir()?, context, message)
     }
 
     /// Reads the tail (up to 4000 bytes) of `crash.log` and removes it so it is

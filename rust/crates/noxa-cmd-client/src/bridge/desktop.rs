@@ -261,6 +261,21 @@ impl ClientUiBridge {
         }
     }
 
+    /// Tells the user once that the previous run hit an internal error, and
+    /// moves its record into the log.
+    pub fn report_last_crash(&mut self) {
+        let crash = self.app.last_crash();
+        if crash.is_empty() {
+            return;
+        }
+        tracing::warn!(crash, "the previous run recorded an internal error");
+        self.push_toast(
+            "Internal error last time",
+            "noXa had an internal error the last time it ran. The details are in client.log.",
+            ToastTone::Warn,
+        );
+    }
+
     pub(super) fn action_window_toggle_maximize(&mut self) {
         let maximized = self.host.toggle_maximize();
         self.ui_state.window_maximized = maximized;

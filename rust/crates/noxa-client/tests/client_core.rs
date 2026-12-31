@@ -1130,6 +1130,30 @@ fn log_redaction_and_daily_log_rotation() {
         .count();
     assert_eq!(rotated_count, 4);
 
+    // A file that another program holds cannot be renamed; logging goes on.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held_dir = TempDir::new("logheld");
+        let mut held =
+            DailyLogWriter::with_clock(held_dir.path(), "client.log", Arc::new(move || fixed))
+                .unwrap();
+        held.configure_limits(50 << 20, 4);
+        held.write_all(b"first\n").unwrap();
+        const SHARE_READ_WRITE_BUT_NOT_DELETE: u32 = 3;
+        let _viewer = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_WRITE_BUT_NOT_DELETE)
+            .open(held_dir.path().join("client.log"))
+            .unwrap();
+        held.write_all(b"second\n").unwrap();
+        held.close().unwrap();
+        assert_eq!(
+            fs::read_to_string(held_dir.path().join("client.log")).unwrap(),
+            "first\nsecond\n"
+        );
+    }
+
     // DailyLogCache reuses writer and clears on close_all.
     let cache = DailyLogCache::new();
     let dir3 = TempDir::new("logcache");
