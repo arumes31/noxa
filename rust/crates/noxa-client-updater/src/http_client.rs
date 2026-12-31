@@ -253,13 +253,22 @@ async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, Error> {
 /// shortcut: no SOCKS and no TLS to the proxy itself, add them when someone needs them.
 async fn connect_through_proxy(
     proxy: &Intercept,
+    from_system_settings: bool,
     host: &str,
     port: u16,
 ) -> Result<TcpStream, Error> {
     let uri = proxy.uri();
-    // Windows names a plain proxy for HTTPS traffic `https=host:port`.
-    if !matches!(uri.scheme_str(), Some("http" | "https")) {
-        return Err(Error::Http("only HTTP proxies are supported".into()));
+    match uri.scheme_str() {
+        Some("http") => {}
+        // `https=host:port` in the Windows settings is a plain proxy for HTTPS.
+        Some("https") if from_system_settings => {}
+        // Refused before connecting: request and password would go out readable.
+        Some("https") => {
+            return Err(Error::Http(
+                "a proxy with an https:// address is not supported, use its http:// address".into(),
+            ));
+        }
+        _ => return Err(Error::Http("only HTTP proxies are supported".into())),
     }
     let proxy_host = uri
         .host()
@@ -352,15 +361,20 @@ impl HttpsUpdateTransport {
                 .parse::<http::Uri>()
                 .map_err(|e| Error::Http(format!("invalid update URL: {e}")))?;
             match &self.proxy {
-                Some(fixed) => fixed.intercept(&target),
+                Some(fixed) => fixed.intercept(&target).map(|p| (p, false)),
                 // Read every time: a laptop changes between networks.
-                None => Matcher::from_system().intercept(&target),
+                None => match Matcher::from_env().intercept(&target) {
+                    Some(proxy) => Some((proxy, false)),
+                    None => Matcher::from_system().intercept(&target).map(|p| (p, true)),
+                },
             }
         } else {
             None
         };
         let tcp = match &proxy {
-            Some(proxy) => connect_through_proxy(proxy, direct_host, port).await?,
+            Some((proxy, from_system_settings)) => {
+                connect_through_proxy(proxy, *from_system_settings, direct_host, port).await?
+            }
             None => connect_tcp(direct_host, port).await?,
         };
 

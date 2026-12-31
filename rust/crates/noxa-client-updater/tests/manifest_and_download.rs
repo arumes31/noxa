@@ -1043,6 +1043,28 @@ async fn https_goes_through_the_proxy() {
 }
 
 #[tokio::test]
+async fn nothing_is_sent_to_a_proxy_that_expects_tls() {
+    use noxa_client_updater::HttpsUpdateTransport;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let transport = HttpsUpdateTransport::with_root_store(rustls::RootCertStore::empty())
+        .with_proxy(&format!("https://u:p@{addr}"));
+    let client =
+        UpdateHttpClient::with_transport(UpdateUrlPolicy::production(), Arc::new(transport));
+    // The proxy never answers, so without the refusal this would wait for it.
+    let cancel = CancelToken::new();
+    let request = client.get("https://github.com/x", None, None, &cancel);
+    let err = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("refused at once")
+        .unwrap_err();
+    assert!(err.to_string().contains("https:// address"), "{err}");
+    let connection = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+    assert!(connection.is_err(), "the proxy was contacted");
+}
+
+#[tokio::test]
 async fn cancel_update_interrupts_metadata_and_allows_retry() {
     struct HangingMeta {
         started: Arc<tokio::sync::Notify>,
