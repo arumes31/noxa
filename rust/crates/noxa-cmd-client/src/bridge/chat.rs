@@ -756,7 +756,7 @@ impl ClientUiBridge {
             srv.last_submitted_draft = None;
         }
         srv.restore_failed_send(&conversation, text, reply_to, error.clone());
-        self.push_toast("Message not sent", &error, ToastTone::Error);
+        self.push_answer_toast("Message not sent", &error, ToastTone::Error);
     }
 
     pub(super) fn outcome_send_message_succeeded(&mut self, tab_id: String, send_seq: u64) {
@@ -1213,7 +1213,7 @@ impl ClientUiBridge {
             .iter()
             .position(|s| !tab_id.is_empty() && s.tab_id == tab_id)
         else {
-            self.push_toast(
+            self.push_answer_toast(
                 "Message not sent",
                 "The server tab for this message is no longer open.",
                 ToastTone::Error,
@@ -1344,7 +1344,7 @@ impl ClientUiBridge {
             {
                 srv.restore_failed_send(&conversation, text, reply_preview, err.clone());
             }
-            self.push_toast("Message not sent", &err, ToastTone::Error);
+            self.push_answer_toast("Message not sent", &err, ToastTone::Error);
         }
     }
 

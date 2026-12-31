@@ -6022,6 +6022,16 @@ async fn native_notification_privacy_and_disable_settings_enforced() {
     assert_eq!(sent[1].0, "Bob");
     assert_eq!(sent[1].1, "Top secret body");
 
+    // 4. Snooze holds native notifications back until it ends.
+    bridge.dispatch_ui_action(UiAction::SnoozeNotifications(30));
+    bridge.event_sender().try_send(toast_event()).unwrap();
+    bridge.drain_events();
+    assert_eq!(balloon.sent.lock().unwrap().len(), 2);
+    bridge.dispatch_ui_action(UiAction::SnoozeNotifications(0));
+    bridge.event_sender().try_send(toast_event()).unwrap();
+    bridge.drain_events();
+    assert_eq!(balloon.sent.lock().unwrap().len(), 3);
+
     bridge.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

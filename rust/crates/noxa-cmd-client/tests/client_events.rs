@@ -450,6 +450,14 @@ async fn do_not_disturb_lists_a_poke_without_sound_or_popup() {
     assert_eq!(heard(&audio), Vec::<String>::new());
     assert!(bridge.ui_state().incoming_pokes.is_empty());
     assert_eq!(bridge.ui_state().notifications.len(), 2);
+    // Speech is held back too, but answers to the user's own actions show.
+    bridge.ui_state_mut().toasts.clear();
+    snapshot(&mut bridge, room(1, Some(2)));
+    frames(&mut bridge, 1500).await;
+    assert_eq!(heard(&audio), Vec::<String>::new());
+    assert!(bridge.ui_state().toasts.is_empty());
+    bridge.dispatch_ui_action(UiAction::ToggleDnd);
+    assert_eq!(bridge.ui_state().toasts.len(), 1);
     bridge.shutdown().await;
 }
 

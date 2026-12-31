@@ -44,7 +44,7 @@ impl ClientUiBridge {
     pub(super) fn apply_toast_activation(&mut self, activation: NativeToastActivation) {
         let Some((origin_tab_id, origin_conv)) = self.toast_origins.remove(&activation.token)
         else {
-            self.push_toast(
+            self.push_answer_toast(
                 "Notification expired",
                 "Could not match notification to an active server tab.",
                 ToastTone::Error,
@@ -57,7 +57,7 @@ impl ClientUiBridge {
             .iter()
             .position(|s| s.tab_id == origin_tab_id)
         else {
-            self.push_toast(
+            self.push_answer_toast(
                 "Notification expired",
                 "The originating server tab is no longer open; notification action ignored.",
                 ToastTone::Error,
@@ -189,7 +189,7 @@ impl ClientUiBridge {
                 if let Some(ref mut committed) = self.ui_state.settings_draft.committed_snapshot {
                     committed.dnd_enabled = updated.dnd_enabled;
                 }
-                self.push_toast(
+                self.push_answer_toast(
                     "Do Not Disturb",
                     if updated.dnd_enabled {
                         "Do Not Disturb enabled."
@@ -200,7 +200,7 @@ impl ClientUiBridge {
                 );
             }
             Err(err) => {
-                self.push_toast(
+                self.push_answer_toast(
                     "Do Not Disturb",
                     &format!("Failed to save setting: {err}"),
                     ToastTone::Warn,
@@ -224,9 +224,18 @@ impl ClientUiBridge {
     pub(super) fn push_toast(&mut self, title: &str, body: &str, tone: ToastTone) {
         if dnd_active(&self.app.get_settings(), current_unix_ms()) {
             let tab_id = self.active_tab_id();
-            self.record_only(&tab_id, "toast", title, body);
+            let body = match tone {
+                ToastTone::Error | ToastTone::Warn => noxa_ui::redact_error_secrets(body),
+                _ => body.to_owned(),
+            };
+            self.record_only(&tab_id, "toast", title, &body);
             return;
         }
+        self.push_answer_toast(title, body, tone);
+    }
+
+    /// Answers something the user just did, so it shows in do not disturb too.
+    pub(super) fn push_answer_toast(&mut self, title: &str, body: &str, tone: ToastTone) {
         let id = self.next_toast_id.fetch_add(1, Ordering::Relaxed);
         self.ui_state.push_toast(id, title, body, tone);
     }

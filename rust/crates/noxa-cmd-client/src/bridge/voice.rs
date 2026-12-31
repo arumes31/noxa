@@ -269,7 +269,7 @@ impl ClientUiBridge {
                 .insert(tab_id, (prev_voice_channel_id, prev_active_call));
             self.sync_voice_controllers();
         }
-        self.push_toast(
+        self.push_answer_toast(
             &format!("Cannot join channel #{channel_id}"),
             &error,
             ToastTone::Error,
@@ -409,7 +409,7 @@ impl ClientUiBridge {
                     }
                 }
                 self.sync_voice_controllers();
-                self.push_toast(
+                self.push_answer_toast(
                     &format!("Cannot join channel #{channel_id}"),
                     "Async runtime is unavailable.",
                     ToastTone::Error,
