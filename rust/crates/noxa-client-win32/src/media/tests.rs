@@ -1,7 +1,6 @@
 //! Runs on the real codecs, renderer, screen and audio of this computer. A
 //! computer without a desktop session (some CI runners) skips the capture tests.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -720,51 +719,79 @@ fn a_screen_share_captures_a_region_and_a_studio_a_window() {
     });
 }
 
+/// How strong a 1870 Hz tone is in 48 kHz stereo samples, whatever else sounds.
+fn tone_level(pcm: &[i16]) -> f64 {
+    let (frames, _) = pcm.as_chunks::<AUDIO_CHANNELS>();
+    frames
+        .chunks(4800)
+        .map(|part| {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, frame) in part.iter().enumerate() {
+                let phase = i as f64 * 1870.0 * std::f64::consts::TAU / 48_000.0;
+                re += f64::from(frame[0]) * phase.cos();
+                im += f64::from(frame[0]) * phase.sin();
+            }
+            f64::hypot(re, im) / 2400.0
+        })
+        .fold(0.0, f64::max)
+}
+
 #[test]
 fn share_audio_records_this_process_or_all_others() {
-    // A second of a 440 Hz tone at a quarter of full scale.
+    // A second of the tone at a quarter of full scale.
     let tone: Vec<u8> = (0..48_000)
-        .map(|i| f64::from(i) * 440.0 * std::f64::consts::TAU / 48_000.0)
+        .map(|i| f64::from(i) * 1870.0 * std::f64::consts::TAU / 48_000.0)
         .flat_map(|phase| ((phase.sin() * 8000.0) as i16).to_le_bytes())
         .collect();
     ensure_mta();
-    let mut results = HashMap::new();
-    for include in [true, false] {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (send, packets) = mpsc::channel();
-        let flag = Arc::clone(&stop);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ready, started) = mpsc::channel();
+    // Both record at the same time, so both had the same chance to hear the tone.
+    let record = |include: bool| {
+        let (stop, ready) = (Arc::clone(&stop), ready.clone());
+        let heard = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let store = Arc::clone(&heard);
         let thread = std::thread::spawn(move || {
             let mut emit = |pcm: &[i16], at: Instant| {
                 assert_eq!(pcm.len(), AUDIO_FRAME * AUDIO_CHANNELS);
-                let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap();
-                let _ = send.send((peak, at));
+                let mut store = store.lock().unwrap();
+                store.0.extend_from_slice(pcm);
+                store.1.push(at);
             };
-            loopback::capture(std::process::id(), include, &flag, &mut emit, || {})
+            let running = || ready.send(()).unwrap();
+            loopback::capture(std::process::id(), include, &stop, &mut emit, running)
         });
-        std::thread::sleep(Duration::from_millis(500));
-        let played = play(&tone);
-        std::thread::sleep(Duration::from_millis(300));
-        stop.store(true, Ordering::Relaxed);
-        let result = thread.join().unwrap();
-        let packets: Vec<_> = packets.try_iter().collect();
-        println!(
-            "include {include}: {result:?}, tone played: {played:?}, {} packets, peak {:?}",
-            packets.len(),
-            packets.iter().map(|p| p.0).max()
-        );
-        results.insert(include, (result, played, packets));
+        (heard, thread)
+    };
+    let (own, own_thread) = record(true);
+    let (others, others_thread) = record(false);
+    drop(ready);
+    let mut played = Ok(());
+    if started.iter().take(2).count() == 2 {
+        // A busy computer may start the sound or the recording late.
+        for _ in 0..10 {
+            played = play(&tone);
+            std::thread::sleep(Duration::from_millis(300));
+            if played.is_err() || tone_level(&own.lock().unwrap().0) > 1000.0 {
+                break;
+            }
+        }
     }
-    let (result, played, packets) = &results[&true];
-    if result.is_err() || played.is_err() {
+    stop.store(true, Ordering::Relaxed);
+    let results = (own_thread.join().unwrap(), others_thread.join().unwrap());
+    let (own, others) = (own.lock().unwrap(), others.lock().unwrap());
+    let levels = (tone_level(&own.0), tone_level(&others.0));
+    println!("{results:?}, tone played: {played:?}, own and others: {levels:?}");
+    if results.0.is_err() || results.1.is_err() || played.is_err() {
         println!("SKIPPED: no sound device or no process loopback here");
         return;
     }
-    let peak = packets.iter().map(|p| p.0).max().unwrap_or(0);
-    assert!(peak > 1000, "the tone is missing: {peak}");
-    assert!(packets.is_sorted_by_key(|p| p.1), "capture times go back");
-    let own = results[&false].2.iter().map(|p| p.0).max().unwrap_or(0);
-    // Other programs may play something, but not this loud a tone by accident.
-    assert!(own < peak / 2, "own sound is in the system share: {own}");
+    assert!(levels.0 > 1000.0, "the tone is missing: {levels:?}");
+    assert!(own.1.is_sorted(), "capture times go back");
+    assert!(
+        levels.1 < levels.0 / 10.0,
+        "own sound is in the system share: {levels:?}"
+    );
 }
 
 /// Plays 48 kHz mono samples and waits for the end.

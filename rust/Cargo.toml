@@ -22,3 +22,6 @@ all = { level = "warn", priority = -1 }
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+# An unstamped client hashes its own 100 MB file at every start.
+[profile.dev.package.sha2]
+opt-level = 3
