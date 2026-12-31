@@ -1159,6 +1159,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
   all transitive crate licenses inside `rust/deny.toml`). Remaining items are
   Windows Win32/COM/WGC/WASAPI OS hardware backend adapters and live desktop
   GPU/screen-reader QA.
+  `ClientUiBridge` lives in `src/bridge/`: `mod.rs` holds the struct,
+  constructor, accessors and event drain; `dispatch.rs` holds the exhaustive
+  event, outcome and `UiAction` matches, which only route to the area modules
+  (`account`, `admin`, `channels`, `chat`, `connection`, `desktop`, `dialogs`,
+  `direct_messages`, `files`, `notifications`, `settings`, `tabs`, `updater`,
+  `voice`); `events.rs` and `helpers.rs` are shared. New behaviour goes into
+  an area module.
 - `noxa-cmd-server` (Phase 6 Wave 6E-2, `cmd/server/`): final runnable server
   binary (`noxa-server`) composing `noxa-server` (Waves 6A–6E-1 via
   `CompositeExtensionDispatcher`: `RolesAdminExtension`, `ChatContentExtension`,

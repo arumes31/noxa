@@ -1,0 +1,930 @@
+//! Admin panel: roles, bans, audit log, webhooks, and channel invites.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use noxa_authorization::{Capability, Role, RoleChange, RoleChangeKind};
+use noxa_netproto::{
+    AuditLogResponse, BanListResponse, ChannelInviteRequest, ChannelInviteResult, RoleState,
+    WebhookRequest, WebhookResult,
+};
+use noxa_ui::{
+    AdminRoleEntry, AdminTab, AuditLogEntry, BanEntry, DialogState, ToastTone, WebhookEntry,
+    sanitize_display_text,
+};
+use serde_json::Value;
+
+use super::ClientUiBridge;
+use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
+use super::helpers::{format_unix_ms_timestamp, normalize_unix_ms, parse_json_payload};
+
+impl ClientUiBridge {
+    /// Applies a loaded [`RoleState`] for `tab_id`, caching its policy revision
+    /// and existing [`Role`] records so subsequent role updates preserve all
+    /// server fields and send the current `expected_revision`.
+    pub fn apply_role_state(&mut self, tab_id: &str, state: &RoleState) {
+        if tab_id.is_empty() {
+            return;
+        }
+        self.role_policy_revision
+            .insert(tab_id.to_owned(), state.policy.revision);
+        let mut by_id = HashMap::with_capacity(state.policy.roles.len());
+        let mut entries = Vec::with_capacity(state.policy.roles.len());
+        for role in &state.policy.roles {
+            by_id.insert(role.id, role.clone());
+            let mut caps: Vec<(String, bool)> = state
+                .capabilities
+                .iter()
+                .map(|ci| {
+                    let enabled = role.permissions.iter().any(|p| p == &ci.key);
+                    (ci.key.as_str().to_owned(), enabled)
+                })
+                .collect();
+            if caps.is_empty() {
+                caps = role
+                    .permissions
+                    .iter()
+                    .map(|p| (p.as_str().to_owned(), true))
+                    .collect();
+            }
+            entries.push(AdminRoleEntry {
+                id: role.id.to_string(),
+                name: sanitize_display_text(&role.name),
+                color_hex: role.color.clone(),
+                member_count: u32::try_from(
+                    state
+                        .policy
+                        .members
+                        .iter()
+                        .filter(|m| m.role_ids.contains(&role.id))
+                        .count(),
+                )
+                .unwrap_or(u32::MAX),
+                capabilities: caps,
+            });
+        }
+        self.server_roles_by_tab.insert(tab_id.to_owned(), by_id);
+        if self
+            .ui_state
+            .active_server()
+            .is_some_and(|s| s.tab_id == tab_id)
+        {
+            self.admin_roles_tab_id = Some(tab_id.to_owned());
+            self.ui_state.admin_panel.roles = entries;
+        }
+    }
+
+    pub(super) fn project_role_state_event(
+        &mut self,
+        origin_tab_id: Option<&str>,
+        payload: &Value,
+    ) {
+        let obj = parse_json_payload(payload);
+        let Some(tab_id) = self.target_tab_id(origin_tab_id) else {
+            return;
+        };
+        let Ok(raw_bytes) = serde_json::to_vec(&obj) else {
+            return;
+        };
+        let mut state = RoleState::default();
+        if noxa_netproto::WireDecode::wire_decode(&mut state, &raw_bytes).is_ok()
+            && (state.policy.revision != 0 || !state.policy.roles.is_empty())
+        {
+            self.apply_role_state(&tab_id, &state);
+        }
+    }
+
+    pub(super) fn outcome_role_state_loaded(
+        &mut self,
+        tab_id: String,
+        result: Result<RoleState, String>,
+    ) {
+        match result {
+            Ok(state) => {
+                if self.ui_state.servers.iter().any(|s| s.tab_id == tab_id) {
+                    self.apply_role_state(&tab_id, &state);
+                }
+            }
+            Err(err) => {
+                self.ui_state.admin_panel.status_message = Some(err.clone());
+                self.push_toast("Roles", &err, ToastTone::Error);
+            }
+        }
+    }
+
+    pub(super) fn outcome_role_update_completed(
+        &mut self,
+        tab_id: String,
+        role_id: String,
+        updated_role: Role,
+        previous_capabilities: Vec<(String, bool)>,
+        result: Result<i64, String>,
+    ) {
+        match result {
+            Ok(new_revision) => {
+                if self.ui_state.servers.iter().any(|s| s.tab_id == tab_id) {
+                    self.role_policy_revision
+                        .insert(tab_id.clone(), new_revision);
+                    self.server_roles_by_tab
+                        .entry(tab_id)
+                        .or_default()
+                        .insert(updated_role.id, updated_role);
+                }
+                let msg = "Role permissions updated".to_owned();
+                self.ui_state.admin_panel.status_message = Some(msg.clone());
+                self.push_toast("Roles", &msg, ToastTone::Success);
+            }
+            Err(err) => {
+                if self
+                    .ui_state
+                    .active_server()
+                    .is_some_and(|s| s.tab_id == tab_id)
+                    && let Some(role) = self
+                        .ui_state
+                        .admin_panel
+                        .roles
+                        .iter_mut()
+                        .find(|r| r.id == role_id)
+                {
+                    role.capabilities = previous_capabilities;
+                }
+                self.ui_state.admin_panel.status_message = Some(err.clone());
+                self.push_toast("Roles", &err, ToastTone::Error);
+            }
+        }
+    }
+
+    pub(super) fn outcome_bans_loaded(
+        &mut self,
+        tab_id: String,
+        result: Result<BanListResponse, String>,
+    ) {
+        if !self
+            .ui_state
+            .active_server()
+            .is_some_and(|s| s.tab_id == tab_id)
+        {
+            return;
+        }
+        match result {
+            Ok(resp) => {
+                self.ui_state.admin_panel.bans = resp
+                    .bans
+                    .into_iter()
+                    .map(|b| BanEntry {
+                        id: b.id.to_string(),
+                        target_name: sanitize_display_text(&b.value),
+                        reason: sanitize_display_text(&b.reason),
+                        expires_at: if b.expires_at > 0 {
+                            format_unix_ms_timestamp(normalize_unix_ms(b.expires_at).unwrap_or(0))
+                        } else {
+                            "Permanent".to_owned()
+                        },
+                    })
+                    .collect();
+            }
+            Err(err) => {
+                self.ui_state.admin_panel.status_message = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn outcome_audit_log_loaded(
+        &mut self,
+        tab_id: String,
+        result: Result<AuditLogResponse, String>,
+    ) {
+        if !self
+            .ui_state
+            .active_server()
+            .is_some_and(|s| s.tab_id == tab_id)
+        {
+            return;
+        }
+        match result {
+            Ok(resp) => {
+                self.ui_state.admin_panel.audit_entries = resp
+                    .entries
+                    .into_iter()
+                    .map(|e| AuditLogEntry {
+                        timestamp: if e.created_at > 0 {
+                            format_unix_ms_timestamp(normalize_unix_ms(e.created_at).unwrap_or(0))
+                        } else {
+                            String::new()
+                        },
+                        actor: sanitize_display_text(&e.actor),
+                        action: sanitize_display_text(&e.action),
+                        detail: if e.target.is_empty() {
+                            sanitize_display_text(&e.detail)
+                        } else if e.detail.is_empty() {
+                            sanitize_display_text(&e.target)
+                        } else {
+                            format!(
+                                "{} — {}",
+                                sanitize_display_text(&e.target),
+                                sanitize_display_text(&e.detail)
+                            )
+                        },
+                    })
+                    .collect();
+            }
+            Err(err) => {
+                self.ui_state.admin_panel.status_message = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn outcome_webhooks_loaded(
+        &mut self,
+        tab_id: String,
+        channel_id: i64,
+        result: Result<WebhookResult, String>,
+    ) {
+        self.sync_admin_panel_active_tab();
+        if !self
+            .ui_state
+            .active_server()
+            .is_some_and(|s| s.tab_id == tab_id && s.active_channel_id == channel_id)
+            || self.webhooks_channel_id != channel_id
+        {
+            return;
+        }
+        match result {
+            Ok(resp) => {
+                let ch_names: HashMap<i64, String> = self
+                    .ui_state
+                    .active_server()
+                    .map(|s| s.channels.iter().map(|c| (c.id, c.name.clone())).collect())
+                    .unwrap_or_default();
+                self.webhook_channel_by_id.clear();
+                self.ui_state.admin_panel.webhooks = resp
+                    .hooks
+                    .into_iter()
+                    .map(|h| {
+                        let id_str = h.id.to_string();
+                        self.webhook_channel_by_id
+                            .insert(id_str.clone(), h.channel_id);
+                        WebhookEntry {
+                            id: id_str,
+                            name: sanitize_display_text(&h.name),
+                            channel_name: ch_names
+                                .get(&h.channel_id)
+                                .cloned()
+                                .unwrap_or_else(|| format!("channel-{}", h.channel_id)),
+                            enabled: true,
+                        }
+                    })
+                    .collect();
+            }
+            Err(err) => {
+                self.webhook_channel_by_id.clear();
+                self.ui_state.admin_panel.webhooks.clear();
+                self.ui_state.admin_panel.status_message = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn outcome_channel_invite_loaded(
+        &mut self,
+        tab_id: String,
+        channel_id: i64,
+        notify_on_success: bool,
+        result: Result<ChannelInviteResult, String>,
+    ) {
+        self.sync_admin_panel_active_tab();
+        match result {
+            Ok(res) => {
+                // Cache regenerated invite URL keyed by (tab_id, channel_id) even if the
+                // user switched tabs or channels while the request was in flight, because
+                // subsequent `get` responses cannot recover the plaintext token.
+                if !res.token.is_empty() {
+                    let host = self
+                        .ui_state
+                        .servers
+                        .iter()
+                        .find(|s| s.tab_id == tab_id)
+                        .map(|s| s.addr.as_str())
+                        .unwrap_or("");
+                    let url = format!("noxa://{host}/invite/{channel_id}#{}", res.token);
+                    self.invite_url_cache
+                        .insert((tab_id.clone(), channel_id), url);
+                } else if !res.active {
+                    self.invite_url_cache.remove(&(tab_id.clone(), channel_id));
+                }
+                if self
+                    .ui_state
+                    .active_server()
+                    .is_some_and(|s| s.tab_id == tab_id)
+                    && self.ui_state.admin_panel.invite_channel_id == channel_id
+                {
+                    if !res.access.is_empty() {
+                        self.ui_state.admin_panel.invite_access_kind = res.access;
+                    }
+                    self.ui_state.admin_panel.invite_active = res.active || !res.token.is_empty();
+                    if self.ui_state.admin_panel.invite_active {
+                        self.ui_state.admin_panel.invite_url = self
+                            .invite_url_cache
+                            .get(&(tab_id, channel_id))
+                            .cloned()
+                            .unwrap_or_default();
+                    } else {
+                        self.ui_state.admin_panel.invite_url.clear();
+                    }
+                }
+                if notify_on_success {
+                    self.push_toast(
+                        "Channel invite",
+                        "Channel invite link regenerated.",
+                        ToastTone::Success,
+                    );
+                }
+            }
+            Err(err) => {
+                if !notify_on_success
+                    && self
+                        .ui_state
+                        .active_server()
+                        .is_some_and(|s| s.tab_id == tab_id)
+                    && self.ui_state.admin_panel.invite_channel_id == channel_id
+                {
+                    self.ui_state.admin_panel.invite_url.clear();
+                    self.ui_state.admin_panel.invite_active = false;
+                    self.ui_state.admin_panel.status_message = Some(err.clone());
+                }
+                if notify_on_success {
+                    let clean_err = sanitize_display_text(&err);
+                    self.push_toast("Channel invite", &clean_err, ToastTone::Error);
+                }
+            }
+        }
+    }
+
+    pub(super) fn outcome_webhook_revoked(
+        &mut self,
+        tab_id: String,
+        hook_id: String,
+        result: Result<String, String>,
+    ) {
+        match result {
+            Ok(msg) => {
+                if self
+                    .ui_state
+                    .active_server()
+                    .is_some_and(|s| s.tab_id == tab_id)
+                {
+                    self.ui_state
+                        .admin_panel
+                        .webhooks
+                        .retain(|h| h.id != hook_id);
+                    self.webhook_channel_by_id.remove(&hook_id);
+                }
+                self.push_toast("Webhooks", &msg, ToastTone::Success);
+            }
+            Err(err) => {
+                self.push_toast("Webhooks", &err, ToastTone::Error);
+            }
+        }
+    }
+
+    pub(super) fn action_open_admin_panel(&mut self, tab: AdminTab) {
+        self.sync_admin_panel_active_tab();
+        if tab == AdminTab::ChannelInvites
+            && let Some((tab_id, ch_id)) = self
+                .ui_state
+                .active_server()
+                .map(|s| (s.tab_id.clone(), s.active_channel_id))
+                .filter(|(_, id)| *id > 0)
+            && self.ui_state.admin_panel.invite_channel_id != ch_id
+        {
+            self.ui_state.admin_panel.invite_channel_id = ch_id;
+            self.ui_state.admin_panel.invite_url = self
+                .invite_url_cache
+                .get(&(tab_id, ch_id))
+                .cloned()
+                .unwrap_or_default();
+            self.ui_state.admin_panel.invite_active =
+                !self.ui_state.admin_panel.invite_url.is_empty();
+            self.ui_state.admin_panel.invite_access_kind.clear();
+        }
+        self.ui_state.admin_panel.active_tab = tab;
+        self.ui_state.dialog = DialogState::Admin;
+        self.load_admin_tab_data(tab);
+        if tab != AdminTab::Roles
+            && self.app.connected()
+            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+            && (!self.role_policy_revision.contains_key(&tab_id)
+                || self.admin_roles_tab_id.as_deref() != Some(tab_id.as_str()))
+        {
+            self.fetch_role_state_for_tab(&tab_id);
+        }
+    }
+
+    pub(super) fn action_save_role_permissions(
+        &mut self,
+        role_id: String,
+        capabilities: Vec<(String, bool)>,
+    ) {
+        let tab_id = self
+            .ui_state
+            .active_server()
+            .map(|s| s.tab_id.clone())
+            .unwrap_or_default();
+        let Ok(parsed_id) = role_id.parse::<i64>() else {
+            let err = format!("Invalid role id: {role_id}");
+            self.ui_state.admin_panel.status_message = Some(err.clone());
+            self.push_toast("Roles", &err, ToastTone::Error);
+            return;
+        };
+
+        if self.admin_roles_tab_id.is_some()
+            && self.admin_roles_tab_id.as_deref() != Some(tab_id.as_str())
+        {
+            let err =
+                "Role list belongs to a different server tab; refreshing roles before saving."
+                    .to_owned();
+            self.ui_state.admin_panel.status_message = Some(err.clone());
+            self.push_toast("Roles", &err, ToastTone::Warn);
+            if self.app.connected() && !tab_id.is_empty() {
+                self.fetch_role_state_for_tab(&tab_id);
+            }
+            return;
+        }
+        let Some(expected_revision) = self.role_policy_revision.get(&tab_id).copied() else {
+            let err = "Role policy has not been loaded for this server yet; refresh the Roles tab before saving.".to_owned();
+            self.ui_state.admin_panel.status_message = Some(err.clone());
+            self.push_toast("Roles", &err, ToastTone::Error);
+            if self.app.connected() && !tab_id.is_empty() {
+                self.fetch_role_state_for_tab(&tab_id);
+            }
+            return;
+        };
+        let Some(existing_role) = self
+            .server_roles_by_tab
+            .get(&tab_id)
+            .and_then(|roles| roles.get(&parsed_id))
+            .cloned()
+        else {
+            let err = format!(
+                "Role #{parsed_id} is not present in the loaded policy; refresh the Roles tab before saving."
+            );
+            self.ui_state.admin_panel.status_message = Some(err.clone());
+            self.push_toast("Roles", &err, ToastTone::Error);
+            if self.app.connected() && !tab_id.is_empty() {
+                self.fetch_role_state_for_tab(&tab_id);
+            }
+            return;
+        };
+
+        let previous_capabilities = self
+            .ui_state
+            .admin_panel
+            .roles
+            .iter()
+            .find(|r| r.id == role_id)
+            .map(|r| r.capabilities.clone())
+            .unwrap_or_default();
+        if let Some(role) = self
+            .ui_state
+            .admin_panel
+            .roles
+            .iter_mut()
+            .find(|r| r.id == role_id)
+        {
+            role.capabilities = capabilities.clone();
+        }
+
+        let caps: Vec<Capability> = capabilities
+            .into_iter()
+            .filter_map(|(name, enabled)| enabled.then_some(Capability::from(name)))
+            .collect();
+        let mut updated_role = existing_role;
+        updated_role.permissions = caps;
+        let change = RoleChange {
+            kind: RoleChangeKind::ROLE_UPDATE,
+            expected_revision,
+            role_id: parsed_id,
+            role: updated_role.clone(),
+            ..Default::default()
+        };
+
+        if self.app.connected() {
+            let app = Arc::clone(&self.app);
+            let tx = self.event_tx.clone();
+            let req_tab_id = tab_id.clone();
+            let req_role_id = role_id.clone();
+            let req_role = updated_role.clone();
+            let prev_caps = previous_capabilities.clone();
+            if !self.spawn_task(async move {
+                let result = if !req_tab_id.is_empty() {
+                    app.role_change_for_tab(&req_tab_id, &change).await
+                } else {
+                    app.role_change(&change).await
+                }
+                .map(|res| res.revision);
+                let _ = tx
+                    .send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::RoleUpdateCompleted {
+                            tab_id: req_tab_id,
+                            role_id: req_role_id,
+                            updated_role: req_role,
+                            previous_capabilities: prev_caps,
+                            result,
+                        },
+                    ))
+                    .await;
+            }) {
+                if let Some(role) = self
+                    .ui_state
+                    .admin_panel
+                    .roles
+                    .iter_mut()
+                    .find(|r| r.id == role_id)
+                {
+                    role.capabilities = previous_capabilities;
+                }
+                let err = "Cannot save role permissions: async runtime is unavailable.".to_owned();
+                self.ui_state.admin_panel.status_message = Some(err.clone());
+                self.push_toast("Roles", &err, ToastTone::Error);
+            }
+        } else {
+            self.server_roles_by_tab
+                .entry(tab_id)
+                .or_default()
+                .insert(updated_role.id, updated_role);
+        }
+    }
+
+    pub(super) fn action_revoke_ban(&mut self, ban_id: String) {
+        self.ui_state.admin_panel.bans.retain(|b| b.id != ban_id);
+        if self.app.connected()
+            && let Ok(parsed_id) = ban_id.parse::<i64>()
+            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+        {
+            let app = Arc::clone(&self.app);
+            let tx = self.event_tx.clone();
+            let _ = self.spawn_task(async move {
+                let result = app
+                    .remove_role_ban_for_tab(&tab_id, parsed_id)
+                    .await
+                    .map(|_| format!("Revoked ban #{parsed_id}"));
+                let _ = tx
+                    .send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::MutationNotice {
+                            title: "Moderation".to_owned(),
+                            result,
+                        },
+                    ))
+                    .await;
+            });
+        }
+    }
+
+    pub(super) fn action_create_webhook(&mut self, name: String) {
+        let channel_id = self
+            .ui_state
+            .active_server()
+            .map_or(1, |s| s.active_channel_id.max(1));
+        if self.app.connected()
+            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+        {
+            let app = Arc::clone(&self.app);
+            let tx = self.event_tx.clone();
+            let _ = self.spawn_task(async move {
+                let result = app
+                    .webhook_for_tab(
+                        &tab_id,
+                        WebhookRequest {
+                            action: "create".to_owned(),
+                            channel_id,
+                            id: 0,
+                            name: name.clone(),
+                        },
+                    )
+                    .await
+                    .map(|res| {
+                        if res.token.is_empty() {
+                            format!("Created webhook {name}")
+                        } else {
+                            format!(
+                                "Created webhook {name} — copy token now (shown once): /hooks/{} token={}",
+                                res.id, res.token
+                            )
+                        }
+                    });
+                let _ = tx
+                    .send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::MutationNotice {
+                            title: "Webhooks".to_owned(),
+                            result,
+                        },
+                    ))
+                    .await;
+            });
+        }
+    }
+
+    pub(super) fn action_revoke_webhook(&mut self, hook_id: String) {
+        if let Ok(parsed_id) = hook_id.parse::<i64>()
+            && self.app.connected()
+            && let Some((tab_id, active_ch_id)) = self
+                .ui_state
+                .active_server()
+                .map(|s| (s.tab_id.clone(), s.active_channel_id))
+        {
+            let channel_id = self
+                .webhook_channel_by_id
+                .get(&hook_id)
+                .copied()
+                .filter(|&id| id > 0)
+                .unwrap_or(active_ch_id);
+            if channel_id <= 0 {
+                self.push_toast(
+                    "Webhooks",
+                    "Select a channel before revoking a webhook.",
+                    ToastTone::Warn,
+                );
+                return;
+            }
+            let app = Arc::clone(&self.app);
+            let tx = self.event_tx.clone();
+            let repaint = Arc::clone(&self.repaint_ctx);
+            let _ = self.spawn_task(async move {
+                let result = app
+                    .webhook_for_tab(
+                        &tab_id,
+                        WebhookRequest {
+                            action: "revoke".to_owned(),
+                            channel_id,
+                            id: parsed_id,
+                            name: String::new(),
+                        },
+                    )
+                    .await
+                    .map(|_| format!("Revoked webhook #{parsed_id}"));
+                let _ = tx
+                    .send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::WebhookRevoked {
+                            tab_id,
+                            hook_id,
+                            result,
+                        },
+                    ))
+                    .await;
+                wake_repaint(&repaint);
+            });
+        }
+    }
+
+    pub(super) fn action_regenerate_channel_invite(
+        &mut self,
+        channel_id: i64,
+        access_kind: String,
+    ) {
+        if self.app.connected()
+            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+        {
+            let normalized_access = match access_kind.as_str() {
+                "guest" => "guest".to_owned(),
+                _ => "member".to_owned(),
+            };
+            let app = Arc::clone(&self.app);
+            let tx = self.event_tx.clone();
+            let repaint = Arc::clone(&self.repaint_ctx);
+            let _ = self.spawn_task(async move {
+                let result = app
+                    .channel_invite_for_tab(
+                        &tab_id,
+                        ChannelInviteRequest {
+                            action: "regenerate".to_owned(),
+                            channel_id,
+                            access: normalized_access,
+                            token: String::new(),
+                        },
+                    )
+                    .await;
+                let _ = tx
+                    .send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::ChannelInviteLoaded {
+                            tab_id,
+                            channel_id,
+                            notify_on_success: true,
+                            result,
+                        },
+                    ))
+                    .await;
+                wake_repaint(&repaint);
+            });
+        }
+    }
+
+    pub(super) fn action_revoke_channel_invite(&mut self, channel_id: i64) {
+        self.ui_state.admin_panel.invite_url.clear();
+        self.ui_state.admin_panel.invite_active = false;
+        if self.app.connected()
+            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
+        {
+            self.invite_url_cache.remove(&(tab_id.clone(), channel_id));
+            let app = Arc::clone(&self.app);
+            let tx = self.event_tx.clone();
+            let repaint = Arc::clone(&self.repaint_ctx);
+            let _ = self.spawn_task(async move {
+                let result = app
+                    .channel_invite_for_tab(
+                        &tab_id,
+                        ChannelInviteRequest {
+                            action: "revoke".to_owned(),
+                            channel_id,
+                            access: String::new(),
+                            token: String::new(),
+                        },
+                    )
+                    .await
+                    .map(|_| "Channel invite revoked".to_owned());
+                let _ = tx
+                    .send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::MutationNotice {
+                            title: "Channel invite".to_owned(),
+                            result,
+                        },
+                    ))
+                    .await;
+                wake_repaint(&repaint);
+            });
+        }
+    }
+
+    pub(super) fn sync_admin_panel_active_tab(&mut self) {
+        let cur_tab = self.ui_state.active_server().map(|s| s.tab_id.clone());
+        if self.admin_panel_tab_id != cur_tab {
+            self.clear_admin_panel_tab_data();
+            self.admin_panel_tab_id = cur_tab;
+        }
+    }
+
+    pub(super) fn clear_admin_panel_tab_data(&mut self) {
+        self.admin_roles_tab_id = None;
+        self.webhooks_channel_id = 0;
+        self.webhook_channel_by_id.clear();
+        let ap = &mut self.ui_state.admin_panel;
+        ap.roles.clear();
+        ap.selected_role_id = None;
+        ap.bans.clear();
+        ap.audit_entries.clear();
+        ap.webhooks.clear();
+        ap.invite_url.clear();
+        ap.invite_active = false;
+        ap.invite_access_kind.clear();
+        ap.invite_channel_id = 0;
+        ap.status_message = None;
+    }
+
+    pub(super) fn load_admin_tab_data(&mut self, tab: AdminTab) {
+        self.sync_admin_panel_active_tab();
+        let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) else {
+            return;
+        };
+        if !self.app.connected() || tab_id.is_empty() {
+            return;
+        }
+        match tab {
+            AdminTab::Roles => {
+                self.fetch_role_state_for_tab(&tab_id);
+            }
+            AdminTab::Moderation => {
+                let app = Arc::clone(&self.app);
+                let tx = self.event_tx.clone();
+                let repaint = Arc::clone(&self.repaint_ctx);
+                let _ = self.spawn_task(async move {
+                    let result = app.ban_list_for_tab(&tab_id).await;
+                    let _ = tx
+                        .send(BridgeEvent::AsyncOutcome(BridgeAsyncOutcome::BansLoaded {
+                            tab_id,
+                            result,
+                        }))
+                        .await;
+                    wake_repaint(&repaint);
+                });
+            }
+            AdminTab::AuditLog => {
+                let app = Arc::clone(&self.app);
+                let tx = self.event_tx.clone();
+                let repaint = Arc::clone(&self.repaint_ctx);
+                let _ = self.spawn_task(async move {
+                    let result = app.audit_log_for_tab(&tab_id, 0, 100).await;
+                    let _ = tx
+                        .send(BridgeEvent::AsyncOutcome(
+                            BridgeAsyncOutcome::AuditLogLoaded { tab_id, result },
+                        ))
+                        .await;
+                    wake_repaint(&repaint);
+                });
+            }
+            AdminTab::Webhooks => {
+                let ch_id = self
+                    .ui_state
+                    .active_server()
+                    .map_or(0, |s| s.active_channel_id);
+                if self.webhooks_channel_id != ch_id {
+                    self.ui_state.admin_panel.webhooks.clear();
+                    self.webhook_channel_by_id.clear();
+                    self.webhooks_channel_id = ch_id;
+                }
+                if ch_id <= 0 {
+                    return;
+                }
+                let app = Arc::clone(&self.app);
+                let tx = self.event_tx.clone();
+                let repaint = Arc::clone(&self.repaint_ctx);
+                let _ = self.spawn_task(async move {
+                    let result = app
+                        .webhook_for_tab(
+                            &tab_id,
+                            WebhookRequest {
+                                action: "list".to_owned(),
+                                channel_id: ch_id,
+                                id: 0,
+                                name: String::new(),
+                            },
+                        )
+                        .await;
+                    let _ = tx
+                        .send(BridgeEvent::AsyncOutcome(
+                            BridgeAsyncOutcome::WebhooksLoaded {
+                                tab_id,
+                                channel_id: ch_id,
+                                result,
+                            },
+                        ))
+                        .await;
+                    wake_repaint(&repaint);
+                });
+            }
+            AdminTab::ChannelInvites => {
+                let ch_id = self
+                    .ui_state
+                    .active_server()
+                    .map_or(0, |s| s.active_channel_id);
+                if ch_id > 0 {
+                    if self.ui_state.admin_panel.invite_channel_id != ch_id {
+                        self.ui_state.admin_panel.invite_channel_id = ch_id;
+                        self.ui_state.admin_panel.invite_url = self
+                            .invite_url_cache
+                            .get(&(tab_id.clone(), ch_id))
+                            .cloned()
+                            .unwrap_or_default();
+                        self.ui_state.admin_panel.invite_active =
+                            !self.ui_state.admin_panel.invite_url.is_empty();
+                        self.ui_state.admin_panel.invite_access_kind.clear();
+                    }
+                    let app = Arc::clone(&self.app);
+                    let tx = self.event_tx.clone();
+                    let repaint = Arc::clone(&self.repaint_ctx);
+                    let _ = self.spawn_task(async move {
+                        let result = app
+                            .channel_invite_for_tab(
+                                &tab_id,
+                                ChannelInviteRequest {
+                                    action: "get".to_owned(),
+                                    channel_id: ch_id,
+                                    access: String::new(),
+                                    token: String::new(),
+                                },
+                            )
+                            .await;
+                        let _ = tx
+                            .send(BridgeEvent::AsyncOutcome(
+                                BridgeAsyncOutcome::ChannelInviteLoaded {
+                                    tab_id,
+                                    channel_id: ch_id,
+                                    notify_on_success: false,
+                                    result,
+                                },
+                            ))
+                            .await;
+                        wake_repaint(&repaint);
+                    });
+                }
+            }
+        }
+    }
+
+    fn fetch_role_state_for_tab(&mut self, tab_id: &str) {
+        if tab_id.is_empty() {
+            return;
+        }
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let tid = tab_id.to_owned();
+        let _ = self.spawn_task(async move {
+            let result = app.role_state_for_tab(&tid, 0).await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::RoleStateLoaded {
+                        tab_id: tid,
+                        result,
+                    },
+                ))
+                .await;
+        });
+    }
+}

@@ -1,0 +1,920 @@
+//! Bidirectional bridge between `noxa-client::App` (plus desktop controllers
+//! and `noxa-client-updater`) and `noxa-ui::NoxaUiShell` / `UiState` / `UiAction`.
+
+mod account;
+mod admin;
+mod channels;
+mod chat;
+mod connection;
+mod desktop;
+mod dialogs;
+mod direct_messages;
+mod dispatch;
+mod events;
+mod files;
+mod helpers;
+mod notifications;
+mod settings;
+mod tabs;
+mod updater;
+mod voice;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use noxa_authorization::Role;
+use noxa_client::app::{App, AppConfig};
+use noxa_client::desktop::{
+    BalloonNotifier, CaptureBoost, CpuSampler, DesktopIntegrationBackend, DisplayCapturePower,
+    GamingOverlayController, HotkeyManager, NativeCaptureBackend, NativeToastManager,
+    NoopDesktopIntegrationBackend, NoopTaskbarBackend, TaskbarBackend, TrayBackend, TrayController,
+    UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend, UnsupportedHotkeyBackend,
+    UnsupportedNativeCaptureBackend, UnsupportedToastBackend,
+};
+use noxa_client::login_passwords::LoginPasswordStore;
+use noxa_client::ratchet::RatchetRecord;
+use noxa_client::runtime::EventSink;
+use noxa_client::settings::Settings;
+use noxa_client::tofu::KnownServers;
+use noxa_client_updater::{ReconnectCoordinator, RestartHooks, UpdateInfo, UpdaterEngine};
+use noxa_ui::{
+    ActiveCallState, ChatMessageItem, DialogState, NoxaUiShell, SettingsDraft, Theme, ToastTone,
+    UiAction, UiState, UpdaterPhase, sanitize_display_text,
+};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use zeroize::{Zeroize as _, Zeroizing};
+
+use crate::audio_cues::{AudioCueResolver, AudioPlaybackBackend, NullAudioPlayback};
+use crate::e2ee_hooks::{HostE2eeHooks, HostRatchetHook};
+use crate::host::DesktopWindowHost;
+
+pub use connection::known_server_status;
+pub use desktop::{BridgeDesktopHooks, BridgeTrayBackend, OsTrayBackendFactory, TraySnapshot};
+pub use events::{
+    BRIDGE_EVENT_CHANNEL_CAPACITY, BridgeAsyncOutcome, BridgeEvent, BridgeEventSink,
+    LOCAL_RATCHET_MSG_ID_BASE, LocalRatchetBridgeEvent,
+};
+
+use events::wake_repaint;
+use helpers::{redact_deep_link_target, shorten_uid};
+use settings::supported_hotkey_settings;
+
+#[derive(Debug, Clone)]
+enum PendingConfirmAction {
+    KickFromServer {
+        tab_id: String,
+        client_id: String,
+        nickname: String,
+    },
+    DeleteChannel {
+        tab_id: String,
+        channel_id: i64,
+        channel_name: String,
+    },
+    DeleteMessage {
+        tab_id: String,
+        msg_id: i64,
+    },
+}
+
+/// Optional dependency overrides for constructing a [`ClientUiBridge`].
+pub struct BridgeConfig {
+    pub app_config: AppConfig,
+    pub host: Arc<dyn DesktopWindowHost>,
+    pub audio_cues: AudioCueResolver,
+    pub audio_playback: Arc<dyn AudioPlaybackBackend>,
+    pub updater: Option<Arc<UpdaterEngine>>,
+    pub update_restored: bool,
+    pub launch_hidden: bool,
+    pub initial_server_addr: Option<String>,
+    pub deep_link_url: Option<String>,
+    pub gaming_overlay: Option<Arc<GamingOverlayController>>,
+    pub display_power: Option<Arc<DisplayCapturePower>>,
+    pub hotkeys_backend: Option<Arc<dyn noxa_client::desktop::HotkeyBackend>>,
+    pub toast_backend: Option<Arc<dyn noxa_client::desktop::ToastBackend>>,
+    pub taskbar_backend: Option<Arc<dyn TaskbarBackend>>,
+    pub os_tray_factory: Option<OsTrayBackendFactory>,
+    pub desktop_integration: Option<Arc<dyn DesktopIntegrationBackend>>,
+    pub priority_boost: Option<Arc<CaptureBoost>>,
+    pub cpu_sampler: Option<Arc<CpuSampler>>,
+    pub balloon_notifier: Option<Arc<BalloonNotifier>>,
+    pub login_password_store: Option<LoginPasswordStore>,
+    pub native_capture_backend: Option<Arc<dyn NativeCaptureBackend>>,
+    pub e2ee_hooks: Option<Arc<HostE2eeHooks>>,
+}
+
+impl BridgeConfig {
+    #[must_use]
+    pub fn with_host(host: Arc<dyn DesktopWindowHost>) -> Self {
+        Self {
+            app_config: AppConfig::default(),
+            host,
+            audio_cues: AudioCueResolver::discover(None),
+            audio_playback: Arc::new(NullAudioPlayback),
+            updater: None,
+            update_restored: false,
+            launch_hidden: false,
+            initial_server_addr: None,
+            deep_link_url: None,
+            gaming_overlay: None,
+            display_power: None,
+            hotkeys_backend: None,
+            toast_backend: None,
+            taskbar_backend: None,
+            os_tray_factory: None,
+            desktop_integration: None,
+            priority_boost: None,
+            cpu_sampler: None,
+            balloon_notifier: None,
+            login_password_store: None,
+            native_capture_backend: None,
+            e2ee_hooks: None,
+        }
+    }
+
+    /// Attaches real E2EE DM + Olm Double Ratchet hooks (`HostE2eeHooks`) to
+    /// both `AppConfig` and [`ClientUiBridge`].
+    #[must_use]
+    pub fn with_e2ee_hooks(mut self, hooks: Arc<HostE2eeHooks>) -> Self {
+        let e2ee: Arc<dyn noxa_client::app::E2eeAppHook> =
+            Arc::clone(&hooks) as Arc<dyn noxa_client::app::E2eeAppHook>;
+        let ratchet: Arc<dyn noxa_client::app::RatchetAppHook> =
+            HostRatchetHook::new(Arc::clone(&hooks));
+        self.app_config.e2ee_hook = Some(e2ee);
+        self.app_config.ratchet_hook = Some(ratchet);
+        self.e2ee_hooks = Some(hooks);
+        self
+    }
+}
+
+/// Credentials retained strictly in memory (zeroized on drop) while a connect
+/// or TOFU confirmation dialog is in flight.
+struct PendingConnectContext {
+    attempt_id: u64,
+    reconnect_tab_id: Option<String>,
+    addr: String,
+    nickname: String,
+    display_name: String,
+    password: Zeroizing<String>,
+    server_password: Zeroizing<String>,
+    remember_password: bool,
+    guest_mode: bool,
+}
+
+/// Tab-scoped reconnect credentials retained in memory (zeroized on drop) so
+/// accepting a fingerprint mismatch prompt during automatic reconnect resumes
+/// that tab cleanly without touching unrelated manual login attempts.
+struct PendingReconnectTofu {
+    tab_id: String,
+    addr: String,
+    nickname: String,
+    password: Zeroizing<String>,
+    server_password: Zeroizing<String>,
+}
+
+/// Message history isolation key scoped to a single server tab and channel/DM.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ChatScope {
+    Channel(i64),
+    Dm(String),
+}
+
+struct BridgeRestartHooks {
+    app: Arc<App>,
+}
+
+impl RestartHooks for BridgeRestartHooks {
+    fn quit(&self) {
+        self.app.quit();
+    }
+}
+
+/// Bidirectional bridge connecting `noxa-client::App`, desktop controllers,
+/// `noxa-client-updater`, and `noxa-ui::NoxaUiShell`.
+pub struct ClientUiBridge {
+    app: Arc<App>,
+    known_servers: Option<Arc<KnownServers>>,
+    shell: NoxaUiShell,
+    ui_state: UiState,
+    host: Arc<dyn DesktopWindowHost>,
+    tray: Arc<TrayController>,
+    tray_backend: Arc<BridgeTrayBackend>,
+    hotkeys: Arc<HotkeyManager>,
+    toasts: Arc<NativeToastManager>,
+    gaming_overlay: Arc<GamingOverlayController>,
+    display_power: Arc<DisplayCapturePower>,
+    desktop_integration: Arc<dyn DesktopIntegrationBackend>,
+    priority_boost: Arc<CaptureBoost>,
+    cpu_sampler: Arc<CpuSampler>,
+    balloon_notifier: Arc<BalloonNotifier>,
+    login_password_store: Option<LoginPasswordStore>,
+    native_capture: Arc<dyn NativeCaptureBackend>,
+    audio_cues: AudioCueResolver,
+    audio_playback: Arc<dyn AudioPlaybackBackend>,
+    updater: Option<Arc<UpdaterEngine>>,
+    update_restored: bool,
+    reconnect_coordinator: Arc<ReconnectCoordinator>,
+    last_update_info: Option<UpdateInfo>,
+    startup_update_checked: bool,
+    quiet_update_check_in_flight: bool,
+    update_check_seq: u64,
+    auto_install_download_active: bool,
+    periodic_update_hours: Option<i32>,
+    next_periodic_update_check: Option<std::time::Instant>,
+    settings_snapshot: Arc<Mutex<Settings>>,
+    e2ee_hooks: Option<Arc<HostE2eeHooks>>,
+    dm_e2ee_supported: bool,
+    event_tx: mpsc::Sender<BridgeEvent>,
+    event_rx: mpsc::Receiver<BridgeEvent>,
+    local_ratchet_tx: mpsc::UnboundedSender<LocalRatchetBridgeEvent>,
+    local_ratchet_rx: mpsc::UnboundedReceiver<LocalRatchetBridgeEvent>,
+    event_overflowed: Arc<AtomicBool>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    next_toast_id: AtomicU64,
+    next_msg_id: AtomicU64,
+    next_local_ratchet_msg_id: AtomicU64,
+    next_native_toast_seq: AtomicU64,
+    next_send_seq: AtomicU64,
+    next_voice_seq: AtomicU64,
+    next_connect_attempt_id: AtomicU64,
+    latest_send_seq_by_tab: HashMap<String, u64>,
+    voice_seq_by_tab: HashMap<String, u64>,
+    committed_voice: HashMap<String, (i64, Option<ActiveCallState>)>,
+    pre_deafen_muted: HashMap<String, bool>,
+    tab_muted_fallback: HashMap<String, (bool, bool)>,
+    scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
+    channel_history_loaded: HashSet<(String, i64)>,
+    channel_history_in_flight: HashSet<(String, i64)>,
+    dm_history_loaded_tabs: HashSet<String>,
+    conversations_loaded_tabs: HashSet<String>,
+    conversation_history_loaded: HashSet<(String, String)>,
+    replaying_tabs: HashSet<String>,
+    seen_ratchet_keys: HashMap<String, HashSet<String>>,
+    ratchet_msg_lookup: HashMap<(String, String), (ChatScope, u64)>,
+    pending_ratchet_changes: HashMap<(String, String), Vec<RatchetRecord>>,
+    client_id_to_uid: HashMap<String, HashMap<String, String>>,
+    toast_origins: HashMap<String, (String, String)>,
+    toast_origin_order: VecDeque<String>,
+    closed_tab_ids: HashSet<String>,
+    closed_tab_order: VecDeque<String>,
+    rules_prompt_tab_id: Option<String>,
+    role_policy_revision: HashMap<String, i64>,
+    server_roles_by_tab: HashMap<String, HashMap<i64, Role>>,
+    admin_roles_tab_id: Option<String>,
+    admin_panel_tab_id: Option<String>,
+    webhooks_channel_id: i64,
+    webhook_channel_by_id: HashMap<String, i64>,
+    invite_url_cache: HashMap<(String, i64), String>,
+    reconnect_attempt_by_tab: HashMap<String, u32>,
+    reconnect_tasks_by_tab: HashMap<String, tokio::task::JoinHandle<()>>,
+    reconnect_disabled_tabs: HashSet<String>,
+    in_flight_reconnect_creds: HashMap<String, PendingReconnectTofu>,
+    pending_reconnect_tofu: Option<PendingReconnectTofu>,
+    shutdown_jitter_by_tab: HashMap<String, u64>,
+    pending_confirm: Option<(String, PendingConfirmAction)>,
+    pending_connect: Option<PendingConnectContext>,
+    active_capture_lease: Option<(String, String)>,
+    clipboard_last_copied: Option<String>,
+    in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ClientUiBridge {
+    fn drop(&mut self) {
+        for handle in self.in_flight_tasks.drain(..) {
+            handle.abort();
+        }
+        for (_, handle) in self.reconnect_tasks_by_tab.drain() {
+            handle.abort();
+        }
+        if let Some((_, lease)) = self.active_capture_lease.take() {
+            let _ = self.display_power.release(&lease);
+            self.priority_boost.set("capture", false);
+        }
+        self.pending_connect = None;
+        self.pending_reconnect_tofu = None;
+        self.in_flight_reconnect_creds.clear();
+        self.ui_state.login.password.zeroize();
+        self.ui_state.login.server_password.zeroize();
+        self.ui_state.settings_draft.export_passphrase.zeroize();
+        if let Some(ref hooks) = self.e2ee_hooks {
+            let managers = hooks.detach_all();
+            if !managers.is_empty() {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn_blocking(move || {
+                        for mgr in managers {
+                            mgr.close();
+                        }
+                    });
+                } else {
+                    for mgr in managers {
+                        mgr.close();
+                    }
+                }
+            }
+        }
+        self.hotkeys.close();
+        self.gaming_overlay.close();
+        let _ = self.display_power.shutdown();
+    }
+}
+
+impl ClientUiBridge {
+    /// Builds a fully wired [`ClientUiBridge`] connecting `App`, `NoxaUiShell`,
+    /// `TrayController`, `HotkeyManager`, `NativeToastManager`,
+    /// `GamingOverlayController`, `DisplayCapturePower`, and `AudioCueResolver`.
+    #[must_use]
+    pub fn new(mut cfg: BridgeConfig) -> Self {
+        let (event_tx, event_rx) = mpsc::channel(BRIDGE_EVENT_CHANNEL_CAPACITY);
+        let (local_ratchet_tx, local_ratchet_rx) = mpsc::unbounded_channel();
+        let repaint_ctx = Arc::new(Mutex::new(None));
+
+        let os_tray_delegate = cfg.os_tray_factory.take().and_then(|factory| {
+            let show_tx = event_tx.clone();
+            let show_repaint = Arc::clone(&repaint_ctx);
+            let hide_host = Arc::clone(&cfg.host);
+            let tray_tx = event_tx.clone();
+            let tray_repaint = Arc::clone(&repaint_ctx);
+            factory(noxa_client_win32::Win32TrayCallbacks {
+                show_window: Arc::new(move || {
+                    let _ = show_tx.try_send(BridgeEvent::TrayCommand {
+                        event: "tray_show_window".to_owned(),
+                        payload: None,
+                    });
+                    wake_repaint(&show_repaint);
+                }),
+                hide_window: Arc::new(move || {
+                    hide_host.hide_to_tray();
+                }),
+                emit_event: Arc::new(move |event, payload| {
+                    let _ = tray_tx.try_send(BridgeEvent::TrayCommand {
+                        event: event.to_owned(),
+                        payload: payload.map(str::to_owned),
+                    });
+                    wake_repaint(&tray_repaint);
+                }),
+            })
+        });
+        let tray_backend = BridgeTrayBackend::with_delegate(
+            Arc::clone(&cfg.host),
+            event_tx.clone(),
+            os_tray_delegate,
+        );
+        let taskbar_backend = cfg
+            .taskbar_backend
+            .take()
+            .unwrap_or_else(|| Arc::new(NoopTaskbarBackend));
+        let tray = Arc::new(TrayController::new(
+            Arc::clone(&tray_backend) as Arc<dyn TrayBackend>,
+            taskbar_backend,
+            cfg.launch_hidden,
+            cfg!(target_os = "windows"),
+        ));
+        tray.set_window_ready(true);
+        tray.set_connected(false);
+
+        let hk_tx = event_tx.clone();
+        let hk_repaint = Arc::clone(&repaint_ctx);
+        let hk_backend = cfg
+            .hotkeys_backend
+            .take()
+            .unwrap_or_else(|| Arc::new(UnsupportedHotkeyBackend));
+        let hotkeys = HotkeyManager::new(
+            hk_backend,
+            Arc::new(move |ev| {
+                let _ = hk_tx.try_send(BridgeEvent::Hotkey(ev));
+                wake_repaint(&hk_repaint);
+            }),
+        );
+
+        let toast_tx = event_tx.clone();
+        let toast_show_tx = event_tx.clone();
+        let toast_host = Arc::clone(&cfg.host);
+        let toast_repaint = Arc::clone(&repaint_ctx);
+        let toast_show_repaint = Arc::clone(&repaint_ctx);
+        let toast_backend = cfg
+            .toast_backend
+            .take()
+            .unwrap_or_else(|| Arc::new(UnsupportedToastBackend));
+        let toasts = NativeToastManager::new(
+            toast_backend,
+            Arc::new(move |act| {
+                let _ = toast_tx.try_send(BridgeEvent::ToastActivation(act));
+                wake_repaint(&toast_repaint);
+            }),
+            Arc::new(move || {
+                toast_host.show_from_tray();
+                toast_host.focus();
+                let _ = toast_show_tx.try_send(BridgeEvent::TrayCommand {
+                    event: "tray_show_window".to_owned(),
+                    payload: None,
+                });
+                wake_repaint(&toast_show_repaint);
+            }),
+        );
+
+        let gaming_overlay = cfg.gaming_overlay.take().unwrap_or_else(|| {
+            Arc::new(GamingOverlayController::new(Arc::new(
+                UnsupportedGamingOverlayBackend,
+            )))
+        });
+
+        let display_power = cfg.display_power.take().unwrap_or_else(|| {
+            Arc::new(DisplayCapturePower::new(Arc::new(
+                UnsupportedDisplayCapturePower,
+            )))
+        });
+
+        let desktop_integration = cfg
+            .desktop_integration
+            .take()
+            .unwrap_or_else(|| Arc::new(NoopDesktopIntegrationBackend));
+        let priority_boost = cfg
+            .priority_boost
+            .take()
+            .unwrap_or_else(|| Arc::new(CaptureBoost::noop()));
+        let cpu_sampler = cfg
+            .cpu_sampler
+            .take()
+            .unwrap_or_else(|| Arc::new(CpuSampler::unsupported()));
+        let balloon_notifier = cfg
+            .balloon_notifier
+            .take()
+            .unwrap_or_else(|| Arc::new(BalloonNotifier::unsupported()));
+        let login_password_store = cfg.login_password_store.take();
+        let native_capture = cfg
+            .native_capture_backend
+            .take()
+            .unwrap_or_else(|| Arc::new(UnsupportedNativeCaptureBackend));
+
+        let initial_settings = cfg.app_config.settings.clone();
+        let settings_snapshot = Arc::new(Mutex::new(initial_settings.clone()));
+        let known_servers = cfg.app_config.known_servers.clone();
+        let e2ee_hooks = cfg.e2ee_hooks.take();
+        if let Some(ref hooks) = e2ee_hooks {
+            if cfg.app_config.e2ee_hook.is_none() {
+                let e2ee: Arc<dyn noxa_client::app::E2eeAppHook> =
+                    Arc::clone(hooks) as Arc<dyn noxa_client::app::E2eeAppHook>;
+                cfg.app_config.e2ee_hook = Some(e2ee);
+            }
+            if cfg.app_config.ratchet_hook.is_none() {
+                let ratchet: Arc<dyn noxa_client::app::RatchetAppHook> =
+                    HostRatchetHook::new(Arc::clone(hooks));
+                cfg.app_config.ratchet_hook = Some(ratchet);
+            }
+        }
+        let dm_e2ee_supported =
+            cfg.app_config.ratchet_hook.is_some() || cfg.app_config.e2ee_hook.is_some();
+        let event_overflowed = Arc::new(AtomicBool::new(false));
+
+        let event_sink = Arc::new(BridgeEventSink::with_overflow_and_waker(
+            event_tx.clone(),
+            Arc::clone(&event_overflowed),
+            Arc::clone(&repaint_ctx),
+        ));
+        let desktop_hooks = BridgeDesktopHooks::new(
+            Arc::clone(&cfg.host),
+            Arc::clone(&tray),
+            Arc::clone(&hotkeys),
+            Arc::clone(&settings_snapshot),
+        );
+
+        cfg.app_config.event_sink = Some(Arc::clone(&event_sink) as Arc<dyn EventSink>);
+        cfg.app_config.desktop_hooks = desktop_hooks;
+
+        let app = App::with_config(cfg.app_config);
+        event_sink.bind_app(&app);
+        if let Some(ref hooks) = e2ee_hooks {
+            hooks.bind_app(&app);
+            hooks.attach_local_bridge_sink(local_ratchet_tx.clone(), Arc::clone(&repaint_ctx));
+        }
+        hotkeys.apply_settings_hotkeys(&supported_hotkey_settings(&initial_settings));
+
+        let mut ui_state = UiState {
+            compact_mode: initial_settings.compact_mode,
+            settings_draft: SettingsDraft::from_settings(initial_settings.clone()),
+            ..UiState::default()
+        };
+        let uid = app.identity_uid();
+        ui_state.settings_draft.identity_uid = uid.clone();
+        ui_state.login.identity_uid_short = shorten_uid(&uid);
+        ui_state.login.client_version = app.client_version_short();
+        ui_state.login.bookmarks = initial_settings.bookmarks.clone();
+        ui_state.login.recents = initial_settings.recents.clone();
+        ui_state.updater.current_version = app.client_version_short();
+        if let Some(addr) = cfg.initial_server_addr {
+            ui_state.login.addr = sanitize_display_text(&addr);
+        }
+        if !initial_settings.display_name.is_empty() {
+            ui_state.login.display_name = initial_settings.display_name.clone();
+        }
+        if let Some(recent) = initial_settings.recents.first() {
+            if !recent.nickname.is_empty() {
+                ui_state.login.nickname = recent.nickname.clone();
+            }
+            if !recent.display_name.is_empty() {
+                ui_state.login.display_name = recent.display_name.clone();
+            }
+            if !recent.addr.is_empty() && ui_state.login.addr.is_empty() {
+                ui_state.login.addr = recent.addr.clone();
+            }
+        }
+        if let Some(link) = cfg.deep_link_url {
+            let safe_target = redact_deep_link_target(&link);
+            ui_state.push_toast(
+                1,
+                "Protocol link received",
+                sanitize_display_text(&safe_target),
+                ToastTone::Info,
+            );
+        }
+
+        let theme = Theme::from_settings(&initial_settings);
+        let shell = NoxaUiShell::new(theme);
+
+        let mut bridge = Self {
+            app,
+            known_servers,
+            shell,
+            ui_state,
+            host: cfg.host,
+            tray,
+            tray_backend,
+            hotkeys,
+            toasts,
+            gaming_overlay,
+            display_power,
+            desktop_integration,
+            priority_boost,
+            cpu_sampler,
+            balloon_notifier,
+            login_password_store,
+            native_capture,
+            audio_cues: cfg.audio_cues,
+            audio_playback: cfg.audio_playback,
+            updater: cfg.updater,
+            update_restored: cfg.update_restored,
+            reconnect_coordinator: Arc::new(ReconnectCoordinator::new(None, false)),
+            last_update_info: None,
+            startup_update_checked: false,
+            quiet_update_check_in_flight: false,
+            update_check_seq: 0,
+            auto_install_download_active: false,
+            periodic_update_hours: None,
+            next_periodic_update_check: None,
+            settings_snapshot,
+            e2ee_hooks,
+            dm_e2ee_supported,
+            event_tx,
+            event_rx,
+            local_ratchet_tx,
+            local_ratchet_rx,
+            event_overflowed,
+            repaint_ctx,
+            next_toast_id: AtomicU64::new(2),
+            next_msg_id: AtomicU64::new(1),
+            next_local_ratchet_msg_id: AtomicU64::new(1),
+            next_native_toast_seq: AtomicU64::new(1),
+            next_send_seq: AtomicU64::new(1),
+            next_voice_seq: AtomicU64::new(1),
+            next_connect_attempt_id: AtomicU64::new(1),
+            latest_send_seq_by_tab: HashMap::new(),
+            voice_seq_by_tab: HashMap::new(),
+            committed_voice: HashMap::new(),
+            pre_deafen_muted: HashMap::new(),
+            tab_muted_fallback: HashMap::new(),
+            scoped_messages: HashMap::new(),
+            channel_history_loaded: HashSet::new(),
+            channel_history_in_flight: HashSet::new(),
+            dm_history_loaded_tabs: HashSet::new(),
+            conversations_loaded_tabs: HashSet::new(),
+            conversation_history_loaded: HashSet::new(),
+            replaying_tabs: HashSet::new(),
+            seen_ratchet_keys: HashMap::new(),
+            ratchet_msg_lookup: HashMap::new(),
+            pending_ratchet_changes: HashMap::new(),
+            client_id_to_uid: HashMap::new(),
+            toast_origins: HashMap::new(),
+            toast_origin_order: VecDeque::new(),
+            closed_tab_ids: HashSet::new(),
+            closed_tab_order: VecDeque::new(),
+            rules_prompt_tab_id: None,
+            role_policy_revision: HashMap::new(),
+            server_roles_by_tab: HashMap::new(),
+            admin_roles_tab_id: None,
+            admin_panel_tab_id: None,
+            webhooks_channel_id: 0,
+            webhook_channel_by_id: HashMap::new(),
+            invite_url_cache: HashMap::new(),
+            reconnect_attempt_by_tab: HashMap::new(),
+            reconnect_tasks_by_tab: HashMap::new(),
+            reconnect_disabled_tabs: HashSet::new(),
+            in_flight_reconnect_creds: HashMap::new(),
+            pending_reconnect_tofu: None,
+            shutdown_jitter_by_tab: HashMap::new(),
+            pending_confirm: None,
+            pending_connect: None,
+            active_capture_lease: None,
+            clipboard_last_copied: None,
+            in_flight_tasks: Vec::new(),
+        };
+        let initial_addr = bridge.ui_state.login.addr.clone();
+        let initial_nick = bridge.ui_state.login.nickname.clone();
+        if !initial_addr.is_empty() {
+            bridge.sync_saved_password_hint(&initial_addr, &initial_nick);
+        }
+        if bridge.update_restored {
+            bridge.push_toast(
+                "Update rolled back",
+                "Previous version was restored after the update failed to start cleanly.",
+                ToastTone::Warn,
+            );
+        }
+        bridge
+    }
+
+    // --- Accessors -----------------------------------------------------------
+
+    #[must_use]
+    pub fn app(&self) -> &Arc<App> {
+        &self.app
+    }
+
+    #[must_use]
+    pub fn shell(&self) -> &NoxaUiShell {
+        &self.shell
+    }
+
+    #[must_use]
+    pub fn shell_mut(&mut self) -> &mut NoxaUiShell {
+        &mut self.shell
+    }
+
+    #[must_use]
+    pub fn ui_state(&self) -> &UiState {
+        &self.ui_state
+    }
+
+    #[must_use]
+    pub fn ui_state_mut(&mut self) -> &mut UiState {
+        &mut self.ui_state
+    }
+
+    #[must_use]
+    pub fn tray(&self) -> &Arc<TrayController> {
+        &self.tray
+    }
+
+    #[must_use]
+    pub fn tray_backend(&self) -> &Arc<BridgeTrayBackend> {
+        &self.tray_backend
+    }
+
+    #[must_use]
+    pub fn hotkeys(&self) -> &Arc<HotkeyManager> {
+        &self.hotkeys
+    }
+
+    #[must_use]
+    pub fn toasts(&self) -> &Arc<NativeToastManager> {
+        &self.toasts
+    }
+
+    #[must_use]
+    pub fn gaming_overlay(&self) -> &Arc<GamingOverlayController> {
+        &self.gaming_overlay
+    }
+
+    #[must_use]
+    pub fn display_power(&self) -> &Arc<DisplayCapturePower> {
+        &self.display_power
+    }
+
+    #[must_use]
+    pub fn desktop_integration(&self) -> &Arc<dyn DesktopIntegrationBackend> {
+        &self.desktop_integration
+    }
+
+    #[must_use]
+    pub fn priority_boost(&self) -> &Arc<CaptureBoost> {
+        &self.priority_boost
+    }
+
+    #[must_use]
+    pub fn cpu_sampler(&self) -> &Arc<CpuSampler> {
+        &self.cpu_sampler
+    }
+
+    #[must_use]
+    pub fn balloon_notifier(&self) -> &Arc<BalloonNotifier> {
+        &self.balloon_notifier
+    }
+
+    #[must_use]
+    pub fn login_password_store(&self) -> Option<&LoginPasswordStore> {
+        self.login_password_store.as_ref()
+    }
+
+    #[must_use]
+    pub fn native_capture(&self) -> &Arc<dyn NativeCaptureBackend> {
+        &self.native_capture
+    }
+
+    /// Reports whether a live native OS tray icon backend actually initialized.
+    #[must_use]
+    pub fn has_os_tray(&self) -> bool {
+        self.tray_backend.has_os_tray_delegate()
+    }
+
+    #[must_use]
+    pub fn audio_cues(&self) -> &AudioCueResolver {
+        &self.audio_cues
+    }
+
+    #[must_use]
+    pub fn event_sender(&self) -> mpsc::Sender<BridgeEvent> {
+        self.event_tx.clone()
+    }
+
+    /// Returns a clone of the dedicated lossless unbounded sender for locally
+    /// decrypted Olm Double Ratchet records.
+    #[must_use]
+    pub fn local_ratchet_sender(&self) -> mpsc::UnboundedSender<LocalRatchetBridgeEvent> {
+        self.local_ratchet_tx.clone()
+    }
+
+    #[must_use]
+    pub fn last_copied_text(&self) -> Option<&str> {
+        self.clipboard_last_copied.as_deref()
+    }
+
+    #[must_use]
+    pub fn dm_e2ee_supported(&self) -> bool {
+        self.dm_e2ee_supported
+    }
+
+    #[must_use]
+    pub fn e2ee_hooks(&self) -> Option<&Arc<HostE2eeHooks>> {
+        self.e2ee_hooks.as_ref()
+    }
+
+    /// Attaches the live `egui::Context` so background `EventSink` and local
+    /// ratchet events immediately request a repaint instead of waiting for an
+    /// idle timer.
+    pub fn attach_repaint_context(&self, ctx: egui::Context) {
+        *self.repaint_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
+    }
+
+    #[must_use]
+    pub fn event_overflow_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.event_overflowed)
+    }
+
+    /// Renders one UI frame via `NoxaUiShell::render_ui` and returns all emitted
+    /// `UiAction`s.
+    pub fn render_ui(&mut self, ui: &mut egui::Ui, dt_secs: f32) -> Vec<UiAction> {
+        let auto_install_armed = self.ui_state.dialog == DialogState::Updater
+            && self.ui_state.updater.phase == UpdaterPhase::Available
+            && self
+                .ui_state
+                .updater
+                .auto_install_secs
+                .is_some_and(|s| s.is_finite() && s > 0.0);
+        let mut actions = self.shell.render_ui(ui, &mut self.ui_state, dt_secs);
+        if auto_install_armed
+            && self.ui_state.dialog == DialogState::Updater
+            && self.ui_state.updater.phase == UpdaterPhase::Available
+            && self.ui_state.updater.auto_install_secs.is_none()
+            && !actions.iter().any(|a| {
+                matches!(
+                    a,
+                    UiAction::StartUpdateDownload
+                        | UiAction::DismissUpdater
+                        | UiAction::CloseDialog
+                )
+            })
+        {
+            self.auto_install_download_active = true;
+            actions.push(UiAction::StartUpdateDownload);
+        }
+        actions
+    }
+
+    /// Drains all pending lossless local ratchet records and up to
+    /// [`BRIDGE_EVENT_CHANNEL_CAPACITY`] pending [`BridgeEvent`]s without
+    /// blocking, applying them to `UiState` and desktop controllers.
+    /// Returns the number of processed events.
+    pub fn drain_events(&mut self) -> usize {
+        self.in_flight_tasks.retain(|h| !h.is_finished());
+        self.poll_periodic_update_check();
+        let mut count = 0usize;
+        let mut bounded_drained = 0usize;
+        // Drain bounded server/UI events (and resync on overflow) BEFORE local
+        // ratchet records so newly created server tabs (`tab_update`) and
+        // member rosters (`snapshot`) are populated before ratchet history
+        // replay is projected onto those tabs.
+        while bounded_drained < BRIDGE_EVENT_CHANNEL_CAPACITY {
+            let Ok(ev) = self.event_rx.try_recv() else {
+                break;
+            };
+            bounded_drained += 1;
+            count += 1;
+            match ev {
+                BridgeEvent::AppEvent {
+                    origin_tab_id,
+                    name,
+                    payload,
+                } => self.apply_app_event_for_tab(origin_tab_id.as_deref(), &name, &payload),
+                BridgeEvent::Hotkey(hk) => self.apply_hotkey_event(hk),
+                BridgeEvent::ToastActivation(act) => self.apply_toast_activation(act),
+                BridgeEvent::TrayCommand { event, payload } => {
+                    self.apply_tray_command(&event, payload.as_deref());
+                }
+                BridgeEvent::LocalRatchetMessage {
+                    tab_id,
+                    record,
+                    is_new,
+                } => {
+                    self.project_local_ratchet_message(Some(&tab_id), *record, is_new);
+                }
+                BridgeEvent::AsyncOutcome(outcome) => self.apply_async_outcome(outcome),
+            }
+        }
+        if self.event_overflowed.swap(false, Ordering::AcqRel) {
+            self.resync_after_event_overflow();
+        }
+        // Drain locally authenticated ratchet records losslessly so remote
+        // traffic can never drop local ratchet history replay or live messages.
+        while let Ok(ev) = self.local_ratchet_rx.try_recv() {
+            count += 1;
+            self.project_local_ratchet_message(Some(&ev.tab_id), *ev.record, ev.is_new);
+        }
+        self.sync_admin_panel_active_tab();
+        count
+    }
+
+    fn resync_after_event_overflow(&mut self) {
+        let tabs = self.app.list_tabs();
+        if !tabs.is_empty()
+            && let Ok(val) = serde_json::to_value(&tabs)
+        {
+            self.project_tab_update(&val);
+        }
+        for tab in tabs {
+            if let Some(cm) = self.app.tab_cm_by_id(&tab.id) {
+                let raw_snap = cm.last_snapshot();
+                if !raw_snap.is_empty() {
+                    self.project_snapshot(Some(&tab.id), &Value::String(raw_snap));
+                }
+            }
+        }
+        self.sync_unread_tray();
+        self.sync_voice_controllers();
+        self.push_toast(
+            "Event queue overflow",
+            "Some background events were dropped; UI state was resynced from client.",
+            ToastTone::Warn,
+        );
+    }
+
+    /// Cleanly shuts down the underlying `App`, desktop controllers, and in-flight
+    /// worker tasks.
+    pub async fn shutdown(&mut self) {
+        for handle in self.in_flight_tasks.drain(..) {
+            handle.abort();
+        }
+        if let Some((_, lease)) = self.active_capture_lease.take() {
+            let _ = self.display_power.release(&lease);
+            self.priority_boost.set("capture", false);
+        }
+        self.pending_connect = None;
+        self.pending_reconnect_tofu = None;
+        self.in_flight_reconnect_creds.clear();
+        self.ui_state.login.password.zeroize();
+        self.ui_state.login.server_password.zeroize();
+        self.ui_state.settings_draft.export_passphrase.zeroize();
+        // Close live connections before stopping ratchet sessions so any
+        // in-flight Olm RPC aborts immediately instead of blocking shutdown.
+        self.app.shutdown().await;
+        if let Some(ref hooks) = self.e2ee_hooks {
+            hooks.close_all_async().await;
+        }
+        let _ = self.display_power.shutdown();
+        self.hotkeys.close();
+        self.gaming_overlay.close();
+        self.audio_playback.stop_all();
+    }
+
+    fn spawn_task<F>(&mut self, fut: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.in_flight_tasks.push(handle.spawn(fut));
+            true
+        } else {
+            false
+        }
+    }
+}

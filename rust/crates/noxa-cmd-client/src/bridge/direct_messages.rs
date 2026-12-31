@@ -1,0 +1,1034 @@
+//! Direct messages: Olm ratchet records, DM history, and conversations.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use noxa_client::e2ee::{DECRYPT_FAILED_TEXT, DmEntry, DmPeer, MISSING_KEY_TEXT};
+use noxa_client::ratchet::{
+    RATCHET_PROTOCOL, RatchetRecord, ratchet_body_text, ratchet_semantic_key,
+};
+use noxa_netproto::{ConversationMessage, ConversationRequest, ConversationResult};
+use noxa_ui::{
+    CenterViewMode, ChatMessageItem, ComposerScope, DialogState, DmConversationItem,
+    E2eeBadgeState, ToastTone, UiAction, sanitize_display_text,
+};
+use serde_json::Value;
+
+use super::channels::initials_of;
+use super::chat::current_view_scope;
+use super::events::{
+    BridgeAsyncOutcome, BridgeEvent, LOCAL_DM_HISTORY_MSG_ID_BASE, LOCAL_MSG_ID_SEQ_MASK,
+    LOCAL_RATCHET_MSG_ID_BASE, wake_repaint,
+};
+use super::files::extract_file_attachments;
+use super::helpers::{
+    current_unix_ms, format_unix_ms_timestamp, json_u64, normalize_unix_ms, parse_json_payload,
+    shorten_uid,
+};
+use super::{ChatScope, ClientUiBridge};
+
+impl ClientUiBridge {
+    pub(super) fn event_local_ratchet_message(
+        &mut self,
+        origin_tab_id: Option<&str>,
+        payload: &Value,
+    ) {
+        let obj = parse_json_payload(payload);
+        if let Some(rec_val) = obj.get("record")
+            && let Ok(rec) = serde_json::from_value::<RatchetRecord>(rec_val.clone())
+        {
+            let is_new = obj.get("is_new").and_then(Value::as_bool).unwrap_or(true);
+            self.project_local_ratchet_message(origin_tab_id, rec, is_new);
+        } else if let Ok(rec) = serde_json::from_value::<RatchetRecord>(obj) {
+            self.project_local_ratchet_message(origin_tab_id, rec, true);
+        }
+    }
+
+    pub(super) fn event_olm_pending(&mut self, origin_tab_id: Option<&str>) {
+        let tab_id = self.target_tab_id(origin_tab_id).unwrap_or_default();
+        if let Some(cm) = self.cm_for_tab(&tab_id, origin_tab_id) {
+            self.app.notify_olm_pending(&cm);
+        }
+    }
+
+    pub(super) fn project_local_ratchet_message(
+        &mut self,
+        origin_tab_id: Option<&str>,
+        rec: RatchetRecord,
+        is_new: bool,
+    ) {
+        if rec.protocol != RATCHET_PROTOCOL {
+            return;
+        }
+        let target_idx = if let Some(tid) = origin_tab_id.filter(|s| !s.is_empty()) {
+            let Some(pos) = self.ui_state.servers.iter().position(|s| s.tab_id == tid) else {
+                return;
+            };
+            pos
+        } else {
+            let _ = self.ensure_active_server_mut();
+            self.ui_state
+                .active_server_idx
+                .min(self.ui_state.servers.len() - 1)
+        };
+        let tab_id = self.ui_state.servers[target_idx].tab_id.clone();
+
+        if rec.purpose == "edit" || rec.purpose == "delete" {
+            // Skip unaccepted (`pending`/`rejected`/`aborted`) outbound self
+            // mutations before marking `rec.key` seen, matching
+            // `apply_ratchet_record` in `noxa-client/src/ratchet/session.rs`.
+            if rec.is_self && !rec.status.is_empty() && rec.status != "accepted" {
+                return;
+            }
+            if !rec.key.is_empty() {
+                let seen = self.seen_ratchet_keys.entry(tab_id.clone()).or_default();
+                if !seen.insert(rec.key.clone()) {
+                    return;
+                }
+            }
+            let target_lookup = if !rec.reference_key.is_empty() {
+                self.ratchet_msg_lookup
+                    .get(&(tab_id.clone(), rec.reference_key.clone()))
+                    .cloned()
+            } else if !rec.reference.is_empty() {
+                let sem = ratchet_semantic_key(&rec.sender, &rec.reference);
+                self.ratchet_msg_lookup
+                    .get(&(tab_id.clone(), sem))
+                    .or_else(|| {
+                        self.ratchet_msg_lookup
+                            .get(&(tab_id.clone(), rec.reference.clone()))
+                    })
+                    .cloned()
+            } else {
+                None
+            };
+            let Some((scope, msg_id)) = target_lookup else {
+                // Out-of-order replay (e.g. sender clock skew where delete/edit
+                // sorts before the original chat message): retain the change
+                // until the target message is projected.
+                let queue_key = if !rec.reference_key.is_empty() {
+                    Some(rec.reference_key.clone())
+                } else if !rec.reference.is_empty() {
+                    Some(ratchet_semantic_key(&rec.sender, &rec.reference))
+                } else {
+                    None
+                };
+                if let Some(ref_key) = queue_key
+                    && (self.pending_ratchet_changes.len() < 1024
+                        || self
+                            .pending_ratchet_changes
+                            .contains_key(&(tab_id.clone(), ref_key.clone())))
+                {
+                    let list = self
+                        .pending_ratchet_changes
+                        .entry((tab_id, ref_key))
+                        .or_default();
+                    if list.len() < 64 {
+                        list.push(rec);
+                    }
+                }
+                return;
+            };
+            self.apply_ratchet_change_to_target(target_idx, &tab_id, &scope, msg_id, &rec);
+            return;
+        }
+
+        if rec.purpose != "chat" {
+            return;
+        }
+        let plain = ratchet_body_text(&rec.body);
+        let is_group = rec.scope == "group";
+        let dm_id = if is_group {
+            if !rec.conversation.is_empty() {
+                rec.conversation.clone()
+            } else if !rec.peer.is_empty() {
+                rec.peer.clone()
+            } else {
+                rec.sender.clone()
+            }
+        } else if !rec.peer.is_empty() {
+            rec.peer.clone()
+        } else if !rec.conversation.is_empty() {
+            rec.conversation.clone()
+        } else {
+            rec.sender.clone()
+        };
+        if !rec.key.is_empty() {
+            let seen = self.seen_ratchet_keys.entry(tab_id.clone()).or_default();
+            if !seen.insert(rec.key.clone()) {
+                return;
+            }
+        }
+        let (_, local_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
+        let author_name = self.ui_state.servers[target_idx]
+            .members
+            .iter()
+            .find(|m| m.unique_id == rec.sender)
+            .map(|m| m.nickname.clone())
+            .unwrap_or_else(|| shorten_uid(&rec.sender));
+        let local_seq = self
+            .next_local_ratchet_msg_id
+            .fetch_add(1, Ordering::Relaxed);
+        let id = LOCAL_RATCHET_MSG_ID_BASE | (local_seq & LOCAL_MSG_ID_SEQ_MASK);
+        let sent_at_ms =
+            normalize_unix_ms(rec.sent_at.round() as i64).unwrap_or_else(current_unix_ms);
+        let timestamp = format_unix_ms_timestamp(sent_at_ms);
+        let (clean_text, attachments) = extract_file_attachments(&plain);
+        let item = ChatMessageItem {
+            id,
+            author_uid: rec.sender.clone(),
+            author_name: sanitize_display_text(&author_name),
+            author_initials: initials_of(&author_name),
+            timestamp,
+            sent_at_ms,
+            text: clean_text,
+            is_self: rec.is_self,
+            e2ee_state: E2eeBadgeState::Encrypted,
+            attachments,
+            ..Default::default()
+        };
+        let msg_scope = ChatScope::Dm(dm_id.clone());
+        if !rec.key.is_empty() {
+            self.ratchet_msg_lookup
+                .insert((tab_id.clone(), rec.key.clone()), (msg_scope.clone(), id));
+        }
+        if !rec.logical_id.is_empty() {
+            let sem = ratchet_semantic_key(&rec.sender, &rec.logical_id);
+            self.ratchet_msg_lookup
+                .entry((tab_id.clone(), sem))
+                .or_insert_with(|| (msg_scope.clone(), id));
+            self.ratchet_msg_lookup
+                .entry((tab_id.clone(), rec.logical_id.clone()))
+                .or_insert_with(|| (msg_scope.clone(), id));
+        }
+        let is_active_tab = target_idx == self.ui_state.active_server_idx;
+        let view_matches = {
+            let srv = &mut self.ui_state.servers[target_idx];
+            let matches = current_view_scope(srv).as_ref() == Some(&msg_scope);
+            if matches {
+                srv.messages.push(item.clone());
+            }
+            matches && is_active_tab
+        };
+        self.scoped_messages
+            .entry((tab_id.clone(), msg_scope))
+            .or_default()
+            .push(item);
+
+        let srv = &mut self.ui_state.servers[target_idx];
+        if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
+            dm.last_preview = plain.clone();
+            dm.e2ee_state = E2eeBadgeState::Encrypted;
+            if is_group {
+                dm.is_group = true;
+                dm.peer_uid.clear();
+            }
+            if is_new && !rec.is_self && !view_matches {
+                dm.unread_count = dm.unread_count.saturating_add(1);
+            }
+        } else {
+            let conv_title = if is_group
+                || rec.is_self
+                || rec.sender.is_empty()
+                || (!local_uid.is_empty() && rec.sender == local_uid)
+            {
+                dm_id.clone()
+            } else {
+                author_name.clone()
+            };
+            srv.dm_conversations.push(DmConversationItem {
+                id: dm_id.clone(),
+                peer_uid: if is_group {
+                    String::new()
+                } else {
+                    dm_id.clone()
+                },
+                title: sanitize_display_text(&conv_title),
+                is_group,
+                last_preview: plain.clone(),
+                last_timestamp: String::new(),
+                unread_count: u32::from(is_new && !rec.is_self && !view_matches),
+                e2ee_state: E2eeBadgeState::Encrypted,
+                ..Default::default()
+            });
+        }
+        if is_new && !rec.is_self {
+            if !view_matches {
+                srv.unread_count = srv.unread_count.saturating_add(1);
+            }
+            let title = sanitize_display_text(&author_name);
+            self.push_notification(&title, &plain, "");
+            self.push_toast(&title, &plain, ToastTone::Info);
+            self.maybe_show_native_toast(&tab_id, &dm_id, &title, &plain, true);
+            self.play_sound_cue("dm");
+        }
+        if is_new {
+            self.sync_unread_tray();
+        }
+        // Apply any authenticated edit/delete records that arrived before this
+        // target chat message (e.g. due to clock skew during history replay).
+        let mut pending = Vec::new();
+        if !rec.key.is_empty()
+            && let Some(mut list) = self
+                .pending_ratchet_changes
+                .remove(&(tab_id.clone(), rec.key.clone()))
+        {
+            pending.append(&mut list);
+        }
+        if !rec.logical_id.is_empty() {
+            let sem = ratchet_semantic_key(&rec.sender, &rec.logical_id);
+            if let Some(mut list) = self.pending_ratchet_changes.remove(&(tab_id.clone(), sem)) {
+                pending.append(&mut list);
+            }
+            if let Some(mut list) = self
+                .pending_ratchet_changes
+                .remove(&(tab_id.clone(), rec.logical_id.clone()))
+            {
+                pending.append(&mut list);
+            }
+        }
+        let target_scope = ChatScope::Dm(dm_id);
+        for change in pending {
+            self.apply_ratchet_change_to_target(target_idx, &tab_id, &target_scope, id, &change);
+        }
+    }
+
+    fn apply_ratchet_change_to_target(
+        &mut self,
+        target_idx: usize,
+        tab_id: &str,
+        scope: &ChatScope,
+        msg_id: u64,
+        rec: &RatchetRecord,
+    ) {
+        // Verify sender ownership so only the original author can mutate
+        // their ratchet message.
+        if !rec.sender.is_empty() {
+            let sender_matches = self
+                .scoped_messages
+                .get(&(tab_id.to_owned(), scope.clone()))
+                .and_then(|msgs| msgs.iter().find(|m| m.id == msg_id))
+                .is_some_and(|m| m.author_uid.is_empty() || m.author_uid == rec.sender);
+            if !sender_matches {
+                return;
+            }
+        }
+        if rec.purpose == "edit" {
+            let new_text = ratchet_body_text(&rec.body);
+            if new_text.trim().is_empty() {
+                return;
+            }
+            let (clean_text, attachments) = extract_file_attachments(&new_text);
+            if let Some(msgs) = self
+                .scoped_messages
+                .get_mut(&(tab_id.to_owned(), scope.clone()))
+                && let Some(m) = msgs.iter_mut().find(|m| m.id == msg_id)
+            {
+                m.text = clean_text.clone();
+                m.attachments = attachments.clone();
+                m.edited = true;
+            }
+            let srv = &mut self.ui_state.servers[target_idx];
+            if let Some(m) = srv.messages.iter_mut().find(|m| m.id == msg_id) {
+                m.text = clean_text;
+                m.attachments = attachments;
+                m.edited = true;
+            }
+            if let ChatScope::Dm(ref dm_id) = *scope {
+                let preview = self
+                    .scoped_messages
+                    .get(&(tab_id.to_owned(), scope.clone()))
+                    .and_then(|msgs| msgs.last())
+                    .map(|m| m.text.clone())
+                    .unwrap_or_default();
+                if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id) {
+                    dm.last_preview = preview;
+                }
+            }
+        } else {
+            if let Some(msgs) = self
+                .scoped_messages
+                .get_mut(&(tab_id.to_owned(), scope.clone()))
+            {
+                msgs.retain(|m| m.id != msg_id);
+            }
+            let srv = &mut self.ui_state.servers[target_idx];
+            srv.messages.retain(|m| m.id != msg_id);
+            self.ratchet_msg_lookup
+                .retain(|(tid, _), (_, id)| !(tid == tab_id && *id == msg_id));
+            if let ChatScope::Dm(ref dm_id) = *scope {
+                let preview = self
+                    .scoped_messages
+                    .get(&(tab_id.to_owned(), scope.clone()))
+                    .and_then(|msgs| msgs.last())
+                    .map(|m| m.text.clone())
+                    .unwrap_or_default();
+                if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id) {
+                    dm.last_preview = preview;
+                }
+            }
+        }
+    }
+
+    pub(super) fn project_decrypted_multidevice_dm(
+        &mut self,
+        tab_id: &str,
+        obj: &Value,
+        result: Result<String, String>,
+    ) {
+        let Some(target_idx) = self
+            .ui_state
+            .servers
+            .iter()
+            .position(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        let (text, e2ee_state) = match result {
+            Ok(plain) => (plain, E2eeBadgeState::Encrypted),
+            Err(err) if err.contains("unavailable") || err.contains("untrusted") => {
+                (MISSING_KEY_TEXT.to_owned(), E2eeBadgeState::Warning)
+            }
+            Err(_) => (DECRYPT_FAILED_TEXT.to_owned(), E2eeBadgeState::Warning),
+        };
+        let author_name = obj
+            .get("from")
+            .or_else(|| obj.get("author_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown");
+        let author_uid = obj
+            .get("from_unique_id")
+            .or_else(|| obj.get("author_uid"))
+            .or_else(|| obj.get("from_client_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (self_cid, self_uid) = self.self_ids_for_tab(tab_id, Some(tab_id));
+        let is_self = (!self_uid.is_empty() && author_uid == self_uid)
+            || (!self_cid.is_empty()
+                && obj.get("from_client_id").and_then(Value::as_str) == Some(self_cid.as_str()));
+        let id =
+            self.allocate_server_msg_id(json_u64(obj.get("id").or_else(|| obj.get("message_id"))));
+        let timestamp = obj
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let peer_uid = if is_self {
+            obj.get("to_unique_id")
+                .and_then(Value::as_str)
+                .unwrap_or(author_uid)
+        } else {
+            author_uid
+        };
+        let dm_id = obj
+            .get("dm_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if !peer_uid.is_empty() {
+                peer_uid
+            } else {
+                author_name
+            })
+            .to_owned();
+        let msg_scope = ChatScope::Dm(dm_id.clone());
+        let item = ChatMessageItem {
+            id,
+            author_uid: author_uid.to_owned(),
+            author_name: sanitize_display_text(author_name),
+            author_initials: initials_of(author_name),
+            timestamp: timestamp.clone(),
+            text: text.clone(),
+            is_self,
+            e2ee_state,
+            ..Default::default()
+        };
+        let already_seen = self
+            .scoped_messages
+            .get(&(tab_id.to_owned(), msg_scope.clone()))
+            .is_some_and(|msgs| msgs.iter().any(|m| m.id == item.id));
+        let is_active_tab = target_idx == self.ui_state.active_server_idx;
+        let view_matches = {
+            let srv = &mut self.ui_state.servers[target_idx];
+            let matches = current_view_scope(srv).as_ref() == Some(&msg_scope);
+            if matches && !srv.messages.iter().any(|m| m.id == item.id) {
+                srv.messages.push(item.clone());
+            }
+            matches && is_active_tab
+        };
+        if already_seen {
+            return;
+        }
+        self.scoped_messages
+            .entry((tab_id.to_owned(), msg_scope))
+            .or_default()
+            .push(item);
+        let srv = &mut self.ui_state.servers[target_idx];
+        if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
+            dm.last_preview = text.clone();
+            dm.last_timestamp = timestamp;
+            if !is_self && !view_matches {
+                dm.unread_count = dm.unread_count.saturating_add(1);
+            }
+        } else {
+            srv.dm_conversations.push(DmConversationItem {
+                id: dm_id.clone(),
+                peer_uid: peer_uid.to_owned(),
+                title: sanitize_display_text(author_name),
+                last_preview: text.clone(),
+                last_timestamp: timestamp,
+                unread_count: u32::from(!is_self && !view_matches),
+                e2ee_state,
+                ..Default::default()
+            });
+        }
+        if !is_self {
+            if !view_matches {
+                srv.unread_count = srv.unread_count.saturating_add(1);
+            }
+            let title = sanitize_display_text(author_name);
+            let ts_label = srv
+                .dm_conversations
+                .iter()
+                .find(|d| d.id == dm_id)
+                .map(|d| d.last_timestamp.clone())
+                .unwrap_or_default();
+            self.push_notification(&title, &text, &ts_label);
+            self.push_toast(&title, &text, ToastTone::Info);
+            self.maybe_show_native_toast(tab_id, &dm_id, &title, &text, true);
+            self.play_sound_cue("dm");
+        }
+        self.sync_unread_tray();
+    }
+
+    pub(super) fn outcome_local_dm_history_loaded(
+        &mut self,
+        tab_id: String,
+        result: Result<Vec<(DmPeer, Vec<DmEntry>)>, String>,
+    ) {
+        match result {
+            Ok(peers) => {
+                self.merge_local_dm_history(&tab_id, peers);
+            }
+            Err(err) => {
+                self.dm_history_loaded_tabs.remove(&tab_id);
+                tracing::debug!(
+                    tab_id = %tab_id,
+                    error = %err,
+                    "local DM history context changed before load finished"
+                );
+            }
+        }
+    }
+
+    pub(super) fn outcome_conversations_loaded(
+        &mut self,
+        tab_id: String,
+        result: Result<ConversationResult, String>,
+    ) {
+        match result {
+            Ok(res) => {
+                self.merge_conversations_list(&tab_id, res.conversations);
+            }
+            Err(err) => {
+                self.conversations_loaded_tabs.remove(&tab_id);
+                tracing::debug!(
+                    tab_id = %tab_id,
+                    error = %err,
+                    "loading private conversations failed"
+                );
+            }
+        }
+    }
+
+    pub(super) fn outcome_conversation_history_loaded(
+        &mut self,
+        tab_id: String,
+        conversation_id: String,
+        result: Result<ConversationResult, String>,
+    ) {
+        if !self.ui_state.servers.iter().any(|s| s.tab_id == tab_id) {
+            return;
+        }
+        match result {
+            Ok(res) => {
+                self.conversation_history_loaded
+                    .insert((tab_id.clone(), conversation_id.clone()));
+                self.merge_conversation_history(&tab_id, &conversation_id, res.messages);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    tab_id = %tab_id,
+                    conversation_id = %conversation_id,
+                    error = %err,
+                    "loading private group history failed"
+                );
+            }
+        }
+    }
+
+    pub(super) fn action_open_direct_messages(&mut self) {
+        if !self.dm_e2ee_supported {
+            let msg = "E2EE direct-message encryption hooks are not configured in this headless host build.";
+            if let Some(srv) = self.ui_state.active_server_mut() {
+                srv.send_error = Some(msg.to_owned());
+            }
+            self.push_toast("Direct messages unavailable", msg, ToastTone::Error);
+            return;
+        }
+        let mut opened_tab = String::new();
+        let mut selected_group_id: Option<String> = None;
+        if let Some(srv) = self.ui_state.active_server_mut() {
+            opened_tab = srv.tab_id.clone();
+            srv.center_mode = CenterViewMode::DirectMessages;
+            srv.composer_scope = ComposerScope::Direct;
+            if srv.active_dm_id.is_none()
+                && let Some(first) = srv.dm_conversations.first()
+            {
+                srv.active_dm_id = Some(first.id.clone());
+            }
+            if let Some(ref active_id) = srv.active_dm_id
+                && srv
+                    .dm_conversations
+                    .iter()
+                    .any(|d| &d.id == active_id && d.is_group)
+            {
+                selected_group_id = Some(active_id.clone());
+            }
+        }
+        self.refresh_active_server_messages();
+        if !opened_tab.is_empty() {
+            self.ensure_dm_and_conversations_loaded(&opened_tab);
+            if let Some(gid) = selected_group_id {
+                self.ensure_conversation_history_loaded(&opened_tab, &gid);
+            }
+        }
+    }
+
+    pub(super) fn action_select_dm_conversation(&mut self, dm_id: String) {
+        let dm_supported = self.dm_e2ee_supported;
+        let mut selected_tab = String::new();
+        let mut is_group = false;
+        if let Some(srv) = self.ui_state.active_server_mut() {
+            selected_tab = srv.tab_id.clone();
+            srv.center_mode = CenterViewMode::DirectMessages;
+            srv.active_thread_msg_id = None;
+            if dm_supported {
+                srv.composer_scope = ComposerScope::Direct;
+            } else {
+                srv.send_error = Some(
+                    "E2EE direct-message encryption hooks are not configured in this headless host build."
+                        .to_owned(),
+                );
+            }
+            srv.active_dm_id = Some(dm_id.clone());
+            if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
+                srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
+                dm.unread_count = 0;
+                is_group = dm.is_group;
+            }
+        }
+        self.refresh_active_server_messages();
+        self.toasts.clear(&dm_id);
+        self.sync_unread_tray();
+        if !selected_tab.is_empty() && is_group && self.app.connected() {
+            self.ensure_conversation_history_loaded(&selected_tab, &dm_id);
+        }
+        if !dm_supported {
+            self.push_toast(
+                "Direct messages read-only",
+                "E2EE direct-message encryption hooks are not configured in this headless host build.",
+                ToastTone::Warn,
+            );
+        }
+    }
+
+    pub(super) fn action_start_new_dm(&mut self) {
+        self.ui_state.dialog = DialogState::QuickSwitcher {
+            query: String::new(),
+        };
+    }
+
+    pub(super) fn action_open_member_dm(&mut self, peer_uid: String) {
+        let raw_title = self
+            .ui_state
+            .active_server()
+            .and_then(|s| s.members.iter().find(|m| m.unique_id == peer_uid))
+            .map(|m| m.nickname.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| peer_uid.clone());
+        let title = noxa_ui::sanitize_display_text(&raw_title);
+        let mut dm_id = None;
+        if let Some(srv) = self.ui_state.active_server_mut() {
+            if let Some(existing) = srv
+                .dm_conversations
+                .iter()
+                .find(|d| !d.is_group && (d.peer_uid == peer_uid || d.id == peer_uid))
+            {
+                dm_id = Some(existing.id.clone());
+            } else {
+                srv.dm_conversations.insert(
+                    0,
+                    DmConversationItem {
+                        id: peer_uid.clone(),
+                        peer_uid: peer_uid.clone(),
+                        title,
+                        ..Default::default()
+                    },
+                );
+                dm_id = Some(peer_uid);
+            }
+        }
+        if let Some(id) = dm_id {
+            self.dispatch_ui_action(UiAction::SelectDmConversation(id));
+        }
+    }
+
+    pub(super) fn message_is_encrypted_dm(&self, tab_id: &str, msg_id: u64) -> bool {
+        self.scoped_messages.iter().any(|((tid, scope), msgs)| {
+            tid == tab_id
+                && matches!(scope, ChatScope::Dm(_))
+                && msgs
+                    .iter()
+                    .any(|m| m.id == msg_id && m.e2ee_state == E2eeBadgeState::Encrypted)
+        })
+    }
+
+    pub(super) fn ensure_dm_and_conversations_loaded(&mut self, tab_id: &str) {
+        // 1. Load persisted local encrypted `.vcxdm` 1:1 DM peers & history strictly
+        //    under this tab's captured identity context so multi-tab identities never cross-contaminate.
+        if !self.dm_history_loaded_tabs.contains(tab_id)
+            && let Ok(dm_ctx) = self.app.dm_history_context_for_tab(tab_id)
+            && self.dm_history_loaded_tabs.insert(tab_id.to_owned())
+        {
+            let app_local = Arc::clone(&self.app);
+            let tx_local = self.event_tx.clone();
+            let repaint_local = Arc::clone(&self.repaint_ctx);
+            let tid_local = tab_id.to_owned();
+            if !self.spawn_task(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let peers = app_local.dm_history_peers_for_context(&dm_ctx)?;
+                    let mut loaded = Vec::with_capacity(peers.len());
+                    for peer in peers {
+                        let entries = app_local
+                            .dm_history_load_for_context(&dm_ctx, &peer.unique_id)
+                            .unwrap_or_default();
+                        loaded.push((peer, entries));
+                    }
+                    Ok::<_, String>(loaded)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                let _ = tx_local
+                    .send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::LocalDmHistoryLoaded {
+                            tab_id: tid_local,
+                            result,
+                        },
+                    ))
+                    .await;
+                wake_repaint(&repaint_local);
+            }) {
+                self.dm_history_loaded_tabs.remove(tab_id);
+            }
+        }
+
+        // 2. Fetch server-side private group conversations list when this specific tab is connected.
+        if self
+            .app
+            .tab_cm_by_id(tab_id)
+            .is_some_and(|cm| cm.connected())
+            && self.conversations_loaded_tabs.insert(tab_id.to_owned())
+        {
+            let app_srv = Arc::clone(&self.app);
+            let tx_srv = self.event_tx.clone();
+            let repaint_srv = Arc::clone(&self.repaint_ctx);
+            let tid_srv = tab_id.to_owned();
+            if !self.spawn_task(async move {
+                let result = app_srv
+                    .conversation_for_tab(
+                        &tid_srv,
+                        ConversationRequest {
+                            action: "list".to_owned(),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                let _ = tx_srv
+                    .send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::ConversationsLoaded {
+                            tab_id: tid_srv,
+                            result,
+                        },
+                    ))
+                    .await;
+                wake_repaint(&repaint_srv);
+            }) {
+                self.conversations_loaded_tabs.remove(tab_id);
+            }
+        }
+    }
+
+    fn ensure_conversation_history_loaded(&mut self, tab_id: &str, conversation_id: &str) {
+        let key = (tab_id.to_owned(), conversation_id.to_owned());
+        if self.conversation_history_loaded.contains(&key) {
+            return;
+        }
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let tid = tab_id.to_owned();
+        let cid = conversation_id.to_owned();
+        let _ = self.spawn_task(async move {
+            let result = app
+                .conversation_for_tab(
+                    &tid,
+                    ConversationRequest {
+                        action: "history".to_owned(),
+                        id: cid.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::ConversationHistoryLoaded {
+                        tab_id: tid,
+                        conversation_id: cid,
+                        result,
+                    },
+                ))
+                .await;
+            wake_repaint(&repaint);
+        });
+    }
+
+    fn merge_local_dm_history(&mut self, tab_id: &str, peers: Vec<(DmPeer, Vec<DmEntry>)>) {
+        let Some(target_idx) = self
+            .ui_state
+            .servers
+            .iter()
+            .position(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        for (peer, entries) in peers {
+            if peer.unique_id.is_empty() {
+                continue;
+            }
+            let dm_id = peer.unique_id.clone();
+            let title = if !peer.nickname.is_empty() {
+                sanitize_display_text(&peer.nickname)
+            } else {
+                self.ui_state.servers[target_idx]
+                    .members
+                    .iter()
+                    .find(|m| m.unique_id == dm_id)
+                    .map(|m| m.nickname.clone())
+                    .unwrap_or_else(|| shorten_uid(&dm_id))
+            };
+            let last_preview = peer
+                .last
+                .as_ref()
+                .map(|l| extract_file_attachments(&l.body).0)
+                .unwrap_or_default();
+            let last_ts = normalize_unix_ms(peer.last_at)
+                .map(format_unix_ms_timestamp)
+                .unwrap_or_default();
+            {
+                let srv = &mut self.ui_state.servers[target_idx];
+                if let Some(existing) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
+                    if existing.last_preview.is_empty() && !last_preview.is_empty() {
+                        existing.last_preview = last_preview;
+                        existing.last_timestamp = last_ts;
+                    }
+                    if existing.title.is_empty() || existing.title == dm_id {
+                        existing.title = title.clone();
+                    }
+                } else {
+                    srv.dm_conversations.push(DmConversationItem {
+                        id: dm_id.clone(),
+                        peer_uid: dm_id.clone(),
+                        title: title.clone(),
+                        is_group: false,
+                        last_preview,
+                        last_timestamp: last_ts,
+                        e2ee_state: E2eeBadgeState::Encrypted,
+                        ..Default::default()
+                    });
+                }
+            }
+            let scoped = self
+                .scoped_messages
+                .entry((tab_id.to_owned(), ChatScope::Dm(dm_id.clone())))
+                .or_default();
+            for entry in entries {
+                let sent_at_ms = normalize_unix_ms(entry.sent_at).unwrap_or(0);
+                let timestamp = if sent_at_ms > 0 {
+                    format_unix_ms_timestamp(sent_at_ms)
+                } else {
+                    String::new()
+                };
+                let raw_body = if entry.deleted || entry.redacted {
+                    "[Message deleted]".to_owned()
+                } else {
+                    entry.body
+                };
+                let (clean_text, attachments) = extract_file_attachments(&raw_body);
+                let author_name = if !entry.from_nickname.is_empty() {
+                    sanitize_display_text(&entry.from_nickname)
+                } else if entry.is_self {
+                    self.ui_state.servers[target_idx].nickname.clone()
+                } else {
+                    title.clone()
+                };
+                let msg_id = if entry.seq > 0 {
+                    LOCAL_DM_HISTORY_MSG_ID_BASE
+                        | (u64::try_from(entry.seq).unwrap_or(1) & LOCAL_MSG_ID_SEQ_MASK)
+                } else {
+                    let seq = self
+                        .next_local_ratchet_msg_id
+                        .fetch_add(1, Ordering::Relaxed);
+                    LOCAL_DM_HISTORY_MSG_ID_BASE | (seq & LOCAL_MSG_ID_SEQ_MASK)
+                };
+                if scoped.iter().any(|m| {
+                    m.id == msg_id
+                        || (sent_at_ms > 0
+                            && m.sent_at_ms == sent_at_ms
+                            && m.author_uid == entry.from_unique_id
+                            && m.text == clean_text)
+                }) {
+                    continue;
+                }
+                scoped.push(ChatMessageItem {
+                    id: msg_id,
+                    author_uid: entry.from_unique_id,
+                    author_name: author_name.clone(),
+                    author_initials: initials_of(&author_name),
+                    timestamp,
+                    sent_at_ms,
+                    text: clean_text,
+                    edited: entry.edited || entry.edited_at > 0,
+                    is_self: entry.is_self,
+                    e2ee_state: if entry.enc_verified {
+                        E2eeBadgeState::Encrypted
+                    } else {
+                        E2eeBadgeState::None
+                    },
+                    attachments,
+                    ..Default::default()
+                });
+            }
+            scoped.sort_by_key(|m| (m.sent_at_ms, m.id));
+        }
+        self.refresh_active_server_messages();
+    }
+
+    fn merge_conversations_list(
+        &mut self,
+        tab_id: &str,
+        conversations: Vec<noxa_netproto::Conversation>,
+    ) {
+        let Some(target_idx) = self
+            .ui_state
+            .servers
+            .iter()
+            .position(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        let srv = &mut self.ui_state.servers[target_idx];
+        for conv in conversations {
+            if conv.id.is_empty() {
+                continue;
+            }
+            let title = if !conv.name.is_empty() {
+                sanitize_display_text(&conv.name)
+            } else {
+                format!("Group {}", shorten_uid(&conv.id))
+            };
+            let member_count = u32::try_from(conv.members.len()).unwrap_or(u32::MAX);
+            let unread = u32::try_from(conv.unread_count.max(0)).unwrap_or(0);
+            if let Some(existing) = srv.dm_conversations.iter_mut().find(|d| d.id == conv.id) {
+                existing.title = title;
+                existing.is_group = true;
+                existing.member_count = member_count;
+                existing.unread_count = unread;
+                existing.e2ee_state = E2eeBadgeState::Encrypted;
+            } else {
+                srv.dm_conversations.push(DmConversationItem {
+                    id: conv.id,
+                    peer_uid: String::new(),
+                    title,
+                    is_group: true,
+                    member_count,
+                    unread_count: unread,
+                    e2ee_state: E2eeBadgeState::Encrypted,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    fn merge_conversation_history(
+        &mut self,
+        tab_id: &str,
+        conversation_id: &str,
+        messages: Vec<ConversationMessage>,
+    ) {
+        let (_, self_uid) = self.self_ids_for_tab(tab_id, Some(tab_id));
+        let Some(target_idx) = self
+            .ui_state
+            .servers
+            .iter()
+            .position(|s| s.tab_id == tab_id)
+        else {
+            return;
+        };
+        let member_names: HashMap<String, String> = self.ui_state.servers[target_idx]
+            .members
+            .iter()
+            .map(|m| (m.unique_id.clone(), m.nickname.clone()))
+            .collect();
+        let scoped = self
+            .scoped_messages
+            .entry((tab_id.to_owned(), ChatScope::Dm(conversation_id.to_owned())))
+            .or_default();
+        for msg in messages {
+            let msg_id = u64::try_from(msg.id).unwrap_or(0);
+            if msg_id == 0 || scoped.iter().any(|m| m.id == msg_id) {
+                continue;
+            }
+            let sent_at_ms = normalize_unix_ms(msg.created_at).unwrap_or(0);
+            let timestamp = if sent_at_ms > 0 {
+                format_unix_ms_timestamp(sent_at_ms)
+            } else {
+                String::new()
+            };
+            let (clean_text, attachments) = extract_file_attachments(&msg.body);
+            let author_name = member_names
+                .get(&msg.from_unique_id)
+                .cloned()
+                .unwrap_or_else(|| shorten_uid(&msg.from_unique_id));
+            scoped.push(ChatMessageItem {
+                id: msg_id,
+                author_uid: msg.from_unique_id.clone(),
+                author_name: author_name.clone(),
+                author_initials: initials_of(&author_name),
+                timestamp,
+                sent_at_ms,
+                text: clean_text,
+                is_self: !self_uid.is_empty() && msg.from_unique_id == self_uid,
+                e2ee_state: if msg.enc_verified {
+                    E2eeBadgeState::Encrypted
+                } else {
+                    E2eeBadgeState::Warning
+                },
+                attachments,
+                ..Default::default()
+            });
+        }
+        scoped.sort_by_key(|m| (m.sent_at_ms, m.id));
+        self.refresh_active_server_messages();
+    }
+}
