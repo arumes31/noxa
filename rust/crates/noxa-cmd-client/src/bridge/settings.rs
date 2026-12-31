@@ -896,6 +896,9 @@ impl ClientUiBridge {
                 let new_protection_off = saved.identity_key_protection.eq_ignore_ascii_case("off");
                 let protection_res = if new_protection_off != prev_protection_off
                     || self.identity_protection_apply_pending
+                    || self
+                        .app
+                        .identity_protection_needs_apply(&saved.identity_key_protection)
                 {
                     let res = self
                         .app
@@ -906,6 +909,7 @@ impl ClientUiBridge {
                 } else {
                     Ok(())
                 };
+                self.ui_state.settings_draft.save_conflict = false;
                 if let Err(err) = protection_res {
                     let msg = format!("Settings saved, but key protection update failed: {err}");
                     self.ui_state.settings_draft.save_status_is_error = true;
@@ -913,7 +917,6 @@ impl ClientUiBridge {
                     self.push_toast("Key protection", &msg, ToastTone::Warn);
                 } else {
                     self.ui_state.settings_draft.save_status_is_error = false;
-                    self.ui_state.settings_draft.save_conflict = false;
                     self.push_toast("Settings", "Settings saved.", ToastTone::Success);
                 }
             }
@@ -1524,7 +1527,7 @@ mod tests {
         let protector = Arc::new(FlakyProtector {
             fail_protect: Arc::clone(&fail_protect),
         });
-        let mgr = IdentityManager::new(&root, "", "off", Some(protector));
+        let mgr = IdentityManager::new(&root, "", "off", Some(Arc::clone(&protector) as _));
 
         let mut cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
         cfg.app_config = AppConfig {
@@ -1533,13 +1536,18 @@ mod tests {
                 ..Default::default()
             },
             settings_path: Some(root.join("settings.json")),
-            config_dir: Some(root),
+            config_dir: Some(root.clone()),
             identity_manager: Some(mgr),
             ..Default::default()
         };
         let mut bridge = ClientUiBridge::new(cfg);
+        // Create a second (inactive) identity so restart auto-upgrade of only the active
+        // identity cannot mask an out-of-sync inactive identity on disk.
+        bridge.dispatch_ui_action(UiAction::CreateIdentity("Work".to_owned()));
+        assert_eq!(bridge.ui_state().settings_draft.identities.len(), 2);
 
-        // First save switches Off -> Auto while protector fails.
+        // 1. First save switches Off -> Auto while protector fails.
+        bridge.ui_state_mut().settings_draft.save_conflict = true;
         let mut next = bridge.app().get_settings();
         next.identity_key_protection.clear();
         bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(next)));
@@ -1548,8 +1556,16 @@ mod tests {
             "failed key protection apply must surface error status"
         );
         assert!(
+            !bridge.ui_state().settings_draft.save_conflict,
+            "successful settings save must clear stale save_conflict even when key protection fails"
+        );
+        assert!(
             bridge.identity_protection_apply_pending,
             "failed key protection apply must mark retry pending"
+        );
+        assert!(
+            !bridge.ui_state().settings_draft.identities.is_empty(),
+            "expected at least one local identity"
         );
         assert!(
             bridge
@@ -1558,31 +1574,60 @@ mod tests {
                 .identities
                 .iter()
                 .all(|i| i.protection != "dpapi"),
-            "identity should remain plaintext after failed protect"
+            "identities should remain plaintext after failed protect"
         );
 
-        // Protector recovers; next Save keeps the same Auto mode and must retry protection.
+        // 2. Simulate app restart with persisted Auto mode while inactive identity is still
+        //    plaintext on disk; next Save must detect the on-disk mismatch and protect all keys.
+        drop(bridge);
         fail_protect.store(false, Ordering::SeqCst);
-        let retry = bridge.app().get_settings();
-        assert!(retry.identity_key_protection.is_empty());
-        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(retry)));
+        let restarted_mgr = IdentityManager::new(&root, "", "auto", Some(protector));
+        let mut restarted_cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        restarted_cfg.app_config = AppConfig {
+            settings: Settings {
+                identity_key_protection: String::new(),
+                ..Default::default()
+            },
+            settings_path: Some(root.join("settings.json")),
+            config_dir: Some(root),
+            identity_manager: Some(restarted_mgr),
+            ..Default::default()
+        };
+        let mut restarted = ClientUiBridge::new(restarted_cfg);
         assert!(
-            !bridge.ui_state().settings_draft.save_status_is_error,
+            !restarted.identity_protection_apply_pending,
+            "fresh bridge starts with pending = false"
+        );
+        assert!(
+            restarted
+                .ui_state()
+                .settings_draft
+                .identities
+                .iter()
+                .any(|i| i.protection != "dpapi"),
+            "inactive identity must still be plaintext before the retried Save"
+        );
+        let retry = restarted.app().get_settings();
+        assert!(retry.identity_key_protection.is_empty());
+        restarted.dispatch_ui_action(UiAction::SaveSettings(Box::new(retry)));
+        assert!(
+            !restarted.ui_state().settings_draft.save_status_is_error,
             "retried key protection apply should succeed and clear error status"
         );
         assert!(
-            !bridge.identity_protection_apply_pending,
+            !restarted.identity_protection_apply_pending,
             "successful retry must clear pending flag"
         );
+        assert_eq!(restarted.ui_state().settings_draft.identities.len(), 2);
         assert!(
-            bridge
+            restarted
                 .ui_state()
                 .settings_draft
                 .identities
                 .iter()
                 .all(|i| i.protection == "dpapi"),
-            "retried save must protect all local identities on disk: {:?}",
-            bridge.ui_state().settings_draft.identities
+            "retried save after restart must protect all local identities on disk: {:?}",
+            restarted.ui_state().settings_draft.identities
         );
     }
 }

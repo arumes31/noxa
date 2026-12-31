@@ -1766,6 +1766,28 @@ impl App {
         mgr.apply_identity_protection()
     }
 
+    /// Reports whether any readable local identity on disk disagrees with the
+    /// requested protection mode (`""` / `"auto"` vs `"off"`) when OS key
+    /// protection is available, so a previously failed rewrite is retried on
+    /// the next save even after an application restart.
+    pub fn identity_protection_needs_apply(&self, mode: &str) -> bool {
+        let _guard = self
+            .identity_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(ref mgr) = self.identity_manager else {
+            return false;
+        };
+        let want_protected = !mode.eq_ignore_ascii_case("off");
+        if want_protected && !mgr.protector().available() {
+            return false;
+        }
+        mgr.list_identities().into_iter().any(|entry| {
+            entry.error.is_empty()
+                && entry.protection.eq_ignore_ascii_case("dpapi") != want_protected
+        })
+    }
+
     /// Seals and atomically writes an Argon2id + XSalsa20-Poly1305 encrypted
     /// backup of `id` (or the active identity when empty) to `dest` (`0600`
     /// permissions), stamping `exported_at` on the source file. Never writes
