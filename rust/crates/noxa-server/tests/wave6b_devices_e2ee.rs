@@ -3630,9 +3630,10 @@ async fn finding3_screen_share_rejects_revoked_and_rules_blocked_even_when_inact
         client_id: "c-ss".to_string(),
         unique_id: "alice".to_string(),
         user_id: 2,
-        channel_id: 1,
         ..Default::default()
     });
+    // Only a move makes the client a member that receives broadcasts.
+    state.move_client("c-ss", 1).unwrap();
     let mut ch_rx = bc.register("c-ss").unwrap();
 
     // Active=true without SHARE_SCREEN is forbidden.
