@@ -307,6 +307,8 @@ controls! {
     UiAction::SelectStageAudioSource(_), UiAction::SelectStageAudioSource(text("tile")), none, Fake { owner: VIDEO, shows: &["ui.servers.0.video_tiles"] };
     UiAction::VerifyCallSafetyNumber, UiAction::VerifyCallSafetyNumber, none, Elsewhere(WITH_DATABASE);
     UiAction::VerifyDeviceSafetyNumber { .. }, UiAction::VerifyDeviceSafetyNumber { device_id: text("device"), fingerprint: text("short…key") }, none, Elsewhere("device_confirm.rs");
+    UiAction::OpenEncryptionDetails, UiAction::OpenEncryptionDetails, none, Elsewhere("encryption_dialog.rs");
+    UiAction::VerifySafetyNumber, UiAction::VerifySafetyNumber, none, Elsewhere("encryption_dialog.rs");
 
     // Chat
     UiAction::SetComposerScope(_), UiAction::SetComposerScope(ComposerScope::Server), none, Changes("ui.servers.0.composer_scope");
