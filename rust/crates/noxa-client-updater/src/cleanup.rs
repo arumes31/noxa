@@ -1,7 +1,7 @@
 //! Verified updater-owned backup capture and identity-bound post-update cleanup
 //! (port of `client/updater_cleanup*.go`).
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -14,17 +14,49 @@ use crate::Error;
 use crate::commit::{
     COMMIT_RETRY_BUDGET, COMMIT_RETRY_STEP, FileIdentity, WINDOWS_SHARING_VIOLATION_ERRNO,
 };
-use crate::recovery::hash_update_executable;
+use crate::recovery::{hash_update_executable, try_lock_target_install};
 
 const BACKUP_PREFIX: &str = ".noxa-previous-";
 const BACKUP_SUFFIX: &str = ".exe";
 const WINDOWS_ACCESS_DENIED_ERRNO: i32 = 5;
 
+/// Resolves an executable path without the Windows verbatim prefix that
+/// [`fs::canonicalize`] adds: a child started through such a path reports it as
+/// its own executable, writes it to the registry and never matches the plain
+/// path the Go client uses.
+pub fn canonical_executable(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map(|resolved| plain_windows_path(&resolved))
+}
+
+/// Strips a Windows verbatim prefix (`\\?\C:\x` -> `C:\x`,
+/// `\\?\UNC\server\x` -> `\\server\x`); other paths stay unchanged.
+#[must_use]
+pub fn plain_windows_path(path: &Path) -> PathBuf {
+    let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return path.to_path_buf();
+    };
+    // Windows only accepts paths beyond MAX_PATH with the prefix.
+    if rest.encode_utf16().count() >= 259 {
+        return path.to_path_buf();
+    }
+    let bytes = rest.as_bytes();
+    if bytes
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &rest[4..]));
+    }
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == br":\" {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 /// Compares two cleaned paths (case-insensitively on Windows, exact on Unix).
 #[must_use]
 pub fn same_update_path(a: &Path, b: &Path) -> bool {
-    let a = normalize_path(a);
-    let b = normalize_path(b);
+    let a = normalize_path(&plain_windows_path(a));
+    let b = normalize_path(&plain_windows_path(b));
     if cfg!(windows) {
         a.to_string_lossy()
             .eq_ignore_ascii_case(&b.to_string_lossy())
@@ -189,6 +221,48 @@ pub fn finish_update_backup_cleanup(
     }
 }
 
+/// Removes updater-owned leftovers (`.noxa-previous-*.exe` and its `.failed`
+/// twin) beside `target` and returns how many were deleted.
+///
+/// A client that updates itself still runs from its backup when the replacement
+/// becomes ready, so that backup can only be removed later. Call this only once
+/// the current start is confirmed. It does nothing while an installation or an
+/// update supervisor holds the install lock; Windows refuses to delete an image
+/// that is still running.
+pub fn sweep_stale_backups(target: &Path) -> usize {
+    let Ok(target) = canonical_executable(target) else {
+        return 0;
+    };
+    let Some(dir) = target.parent() else {
+        return 0;
+    };
+    let entries: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with(BACKUP_PREFIX)
+                    && n.strip_suffix(".failed")
+                        .unwrap_or(n)
+                        .ends_with(BACKUP_SUFFIX)
+            }) && !same_update_path(path, &target)
+        })
+        .collect();
+    if entries.is_empty() {
+        return 0;
+    }
+    let Ok(Some(_install_lock)) = try_lock_target_install(dir) else {
+        return 0;
+    };
+    entries
+        .iter()
+        .filter(|path| fs::remove_file(path).is_ok())
+        .count()
+}
+
 fn remove_update_backup_file(backup: &VerifiedUpdateBackup) -> Result<(), Error> {
     let dir_path = backup
         .path
@@ -264,4 +338,29 @@ fn normalize_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_paths_are_plain_and_equal() {
+        let plain = |s: &str| plain_windows_path(Path::new(s));
+        assert_eq!(plain(r"\\?\C:\a\b.exe"), Path::new(r"C:\a\b.exe"));
+        assert_eq!(plain(r"\\?\UNC\srv\a.exe"), Path::new(r"\\srv\a.exe"));
+        assert_eq!(
+            plain(r"\\?\Volume{1}\a.exe"),
+            Path::new(r"\\?\Volume{1}\a.exe")
+        );
+        let long = format!(r"\\?\C:\{}", "a".repeat(300));
+        assert_eq!(plain(&long), Path::new(&long));
+        let exe = std::env::current_exe().unwrap();
+        let resolved = canonical_executable(&exe).unwrap();
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+        assert!(same_update_path(
+            &fs::canonicalize(&exe).unwrap(),
+            &resolved
+        ));
+    }
 }

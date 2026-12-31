@@ -976,6 +976,16 @@ impl ProcessLauncher for HandoverSimLauncher {
     }
 }
 
+/// The built-in rename only works on Linux; other systems inject theirs.
+struct TestExclusiveRename;
+
+impl noxa_client_updater::ExclusiveRename for TestExclusiveRename {
+    fn rename_no_replace(&self, source: &Path, destination: &Path) -> std::io::Result<()> {
+        assert!(!destination.exists());
+        fs::rename(source, destination)
+    }
+}
+
 #[tokio::test]
 async fn apply_and_restart_handover_fallback_and_rollback() {
     let prot = PassThroughProtector { fail: false };
@@ -1003,6 +1013,7 @@ async fn apply_and_restart_handover_fallback_and_rollback() {
             ..Default::default()
         })
         .with_launcher(launcher.clone())
+        .with_exclusive_rename(Arc::new(TestExclusiveRename))
         .with_handover_platform(Arc::new(SupportedHandoverPlatform));
 
         engine
