@@ -4,10 +4,10 @@
 //! helpers in `client/updater.go`).
 
 use std::future::Future;
-use std::io::Write;
-use std::net::SocketAddr;
+use std::io::{self, Write};
+use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -15,10 +15,12 @@ use cap_std::fs::{Dir, OpenOptions};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt as _, Empty};
 use hyper::client::conn::http1;
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
@@ -41,6 +43,7 @@ pub const MAX_RELEASE_METADATA_SIZE: u64 = 1 << 20;
 pub const MAX_CLIENT_ASSET_SIZE: u64 = 512 << 20;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PROXY_HEAD: usize = 8 << 10;
 const PROGRESS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Download progress event payload matching Go's `updateProgress`.
@@ -176,41 +179,139 @@ pub trait UpdateTransport: Send + Sync {
     fn round_trip<'a>(&'a self, req: UpdateRequest) -> RoundTripFuture<'a>;
 }
 
-/// Production HTTP/1.1 + HTTPS transport using `hyper`, `tokio-rustls`,
-/// `noxa-tlscert::provider()` (`aws-lc-rs`, zero `ring`), and `webpki-roots`.
+/// Production HTTP/1.1 + HTTPS transport using `hyper`, `tokio-rustls` and
+/// `noxa-tlscert::provider()` (`aws-lc-rs`, zero `ring`).
+#[derive(Default)]
 pub struct HttpsUpdateTransport {
-    tls: TlsConnector,
-}
-
-impl Default for HttpsUpdateTransport {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Built on first use: reading the system certificate store takes time.
+    tls: OnceLock<TlsConnector>,
+    /// Replaces the proxy settings of the system.
+    proxy: Option<Matcher>,
 }
 
 impl HttpsUpdateTransport {
-    /// Builds a transport trusting Mozilla root CAs (`webpki-roots`).
+    /// Builds a transport that trusts the Mozilla roots and those of the system,
+    /// where company networks install their own.
     #[must_use]
     pub fn new() -> Self {
-        let roots = RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        Self::with_root_store(roots)
+        Self::default()
     }
 
     /// Builds a transport with a custom [`RootCertStore`] (useful for HTTPS tests).
     #[must_use]
     pub fn with_root_store(roots: RootCertStore) -> Self {
-        let provider = Arc::new(noxa_tlscert::provider());
-        let config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("aws-lc-rs provider supports safe TLS versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
         Self {
-            tls: TlsConnector::from(Arc::new(config)),
+            tls: OnceLock::from(tls_connector(roots)),
+            proxy: None,
         }
     }
+
+    /// Uses `proxy` for every HTTPS request instead of the system settings.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: &str) -> Self {
+        self.proxy = Some(Matcher::builder().https(proxy).build());
+        self
+    }
+}
+
+fn system_roots() -> RootCertStore {
+    let mut roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let native = rustls_native_certs::load_native_certs();
+    for err in &native.errors {
+        tracing::debug!(error = %err, "system certificate store");
+    }
+    roots.add_parsable_certificates(native.certs);
+    roots
+}
+
+fn tls_connector(roots: RootCertStore) -> TlsConnector {
+    let provider = Arc::new(noxa_tlscert::provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs provider supports safe TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(config))
+}
+
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, Error> {
+    tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| Error::Http("connect timed out".into()))?
+        .map_err(|e| Error::Http(format!("connect {host}:{port}: {e}")))
+}
+
+/// Opens an HTTP `CONNECT` tunnel to `host:port`.
+///
+/// shortcut: no SOCKS and no TLS to the proxy itself, add them when someone needs them.
+async fn connect_through_proxy(
+    proxy: &Intercept,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, Error> {
+    let uri = proxy.uri();
+    // Windows names a plain proxy for HTTPS traffic `https=host:port`.
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(Error::Http("only HTTP proxies are supported".into()));
+    }
+    let proxy_host = uri
+        .host()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let mut stream = connect_tcp(proxy_host, uri.port_u16().unwrap_or(80))
+        .await
+        .map_err(|e| Error::Http(format!("proxy: {e}")))?;
+
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n").into_bytes();
+    if let Some(auth) = proxy.basic_auth() {
+        request.extend_from_slice(b"Proxy-Authorization: ");
+        request.extend_from_slice(auth.as_bytes());
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"\r\n");
+
+    let exchange = async {
+        stream.write_all(&request).await?;
+        let mut head = Vec::new();
+        // The server sends nothing before our TLS hello, so this ends at the head.
+        while !head.ends_with(b"\r\n\r\n") {
+            if head.len() >= MAX_PROXY_HEAD {
+                return Err(io::Error::other("answer is too long"));
+            }
+            head.push(stream.read_u8().await?);
+        }
+        Ok(head)
+    };
+    let head = tokio::time::timeout(DIAL_TIMEOUT, exchange)
+        .await
+        .map_err(|_| Error::Http("proxy timed out".into()))?
+        .map_err(|e| Error::Http(format!("proxy: {e}")))?;
+    let head = String::from_utf8_lossy(&head);
+    let status = head.split(' ').nth(1).unwrap_or_default();
+    if !head.starts_with("HTTP/1.") || status.len() != 3 || !status.starts_with('2') {
+        let line: String = head
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(80)
+            .collect();
+        return Err(Error::Http(format!("proxy refused the connection: {line}")));
+    }
+    Ok(stream)
 }
 
 impl UpdateTransport for HttpsUpdateTransport {
@@ -244,27 +345,23 @@ impl HttpsUpdateTransport {
             .port_or_known_default()
             .ok_or_else(|| Error::UrlPolicy("invalid update URL".into()))?;
 
-        let tcp = match url_host {
-            Host::Ipv4(v4) => {
-                let addr = SocketAddr::from((v4, port));
-                tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| Error::Http("connect timed out".into()))?
-                    .map_err(|e| Error::Http(format!("connect {addr}: {e}")))?
+        let direct_host = host_str.trim_start_matches('[').trim_end_matches(']');
+        // Only TLS goes through a proxy; plain HTTP is allowed for loopback alone.
+        let proxy = if use_tls && !is_loopback(direct_host) {
+            let target = req.url[..url::Position::BeforePath]
+                .parse::<http::Uri>()
+                .map_err(|e| Error::Http(format!("invalid update URL: {e}")))?;
+            match &self.proxy {
+                Some(fixed) => fixed.intercept(&target),
+                // Read every time: a laptop changes between networks.
+                None => Matcher::from_system().intercept(&target),
             }
-            Host::Ipv6(v6) => {
-                let addr = SocketAddr::from((v6, port));
-                tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| Error::Http("connect timed out".into()))?
-                    .map_err(|e| Error::Http(format!("connect {addr}: {e}")))?
-            }
-            Host::Domain(domain) => {
-                tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect((domain, port)))
-                    .await
-                    .map_err(|_| Error::Http("connect timed out".into()))?
-                    .map_err(|e| Error::Http(format!("connect {domain}:{port}: {e}")))?
-            }
+        } else {
+            None
+        };
+        let tcp = match &proxy {
+            Some(proxy) => connect_through_proxy(proxy, direct_host, port).await?,
+            None => connect_tcp(direct_host, port).await?,
         };
 
         let path_and_query = match req.url.query() {
@@ -297,7 +394,8 @@ impl HttpsUpdateTransport {
                 Host::Domain(domain) => ServerName::try_from(domain.to_owned())
                     .map_err(|_| Error::Http("invalid TLS server name".into()))?,
             };
-            let tls_stream = tokio::time::timeout(DIAL_TIMEOUT, self.tls.connect(server_name, tcp))
+            let tls = self.tls.get_or_init(|| tls_connector(system_roots()));
+            let tls_stream = tokio::time::timeout(DIAL_TIMEOUT, tls.connect(server_name, tcp))
                 .await
                 .map_err(|_| Error::Http("TLS handshake timed out".into()))?
                 .map_err(|e| Error::Http(format!("TLS handshake: {e}")))?;
