@@ -10,8 +10,9 @@ use crate::model::{
 use crate::theme::Theme;
 use crate::widgets::{Icon, icon_button_sized};
 
-/// Render selectable message text with fenced code blocks (with Copy button),
-/// inline `` `code` ``, `**bold**`, `@mention` accent pills, and clickable links.
+/// Render selectable message text with fenced code blocks (with Copy button), headings,
+/// tables, inline `` `code` ``, `**bold**`, `*italic*`, `__underline__`, `~~struck~~`,
+/// `@mention` accent pills, and clickable links.
 /// Without `link` (private messages) no link is ever looked up.
 pub(super) fn render_rich_message_body(
     ui: &mut Ui,
@@ -24,8 +25,9 @@ pub(super) fn render_rich_message_body(
     // Fast path for plain text without markdown syntax or mentions
     if !text.contains("```")
         && !text.contains('`')
-        && !text.contains("**")
-        && !text.contains('@')
+        && !text.contains(['*', '@', '#', '|'])
+        && !text.contains("__")
+        && !text.contains("~~")
         && !text.contains("://")
     {
         ui.add(
@@ -46,7 +48,7 @@ pub(super) fn render_rich_message_body(
         if let Some(start) = rest.find("```") {
             let before = &rest[..start];
             if !before.trim().is_empty() {
-                render_inline_formatted_text(ui, theme, before, link.as_deref_mut(), actions);
+                render_blocks(ui, theme, before, link.as_deref_mut(), actions);
             }
             let after_open = &rest[start + 3..];
             if let Some(end) = after_open.find("```") {
@@ -61,17 +63,11 @@ pub(super) fn render_rich_message_body(
                     rest = stripped;
                 }
             } else {
-                render_inline_formatted_text(
-                    ui,
-                    theme,
-                    &rest[start..],
-                    link.as_deref_mut(),
-                    actions,
-                );
+                render_blocks(ui, theme, &rest[start..], link.as_deref_mut(), actions);
                 break;
             }
         } else {
-            render_inline_formatted_text(ui, theme, rest, link.as_deref_mut(), actions);
+            render_blocks(ui, theme, rest, link.as_deref_mut(), actions);
             break;
         }
     }
@@ -132,34 +128,192 @@ fn render_code_block(
         });
 }
 
-/// One run of message text with a single look.
+/// A part of the message that has its own lines.
 #[derive(Debug, PartialEq, Eq)]
-enum Span<'a> {
+enum Block<'a> {
     Text(&'a str),
-    Bold(&'a str),
-    Code(&'a str),
-    Mention(&'a str),
-    Link {
-        label: &'a str,
-        url: &'a str,
-        bold: bool,
-        image: bool,
-    },
+    Heading(usize, &'a str),
+    /// The first row is the header.
+    Table(Vec<Vec<String>>),
 }
 
-/// Splits `text` into formatted runs. With `bold`, only links are looked for.
-fn parse_spans(text: &str, bold: bool) -> Vec<Span<'_>> {
-    let plain = |run| {
-        if bold {
-            Span::Bold(run)
-        } else {
-            Span::Text(run)
+/// The cells of a table row; `\|` is a bar inside a cell.
+fn table_cells(line: &str) -> Vec<String> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let mut cells = vec![String::new()];
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        let last = cells.len() - 1;
+        match c {
+            '\\' if chars.peek() == Some(&'|') => cells[last].extend(chars.next()),
+            '|' if chars.peek().is_some() => cells.push(String::new()),
+            '|' => {}
+            c => cells[last].push(c),
         }
+    }
+    for cell in &mut cells {
+        *cell = cell.trim().to_owned();
+    }
+    cells
+}
+
+/// `| --- | :-: |`, the line that makes the one above it a table header.
+fn table_rule_columns(line: &str) -> Option<usize> {
+    if !line.contains('|') || !line.contains('-') {
+        return None;
+    }
+    let cells = table_cells(line);
+    cells
+        .iter()
+        .all(|cell| {
+            let dashes = cell.strip_prefix(':').unwrap_or(cell);
+            let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+            !dashes.is_empty() && dashes.bytes().all(|b| b == b'-')
+        })
+        .then_some(cells.len())
+}
+
+/// `## Title`: the level and the title.
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let title = line.trim_start_matches(' ');
+    if line.len() - title.len() > 3 {
+        return None;
+    }
+    let text = title.trim_start_matches('#');
+    let level = title.len() - text.len();
+    if !(1..=6).contains(&level) || !text.starts_with([' ', '\t']) {
+        return None;
+    }
+    let text = text.trim();
+    let open = text.trim_end_matches('#');
+    // Closing marks count only after a space: `C#` keeps its mark.
+    let text = if open.is_empty() || open.ends_with([' ', '\t']) {
+        open.trim_end()
+    } else {
+        text
+    };
+    (!text.is_empty()).then_some((level, text))
+}
+
+fn parse_blocks(text: &str) -> Vec<Block<'_>> {
+    let mut blocks = Vec::new();
+    let mut lines = text.split_inclusive('\n').peekable();
+    let (mut pos, mut plain_start) = (0usize, 0usize);
+    while let Some(line) = lines.next() {
+        let start = pos;
+        pos += line.len();
+        let block = if let Some((level, title)) = heading(line) {
+            Block::Heading(level, title)
+        } else if line.contains('|')
+            && let Some(columns) = lines.peek().and_then(|rule| table_rule_columns(rule))
+            && let header = table_cells(line)
+            && header.len() == columns
+        {
+            pos += lines.next().map_or(0, str::len);
+            let mut rows = vec![header];
+            while let Some(row) =
+                lines.next_if(|row| !row.trim().is_empty() && heading(row).is_none())
+            {
+                pos += row.len();
+                let mut cells = table_cells(row);
+                cells.truncate(columns);
+                rows.push(cells);
+            }
+            Block::Table(rows)
+        } else {
+            continue;
+        };
+        blocks.push(Block::Text(&text[plain_start..start]));
+        blocks.push(block);
+        plain_start = pos;
+    }
+    blocks.push(Block::Text(&text[plain_start..]));
+    // The line break next to a heading or table is not an empty line.
+    let last = blocks.len() - 1;
+    for (i, block) in blocks.iter_mut().enumerate() {
+        if let Block::Text(run) = block
+            && i < last
+        {
+            *run = run.strip_suffix('\n').unwrap_or(run);
+        }
+    }
+    blocks.retain(|block| !matches!(block, Block::Text(run) if run.trim().is_empty()));
+    blocks
+}
+
+/// How a run of text looks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Look {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+}
+
+/// Longer marks first: `**` is not two `*`.
+const MARKS: [&str; 4] = ["**", "__", "~~", "*"];
+
+impl Look {
+    fn mark(&mut self, index: usize) -> &mut bool {
+        match index {
+            0 => &mut self.bold,
+            1 => &mut self.underline,
+            2 => &mut self.strike,
+            _ => &mut self.italic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind<'a> {
+    Text,
+    Code,
+    Mention,
+    Link { url: &'a str, image: bool },
+}
+
+/// One run of message text with a single look.
+#[derive(Debug, PartialEq, Eq)]
+struct Span<'a> {
+    text: &'a str,
+    look: Look,
+    kind: Kind<'a>,
+}
+
+/// Where the mark at the start of `rest` is closed: the length of the text between.
+fn closing_mark(rest: &str, mark: &str) -> Option<usize> {
+    let inner = &rest[mark.len()..];
+    let mut from = 0;
+    while let Some(at) = inner[from..].find(mark) {
+        let end = from + at;
+        let before = inner[..end].chars().next_back();
+        // `*` must not take half of a `**`.
+        let single = mark != "*" || !inner[end + 1..].starts_with('*') && before != Some('*');
+        if single && before.is_some_and(|c| !c.is_whitespace()) {
+            return Some(end);
+        }
+        from = end + mark.len();
+        if mark == "*" && inner[from..].starts_with('*') {
+            from += 1;
+        }
+    }
+    None
+}
+
+/// Splits `text` into formatted runs. Marks inside a run of the same mark stay text.
+fn parse_spans(text: &str, look: Look) -> Vec<Span<'_>> {
+    let plain = |text| Span {
+        text,
+        look,
+        kind: Kind::Text,
     };
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
     let mut i = 0usize;
     let mut plain_start = 0usize;
+    // A mark that is never closed again is not searched for a second time.
+    let mut unclosed = [false; MARKS.len()];
     while i < bytes.len() {
         let rest = &text[i..];
         // What starts here, and how many bytes it takes.
@@ -167,16 +321,17 @@ fn parse_spans(text: &str, bold: bool) -> Vec<Span<'_>> {
         if matches!(bytes[i], b'[' | b'!')
             && let Some(link) = markdown_link(rest)
         {
-            let label = if link.label.is_empty() {
-                link.url
-            } else {
-                link.label
-            };
-            let span = Span::Link {
-                label,
-                url: link.url,
-                bold,
-                image: link.image,
+            let span = Span {
+                text: if link.label.is_empty() {
+                    link.url
+                } else {
+                    link.label
+                },
+                look,
+                kind: Kind::Link {
+                    url: link.url,
+                    image: link.image,
+                },
             };
             found = Some((vec![span], link.len));
         } else if matches!(bytes[i], b'h' | b'H')
@@ -184,32 +339,55 @@ fn parse_spans(text: &str, bold: bool) -> Vec<Span<'_>> {
             && let Some(len) = autolink_len(rest)
         {
             let url = &rest[..len];
-            let span = Span::Link {
-                label: url,
-                url,
-                bold,
-                image: false,
+            let span = Span {
+                text: url,
+                look,
+                kind: Kind::Link { url, image: false },
             };
             found = Some((vec![span], len));
-        } else if !bold
-            && bytes[i] == b'`'
+        } else if bytes[i] == b'`'
             && let Some(end) = rest[1..].find('`')
             && end > 0
         {
-            found = Some((vec![Span::Code(&rest[1..=end])], end + 2));
-        } else if !bold
-            && let Some(inner) = rest.strip_prefix("**")
-            && let Some(end) = inner.find("**")
-            && end > 0
-        {
-            found = Some((parse_spans(&inner[..end], true), end + 4));
-        } else if !bold && bytes[i] == b'@' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            let span = Span {
+                text: &rest[1..=end],
+                look,
+                kind: Kind::Code,
+            };
+            found = Some((vec![span], end + 2));
+        } else if let Some(m) = MARKS.iter().position(|mark| rest.starts_with(mark)) {
+            let mark = MARKS[m];
+            let mut inner_look = look;
+            let opens = rest[mark.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace())
+                // `snake__case__name` is a word, not underlined.
+                && (mark != "__" || i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+            if opens && !unclosed[m] && !std::mem::replace(inner_look.mark(m), true) {
+                if let Some(end) = closing_mark(rest, mark) {
+                    let inner = &rest[mark.len()..][..end];
+                    found = Some((parse_spans(inner, inner_look), end + 2 * mark.len()));
+                } else {
+                    unclosed[m] = true;
+                }
+            }
+            if found.is_none() {
+                i += mark.len();
+                continue;
+            }
+        } else if bytes[i] == b'@' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
             let name = rest[1..]
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 .count();
             if name > 0 {
-                found = Some((vec![Span::Mention(&rest[..=name])], name + 1));
+                let span = Span {
+                    text: &rest[..=name],
+                    look,
+                    kind: Kind::Mention,
+                };
+                found = Some((vec![span], name + 1));
             }
         }
         match found {
@@ -230,36 +408,172 @@ fn parse_spans(text: &str, bold: bool) -> Vec<Span<'_>> {
     spans
 }
 
-fn render_inline_formatted_text(
+fn render_blocks(
     ui: &mut Ui,
     theme: &Theme,
     text: &str,
     mut link: Option<&mut LinkContext<'_>>,
     actions: &mut Vec<UiAction>,
 ) {
-    let c = &theme.colors;
-    let fmt = |span: &Span<'_>| {
-        let mut format = egui::TextFormat {
-            font_id: theme.typography.body_font(theme.typography.body),
-            color: c.text,
-            ..Default::default()
-        };
-        match span {
-            Span::Text(_) | Span::Link { .. } => {}
-            Span::Bold(_) => format.font_id = theme.typography.bold_font(theme.typography.body),
-            Span::Code(_) => {
-                format.font_id = theme.typography.mono_font(theme.typography.sm);
-                format.color = c.accent;
-                format.background = c.bg_panel;
+    let size = theme.typography.body;
+    for block in parse_blocks(text) {
+        match block {
+            Block::Text(run) => {
+                let style = (size, Look::default());
+                render_inline(ui, theme, run, style, link.as_deref_mut(), actions);
             }
-            Span::Mention(_) => {
-                format.font_id = theme.typography.semibold_font(theme.typography.body);
-                format.color = c.accent;
-                format.background = c.accent_dim;
+            Block::Heading(level, title) => {
+                let scale = match level {
+                    1 => 1.3,
+                    2 => 1.18,
+                    3 => 1.08,
+                    _ => 1.0,
+                };
+                let bold = Look {
+                    bold: true,
+                    ..Default::default()
+                };
+                render_inline(
+                    ui,
+                    theme,
+                    title,
+                    (size * scale, bold),
+                    link.as_deref_mut(),
+                    actions,
+                );
             }
+            Block::Table(rows) => render_table(ui, theme, &rows, link.as_deref_mut(), actions),
         }
-        format
+    }
+}
+
+/// Wider columns wrap; tables wider than the chat scroll sideways.
+const MAX_COLUMN: f32 = 320.0;
+
+fn render_table(
+    ui: &mut Ui,
+    theme: &Theme,
+    rows: &[Vec<String>],
+    mut link: Option<&mut LinkContext<'_>>,
+    actions: &mut Vec<UiAction>,
+) {
+    let c = &theme.colors;
+    let size = theme.typography.body * 0.93;
+    let pad = vec2(8.0, 3.0);
+    let look = |row: usize| Look {
+        bold: row == 0,
+        ..Default::default()
     };
+    let mut widths = vec![0.0f32; rows.first().map_or(0, Vec::len)];
+    for (r, row) in rows.iter().enumerate() {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            let mut job = egui::text::LayoutJob::default();
+            for span in parse_spans(cell, look(r)) {
+                job.append(span.text, 0.0, span_format(theme, &span, size));
+            }
+            // One point more, so that rounding never breaks the last word.
+            let text = ui.fonts_mut(|f| f.layout_job(job)).size().x.ceil() + 1.0;
+            *width = width.max(text.clamp(8.0, MAX_COLUMN));
+        }
+    }
+    let id = ui.next_auto_id();
+    ui.push_id(id, |ui| {
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            let origin = ui.cursor().min;
+            let total = widths.iter().map(|w| w + 2.0 * pad.x).sum::<f32>();
+            let header = ui.painter().add(egui::Shape::Noop);
+            let mut lines = vec![origin.y];
+            for (r, row) in rows.iter().enumerate() {
+                let top = lines[r];
+                let mut bottom = top + size + 2.0 * pad.y;
+                let mut x = origin.x;
+                for (width, cell) in widths.iter().zip(row) {
+                    let area = egui::Rect::from_min_size(
+                        egui::pos2(x, top) + pad,
+                        vec2(*width, f32::INFINITY),
+                    );
+                    let used = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                            let style = (size, look(r));
+                            render_inline(ui, theme, cell, style, link.as_deref_mut(), actions);
+                        })
+                        .response
+                        .rect;
+                    if !cell.is_empty() {
+                        bottom = bottom.max(used.bottom() + pad.y);
+                    }
+                    x += width + 2.0 * pad.x;
+                }
+                lines.push(bottom);
+            }
+            let bottom = lines[rows.len()];
+            let table = egui::Rect::from_min_max(origin, egui::pos2(origin.x + total, bottom));
+            let head = egui::Rect::from_min_max(table.min, egui::pos2(table.right(), lines[1]));
+            ui.painter()
+                .set(header, egui::Shape::rect_filled(head, 0.0, c.bg_panel));
+            for y in lines {
+                ui.painter().hline(table.x_range(), y, c.border_stroke());
+            }
+            let mut x = table.left();
+            ui.painter().vline(x, table.y_range(), c.border_stroke());
+            for width in &widths {
+                x += width + 2.0 * pad.x;
+                ui.painter().vline(x, table.y_range(), c.border_stroke());
+            }
+            ui.advance_cursor_after_rect(table);
+        });
+    });
+}
+
+fn span_format(theme: &Theme, span: &Span<'_>, size: f32) -> egui::TextFormat {
+    let (c, fonts) = (&theme.colors, &theme.typography);
+    let (font_id, color, background) = match span.kind {
+        Kind::Code => (
+            fonts.mono_font(size * fonts.sm / fonts.body),
+            c.accent,
+            c.bg_panel,
+        ),
+        Kind::Mention => (fonts.semibold_font(size), c.accent, c.accent_dim),
+        Kind::Text | Kind::Link { .. } => {
+            let font = if span.look.bold {
+                fonts.bold_font(size)
+            } else {
+                fonts.body_font(size)
+            };
+            let link = matches!(span.kind, Kind::Link { .. });
+            (
+                font,
+                if link { c.accent } else { c.text },
+                egui::Color32::TRANSPARENT,
+            )
+        }
+    };
+    let line = |on: bool| {
+        if on {
+            egui::Stroke::new(1.0, color)
+        } else {
+            egui::Stroke::NONE
+        }
+    };
+    egui::TextFormat {
+        font_id,
+        color,
+        background,
+        italics: span.look.italic,
+        underline: line(span.look.underline),
+        strikethrough: line(span.look.strike),
+        ..Default::default()
+    }
+}
+
+fn render_inline(
+    ui: &mut Ui,
+    theme: &Theme,
+    text: &str,
+    (size, look): (f32, Look),
+    mut link: Option<&mut LinkContext<'_>>,
+    actions: &mut Vec<UiAction>,
+) {
     let show = |ui: &mut Ui, job: &mut egui::text::LayoutJob| {
         if !job.is_empty() {
             ui.add(
@@ -270,28 +584,21 @@ fn render_inline_formatted_text(
         }
     };
 
-    let spans = parse_spans(text, false);
-    let has_links = spans.iter().any(|s| matches!(s, Span::Link { .. }));
+    let spans = parse_spans(text, look);
+    let has_links = spans.iter().any(|s| matches!(s.kind, Kind::Link { .. }));
     let mut render = |ui: &mut Ui| {
         let mut job = egui::text::LayoutJob::default();
         for span in &spans {
-            match *span {
-                Span::Text(run) | Span::Bold(run) | Span::Code(run) | Span::Mention(run) => {
-                    job.append(run, 0.0, fmt(span));
-                }
-                Span::Link {
-                    label,
-                    url,
-                    bold,
-                    image,
-                } => {
-                    show(ui, &mut job);
-                    let context = link
-                        .as_deref_mut()
-                        .filter(|_| !image && has_hover_card(url));
-                    render_link(ui, theme, (label, url, bold), context, actions);
-                }
-            }
+            let format = span_format(theme, span, size);
+            let Kind::Link { url, image } = span.kind else {
+                job.append(span.text, 0.0, format);
+                continue;
+            };
+            show(ui, &mut job);
+            let context = link
+                .as_deref_mut()
+                .filter(|_| !image && has_hover_card(url));
+            render_link(ui, theme, (span.text, url, format), context, actions);
         }
         show(ui, &mut job);
     };
@@ -313,20 +620,14 @@ fn render_inline_formatted_text(
 fn render_link(
     ui: &mut Ui,
     theme: &Theme,
-    (label, url, bold): (&str, &str, bool),
+    (label, url, format): (&str, &str, egui::TextFormat),
     link: Option<&mut LinkContext<'_>>,
     actions: &mut Vec<UiAction>,
 ) {
-    let font = if bold {
-        theme.typography.bold_font(theme.typography.body)
-    } else {
-        theme.typography.body_font(theme.typography.body)
-    };
-    let resp = ui.link(
-        egui::RichText::new(label)
-            .font(font.clone())
-            .color(theme.colors.accent),
-    );
+    let font = format.font_id.clone();
+    let mut job = egui::text::LayoutJob::default();
+    job.append(label, 0.0, format);
+    let resp = ui.link(job);
     let resp = match link {
         Some(link) if link.previews.enabled => {
             resp.on_hover_ui(|ui| link_hover_card(ui, theme, url, link, actions))
@@ -407,42 +708,101 @@ pub(super) fn link_menu_items(ui: &mut Ui, actions: &mut Vec<UiAction>) {
 mod tests {
     use super::*;
 
+    /// Runs as `kind+look:text`, short enough to compare at a glance.
+    fn runs(text: &str) -> Vec<String> {
+        parse_spans(text, Look::default())
+            .iter()
+            .map(|span| {
+                let kind = match span.kind {
+                    Kind::Text => String::new(),
+                    Kind::Code => "code ".to_owned(),
+                    Kind::Mention => "mention ".to_owned(),
+                    Kind::Link { url, .. } => format!("<{url}> "),
+                };
+                let looks = [
+                    (span.look.bold, 'b'),
+                    (span.look.italic, 'i'),
+                    (span.look.underline, 'u'),
+                    (span.look.strike, 's'),
+                ];
+                let look: String = looks.iter().filter(|l| l.0).map(|l| l.1).collect();
+                format!("{kind}{look}:{}", span.text)
+            })
+            .collect()
+    }
+
     #[test]
     fn spans_keep_text_around_links() {
         assert_eq!(
-            parse_spans(
-                "Hi @bob, **see https://a.example/x** or [docs](https://b.example).",
-                false
-            ),
+            runs("Hi @bob, **see https://a.example/x** or [docs](https://b.example)."),
             [
-                Span::Text("Hi "),
-                Span::Mention("@bob"),
-                Span::Text(", "),
-                Span::Bold("see "),
-                Span::Link {
-                    label: "https://a.example/x",
-                    url: "https://a.example/x",
-                    bold: true,
-                    image: false
-                },
-                Span::Text(" or "),
-                Span::Link {
-                    label: "docs",
-                    url: "https://b.example",
-                    bold: false,
-                    image: false
-                },
-                Span::Text("."),
+                ":Hi ",
+                "mention :@bob",
+                ":, ",
+                "b:see ",
+                "<https://a.example/x> b:https://a.example/x",
+                ": or ",
+                "<https://b.example> :docs",
+                ":."
             ]
         );
         assert_eq!(
-            parse_spans("`https://a.example` é", false),
-            [Span::Code("https://a.example"), Span::Text(" é")]
+            runs("`https://a.example` é"),
+            ["code :https://a.example", ": é"]
         );
         assert_eq!(
-            parse_spans("[x](javascript:alert(1))", false),
-            [Span::Text("[x](javascript:alert(1))")]
+            runs("[x](javascript:alert(1))"),
+            [":[x](javascript:alert(1))"]
         );
+    }
+
+    #[test]
+    fn marks_format_text_and_unclosed_ones_stay() {
+        assert_eq!(
+            runs("~~old~~ *new* __line__ **a *b* ~~c~~**"),
+            [
+                "s:old", ": ", "i:new", ": ", "u:line", ": ", "b:a ", "bi:b", "b: ", "bs:c"
+            ]
+        );
+        for text in [
+            "2 * 3 * 4",
+            "~~open",
+            "a ** b **",
+            "snake__case__name",
+            "****",
+            "~~ é ~~",
+            "*",
+        ] {
+            assert_eq!(runs(text), [format!(":{text}")], "{text}");
+        }
+        let started = std::time::Instant::now();
+        runs(&" *a **b ~~c __d".repeat(20_000));
+        assert!(started.elapsed().as_secs() < 2);
+    }
+
+    #[test]
+    fn headings_and_tables_are_blocks() {
+        let row = |cells: &[&str]| cells.iter().map(|&c| c.to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_blocks("hi\n## C# ##\nx\n| a | b |\n|---|:-:|\n| 1 \\| 2 | |\n|3|\n\nend"),
+            [
+                Block::Text("hi"),
+                Block::Heading(2, "C#"),
+                Block::Text("x"),
+                Block::Table(vec![row(&["a", "b"]), row(&["1 | 2", ""]), row(&["3"])]),
+                Block::Text("\nend"),
+            ]
+        );
+        for text in [
+            "#channel",
+            "####### x",
+            "#",
+            "a | b\n--- | --- | ---",
+            "a | b",
+            "    # x",
+        ] {
+            assert_eq!(parse_blocks(text), [Block::Text(text)], "{text}");
+        }
     }
 
     #[test]
