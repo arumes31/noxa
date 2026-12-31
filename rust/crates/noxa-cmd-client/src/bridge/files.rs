@@ -397,6 +397,11 @@ impl ClientUiBridge {
         };
         view.save = SaveState::Saving(None);
         let name = safe_attachment_filename(&view.name);
+        // A name that is taken there is asked for as well.
+        if let Some(path) = self.app.download_path(&name) {
+            self.save_to(&tab_id, &id, Some(path));
+            return;
+        }
         let report = self.reporter();
         self.spawn_task(async move {
             let picked =

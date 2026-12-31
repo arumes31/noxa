@@ -391,6 +391,7 @@ controls! {
     UiAction::SnoozeNotifications(_), UiAction::SnoozeNotifications(30), none, Changes("disk.settings.json");
     UiAction::PreviewSoundCue { .. }, UiAction::PreviewSoundCue { cue_id: text("message"), volume_pct: 100 }, none, Elsewhere(SETTINGS_TEST);
     UiAction::PreviewSpeechCue { .. }, UiAction::PreviewSpeechCue { locale: SpeechLocale::En, volume_pct: 100 }, none, Elsewhere(SETTINGS_TEST);
+    UiAction::PickDownloadFolder, UiAction::PickDownloadFolder, none, Elsewhere("chat_controls.rs");
     UiAction::SetStartWithWindows(_), UiAction::SetStartWithWindows(true), none, Elsewhere(DESKTOP_TEST);
     UiAction::PreviewGamingOverlay(_), UiAction::PreviewGamingOverlay(Box::default()), none, Elsewhere(DESKTOP_TEST);
     UiAction::SetHotkeyRecording(_), UiAction::SetHotkeyRecording(true), none, Elsewhere(DESKTOP_TEST);

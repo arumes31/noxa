@@ -120,6 +120,15 @@ pub struct IdentityBackupFile {
     pub modified: String,
 }
 
+/// The keyboard while a shortcut is recorded.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct NativeHotkeyCapture {
+    /// The shortcut that was pressed; the settings page takes it.
+    pub pressed: Option<String>,
+    /// True while any key is down.
+    pub held: bool,
+}
+
 /// Editable settings draft bound to the Settings modal.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsDraft {
@@ -157,6 +166,10 @@ pub struct SettingsDraft {
     /// global PTT suspended so releasing the captured chord cannot transmit audio.
     #[serde(skip)]
     pub awaiting_hotkey_release: bool,
+    /// What the bridge reads from the keyboard while a shortcut is recorded;
+    /// `None` where only egui's key events are known.
+    #[serde(skip)]
+    pub native_hotkey_capture: Option<NativeHotkeyCapture>,
     /// True while the bridge has temporarily suspended global OS hotkeys during recording.
     #[serde(skip)]
     pub hotkeys_suspended: bool,
@@ -237,6 +250,7 @@ impl std::fmt::Debug for SettingsDraft {
             .field("recording_hotkey_id", &self.recording_hotkey_id)
             .field("hotkey_capture_notice", &self.hotkey_capture_notice)
             .field("awaiting_hotkey_release", &self.awaiting_hotkey_release)
+            .field("native_hotkey_capture", &self.native_hotkey_capture)
             .field("hotkeys_suspended", &self.hotkeys_suspended)
             .field("start_with_windows", &self.start_with_windows)
             .field(
@@ -309,6 +323,7 @@ impl SettingsDraft {
             recording_hotkey_id: None,
             hotkey_capture_notice: None,
             awaiting_hotkey_release: false,
+            native_hotkey_capture: None,
             hotkeys_suspended: false,
             start_with_windows: false,
             start_with_windows_supported: cfg!(target_os = "windows"),

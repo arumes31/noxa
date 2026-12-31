@@ -246,6 +246,8 @@ pub enum UiAction {
     SetStartWithWindows(bool),
     PreviewGamingOverlay(Box<Settings>),
     SetHotkeyRecording(bool),
+    /// Ask for the folder that saved files go to.
+    PickDownloadFolder,
     ExportIdentity,
     OpenIdentityBackupFolder,
     RestoreIdentityEncrypted,
@@ -591,6 +593,7 @@ impl fmt::Debug for UiAction {
                 f.debug_tuple("PreviewGamingOverlay").field(v).finish()
             }
             Self::SetHotkeyRecording(v) => f.debug_tuple("SetHotkeyRecording").field(v).finish(),
+            Self::PickDownloadFolder => f.write_str("PickDownloadFolder"),
             Self::ExportIdentity => f.write_str("ExportIdentity"),
             Self::OpenIdentityBackupFolder => f.write_str("OpenIdentityBackupFolder"),
             Self::RestoreIdentityEncrypted => f.write_str("RestoreIdentityEncrypted"),

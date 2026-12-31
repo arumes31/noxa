@@ -599,6 +599,8 @@ impl ClientUiBridge {
         self.hotkeys.apply_settings_hotkeys(&effective);
         self.hotkeys_reapplying.store(false, Ordering::Release);
         self.ui_state.settings_draft.hotkeys_suspended = false;
+        self.hotkey_capture = None;
+        self.ui_state.settings_draft.native_hotkey_capture = None;
         self.ui_state.settings_draft.awaiting_hotkey_release = false;
         self.hotkeys_suspended.store(false, Ordering::Release);
         if guard_ptt && self.hotkeys.action_chord_pressed(&effective, "ptt") == Some(false) {
@@ -628,10 +630,69 @@ impl ClientUiBridge {
                     self.hotkeys.apply_hotkey(action, "");
                 }
                 self.hotkeys_reapplying.store(false, Ordering::Release);
+                self.hotkey_capture = self.hotkeys.start_capture();
+                self.ui_state.settings_draft.native_hotkey_capture =
+                    self.hotkey_capture.as_ref().map(|_| Default::default());
             }
         } else if self.ui_state.settings_draft.hotkeys_suspended {
             let current = self.app.get_settings();
             self.restore_hotkeys_after_recording(&current);
+        }
+    }
+
+    /// Hands a shortcut that was just pressed to the settings page. Runs only
+    /// while the shortcuts in use are suspended.
+    fn poll_hotkey_capture(&mut self) {
+        let draft = &mut self.ui_state.settings_draft;
+        let (Some(capture), Some(native)) =
+            (&mut self.hotkey_capture, &mut draft.native_hotkey_capture)
+        else {
+            return;
+        };
+        let pressed = self.hotkeys.poll_capture(capture);
+        native.held = capture.keys_held();
+        native.pressed = if draft.recording_hotkey_id.is_some() {
+            native.pressed.take().or(pressed)
+        } else {
+            None
+        };
+    }
+
+    pub(super) fn action_pick_download_folder(&mut self) {
+        let Some(dialogs) = self.file_dialogs() else {
+            return;
+        };
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.spawn_task(async move {
+            let picked = tokio::task::spawn_blocking(move || {
+                let folder = dialogs.pick_folder("Choose download folder")?;
+                folder
+                    .map(|path| app.file_grants().grant_native_path("folder", &path))
+                    .transpose()
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            let outcome = BridgeAsyncOutcome::DownloadFolderPicked(picked);
+            let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
+            wake_repaint(&repaint);
+        });
+    }
+
+    pub(super) fn outcome_download_folder_picked(
+        &mut self,
+        picked: Result<Option<PathBuf>, String>,
+    ) {
+        match picked {
+            // Closed while the dialog was open: there is nothing left to edit.
+            Ok(Some(folder)) if self.ui_state.dialog == DialogState::Settings => {
+                let draft = &mut self.ui_state.settings_draft;
+                draft.settings.download_folder = folder.to_string_lossy().into_owned();
+                draft.dirty = true;
+            }
+            Ok(_) => {}
+            Err(error) => self.push_toast("Download folder", &error, ToastTone::Error),
         }
     }
 
@@ -657,6 +718,7 @@ impl ClientUiBridge {
             self.ui_state.settings_draft.recording_hotkey_id = None;
             self.ui_state.settings_draft.awaiting_hotkey_release = false;
         }
+        self.poll_hotkey_capture();
         // Clear pending draft PTT chord tracking only once the draft is no
         // longer dirty (cancelled/saved) or the chord is physically released —
         // NOT when another dialog (Updater/Confirm) temporarily replaces Settings.
@@ -2685,6 +2747,57 @@ mod tests {
         bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(save_payload)));
         bridge.ui_state_mut().dialog = DialogState::None;
         verify_blocked_until_release(&mut bridge, &backend, "save");
+
+        // Exit 1b: Save while a key that only the native recorder knows is held.
+        const VK_NUMPAD1: u16 = 0x61;
+        let draft_native = |b: &ClientUiBridge| {
+            let draft = &b.ui_state().settings_draft;
+            draft.native_hotkey_capture.clone().unwrap_or_default()
+        };
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::HotkeysPtt));
+        bridge.ui_state_mut().settings_draft.recording_hotkey_id = Some("hk-ptt".to_owned());
+        bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(true));
+        backend.set_key(VK_SPACE, true);
+        bridge.drain_events();
+        assert_eq!(draft_native(&bridge).pressed.as_deref(), Some("Space"));
+        backend.poll_all();
+        bridge.drain_events();
+        assert!(!ptt_active(&bridge), "the key in use stays suspended");
+        backend.set_key(VK_SPACE, false);
+        bridge.ui_state_mut().settings_draft.native_hotkey_capture = Some(Default::default());
+        bridge.drain_events();
+        assert!(!draft_native(&bridge).held);
+        backend.set_key(VK_NUMPAD1, true);
+        bridge.drain_events();
+        let native = draft_native(&bridge);
+        assert!(native.held);
+        let draft = &mut bridge.ui_state_mut().settings_draft;
+        draft.settings.hotkey_ptt = native.pressed.expect("numpad key");
+        assert_eq!(draft.settings.hotkey_ptt, "Numpad1");
+        draft.dirty = true;
+        draft.recording_hotkey_id = None;
+        draft.awaiting_hotkey_release = true;
+        bridge.drain_events();
+        let numpad = bridge.ui_state().settings_draft.settings.clone();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(numpad)));
+        assert!(
+            bridge
+                .ui_state()
+                .settings_draft
+                .native_hotkey_capture
+                .is_none()
+        );
+        bridge.ui_state_mut().dialog = DialogState::None;
+        for (down, open) in [(true, false), (false, false), (true, true), (false, false)] {
+            backend.set_key(VK_NUMPAD1, down);
+            backend.poll_all();
+            bridge.drain_events();
+            assert_eq!(ptt_active(&bridge), open, "Numpad1 down: {down}");
+        }
+        let mut space = bridge.app().get_settings();
+        space.hotkey_ptt = "Space".to_owned();
+        bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(space)));
+        bridge.drain_events();
 
         // Exit 2: Cancel while Space is still held.
         arm_and_hold_space(&mut bridge, &backend);

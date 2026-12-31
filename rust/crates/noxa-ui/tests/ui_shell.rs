@@ -14,14 +14,15 @@ use noxa_ui::{
     ChannelTreeItem, ChatMessageItem, ComposerScope, ConfirmDialogState, ConnectionQuality,
     DeliveryReceipt, DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkedDeviceEntry,
     LocalIdentityItem, MAX_TOASTS, MemberEntry, ModerationDialog, ModerationKind, ModerationRights,
-    NoxaUiShell, PollItem, PollOptionItem, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt,
-    SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab,
-    SoundCategory, SpeakingRingState, SpeechLocale, StageLayout, StreamQuality, Theme, ThemeId,
-    ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase,
-    VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
-    build_font_definitions, button, css_filter_brightness_saturate, find_sound_cue,
-    find_speech_cue, format_stream_stats, icon_button, is_safe_http_url, paint_icon,
-    parse_hex_color, redact_error_secrets, sanitize_display_text, search_input, server_initial,
+    NativeHotkeyCapture, NoxaUiShell, PollItem, PollOptionItem, PresenceStatus, ReactionChip,
+    ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit,
+    ServerTabState, SettingsTab, SoundCategory, SpeakingRingState, SpeechLocale, StageLayout,
+    StreamQuality, Theme, ThemeId, ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState,
+    UpdateCountdownAnim, UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary,
+    WebhookEntry, alternate_ease_in_out, build_font_definitions, button,
+    css_filter_brightness_saturate, find_sound_cue, find_speech_cue, format_stream_stats,
+    icon_button, is_safe_http_url, paint_icon, parse_hex_color, redact_error_secrets,
+    sanitize_display_text, search_input, server_initial,
 };
 
 fn raw_input_sized(width: f32, height: f32) -> RawInput {
@@ -6268,6 +6269,68 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         );
     }
 
+    // With the keyboard read by the bridge, that shortcut counts, whatever egui
+    // makes of the keys, and recording lasts until they are released.
+    let key_1 = Event::Key {
+        key: Key::Num1,
+        physical_key: Some(Key::Num1),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for (spec, event, focused) in [
+        ("Numpad1", Some(key_1.clone()), true),
+        ("Ctrl+V", Some(Event::Paste("clip".to_owned())), true),
+        ("CapsLock", None, true),
+        ("Win+E", None, false),
+    ] {
+        let idle = || raw_input_sized(sz.0, sz.1);
+        // The keys of the steps before were never let go.
+        let mut all_up = idle();
+        all_up.events.push(Event::WindowFocused(false));
+        run_shell_frame(&ctx, &mut shell, &mut ws, all_up, 0.016);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut ws, idle(), 0.016);
+        let record = find_topmost_rect(&out, "Record").expect("Record button");
+        ws.settings_draft.native_hotkey_capture = Some(NativeHotkeyCapture::default());
+        let _ = click_at(&ctx, &mut shell, &mut ws, record.center(), sz);
+        let mut frame = |ws: &mut UiState, events: Vec<Event>, focused: bool| {
+            let mut raw = raw_input_sized(sz.0, sz.1);
+            raw.events = events;
+            raw.focused = focused;
+            run_shell_frame(&ctx, &mut shell, ws, raw, 0.016)
+        };
+        frame(&mut ws, vec![key_1.clone()], true);
+        assert!(
+            ws.settings_draft.recording_hotkey_id.is_some(),
+            "egui's guess does not count"
+        );
+        ws.settings_draft.native_hotkey_capture = Some(NativeHotkeyCapture {
+            pressed: Some(spec.to_owned()),
+            held: true,
+        });
+        frame(&mut ws, event.into_iter().collect(), focused);
+        assert_eq!(ws.settings_draft.settings.hotkey_ptt, spec);
+        assert!(ws.settings_draft.recording_hotkey_id.is_none());
+        assert!(ws.settings_draft.hotkey_capture_notice.is_none());
+        let mut key_up = key_1.clone();
+        if let Event::Key { pressed, .. } = &mut key_up {
+            *pressed = false;
+        }
+        frame(&mut ws, vec![key_up], focused);
+        assert!(
+            ws.settings_draft.awaiting_hotkey_release,
+            "{spec} is still held"
+        );
+        ws.settings_draft.native_hotkey_capture = Some(NativeHotkeyCapture::default());
+        let (_, actions) = frame(&mut ws, vec![], true);
+        assert!(!ws.settings_draft.awaiting_hotkey_release);
+        assert!(
+            actions.contains(&UiAction::SetHotkeyRecording(false)),
+            "{spec}: {actions:?}"
+        );
+    }
+    ws.settings_draft.native_hotkey_capture = None;
+
     // Tab and Shift+Tab must be captured by the recorder even though egui's
     // focus traversal inspects Tab during `begin_pass`.
     for (mods, expected) in [
@@ -6441,7 +6504,7 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
     ws.settings_draft.settings.gaming_overlay_only_speaking = true;
 
     // 3. General settings on Account & Identity (`INTERFACE-GAPS.md` #163):
-    //    Start with Windows toggle + non-Windows search filtering + Download folder gating.
+    //    Start with Windows toggle + non-Windows search filtering + Download folder.
     let find_control_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
         let ak = out.platform_output.accesskit_update.as_ref()?;
         for (_, node) in &ak.nodes {
@@ -6482,15 +6545,13 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         sww_acts.contains(&UiAction::SetStartWithWindows(true)),
         "toggling Start with Windows must emit SetStartWithWindows(true): {sww_acts:?}"
     );
-    // Download folder is gated (`SETTINGS_FEATURES.download_folder == false`) until native
-    // pick_folder + bridge/files.rs wiring lands, so Reset Defaults must preserve any saved path.
+    let browse = find_control_rect(&acc_out, "Browse…").expect("Browse button");
+    let (_, browse_acts) = click_at(&ctx, &mut shell, &mut ws, browse.center(), sz);
+    assert!(browse_acts.contains(&UiAction::PickDownloadFolder));
     let reset_acc_rect = find_ak_node_rect(&acc_out, "Reset Defaults")
         .expect("Reset Defaults button on Account tab");
     let _ = click_at(&ctx, &mut shell, &mut ws, reset_acc_rect.center(), sz);
-    assert_eq!(
-        ws.settings_draft.settings.download_folder, r"D:\Downloads\noXa",
-        "gated Download folder must not wipe an existing saved path on Reset Defaults"
-    );
+    assert_eq!(ws.settings_draft.settings.download_folder, "");
 
     // On non-Windows hosts (`start_with_windows_supported == false`), Start with Windows must be
     // omitted from both the Account tab and Settings search hits.

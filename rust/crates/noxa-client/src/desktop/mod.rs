@@ -31,13 +31,14 @@ pub use gaming_overlay::{
     validate_overlay_surface_size,
 };
 pub use hotkeys::{
-    FlagRegistrationHandle, HOTKEY_ACTIONS, HotkeyBackend, HotkeyBinding, HotkeyEvent,
-    HotkeyManager, HotkeyPressCallback, HotkeyRegistrationHandle, HotkeySpec, HotkeyStatus, Key,
-    LEGACY_CHAR_BINDINGS, Modifier, PASSIVE_HOTKEY_POLL_INTERVAL, PHYSICAL_SCAN_KEY,
-    PassiveChordState, UnsupportedHotkeyBackend, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-    hotkey_profile_specs, hotkey_spec_for, is_valid_hotkey_action, parse_hotkey_spec,
-    parse_hotkey_spec_posix, parse_hotkey_spec_windows, parse_hotkey_spec_with_char_scanner,
-    scanned_character_key, validate_hotkey_spec, windows_chord_pressed_vk, windows_virtual_key,
+    FlagRegistrationHandle, HOTKEY_ACTIONS, HotkeyBackend, HotkeyBinding, HotkeyCapture,
+    HotkeyEvent, HotkeyManager, HotkeyPressCallback, HotkeyRegistrationHandle, HotkeySpec,
+    HotkeyStatus, Key, LEGACY_CHAR_BINDINGS, Modifier, PASSIVE_HOTKEY_POLL_INTERVAL,
+    PHYSICAL_SCAN_KEY, PassiveChordState, UnsupportedHotkeyBackend, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT, hotkey_profile_specs, hotkey_spec_for, is_valid_hotkey_action,
+    parse_hotkey_spec, parse_hotkey_spec_posix, parse_hotkey_spec_windows,
+    parse_hotkey_spec_with_char_scanner, scanned_character_key, validate_hotkey_spec,
+    windows_chord_pressed_vk, windows_virtual_key,
 };
 pub use native_capture::{
     AUDIO_BITRATE, AUDIO_CHANNELS, AUDIO_FRAME, AUDIO_FRAME_DURATION, AUDIO_RATE, AudioFramer,
