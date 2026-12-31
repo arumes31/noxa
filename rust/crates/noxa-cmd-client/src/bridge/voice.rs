@@ -7,23 +7,31 @@ use std::time::{Duration, Instant};
 use noxa_client::desktop::{GamingOverlaySnapshot, GamingOverlaySpeaker, Source};
 use noxa_client::runtime::{set_screen_share, set_video_quality};
 use noxa_client::settings::Settings;
-use noxa_client_audio::{AudioFlow, MicCheckMode};
+use noxa_client_audio::{ActivationMode, AudioFlow, MicCheckMode};
 use noxa_client_media::MediaReason;
 use noxa_ui::{
-    ActiveCallState, AudioDeviceItem, CallConnectionPhase, CenterViewMode, ComposerScope,
-    ConfirmDialogState, DialogState, SafetyNumberTarget, ScreenShareSourceItem, SettingsTab,
+    ActiveCallState, CallConnectionPhase, CenterViewMode, ComposerScope, ConfirmDialogState,
+    DialogState, MicCheckPhase, SafetyNumberTarget, ScreenShareSourceItem, SettingsTab,
     SpeechLocale, StageLayout, StreamQuality, ToastTone, UiAction, VoiceAction,
-    VoiceDiagnosticsSummary, VoiceUiState,
+    VoiceDiagnosticsSummary,
 };
 use serde_json::Value;
 
 use super::channels::{is_own_client, member_index};
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::parse_json_payload;
-use super::voice_session::{
-    Command, DEFAULT_DEVICE_NAME, MicCheckCommand, Notice, VoiceStatus, lock, reason_text,
-};
+use super::settings::{populate_settings_base, rebase_changed_settings_fields};
+use super::voice_session::{Command, MicCheckCommand, Notice, VoiceStatus, lock, reason_text};
 use super::{ClientUiBridge, PendingConfirmAction};
+
+/// What a running microphone test depends on.
+fn tested_settings(s: &Settings) -> (String, bool, bool) {
+    (
+        s.capture_device_id.clone(),
+        s.echo_cancellation,
+        s.noise_suppression,
+    )
+}
 
 impl ClientUiBridge {
     pub(super) fn event_muted(&mut self, origin_tab_id: Option<&str>, payload: &Value) {
@@ -577,7 +585,7 @@ impl ClientUiBridge {
         }
         self.app.set_ptt(active);
         self.sync_voice_controllers();
-        if self.app.get_settings().activation_mode == "ptt" {
+        if self.push_to_talk_mode() {
             self.cue(if active { "ptt_on" } else { "ptt_off" });
         }
     }
@@ -966,16 +974,58 @@ impl ClientUiBridge {
         let saved = self.app.update_settings(&change)?;
         *lock(&self.settings_snapshot) = saved.clone();
         let draft = &mut self.ui_state.settings_draft;
-        change(&mut draft.settings);
-        if let Some(committed) = &mut draft.committed_snapshot {
-            change(committed);
+        if let Some(old) = &draft.committed_snapshot {
+            // What the user is editing there stays, also when it is this.
+            let committed = populate_settings_base(saved.clone());
+            draft.settings = rebase_changed_settings_fields(old, &draft.settings, &committed);
+            draft
+                .settings
+                .settings_base
+                .clone_from(&committed.settings_base);
+            draft.committed_snapshot = Some(committed);
+        } else {
+            change(&mut draft.settings);
         }
         self.voice.send(Command::Settings(Box::new(saved)));
         Ok(())
     }
 
+    fn push_to_talk_mode(&self) -> bool {
+        ActivationMode::parse(&self.app.get_settings().activation_mode)
+            == ActivationMode::PushToTalk
+    }
+
+    /// The microphone test runs only while its settings page can be seen, and
+    /// with what is chosen there. It follows the state, so that no way of
+    /// leaving the page can keep the microphone open.
+    pub(super) fn watch_mic_check(&mut self) {
+        let phase = self.ui_state.voice.mic_check.phase;
+        if phase == MicCheckPhase::Idle {
+            return;
+        }
+        let draft = &self.ui_state.settings_draft;
+        let visible = self.ui_state.dialog == DialogState::Settings
+            && draft.active_tab == SettingsTab::AudioVoice
+            && !self.host.is_hidden()
+            && !self.host.is_minimized();
+        let tested = Some(tested_settings(&draft.settings));
+        if !visible {
+            self.voice
+                .send(Command::MicCheck(MicCheckCommand::Stop, Box::default()));
+        } else if phase == MicCheckPhase::Testing && self.tested != tested {
+            self.tested = tested;
+            self.voice.send(Command::MicCheck(
+                MicCheckCommand::Start(MicCheckMode::Test),
+                Box::new(draft.settings.clone()),
+            ));
+        }
+    }
+
     pub(super) fn action_voice(&mut self, action: VoiceAction) {
-        let check = |command| Command::MicCheck(command);
+        // Not saved yet, but what the user wants to try.
+        let draft = self.ui_state.settings_draft.settings.clone();
+        self.tested = Some(tested_settings(&draft));
+        let check = |command| Command::MicCheck(command, Box::new(draft.clone()));
         let command = match action {
             VoiceAction::Retry => Command::Retry,
             VoiceAction::SetPrioritySpeaker(active) => Command::PrioritySpeaker(active),
@@ -1106,7 +1156,6 @@ impl ClientUiBridge {
         for notice in notices {
             self.show_voice_notice(notice);
         }
-        self.show_audio_devices(&status.ui);
         self.show_private_call(&status);
         self.show_channel_call();
         for srv in &mut self.ui_state.servers {
@@ -1126,7 +1175,7 @@ impl ClientUiBridge {
             }
         }
         let mut changed = self.ui_state.voice.transmitting != status.ui.transmitting;
-        let vad = self.app.get_settings().activation_mode != "ptt";
+        let ptt_mode = self.push_to_talk_mode();
         if let Some(srv) = self
             .ui_state
             .servers
@@ -1162,7 +1211,7 @@ impl ClientUiBridge {
                     .is_some_and(|speaking| speaking.len() > usize::from(status.ui.transmitting));
                 call.connection_phase = status.phase;
                 call.mic_level = status.mic_level;
-                call.ptt_mode = !vad;
+                call.ptt_mode = ptt_mode;
                 call.media_direction = match (status.ui.transmitting, receiving) {
                     (true, true) => "sending and receiving",
                     (true, false) => "sending",
@@ -1300,24 +1349,6 @@ impl ClientUiBridge {
                     ToastTone::Info,
                 );
             }
-        }
-    }
-
-    /// The lists of the settings page show names.
-    fn show_audio_devices(&mut self, voice: &VoiceUiState) {
-        let names = |devices: &[AudioDeviceItem]| {
-            let default = std::iter::once(DEFAULT_DEVICE_NAME.to_owned());
-            let names: Vec<String> = default
-                .chain(devices.iter().map(|d| d.name.clone()))
-                .collect();
-            names
-        };
-        let draft = &mut self.ui_state.settings_draft;
-        if self.ui_state.voice.input_devices != voice.input_devices {
-            draft.capture_devices = names(&voice.input_devices);
-        }
-        if self.ui_state.voice.output_devices != voice.output_devices {
-            draft.playback_devices = names(&voice.output_devices);
         }
     }
 
@@ -1504,5 +1535,85 @@ impl ClientUiBridge {
             ..Default::default()
         };
         let _ = self.gaming_overlay.update(snap, &settings);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::BridgeConfig;
+    use crate::host::{DesktopWindowHost, HeadlessWindowHost};
+
+    /// A microphone test that runs while its page is shown.
+    fn testing() -> (ClientUiBridge, Arc<HeadlessWindowHost>) {
+        let host = Arc::new(HeadlessWindowHost::default());
+        let config = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+        let mut bridge = ClientUiBridge::new(config);
+        bridge.drain_events();
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AudioVoice));
+        bridge.tested = Some(tested_settings(&bridge.ui_state.settings_draft.settings));
+        lock(&bridge.voice.shared).status.ui.mic_check.phase = MicCheckPhase::Testing;
+        (bridge, host)
+    }
+
+    async fn settle(bridge: &mut ClientUiBridge) -> MicCheckPhase {
+        for _ in 0..10 {
+            bridge.drain_events();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        bridge.ui_state.voice.mic_check.phase
+    }
+
+    #[tokio::test]
+    async fn no_way_out_of_the_page_leaves_the_microphone_test_running() {
+        let (mut bridge, _) = testing();
+        assert_eq!(settle(&mut bridge).await, MicCheckPhase::Testing);
+
+        type WayOut = fn(&mut ClientUiBridge, &HeadlessWindowHost);
+        let ways: [(&str, WayOut); 7] = [
+            ("cancel or escape", |b, _| {
+                b.dispatch_ui_action(UiAction::CloseDialog);
+            }),
+            ("closed by the view", |b, _| {
+                b.ui_state.dialog = DialogState::None;
+            }),
+            ("save", |b, _| {
+                let draft = Box::new(b.ui_state.settings_draft.settings.clone());
+                b.dispatch_ui_action(UiAction::SaveSettings(draft));
+                b.ui_state.dialog = DialogState::None;
+            }),
+            ("another dialog", |b, _| {
+                b.ui_state.dialog = DialogState::Updater;
+            }),
+            ("another page", |b, _| {
+                b.ui_state.settings_draft.active_tab = SettingsTab::Updates;
+            }),
+            ("tray", |_, host| host.hide_to_tray()),
+            ("minimized", |_, host| host.minimize()),
+        ];
+        for (way, leave) in ways {
+            let (mut bridge, host) = testing();
+            leave(&mut bridge, &host);
+            assert_eq!(settle(&mut bridge).await, MicCheckPhase::Idle, "{way}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_from_outside_keeps_what_is_being_edited() {
+        let (mut bridge, _) = testing();
+        lock(&bridge.voice.shared).status.ui.mic_check.phase = MicCheckPhase::Idle;
+        bridge.ui_state.settings_draft.settings.capture_device_id = "chosen".to_owned();
+        bridge
+            .try_change_settings(|s| {
+                s.capture_device_id.clear();
+                s.user_volumes.insert("ben".to_owned(), 40);
+            })
+            .unwrap();
+        let draft = &bridge.ui_state.settings_draft;
+        assert_eq!(draft.settings.capture_device_id, "chosen");
+        assert_eq!(draft.settings.user_volumes["ben"], 40);
+        let committed = draft.committed_snapshot.as_ref().unwrap();
+        assert_eq!(committed.user_volumes["ben"], 40);
+        assert_eq!(draft.settings.settings_base, committed.settings_base);
     }
 }

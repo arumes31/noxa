@@ -681,6 +681,31 @@ async fn voice_works_from_microphone_to_speaker() {
     )
     .await;
 
+    // Invisible people have no encrypted voice; visible again starts it once.
+    let show_as = |status: &str| UiAction::SetStatus {
+        status: status.to_owned(),
+        message: String::new(),
+    };
+    clients[0].act(show_as("invisible"));
+    until("no voice while invisible", &mut clients, |all| {
+        all[0].bridge.ui_state().voice.error.is_some()
+    })
+    .await;
+    clients[0].act(show_as("online"));
+    until("visible again", &mut clients, |all| all[0].live()).await;
+    let before = offers();
+    for _ in 0..2 {
+        clients[0].act(UiAction::ToggleMicMute);
+        rest(&mut clients, Duration::from_secs(1)).await;
+    }
+    assert_eq!(offers(), before, "muting started another session");
+    hears(
+        "visible again",
+        &mut clients,
+        [&[2, 3], &[0, 2, 3], &[0, 3], &[0, 2]],
+    )
+    .await;
+
     // Mute and deafen.
     clients[2].act(UiAction::ToggleMicMute);
     clients[3].act(UiAction::ToggleDeafen);

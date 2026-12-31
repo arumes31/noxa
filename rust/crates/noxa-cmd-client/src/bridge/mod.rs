@@ -344,6 +344,8 @@ pub struct ClientUiBridge {
     in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
     chat_tools: chat_tools::ChatTools,
     voice: VoiceManager,
+    /// What the running microphone test was started with.
+    tested: Option<(String, bool, bool)>,
     /// The tab whose `active_call` shows a live private call.
     shown_call: Option<String>,
     /// The channel this user asked to join, in which tab and when.
@@ -754,6 +756,7 @@ impl ClientUiBridge {
             in_flight_tasks: Vec::new(),
             chat_tools: chat_tools::ChatTools::new(cfg.file_dialogs),
             voice,
+            tested: None,
             shown_call: None,
             join_intent: None,
             comparing_call: None,
@@ -1009,6 +1012,7 @@ impl ClientUiBridge {
         self.pump_cues();
         self.watch_push_to_talk();
         self.poll_voice();
+        self.watch_mic_check();
         self.sync_admin_panel_active_tab();
         self.drain_audio_ends();
         self.forget_new_webhook();

@@ -181,19 +181,24 @@ impl Actor {
                     .ok_or_else(|| "invalid call response".to_owned())
             };
             let result = result.await;
-            if let Err(mpsc_error) = notes.send(Note::CallStarted(login, result))
-                && let Note::CallStarted(_, Ok(call)) = mpsc_error.0
+            if let Err(mpsc_error) = notes.send(Note::CallStarted(login, Arc::clone(&cm), result))
+                && let Note::CallStarted(_, _, Ok(call)) = mpsc_error.0
             {
                 let _ = stop_private_call(&cm, &call.id).await;
             }
         });
     }
 
-    pub(super) fn call_started(&mut self, login: u64, call: Result<CallSession, String>) {
+    /// `cm` is the connection the call was asked for on.
+    pub(super) fn call_started(
+        &mut self,
+        login: u64,
+        cm: Arc<ConnManager>,
+        call: Result<CallSession, String>,
+    ) {
         if login != self.login {
-            // The tab changed meanwhile; nobody is here for this call. The
-            // server ends it when its connection goes.
-            if let (Ok(call), Some(cm)) = (call, self.cm.clone()) {
+            // The tab changed meanwhile; nobody is here for this call.
+            if let Ok(call) = call {
                 tokio::spawn(async move { stop_private_call(&cm, &call.id).await });
             }
             return;
@@ -605,6 +610,31 @@ mod tests {
         assert!(!calls.grant("a"));
         assert!(calls.consent.is_empty());
         assert!(calls.grant("b"));
+    }
+
+    #[tokio::test]
+    async fn a_failing_channel_does_not_decline_a_ringing_call() {
+        let (mut actor, _) = super::super::voice_session::tests::actor();
+        actor.session = Some(Session::new(Place::Channel(1)));
+        actor.calls.current = Some(Call {
+            session: CallSession::default(),
+            cm: ConnManager::new(noxa_client::runtime::ConnConfig::default()),
+            uid: "me".to_owned(),
+            polled: Instant::now(),
+            polling: false,
+            waiting: Vec::new(),
+            safety_number: None,
+            connected: None,
+        });
+        actor.fail("no sound".to_owned());
+        assert!(actor.calls.busy());
+        let error = actor.session.as_ref().and_then(Session::error);
+        assert_eq!(error, Some("no sound"));
+
+        // The media of the call itself.
+        actor.session = Some(Session::new(Place::Call(String::new())));
+        actor.fail("no sound".to_owned());
+        assert!(!actor.calls.busy() && actor.session.is_none());
     }
 
     #[test]

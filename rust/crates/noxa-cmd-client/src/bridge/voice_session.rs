@@ -20,9 +20,9 @@ use noxa_client::runtime::media_control::{
 };
 use noxa_client::settings::Settings;
 use noxa_client_audio::{
-    AudioEngine, AudioEvent, AudioFlow, CaptureSettings, EncodedPacket, LevelQuality, Listener,
-    MicCheck, MicCheckEvent, MicCheckMode, MicState, OpusLibrary, PlaybackSettings, Position,
-    SourceInfo, SourceKind, list_audio_devices,
+    ActivationMode, AudioEngine, AudioEvent, AudioFlow, CaptureSettings, EncodedPacket,
+    LevelQuality, Listener, MicCheck, MicCheckEvent, MicCheckMode, MicState, OpusLibrary,
+    PlaybackSettings, Position, SourceInfo, SourceKind, list_audio_devices,
 };
 use noxa_client_media::call::{CallEvent, CallHandle};
 use noxa_client_media::keys::{KeyState, KeyStatus};
@@ -62,7 +62,7 @@ const EMPTY_HINT_PAUSE: Duration = Duration::from_secs(30);
 const HEARD_LEVEL: f32 = 0.004;
 const HEARD_HOLD: Duration = Duration::from_millis(250);
 /// The name the device lists of the settings use for the default device.
-pub(super) const DEFAULT_DEVICE_NAME: &str = "System Default";
+const DEFAULT_DEVICE_NAME: &str = "System Default";
 
 /// Starts the devices, see [`AudioEngine::start`]; tests bring their own.
 pub type AudioStarter = Arc<
@@ -103,7 +103,8 @@ pub(super) enum Command {
     Resumed,
     PrioritySpeaker(bool),
     RefreshDevices,
-    MicCheck(MicCheckCommand),
+    /// With the settings to try, which may not be saved.
+    MicCheck(MicCheckCommand, Box<Settings>),
     StartCall {
         target: String,
         conversation: String,
@@ -128,7 +129,7 @@ pub(super) enum Note {
     Call(u64, CallEvent),
     Audio(AudioEvent),
     /// A call this user started here; the number is the login.
-    CallStarted(u64, Result<CallSession, String>),
+    CallStarted(u64, Arc<ConnManager>, Result<CallSession, String>),
     CallState(u64, String, Result<CallSession, String>),
     SafetyNumber(String, String),
     Position(Option<(Listener, PositionUpdate)>),
@@ -260,6 +261,8 @@ impl VoiceManager {
 pub(super) enum Target {
     Voice(VoiceHandle),
     Call(CallHandle),
+    #[cfg(test)]
+    Test(mpsc::UnboundedSender<EncodedFrame>),
 }
 
 impl Target {
@@ -267,6 +270,8 @@ impl Target {
         match self {
             Self::Voice(handle) => handle.send_frame(Slot::Mic, frame),
             Self::Call(handle) => handle.send_frame(Slot::Mic, frame),
+            #[cfg(test)]
+            Self::Test(sent) => sent.send(frame).is_ok(),
         }
     }
 
@@ -274,6 +279,8 @@ impl Target {
         match self {
             Self::Voice(handle) => handle.close(),
             Self::Call(handle) => handle.close(),
+            #[cfg(test)]
+            Self::Test(_) => {}
         }
     }
 
@@ -287,6 +294,8 @@ impl Target {
                 .values()
                 .max_by(|a, b| a.loss_in.total_cmp(&b.loss_in))
                 .cloned(),
+            #[cfg(test)]
+            Self::Test(_) => None,
         }
     }
 }
@@ -334,6 +343,16 @@ impl Session {
             retry: None,
             id: format!("rust-{:016x}", random()),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Whether this session only waited for the user to become visible.
+    fn became_visible(&mut self, status: &str) -> bool {
+        status != "invisible" && self.target.is_none() && std::mem::take(&mut self.invisible)
     }
 
     fn connected(&self) -> bool {
@@ -480,7 +499,10 @@ pub(super) struct Actor {
     pub session: Option<Session>,
     pub generation: u64,
     pub calls: Calls,
+    /// Where the running engine's sound goes. Every engine has its own, so
+    /// that one that is still ending never reaches the next audience.
     pub outlet: Arc<Mutex<Option<Target>>>,
+    applied: noxa_client_audio::ChannelAudio,
     start_audio: AudioStarter,
     relay_only: bool,
     repaint: Arc<Mutex<Option<egui::Context>>>,
@@ -548,6 +570,7 @@ impl Actor {
             generation: 0,
             calls: Calls::default(),
             outlet: Arc::default(),
+            applied: noxa_client_audio::ChannelAudio::default(),
             start_audio: setup.audio.unwrap_or_else(|| {
                 Arc::new(|capture, playback, on_packet, on_event| {
                     let opus = OpusLibrary::load_default()?;
@@ -614,6 +637,8 @@ impl Actor {
                 match self.session.as_ref().and_then(|s| s.target.as_ref()) {
                     Some(Target::Voice(handle)) => handle.media_key(event),
                     Some(Target::Call(handle)) => handle.media_key(event),
+                    #[cfg(test)]
+                    Some(Target::Test(_)) => {}
                     None => {}
                 }
             }
@@ -680,7 +705,7 @@ impl Actor {
             }
             Command::PrioritySpeaker(active) => self.priority_speaker(active),
             Command::RefreshDevices => self.refresh_devices(),
-            Command::MicCheck(command) => self.mic_check(command),
+            Command::MicCheck(command, settings) => self.mic_check(command, settings),
             Command::StartCall {
                 target,
                 conversation,
@@ -730,8 +755,7 @@ impl Actor {
                 } else {
                     self.roster.snapshot(&payload.to_string());
                 }
-                self.roster_changed();
-                self.place().await;
+                self.roster_news().await;
             }
             "tab_replay_done" => {
                 self.replaying = false;
@@ -784,17 +808,23 @@ impl Actor {
             }
             "private_call_signal" if !self.replaying => self.call_signal(data),
             _ if self.roster.event(kind, data) => {
-                let mine = data.get("client_id").and_then(Value::as_str) == self.my_id().as_deref();
-                self.roster_changed();
-                if mine && self.session.as_ref().is_some_and(|s| s.invisible) {
-                    let me = self.me();
-                    if me.is_some_and(|me| me.status != "invisible") {
-                        self.boot();
-                    }
-                }
-                self.place().await;
+                self.roster_news().await;
             }
             _ => {}
+        }
+    }
+
+    async fn roster_news(&mut self) {
+        self.roster_changed();
+        if let Some(me) = self.me()
+            && let Some(session) = &mut self.session
+            && session.became_visible(&me.status)
+        {
+            self.boot();
+        }
+        self.place().await;
+        if self.channel_audio() != self.applied {
+            self.apply_settings().await;
         }
     }
 
@@ -884,6 +914,7 @@ impl Actor {
         };
         self.generation += 1;
         session.error = None;
+        session.invisible = false;
         session.retry = None;
         session.links.clear();
         session.keys = None;
@@ -992,6 +1023,9 @@ impl Actor {
         }
         let start = Arc::clone(&self.start_audio);
         let (settings, channel) = (self.settings.clone(), self.channel_audio());
+        self.applied = channel;
+        *lock(&self.outlet) = None;
+        self.outlet = Arc::default();
         let outlet = Arc::clone(&self.outlet);
         let offset = random() as u32;
         let on_packet = move |packet: EncodedPacket| {
@@ -1039,6 +1073,7 @@ impl Actor {
             return;
         };
         let (settings, channel) = (self.settings.clone(), self.channel_audio());
+        self.applied = channel;
         // Looking a device up by its name asks Windows.
         let _ = tokio::task::spawn_blocking(move || {
             let (capture, playback) = device_settings(&settings, channel);
@@ -1063,8 +1098,10 @@ impl Actor {
     }
 
     /// Only the user can go on from here. The microphone is closed.
-    fn fail(&mut self, error: String) {
-        if self.calls.busy() {
+    pub(super) fn fail(&mut self, error: String) {
+        // A call that only rings has no session yet.
+        let place = self.session.as_ref().map(|s| &s.place);
+        if matches!(place, Some(Place::Call(_))) {
             self.call_failed(error);
             return;
         }
@@ -1122,7 +1159,7 @@ impl Actor {
             }
             Note::Ratchet(..) | Note::Voice(..) | Note::Call(..) => return,
             Note::Audio(event) => self.audio_event(event),
-            Note::CallStarted(login, call) => self.call_started(login, call),
+            Note::CallStarted(login, cm, call) => self.call_started(login, cm, call),
             Note::CallState(login, id, call) => {
                 if login == self.login {
                     self.call_state(&id, call);
@@ -1298,6 +1335,8 @@ impl Actor {
         self.wanted_audio().0 || (channel && self.me().is_some_and(|me| me.server_muted))
     }
 
+    /// Deafened by the server is not asked here: the server sends nothing
+    /// then, and such a person may still speak.
     fn sync_audio(&mut self) {
         let (muted, deafened) = (self.mic_muted(), self.wanted_audio().1);
         if let Some(engine) = &self.engine {
@@ -1468,7 +1507,9 @@ impl Actor {
             && due(self.muted_hint, MUTED_HINT_PAUSE)
         {
             self.muted_hint = Some(now);
-            let text = if self.settings.activation_mode == "ptt" && !self.mic_muted() {
+            let push_to_talk =
+                ActivationMode::parse(&self.settings.activation_mode) == ActivationMode::PushToTalk;
+            let text = if push_to_talk && !self.mic_muted() {
                 "You are talking, but push-to-talk is not pressed."
             } else {
                 "You are talking while your microphone is muted."
@@ -1500,9 +1541,8 @@ impl Actor {
         });
     }
 
-    fn mic_check(&self, command: MicCheckCommand) {
+    fn mic_check(&self, command: MicCheckCommand, settings: Box<Settings>) {
         let (mic, shared) = (Arc::clone(&self.mic), Arc::clone(&self.shared));
-        let settings = self.settings.clone();
         // Starting and stopping waits for the audio threads.
         tokio::task::spawn_blocking(move || {
             let (capture, playback) = device_settings(&settings, Default::default());
@@ -1519,6 +1559,7 @@ impl Actor {
             };
             let result = match command {
                 MicCheckCommand::Start(mode) => {
+                    mic.stop();
                     mic.start(mode, capture, &playback.device_id).map(|_| ())
                 }
                 MicCheckCommand::Loopback(on) => mic.set_loopback(on),
@@ -1731,5 +1772,102 @@ fn mic_check_event(ui: &mut VoiceUiState, event: MicCheckEvent) {
             check.phase = MicCheckPhase::Idle;
             (check.level, check.seconds_left) = (0.0, 0);
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use noxa_client_audio::pretend::PretendDevices;
+    use serde_json::json;
+
+    use super::*;
+
+    type OnPacket = Box<dyn FnMut(EncodedPacket) + Send>;
+
+    /// An actor on pretend devices. The callbacks of its engines are kept
+    /// here, so that a test decides when an engine delivers.
+    pub(in crate::bridge) fn actor() -> (Actor, Arc<Mutex<Vec<OnPacket>>>) {
+        let engines = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&engines);
+        let audio: AudioStarter = Arc::new(move |capture, playback, on_packet, on_event| {
+            lock(&kept).push(on_packet);
+            PretendDevices::new(500.0).start(capture, playback, |_| {}, on_event)
+        });
+        let setup = VoiceSetup {
+            hooks: None,
+            settings: Settings::default(),
+            audio: Some(audio),
+            relay_only: false,
+            repaint: Arc::default(),
+        };
+        let (notes, _) = mpsc::unbounded_channel();
+        (
+            Actor::new(Weak::new(), setup, Arc::default(), notes),
+            engines,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_is_still_ending_never_reaches_the_next_audience() {
+        let packet = |level| EncodedPacket {
+            payload: vec![level],
+            timestamp: 0,
+            speaking: true,
+            level,
+        };
+        let (mut actor, engines) = actor();
+        actor.session = Some(Session::new(Place::Channel(1)));
+        actor.start_engine().await.unwrap();
+        let (first, mut first_heard) = mpsc::unbounded_channel();
+        *lock(&actor.outlet) = Some(Target::Test(first));
+        lock(&engines)[0](packet(1));
+        assert_eq!(first_heard.try_recv().unwrap().data.as_ref(), [1]);
+
+        actor.end_session();
+        actor.session = Some(Session::new(Place::Channel(2)));
+        actor.start_engine().await.unwrap();
+        let (second, mut second_heard) = mpsc::unbounded_channel();
+        *lock(&actor.outlet) = Some(Target::Test(second));
+        // The first engine still has something that was said in channel 1.
+        lock(&engines)[0](packet(2));
+        lock(&engines)[1](packet(3));
+        assert_eq!(second_heard.try_recv().unwrap().data.as_ref(), [3]);
+        assert!(second_heard.try_recv().is_err());
+        assert!(first_heard.try_recv().is_err());
+    }
+
+    #[test]
+    fn becoming_visible_starts_exactly_one_session() {
+        let mut session = Session::new(Place::Channel(1));
+        assert!(!session.became_visible("online"), "it did not wait");
+        session.invisible = true;
+        assert!(!session.became_visible("invisible"));
+        assert!(session.became_visible("online"));
+        assert!(
+            !session.became_visible("online"),
+            "speaking or muting later"
+        );
+        // A session that runs is left alone.
+        session.invisible = true;
+        session.target = Some(Target::Test(mpsc::unbounded_channel().0));
+        assert!(!session.became_visible("online"));
+    }
+
+    #[tokio::test]
+    async fn new_channel_settings_reach_the_running_encoder() {
+        let (mut actor, _) = actor();
+        actor.session = Some(Session::new(Place::Channel(1)));
+        actor.replaying = true;
+        actor.start_engine().await.unwrap();
+        let before = actor.applied;
+        let event = json!({
+            "type": "channel_updated",
+            "data": { "channel_id": 1, "opus_bitrate": 96_000, "opus_stereo": true },
+        });
+        actor.server_event(&event).await;
+        assert_ne!(actor.applied, before);
+        assert_eq!(actor.applied, actor.channel_audio());
+        assert!(actor.applied.music);
+        assert_eq!(actor.applied.bitrate, 96_000);
     }
 }

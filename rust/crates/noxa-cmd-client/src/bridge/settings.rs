@@ -172,7 +172,7 @@ fn validate_settings_before_save(next: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-fn populate_settings_base(mut snapshot: Settings) -> Settings {
+pub(super) fn populate_settings_base(mut snapshot: Settings) -> Settings {
     snapshot.settings_base.clear();
     if let Ok(raw) = serde_json::to_string(&snapshot) {
         snapshot.settings_base = raw;
@@ -182,7 +182,7 @@ fn populate_settings_base(mut snapshot: Settings) -> Settings {
 
 /// Rebases only the fields changed between `old_base` and `draft` onto `fresh`
 /// so concurrent edits to unrelated fields are preserved after a conflict reload.
-fn rebase_changed_settings_fields(
+pub(super) fn rebase_changed_settings_fields(
     old_base: &Settings,
     draft: &Settings,
     fresh: &Settings,
