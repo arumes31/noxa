@@ -15,7 +15,7 @@ import { richBody, watchCustomEmoji } from "./rich-text.js";
 import { header } from "./common.js";
 import { presenceSub } from "./presence-ui.js";
 import { menu, receiptTicks, retryProps, sendState, typingText } from "./conversation-tools.js";
-import { deleteLocalHistory, showCalls, showSafetyNumber } from "./dm-tools.js";
+import { deleteLocalHistory, pairSafety, showCalls, showSafetyNumber } from "./dm-tools.js";
 import { voiceNoteButton } from "./voice-note.js";
 import { announcementBanner } from "./announcement.js";
 import { attachControls, emojiButton } from "./composer-extras.js";
@@ -179,7 +179,7 @@ export function renderDM(root, peer) {
         if (!secureMessagingStatus().active) return;
         const verified = contact.trust === Trust.ok && contact.verified;
         banner.replaceChildren(icon(verified ? "shield" : "lock"), " ",
-            contact.fingerprint ? t("dm.encryptedWith", { fingerprint: contact.fingerprint }) : t("dm.encrypted"),
+            t("dm.encrypted"),
             ...(verified ? [h("span", { class: "verified-badge" }, t("safety.verified"))] : []));
         banner.classList.toggle("verified", verified);
     }
@@ -204,10 +204,11 @@ export function renderDM(root, peer) {
             paintDevices(contact);
             let blocked = true;
             if (contact.trust === Trust.changed) {
-                setNotice(t("dm.identityChanged", { name }), h("button", { class: "btn", onclick: async () => {
-                    // The sheet shows exactly the fingerprint that is pinned on confirm.
-                    const fingerprint = contact.fingerprint;
-                    if (await confirmIdentityChange(name, fingerprint)) { await dm.trustNewIdentity(peer, fingerprint); checkTrust(); }
+                // Without a number there is nothing to compare and nothing to trust.
+                const safety = await pairSafety(session.uniqueID, own.signingKey, peer, contact.offeredKey);
+                setNotice(own.block ? t(`dm.error.${own.block.code}`) : t("dm.identityChanged", { name }), safety && h("button", { class: "btn", onclick: async () => {
+                    // The sheet shows the number of exactly the key that is pinned on confirm.
+                    if (await confirmIdentityChange(name, safety.number)) { await dm.trustNewIdentity(peer, contact.offeredKey); checkTrust(); }
                 } }, t("dm.trust")));
             } else if (!contact.devices.length) {
                 setNotice(t("dm.unavailable", { name }));

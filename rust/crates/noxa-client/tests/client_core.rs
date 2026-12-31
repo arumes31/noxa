@@ -46,7 +46,8 @@ use noxa_client::security::logrotate::{
     DailyLogCache, DailyLogWriter, PRUNE_CHECK_BYTES, is_rotated_log_name,
 };
 use noxa_client::security::safety_qr::{
-    SAFETY_QR_SCHEME_PAIRWISE, safety_account_digest, safety_qr_image, safety_qr_payload,
+    SAFETY_QR_SCHEME_PAIRWISE, safety_account_digest, safety_number, safety_qr_image,
+    safety_qr_payload,
 };
 use noxa_client::security::session_helpers::{
     PositionalInput, build_lobby_privacy_request, check_lobby_privacy_precondition,
@@ -1196,6 +1197,28 @@ fn safety_qr_payload_digest_and_png_rendering() {
         hex::encode(safety_account_digest("Bob_-", &b, "alice+/=", &a)),
         want
     );
+
+    // The same file as in mobile/unit/safety-qr.test.mjs.
+    let vector = include_str!("../../../../shared/safety-number-vector.json");
+    let vector: serde_json::Value = serde_json::from_str(vector).unwrap();
+    let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+    let hash =
+        |key: &serde_json::Value| hex::encode(Sha256::digest(hex::decode(text(key)).unwrap()));
+    let (alice, bob) = (&vector["alice"], &vector["bob"]);
+    let (alice_uid, bob_uid) = (text(&alice["unique_id"]), text(&bob["unique_id"]));
+    let (alice, bob) = (hash(&alice["signing_key"]), hash(&bob["signing_key"]));
+    let shown = safety_number(&alice_uid, &alice, &bob_uid, &bob).unwrap();
+    assert_eq!(shown.0, text(&vector["number"]));
+    assert_eq!(hex::encode(shown.1), text(&vector["digest"]));
+    assert_eq!(
+        safety_number(&bob_uid, &bob, &alice_uid, &alice),
+        Some(shown)
+    );
+    let foreign = hash(&vector["foreign_signing_key"]);
+    let fooled = safety_number(&alice_uid, &alice, &bob_uid, &foreign).unwrap();
+    assert_eq!(fooled.0, text(&vector["foreign_number"]));
+    assert_eq!(safety_number(&alice_uid, &alice, &bob_uid, ""), None);
+    assert_eq!(safety_number(&alice_uid, &alice, "a|b", &bob), None);
 
     let url = safety_qr_image(&format!("noxa-sn:v1:k:me:peer:{}", "ab".repeat(32))).unwrap();
     let b64 = url.strip_prefix("data:image/png;base64,").unwrap();

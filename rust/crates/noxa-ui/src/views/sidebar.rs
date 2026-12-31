@@ -10,6 +10,8 @@ use egui::{
     Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 
+use noxa_client::app::ContactVerification;
+
 use crate::animations::AnimationClock;
 use crate::model::{
     AdminTab, CenterViewMode, ChannelKind, ConnectionQuality, MemberEntry, PresenceStatus,
@@ -2149,7 +2151,7 @@ fn render_voice_dock(
                     call.camera_on,
                     call.screen_sharing,
                     call.low_bandwidth,
-                    call.e2ee_verified,
+                    call.verification == ContactVerification::Verified,
                     call.safety_number.is_some(),
                     sanitize_display_text(&call.label),
                 ),

@@ -40,7 +40,6 @@
 .safety-qr figcaption { text-align: center; }
 .safety-scan-result { margin: 0; }
 .safety-scan-result.ok { color: var(--accent); }
-.safety .section-label { margin: 10px 0 2px; display: block; }
 .safety-number { margin: 0; font-size: 1.1rem; letter-spacing: .08em; color: var(--text); overflow-wrap: anywhere; }
 .call-history { display: flex; flex-direction: column; gap: 10px; }
 .call-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 10px; background: var(--bg); color: var(--text-dim); }

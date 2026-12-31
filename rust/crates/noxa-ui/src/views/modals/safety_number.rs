@@ -1,7 +1,9 @@
 //! Safety number verification dialog.
 
 use egui::{CornerRadius, vec2};
+use noxa_client::app::ContactVerification;
 
+use super::encryption::{NEWEST_VERSION, verification_status, verification_text};
 use crate::model::{DialogState, SafetyNumberTarget, UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
 use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, modal_frame};
@@ -14,11 +16,12 @@ pub(super) fn render_safety_number_modal(
     state: &mut UiState,
     peer_name: &str,
     fingerprint: &str,
-    verified: bool,
+    verification: ContactVerification,
     target: &SafetyNumberTarget,
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
+    let verified = verification == ContactVerification::Verified;
     let safe_peer = sanitize_display_text(peer_name);
     let safe_fp = sanitize_display_text(fingerprint);
     let return_to_settings = matches!(
@@ -33,7 +36,7 @@ pub(super) fn render_safety_number_modal(
         theme,
         "safety-number-modal",
         "E2EE Safety Number",
-        vec2(460.0, 320.0),
+        vec2(460.0, 380.0),
         |ui| {
             ui.vertical_centered(|ui| {
                 ui.horizontal(|ui| {
@@ -42,28 +45,32 @@ pub(super) fn render_safety_number_modal(
                             .font(theme.typography.display_semibold_font(17.0))
                             .color(c.text),
                     );
-                    badge_pill(
-                        ui,
-                        theme,
-                        if verified { "Verified" } else { "Unverified" },
-                        if verified {
-                            BadgeTone::Success
-                        } else {
-                            BadgeTone::Warn
-                        },
-                    );
+                    let (tone, status) = match target {
+                        SafetyNumberTarget::Call => verification_status(verification),
+                        SafetyNumberTarget::Device { .. } if verified => {
+                            (BadgeTone::Success, "Verified")
+                        }
+                        SafetyNumberTarget::Device { .. } => (BadgeTone::Warn, "Unverified"),
+                    };
+                    badge_pill(ui, theme, status, tone);
                 });
                 ui.add_space(10.0);
 
                 ui.label(
                     egui::RichText::new(match target {
                         SafetyNumberTarget::Call => {
-                            "Compare this number with the one the other side sees."
+                            let mut text = verification_text(verification, &safe_peer);
+                            if !verified {
+                                text.push(' ');
+                                text.push_str(NEWEST_VERSION);
+                            }
+                            text
                         }
                         SafetyNumberTarget::Device { .. } => {
                             "Compare this number with the one shown on that device itself. \
                              Confirm only if they are the same: a confirmed device can read \
                              your direct messages."
+                                .to_owned()
                         }
                     })
                     .color(c.text_dim),

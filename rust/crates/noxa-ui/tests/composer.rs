@@ -584,6 +584,10 @@ fn the_encryption_dialog_shows_a_number_only_when_it_can_be_compared() {
         (true, true)
     );
     assert_eq!(
+        open("bob", loaded(ContactVerification::Outdated)),
+        (true, true)
+    );
+    assert_eq!(
         open("bob", loaded(ContactVerification::Unavailable)),
         (false, false)
     );

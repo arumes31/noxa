@@ -7,6 +7,8 @@ use egui::{
     accesskit::Role, pos2, vec2,
 };
 
+use noxa_client::app::ContactVerification;
+
 use crate::animations::AnimationClock;
 use crate::model::{
     CenterViewMode, ComposerScope, DialogState, ServerTabState, StageLayout, StageSideTab,
@@ -357,22 +359,21 @@ fn render_stage_header(
                     && let Some(sn) = &call.safety_number
                 {
                     let safe_sn = sanitize_display_text(sn);
-                    let badge_text = if call.e2ee_verified {
-                        format!("E2EE Verified · {safe_sn}")
-                    } else {
-                        format!("Safety # {safe_sn}")
+                    let (badge_text, tone) = match call.verification {
+                        ContactVerification::Verified => {
+                            (format!("E2EE Verified · {safe_sn}"), BadgeTone::Accent)
+                        }
+                        ContactVerification::Changed => (
+                            format!("Safety number changed · {safe_sn}"),
+                            BadgeTone::Danger,
+                        ),
+                        ContactVerification::Outdated => {
+                            (format!("Compare again · {safe_sn}"), BadgeTone::Warn)
+                        }
+                        _ => (format!("Safety # {safe_sn}"), BadgeTone::Neutral),
                     };
-                    badge_pill(
-                        ui,
-                        theme,
-                        &badge_text,
-                        if call.e2ee_verified {
-                            BadgeTone::Accent
-                        } else {
-                            BadgeTone::Neutral
-                        },
-                    );
-                    if !call.e2ee_verified
+                    badge_pill(ui, theme, &badge_text, tone);
+                    if call.verification != ContactVerification::Verified
                         && button(ui, theme, "Verify", ButtonVariant::Ghost).clicked()
                     {
                         actions.push(UiAction::VerifyCallSafetyNumber);

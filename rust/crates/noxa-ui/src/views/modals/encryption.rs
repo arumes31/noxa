@@ -50,20 +50,7 @@ pub(super) fn render_encryption_modal(
                     let (tone, status) = if dialog.peer_uid.is_empty() {
                         (BadgeTone::Neutral, "Channel-key diagnostics")
                     } else {
-                        match verification {
-                            ContactVerification::Verified => {
-                                (BadgeTone::Success, "Safety number verified")
-                            }
-                            ContactVerification::Changed => {
-                                (BadgeTone::Danger, "Safety number changed")
-                            }
-                            ContactVerification::Unverified => {
-                                (BadgeTone::Warn, "Safety number not verified")
-                            }
-                            ContactVerification::Unavailable => {
-                                (BadgeTone::Neutral, "No key available")
-                            }
-                        }
+                        verification_status(*verification)
                     };
                     badge_pill(ui, theme, status, tone);
                     ui.add_space(8.0);
@@ -82,6 +69,41 @@ pub(super) fn render_encryption_modal(
     }
 }
 
+pub(super) const NEWEST_VERSION: &str =
+    "You both need the newest version of noXa: older ones show another number.";
+
+pub(super) fn verification_status(verification: ContactVerification) -> (BadgeTone, &'static str) {
+    match verification {
+        ContactVerification::Verified => (BadgeTone::Success, "Safety number verified"),
+        ContactVerification::Changed => (BadgeTone::Danger, "Safety number changed"),
+        ContactVerification::Outdated => (BadgeTone::Warn, "Compare the safety number again"),
+        ContactVerification::Unverified => (BadgeTone::Warn, "Safety number not verified"),
+        ContactVerification::Unavailable => (BadgeTone::Neutral, "No key available"),
+    }
+}
+
+/// What the state means for the user; `name` is safe to display.
+pub(super) fn verification_text(verification: ContactVerification, name: &str) -> String {
+    match verification {
+        ContactVerification::Verified => format!("You compared this number with {name}."),
+        ContactVerification::Changed => format!(
+            "This is not the number you compared before. {name} may have a new device or account \
+             key, or somebody is in between. Compare it again before you trust it."
+        ),
+        ContactVerification::Outdated => format!(
+            "Compare again: the number now covers more than the one you compared with {name} \
+             before. It also proves who signed the keys."
+        ),
+        ContactVerification::Unverified => format!(
+            "Compare this number with the one {name} sees, in person or in a call. \
+             Mark it as verified only if they are the same."
+        ),
+        ContactVerification::Unavailable => {
+            format!("The key of {name} is not known right now, so there is nothing to compare.")
+        }
+    }
+}
+
 fn safety_number(
     ui: &mut egui::Ui,
     theme: &Theme,
@@ -93,20 +115,7 @@ fn safety_number(
 ) {
     let c = &theme.colors;
     let name = sanitize_display_text(&dialog.peer_name);
-    let explanation = match verification {
-        ContactVerification::Verified => format!("You compared this number with {name}."),
-        ContactVerification::Changed => format!(
-            "This is not the number you compared before. {name} may have a new device or account \
-             key, or somebody is in between. Compare it again before you trust it."
-        ),
-        ContactVerification::Unverified => format!(
-            "Compare this number with the one {name} sees, in person or in a call. \
-             Mark it as verified only if they are the same."
-        ),
-        ContactVerification::Unavailable => {
-            format!("The key of {name} is not known right now, so there is nothing to compare.")
-        }
-    };
+    let explanation = verification_text(verification, &name);
     ui.label(
         RichText::new(explanation)
             .size(theme.typography.sm)
@@ -114,6 +123,13 @@ fn safety_number(
     );
     if verification == ContactVerification::Unavailable {
         return;
+    }
+    if verification != ContactVerification::Verified {
+        ui.label(
+            RichText::new(NEWEST_VERSION)
+                .size(theme.typography.sm)
+                .color(c.text_dim),
+        );
     }
     ui.add_space(8.0);
     egui::Frame::NONE

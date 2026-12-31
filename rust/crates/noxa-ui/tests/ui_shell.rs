@@ -237,7 +237,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
             low_bandwidth: false,
             recording_active: true,
             safety_number: Some("12345 67890 54321".to_owned()),
-            e2ee_verified: false,
+            verification: noxa_client::app::ContactVerification::Unverified,
             diagnostics: VoiceDiagnosticsSummary {
                 rtt_ms: 24,
                 jitter_ms: 1.4,
@@ -2747,7 +2747,7 @@ fn wave4_arctic_settings_overlay_grid_spotlight_search_2col_admin_notifications_
     state.dialog = DialogState::SafetyNumber {
         peer_name: "Alice".to_owned(),
         fingerprint: "12345 67890 11223 44556".to_owned(),
-        verified: false,
+        verification: noxa_client::app::ContactVerification::Changed,
         target: noxa_ui::SafetyNumberTarget::Call,
     };
     let _ = run_shell_frame(
@@ -2766,6 +2766,10 @@ fn wave4_arctic_settings_overlay_grid_spotlight_search_2col_admin_notifications_
     );
     assert!(find_ak_node_rect(&out, "Copy Fingerprint").is_some());
     assert!(find_ak_node_rect(&out, "Mark Verified").is_some());
+    // The same warning as in the encryption dialog.
+    assert!(find_ak_node_rect(&out, "Safety number changed").is_some());
+    let warning = "This is not the number you compared before. Alice may have a new device or account key, or somebody is in between. Compare it again before you trust it. You both need the newest version of noXa: older ones show another number.";
+    assert!(find_ak_node_rect(&out, warning).is_some());
 }
 
 #[test]

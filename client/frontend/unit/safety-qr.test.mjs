@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-    SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, accountPairDigest, fingerprintPairDigest, parseSafetyPayload,
+    SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, accountPairDigest, parseSafetyPayload,
 } from "../../../shared/safety-qr.js";
 import { DESKTOP_PACKAGES, frontendNotices } from "../../../tools/frontend-notices.mjs";
 
@@ -45,18 +45,6 @@ test("codes for another pair, my own code, other schemes and junk are told apart
     assert.equal(checkSafetyScan(buildSafetyPayload({ ...bob, me: "mallory" }), alice), SafetyScan.wrongPair);
     assert.equal(checkSafetyScan(buildSafetyPayload({ ...bob, scheme: SafetyScheme.fingerprint }), alice), SafetyScan.otherScheme);
     assert.equal(checkSafetyScan("https://example.com", alice), SafetyScan.invalid);
-});
-
-test("the fingerprint digest is the same on both sides and changes with any key", async () => {
-    const a = { uniqueID: "alice", fingerprint: "1234 abcd 5678 ef90" };
-    const b = { uniqueID: "bob", fingerprint: "0000 1111 2222 3333" };
-    const ab = await fingerprintPairDigest(a, b);
-    assert.match(ab, /^[0-9a-f]{64}$/);
-    assert.equal(await fingerprintPairDigest(b, a), ab);
-    assert.equal(await fingerprintPairDigest({ ...a, fingerprint: "1234ABCD5678EF90" }, b), ab, "grouping and case do not matter");
-    assert.notEqual(await fingerprintPairDigest({ ...a, fingerprint: "1234 abcd 5678 ef91" }, b), ab);
-    assert.notEqual(await fingerprintPairDigest({ ...a, uniqueID: "alicia" }, b), ab);
-    await assert.rejects(fingerprintPairDigest({ ...a, fingerprint: "" }, b), TypeError);
 });
 
 test("third-party notices cover the desktop's QR decoder", () => {

@@ -35,7 +35,7 @@ use noxa_client::e2ee::{
     SignedRevocationsStore, apply_device_revocations, apply_dm_change_entry,
     apply_ratchet_disappearing_entry, build_confirm_device_request, build_dm_copies,
     build_history_chunks, build_secure_webrtc_offer, call_media_target_allowed,
-    check_call_media_key_target, check_media_key_target, compute_safety_number, connected_host,
+    check_call_media_key_target, check_media_key_target, connected_host, contact_safety_number,
     dm_enc_state, dm_export_messages, dm_history_apply_change_with, dm_history_key,
     encrypt_failure, generate_keypair, history_messages_since, is_canonical_uuid,
     is_offered_disappear_option, mark_unconfirmed_devices, media_e2ee_status, media_e2ee_supported,
@@ -548,15 +548,39 @@ fn event_decryption_rules_republish_saturation_and_diagnostics() {
     let diag = ctrl.e2ee_diagnostics(&peer_uid).unwrap();
     assert!(diag.peer_key_available);
     assert_eq!(diag.safety_number.split(' ').count(), 12);
-    assert_eq!(diag.safety_digest.len(), 64);
     assert_eq!(diag.safety_account_digest.len(), 64);
     assert!(diag.safety_qr.starts_with("data:image/png;base64,"));
     let (own_pub, _) = me.x25519().unwrap();
-    let (sn_ab, d_ab) = compute_safety_number(&own_pub, &peer_pub);
-    let (sn_ba, d_ba) = compute_safety_number(&peer_pub, &own_pub);
-    assert_eq!(sn_ab, sn_ba);
-    assert_eq!(d_ab, d_ba);
-    assert_eq!(diag.safety_number, sn_ab);
+    let my_uid = me.unique_id().unwrap();
+    let my_rec = signed_record_for(&my_uid, own_pub, &me);
+    let mine = contact_safety_number(&me, &my_uid, &peer_uid, &peer_pub, &peer_rec);
+    let theirs = contact_safety_number(&peer, &peer_uid, &my_uid, &own_pub, &my_rec);
+    let (number, digest) = mine.clone().unwrap();
+    assert_eq!(mine, theirs);
+    assert_eq!(diag.safety_number, number);
+    assert_eq!(diag.safety_account_digest, hex::encode(digest));
+
+    // The real encryption key signed by the server's own key: that key would be
+    // pinned and could add devices, so neither side may see the same number.
+    let server = gen_identity("server");
+    let forged = signed_record_for(&peer_uid, peer_pub, &server);
+    let fooled = contact_safety_number(&me, &my_uid, &peer_uid, &peer_pub, &forged).unwrap();
+    assert_ne!(fooled.0, number);
+    let forged = signed_record_for(&my_uid, own_pub, &server);
+    let fooled = contact_safety_number(&peer, &peer_uid, &my_uid, &own_pub, &forged).unwrap();
+    assert_ne!(fooled.0, number);
+    // No number for a record of someone else, a damaged one, none, or one that
+    // does not vouch for the key in use.
+    for record in [&my_rec, &peer_rec[..peer_rec.len() - 8], ""] {
+        assert_eq!(
+            contact_safety_number(&me, &my_uid, &peer_uid, &peer_pub, record),
+            None
+        );
+    }
+    assert_eq!(
+        contact_safety_number(&me, &my_uid, &peer_uid, &own_pub, &peer_rec),
+        None
+    );
     assert_eq!(req_count.load(Ordering::SeqCst), 1);
 
     let _ = fs::remove_dir_all(&dir);

@@ -1,5 +1,6 @@
 //! Voice/video call, stage tiles, stream quality and the screen-share picker.
 
+use noxa_client::app::ContactVerification;
 use serde::{Deserialize, Serialize};
 
 /// Format live stream telemetry (`1080p60 · 6.2 Mbps`) matching `shell-model.js`.
@@ -86,7 +87,8 @@ pub struct ActiveCallState {
     pub low_bandwidth: bool,
     pub recording_active: bool,
     pub safety_number: Option<String>,
-    pub e2ee_verified: bool,
+    #[serde(default)]
+    pub verification: ContactVerification,
     pub diagnostics: VoiceDiagnosticsSummary,
 }
 

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use noxa_client::app::ContactVerification;
 use noxa_client::desktop::{GamingOverlaySnapshot, GamingOverlaySpeaker, Source};
 use noxa_client::runtime::{set_screen_share, set_video_quality};
 use noxa_client::settings::Settings;
@@ -931,10 +932,12 @@ impl ClientUiBridge {
             .take()
             .or_else(|| self.compared_call_number());
         let view = lock(&self.voice.shared).status.call.clone();
-        let Some((peer, number)) = view.and_then(|call| match (&*call.peers, call.safety_number) {
-            ([peer], Some(number)) => Some((peer.clone(), number)),
-            _ => None,
-        }) else {
+        let Some((peer, comparison, number)) =
+            view.and_then(|call| match (&*call.peers, call.safety_number) {
+                ([peer], Some(number)) => Some((peer.clone(), call.comparison, number)),
+                _ => None,
+            })
+        else {
             self.push_toast(
                 "Safety number",
                 "There is no safety number to compare: the contact's key is not known yet, or this is not a call between two.",
@@ -945,7 +948,7 @@ impl ClientUiBridge {
         if compared.as_deref() == Some(number.as_str()) {
             self.ui_state.dialog = DialogState::None;
             let saved = self.try_change_settings(|s| {
-                s.e2ee_verified.insert(peer.clone(), number.clone());
+                s.e2ee_verified.insert(comparison.clone(), number.clone());
             });
             match saved {
                 Ok(()) => self.push_toast(
@@ -958,11 +961,11 @@ impl ClientUiBridge {
             self.poll_voice();
             return;
         }
-        let verified = self.app.get_settings().e2ee_verified.get(&peer) == Some(&number);
+        let verification = self.app.verification_of(&peer, &comparison, &number);
         self.ui_state.dialog = DialogState::SafetyNumber {
             peer_name: self.call_peer_name(&peer),
             fingerprint: number,
-            verified,
+            verification,
             target: SafetyNumberTarget::Call,
         };
     }
@@ -1330,11 +1333,9 @@ impl ClientUiBridge {
         };
         self.shown_call = Some(view.id.clone());
         let names: Vec<String> = view.peers.iter().map(|p| self.call_peer_name(p)).collect();
-        let verified = match (&*view.peers, &view.safety_number) {
-            ([peer], Some(number)) => {
-                self.app.get_settings().e2ee_verified.get(peer) == Some(number)
-            }
-            _ => false,
+        let verification = match (&*view.peers, &view.safety_number) {
+            ([peer], Some(number)) => self.app.verification_of(peer, &view.comparison, number),
+            _ => ContactVerification::Unavailable,
         };
         let Some(srv) = self
             .ui_state
@@ -1369,7 +1370,7 @@ impl ClientUiBridge {
             call.incoming_ringing = view.incoming;
             call.duration_secs = view.seconds;
             call.safety_number.clone_from(&view.safety_number);
-            call.e2ee_verified = verified;
+            call.verification = verification;
         }
     }
 

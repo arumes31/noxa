@@ -191,7 +191,7 @@ pub enum DialogState {
     SafetyNumber {
         peer_name: String,
         fingerprint: String,
-        verified: bool,
+        verification: ContactVerification,
         target: SafetyNumberTarget,
     },
     Confirm(ConfirmDialogState),

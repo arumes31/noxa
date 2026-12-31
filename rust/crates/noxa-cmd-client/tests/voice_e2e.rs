@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_client::app::AppConfig;
+use noxa_client::app::ContactVerification;
 use noxa_client::desktop::{
     FlagRegistrationHandle, HotkeyBackend, HotkeyPressCallback, HotkeyRegistrationHandle,
     HotkeySpec, ToastActivationCallback, ToastBackend, WinToast, WinToastAppData, WinToastError,
@@ -919,15 +920,24 @@ async fn voice_works_from_microphone_to_speaker() {
     // The number is shown first and only then confirmed.
     clients[0].act(UiAction::VerifyCallSafetyNumber);
     rest(&mut clients, Duration::from_millis(100)).await;
-    assert!(!clients[0].call().unwrap().e2ee_verified);
+    assert_eq!(
+        clients[0].call().unwrap().verification,
+        ContactVerification::Unverified
+    );
     assert!(matches!(
         clients[0].bridge.ui_state().dialog,
         DialogState::SafetyNumber { .. }
     ));
     clients[0].act(UiAction::VerifyCallSafetyNumber);
     rest(&mut clients, Duration::from_millis(100)).await;
-    assert!(clients[0].call().unwrap().e2ee_verified);
-    assert!(!clients[2].call().unwrap().e2ee_verified);
+    assert_eq!(
+        clients[0].call().unwrap().verification,
+        ContactVerification::Verified
+    );
+    assert_eq!(
+        clients[2].call().unwrap().verification,
+        ContactVerification::Unverified
+    );
 
     // Blocking works at once in both directions, and unblocking undoes it.
     let block = |blocked| UiAction::SetUserBlocked {

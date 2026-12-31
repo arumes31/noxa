@@ -44,7 +44,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
 use super::events::wake_repaint;
-use super::voice_call::{CallView, Calls};
+use super::voice_call::{CallNumber, CallView, Calls};
 use super::voice_roster::{VoiceClient, VoiceRoster};
 use crate::e2ee_hooks::HostE2eeHooks;
 
@@ -137,7 +137,8 @@ pub(super) enum Note {
     /// A call this user started here; the number is the login.
     CallStarted(u64, Arc<ConnManager>, Result<CallSession, String>),
     CallState(u64, String, Result<CallSession, String>),
-    SafetyNumber(String, String),
+    /// Login and call the number was asked for.
+    SafetyNumber(u64, String, CallNumber),
     Position(Option<(Listener, PositionUpdate)>),
 }
 
@@ -1199,7 +1200,7 @@ impl Actor {
                     self.call_state(&id, call);
                 }
             }
-            Note::SafetyNumber(id, number) => self.safety_number(&id, number),
+            Note::SafetyNumber(login, id, number) => self.safety_number(login, &id, number),
             Note::Position(place) => {
                 if let Some(engine) = &self.engine {
                     engine.set_listener(place.as_ref().map(|p| p.0.clone()));

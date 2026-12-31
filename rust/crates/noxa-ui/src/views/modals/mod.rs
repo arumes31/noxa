@@ -80,7 +80,7 @@ pub fn render(
         DialogState::SafetyNumber {
             peer_name,
             fingerprint,
-            verified,
+            verification,
             target,
         } => render_safety_number_modal(
             ctx,
@@ -88,7 +88,7 @@ pub fn render(
             state,
             &peer_name,
             &fingerprint,
-            verified,
+            verification,
             &target,
             actions,
         ),

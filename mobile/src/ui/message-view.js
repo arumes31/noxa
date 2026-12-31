@@ -131,11 +131,11 @@ export async function reviewCertificateChange(status) {
 }
 
 /**
- * Asks to trust a contact's changed identity, showing the exact fingerprint
- * a confirmation pins (dm.trustNewIdentity). Resolves true to trust.
+ * Asks to trust a contact's changed identity, showing the safety number with
+ * the key a confirmation pins (dm.trustNewIdentity). Resolves true to trust.
  */
-export async function confirmIdentityChange(name, fingerprint) {
-    const body = [t("dm.trustBody", { name }), h("br"), h("span", { class: "mono trust-fingerprint" }, t("dm.trustFingerprint", { fingerprint }))];
+export async function confirmIdentityChange(name, number) {
+    const body = [t("dm.trustBody", { name }), h("br"), h("span", { class: "mono trust-number" }, t("dm.trustNumber", { number }))];
     return (await sheet(t("dm.trustTitle"), body, [{ label: t("dm.trust"), value: true, primary: true }, { label: t("link.cancel"), value: false }])) === true;
 }
 
