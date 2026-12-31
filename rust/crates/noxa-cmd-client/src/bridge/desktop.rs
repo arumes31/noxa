@@ -199,6 +199,7 @@ pub type OsTrayBackendFactory =
 impl ClientUiBridge {
     /// The window closes after the goodbye; `App` bounds how long that may take.
     pub(super) fn event_app_closing(&mut self) {
+        self.cancel_update_restart_for_close();
         if !self.say_goodbye() {
             self.app.complete_close();
         }

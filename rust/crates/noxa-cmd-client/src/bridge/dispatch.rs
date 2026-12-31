@@ -252,7 +252,8 @@ impl ClientUiBridge {
                 total,
                 speed_bps,
                 phase,
-            } => self.outcome_update_download_progress(downloaded, total, speed_bps, phase),
+                patch,
+            } => self.outcome_update_download_progress(downloaded, total, speed_bps, phase, patch),
             BridgeAsyncOutcome::UpdatePhaseChanged { phase } => {
                 self.outcome_update_phase_changed(phase)
             }
