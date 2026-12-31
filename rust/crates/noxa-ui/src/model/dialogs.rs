@@ -157,6 +157,8 @@ pub enum SafetyNumberTarget {
 /// The encryption of a conversation (`DialogState::Encryption`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptionDialog {
+    /// Which opening of the dialog this is; answers to earlier ones are dropped.
+    pub request: u64,
     pub tab_id: String,
     /// Empty for channels and groups, which have no safety number.
     pub peer_uid: String,

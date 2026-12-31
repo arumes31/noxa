@@ -130,8 +130,7 @@ pub(super) struct ChatTools {
 /// What background work of the chat reports back.
 pub enum ChatOutcome {
     Encryption {
-        tab_id: String,
-        peer_uid: String,
+        request: u64,
         answer: EncryptionAnswer,
     },
     Staged {
@@ -519,11 +518,9 @@ impl ClientUiBridge {
 
     pub(super) fn outcome_chat(&mut self, outcome: ChatOutcome) {
         match outcome {
-            ChatOutcome::Encryption {
-                tab_id,
-                peer_uid,
-                answer,
-            } => self.outcome_encryption(&tab_id, &peer_uid, answer),
+            ChatOutcome::Encryption { request, answer } => {
+                self.outcome_encryption(request, answer);
+            }
             ChatOutcome::Staged {
                 tab_id,
                 conversation,

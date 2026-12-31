@@ -514,6 +514,7 @@ fn the_encryption_dialog_shows_a_number_only_when_it_can_be_compared() {
     };
     let mut open = |peer: &str, details| {
         screen.state.dialog = DialogState::Encryption(EncryptionDialog {
+            request: 1,
             tab_id: "tab-1".to_owned(),
             peer_uid: peer.to_owned(),
             peer_name: "Bob".to_owned(),

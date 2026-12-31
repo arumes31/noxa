@@ -1,6 +1,7 @@
 //! The encryption dialog of a conversation.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -10,6 +11,8 @@ use noxa_ui::{DialogState, EncryptionDetails, EncryptionDialog, ToastTone};
 use super::ClientUiBridge;
 use super::chat_tools::ChatOutcome;
 use super::files::decode_image;
+
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 /// What a request of the encryption dialog brought.
 pub enum EncryptionAnswer {
@@ -35,8 +38,10 @@ impl ClientUiBridge {
             (uid.clone(), dm.title.clone())
         });
         let tab_id = srv.tab_id.clone();
+        let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         self.ui_state.safety_qr = None;
         self.ui_state.dialog = DialogState::Encryption(EncryptionDialog {
+            request,
             tab_id: tab_id.clone(),
             peer_uid: peer_uid.clone(),
             peer_name,
@@ -47,11 +52,7 @@ impl ClientUiBridge {
             let found = app.e2ee_diagnostics_for_tab(&tab_id, &peer_uid).await;
             let answer = EncryptionAnswer::Details(found.map(Box::new));
             reporter
-                .send(ChatOutcome::Encryption {
-                    tab_id,
-                    peer_uid,
-                    answer,
-                })
+                .send(ChatOutcome::Encryption { request, answer })
                 .await;
         });
     }
@@ -59,6 +60,7 @@ impl ClientUiBridge {
     /// Marks the number that is on screen as compared.
     pub(super) fn action_verify_safety_number(&mut self) {
         let DialogState::Encryption(EncryptionDialog {
+            request,
             tab_id,
             peer_uid,
             details: EncryptionDetails::Loaded(found, _),
@@ -67,32 +69,26 @@ impl ClientUiBridge {
         else {
             return;
         };
-        let (tab_id, peer_uid) = (tab_id.clone(), peer_uid.clone());
+        let (request, tab_id, peer_uid) = (*request, tab_id.clone(), peer_uid.clone());
         let shown = found.safety_number.clone();
         let (app, reporter) = (Arc::clone(&self.app), self.reporter());
         tokio::spawn(async move {
             let result = app.verify_contact_for_tab(&tab_id, &peer_uid, &shown).await;
             reporter
                 .send(ChatOutcome::Encryption {
-                    tab_id,
-                    peer_uid,
+                    request,
                     answer: EncryptionAnswer::Verified(result),
                 })
                 .await;
         });
     }
 
-    /// Answers for a dialog that is closed or shows somebody else are dropped.
-    pub(super) fn outcome_encryption(
-        &mut self,
-        tab_id: &str,
-        peer_uid: &str,
-        answer: EncryptionAnswer,
-    ) {
+    /// Answers for a dialog that was closed or opened again are dropped.
+    pub(super) fn outcome_encryption(&mut self, request: u64, answer: EncryptionAnswer) {
         let DialogState::Encryption(dialog) = &mut self.ui_state.dialog else {
             return;
         };
-        if dialog.tab_id != tab_id || dialog.peer_uid != peer_uid {
+        if dialog.request != request {
             return;
         }
         match answer {
@@ -117,5 +113,31 @@ impl ClientUiBridge {
                 dialog.details = EncryptionDetails::Failed(error);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::BridgeConfig;
+    use crate::host::HeadlessWindowHost;
+
+    #[tokio::test]
+    async fn an_answer_to_an_earlier_opening_is_dropped() {
+        let host = Arc::new(HeadlessWindowHost::default());
+        let mut bridge = ClientUiBridge::new(BridgeConfig::with_host(host));
+        bridge.ui_state.dialog = DialogState::Encryption(EncryptionDialog {
+            request: 2,
+            tab_id: "t".to_owned(),
+            peer_uid: "bob".to_owned(),
+            peer_name: "Bob".to_owned(),
+            details: EncryptionDetails::Loading,
+        });
+        let loading = bridge.ui_state.dialog.clone();
+        bridge.outcome_encryption(1, EncryptionAnswer::Details(Err("late".to_owned())));
+        bridge.outcome_encryption(1, EncryptionAnswer::Verified(Ok(())));
+        assert_eq!(bridge.ui_state.dialog, loading);
+        bridge.outcome_encryption(2, EncryptionAnswer::Verified(Ok(())));
+        assert_eq!(bridge.ui_state.dialog, DialogState::None);
     }
 }
