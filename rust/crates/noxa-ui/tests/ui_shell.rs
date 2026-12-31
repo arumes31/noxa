@@ -4700,13 +4700,46 @@ fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark(
             ..Default::default()
         },
     ];
-    let (acc_out, _) = run_shell_frame(
+    let _ = run_shell_frame(
         &ctx,
         &mut shell,
         &mut ws,
         raw_input_sized(sz.0, sz.1),
         0.016,
     );
+    // Scroll the Account & Identity pane down so Local Identities + Restore Backup are inside the ScrollArea clip.
+    let mut hover_in = raw_input_sized(sz.0, sz.1);
+    hover_in
+        .events
+        .push(Event::PointerMoved(Pos2::new(sz.0 * 0.6, sz.1 * 0.5)));
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, hover_in, 0.016);
+    let mut scroll_dn = raw_input_sized(sz.0, sz.1);
+    scroll_dn.events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -900.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, scroll_dn, 0.016);
+    let mut acc_out = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    )
+    .0;
+    for _ in 0..15 {
+        acc_out = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut ws,
+            raw_input_sized(sz.0, sz.1),
+            0.016,
+        )
+        .0;
+    }
     let use_rect = find_ak_node_rect(&acc_out, "Use")
         .expect("inactive local identity must render a Use button");
     let (_, use_acts) = click_at(&ctx, &mut shell, &mut ws, use_rect.center(), sz);
@@ -5643,4 +5676,284 @@ fn a_new_webhook_shows_its_address_and_token_to_copy() {
     click(&mut state, "Token saved");
     assert!(state.admin_panel.new_webhook.is_none());
     assert!(click(&mut state, "Create Webhook").contains(&next));
+}
+
+#[test]
+fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::new(Theme::from_id(ThemeId::Midnight));
+    let mut ws = sample_workspace_state(1);
+    let sz = (1280.0, 1280.0);
+
+    let find_topmost_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
+        let ak = out.platform_output.accesskit_update.as_ref()?;
+        ak.nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if (node.label() == Some(label) || node.value() == Some(label))
+                    && let Some(b) = node.bounds()
+                {
+                    Some(Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+    };
+
+    // 1. Hotkey recorder (`INTERFACE-GAPS.md` #164): Record -> Escape cancels WITHOUT closing
+    //    Settings, Ctrl+Shift+M captures canonical spec, Backspace clears binding.
+    ws.dialog = DialogState::Settings;
+    ws.settings_draft.active_tab = SettingsTab::HotkeysPtt;
+    ws.settings_draft.settings.hotkey_ptt = "Space".to_owned();
+    ws.settings_draft.dirty = false;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (hk_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect =
+        find_topmost_rect(&hk_out, "Record").expect("Hotkeys tab must render Record button");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect.center(), sz);
+    assert_eq!(
+        ws.settings_draft.recording_hotkey_id.as_deref(),
+        Some("hk-ptt"),
+        "clicking first Record button must arm hotkey recording for hk-ptt"
+    );
+
+    // Pressing Escape cancels recording without closing the Settings modal or changing hotkey_ptt.
+    let mut esc_in = raw_input_sized(sz.0, sz.1);
+    esc_in.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, esc_in, 0.016);
+    assert_eq!(
+        ws.dialog,
+        DialogState::Settings,
+        "Escape during hotkey capture must not close Settings"
+    );
+    assert!(
+        ws.settings_draft.recording_hotkey_id.is_none(),
+        "Escape must cancel active hotkey capture"
+    );
+    assert_eq!(ws.settings_draft.settings.hotkey_ptt, "Space");
+
+    // Re-arm recording and press Ctrl+Shift+M -> captures "Ctrl+Shift+M".
+    let (hk_out2, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect2 = find_topmost_rect(&hk_out2, "Record").expect("Record button after cancel");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect2.center(), sz);
+    let mut chord_in = raw_input_sized(sz.0, sz.1);
+    chord_in.events.push(Event::Key {
+        key: Key::M,
+        physical_key: Some(Key::M),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        },
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, chord_in, 0.016);
+    assert_eq!(
+        ws.settings_draft.settings.hotkey_ptt, "Ctrl+Shift+M",
+        "recording Ctrl+Shift+M must write canonical spec into hotkey_ptt"
+    );
+    assert!(ws.settings_draft.dirty);
+    assert!(ws.settings_draft.recording_hotkey_id.is_none());
+
+    // Re-arm recording and press Backspace -> clears binding to "".
+    let (hk_out3, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let record_rect3 = find_topmost_rect(&hk_out3, "Record").expect("Record button before clear");
+    let _ = click_at(&ctx, &mut shell, &mut ws, record_rect3.center(), sz);
+    let mut bs_in = raw_input_sized(sz.0, sz.1);
+    bs_in.events.push(Event::Key {
+        key: Key::Backspace,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, bs_in, 0.016);
+    assert!(
+        ws.settings_draft.settings.hotkey_ptt.is_empty(),
+        "pressing Backspace during hotkey capture must clear the binding"
+    );
+
+    // 2. Gaming Overlay safe zones + swatches + live preview (`INTERFACE-GAPS.md` #248).
+    let scroll_settings_pane =
+        |ctx: &egui::Context, shell: &mut NoxaUiShell, ws: &mut UiState, dy: f32| {
+            let mut move_in = raw_input_sized(sz.0, sz.1);
+            move_in
+                .events
+                .push(Event::PointerMoved(Pos2::new(sz.0 * 0.6, sz.1 * 0.5)));
+            let _ = run_shell_frame(ctx, shell, ws, move_in, 0.016);
+            let mut wheel = raw_input_sized(sz.0, sz.1);
+            wheel.events.push(Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            });
+            let _ = run_shell_frame(ctx, shell, ws, wheel, 0.016);
+            let mut out = run_shell_frame(ctx, shell, ws, raw_input_sized(sz.0, sz.1), 0.016).0;
+            for _ in 0..15 {
+                out = run_shell_frame(ctx, shell, ws, raw_input_sized(sz.0, sz.1), 0.016).0;
+            }
+            out
+        };
+    ws.settings_draft.active_tab = SettingsTab::GamingOverlay;
+    ws.settings_draft.settings.gaming_overlay_position = "top-left".to_owned();
+    ws.settings_draft.settings.gaming_overlay_game_ui = "shooter".to_owned();
+    ws.settings_draft.settings.gaming_overlay_avoid_zones = false;
+    ws.settings_draft.settings.gaming_overlay_scale = 80;
+    ws.settings_draft.settings.gaming_overlay_only_speaking = true;
+    ws.settings_draft.overlay_monitors = vec![
+        (
+            "mon-1".to_owned(),
+            "Display 1 (2560×1440, Primary)".to_owned(),
+        ),
+        ("mon-2".to_owned(), "Display 2 (1920×1080)".to_owned()),
+    ];
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    // Scroll down to "Avoid HUD safe zones" so its toggle is inside the ScrollArea clip.
+    let ovl_out = scroll_settings_pane(&ctx, &mut shell, &mut ws, -900.0);
+    // Turning on Avoid HUD safe zones must snap top-left out of Shooter's MINIMAP zone.
+    let avoid_rect = find_ak_node_rect(&ovl_out, "Avoid game UI zones")
+        .expect("Avoid game UI zones toggle must be enabled and present");
+    let _ = click_at(&ctx, &mut shell, &mut ws, avoid_rect.center(), sz);
+    assert!(ws.settings_draft.settings.gaming_overlay_avoid_zones);
+    assert_ne!(
+        ws.settings_draft.settings.gaming_overlay_position, "top-left",
+        "enabling avoid_zones on Shooter must snap top-left out of MINIMAP zone"
+    );
+    assert!(
+        ws.settings_draft.overlay_placement_notice.is_some(),
+        "auto-snap must show an inline placement notice"
+    );
+    let snapped_pos = ws.settings_draft.settings.gaming_overlay_position.clone();
+
+    // Scroll back to the top for the 3x3 anchor grid and Preview Overlay button.
+    let ovl_out2 = scroll_settings_pane(&ctx, &mut shell, &mut ws, 900.0);
+    let top_left_rect =
+        find_ak_node_rect(&ovl_out2, "Anchor overlay top left").expect("top-left anchor cell");
+    let (ovl_after_tl, _) = click_at(&ctx, &mut shell, &mut ws, top_left_rect.center(), sz);
+    assert_eq!(
+        ws.settings_draft.settings.gaming_overlay_position, snapped_pos,
+        "clicking a HUD-blocked anchor must not move the overlay into the zone"
+    );
+
+    let preview_rect =
+        find_ak_node_rect(&ovl_after_tl, "Preview Overlay").expect("Preview Overlay button");
+    let (_, preview_acts) = click_at(&ctx, &mut shell, &mut ws, preview_rect.center(), sz);
+    assert!(
+        preview_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::PreviewGamingOverlay(_))),
+        "clicking Preview Overlay must emit PreviewGamingOverlay: {preview_acts:?}"
+    );
+
+    // Scroll to Own speaker color swatches and click Cyan (#34d9ef).
+    let ovl_out3 = scroll_settings_pane(&ctx, &mut shell, &mut ws, -450.0);
+    let cyan_rect = find_ak_node_rect(&ovl_out3, "Cyan (#34d9ef)").expect("Cyan own-color swatch");
+    let _ = click_at(&ctx, &mut shell, &mut ws, cyan_rect.center(), sz);
+    assert_eq!(
+        ws.settings_draft.settings.gaming_overlay_self_color,
+        "#34d9ef"
+    );
+
+    // 3. General settings on Account & Identity (`INTERFACE-GAPS.md` #163):
+    //    Start with Windows toggle + Download folder clear button.
+    let find_control_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
+        let ak = out.platform_output.accesskit_update.as_ref()?;
+        for (_, node) in &ak.nodes {
+            if node.role() != Role::Label
+                && (node.label() == Some(label) || node.value() == Some(label))
+                && let Some(b) = node.bounds()
+            {
+                return Some(Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                ));
+            }
+        }
+        None
+    };
+    ws.settings_draft.active_tab = SettingsTab::AccountIdentity;
+    ws.settings_draft.start_with_windows_supported = true;
+    ws.settings_draft.start_with_windows = false;
+    ws.settings_draft.settings.download_folder = r"D:\Downloads\noXa".to_owned();
+    ws.settings_draft.dirty = false;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (acc_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let sww_rect =
+        find_control_rect(&acc_out, "Start with Windows").expect("Start with Windows toggle");
+    let (_, sww_acts) = click_at(&ctx, &mut shell, &mut ws, sww_rect.center(), sz);
+    assert!(
+        sww_acts.contains(&UiAction::SetStartWithWindows(true)),
+        "toggling Start with Windows must emit SetStartWithWindows(true): {sww_acts:?}"
+    );
+    let (acc_out2, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let clear_dl_rect =
+        find_ak_node_rect(&acc_out2, "Clear").expect("Download folder Clear button");
+    let _ = click_at(&ctx, &mut shell, &mut ws, clear_dl_rect.center(), sz);
+    assert!(
+        ws.settings_draft.settings.download_folder.is_empty(),
+        "clicking Clear must reset download_folder to system default"
+    );
+    assert!(ws.settings_draft.dirty);
 }

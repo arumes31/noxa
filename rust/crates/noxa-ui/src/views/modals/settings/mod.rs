@@ -48,7 +48,7 @@ pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatur
     notification_snooze: true,
     audio_engine: false,
     video_capture: false,
-    overlay_safe_zones: false,
+    overlay_safe_zones: true,
     overlay_chat_peek: false,
 };
 
@@ -215,6 +215,16 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         tab: SettingsTab::AccountIdentity,
         title: "Blocked people",
         keywords: "block unblock mute ignore privacy blocked people blockiert sperren",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Start with Windows",
+        keywords: "autostart startup boot login launch windows start",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Download folder",
+        keywords: "downloads save folder directory path ordner speichern",
     },
     SettingSearchEntry {
         tab: SettingsTab::AccountIdentity,
@@ -502,6 +512,11 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         tab: SettingsTab::GamingOverlay,
         title: "Own speaker color (#RRGGBB)",
         keywords: "self color accent hex badge farbe",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
+        title: "Overlay monitor",
+        keywords: "monitor screen display output bildschirm overlay",
     },
     SettingSearchEntry {
         tab: SettingsTab::GamingOverlay,
@@ -1014,7 +1029,7 @@ pub(super) fn render_settings_modal(
                     });
 
                     ScrollArea::vertical()
-                        .id_salt("settings-body-scroll")
+                        .id_salt(("settings-body-scroll", active_tab))
                         .max_height(body_scroll_h)
                         .show(ui, |ui| {
                             render_settings_tab_body(ui, theme, state, active_tab, actions);
@@ -1163,6 +1178,9 @@ fn render_settings_tab_body(
     tab: SettingsTab,
     actions: &mut Vec<UiAction>,
 ) {
+    if tab != SettingsTab::HotkeysPtt {
+        state.settings_draft.recording_hotkey_id = None;
+    }
     match tab {
         SettingsTab::AccountIdentity => account::render(ui, theme, state, actions),
         SettingsTab::DevicesE2eeTrust => devices::render(ui, theme, state, actions),
@@ -1171,7 +1189,7 @@ fn render_settings_tab_body(
         SettingsTab::HotkeysPtt => hotkeys::render(ui, theme, state),
         SettingsTab::AppearanceThemes => appearance::render(ui, theme, state),
         SettingsTab::NotificationsSounds => notifications::render(ui, theme, state, actions),
-        SettingsTab::GamingOverlay => gaming_overlay::render(ui, theme, state),
+        SettingsTab::GamingOverlay => gaming_overlay::render(ui, theme, state, actions),
         SettingsTab::NetworkDiagnostics => network::render(ui, theme, state, actions),
         SettingsTab::Updates => updates::render(ui, theme, state, actions),
     }

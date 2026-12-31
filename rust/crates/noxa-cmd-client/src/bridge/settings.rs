@@ -365,6 +365,24 @@ impl ClientUiBridge {
         } else {
             self.ui_state.settings_draft.begin_edit();
         }
+        self.ui_state.settings_draft.start_with_windows =
+            self.desktop_integration.start_with_windows_enabled();
+        self.ui_state.settings_draft.start_with_windows_supported = cfg!(target_os = "windows");
+        self.ui_state.settings_draft.start_with_windows_error = None;
+        self.ui_state.settings_draft.overlay_available = self.gaming_overlay.available();
+        self.ui_state.settings_draft.overlay_monitors = self
+            .gaming_overlay
+            .monitors()
+            .into_iter()
+            .map(|m| {
+                let label = if m.primary {
+                    format!("{} ({}×{}, Primary)", m.name, m.width, m.height)
+                } else {
+                    format!("{} ({}×{})", m.name, m.width, m.height)
+                };
+                (m.id, label)
+            })
+            .collect();
         self.ui_state.settings_draft.active_tab = tab;
         self.ui_state.dialog = DialogState::Settings;
         if tab == SettingsTab::AccountIdentity {
@@ -450,6 +468,53 @@ impl ClientUiBridge {
     pub(super) fn action_apply_theme(&mut self, theme_id: ThemeId) {
         self.ui_state.settings_draft.settings.theme = theme_id.as_str().to_owned();
         self.ui_state.settings_draft.dirty = true;
+    }
+
+    pub(super) fn action_set_start_with_windows(&mut self, enabled: bool) {
+        match self.desktop_integration.set_start_with_windows(enabled) {
+            Ok(()) => {
+                self.ui_state.settings_draft.start_with_windows =
+                    self.desktop_integration.start_with_windows_enabled();
+                self.ui_state.settings_draft.start_with_windows_error = None;
+                self.push_toast(
+                    "Startup",
+                    if enabled {
+                        "noXa will start automatically with Windows."
+                    } else {
+                        "Removed noXa from Windows startup."
+                    },
+                    ToastTone::Success,
+                );
+            }
+            Err(err) => {
+                let safe = noxa_ui::redact_error_secrets(&err);
+                self.ui_state.settings_draft.start_with_windows =
+                    self.desktop_integration.start_with_windows_enabled();
+                self.ui_state.settings_draft.start_with_windows_error = Some(safe.clone());
+                self.push_toast("Startup", &safe, ToastTone::Warn);
+            }
+        }
+    }
+
+    pub(super) fn action_preview_gaming_overlay(&mut self, settings: Settings) {
+        if !self.gaming_overlay.available() {
+            self.push_toast(
+                "Gaming overlay",
+                "Native gaming overlay preview is only available on Windows.",
+                ToastTone::Info,
+            );
+            return;
+        }
+        if let Err(err) = self.gaming_overlay.preview(settings) {
+            let safe = noxa_ui::redact_error_secrets(&err);
+            self.push_toast("Gaming overlay", &safe, ToastTone::Warn);
+        } else {
+            self.push_toast(
+                "Gaming overlay",
+                "Showing sample gaming overlay preview.",
+                ToastTone::Info,
+            );
+        }
     }
 
     pub(super) fn refresh_local_identities(&mut self) {
@@ -1692,6 +1757,158 @@ mod tests {
         assert!(
             !restarted.app().identity_protection_needs_apply(""),
             "healed identity must no longer report protection mismatch"
+        );
+    }
+
+    #[test]
+    fn bridge_start_with_windows_and_overlay_preview_wire_backends() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use noxa_client::desktop::{
+            DesktopIntegrationBackend, GamingOverlayBackend, GamingOverlayController,
+            GamingOverlayMonitor, GamingOverlaySnapshot, GamingOverlayWindow, SecondInstanceData,
+        };
+
+        use crate::bridge::{BridgeConfig, ClientUiBridge};
+        use crate::host::HeadlessWindowHost;
+
+        struct MockDesktop {
+            enabled: AtomicBool,
+            fail_next: AtomicBool,
+        }
+        impl DesktopIntegrationBackend for MockDesktop {
+            fn start_with_windows_enabled(&self) -> bool {
+                self.enabled.load(Ordering::SeqCst)
+            }
+            fn set_start_with_windows(&self, enabled: bool) -> Result<(), String> {
+                if self.fail_next.load(Ordering::SeqCst) {
+                    return Err("registry access denied".to_owned());
+                }
+                self.enabled.store(enabled, Ordering::SeqCst);
+                Ok(())
+            }
+            fn register_desktop_integration(&self, _exe: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn try_adopt_single_instance(
+                &self,
+                _unique_id: &str,
+                _on_second_instance: Arc<dyn Fn(SecondInstanceData) + Send + Sync>,
+            ) -> bool {
+                true
+            }
+        }
+
+        struct MockOverlayWin {
+            previews: Arc<Mutex<Vec<GamingOverlaySnapshot>>>,
+        }
+        impl GamingOverlayWindow for MockOverlayWin {
+            fn update(&self, _snapshot: GamingOverlaySnapshot) {}
+            fn preview(&self, snapshot: GamingOverlaySnapshot) {
+                self.previews
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(snapshot);
+            }
+            fn close(&self) {}
+        }
+
+        struct MockOverlayBackend {
+            previews: Arc<Mutex<Vec<GamingOverlaySnapshot>>>,
+        }
+        impl GamingOverlayBackend for MockOverlayBackend {
+            fn available(&self) -> bool {
+                true
+            }
+            fn monitors(&self) -> Vec<GamingOverlayMonitor> {
+                vec![
+                    GamingOverlayMonitor {
+                        id: "mon-primary".to_owned(),
+                        name: "Display 1".to_owned(),
+                        width: 2560,
+                        height: 1440,
+                        primary: true,
+                        ..Default::default()
+                    },
+                    GamingOverlayMonitor {
+                        id: "mon-side".to_owned(),
+                        name: "Display 2".to_owned(),
+                        width: 1920,
+                        height: 1080,
+                        primary: false,
+                        ..Default::default()
+                    },
+                ]
+            }
+            fn create_window(&self) -> Result<Arc<dyn GamingOverlayWindow>, String> {
+                Ok(Arc::new(MockOverlayWin {
+                    previews: Arc::clone(&self.previews),
+                }))
+            }
+        }
+
+        let desktop = Arc::new(MockDesktop {
+            enabled: AtomicBool::new(false),
+            fail_next: AtomicBool::new(false),
+        });
+        let previews = Arc::new(Mutex::new(Vec::new()));
+        let overlay = Arc::new(GamingOverlayController::new(Arc::new(MockOverlayBackend {
+            previews: Arc::clone(&previews),
+        })));
+
+        let mut cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        cfg.desktop_integration = Some(Arc::clone(&desktop) as _);
+        cfg.gaming_overlay = Some(overlay);
+        let mut bridge = ClientUiBridge::new(cfg);
+
+        // 1. OpenSettings populates overlay availability, discovered monitors, and startup state.
+        bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::GamingOverlay));
+        assert!(bridge.ui_state().settings_draft.overlay_available);
+        assert_eq!(bridge.ui_state().settings_draft.overlay_monitors.len(), 2);
+        assert_eq!(
+            bridge.ui_state().settings_draft.overlay_monitors[0].0,
+            "mon-primary"
+        );
+        assert!(!bridge.ui_state().settings_draft.start_with_windows);
+
+        // 2. PreviewGamingOverlay forwards to GamingOverlayController::preview.
+        let preview_settings = Settings {
+            gaming_overlay_monitor: "mon-side".to_owned(),
+            ..Default::default()
+        };
+        bridge.dispatch_ui_action(UiAction::PreviewGamingOverlay(Box::new(preview_settings)));
+        {
+            let recorded = previews.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(recorded.len(), 1, "expected one overlay preview call");
+            assert_eq!(recorded[0].monitor, "mon-side");
+        }
+
+        // 3. SetStartWithWindows persists via DesktopIntegrationBackend and surfaces errors cleanly.
+        bridge.dispatch_ui_action(UiAction::SetStartWithWindows(true));
+        assert!(bridge.ui_state().settings_draft.start_with_windows);
+        assert!(
+            bridge
+                .ui_state()
+                .settings_draft
+                .start_with_windows_error
+                .is_none()
+        );
+
+        desktop.fail_next.store(true, Ordering::SeqCst);
+        bridge.dispatch_ui_action(UiAction::SetStartWithWindows(false));
+        assert!(
+            bridge.ui_state().settings_draft.start_with_windows,
+            "failed startup toggle must resync to actual backend state"
+        );
+        assert!(
+            bridge
+                .ui_state()
+                .settings_draft
+                .start_with_windows_error
+                .as_deref()
+                .is_some_and(|e| e.contains("registry access denied")),
+            "failed startup toggle must record inline error"
         );
     }
 }

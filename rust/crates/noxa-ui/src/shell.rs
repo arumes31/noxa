@@ -478,6 +478,12 @@ fn release_orphaned_ptt(ctx: &egui::Context, state: &mut UiState, actions: &mut 
 }
 
 fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    // While capturing a hotkey in Settings -> Hotkeys & PTT, let the recorder
+    // consume all key presses (including Escape, Ctrl+K, Ctrl+,, Ctrl+F).
+    if state.dialog == DialogState::Settings && state.settings_draft.recording_hotkey_id.is_some() {
+        return;
+    }
+
     let (ctrl_k, ctrl_comma, ctrl_f) = ctx.input_mut(|i| {
         let k = i.consume_key(Modifiers::COMMAND, Key::K) || i.consume_key(Modifiers::CTRL, Key::K);
         let comma = i.consume_key(Modifiers::COMMAND, Key::Comma)

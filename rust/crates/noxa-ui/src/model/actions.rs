@@ -230,6 +230,8 @@ pub enum UiAction {
     SaveSettings(Box<Settings>),
     ReloadSettingsBaseline,
     RunConnectionBenchmark,
+    SetStartWithWindows(bool),
+    PreviewGamingOverlay(Box<Settings>),
     ExportIdentity,
     OpenIdentityBackupFolder,
     RestoreIdentityEncrypted,
@@ -569,6 +571,10 @@ impl fmt::Debug for UiAction {
             Self::SaveSettings(v) => f.debug_tuple("SaveSettings").field(v).finish(),
             Self::ReloadSettingsBaseline => f.write_str("ReloadSettingsBaseline"),
             Self::RunConnectionBenchmark => f.write_str("RunConnectionBenchmark"),
+            Self::SetStartWithWindows(v) => f.debug_tuple("SetStartWithWindows").field(v).finish(),
+            Self::PreviewGamingOverlay(v) => {
+                f.debug_tuple("PreviewGamingOverlay").field(v).finish()
+            }
             Self::ExportIdentity => f.write_str("ExportIdentity"),
             Self::OpenIdentityBackupFolder => f.write_str("OpenIdentityBackupFolder"),
             Self::RestoreIdentityEncrypted => f.write_str("RestoreIdentityEncrypted"),

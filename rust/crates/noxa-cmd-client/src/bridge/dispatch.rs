@@ -669,6 +669,10 @@ impl ClientUiBridge {
             }
             UiAction::ReloadSettingsBaseline => self.action_reload_settings_baseline(),
             UiAction::RunConnectionBenchmark => self.action_run_connection_benchmark(),
+            UiAction::SetStartWithWindows(enabled) => self.action_set_start_with_windows(enabled),
+            UiAction::PreviewGamingOverlay(settings) => {
+                self.action_preview_gaming_overlay(*settings);
+            }
             UiAction::ExportIdentity => self.action_export_identity(),
             UiAction::OpenIdentityBackupFolder => self.action_open_identity_backup_folder(),
             UiAction::RestoreIdentityEncrypted => self.action_restore_identity_encrypted(),
