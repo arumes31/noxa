@@ -641,6 +641,7 @@ fn resume_store_lifecycle_and_binding() {
         self_deafened: false,
         server_muted: false,
         server_deafened: false,
+        voice_revision: 0,
         status: "away".into(),
         status_message: "brb".into(),
         watching: Vec::new(),
@@ -2391,6 +2392,7 @@ async fn coderabbit_wave6a_regressions_udp_resume_disconnect_cancel_and_authz() 
             self_deafened: false,
             server_muted: false,
             server_deafened: false,
+            voice_revision: 0,
             status: String::new(),
             status_message: String::new(),
             watching: Vec::new(),
@@ -2886,4 +2888,59 @@ async fn finish_auth_rejects_cleanly_when_authority_unavailable() {
         sm.get_client("c-authz-down").is_none(),
         "must NOT publish a zombie session into StateManager when authority is unavailable"
     );
+}
+
+#[tokio::test]
+async fn a_resumed_session_keeps_counting_its_moderation() {
+    let sm = Arc::new(StateManager::new());
+    let srv = TcpServer::new(
+        Config::default(),
+        Deps {
+            state: Some(Arc::clone(&sm)),
+            ..Deps::default()
+        },
+    );
+    let session = || {
+        let client = Client::new(
+            "c-1".into(),
+            "127.0.0.1:4000".into(),
+            false,
+            String::new(),
+            "tcp",
+            None,
+        );
+        client.set_identity("uid-1", "One", 7, false);
+        sm.add_client(noxa_state::Client {
+            client_id: "c-1".into(),
+            user_id: 7,
+            unique_id: "uid-1".into(),
+            nickname: "One".into(),
+            ..Default::default()
+        });
+        client
+    };
+    let old = session();
+    let set = |muted, deafened| sm.set_server_voice_state("c-1", muted, deafened).unwrap();
+    set(None, Some(true));
+    let seen = set(None, Some(false));
+    assert_eq!(seen.voice_revision, 2);
+
+    let now = Time::from_unix(1_700_000_000, 0);
+    let store = srv.resume_store();
+    store.set_clock(Some(Arc::new(move || now)));
+    let token = store.issue(&old, "uid-1", "uid-1|pk");
+    assert_eq!(
+        srv.park_session(&old, &seen, DEPARTURE_UPDATING, false, now),
+        DEPARTURE_UPDATING
+    );
+    store.claim(&token, "uid-1|pk").unwrap();
+    let parked = store.take_parked("c-1").unwrap();
+    sm.remove_client("c-1");
+    let new = session();
+    srv.restore_resumed_session(&new, &parked.parked.unwrap(), false, None)
+        .await;
+
+    let muted = set(Some(true), None);
+    assert!(muted.server_muted && !muted.server_deafened);
+    assert!(muted.voice_revision > seen.voice_revision);
 }

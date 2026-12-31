@@ -60,6 +60,7 @@ pub struct ResumeParked {
     pub self_deafened: bool,
     pub server_muted: bool,
     pub server_deafened: bool,
+    pub voice_revision: i64,
     pub status: String,
     pub status_message: String,
     pub watching: Vec<ResumeWatch>,
@@ -673,6 +674,7 @@ impl TcpServer {
                 self_deafened: removed.self_deafened,
                 server_muted: removed.server_muted,
                 server_deafened: removed.server_deafened,
+                voice_revision: removed.voice_revision,
                 status: removed.status.clone(),
                 status_message: removed.status_message.clone(),
                 watching: watching
@@ -748,6 +750,7 @@ impl TcpServer {
         };
         let cid = client.id();
         sm.set_audio_state(&cid, parked.self_muted, parked.self_deafened);
+        sm.raise_voice_revision(&cid, parked.voice_revision);
         if parked.server_muted || parked.server_deafened {
             let _ = sm.set_server_voice_state(
                 &cid,
