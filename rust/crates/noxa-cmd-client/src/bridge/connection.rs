@@ -266,7 +266,7 @@ impl ClientUiBridge {
             self.record_committed_voice(tid, 0, None);
             self.channel_history_loaded.retain(|(t, _)| t != tid);
             self.subscriptions_asked.retain(|(t, _)| t != tid);
-            self.message_rights_asked = None;
+            self.message_rights_asked.retain(|(t, _), _| t != tid);
             self.conversation_history_loaded.retain(|(t, _)| t != tid);
             self.conversations_loaded_tabs.remove(tid);
             if auto_reconnect && !self.reconnect_attempt_by_tab.contains_key(tid) {
@@ -766,7 +766,7 @@ impl ClientUiBridge {
                 self.push_toast("Server rules", "Accepted server rules.", ToastTone::Success);
                 // Before that the server refused to send any channel.
                 self.subscriptions_asked.retain(|(t, _)| *t != tab_id);
-                self.message_rights_asked = None;
+                self.message_rights_asked.retain(|(t, _), _| *t != tab_id);
                 let shown = self.ui_state.servers.iter().find(|s| s.tab_id == tab_id);
                 if let Some(channel_id) = shown.map(|s| s.active_channel_id).filter(|c| *c > 0) {
                     self.ensure_channel_history_loaded(&tab_id, channel_id);

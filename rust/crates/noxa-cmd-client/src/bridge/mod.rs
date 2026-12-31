@@ -344,7 +344,7 @@ pub struct ClientUiBridge {
     saved: saved_messages::SavedMessages,
     channel_history_loaded: HashSet<(String, i64)>,
     subscriptions_asked: HashSet<(String, i64)>,
-    message_rights_asked: Option<moderation::RightsQuestion>,
+    message_rights_asked: HashMap<(String, i64), moderation::RightsQuestion>,
     /// What decides about the user's rights in each tab, as the last snapshot had it.
     own_roles: HashMap<String, String>,
     channel_history_in_flight: HashSet<(String, i64)>,
@@ -826,7 +826,7 @@ impl ClientUiBridge {
             saved: Default::default(),
             channel_history_loaded: HashSet::new(),
             subscriptions_asked: HashSet::new(),
-            message_rights_asked: None,
+            message_rights_asked: HashMap::new(),
             own_roles: HashMap::new(),
             channel_history_in_flight: HashSet::new(),
             preview_queues: HashMap::new(),

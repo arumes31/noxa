@@ -164,6 +164,9 @@ impl Mark {
 pub(super) struct OpenMark {
     /// As the server last had it.
     confirmed: bool,
+    /// What is shown may differ from that: a click was refused, or the server
+    /// told of a change.
+    settle: bool,
     /// Clicks without an answer.
     open: u32,
 }
@@ -1093,6 +1096,7 @@ impl ClientUiBridge {
         let key = (tab_id.to_owned(), message_id, mark.clone());
         let entry = self.open_marks.entry(key).or_insert(OpenMark {
             confirmed: was,
+            settle: false,
             open: 0,
         });
         entry.open += 1;
@@ -1104,10 +1108,12 @@ impl ClientUiBridge {
         let key = (tab_id.to_owned(), message_id, mark);
         if let Some(mark) = self.open_marks.get_mut(&key) {
             mark.confirmed = on;
+            mark.settle = true;
         }
     }
 
-    /// What the server did not take is not shown either.
+    /// What the server did not take is not shown either. The answers may come in
+    /// another order than the clicks: the last one settles what is shown.
     pub(super) fn outcome_mark_answered(
         &mut self,
         tab_id: String,
@@ -1122,19 +1128,21 @@ impl ClientUiBridge {
         let key = (tab_id, message_id, mark);
         let last = self.open_marks.get_mut(&key).is_some_and(|mark| {
             mark.open -= 1;
+            mark.settle |= result.is_err();
             mark.open == 0
         });
         let done = last.then(|| self.open_marks.remove(&key)).flatten();
-        let Err(error) = result else {
-            return;
-        };
-        if let Some(OpenMark { confirmed, .. }) = done {
+        if let Some(done) = done
+            && done.settle
+        {
             let (tab_id, _, mark) = &key;
             self.mutate_tab_message(tab_id, ChatScope::is_channel, message_id, |msg| {
-                mark.set(msg, confirmed);
+                mark.set(msg, done.confirmed);
             });
         }
-        self.push_toast(title, &sanitize_display_text(&error), ToastTone::Error);
+        if let Err(error) = result {
+            self.push_toast(title, &sanitize_display_text(&error), ToastTone::Error);
+        }
     }
 
     pub(super) fn action_open_thread(&mut self, msg_id: u64) {
@@ -1884,6 +1892,47 @@ mod tests {
             "{toasts:?}"
         );
         assert_ne!(bridge.sent_text(2, "a", &chat, "Hello", 0), number);
+    }
+
+    #[test]
+    fn a_pin_ends_as_the_server_has_it_whatever_the_order_of_the_answers() {
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for refused in 0..8_u8 {
+            for order in orders {
+                let mut bridge = bridge();
+                bridge.ui_state.servers[0].active_channel_id = 1;
+                bridge.ui_state.servers[0].messages = vec![ChatMessageItem {
+                    id: 7,
+                    ..Default::default()
+                }];
+                let is_refused = |click: u8| refused >> click & 1 == 1;
+                let clicks = [0, 1, 2].map(|_| bridge.switch_mark("a", 7, &Mark::Pin));
+                let mut server = false;
+                for (click, on) in (0..).zip(clicks) {
+                    if !is_refused(click) && server != on {
+                        server = on;
+                        bridge.confirm_mark("a", 7, Mark::Pin, on);
+                    }
+                }
+                for click in order {
+                    let answer = if is_refused(click) {
+                        Err("no".to_owned())
+                    } else {
+                        Ok(())
+                    };
+                    bridge.outcome_mark_answered("a".to_owned(), 7, Mark::Pin, answer);
+                }
+                let shown = bridge.ui_state.servers[0].messages[0].pinned;
+                assert_eq!(shown, server, "refused {refused:03b}, answers {order:?}");
+            }
+        }
     }
 
     #[test]
