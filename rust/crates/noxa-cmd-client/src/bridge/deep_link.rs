@@ -8,6 +8,7 @@ use crate::cli::parse_protocol_url;
 impl ClientUiBridge {
     /// Raises the window for each forwarded launch and puts the server of a
     /// `noxa://` link into the sign-in form, where the user decides to connect.
+    /// An invite asks first and then connects and joins.
     pub(super) fn poll_forwarded_launches(&mut self) {
         let Some(inbox) = &self.launch_inbox else {
             return;
@@ -19,6 +20,7 @@ impl ClientUiBridge {
                 .iter()
                 .find_map(|arg| parse_protocol_url(arg).ok());
             if let Some(link) = link
+                && !self.open_protocol_link(&link)
                 && !self.ui_state.login.connecting
             {
                 self.action_open_add_server();

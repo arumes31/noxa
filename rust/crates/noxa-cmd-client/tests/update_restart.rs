@@ -295,6 +295,19 @@ async fn forwarded_launch_raises_the_window_and_fills_the_server() {
     assert!(!f.host.is_hidden());
     assert!(f.bridge.ui_state().show_login);
     assert_eq!(f.bridge.ui_state().login.addr, "voice.example.org:9000");
+
+    let token = "A".repeat(43);
+    inbox.push(SecondInstanceData {
+        args: vec![format!("noxa://voice.example.org:9000/invite/10#{token}")],
+        ..Default::default()
+    });
+    f.bridge.drain_events();
+    let state = f.bridge.ui_state();
+    let DialogState::Confirm(question) = &state.dialog else {
+        panic!("an invite has to ask first: {:?}", state.dialog);
+    };
+    assert_eq!(question.id, "open-invite");
+    assert!(!state.login.connecting && !format!("{state:?}").contains(&token));
     f.bridge.shutdown().await;
 }
 
