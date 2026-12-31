@@ -14,10 +14,12 @@ use noxa_client::app::conversations::conversation_attachment_location;
 use noxa_client::app::files::{ERR_TRANSFER_CANCELED, mark_downloaded};
 use noxa_client_win32::{decode_bounded_image_rgba, is_dangerous_file};
 use noxa_ui::{
-    AttachmentContent, AttachmentItem, AttachmentView, ChatMessageItem, FileKey, SaveState,
-    ToastTone, sanitize_display_text,
+    AttachmentContent, AttachmentItem, AttachmentView, ChatMessageItem, FileKey,
+    MAX_INLINE_PICTURE_BYTES, Picture, SaveState, ToastTone, is_picture_name,
+    sanitize_display_text,
 };
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use super::chat::current_view_scope;
 use super::chat_tools::{ChatOutcome, Reporter, decode_peaks};
@@ -32,7 +34,7 @@ const TEXT_EXTENSIONS: &[&str] = &[
 ];
 /// `attachment-preview.js` TEXT_MAX_B64, in bytes.
 const MAX_TEXT_BYTES: usize = 384 * 1024;
-const MAX_IMAGE_SIDE: u32 = 2048;
+const BAD_PICTURE: &str = "This picture is damaged or too large to show.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewKind {
@@ -43,21 +45,102 @@ enum PreviewKind {
 fn preview_kind(item: &AttachmentItem) -> Option<PreviewKind> {
     let (_, extension) = item.file_name.rsplit_once('.')?;
     let extension = extension.to_lowercase();
-    if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+    if is_picture_name(&item.file_name) {
         return Some(PreviewKind::Image);
     }
     let fits = item.size_bytes <= MAX_TEXT_BYTES as u64;
     (fits && TEXT_EXTENSIONS.contains(&extension.as_str())).then_some(PreviewKind::Text)
 }
 
+/// How much of a picture is decoded.
+struct PictureLimits {
+    /// Pictures with a longer side are refused before any pixel is decoded.
+    source: u32,
+    /// Size to keep, for still and for moving pictures.
+    side: u32,
+    moving_side: u32,
+    moving_bytes: usize,
+}
+
+const IN_DIALOG: PictureLimits = PictureLimits {
+    source: 16_384,
+    side: 2048,
+    moving_side: 640,
+    moving_bytes: 128 << 20,
+};
+/// Loads without a click, so it costs less.
+const IN_MESSAGE: PictureLimits = PictureLimits {
+    source: 8192,
+    side: 640,
+    moving_side: 360,
+    moving_bytes: 48 << 20,
+};
+/// Encryption adds a little to [`MAX_INLINE_PICTURE_BYTES`].
+const MAX_INLINE_TRANSFER: i64 = (MAX_INLINE_PICTURE_BYTES + (64 << 10)) as i64;
+const MAX_MOVING_PIXELS: u64 = 4096 * 4096;
+const MAX_MOVING_FRAMES: usize = 2000;
+
+fn decode_picture(bytes: &[u8], limits: &PictureLimits) -> Option<Picture> {
+    let frames = decode_moving(bytes, limits).or_else(|| {
+        let still = decode_bounded_image_rgba(bytes, limits.source, limits.side)?;
+        Some(vec![(color_image(still), Duration::ZERO)])
+    })?;
+    Picture::new(frames)
+}
+
+fn color_image((width, height, pixels): (u32, u32, Vec<u8>)) -> ColorImage {
+    ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixels)
+}
+
+/// The frames of a moving GIF or WebP; `None` for pictures that stand still.
+/// shortcut: a very long one starts again before its end, decode while playing if that matters.
+fn decode_moving(bytes: &[u8], limits: &PictureLimits) -> Option<Vec<(ColorImage, Duration)>> {
+    use image::{AnimationDecoder as _, ImageDecoder as _, ImageFormat, codecs};
+    let data = std::io::Cursor::new(bytes);
+    let fits = |(w, h): (u32, u32)| {
+        w.max(h) <= limits.source && u64::from(w) * u64::from(h) <= MAX_MOVING_PIXELS
+    };
+    let source = match image::guess_format(bytes).ok()? {
+        ImageFormat::Gif => {
+            let gif = codecs::gif::GifDecoder::new(data).ok()?;
+            fits(gif.dimensions()).then(|| gif.into_frames())?
+        }
+        ImageFormat::WebP => {
+            let webp = codecs::webp::WebPDecoder::new(data).ok()?;
+            (webp.has_animation() && fits(webp.dimensions())).then(|| webp.into_frames())?
+        }
+        _ => return None,
+    };
+    let (mut frames, mut used) = (Vec::new(), 0);
+    for frame in source.take(MAX_MOVING_FRAMES) {
+        // A damaged end does not spoil the frames before it.
+        let Ok(frame) = frame else { break };
+        let delay = Duration::from(frame.delay());
+        let mut picture = image::DynamicImage::ImageRgba8(frame.into_buffer());
+        if picture.width().max(picture.height()) > limits.moving_side {
+            picture = picture.thumbnail(limits.moving_side, limits.moving_side);
+        }
+        let picture = picture.into_rgba8();
+        used += picture.len();
+        if used > limits.moving_bytes {
+            break;
+        }
+        let (width, height) = picture.dimensions();
+        // Browsers do the same with files that name no useful time.
+        let delay = if delay <= Duration::from_millis(10) {
+            Duration::from_millis(100)
+        } else {
+            delay
+        };
+        frames.push((color_image((width, height, picture.into_raw())), delay));
+    }
+    (frames.len() > 1).then_some(frames)
+}
+
 /// Decodes a picture within fixed limits and shrinks it to `max_side`.
-/// shortcut: shows the first frame of an animation, replace with the shared
-/// decoder of the link previews once that is merged.
 pub(super) fn decode_image(bytes: &[u8], max_side: u32) -> Result<ColorImage, String> {
-    let (width, height, pixels) = decode_bounded_image_rgba(bytes, 16_384, max_side)
-        .ok_or("This picture is damaged or too large to show.")?;
-    let size = [width as usize, height as usize];
-    Ok(ColorImage::from_rgba_unmultiplied(size, &pixels))
+    let still = decode_bounded_image_rgba(bytes, 16_384, max_side).ok_or(BAD_PICTURE)?;
+    Ok(color_image(still))
 }
 
 /// Text for the preview; `None` for binary content (`decodeTextPreview`).
@@ -179,7 +262,12 @@ pub(super) fn extract_file_attachments(body: &str) -> (String, Vec<AttachmentIte
         if !storage.is_empty() && !name.is_empty() && !storage.contains('#') {
             let is_voice = meta.duration_ms > 0;
             attachments.push(AttachmentItem {
-                id: storage.to_owned(),
+                // Hashed, because it holds the key.
+                id: Sha256::digest(capture)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+                storage: storage.to_owned(),
                 file_name: sanitize_display_text(name),
                 size_bytes: u64::try_from(meta.size.max(0)).unwrap_or(0),
                 is_voice_note: is_voice,
@@ -222,7 +310,7 @@ impl ClientUiBridge {
             self.upload_progress(&tab_id, id, pct);
             let update_att = |msg: &mut ChatMessageItem| {
                 for att in &mut msg.attachments {
-                    if att.id == id {
+                    if att.storage == id {
                         if direction == "download" {
                             att.download_progress = pct;
                         } else {
@@ -285,7 +373,7 @@ impl ClientUiBridge {
             tab_id: tab_id.to_owned(),
             id: id.to_owned(),
             location,
-            storage: item.id,
+            storage: item.storage,
             key: item.key.0,
         })
     }
@@ -333,10 +421,10 @@ impl ClientUiBridge {
                 Ok(bytes) => {
                     let data = Arc::clone(&bytes);
                     let content = tokio::task::spawn_blocking(move || match kind {
-                        PreviewKind::Image => match decode_image(&data, MAX_IMAGE_SIDE) {
-                            Ok(image) => AttachmentContent::Image(Arc::new(image)),
-                            Err(error) => AttachmentContent::Failed(error),
-                        },
+                        PreviewKind::Image => decode_picture(&data, &IN_DIALOG).map_or_else(
+                            || AttachmentContent::Failed(BAD_PICTURE.to_owned()),
+                            AttachmentContent::Image,
+                        ),
                         PreviewKind::Text => decode_text(&data)
                             .map_or(AttachmentContent::Unsupported, AttachmentContent::Text),
                     })
@@ -352,6 +440,61 @@ impl ClientUiBridge {
                     id,
                     content,
                     bytes,
+                })
+                .await;
+        });
+    }
+
+    /// The view asks for a picture that came on screen. Only shown messages count: those of
+    /// blocked people are kept, but hidden.
+    pub(super) fn action_load_picture(&mut self, id: String) {
+        let Some(srv) = self.ui_state.active_server() else {
+            return;
+        };
+        let tab_id = srv.tab_id.clone();
+        let place = srv.pictures.place.clone();
+        let mut shown = srv.messages.iter().flat_map(|m| &m.attachments);
+        let fetch = shown
+            .any(|a| a.id == id && a.shows_picture())
+            .then(|| self.attachment_fetch(&tab_id, &id))
+            .flatten();
+        let Some(fetch) = fetch else {
+            if let Some(srv) = self.chat_tab_mut(&tab_id) {
+                srv.pictures.finish(&place, &id, None);
+            }
+            return;
+        };
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
+        self.spawn_task(async move {
+            // The message can lie about the size, or not name it.
+            let too_large = tokio::sync::Notify::new();
+            let watch = |received: i64| {
+                if received > MAX_INLINE_TRANSFER {
+                    too_large.notify_one();
+                }
+            };
+            let fetched = tokio::select! {
+                fetched = fetch.run(&app, "show", &watch) => fetched,
+                () = too_large.notified() => Err("larger than announced".to_owned()),
+            };
+            let picture = match fetched {
+                Ok(bytes) if bytes.len() as u64 <= MAX_INLINE_PICTURE_BYTES => {
+                    tokio::task::spawn_blocking(move || decode_picture(&bytes, &IN_MESSAGE))
+                        .await
+                        .unwrap_or_default()
+                }
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::debug!(%error, "a picture in a message did not load");
+                    None
+                }
+            };
+            report
+                .send(ChatOutcome::PictureLoaded {
+                    tab_id,
+                    place,
+                    id,
+                    picture,
                 })
                 .await;
         });
@@ -581,6 +724,10 @@ mod tests {
             assert!(text.starts_with("a [file]"), "{text}");
             assert!(!text.contains(KEY) && files.is_empty(), "{text} {files:?}");
         }
+        let (_, files) = extract_file_attachments(&format!("[file:a#{KEY}#x.png][file:a#b#x.png]"));
+        assert_eq!(files[0].storage, files[1].storage);
+        assert_ne!(files[0].id, files[1].id, "another key is another file");
+        assert!(!files[0].id.contains(KEY));
         let (text, _) = extract_file_attachments("plain [file: see below");
         assert_eq!(text, "plain [file: see below");
     }
@@ -705,6 +852,50 @@ mod tests {
         );
         assert!(decode_image(&png.get_ref()[..40], 200).is_err());
         assert!(decode_image(b"not a picture", 200).is_err());
+    }
+
+    #[test]
+    fn moving_pictures_keep_their_frames_within_the_limits() {
+        let gif = |count: usize, side: u32, ms: u32| {
+            let mut out = Vec::new();
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+            for n in 0..count {
+                let color = image::Rgba([n as u8, 0, 0, 255]);
+                let picture = image::RgbaImage::from_pixel(side, side, color);
+                let delay = image::Delay::from_numer_denom_ms(ms, 1);
+                let frame = image::Frame::from_parts(picture, 0, 0, delay);
+                encoder.encode_frame(frame).unwrap();
+            }
+            drop(encoder);
+            out
+        };
+        let frames = decode_moving(&gif(3, 800, 50), &IN_DIALOG).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[2].0.resolution(), [640, 640]);
+        assert_eq!(frames[2].1, Duration::from_millis(50));
+        let hasty = decode_moving(&gif(2, 4, 0), &IN_MESSAGE).unwrap();
+        assert_eq!(hasty[0].1, Duration::from_millis(100));
+        let long = gif(MAX_MOVING_FRAMES + 5, 1, 50);
+        let frames = decode_moving(&long, &IN_MESSAGE).unwrap();
+        assert_eq!(frames.len(), MAX_MOVING_FRAMES);
+        let small = PictureLimits {
+            moving_bytes: 4 * 4 * 4 * 2,
+            ..IN_MESSAGE
+        };
+        assert_eq!(decode_moving(&gif(9, 4, 50), &small).unwrap().len(), 2);
+
+        let flat = PictureLimits {
+            source: 7,
+            ..IN_MESSAGE
+        };
+        assert!(decode_moving(&gif(2, 8, 50), &flat).is_none(), "one side");
+        assert!(decode_picture(&gif(2, 8, 50), &flat).is_none());
+
+        assert!(decode_moving(&gif(1, 4, 50), &IN_DIALOG).is_none());
+        let still = decode_picture(&gif(1, 4, 50), &IN_DIALOG).unwrap();
+        assert_eq!(still.resolution(), [4, 4]);
+        assert!(decode_picture(&gif(3, 4, 50)[..20], &IN_DIALOG).is_none());
+        assert!(decode_picture(b"GIF89a", &IN_DIALOG).is_none());
     }
 
     #[test]

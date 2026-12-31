@@ -244,6 +244,8 @@ pub enum UiAction {
         option_id: String,
     },
     OpenAttachment(String),
+    /// Fetches the picture of an attachment that is on screen.
+    LoadPicture(String),
     TriggerAttachFiles,
     TriggerVoiceNote,
     OpenCreatePoll,
@@ -619,6 +621,7 @@ impl fmt::Debug for UiAction {
                 .field("poll_id", poll_id)
                 .field("option_id", option_id)
                 .finish(),
+            Self::LoadPicture(v) => f.debug_tuple("LoadPicture").field(v).finish(),
             Self::OpenAttachment(v) => f.debug_tuple("OpenAttachment").field(v).finish(),
             Self::TriggerAttachFiles => f.write_str("TriggerAttachFiles"),
             Self::TriggerVoiceNote => f.write_str("TriggerVoiceNote"),

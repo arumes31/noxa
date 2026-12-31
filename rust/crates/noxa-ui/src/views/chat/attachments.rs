@@ -1,14 +1,15 @@
 //! File chips, attachment cards and voice notes.
 
 use egui::{
-    Align2, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2, WidgetInfo, accesskit::Role,
-    pos2, vec2,
+    Align2, CornerRadius, CursorIcon, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    accesskit::Role, pos2, vec2,
 };
 
 use super::files::file_kind_label;
 use super::tools::clock_time;
 use crate::model::{
-    AttachmentItem, ChatToolAction, UiAction, VoicePlayback, safe_unit_f32, sanitize_display_text,
+    AttachmentItem, ChatToolAction, PictureState, Pictures, UiAction, VoicePlayback, safe_unit_f32,
+    sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{
@@ -89,6 +90,66 @@ pub(super) fn render_arctic_file_chip(
     if let Some(p) = att.upload_progress.or(att.download_progress) {
         ui.add_space(4.0);
         ui.add(egui::ProgressBar::new(safe_unit_f32(p)).show_percentage());
+    }
+}
+
+/// Space of a picture in a message (`style.css .msg-img`). It is the same before the picture
+/// is there, so the message log never jumps.
+pub(super) const PICTURE_SIZE: Vec2 = vec2(320.0, 220.0);
+
+/// Picture attachment: loads when it comes into view, opens large with a click.
+pub(super) fn render_picture(
+    ui: &mut Ui,
+    theme: &Theme,
+    att: &AttachmentItem,
+    pictures: &mut Pictures,
+    actions: &mut Vec<UiAction>,
+) {
+    let c = &theme.colors;
+    let name = sanitize_display_text(&att.file_name);
+    let size = vec2(ui.available_width().min(PICTURE_SIZE.x), PICTURE_SIZE.y);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Open picture {name}")));
+    if ui.is_rect_visible(rect) {
+        if pictures.begin_load(&att.id) {
+            actions.push(UiAction::LoadPicture(att.id.clone()));
+        }
+        let radius = CornerRadius::same(8);
+        ui.painter().rect_filled(rect, radius, c.bg_panel);
+        let note = match pictures.show(&att.id) {
+            Some(PictureState::Ready(picture)) => {
+                let texture = picture.texture(ui.ctx());
+                let full = texture.resolution_vec2();
+                let scale = (rect.width() / full.x).min(rect.height() / full.y).min(1.0);
+                let place = Rect::from_center_size(rect.center(), full * scale);
+                egui::Image::new((texture.id(), place.size()))
+                    .corner_radius(radius)
+                    .paint_at(ui, place);
+                None
+            }
+            Some(PictureState::Failed) => Some("Picture not shown. Click to open."),
+            Some(PictureState::Loading) | None => Some("Loading picture…"),
+        };
+        if let Some(note) = note {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                note,
+                theme.typography.body_font(theme.typography.sm),
+                c.text_faint,
+            );
+        }
+        let stroke = if resp.has_focus() {
+            Stroke::new(2.0, c.accent)
+        } else {
+            c.border_stroke()
+        };
+        ui.painter()
+            .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+    }
+    let resp = resp.on_hover_cursor(CursorIcon::ZoomIn).on_hover_text(name);
+    if resp.clicked() {
+        actions.push(UiAction::OpenAttachment(att.id.clone()));
     }
 }
 

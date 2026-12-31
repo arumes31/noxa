@@ -1066,3 +1066,39 @@ async fn a_deleted_encrypted_message_leaves_the_notification_list() {
     assert_eq!(bridge.ui_state().unread_notifications, 0);
     bridge.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_refused_certificate_ends_the_reconnect_of_its_tab() {
+    let mut bridge = bridge_with(|_| {});
+    let addr = tab(&bridge).addr.clone();
+    bridge.ui_state_mut().servers[0].connected = false;
+    bridge.dispatch_ui_action(UiAction::RetryTabConnection);
+    // Answered here before the task of the real attempt gets to run.
+    let result = noxa_client::ConnectTabResult {
+        error: format!(
+            "TLS fingerprint mismatch (presented: {})",
+            ["ab"; 32].join(":")
+        ),
+        ..Default::default()
+    };
+    let answer = BridgeAsyncOutcome::ConnectCompleted {
+        attempt_id: u64::MAX,
+        reconnect_tab_id: Some(TAB.to_owned()),
+        addr: addr.clone(),
+        nickname: String::new(),
+        result,
+    };
+    let sender = bridge.event_sender();
+    sender.try_send(BridgeEvent::AsyncOutcome(answer)).unwrap();
+    bridge.drain_events();
+    assert!(bridge.ui_state().login.tofu_prompt.is_some());
+    let checking = Some(ConnectionOverlayState::Checking);
+    assert_eq!(tab(&bridge).connection_overlay, checking);
+    bridge.dispatch_ui_action(UiAction::TofuReject { server_addr: addr });
+    assert!(!tab(&bridge).reconnecting);
+    let ended = Some(ConnectionOverlayState::Disconnected {
+        reason: Some("The certificate was not trusted.".to_owned()),
+    });
+    assert_eq!(tab(&bridge).connection_overlay, ended);
+    bridge.shutdown().await;
+}
