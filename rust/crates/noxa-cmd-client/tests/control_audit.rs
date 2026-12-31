@@ -26,6 +26,8 @@ const VIDEO: &str = "feat/native-client-video";
 const CRYPTO: &str = "fix/client-encryption-parity";
 
 const SETTINGS_TEST: &str = "bridge/settings.rs: bridge_snooze_audio_previews_identities";
+const DESKTOP_TEST: &str =
+    "bridge/settings.rs: bridge_start_with_windows_and_overlay_preview_wire_backends";
 const WITH_DATABASE: &str = "voice_e2e.rs, which needs a database";
 const MICROPHONE: &str = "needs sound devices; noxa-client-audio tests voice notes with fake ones";
 
@@ -383,6 +385,9 @@ controls! {
     UiAction::SnoozeNotifications(_), UiAction::SnoozeNotifications(30), none, Changes("disk.settings.json");
     UiAction::PreviewSoundCue { .. }, UiAction::PreviewSoundCue { cue_id: text("message"), volume_pct: 100 }, none, Elsewhere(SETTINGS_TEST);
     UiAction::PreviewSpeechCue { .. }, UiAction::PreviewSpeechCue { locale: SpeechLocale::En, volume_pct: 100 }, none, Elsewhere(SETTINGS_TEST);
+    UiAction::SetStartWithWindows(_), UiAction::SetStartWithWindows(true), none, Elsewhere(DESKTOP_TEST);
+    UiAction::PreviewGamingOverlay(_), UiAction::PreviewGamingOverlay(Box::default()), none, Elsewhere(DESKTOP_TEST);
+    UiAction::SetHotkeyRecording(_), UiAction::SetHotkeyRecording(true), none, Elsewhere(DESKTOP_TEST);
     UiAction::ExportIdentity, UiAction::ExportIdentity, |c| ui(c).settings_draft.export_passphrase = text("a long passphrase"), Changes("disk.identity-backup.noxaid");
     UiAction::RevokeDevice(_), UiAction::RevokeDevice(text("device")), none, Sends(MSG_DEVICE_REQUEST);
 
