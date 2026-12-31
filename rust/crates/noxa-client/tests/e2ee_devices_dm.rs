@@ -1296,7 +1296,7 @@ fn device_linking_sas_approval_binding_and_confirmation() {
     };
     views[1].info.ed25519_public = phone_ed.clone();
     views[1].info.x25519_public = phone_x.clone();
-    mark_trusted_devices(&mut views, &[signed.clone()]);
+    mark_trusted_devices(&mut views, std::slice::from_ref(&signed));
     assert!(views[1].other_key && !views[1].trusted);
     assert_eq!(views[1].number, device_key_number(&me.public_key));
     assert_eq!(
