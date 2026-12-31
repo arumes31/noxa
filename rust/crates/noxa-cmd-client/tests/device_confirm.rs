@@ -9,7 +9,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use noxa_auth::{generate_identity_key_pair, sign_challenge, verify_challenge};
-use noxa_client::e2ee::device_key_number;
+use noxa_client::e2ee::{DeviceWarning, device_key_number};
 use noxa_client::identity::{Identity, IdentityManager};
 use noxa_client::runtime::{
     ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
@@ -38,6 +38,11 @@ struct Phone {
     listed_ed25519: Option<String>,
     /// Lists these devices instead of this desktop's real entry.
     desktop_rows: Option<fn(DeviceInfo) -> Vec<DeviceInfo>>,
+    /// The ID, if not "phone".
+    id: Option<String>,
+    /// The device list, or the signed directory too, leaves it out.
+    unlisted: bool,
+    undirected: bool,
     /// Answers a confirmation with success without keeping it.
     drops_approvals: bool,
     endorsements: usize,
@@ -87,6 +92,7 @@ async fn serve(
             let req = decode::<KeyRequest>(Some(&frame)).unwrap();
             assert_eq!(req.unique_id, principal);
             let p = phone.lock().unwrap().clone();
+            let undirected = p.undirected;
             encode(
                 MSG_KEY_RESPONSE,
                 &KeyResponse {
@@ -101,7 +107,7 @@ async fn serve(
                             ..Default::default()
                         },
                         DmDevice {
-                            device_id: "phone".to_owned(),
+                            device_id: p.id.unwrap_or("phone".to_owned()),
                             kind: "web".to_owned(),
                             ed25519_public: p.ed25519,
                             x25519_public: p.x25519,
@@ -109,7 +115,10 @@ async fn serve(
                             approval_signature: p.approval,
                             ..Default::default()
                         },
-                    ],
+                    ]
+                    .into_iter()
+                    .filter(|d| d.first_device || !undirected)
+                    .collect(),
                     ..Default::default()
                 },
             )
@@ -118,7 +127,7 @@ async fn serve(
             let mut p = phone.lock().unwrap();
             let shown = p.listed_ed25519.clone().unwrap_or(p.ed25519.clone());
             let info = DeviceInfo {
-                device_id: "phone".to_owned(),
+                device_id: p.id.clone().unwrap_or("phone".to_owned()),
                 name: "Phone".to_owned(),
                 kind: "web".to_owned(),
                 fingerprint: key_fingerprint(&shown),
@@ -146,7 +155,9 @@ async fn serve(
                 };
                 let rows = p.desktop_rows.unwrap_or(|own| vec![own]);
                 res.devices = rows(own);
-                res.devices.push(info);
+                if !p.unlisted {
+                    res.devices.push(info);
+                }
             } else if req.action == DEVICE_ACTION_REVOKE {
                 p.revocations.push(req);
                 res.action = "refused".to_owned();
@@ -432,7 +443,7 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
         ..Phone::default()
     };
     reload(&mut bridge).await;
-    assert!(phone_row(&bridge).unwrap().other_key);
+    assert!(phone_row(&bridge).unwrap().warning.is_some());
     bridge.dispatch_ui_action(UiAction::RevokeDevice("phone".to_owned()));
     wait_for(&mut bridge, "the refusal for a second computer", |b| {
         toasts(b, "Device revocation failed") == 1
@@ -442,7 +453,7 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     assert!(all.iter().any(|t| t.body.contains("all computers of your")));
     assert_eq!(phone.lock().unwrap().revocations.len(), 1);
     reload(&mut bridge).await;
-    assert!(phone_row(&bridge).unwrap().other_key);
+    assert!(phone_row(&bridge).unwrap().warning.is_some());
 
     // The list shows another key than the one that was signed: only a
     // comparison, with the number of the signed key, and never a confirmation.
@@ -453,7 +464,7 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     *phone.lock().unwrap() = signed.clone();
     reload(&mut bridge).await;
     let row = phone_row(&bridge).unwrap().clone();
-    assert!(row.other_key && !row.verified);
+    assert!(row.warning.is_some() && !row.verified);
     assert_eq!(row.fingerprint, device_key_number(&signed.ed25519));
     let refused = toasts(&bridge, "Device not confirmed");
     verify(&mut bridge, &row.fingerprint);
@@ -464,7 +475,8 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     // told that others may still send to it; this desktop stops at once.
     bridge.dispatch_ui_action(UiAction::RevokeDevice("phone".to_owned()));
     wait_for(&mut bridge, "the revocation", |b| {
-        toasts(b, "Device revocation failed") == 1 && phone_row(b).is_some_and(|d| !d.other_key)
+        toasts(b, "Device revocation failed") == 1
+            && phone_row(b).is_some_and(|d| d.warning.is_none())
     })
     .await;
     let all = &bridge.ui_state().toasts;
@@ -481,6 +493,54 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     );
     verify_challenge(&own_public, &transcript, &revocation.signature).unwrap();
     assert!(!phone_row(&bridge).unwrap().verified);
+
+    // A tablet was confirmed. Then the server hides it: from the list, and from
+    // the signed directory as well. It stays visible, with its own number.
+    bridge.ui_state_mut().toasts.clear();
+    let tablet = new_phone(&principal);
+    let transcript =
+        device_approval_transcript(&principal, "desktop", &tablet.ed25519, &tablet.x25519);
+    let tablet = Phone {
+        id: Some("tablet".to_owned()),
+        approval: sign_challenge(&own_private, &transcript).unwrap().to_vec(),
+        ..tablet
+    };
+    *phone.lock().unwrap() = tablet.clone();
+    reload(&mut bridge).await;
+    let hidden = format!("hidden:{}", device_key_number(&tablet.ed25519));
+    let row = |b: &ClientUiBridge| {
+        let rows = &b.ui_state().settings_draft.linked_devices;
+        rows.iter().find(|d| d.device_id == hidden).cloned()
+    };
+    assert_eq!(row(&bridge), None);
+    phone.lock().unwrap().unlisted = true;
+    reload(&mut bridge).await;
+    let shown = row(&bridge).unwrap();
+    assert_eq!(shown.warning, Some(DeviceWarning::Hidden));
+    assert_eq!(shown.fingerprint, device_key_number(&tablet.ed25519));
+    phone.lock().unwrap().undirected = true;
+    reload(&mut bridge).await;
+    let warning = row(&bridge).unwrap().warning;
+    assert_eq!(warning, Some(DeviceWarning::HiddenGone));
+
+    // Its revocation is signed over the keys it was confirmed with.
+    bridge.dispatch_ui_action(UiAction::RevokeDevice(hidden.clone()));
+    wait_for(&mut bridge, "the revocation of the hidden tablet", |b| {
+        toasts(b, "Device revocation failed") == 1 && row(b).is_none()
+    })
+    .await;
+    let revocation = phone.lock().unwrap().revocations.pop().unwrap();
+    assert_eq!(revocation.device_id, "tablet");
+    let transcript = device_revocation_transcript(
+        &principal,
+        "desktop",
+        "tablet",
+        &tablet.ed25519,
+        &tablet.x25519,
+        revocation.revoked_at,
+        DEVICE_REVOCATION_REASON_USER,
+    );
+    verify_challenge(&own_public, &transcript, &revocation.signature).unwrap();
 
     server.abort();
     bridge.shutdown().await;

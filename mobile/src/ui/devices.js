@@ -3,7 +3,7 @@
 // messages to it, back up this device's keys and the server bookmark list.
 import { app } from "../app.js";
 import { backupFileName, exportBackup } from "../core/backup.js";
-import { checkedDevices, copyHistory, endorseDevice, isThisDevice, listDevices, needsConfirmation, numberLines, numberOf, ownDeviceListed, renameDevice } from "../core/devices.js";
+import { checkedDevices, copyHistory, endorseDevice, isThisDevice, listDevices, needsConfirmation, numberLines, numberOf, ownDeviceListed, renameDevice, revokeDevice } from "../core/devices.js";
 import { addServer, appURL, fetchServerInfo, listServers, normalizeServer, removeServer } from "../core/servers.js";
 import { get as setting, set as setSettings } from "../core/settings.js";
 import { t } from "../i18n.js";
@@ -77,7 +77,7 @@ export async function confirmFlow(session, device) {
         { label: t("acct.confirm"), value: true, primary: true }, { label: t("acct.cancel"), value: false }]);
     if (!ok) return false;
     try {
-        await endorseDevice(session, device, number);
+        await endorseDevice(session, device, number, known => app.dm.rememberDevices([known]));
     } catch (error) {
         toast(t("common.error", { error: error.message }), "warn");
         return false;
@@ -125,6 +125,25 @@ export function deviceRow(session, device, { canVouch, refresh, revokeButton, nu
         h("div", { class: "acct-row-actions" }, actions));
 }
 
+/** A device of this account that the server does not list as it should (dm.hiddenDevices). */
+async function hiddenRow(session, device, refresh) {
+    const number = await numberOf(session, device);
+    return h("li", { class: "acct-device" },
+        h("div", { class: "row" },
+            h("span", { class: "row-main" },
+                h("span", { class: "row-title" }, t("acct.hidden")),
+                h("p", { class: "error", role: "alert" }, t(`acct.hidden.${device.reason}`)))),
+        h("div", { class: "acct-row-actions" },
+            h("button", { class: "btn", type: "button", onclick: () => sheet(t("acct.compare"), t("acct.compareBody", { number: numberLines(number) }), [{ label: t("acct.close"), value: true }]) }, t("acct.compare")),
+            h("button", { class: "btn btn-danger", type: "button", onclick: async () => {
+                if (!await sheet(t("settings.revoke"), t("acct.hidden"), [{ label: t("settings.revoke"), value: true, danger: true }, { label: t("acct.cancel"), value: false }])) return;
+                await revokeDevice(session, device, app.dm).catch(error => error.code === "revoke_refused"
+                    ? sheet(t("settings.revoke"), t("acct.revokeRefused", { error: error.message }), [{ label: t("acct.close"), value: true, primary: true }])
+                    : toast(error.message, "warn"));
+                refresh();
+            } }, t("settings.revoke"))));
+}
+
 /** Downloads a passphrase-protected backup of this device's keys. */
 export async function backupFlow() {
     const values = await formSheet({
@@ -162,7 +181,13 @@ export async function renderDeviceList(session, list, { revokeButton, refresh })
     // A phone linked by typed code cannot check signatures: say why it offers less.
     const reason = !checked && !ownWrong && session.uniqueID && app.dm ? [h("li", { class: "acct-device" }, h("p", { class: "hint" }, t("acct.notTrustedHere")))] : [];
     const warning = ownWrong ? [h("li", { class: "acct-device" }, h("p", { class: "error", role: "alert" }, t("acct.ownKeyWrong")))] : [];
-    list.replaceChildren(...warning, ...reason, ...devices.map((device, i) => deviceRow(session, device, { canVouch: checked && !ownWrong, refresh, revokeButton: revokeButton(device), number: numbers[i] })));
+    let hidden;
+    try {
+        hidden = await Promise.all((await app.dm?.hiddenDevices(listed) || []).map(device => hiddenRow(session, device, refresh)));
+    } catch {
+        hidden = [h("li", { class: "acct-device" }, h("p", { class: "error", role: "alert" }, t("acct.hiddenUnknown")))];
+    }
+    list.replaceChildren(...warning, ...reason, ...hidden, ...devices.map((device, i) => deviceRow(session, device, { canVouch: checked && !ownWrong, refresh, revokeButton: revokeButton(device), number: numbers[i] })));
     return { devices, passkeys };
 }
 

@@ -17,6 +17,7 @@ pub mod dm_devices;
 pub mod dm_disappearing;
 pub mod dm_history_copy;
 pub mod dm_identity_trust;
+pub mod known_devices;
 pub mod media_e2ee;
 pub mod nacl;
 pub mod olm_directory;
@@ -49,14 +50,14 @@ pub use device_revocations::{
 };
 pub use devices::{
     DEVICE_ACTIVITY_INTERVAL, DeviceEventView, DeviceLinkKeys, DeviceLinkState, DeviceLinkView,
-    DeviceView, ERR_DEVICES_UNSUPPORTED, ProcessedDeviceEvent, build_activity_request,
-    build_cancel_device_link_request, build_confirm_device_request, build_create_link_request,
-    build_decide_device_link_request, build_device_link_view, build_list_devices_request,
-    build_publish_key_claim_request, build_rename_device_request, build_report_read_request,
-    build_signed_revoke_request, connected_host, device_key_number, device_label, device_link_qr,
-    hidden_key_revoke_error, listed_keys, mark_trusted_devices, mark_unconfirmed_devices,
-    own_device_listed, process_device_event, same_host, shared_key_revoke_error,
-    valid_claimed_device_keys,
+    DeviceView, DeviceWarning, ERR_DEVICES_UNSUPPORTED, ProcessedDeviceEvent,
+    build_activity_request, build_cancel_device_link_request, build_confirm_device_request,
+    build_create_link_request, build_decide_device_link_request, build_device_link_view,
+    build_list_devices_request, build_publish_key_claim_request, build_rename_device_request,
+    build_report_read_request, build_signed_revoke_request, connected_host, device_key_number,
+    device_label, device_link_qr, hidden_key_revoke_error, listed_keys, mark_trusted_devices,
+    mark_unconfirmed_devices, own_device_listed, process_device_event, same_host,
+    shared_key_revoke_error, valid_claimed_device_keys,
 };
 pub use dm_binding::{
     ERR_DEVICE_UNCONFIRMED, encrypt_failure, is_recipient_devices_stale, is_recipient_key_stale,
@@ -97,6 +98,7 @@ pub use dm_identity_trust::{
     PEER_CONFIRMATION_TIMEOUT, PeerChangeConfirmer, PeerConfirmationRegistry, PinTarget,
     read_dm_pin,
 };
+pub use known_devices::{KnownDevicesStore, hidden_devices};
 pub use media_e2ee::{
     DOORBELL_DRAIN_INTERVAL, ERR_CONNECTION_BENCHMARK_E2EE, ERR_MEDIA_KEY_SCOPE,
     ERR_MEDIA_KEY_TARGET, MEDIA_KEY_CONTROL_KIND, MediaControlScope, MediaE2eeStatus, MediaKeyDiag,

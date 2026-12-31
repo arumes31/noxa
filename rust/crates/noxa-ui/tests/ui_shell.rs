@@ -7,6 +7,7 @@ use egui::{
     Color32, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId,
     accesskit::Role, vec2,
 };
+use noxa_client::e2ee::DeviceWarning;
 use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus, validate_settings};
 use noxa_ui::{
     ANIMATION_FPS, ActiveCallState, AdminRoleEntry, AdminTab, AnimationClock, AttachmentItem,
@@ -599,7 +600,7 @@ fn headless_renders_workspace_10k_messages_dm_stage_and_all_modals() {
         fingerprint: "ED25519:abcd1234".to_owned(),
         is_current: false,
         verified: true,
-        other_key: true,
+        warning: Some(DeviceWarning::OtherKey),
         last_seen: "Just now".to_owned(),
     });
     state.dialog = DialogState::Settings;
@@ -2789,7 +2790,7 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         last_seen: "just now".to_owned(),
         is_current: false,
         verified: false,
-        other_key: false,
+        warning: None,
     });
     state.settings_draft.linked_devices.push(LinkedDeviceEntry {
         device_id: "this-device".to_owned(),
@@ -5628,7 +5629,7 @@ fn a_device_listed_with_another_key_can_be_compared_but_never_confirmed() {
             ..device("desktop")
         },
         LinkedDeviceEntry {
-            other_key: true,
+            warning: Some(DeviceWarning::OtherKey),
             ..device("phone")
         },
     ];

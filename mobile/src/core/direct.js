@@ -5,7 +5,7 @@
 // this device arrive live or from the server's per-device spool. History
 // is kept in IndexedDB, encrypted with the database key.
 import { Stores, currentFence, getSealed, keys, putSealedIn, updateSealed } from "./db.js";
-import { fromBase64, keyFingerprint, openDM, sealDM, toBase64 } from "./crypto.js";
+import { fromBase64, keyFingerprint, openDM, publicKeyPEM, sealDM, toBase64 } from "./crypto.js";
 import { MAX_LISTED_REVOCATIONS, ed25519FromPEM, keyCertifiesUID, mergeRevocationPins, parseKeyRecord, trustedDevices, verifyRevocations, withoutRevokedApprovers, withoutRevokedPins } from "./dm-trust.js";
 import { Msg } from "./frame.js";
 import { ProtocolError } from "./connection.js";
@@ -20,7 +20,11 @@ const HISTORY_IMPORTS = "history-imports";
 const MAX_HISTORY_DIGESTS = 4096;
 /** Completed transfer IDs remembered (a replay of a completed transfer imports nothing). */
 const MAX_HISTORY_TRANSFERS = 1024;
+/** The devices of this account that were once verified here (with uid), in Stores.pins. */
+const knownDevicesKey = uid => `${uid}\nknown-devices`;
 const HISTORY_PROVENANCE = new Set(["authenticated", "transferred"]);
+
+const sameDevice = (a, b) => a.device_id === b.device_id && a.signing === b.signing && a.x25519 === b.x25519;
 
 async function chunkDigest(data) {
     const bytes = new TextEncoder().encode(data);
@@ -602,6 +606,8 @@ export class DirectMessages extends EventTarget {
             }
             entry.fingerprint = fingerprint;
         }
+        // Tried again with every lookup; until it is stored, this tab knows it.
+        if (own) await this.rememberDevices(entry.devices, signingKey).catch(() => {});
         await this.#assertActive();
         this.directory.set(uid, entry);
         return entry;
@@ -643,6 +649,55 @@ export class DirectMessages extends EventTarget {
         // key (the principal is derived from it), so every desktop of the
         // account, first or secondary, approves with the root key itself.
         return { signingKey: null, encryptionKey: null, block: ownRootMismatch() };
+    }
+
+    #known = [];
+
+    /**
+     * Keeps verified devices of this account for good, so that the server cannot
+     * make one vanish (hiddenDevices). Devices with the account key itself are
+     * the account's desktops: nobody else can sign as one, so they are left out.
+     * Rejects when they could not be stored.
+     */
+    async rememberDevices(devices, rootKey = this.directory.get(this.ownUID)?.signingKey) {
+        // Nor this device itself, under whatever ID the server lists it.
+        const shared = [rootKey, this.identity?.edPublic].filter(Boolean).map(toBase64);
+        const missing = known => devices.map(d => ({ device_id: d.deviceID, kind: d.kind || "", signing: toBase64(d.signingKey), x25519: toBase64(d.x25519) }))
+            .filter(d => !shared.includes(d.signing) && d.device_id !== this.deviceID && !known.some(k => sameDevice(k, d)));
+        this.#known.push(...missing(this.#known));
+        if (!this.#known.length) return;
+        await updateSealed(Stores.pins, knownDevicesKey(this.ownUID), stored => {
+            const added = this.#known.filter(d => !(stored || []).some(k => sameDevice(k, d)));
+            return added.length ? [...(stored || []), ...added] : undefined;
+        }, await this.#fence);
+    }
+
+    /**
+     * Devices that were once verified for this account and that the server's
+     * device list (listed) does not show with the same keys, though this account
+     * never recorded their revocation, as listed devices with their verified
+     * keys, hidden: true and a reason. The reason is "directory" while messages are still sealed to it,
+     * "rekeyed" when its ID is listed with another key, otherwise "gone".
+     * Rejects when the stored record cannot be read.
+     */
+    async hiddenDevices(listed) {
+        const own = await this.devicesOf(this.ownUID, { refresh: true }).catch(() => null);
+        await this.#assertActive();
+        const stored = await getSealed(Stores.pins, knownDevicesKey(this.ownUID)) || [];
+        const known = [...stored, ...this.#known.filter(d => !stored.some(k => sameDevice(k, d)))];
+        const revoked = (await this.#read(Stores.pins, this.ownUID))?.revoked || [];
+        const shown = listed.filter(d => !d.revoked_at).map(d => {
+            const key = ed25519FromPEM(d.ed25519_public_key || "");
+            return { device_id: d.device_id, signing: key ? toBase64(key) : "", x25519: d.x25519_public_key || "" };
+        });
+        return known.filter(d => !revoked.some(p => p.device_id === d.device_id || p.key === d.signing)
+            // A server that shares no keys can only be asked for the ID.
+            && !shown.some(l => l.signing || l.x25519 ? l.signing === d.signing && l.x25519 === d.x25519 : l.device_id === d.device_id))
+            .map(d => ({ device_id: d.device_id, kind: d.kind, ed25519_public_key: publicKeyPEM(fromBase64(d.signing)), x25519_public_key: d.x25519, hidden: true,
+                reason: own?.devices.some(t => toBase64(t.signingKey) === d.signing && t.x25519B64 === d.x25519) ? "directory"
+                    : shown.some(l => l.device_id === d.device_id) ? "rekeyed" : "gone" }))
+            // The row of the listed device says this itself (checkedDevices).
+            .filter(d => d.reason !== "directory" || !shown.some(l => l.signing && l.device_id === d.device_id));
     }
 
     /** Records that this account revoked one of its devices (raw signing key): nothing is sealed to it any more. */

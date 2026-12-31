@@ -15,11 +15,12 @@ use noxa_client::KeyProtector;
 use noxa_client::app::chat_tools::ChatOutboxEntry;
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
-    DmDeviceCache, DmTrustStore, DmTrustedDevice, E2eeDiagnostics, ERR_DM_DEVICES_UNVERIFIED,
-    ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, MediaKeyEvent,
-    OwnDeviceRevocations, OwnRevocationsStore, PEER_CONFIRMATION_TIMEOUT, PinTarget, PubKeyCache,
-    RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore, UnreadableStore,
-    UnreadableUpdate, apply_device_revocations, build_dm_copies, contact_safety_number,
+    DeviceWarning, DmDeviceCache, DmTrustStore, DmTrustedDevice, E2eeDiagnostics,
+    ERR_DM_DEVICES_UNVERIFIED, ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, KnownDevicesStore,
+    LegacyDmReplay, MediaKeyEvent, OwnDeviceRevocations, OwnRevocationsStore,
+    PEER_CONFIRMATION_TIMEOUT, PinTarget, PubKeyCache, RATCHET_CIPHER_DESCRIPTION,
+    RevocationNoticeTracker, SignedRevocationsStore, UnreadableStore, UnreadableUpdate,
+    apply_device_revocations, build_dm_copies, contact_safety_number, hidden_devices,
     media_key_event_from_control, open_device_copy_with, open_dm, pinned_safety_number, seal_dm,
     sync_own_revocations_on_start, verify_dm_devices, without_own_revoked_devices,
     without_pinned_revocations, without_revoked_approvers,
@@ -35,8 +36,8 @@ use noxa_client::ratchet::{
 };
 use noxa_client::runtime::{BoxFuture, ConnError, ConnManager, SessionSnapshot};
 use noxa_netproto::{
-    ChatBroadcast, ChatSend, DM_ACTION_DELETE, Frame, KeyRequest, KeyResponse, MSG_KEY_REQUEST,
-    MSG_KEY_RESPONSE, MSG_OLM_ADMISSION_REQUEST, MSG_OLM_ADMISSION_RESULT,
+    ChatBroadcast, ChatSend, DM_ACTION_DELETE, DeviceInfo, Frame, KeyRequest, KeyResponse,
+    MSG_KEY_REQUEST, MSG_KEY_RESPONSE, MSG_OLM_ADMISSION_REQUEST, MSG_OLM_ADMISSION_RESULT,
     MSG_OLM_DIRECTORY_REQUEST, MSG_OLM_DIRECTORY_RESULT, MessageType, OlmAdmissionRequest,
     OlmAdmissionResult, OlmDirectoryRequest, OlmDirectoryResult, REQUEST_RATE_LIMIT_MESSAGE,
     WireEncode, decode,
@@ -109,6 +110,7 @@ pub struct HostE2eeHooks {
     config_dir: PathBuf,
     trust: Arc<DmTrustStore>,
     own_revocations: Arc<OwnRevocationsStore>,
+    known_devices: KnownDevicesStore,
     signed_revocations: Arc<SignedRevocationsStore>,
     unreadable: UnreadableStore,
     revocation_notices: Arc<RevocationNoticeTracker>,
@@ -177,6 +179,7 @@ impl HostE2eeHooks {
             config_dir: dir,
             trust,
             own_revocations: Arc::new(OwnRevocationsStore::new()),
+            known_devices: KnownDevicesStore::default(),
             signed_revocations: Arc::new(SignedRevocationsStore::new()),
             unreadable: UnreadableStore::default(),
             revocation_notices: Arc::new(RevocationNoticeTracker::new()),
@@ -792,7 +795,22 @@ impl HostE2eeHooks {
             &verified_pin,
         );
         if uid == own_uid {
-            Ok(without_own_revoked_devices(devices, &own_revoked))
+            let devices = without_own_revoked_devices(devices, &own_revoked);
+            // Those with the account's key are its computers: nobody else can
+            // sign as one.
+            let others: Vec<DmTrustedDevice> = devices
+                .iter()
+                .filter(|d| d.signing.as_slice() != signing && d.device_id != snap.device_id)
+                .cloned()
+                .collect();
+            if let Err(err) =
+                self.known_devices
+                    .remember(&self.trust, &identity, &snap.addr, uid, &others)
+            {
+                // Kept in memory; the device page reports an unreadable record.
+                warn!(error = %err, "devices: recording the verified devices failed");
+            }
+            Ok(devices)
         } else {
             Ok(devices)
         }
@@ -1433,6 +1451,47 @@ impl E2eeAppHook for HostE2eeHooks {
         force: bool,
     ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
         Box::pin(async move { self.fetch_verified_dm_devices(cm, epoch, uid, force).await })
+    }
+
+    fn remember_own_device(
+        &self,
+        cm: &ConnManager,
+        principal: &str,
+        device: &DmTrustedDevice,
+    ) -> Result<(), String> {
+        self.known_devices
+            .remember(
+                &self.trust,
+                &cm.identity()?,
+                &cm.session_snapshot().addr,
+                principal,
+                std::slice::from_ref(device),
+            )
+            .map_err(|e| format!("this desktop could not record the device: {e}"))
+    }
+
+    fn hidden_own_devices(
+        &self,
+        cm: &ConnManager,
+        principal: &str,
+        listed: &[DeviceInfo],
+        trusted: &[DmTrustedDevice],
+    ) -> Result<Vec<(DmTrustedDevice, DeviceWarning)>, String> {
+        let identity = cm.identity()?;
+        let addr = cm.session_snapshot().addr;
+        let Some(known) = self
+            .known_devices
+            .load(&self.trust, &identity, &addr, principal)?
+        else {
+            return Ok(Vec::new());
+        };
+        let own_revoked = self
+            .own_revocations
+            .load(&self.trust, &identity, &addr, principal)?;
+        let pins = self
+            .signed_revocations
+            .load_pins(&self.trust, &identity, &addr, principal)?;
+        Ok(hidden_devices(&known, listed, trusted, &own_revoked, &pins))
     }
 
     fn diagnostics<'a>(

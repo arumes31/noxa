@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use noxa_client::app::DeviceList;
-use noxa_client::e2ee::{DeviceView, device_label};
+use noxa_client::e2ee::{DeviceView, DeviceWarning, device_label};
 use noxa_netproto::DeviceInfo;
 use noxa_ui::{ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone};
 use zeroize::Zeroizing;
@@ -61,22 +61,30 @@ impl ClientUiBridge {
                 devices,
                 own_number,
                 own_key_differs,
+                hidden_unknown,
             }) => {
+                self.ui_state.settings_draft.hidden_devices_unknown = hidden_unknown;
                 self.ui_state.settings_draft.own_key_warning =
                     own_key_differs.then(|| own_number.clone());
                 self.ui_state.settings_draft.own_device_number = own_number;
                 self.ui_state.settings_draft.linked_devices = devices
                     .iter()
-                    .map(
-                        |DeviceView {
-                             info: d,
-                             number,
-                             trusted,
-                             other_key,
-                             ..
-                         }| LinkedDeviceEntry {
-                            device_id: d.device_id.clone(),
-                            label: device_label(if d.name.is_empty() { &d.kind } else { &d.name }),
+                    .map(|view| {
+                        let DeviceView {
+                            info: d,
+                            number,
+                            trusted,
+                            warning,
+                            ..
+                        } = view;
+                        LinkedDeviceEntry {
+                            device_id: view.row_id(),
+                            label: match warning {
+                                None | Some(DeviceWarning::OtherKey) => {
+                                    device_label(if d.name.is_empty() { &d.kind } else { &d.name })
+                                }
+                                Some(_) => "Device missing from the server's list".to_owned(),
+                            },
                             // This device's own number stands above the list,
                             // apart from everything the server says.
                             fingerprint: if d.current {
@@ -90,10 +98,10 @@ impl ClientUiBridge {
                                 String::new()
                             },
                             is_current: d.current,
-                            other_key: *other_key,
+                            warning: *warning,
                             verified: *trusted && !(d.current && own_key_differs),
-                        },
-                    )
+                        }
+                    })
                     .collect();
                 self.device_views = (tab_id, devices);
             }
@@ -124,7 +132,10 @@ impl ClientUiBridge {
                 }
                 self.push_toast(
                     "Device revoked",
-                    &format!("Revoked linked device {device_id}"),
+                    &match device_id.strip_prefix("hidden:") {
+                        Some(number) => format!("Revoked the device with the number {number}"),
+                        None => format!("Revoked linked device {device_id}"),
+                    },
                     ToastTone::Success,
                 );
             }
@@ -239,14 +250,16 @@ impl ClientUiBridge {
             .unwrap_or_default();
         let view = (!tab_id.is_empty() && self.device_views.0 == tab_id)
             .then(|| self.device_views.1.iter())
-            .and_then(|mut views| views.find(|v| v.info.device_id == device_id))
+            .and_then(|mut views| views.find(|v| v.row_id() == device_id))
             .cloned();
         let refused = match &view {
             _ if self.ui_state.settings_draft.own_key_warning.is_some() => Some(
                 "The server lists a wrong key for this device. See the warning above the list.",
             ),
             None => Some("Open the device list again, then compare the number once more."),
-            Some(v) if v.trusted || v.other_key => Some("This device is already confirmed."),
+            Some(v) if v.trusted || v.warning.is_some() => {
+                Some("This device is already confirmed.")
+            }
             Some(v) if fingerprint.is_empty() || v.number != fingerprint => {
                 Some("The device's key changed since its number was shown. Compare it again.")
             }
@@ -421,13 +434,16 @@ impl ClientUiBridge {
         let repaint_ctx = Arc::clone(&self.repaint_ctx);
         let shown = (self.device_views.0 == tab_id)
             .then(|| self.device_views.1.iter())
-            .and_then(|mut views| views.find(|v| v.info.device_id == device_id))
-            .map(|v| v.info.clone());
+            .and_then(|mut views| views.find(|v| v.row_id() == device_id))
+            .cloned();
+        let server_id = shown
+            .as_ref()
+            .map_or_else(|| device_id.clone(), |v| v.info.device_id.clone());
         let dev_for_task = device_id.clone();
         let tab_for_task = tab_id.clone();
         let _ = self.spawn_task(async move {
             let result = app
-                .revoke_device_for_tab(&tab_for_task, &dev_for_task, shown.as_ref())
+                .revoke_device_for_tab(&tab_for_task, &server_id, shown.as_ref())
                 .await;
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(

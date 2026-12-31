@@ -22,7 +22,7 @@ pub const ERR_DM_DEVICES_UNVERIFIED: &str =
     "the contact's device list does not match their verified identity";
 
 /// One device whose keys chain to the account's pinned identity (`dmTrustedDevice`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DmTrustedDevice {
     pub device_id: String,
     pub kind: String,

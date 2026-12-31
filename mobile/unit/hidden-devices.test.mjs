@@ -1,0 +1,136 @@
+// A device this account once verified never vanishes silently: not when the
+// server leaves it out of the device list, out of both lists, lists it with
+// another key or keeps its revocation to itself.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { installFakeIndexedDB } from "./fake-idb.mjs";
+installFakeIndexedDB();
+const { Stores, getSealed, openDB, run } = await import("../src/core/db.js");
+const { DirectMessages } = await import("../src/core/direct.js");
+const { deviceKeyClaimTranscript, generateIdentity, keyClaimRef, keyFingerprint, publicKeyPEM, sign, toBase64 } = await import("../src/core/crypto.js");
+const { approvalTranscript, revocationTranscript, signKeyRecord } = await import("../src/core/dm-trust.js");
+const { linkBindingTranscript } = await import("../src/core/link-binding.js");
+const { checkedDevices, endorseDevice, numberOf, revokeDevice } = await import("../src/core/devices.js");
+
+const BINDING = "tls-sha256:" + "ab".repeat(32);
+let n = 0;
+
+/** This phone, its account's desktop and a tablet the phone confirmed. */
+function account() {
+    const uid = "alice" + ++n, desktop = generateIdentity(), phone = generateIdentity(), tablet = generateIdentity();
+    const entry = (id, key, approver) => ({ device_id: id, kind: "web", ed25519_public_key: publicKeyPEM(key.edPublic), x25519_public_key: toBase64(key.xPublic),
+        ...(approver ? { approved_by: approver[0], approval_signature: toBase64(sign(approvalTranscript(uid, approver[0], publicKeyPEM(key.edPublic), toBase64(key.xPublic)), approver[1].edSecret)) } : { first_device: true }) });
+    const server = {
+        list: [], revocations: [], refuses: "", requests: [],
+        directory: [entry("desk", desktop), entry("phone", phone, ["desk", desktop]), entry("tablet", tablet, ["phone", phone])],
+    };
+    server.list = server.directory.map(d => ({ ...d, name: d.device_id, current: d.device_id === "phone", confirmed: true }));
+    const statement = toBase64(sign(linkBindingTranscript(uid, "desk", publicKeyPEM(phone.edPublic), toBase64(phone.xPublic), BINDING), desktop.edSecret));
+    const meta = { linkBinding: { binding: BINDING, signature: statement, approverDeviceID: "desk", approverKey: publicKeyPEM(desktop.edPublic), principal: uid },
+        bindingAnchor: keyFingerprint(publicKeyPEM(desktop.edPublic)) };
+    const conn = { open: true, send() {}, request: async (_type, request) => {
+        if (!request.action) return { unique_id: uid, public_key: signKeyRecord(uid, desktop.xPublic, desktop.edSecret), devices: server.directory, revocations: server.revocations };
+        if (request.action === "list") return { action: "list", devices: server.list };
+        server.requests.push(request);
+        if (server.refuses) throw new Error(server.refuses);
+        return { action: request.action };
+    } };
+    const session = Object.assign(new EventTarget(), { conn, identity: phone, uniqueID: uid, deviceID: "phone", nickname: "me" });
+    const open = () => new DirectMessages(session, meta);
+    const drop = (from, id) => { server[from] = server[from].filter(d => d.device_id !== id); };
+    return { uid, desktop, tablet, server, session, open, drop };
+}
+const reasons = async (dm, list) => (await dm.hiddenDevices(list)).map(d => `${d.device_id}:${d.reason}`);
+
+test("a device missing from one list or from both is shown, also after a restart", async () => {
+    const { server, open, drop } = account();
+    const dm = open();
+    assert.deepEqual(await reasons(dm, server.list), []);
+    drop("list", "tablet");
+    assert.deepEqual(await reasons(dm, server.list), ["tablet:directory"]);
+    drop("directory", "tablet");
+    assert.deepEqual(await reasons(dm, server.list), ["tablet:gone"]);
+    assert.deepEqual(await reasons(open(), server.list), ["tablet:gone"]);
+    // A list that calls it revoked proves nothing.
+    assert.deepEqual(await reasons(dm, [...server.list, { device_id: "tablet", revoked_at: 5 }]), ["tablet:gone"]);
+});
+
+test("a device that comes back with another key is shown", async () => {
+    const { server, open, drop } = account();
+    const dm = open();
+    await dm.devicesOf(dm.ownUID);
+    const other = generateIdentity();
+    const list = server.list.map(d => d.device_id === "tablet" ? { ...d, ed25519_public_key: publicKeyPEM(other.edPublic), x25519_public_key: toBase64(other.xPublic) } : d);
+    // While the directory still has the old key, the listed row itself warns.
+    assert.deepEqual(await reasons(dm, list), []);
+    assert.equal(checkedDevices(await dm.devicesOf(dm.ownUID), list).find(d => d.device_id === "tablet").otherKey, true);
+    drop("directory", "tablet");
+    assert.deepEqual(await reasons(dm, list), ["tablet:rekeyed"]);
+});
+
+test("the account's own desktops and a server that shares no keys do not warn", async () => {
+    const { server, open } = account();
+    const dm = open();
+    await dm.devicesOf(dm.ownUID);
+    assert.deepEqual(await reasons(dm, server.list.filter(d => d.device_id !== "desk").map(d => ({ device_id: d.device_id }))), []);
+});
+
+test("a revocation signed on another device ends the warning, a withheld or forged one does not", async () => {
+    const { uid, desktop, tablet, server, open, drop } = account();
+    const dm = open();
+    await dm.devicesOf(uid);
+    drop("list", "tablet");
+    drop("directory", "tablet");
+    assert.deepEqual(await reasons(dm, server.list), ["tablet:gone"], "withheld");
+    const [pem, x] = [publicKeyPEM(tablet.edPublic), toBase64(tablet.xPublic)];
+    const revocation = key => [{ device_id: "tablet", ed25519_public_key: pem, x25519_public_key: x, signer_device_id: "desk", signed_at: 9, reason: "user",
+        signature: toBase64(sign(revocationTranscript(uid, "desk", "tablet", pem, x, 9, "user"), key.edSecret)) }];
+    server.revocations = revocation(generateIdentity());
+    assert.deepEqual(await reasons(dm, server.list), ["tablet:gone"], "forged");
+    server.revocations = revocation(desktop);
+    assert.deepEqual(await reasons(dm, server.list), []);
+    server.revocations = [];
+    assert.deepEqual(await reasons(open(), server.list), [], "recorded for good");
+});
+
+test("revoking a hidden device cuts it off here even when the server refuses", async () => {
+    const { uid, server, session, open, drop } = account();
+    const dm = open();
+    await dm.devicesOf(uid);
+    drop("list", "tablet");
+    const [hidden] = await dm.hiddenDevices(server.list);
+    server.refuses = "device not found";
+    await assert.rejects(revokeDevice(session, hidden, dm), { code: "revoke_refused" });
+    assert.equal(server.requests[0].signature.length, 88, "signed over the verified keys, so that contacts can check it");
+    assert.deepEqual((await dm.devicesOf(uid)).devices.map(d => d.deviceID), ["desk", "phone"], "the directory still has it, but nothing is sealed to it");
+    assert.deepEqual(await reasons(open(), server.list), []);
+});
+
+test("a confirmed device is stored before it is signed; without the record nothing is", async () => {
+    const { uid, server, session, open } = account();
+    const dm = open();
+    await dm.devicesOf(uid);
+    const laptop = generateIdentity(), pem = publicKeyPEM(laptop.edPublic), x = toBase64(laptop.xPublic);
+    const target = { device_id: "laptop", name: "Laptop", ed25519_public_key: pem, x25519_public_key: x, key_claim: toBase64(sign(deviceKeyClaimTranscript(keyClaimRef(uid), pem, x), laptop.edSecret)) };
+    server.list.push(target);
+    const number = await numberOf(session, target);
+    await assert.rejects(endorseDevice(session, target, number, async () => { throw new Error("disk full"); }), /disk full/);
+    assert.equal(server.requests.length, 0, "nothing signed or sent");
+    await endorseDevice(session, target, number, device => dm.rememberDevices([device]));
+    assert.equal(server.requests[0].action, "endorse");
+    server.list = server.list.filter(d => d.device_id !== "laptop");
+    assert.deepEqual(await reasons(open(), server.list), ["laptop:gone"], "the server took the signature and hides the device");
+});
+
+test("a record that cannot be read is reported and never replaced", async () => {
+    const { uid, server, open } = account();
+    const dm = open();
+    await dm.devicesOf(uid);
+    const key = `${uid}\nknown-devices`;
+    assert.equal((await getSealed(Stores.pins, key)).length, 1);
+    const db = await openDB();
+    const broken = { iv: new Uint8Array(12), data: new Uint8Array(32) };
+    await run(db, Stores.pins, "readwrite", store => store.put(broken, key));
+    await assert.rejects(open().hiddenDevices(server.list));
+    assert.deepEqual(await run(db, Stores.pins, "readonly", store => store.get(key)), broken);
+});

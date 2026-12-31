@@ -20,34 +20,35 @@ use noxa_auth::{
 };
 use noxa_client::e2ee::{
     CALL_MEDIA_SCOPE_TYPE, CallMediaStateCache, ContactIdentityChange, DECRYPT_FAILED_TEXT,
-    DM_MODE_DOWNGRADED, DeviceLinkKeys, DeviceLinkState, DeviceRevokedEvent, DeviceView, DmChange,
-    DmDeviceCache, DmDisappearState, DmEntry, DmHistoryContextGuard, DmHistoryHost, DmHistoryStore,
-    DmLog, DmPendingChanges, DmTrustStore, DmTrustedDevice, E2eeController, E2eeTransport,
-    E2eeTransportError, ERR_CALL_MEDIA_SCOPE, ERR_CALL_MEDIA_TARGET, ERR_DEVICE_UNCONFIRMED,
-    ERR_DEVICES_UNSUPPORTED, ERR_DM_CHANGE_NOT_DELIVERED, ERR_DM_CHANGE_NOT_OWN,
-    ERR_DM_HISTORY_CONTEXT_CHANGED, ERR_DM_IDENTITY_CHANGED, ERR_DM_IDENTITY_SUBSTITUTED,
-    ERR_MEDIA_KEY_SCOPE, ERR_MEDIA_KEY_TARGET, FetchClaim, HistoryChunkEnv, LegacyDmReplay,
-    MAX_ASYNC_DECRYPTS, MEDIA_KEY_CONTROL_KIND, MISSING_KEY_TEXT, MediaControlScope, MediaKeyDiag,
-    MediaKeyFailureLimiter, MediaKeyRequest, MediaRosterEntry, OlmTrustExpectation,
-    OwnDeviceRevocations, OwnRevocationsStore, PUB_KEY_CACHE_CAPACITY, PUB_KEY_CACHE_TTL,
-    PeerConfirmationRegistry, PeerKeyLookup, PubKeyCache, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT,
-    RequestFailure, RevocationNoticeTracker, ScopeDecryptWork, ScopeKeyStore, SignedRevocationPin,
-    SignedRevocationsStore, apply_device_revocations, apply_dm_change_entry,
-    apply_ratchet_disappearing_entry, build_confirm_device_request,
-    build_decide_device_link_request, build_dm_copies, build_history_chunks,
-    build_secure_webrtc_offer, build_signed_revoke_request, call_media_target_allowed,
-    check_call_media_key_target, check_media_key_target, connected_host, contact_safety_number,
-    device_key_number, device_label, dm_enc_state, dm_export_messages,
+    DM_MODE_DOWNGRADED, DeviceLinkKeys, DeviceLinkState, DeviceRevokedEvent, DeviceView,
+    DeviceWarning, DmChange, DmDeviceCache, DmDisappearState, DmEntry, DmHistoryContextGuard,
+    DmHistoryHost, DmHistoryStore, DmLog, DmPendingChanges, DmTrustStore, DmTrustedDevice,
+    E2eeController, E2eeTransport, E2eeTransportError, ERR_CALL_MEDIA_SCOPE, ERR_CALL_MEDIA_TARGET,
+    ERR_DEVICE_UNCONFIRMED, ERR_DEVICES_UNSUPPORTED, ERR_DM_CHANGE_NOT_DELIVERED,
+    ERR_DM_CHANGE_NOT_OWN, ERR_DM_HISTORY_CONTEXT_CHANGED, ERR_DM_IDENTITY_CHANGED,
+    ERR_DM_IDENTITY_SUBSTITUTED, ERR_MEDIA_KEY_SCOPE, ERR_MEDIA_KEY_TARGET, FetchClaim,
+    HistoryChunkEnv, KnownDevicesStore, LegacyDmReplay, MAX_ASYNC_DECRYPTS, MEDIA_KEY_CONTROL_KIND,
+    MISSING_KEY_TEXT, MediaControlScope, MediaKeyDiag, MediaKeyFailureLimiter, MediaKeyRequest,
+    MediaRosterEntry, OlmTrustExpectation, OwnDeviceRevocations, OwnRevocationsStore,
+    PUB_KEY_CACHE_CAPACITY, PUB_KEY_CACHE_TTL, PeerConfirmationRegistry, PeerKeyLookup,
+    PubKeyCache, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT, RequestFailure, RevocationNoticeTracker,
+    ScopeDecryptWork, ScopeKeyStore, SignedRevocationPin, SignedRevocationsStore,
+    apply_device_revocations, apply_dm_change_entry, apply_ratchet_disappearing_entry,
+    build_confirm_device_request, build_decide_device_link_request, build_dm_copies,
+    build_history_chunks, build_secure_webrtc_offer, build_signed_revoke_request,
+    call_media_target_allowed, check_call_media_key_target, check_media_key_target, connected_host,
+    contact_safety_number, device_key_number, device_label, dm_enc_state, dm_export_messages,
     dm_history_apply_change_with, dm_history_key, encrypt_failure, generate_keypair,
-    history_messages_since, is_canonical_uuid, is_offered_disappear_option, listed_keys,
-    mark_trusted_devices, mark_unconfirmed_devices, media_e2ee_status, media_e2ee_supported,
-    media_key_event_from_control, media_key_status_line, normalize_dm_encryption,
-    open_device_copy_with, open_dm, open_file, open_file_limited, open_history_chunk, open_scope,
-    own_device_listed, own_direct_message_protocol, parse_device_x25519, process_device_event,
-    process_received_dm_change, ratchet_body_disappearing, ratchet_chat_body_with, read_dm_pin,
-    record_dm_change, reopen_redaction_for_late_edit, same_host, seal_channel_key_anonymous,
-    seal_dm, seal_file, seal_scope, sealed_attachment_size_for_plaintext, secretbox_seal,
-    send_media_key_with, transferable_legacy_entry, transferable_ratchet_entry, unseal_channel_key,
+    hidden_devices, history_messages_since, is_canonical_uuid, is_offered_disappear_option,
+    listed_keys, mark_trusted_devices, mark_unconfirmed_devices, media_e2ee_status,
+    media_e2ee_supported, media_key_event_from_control, media_key_status_line,
+    normalize_dm_encryption, open_device_copy_with, open_dm, open_file, open_file_limited,
+    open_history_chunk, open_scope, own_device_listed, own_direct_message_protocol,
+    parse_device_x25519, process_device_event, process_received_dm_change,
+    ratchet_body_disappearing, ratchet_chat_body_with, read_dm_pin, record_dm_change,
+    reopen_redaction_for_late_edit, same_host, seal_channel_key_anonymous, seal_dm, seal_file,
+    seal_scope, sealed_attachment_size_for_plaintext, secretbox_seal, send_media_key_with,
+    transferable_legacy_entry, transferable_ratchet_entry, unseal_channel_key,
     valid_claimed_device_keys, verify_dm_devices, verify_olm_bundle_evidence, verify_olm_claim,
     verify_reserved_claim, without_own_revoked_devices, without_pinned_revocations,
 };
@@ -1353,7 +1354,7 @@ fn device_linking_sas_approval_binding_and_confirmation() {
     views[1].info.ed25519_public = phone_ed.clone();
     views[1].info.x25519_public = phone_x.clone();
     mark_trusted_devices(&mut views, std::slice::from_ref(&signed));
-    assert!(views[1].other_key && !views[1].trusted);
+    assert!(views[1].warning == Some(DeviceWarning::OtherKey) && !views[1].trusted);
     assert_eq!(views[1].number, device_key_number(&me.public_key));
     assert_eq!(
         listed_keys(&views[1].info),
@@ -3398,4 +3399,104 @@ fn a_missing_key_of_this_device_passes_only_when_every_key_is_missing() {
     assert!(!listed(&list(&phone, &phone), "desktop"));
     assert!(!listed(&list(&own, &phone), "phone"));
     assert!(!listed(&list(&own, &phone), ""));
+}
+
+#[test]
+fn a_confirmed_device_never_vanishes_silently() {
+    let device = |id: &str, key: u8| DmTrustedDevice {
+        device_id: id.to_owned(),
+        kind: "web".to_owned(),
+        x25519: [key; 32],
+        signing: noxa_auth::load_public_key(&gen_identity(id).public_key).unwrap(),
+        first: false,
+    };
+    let info = |d: &DmTrustedDevice| {
+        let view = DeviceView::hidden(d, DeviceWarning::Hidden);
+        assert_eq!(listed_keys(&view.info), Some((d.signing, d.x25519)));
+        view.info
+    };
+    let (tablet, other) = (device("tablet", 7), device("tablet", 9));
+    let known = [tablet.clone()];
+    let none = OwnDeviceRevocations::default();
+    let reason = |listed: &[DeviceInfo], trusted: &[DmTrustedDevice]| {
+        hidden_devices(&known, listed, trusted, &none, &[])
+            .first()
+            .map(|(_, warning)| *warning)
+    };
+    assert_eq!(reason(&[info(&tablet)], &known), None);
+    // Left out of one list, of both, or listed as revoked, which proves nothing.
+    assert_eq!(reason(&[], &known), Some(DeviceWarning::Hidden));
+    assert_eq!(reason(&[], &[]), Some(DeviceWarning::HiddenGone));
+    let mut revoked = info(&tablet);
+    revoked.revoked_at = 5;
+    assert_eq!(reason(&[revoked], &[]), Some(DeviceWarning::HiddenGone));
+    // Back with another key; while the old one is still signed its row warns.
+    let rekeyed = [info(&other)];
+    assert_eq!(reason(&rekeyed, &[]), Some(DeviceWarning::HiddenRekeyed));
+    assert_eq!(reason(&rekeyed, &known), None);
+    // A server that shares no keys.
+    let bare = DeviceInfo {
+        device_id: "tablet".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(reason(&[bare], &[]), None);
+    // A revocation recorded here, or one signed on another device, ends it.
+    let own = OwnDeviceRevocations {
+        devices: vec!["tablet".to_owned()],
+        ..Default::default()
+    };
+    assert!(hidden_devices(&known, &[], &[], &own, &[]).is_empty());
+    let pin = SignedRevocationPin {
+        device_id: "tablet-2".to_owned(),
+        ed25519_public: info(&tablet).ed25519_public,
+        signer_id: "desktop".to_owned(),
+        signed_at: 9,
+    };
+    assert!(hidden_devices(&known, &[], &[], &none, &[pin]).is_empty());
+}
+
+#[test]
+fn the_record_of_confirmed_devices_survives_failed_writes_and_is_never_replaced() {
+    let dir = temp_dir("known-devices");
+    let trust = DmTrustStore::new(&dir, Arc::new(DeletionFence::new()));
+    let me = gen_identity("me");
+    let addr = "known.invalid:9987";
+    let device = |id: &str| DmTrustedDevice {
+        device_id: id.to_owned(),
+        kind: String::new(),
+        x25519: [7; 32],
+        signing: [8; 32],
+        first: false,
+    };
+    let ids = |store: &KnownDevicesStore| {
+        let known = store.load(&trust, &me, addr, "me").unwrap().unwrap();
+        known.into_iter().map(|d| d.device_id).collect::<Vec<_>>()
+    };
+    let store = KnownDevicesStore::default();
+    assert_eq!(store.load(&trust, &me, addr, "me").unwrap(), None);
+    store
+        .remember(&trust, &me, addr, "me", &[device("phone")])
+        .unwrap();
+    assert_eq!(ids(&KnownDevicesStore::default()), ["phone"]);
+
+    // The file cannot be read or written: an error, and the file stays as it is.
+    let records = dir.join("dm-identities");
+    let file = std::fs::read_dir(&records)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"broken").unwrap();
+    assert!(store.load(&trust, &me, addr, "me").is_err());
+    let failed = store.remember(&trust, &me, addr, "me", &[device("tablet")]);
+    assert!(failed.is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"broken");
+
+    // What was not written is still known, and is written with the next one.
+    std::fs::write(&file, good).unwrap();
+    assert_eq!(ids(&store), ["phone", "tablet"]);
+    store.remember(&trust, &me, addr, "me", &[]).unwrap();
+    assert_eq!(ids(&KnownDevicesStore::default()), ["phone", "tablet"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

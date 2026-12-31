@@ -76,6 +76,19 @@ impl fmt::Debug for DeviceLinkView {
     }
 }
 
+/// What is wrong with how the server lists one of the account's devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceWarning {
+    /// This account signed another key for it than the server lists.
+    OtherKey,
+    /// The list leaves it out, but messages are still sealed to it.
+    Hidden,
+    /// It was confirmed once; its ID is now listed with another key.
+    HiddenRekeyed,
+    /// It was confirmed once; no list shows it and no signed removal exists.
+    HiddenGone,
+}
+
 /// One row of the "PWA / Mobile login" device list (`DeviceView`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DeviceView {
@@ -86,9 +99,38 @@ pub struct DeviceView {
     /// Set by [`mark_trusted_devices`]: a signature of this account covers
     /// exactly the listed keys. Never taken from the server's own flags.
     pub trusted: bool,
-    /// Set by [`mark_trusted_devices`]: this account signed another key for this
-    /// device than the server lists. `info` then carries the signed keys.
-    pub other_key: bool,
+    /// `info` then carries the keys this account signed, not the listed ones.
+    pub warning: Option<DeviceWarning>,
+}
+
+impl DeviceView {
+    /// The row's name in the interface. A hidden device can have the ID of a
+    /// listed one, so its number stands in for it.
+    #[must_use]
+    pub fn row_id(&self) -> String {
+        match self.warning {
+            None | Some(DeviceWarning::OtherKey) => self.info.device_id.clone(),
+            Some(_) => format!("hidden:{}", self.number),
+        }
+    }
+
+    /// The row of a device the server does not list as it should.
+    #[must_use]
+    pub fn hidden(device: &DmTrustedDevice, warning: DeviceWarning) -> Self {
+        let (ed25519_public, x25519_public) = device_key_texts(device);
+        Self {
+            info: DeviceInfo {
+                device_id: device.device_id.clone(),
+                kind: device.kind.clone(),
+                ed25519_public,
+                x25519_public,
+                ..Default::default()
+            },
+            number: device_number(&device.signing),
+            warning: Some(warning),
+            ..Default::default()
+        }
+    }
 }
 
 /// Device event plus what this client computed for it (`deviceEventView`).
@@ -428,7 +470,7 @@ pub fn mark_trusted_devices(views: &mut [DeviceView], trusted: &[DmTrustedDevice
             && !d.ed25519_public.is_empty()
             && listed_keys(d) != Some((t.signing, t.x25519))
         {
-            v.other_key = true;
+            v.warning = Some(DeviceWarning::OtherKey);
             v.number = device_number(&t.signing);
             (d.ed25519_public, d.x25519_public) = device_key_texts(t);
             continue;

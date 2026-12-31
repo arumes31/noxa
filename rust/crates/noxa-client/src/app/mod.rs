@@ -46,13 +46,13 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::e2ee::{
-    DeviceEventView, DeviceLinkState, DeviceLinkView, DeviceView, DmHistoryContextGuard,
-    DmPendingChanges, DmTrustedDevice, E2eeDiagnostics, ERR_DEVICES_UNSUPPORTED,
-    build_cancel_device_link_request, build_confirm_device_request, build_create_link_request,
-    build_decide_device_link_request, build_device_link_view, build_list_devices_request,
-    build_signed_revoke_request, device_key_number, hidden_key_revoke_error, listed_keys,
-    mark_trusted_devices, mark_unconfirmed_devices, own_device_listed, process_device_event,
-    shared_key_revoke_error,
+    DeviceEventView, DeviceLinkState, DeviceLinkView, DeviceView, DeviceWarning,
+    DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, E2eeDiagnostics,
+    ERR_DEVICES_UNSUPPORTED, build_cancel_device_link_request, build_confirm_device_request,
+    build_create_link_request, build_decide_device_link_request, build_device_link_view,
+    build_list_devices_request, build_signed_revoke_request, device_key_number,
+    hidden_key_revoke_error, listed_keys, mark_trusted_devices, mark_unconfirmed_devices,
+    own_device_listed, process_device_event, shared_key_revoke_error,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
@@ -286,6 +286,26 @@ pub trait E2eeAppHook: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
         Box::pin(async { Err(crate::e2ee::ERR_DM_DEVICES_UNVERIFIED.to_owned()) })
     }
+    /// Keeps a device of the own account `principal` for good, before it is signed.
+    fn remember_own_device(
+        &self,
+        _cm: &ConnManager,
+        _principal: &str,
+        _device: &DmTrustedDevice,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// The own devices once verified here that the server does not list as it
+    /// should (`trusted`: the checked directory). An error: nobody can tell.
+    fn hidden_own_devices(
+        &self,
+        _cm: &ConnManager,
+        _principal: &str,
+        _listed: &[DeviceInfo],
+        _trusted: &[DmTrustedDevice],
+    ) -> Result<Vec<(DmTrustedDevice, DeviceWarning)>, String> {
+        Ok(Vec::new())
+    }
     fn dm_disappearing_ttl(&self, _cm: &ConnManager, _peer: &str) -> i64 {
         0
     }
@@ -454,6 +474,9 @@ pub struct DeviceList {
     pub own_number: String,
     /// The server does not list this device with that key.
     pub own_key_differs: bool,
+    /// The record of confirmed devices cannot be read, so a hidden device would
+    /// not show.
+    pub hidden_unknown: bool,
 }
 
 /// Headless client application coordinator (`App` in `client/app.go`).
@@ -937,23 +960,35 @@ impl App {
         let own_key_differs =
             !own_device_listed(&infos, &snap.device_id, own_key, &identity.x25519_public()?);
         let mut views: Vec<DeviceView> = infos
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|info| DeviceView {
                 number: device_key_number(&info.ed25519_public),
                 info,
                 ..Default::default()
             })
             .collect();
+        let mut trusted = Vec::new();
         if self.dm_devices_active(&cm) {
             // Without a verified list nothing is marked: every device then
             // shows as unverified.
-            if let Ok(trusted) = self.lookup_dm_device_list(&cm, &snap.unique_id, true).await {
+            if let Ok(list) = self.lookup_dm_device_list(&cm, &snap.unique_id, true).await {
+                trusted = list;
                 mark_trusted_devices(&mut views, &trusted);
                 mark_unconfirmed_devices(&mut views, &snap.device_id, &trusted);
             }
         }
+        let hidden = match &self.e2ee_hook {
+            Some(h) => h.hidden_own_devices(&cm, &snap.unique_id, &infos, &trusted),
+            None => Ok(Vec::new()),
+        };
+        let hidden_unknown = hidden.is_err();
+        for (device, warning) in hidden.unwrap_or_default() {
+            views.push(DeviceView::hidden(&device, warning));
+        }
         Ok(DeviceList {
             own_key_differs,
+            hidden_unknown,
             own_number: device_key_number(own_key),
             devices: views,
         })
@@ -994,6 +1029,22 @@ impl App {
         )?;
         if !req.valid() {
             return Err("invalid device request".to_owned());
+        }
+        // First of all, so that a server that takes the signature cannot hide it.
+        if let Some(ref h) = self.e2ee_hook
+            && let Some((signing, x25519)) = devices
+                .iter()
+                .find(|d| d.device_id == device_id)
+                .and_then(listed_keys)
+        {
+            let device = DmTrustedDevice {
+                device_id: device_id.to_owned(),
+                kind: String::new(),
+                x25519,
+                signing,
+                first: false,
+            };
+            h.remember_own_device(&cm, &snap.unique_id, &device)?;
         }
         let frame = cm
             .request(
@@ -1154,12 +1205,13 @@ impl App {
     /// Revokes a linked device for the authenticated account on `tab_id`,
     /// sending a signed `DEVICE_ACTION_REVOKE` request when possible and
     /// returning `Ok(())` only after server confirmation. `shown` is the device
-    /// as the user saw it: if its keys changed since, nothing is signed.
+    /// as the user saw it: if its keys changed since, nothing is signed. A device
+    /// the server hides is revoked with the keys it was confirmed with.
     pub async fn revoke_device_for_tab(
         &self,
         tab_id: &str,
         device_id: &str,
-        shown: Option<&DeviceInfo>,
+        shown: Option<&DeviceView>,
     ) -> Result<(), String> {
         let cm = self.require_tab_cm(tab_id)?;
         self.revoke_device_on(&cm, device_id, shown).await
@@ -1169,7 +1221,7 @@ impl App {
         &self,
         cm: &Arc<ConnManager>,
         device_id: &str,
-        shown: Option<&DeviceInfo>,
+        shown: Option<&DeviceView>,
     ) -> Result<(), String> {
         let device_id = device_id.trim();
         if device_id.is_empty() {
@@ -1220,7 +1272,16 @@ impl App {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         let root = noxa_auth::load_public_key(&identity.public_key).ok();
-        let verified = if !principal.is_empty() {
+        let hidden = shown.filter(|v| !matches!(v.warning, None | Some(DeviceWarning::OtherKey)));
+        let verified = if let Some(view) = hidden {
+            listed_keys(&view.info).map(|(signing, x25519)| DmTrustedDevice {
+                device_id: device_id.to_owned(),
+                kind: view.info.kind.clone(),
+                x25519,
+                signing,
+                first: false,
+            })
+        } else if !principal.is_empty() {
             self.lookup_dm_device_list(cm, &principal, true)
                 .await
                 .ok()
@@ -1233,7 +1294,7 @@ impl App {
             Some(d) => Some((d.signing, d.x25519)),
             None => listed.and_then(listed_keys),
         };
-        if shown.is_some_and(|shown| now != listed_keys(shown)) {
+        if shown.is_some_and(|shown| now != listed_keys(&shown.info)) {
             return Err(
                 "the device's keys changed since the list was shown; nothing was revoked. \
                  Open the list again and compare its number once more"
@@ -1256,6 +1317,22 @@ impl App {
             return Err("invalid device revocation request".to_owned());
         }
 
+        let record = || {
+            if principal.is_empty() {
+                return Ok(());
+            }
+            self.forget_dm_devices(cm, &principal, &principal);
+            match self.ratchet_hook {
+                Some(ref h) => h.on_device_revoked(cm, &principal, device_id, signing.as_ref()),
+                None => Ok(()),
+            }
+        };
+        // A server that hides the signed key refuses: this desktop stops sending
+        // to it first, whatever the answer is.
+        let hides = differs && !shared;
+        if hides {
+            record()?;
+        }
         let answer = cm
             .request(
                 MSG_DEVICE_REQUEST,
@@ -1271,21 +1348,13 @@ impl App {
                     .then_some(())
                     .ok_or_else(|| "invalid device revocation response".to_owned())
             });
-        // A server that hides the signed key refuses; this desktop stops anyway.
-        if shared {
-            answer
-                .clone()
-                .map_err(|err| shared_key_revoke_error(&err))?;
-        } else if !differs {
-            answer.clone()?;
+        match answer {
+            Ok(()) if hides => Ok(()),
+            Ok(()) => record(),
+            Err(err) if shared => Err(shared_key_revoke_error(&err)),
+            Err(err) if hides => Err(hidden_key_revoke_error(&err)),
+            Err(err) => Err(err),
         }
-        if !principal.is_empty() {
-            self.forget_dm_devices(cm, &principal, &principal);
-            if let Some(ref h) = self.ratchet_hook {
-                h.on_device_revoked(cm, &principal, device_id, signing.as_ref())?;
-            }
-        }
-        answer.map_err(|err| hidden_key_revoke_error(&err))
     }
 
     pub(crate) fn is_quitting(&self) -> bool {
