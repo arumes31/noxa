@@ -199,7 +199,9 @@ impl Store {
     /// Persists or monotonically advances a private call record by revision.
     pub async fn save_private_call(&self, call: &CallSession) -> Result<(), Error> {
         let client = self.get_client("saving private call").await?;
-        save_private_call_on(&**client, call).await
+        client
+            .answered(save_private_call_on(&***client.object(), call))
+            .await
     }
 
     /// Locks `group_id` `FOR SHARE`, checks that `uid` is an accepted member,

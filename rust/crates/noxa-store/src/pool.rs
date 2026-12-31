@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use deadpool_postgres::{ClientWrapper, Object, Pool, PoolError, Transaction};
+use deadpool_postgres::{ClientWrapper, Object, Pool, PoolError, Transaction, TransactionBuilder};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Error as PgError, Row, ToStatement};
+use tokio_postgres::{Error as PgError, IsolationLevel, Row, ToStatement};
 
 use crate::dsn::{ParsedDsn, cancel_query};
 use crate::error::Error;
@@ -22,9 +22,10 @@ use crate::error::Error;
 /// cancelled, as nobody waits for it any more.
 const ANSWER_GRACE: Duration = Duration::from_millis(100);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
-/// Each cancellation opens a connection of its own for a moment. An abandoned
-/// one keeps its place in the pool, so the server never opens more than the
-/// pool size plus this.
+/// Each cancellation opens a connection of its own; this many are sent at once.
+/// An abandoned connection keeps its place in the pool until its query ended.
+/// Only if the cancellation fails is it replaced earlier: PostgreSQL then keeps
+/// the old query and its locks until it notices that the connection is closed.
 const MAX_CANCELS: usize = 4;
 
 struct Canceller {
@@ -66,6 +67,9 @@ impl DbPool {
 /// A connection of [`DbPool`]. The methods of this type know when their answer
 /// is complete; after any other one, reached by dereferencing, the connection
 /// is checked before it goes back.
+///
+/// Never send `BEGIN` as a statement: it counts as answered, and the open
+/// transaction would go back to the pool. Use [`Self::transaction`].
 pub struct DbConn {
     /// Present until dropped.
     object: Option<Object>,
@@ -76,12 +80,13 @@ pub struct DbConn {
 type Params<'a> = &'a [&'a (dyn ToSql + Sync)];
 
 impl DbConn {
-    fn object(&self) -> &Object {
+    /// For [`Self::answered`]; nothing else counts what is sent on it.
+    pub(crate) fn object(&self) -> &Object {
         self.object.as_ref().expect("present until dropped")
     }
 
     /// If `answer` is dropped half way, the count stays up.
-    async fn answered<T>(&self, answer: impl Future<Output = T>) -> T {
+    pub(crate) async fn answered<T>(&self, answer: impl Future<Output = T>) -> T {
         self.unanswered.fetch_add(1, Ordering::Relaxed);
         let result = answer.await;
         self.unanswered.fetch_sub(1, Ordering::Relaxed);
@@ -129,12 +134,42 @@ impl DbConn {
 
     /// Counts as unanswered until its commit or rollback was answered.
     pub async fn transaction(&mut self) -> Result<DbTransaction<'_>, PgError> {
+        self.build_transaction().start().await
+    }
+
+    pub fn build_transaction(&mut self) -> DbTransactionBuilder<'_> {
         let object = self.object.as_mut().expect("present until dropped");
+        DbTransactionBuilder {
+            inner: object.build_transaction(),
+            unanswered: &self.unanswered,
+        }
+    }
+}
+
+pub struct DbTransactionBuilder<'a> {
+    inner: TransactionBuilder<'a>,
+    unanswered: &'a AtomicUsize,
+}
+
+impl<'a> DbTransactionBuilder<'a> {
+    #[must_use]
+    pub fn isolation_level(mut self, level: IsolationLevel) -> Self {
+        self.inner = self.inner.isolation_level(level);
+        self
+    }
+
+    #[must_use]
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.inner = self.inner.read_only(read_only);
+        self
+    }
+
+    pub async fn start(self) -> Result<DbTransaction<'a>, PgError> {
         self.unanswered.fetch_add(1, Ordering::Relaxed);
-        match object.transaction().await {
+        match self.inner.start().await {
             Ok(inner) => Ok(DbTransaction {
                 inner,
-                unanswered: &self.unanswered,
+                unanswered: self.unanswered,
             }),
             Err(err) => {
                 self.unanswered.fetch_sub(1, Ordering::Relaxed);

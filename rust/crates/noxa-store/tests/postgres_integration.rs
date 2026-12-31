@@ -425,6 +425,7 @@ async fn many_requests_that_run_out_together_open_no_flood_of_connections() {
         most = most.max(open);
     }
     // A closed connection may still be ending while its successor starts.
+    // The short connections that carry the cancellations are not listed here.
     assert!(most <= 2 * POOL as i64, "{most} connections at once");
 
     drop(blocker);
@@ -489,29 +490,42 @@ async fn ordinary_use_keeps_the_same_connection() {
     let store = Store::new(&dsn, 1, 1, Duration::from_secs(60))
         .await
         .expect("open store");
+    // Right after the drop, before any other task runs: back without a check.
+    let back = || assert_eq!(store.stats().in_use, 0);
     let pid = async || -> i32 {
         let client = store.pool().get().await.unwrap();
         let row = client.query_one("SELECT pg_backend_pid()", &[]).await;
         row.unwrap().get(0)
     };
     let first = pid().await;
+    back();
+    store.ping().await.unwrap();
+    back();
+    {
+        let mut client = store.pool().get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.batch_execute("CREATE TABLE kept (n int)").await.unwrap();
+        tx.commit().await.unwrap();
+        let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .unwrap();
+        tx.query("SELECT n FROM kept", &[]).await.unwrap();
+        tx.rollback().await.unwrap();
+        client.batch_execute("no such statement").await.unwrap_err();
+    }
+    back();
+    assert_eq!(pid().await, first);
     {
         let mut client = store.pool().get().await.unwrap();
         let tx = client.transaction().await.unwrap();
         tx.batch_execute("CREATE TABLE gone (n int)").await.unwrap();
         // Dropped without an answer to its rollback, like after a `?`.
     }
-    assert_eq!(pid().await, first);
-    {
-        let mut client = store.pool().get().await.unwrap();
-        let tx = client.transaction().await.unwrap();
-        tx.batch_execute("CREATE TABLE kept (n int)").await.unwrap();
-        tx.commit().await.unwrap();
-        client.batch_execute("no such statement").await.unwrap_err();
-        // Reached by dereferencing: checked before it goes back.
-        client.simple_query("SELECT 1").await.unwrap();
-    }
-    assert_eq!(pid().await, first);
+    assert_eq!(store.stats().in_use, 1);
     let client = store.pool().get().await.unwrap();
     let row = client
         .query_one(

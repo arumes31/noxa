@@ -396,7 +396,7 @@ impl Store {
     pub async fn ping(&self) -> Result<(), Error> {
         let client = self.get_client("pinging database").await?;
         client
-            .simple_query("SELECT 1")
+            .batch_execute("SELECT 1")
             .await
             .map_err(|e| Error::database("pinging database", e))?;
         Ok(())
