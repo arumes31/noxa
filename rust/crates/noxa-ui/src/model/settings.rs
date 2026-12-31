@@ -182,6 +182,10 @@ pub struct SettingsDraft {
     pub benchmark_summary: Option<String>,
     pub camera_devices: Vec<String>,
     pub linked_devices: Vec<LinkedDeviceEntry>,
+    /// Set to this device's real number when the server lists it with another
+    /// key. No device can be confirmed then.
+    #[serde(skip)]
+    pub own_key_warning: Option<String>,
     pub speech_locale: SpeechLocale,
 }
 
@@ -230,6 +234,7 @@ impl std::fmt::Debug for SettingsDraft {
             .field("benchmark_summary", &self.benchmark_summary)
             .field("camera_devices", &self.camera_devices)
             .field("linked_devices", &self.linked_devices)
+            .field("own_key_warning", &self.own_key_warning)
             .field("speech_locale", &self.speech_locale)
             .finish()
     }
@@ -272,6 +277,7 @@ impl SettingsDraft {
             benchmark_summary: None,
             camera_devices: vec!["System Default".to_owned()],
             linked_devices: Vec::new(),
+            own_key_warning: None,
             speech_locale,
         }
     }

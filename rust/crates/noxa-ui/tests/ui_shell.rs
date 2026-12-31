@@ -5261,6 +5261,40 @@ fn p16_identity_delete_confirmation_notes_found_and_missing_backup_file() {
 }
 
 #[test]
+fn a_wrong_key_for_this_device_is_a_warning_and_stops_every_comparison() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::DevicesE2eeTrust;
+    state.settings_draft.linked_devices = vec![LinkedDeviceEntry {
+        device_id: "phone".to_owned(),
+        label: "Phone".to_owned(),
+        fingerprint: "ABCD-1234".to_owned(),
+        ..Default::default()
+    }];
+    let warning = "Warning: the server does not list this device with its real key. Somebody may be trying to read your messages. No device can be confirmed until this is solved. The real number of this device is 1111-2222. Reconnect and open this page again. If the warning stays, do not write private messages on this server and ask its administrator in another way.";
+    for number in [None, Some("1111-2222".to_owned())] {
+        let warned = number.is_some();
+        state.settings_draft.own_key_warning = number;
+        let mut frame = || {
+            run_shell_frame(
+                &ctx,
+                &mut shell,
+                &mut state,
+                raw_input_sized(1400.0, 900.0),
+                0.5,
+            )
+        };
+        let _ = frame();
+        let (out, _) = frame();
+        assert_eq!(find_ak_node_rect(&out, warning).is_some(), warned);
+        assert_eq!(find_ak_node_rect(&out, "Safety #").is_none(), warned);
+    }
+}
+
+#[test]
 fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();

@@ -34,6 +34,12 @@ struct Phone {
     approval: Vec<u8>,
     /// Shown in the device list instead of the real signing key.
     listed_ed25519: Option<String>,
+    /// Shown for this desktop instead of its real signing key.
+    desktop_ed25519: Option<String>,
+    /// The list names no device as this desktop.
+    hides_desktop: bool,
+    /// Answers a confirmation with success without keeping it.
+    drops_approvals: bool,
     endorsements: usize,
 }
 
@@ -116,15 +122,17 @@ async fn serve(
                 ..Default::default()
             };
             if req.action == DEVICE_ACTION_LIST {
+                let own = p.desktop_ed25519.clone();
+                let own = own.unwrap_or(desktop.public_key.clone());
                 res.devices = vec![
                     DeviceInfo {
                         device_id: "desktop".to_owned(),
                         kind: "desktop".to_owned(),
-                        fingerprint: key_fingerprint(&desktop.public_key),
-                        ed25519_public: desktop.public_key.clone(),
+                        fingerprint: key_fingerprint(&own),
+                        ed25519_public: own,
                         x25519_public: desktop_x.clone(),
                         first_device: true,
-                        current: true,
+                        current: !p.hides_desktop,
                         ..Default::default()
                     },
                     info,
@@ -135,7 +143,9 @@ async fn serve(
                 let transcript =
                     device_approval_transcript(&principal, "desktop", &p.ed25519, &p.x25519);
                 verify_challenge(&desktop.public_key, &transcript, &req.signature).unwrap();
-                p.approval = req.signature;
+                if !p.drops_approvals {
+                    p.approval = req.signature;
+                }
                 p.endorsements += 1;
                 res.device = Some(info);
             }
@@ -190,6 +200,7 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     std::fs::create_dir_all(&dir).unwrap();
     let ids = IdentityManager::new(&dir, "default", "off", None);
     let (desktop, _) = ids.active_identity().unwrap();
+    let own_number = key_fingerprint(&desktop.public_key);
     let principal = desktop.unique_id().unwrap();
     let hooks = HostE2eeHooks::new(&dir, ids.deletion_fence());
     let mut cfg = BridgeConfig::with_host(
@@ -228,7 +239,7 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
             .app()
             .register_tab_with_cm(Arc::clone(&cm), "127.0.0.1:9987", "Alice", "", true);
     bridge.ui_state_mut().servers = vec![ServerTabState {
-        tab_id,
+        tab_id: tab_id.clone(),
         connected: true,
         ..Default::default()
     }];
@@ -265,6 +276,59 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     })
     .await;
     assert_eq!(phone.lock().unwrap().endorsements, 0);
+
+    // The server swaps the signing key of this desktop, so that both sides
+    // would compare its numbers: this desktop still shows its own one, warns
+    // and confirms nothing. The same when it does not name this desktop.
+    for hides_desktop in [false, true] {
+        {
+            let mut p = phone.lock().unwrap();
+            p.desktop_ed25519 = Some(new_phone(&principal).ed25519);
+            p.hides_desktop = hides_desktop;
+        }
+        reload(&mut bridge).await;
+        let draft = &bridge.ui_state().settings_draft;
+        assert_eq!(draft.own_key_warning.as_ref(), Some(&own_number));
+        let own = draft.linked_devices.iter().find(|d| d.is_current);
+        assert_eq!(own.is_none(), hides_desktop);
+        assert!(own.is_none_or(|d| d.fingerprint == own_number && !d.verified));
+        let refused = toasts(&bridge, "Device not confirmed");
+        let shown = phone_row(&bridge).unwrap().fingerprint.clone();
+        verify(&mut bridge, &shown);
+        assert_eq!(toasts(&bridge, "Device not confirmed"), refused + 1);
+        // Nor when the list was still right as it was shown.
+        let (ed25519, x25519) = {
+            let p = phone.lock().unwrap();
+            (p.ed25519.clone(), p.x25519.clone())
+        };
+        let app = Arc::clone(bridge.app());
+        let direct = app.confirm_device_for_tab(&tab_id, "phone", &ed25519, &x25519);
+        assert!(direct.await.unwrap_err().contains("wrong key"));
+        assert_eq!(phone.lock().unwrap().endorsements, 0);
+    }
+    {
+        let mut p = phone.lock().unwrap();
+        (p.desktop_ed25519, p.hides_desktop) = (None, false);
+        p.drops_approvals = true;
+    }
+
+    // The server says yes but does not keep the signature: no success.
+    reload(&mut bridge).await;
+    assert_eq!(bridge.ui_state().settings_draft.own_key_warning, None);
+    let shown = phone_row(&bridge).unwrap().fingerprint.clone();
+    let refused = toasts(&bridge, "Device not confirmed");
+    verify(&mut bridge, &shown);
+    wait_for(&mut bridge, "the unproven confirmation", |b| {
+        toasts(b, "Device not confirmed") == refused + 1
+    })
+    .await;
+    assert_eq!(toasts(&bridge, "Device confirmed"), 0);
+    assert!(!phone_row(&bridge).unwrap().verified);
+    {
+        let mut p = phone.lock().unwrap();
+        assert_eq!(p.endorsements, 1);
+        (p.drops_approvals, p.endorsements) = (false, 0);
+    }
 
     // Compared and confirmed: signed once, then verified from the signature.
     reload(&mut bridge).await;

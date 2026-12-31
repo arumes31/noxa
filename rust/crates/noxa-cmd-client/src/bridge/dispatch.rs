@@ -292,9 +292,10 @@ impl ClientUiBridge {
             },
             BridgeAsyncOutcome::DeviceConfirmCompleted {
                 tab_id,
-                device_id,
+                device,
                 result,
-            } => self.outcome_device_confirm_completed(tab_id, device_id, result),
+                devices,
+            } => self.outcome_device_confirm_completed(tab_id, &device, result, devices),
             BridgeAsyncOutcome::DeviceRevokeCompleted {
                 tab_id,
                 device_id,

@@ -410,6 +410,20 @@ pub fn mark_trusted_devices(views: &mut [DeviceView], trusted: &[DmTrustedDevice
     }
 }
 
+/// Whether `list` shows this device, exactly once, with its real signing key.
+/// Servers that share no signing keys at all pass: nothing can be confirmed
+/// there anyway.
+#[must_use]
+pub fn own_device_listed(list: &[DeviceInfo], own_ed25519: &str) -> bool {
+    let mut current = list.iter().filter(|d| d.current);
+    let (Some(own), None) = (current.next(), current.next()) else {
+        return false;
+    };
+    own.ed25519_public.is_empty()
+        || load_public_key(&own.ed25519_public)
+            .is_ok_and(|listed| load_public_key(own_ed25519).is_ok_and(|real| listed == real))
+}
+
 /// Builds a `DeviceActionEndorse` request after re-verifying the target device
 /// in `fresh_list` against the reviewed `(ed25519_public, x25519_public)` keys
 /// and its self-signed key claim (`ConfirmDeviceForTab`).

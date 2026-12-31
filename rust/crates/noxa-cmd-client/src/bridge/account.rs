@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use noxa_client::app::DeviceList;
 use noxa_client::e2ee::DeviceView;
-use noxa_netproto::key_fingerprint;
+use noxa_netproto::{DeviceInfo, key_fingerprint};
 use noxa_ui::{ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone};
 use zeroize::Zeroizing;
 
@@ -46,7 +47,7 @@ impl ClientUiBridge {
     pub(super) fn outcome_devices_loaded(
         &mut self,
         tab_id: String,
-        result: Result<Vec<DeviceView>, String>,
+        result: Result<DeviceList, String>,
     ) {
         let is_active = self
             .ui_state
@@ -56,7 +57,13 @@ impl ClientUiBridge {
             return;
         }
         match result {
-            Ok(devices) => {
+            Ok(DeviceList {
+                devices,
+                own_fingerprint,
+                own_key_differs,
+            }) => {
+                self.ui_state.settings_draft.own_key_warning =
+                    own_key_differs.then(|| own_fingerprint.clone());
                 self.ui_state.settings_draft.linked_devices = devices
                     .iter()
                     .map(
@@ -69,9 +76,13 @@ impl ClientUiBridge {
                             } else {
                                 d.name.clone()
                             },
-                            // Computed here from the listed key: the number the
-                            // other device shows, not one the server names.
-                            fingerprint: if d.ed25519_public.is_empty() {
+                            // This device's number comes from its own key: a
+                            // key the server swapped must not look the same
+                            // on both sides. The others are computed here
+                            // from the listed keys.
+                            fingerprint: if d.current {
+                                own_fingerprint.clone()
+                            } else if d.ed25519_public.is_empty() {
                                 String::new()
                             } else {
                                 key_fingerprint(&d.ed25519_public)
@@ -82,7 +93,7 @@ impl ClientUiBridge {
                                 String::new()
                             },
                             is_current: d.current,
-                            verified: *trusted,
+                            verified: *trusted && !(d.current && own_key_differs),
                         },
                     )
                     .collect();
@@ -224,6 +235,9 @@ impl ClientUiBridge {
             .and_then(|mut views| views.find(|v| v.info.device_id == device_id))
             .cloned();
         let refused = match &view {
+            _ if self.ui_state.settings_draft.own_key_warning.is_some() => Some(
+                "The server lists a wrong key for this device. See the warning above the list.",
+            ),
             None => Some("Open the device list again, then compare the number once more."),
             Some(v) if v.trusted => Some("This device is already confirmed."),
             Some(v) if key_fingerprint(&v.info.ed25519_public) != fingerprint => {
@@ -254,12 +268,14 @@ impl ClientUiBridge {
                 )
                 .await
                 .map(|_| ());
+            let devices = app.list_devices_for_tab(&tab_id).await;
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(
                     BridgeAsyncOutcome::DeviceConfirmCompleted {
                         tab_id,
-                        device_id,
+                        device: Box::new(info),
                         result,
+                        devices,
                     },
                 ))
                 .await;
@@ -267,30 +283,39 @@ impl ClientUiBridge {
         });
     }
 
+    /// Reports a confirmation. The server's answer alone proves nothing: only a
+    /// new list that carries the signature over exactly these keys does.
     pub(super) fn outcome_device_confirm_completed(
         &mut self,
         tab_id: String,
-        device_id: String,
+        device: &DeviceInfo,
         result: Result<(), String>,
+        devices: Result<DeviceList, String>,
     ) {
+        let proven = devices.as_ref().is_ok_and(|list| {
+            !list.own_key_differs
+                && list.devices.iter().any(|v| {
+                    v.trusted
+                        && v.info.device_id == device.device_id
+                        && v.info.ed25519_public == device.ed25519_public
+                        && v.info.x25519_public == device.x25519_public
+                })
+        });
         match result {
-            Ok(()) => {
-                let name = self
-                    .device_views
-                    .1
-                    .iter()
-                    .find(|v| v.info.device_id == device_id)
-                    .map_or(device_id.as_str(), |v| v.info.name.as_str())
-                    .to_owned();
-                self.push_toast(
-                    "Device confirmed",
-                    &format!("{name} is confirmed for direct messages."),
-                    ToastTone::Success,
-                );
-            }
+            Ok(()) if proven => self.push_toast(
+                "Device confirmed",
+                &format!("{} is confirmed for direct messages.", device.name),
+                ToastTone::Success,
+            ),
+            Ok(()) => self.push_toast(
+                "Device not confirmed",
+                "The server took the confirmation, but its device list does not prove it. Open the \
+                 list again; if the device is still not verified, compare its number once more.",
+                ToastTone::Warn,
+            ),
             Err(err) => self.push_toast("Device not confirmed", &err, ToastTone::Error),
         }
-        self.load_linked_devices(tab_id);
+        self.outcome_devices_loaded(tab_id, devices);
     }
 
     pub(super) fn action_export_identity(&mut self) {

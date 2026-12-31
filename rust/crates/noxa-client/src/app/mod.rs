@@ -35,7 +35,7 @@ use noxa_netproto::{
     MSG_DEVICE_RESULT, MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER, MSG_SCREEN_SHARE,
     MSG_SERVER_RULES_ACCEPT, MSG_VIDEO_QUALITY, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER,
     MSG_WHISPER_SET, MediaControlSaved, MediaLimits, MoveClient, ServerRulesAccept, WebRTCAnswer,
-    WebRTCOffer, decode,
+    WebRTCOffer, decode, key_fingerprint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,7 +47,7 @@ use zeroize::Zeroizing;
 use crate::e2ee::{
     DeviceView, DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, E2eeDiagnostics,
     ERR_DEVICES_UNSUPPORTED, build_confirm_device_request, build_list_devices_request,
-    build_signed_revoke_request, mark_trusted_devices, mark_unconfirmed_devices,
+    build_signed_revoke_request, mark_trusted_devices, mark_unconfirmed_devices, own_device_listed,
     resolve_revoke_signing_key,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
@@ -435,6 +435,17 @@ impl DesktopSettingsSequencer {
         let _guard = OwnerGuard(self);
         f()
     }
+}
+
+/// The account's devices as the server lists them, and what this device knows
+/// about itself.
+#[derive(Debug, Clone)]
+pub struct DeviceList {
+    pub devices: Vec<DeviceView>,
+    /// The number of this device's own key, never taken from the server.
+    pub own_fingerprint: String,
+    /// The server does not list this device with that key.
+    pub own_key_differs: bool,
 }
 
 /// Headless client application coordinator (`App` in `client/app.go`).
@@ -905,8 +916,9 @@ impl App {
     /// Lists linked devices for the authenticated account on `tab_id`
     /// (`DevicesForTab`), marking the ones this device verified itself and the
     /// ones it could confirm.
-    pub async fn list_devices_for_tab(&self, tab_id: &str) -> Result<Vec<DeviceView>, String> {
+    pub async fn list_devices_for_tab(&self, tab_id: &str) -> Result<DeviceList, String> {
         let cm = self.require_tab_cm(tab_id)?;
+        let own_key = cm.identity()?.public_key.clone();
         let mut views: Vec<DeviceView> = self
             .device_list(&cm)
             .await?
@@ -925,7 +937,12 @@ impl App {
                 mark_unconfirmed_devices(&mut views, &snap.device_id, &trusted);
             }
         }
-        Ok(views)
+        let listed: Vec<DeviceInfo> = views.iter().map(|v| v.info.clone()).collect();
+        Ok(DeviceList {
+            own_key_differs: !own_device_listed(&listed, &own_key),
+            own_fingerprint: key_fingerprint(&own_key),
+            devices: views,
+        })
     }
 
     /// Confirms one of the account's devices by signing its keys
@@ -940,14 +957,21 @@ impl App {
     ) -> Result<DeviceInfo, String> {
         let cm = self.require_tab_cm(tab_id)?;
         let snap = cm.session_snapshot();
+        let identity = cm.identity()?;
+        let devices = self.device_list(&cm).await?;
+        if !own_device_listed(&devices, &identity.public_key) {
+            return Err(
+                "the server lists a wrong key for this device; nothing was confirmed".to_owned(),
+            );
+        }
         let req = build_confirm_device_request(
             &snap.unique_id,
             &snap.device_id,
             device_id,
             ed25519_public,
             x25519_public,
-            &self.device_list(&cm).await?,
-            &cm.identity()?,
+            &devices,
+            &identity,
         )?;
         if !req.valid() {
             return Err("invalid device request".to_owned());
