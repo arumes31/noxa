@@ -46,7 +46,7 @@ pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatur
     join_leave_alerts: true,
     connection_alerts: true,
     notification_snooze: true,
-    audio_engine: false,
+    audio_engine: true,
     video_capture: false,
     overlay_safe_zones: false,
     overlay_chat_peek: false,
@@ -1166,7 +1166,7 @@ fn render_settings_tab_body(
     match tab {
         SettingsTab::AccountIdentity => account::render(ui, theme, state, actions),
         SettingsTab::DevicesE2eeTrust => devices::render(ui, theme, state, actions),
-        SettingsTab::AudioVoice => audio::render(ui, theme, state),
+        SettingsTab::AudioVoice => audio::render(ui, theme, state, actions),
         SettingsTab::VideoCapture => video::render(ui, theme, state),
         SettingsTab::HotkeysPtt => hotkeys::render(ui, theme, state),
         SettingsTab::AppearanceThemes => appearance::render(ui, theme, state),

@@ -1267,16 +1267,16 @@ impl ClientUiBridge {
             Notice::Toast(title, text, tone) => self.push_toast(title, &text, tone),
             Notice::IncomingCall { caller, name } => {
                 let text = format!("Incoming private call from {name}");
-                self.push_toast("Private call", &text, ToastTone::Info);
-                self.play_sound_cue("poke");
                 let tab = self.ui_state.active_server().map(|s| s.tab_id.clone());
-                self.maybe_show_native_toast(
-                    &tab.unwrap_or_default(),
-                    &caller,
-                    "Private call",
-                    &text,
-                    false,
-                );
+                self.notify(super::cues::Notice {
+                    tab_id: &tab.unwrap_or_default(),
+                    event: "poke",
+                    title: "Private call",
+                    body: &text,
+                    conversation: &caller,
+                    tone: ToastTone::Info,
+                    ..Default::default()
+                });
             }
             Notice::DeviceReplaced(flow) => {
                 let (which, saved) = match flow {

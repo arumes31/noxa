@@ -20,8 +20,8 @@ use noxa_client::e2ee::{
     DmDeviceCache, DmTrustStore, DmTrustedDevice, ERR_DM_DEVICES_UNVERIFIED,
     ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, MediaKeyEvent,
     OwnDeviceRevocations, OwnRevocationsStore, PubKeyCache, RevocationNoticeTracker,
-    SignedRevocationsStore, apply_device_revocations, build_dm_copies, media_key_event_from_control,
-    open_device_copy_with, open_dm, seal_dm,
+    SignedRevocationsStore, apply_device_revocations, build_dm_copies,
+    media_key_event_from_control, open_device_copy_with, open_dm, seal_dm,
     sync_own_revocations_on_start, verify_dm_devices, without_own_revoked_devices,
     without_pinned_revocations, without_revoked_approvers,
 };

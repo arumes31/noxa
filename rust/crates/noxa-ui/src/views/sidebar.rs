@@ -121,6 +121,11 @@ pub fn render(
 ) {
     let c = &theme.colors;
     let activation_mode = state.settings_draft.settings.activation_mode.clone();
+    let voice_problem = state
+        .voice
+        .error
+        .clone()
+        .or_else(|| state.voice.microphone.problem());
     let Some(srv) = state.active_server_mut() else {
         return;
     };
@@ -145,17 +150,26 @@ pub fn render(
                 180.0
             } else {
                 148.0
-            };
+            } + if voice_problem.is_some() { 84.0 } else { 0.0 };
             egui::Panel::bottom(Id::unique((
                 "noxa-sidebar-voice-dock",
                 incoming_ring,
                 in_voice,
                 show_ptt,
+                voice_problem.is_some(),
             )))
             .default_size(default_dock_h)
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                render_voice_dock(ui, theme, srv, &activation_mode, actions, anim);
+                render_voice_dock(
+                    ui,
+                    theme,
+                    srv,
+                    &activation_mode,
+                    voice_problem.as_deref(),
+                    actions,
+                    anim,
+                );
             });
 
             let conn_overlay = srv.connection_overlay.clone();
@@ -2055,6 +2069,7 @@ fn render_voice_dock(
     theme: &Theme,
     srv: &mut ServerTabState,
     activation_mode: &str,
+    voice_problem: Option<&str>,
     actions: &mut Vec<UiAction>,
     anim: &AnimationClock,
 ) {
@@ -2274,6 +2289,21 @@ fn render_voice_dock(
                     &call.media_direction,
                     anim,
                 );
+            }
+
+            // Stays as long as the problem does (`INTERFACE-GAPS.md` #155).
+            if let Some(problem) = voice_problem {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(sanitize_display_text(problem))
+                            .size(theme.typography.xs)
+                            .color(c.warn),
+                    );
+                    if button(ui, theme, "Retry", ButtonVariant::Secondary).clicked() {
+                        actions.push(UiAction::Voice(crate::voice_model::VoiceAction::Retry));
+                    }
+                });
             }
 
             // 3. Full-width Push-to-talk hold button (ONLY shown in PTT activation mode)

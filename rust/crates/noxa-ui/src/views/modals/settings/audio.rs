@@ -3,9 +3,10 @@
 use egui::{CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use super::{SETTINGS_FEATURES, device_dropdown, labeled_slider, setting_row_gated};
-use crate::model::UiState;
+use crate::model::{UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
-use crate::widgets::{BadgeTone, badge_pill, dropdown, toggle_switch};
+use crate::voice_model::{MicCheckPhase, VoiceAction};
+use crate::widgets::{ButtonVariant, button, dropdown, toggle_switch};
 
 /// Supported voice activation modes (`SET-014`, `OPT-025`).
 const ACTIVATION_MODES: &[&str] = &["ptt", "vad", "continuous"];
@@ -32,32 +33,20 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
     s.positional_audio = def.positional_audio;
 }
 
-pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
+pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &mut Vec<UiAction>) {
     let c = &theme.colors;
+    let call_level = state
+        .active_server()
+        .and_then(|srv| srv.active_call.as_ref())
+        .map_or(0.0, |call| call.mic_level);
+    let check = &state.voice.mic_check;
+    let testing = check.phase != MicCheckPhase::Idle;
+    let level = if testing { check.level } else { call_level };
+    let check_error = check.error.clone();
+    let microphone_problem = state.voice.microphone.problem();
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
     let avail = SETTINGS_FEATURES.audio_engine;
-
-    if !avail {
-        egui::Frame::NONE
-            .fill(c.bg_panel)
-            .stroke(c.border_stroke())
-            .corner_radius(CornerRadius::same(theme.radius.md))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    badge_pill(ui, theme, "Not available yet", BadgeTone::Warn);
-                    ui.label(
-                        egui::RichText::new(
-                            "Audio & Voice controls are disabled until native voice engine wiring lands.",
-                        )
-                        .size(theme.typography.xs)
-                        .color(c.text_dim),
-                    );
-                });
-            });
-        ui.add_space(8.0);
-    }
 
     setting_row_gated(
         ui,
@@ -155,7 +144,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 // Gate indicator: left muted zone below threshold, right active speaking zone
                 let (bar_r, _) = ui.allocate_exact_size(vec2(190.0, 8.0), Sense::hover());
                 if ui.is_rect_visible(bar_r) {
-                    let thresh_frac = ((s.vad_threshold - 1.0) / 99.0).clamp(0.0, 1.0) as f32;
+                    let thresh_frac = (s.vad_threshold / 100.0).clamp(0.0, 1.0) as f32;
                     ui.painter()
                         .rect_filled(bar_r, CornerRadius::same(4), c.bg_panel);
                     let gate_x = bar_r.left() + bar_r.width() * thresh_frac;
@@ -164,12 +153,40 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                         CornerRadius::same(4),
                         c.accent.gamma_multiply(0.55),
                     );
+                    // The live level: right of the line others hear you.
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            bar_r.min,
+                            vec2(bar_r.width() * level.clamp(0.0, 1.0), bar_r.height()),
+                        ),
+                        CornerRadius::same(4),
+                        c.online,
+                    );
                     ui.painter().line_segment(
                         [
                             pos2(gate_x, bar_r.top() - 1.0),
                             pos2(gate_x, bar_r.bottom() + 1.0),
                         ],
                         Stroke::new(2.0, c.text),
+                    );
+                }
+                let text = if testing {
+                    "Stop test"
+                } else {
+                    "Test microphone"
+                };
+                if button(ui, theme, text, ButtonVariant::Secondary).clicked() {
+                    actions.push(UiAction::Voice(if testing {
+                        VoiceAction::StopMicCheck
+                    } else {
+                        VoiceAction::StartMicTest { loopback: false }
+                    }));
+                }
+                if let Some(problem) = check_error.or(microphone_problem) {
+                    ui.label(
+                        egui::RichText::new(sanitize_display_text(&problem))
+                            .size(theme.typography.xs)
+                            .color(c.danger),
                     );
                 }
             });
