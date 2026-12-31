@@ -2724,7 +2724,8 @@ impl Router {
                 codec_revision,
             );
         if res.is_ok() && !active {
-            self.video_previews.remove(publisher, slot);
+            self.video_previews
+                .remove_generation(publisher, slot, generation);
         }
         if res.is_ok() {
             self.invalidate_voice_fanouts();
@@ -2745,7 +2746,8 @@ impl Router {
             .unwrap_or_else(|e| e.into_inner())
             .publish_video(publisher, slot, generation, active);
         if res.is_ok() && !active {
-            self.video_previews.remove(publisher, slot);
+            self.video_previews
+                .remove_generation(publisher, slot, generation);
         }
         if res.is_ok() {
             self.invalidate_voice_fanouts();
@@ -2767,7 +2769,8 @@ impl Router {
             .unwrap_or_else(|e| e.into_inner())
             .publish_video_with_mode(publisher, slot, generation, active, mode);
         if res.is_ok() && !active {
-            self.video_previews.remove(publisher, slot);
+            self.video_previews
+                .remove_generation(publisher, slot, generation);
         }
         if res.is_ok() {
             self.invalidate_voice_fanouts();
@@ -2961,7 +2964,8 @@ impl Router {
         );
         // The stream may have ended after the last check inside the cache.
         if !active(publisher, slot, generation) {
-            self.video_previews.remove(publisher, slot);
+            self.video_previews
+                .remove_generation(publisher, slot, generation);
             return Err(VideoPreviewError::PublicationUnavailable);
         }
         Ok(())
