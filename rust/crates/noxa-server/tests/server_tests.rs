@@ -306,7 +306,8 @@ async fn send_msg<W: AsyncWrite + Unpin, T: WireEncode>(w: &mut W, mt: MessageTy
 
 async fn recv_frame<R: AsyncRead + Unpin>(r: &mut R) -> Frame {
     tokio::time::timeout(
-        Duration::from_secs(5),
+        // Unoptimised password hashing takes seconds on a busy machine.
+        Duration::from_secs(60),
         read_frame_limit_async(r, noxa_netproto::MAX_FRAME_SIZE),
     )
     .await
