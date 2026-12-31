@@ -40,6 +40,10 @@ The video engine is a library so far: it is not yet connected to WebRTC and the
 UI of the native client. Full WebRTC voice, video and screen sharing are
 available today in the PWA (`mobile/`).
 
+`noxa-client --licenses` prints the third-party notices. To save them from
+PowerShell, use `noxa-client --licenses | Out-File notices.txt`: with `>`
+PowerShell does not wait for a GUI program and the file stays empty.
+
 `client/frontend/` retains the shared sound/speech WAV assets, branding icons,
 and web frontend test suite (`npm run lint`, `npm run build`, `npm run test:e2e`).
 
