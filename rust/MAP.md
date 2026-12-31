@@ -1140,7 +1140,8 @@ feature `deterministic-for-parity` outside a dev-dependency.
   Large modules are split by area so features can land in parallel: `src/model/`
   (one file per area, all re-exported from `model`; `UiState` in `state.rs`,
   `UiAction` in `actions.rs`), `src/views/chat/` (`dm`, `header`, `body`,
-  `message_row`, `rich_text`, `attachments`, `poll`, `link_preview`, `files`,
+  `message_row`, `rich_text`, `attachments`, `poll`, `link_preview`,
+  `lightbox`, `files`,
   `thread`, `composer`) and `src/views/modals/` (one file per dialog,
   `settings/` one file per page with its render and reset-defaults functions,
   `admin/` one file per tab).
@@ -1178,7 +1179,7 @@ feature `deterministic-for-parity` outside a dev-dependency.
   event, outcome and `UiAction` matches, which only route to the area modules
   (`account`, `activity`, `admin`, `channels`, `chat`, `connection`, `desktop`,
   `dialogs`, `direct_messages`, `files`, `groups`, `notifications`, `polls`,
-  `settings`, `tabs`, `updater`, `voice`); `events.rs` and `helpers.rs` are
+  `previews`, `settings`, `tabs`, `updater`, `voice`); `events.rs` and `helpers.rs` are
   shared. `presence.rs` compares rosters to tell joins, leaves and (forced)
   moves apart, `speech.rs` holds the spoken announcements and their queue, and
   `cues.rs` joins both with the notification settings. New behaviour goes into

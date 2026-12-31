@@ -96,6 +96,20 @@ impl App {
         provider: &str,
         resource: &str,
     ) -> Result<LinkPreviewResult, String> {
+        self.server_link_preview_with_source(tab_id, provider, resource)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Like [`Self::server_link_preview`], plus the thumbnail reference that was removed
+    /// because it was not picture data from the server. Never fetch it: it only serves to
+    /// tell the user which host was blocked.
+    pub async fn server_link_preview_with_source(
+        &self,
+        tab_id: &str,
+        provider: &str,
+        resource: &str,
+    ) -> Result<(LinkPreviewResult, Option<String>), String> {
         let cm = self.require_tab_cm(tab_id)?;
         let settings = self.get_settings();
         if settings.link_previews == Some(false) {
@@ -123,7 +137,9 @@ impl App {
             .await
             .map_err(|e| e.to_string())?;
         let mut result = decode::<LinkPreviewResult>(Some(&frame)).map_err(|e| e.to_string())?;
+        let blocked = (!result.thumbnail.is_empty() && !result.thumbnail.starts_with("data:"))
+            .then(|| result.thumbnail.clone());
         sanitize_preview_thumbnail(&mut result);
-        Ok(result)
+        Ok((result, blocked))
     }
 }

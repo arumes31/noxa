@@ -21,6 +21,7 @@ mod moderation;
 mod notifications;
 mod polls;
 mod presence;
+mod previews;
 mod privacy;
 mod settings;
 mod speech;
@@ -259,6 +260,7 @@ pub struct ClientUiBridge {
     scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
     channel_history_loaded: HashSet<(String, i64)>,
     channel_history_in_flight: HashSet<(String, i64)>,
+    preview_queues: HashMap<String, previews::PreviewQueue>,
     dm_history_loaded_tabs: HashSet<String>,
     conversations_loaded_tabs: HashSet<String>,
     conversation_history_loaded: HashSet<(String, String)>,
@@ -617,6 +619,7 @@ impl ClientUiBridge {
             scoped_messages: HashMap::new(),
             channel_history_loaded: HashSet::new(),
             channel_history_in_flight: HashSet::new(),
+            preview_queues: HashMap::new(),
             dm_history_loaded_tabs: HashSet::new(),
             conversations_loaded_tabs: HashSet::new(),
             conversation_history_loaded: HashSet::new(),
@@ -894,6 +897,7 @@ impl ClientUiBridge {
         if count > 0 {
             self.apply_privacy_view();
         }
+        self.sync_link_previews();
         count
     }
 

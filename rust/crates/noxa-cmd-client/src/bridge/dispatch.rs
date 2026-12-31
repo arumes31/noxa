@@ -236,6 +236,11 @@ impl ClientUiBridge {
                 previous_capabilities,
                 result,
             ),
+            BridgeAsyncOutcome::LinkPreviewLoaded {
+                tab_id,
+                key,
+                result,
+            } => self.outcome_link_preview_loaded(tab_id, key, result),
             BridgeAsyncOutcome::MutationNotice { title, result } => {
                 self.outcome_mutation_notice(title, result)
             }
@@ -616,6 +621,11 @@ impl ClientUiBridge {
             UiAction::OpenEmojiPicker => self.open_emoji_picker(),
             UiAction::ChatTool(action) => self.action_chat_tool(action),
             UiAction::OpenLinkUrl(raw_url) => self.action_open_link_url(raw_url),
+            UiAction::LoadLinkPreview {
+                tab_id,
+                message_id,
+                key,
+            } => self.action_load_link_preview(tab_id, message_id, key),
             UiAction::JumpToSearchHit {
                 channel_id,
                 message_id: _,

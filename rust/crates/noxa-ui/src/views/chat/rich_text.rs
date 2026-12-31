@@ -2,18 +2,22 @@
 
 use egui::{CornerRadius, Id, Ui, vec2};
 
+use super::link_preview::{LinkContext, link_hover_card};
 use crate::model::{
-    UiAction, autolink_len, is_link_boundary, link_host, markdown_link, sanitize_display_text,
+    UiAction, autolink_len, has_hover_card, is_link_boundary, link_host, markdown_link,
+    sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{Icon, icon_button_sized};
 
 /// Render selectable message text with fenced code blocks (with Copy button),
 /// inline `` `code` ``, `**bold**`, `@mention` accent pills, and clickable links.
+/// Without `link` (private messages) no link is ever looked up.
 pub(super) fn render_rich_message_body(
     ui: &mut Ui,
     theme: &Theme,
     text: &str,
+    mut link: Option<&mut LinkContext<'_>>,
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
@@ -42,7 +46,7 @@ pub(super) fn render_rich_message_body(
         if let Some(start) = rest.find("```") {
             let before = &rest[..start];
             if !before.trim().is_empty() {
-                render_inline_formatted_text(ui, theme, before, actions);
+                render_inline_formatted_text(ui, theme, before, link.as_deref_mut(), actions);
             }
             let after_open = &rest[start + 3..];
             if let Some(end) = after_open.find("```") {
@@ -57,11 +61,17 @@ pub(super) fn render_rich_message_body(
                     rest = stripped;
                 }
             } else {
-                render_inline_formatted_text(ui, theme, &rest[start..], actions);
+                render_inline_formatted_text(
+                    ui,
+                    theme,
+                    &rest[start..],
+                    link.as_deref_mut(),
+                    actions,
+                );
                 break;
             }
         } else {
-            render_inline_formatted_text(ui, theme, rest, actions);
+            render_inline_formatted_text(ui, theme, rest, link.as_deref_mut(), actions);
             break;
         }
     }
@@ -221,6 +231,7 @@ fn render_inline_formatted_text(
     ui: &mut Ui,
     theme: &Theme,
     text: &str,
+    mut link: Option<&mut LinkContext<'_>>,
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
@@ -267,7 +278,8 @@ fn render_inline_formatted_text(
                 }
                 Span::Link { label, url, bold } => {
                     show(ui, &mut job);
-                    render_link(ui, theme, label, url, bold, actions);
+                    let context = link.as_deref_mut().filter(|_| has_hover_card(url));
+                    render_link(ui, theme, (label, url, bold), context, actions);
                 }
             }
         }
@@ -275,9 +287,12 @@ fn render_inline_formatted_text(
     };
     if has_links {
         // Links are their own widgets: hover, focus, keyboard and accessible name.
-        ui.horizontal_wrapped(|ui| {
+        let line = egui::Layout::left_to_right(egui::Align::TOP).with_main_wrap(true);
+        ui.scope(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            render(ui);
+            // Without a fixed height the first line would fill the rest of the window.
+            let size = vec2(ui.available_width(), 0.0);
+            ui.allocate_ui_with_layout(size, line, |ui| render(ui));
         });
     } else {
         render(ui);
@@ -288,9 +303,8 @@ fn render_inline_formatted_text(
 fn render_link(
     ui: &mut Ui,
     theme: &Theme,
-    label: &str,
-    url: &str,
-    bold: bool,
+    (label, url, bold): (&str, &str, bool),
+    link: Option<&mut LinkContext<'_>>,
     actions: &mut Vec<UiAction>,
 ) {
     let font = if bold {
@@ -298,10 +312,17 @@ fn render_link(
     } else {
         theme.typography.body_font(theme.typography.body)
     };
-    ui.visuals_mut().hyperlink_color = theme.colors.accent;
-    let resp = ui
-        .link(egui::RichText::new(label).font(font.clone()))
-        .on_hover_text(link_target_text(url));
+    let resp = ui.link(
+        egui::RichText::new(label)
+            .font(font.clone())
+            .color(theme.colors.accent),
+    );
+    let resp = match link {
+        Some(link) if link.previews.enabled => {
+            resp.on_hover_ui(|ui| link_hover_card(ui, theme, url, link, actions))
+        }
+        _ => resp.on_hover_text(link_target_text(url)),
+    };
     if resp.clicked() {
         actions.push(UiAction::OpenLinkUrl(url.to_owned()));
     }
@@ -319,7 +340,7 @@ fn render_link(
 }
 
 /// The real target, with the ASCII host first when the shown letters could mislead.
-fn link_target_text(url: &str) -> String {
+pub(super) fn link_target_text(url: &str) -> String {
     let host = link_host(url);
     if url.is_ascii() || !host.contains("xn--") {
         url.to_owned()

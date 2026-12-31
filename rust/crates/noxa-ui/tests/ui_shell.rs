@@ -12,14 +12,13 @@ use noxa_ui::{
     ANIMATION_FPS, ActiveCallState, AdminRoleEntry, AdminTab, AnimationClock, AttachmentItem,
     AuditLogEntry, BanEntry, BlockedPerson, ButtonVariant, CenterViewMode, ChannelKind,
     ChannelTreeItem, ChatMessageItem, ComposerScope, ConfirmDialogState, ConnectionQuality,
-    DeliveryReceipt, DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkPreviewCard,
-    LinkPreviewKind, LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS, MemberEntry,
-    ModerationDialog, ModerationKind, ModerationRights, NoxaUiShell, PollItem, PollOptionItem,
-    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE,
-    SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState,
-    SpeechLocale, StageLayout, StreamQuality, Theme, ThemeId, ToastSlideAnim, ToastTone,
-    TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase, VideoTileKind,
-    VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
+    DeliveryReceipt, DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkedDeviceEntry,
+    LocalIdentityItem, MAX_TOASTS, MemberEntry, ModerationDialog, ModerationKind, ModerationRights,
+    NoxaUiShell, PollItem, PollOptionItem, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt,
+    SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab,
+    SoundCategory, SpeakingRingState, SpeechLocale, StageLayout, StreamQuality, Theme, ThemeId,
+    ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase,
+    VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
     build_font_definitions, button, css_filter_brightness_saturate, find_sound_cue,
     find_speech_cue, format_stream_stats, icon_button, is_safe_http_url, paint_icon,
     parse_hex_color, redact_error_secrets, sanitize_display_text, search_input, server_initial,
@@ -128,16 +127,6 @@ fn sample_workspace_state(message_count: usize) -> UiState {
                 multi_select: false,
                 closed: false,
                 ..Default::default()
-            }),
-            link_preview: (i == 0).then(|| LinkPreviewCard {
-                kind: LinkPreviewKind::YouTube,
-                provider_label: "▶ YouTube".to_owned(),
-                title: "noXa Native UI Walkthrough".to_owned(),
-                author: "noXa Dev".to_owned(),
-                description: "Pure-Rust egui desktop shell overview".to_owned(),
-                site: "youtube.com".to_owned(),
-                url: "https://youtube.com/watch?v=example".to_owned(),
-                image_blocked: false,
             }),
             receipt: Some(DeliveryReceipt::Read),
             ..Default::default()
@@ -1365,7 +1354,7 @@ fn tofu_mismatch_puts_abort_first_suppresses_shortcuts_and_bookmark_clears_passw
 }
 
 #[test]
-fn link_preview_blocks_unsafe_schemes_and_allows_https() {
+fn only_plain_http_urls_are_safe() {
     assert!(is_safe_http_url("https://example.org/watch?v=1"));
     assert!(is_safe_http_url("HTTP://localhost:8080/ok"));
     assert!(is_safe_http_url("https://[::1]:8443/path"));
@@ -1377,32 +1366,6 @@ fn link_preview_blocks_unsafe_schemes_and_allows_https() {
     assert!(!is_safe_http_url("https:///no-host"));
     assert!(!is_safe_http_url("https://user@phish.example/"));
     assert!(!is_safe_http_url("https://example.org/bad\nline"));
-
-    let ctx = egui::Context::default();
-    ctx.enable_accesskit();
-    let mut shell = NoxaUiShell::default();
-    let mut state = sample_workspace_state(1);
-    state.active_server_mut().unwrap().messages[0]
-        .link_preview
-        .as_mut()
-        .unwrap()
-        .url = "javascript:alert(1)".to_owned();
-
-    let (out, _) = run_shell_frame(
-        &ctx,
-        &mut shell,
-        &mut state,
-        raw_input_sized(1280.0, 800.0),
-        0.016,
-    );
-    assert!(
-        find_ak_node_rect(&out, "Open Link").is_none(),
-        "unsafe link preview must not render an active Open Link button"
-    );
-    assert!(
-        find_ak_node_rect(&out, "Unsafe link blocked").is_some(),
-        "unsafe link preview must show blocked indicator"
-    );
 }
 
 #[test]

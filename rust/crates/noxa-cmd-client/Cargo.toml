@@ -50,6 +50,7 @@ noxa-auth = { path = "../noxa-auth" }
 noxa-broadcast = { path = "../noxa-broadcast" }
 noxa-chatcrypto = { path = "../noxa-chatcrypto" }
 noxa-config = { path = "../noxa-config" }
+noxa-linkpreview = { path = "../noxa-linkpreview" }
 noxa-server = { path = "../noxa-server" }
 noxa-state = { path = "../noxa-state" }
 noxa-store = { path = "../noxa-store" }

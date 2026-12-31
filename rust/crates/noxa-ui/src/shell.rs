@@ -486,7 +486,12 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
         (k, comma, f)
     });
     // Taken only where it does something, so that popups and chat tools see it too.
-    let take_escape = || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    // The picture viewer closes with Escape by itself.
+    let viewer_open = state
+        .active_server()
+        .is_some_and(|srv| srv.link_previews.lightbox.is_some());
+    let take_escape =
+        || !viewer_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
 
     if state.dialog != DialogState::None && take_escape() {
         // Updater modal cannot be dismissed while actively downloading/verifying/installing (`updater.js`).

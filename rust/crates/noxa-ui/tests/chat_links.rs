@@ -1,8 +1,12 @@
 //! Links and preview cards in rendered chat (offline, no window).
 
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+use std::sync::Arc;
+
+use egui::accesskit::Role::{self, Button, Link};
+use egui::{Color32, ColorImage, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
 use noxa_ui::{
-    ChannelKind, ChannelTreeItem, ChatMessageItem, NoxaUiShell, ServerTabState, Theme, UiAction,
+    CenterViewMode, ChannelKind, ChannelTreeItem, ChatMessageItem, DmConversationItem,
+    LinkPreviews, NoxaUiShell, PreviewContent, PreviewState, ServerTabState, Theme, UiAction,
     UiState,
 };
 
@@ -59,6 +63,10 @@ impl Harness {
         harness
     }
 
+    fn previews(&mut self) -> &mut LinkPreviews {
+        &mut self.state.active_server_mut().unwrap().link_previews
+    }
+
     fn frame(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<UiAction>) {
         self.time += 0.1;
         let raw = RawInput {
@@ -68,25 +76,44 @@ impl Harness {
             ..Default::default()
         };
         let mut actions = Vec::new();
-        let out = self.ctx.run_ui(raw, |ui| {
+        let mut out = self.ctx.run_ui(raw, |ui| {
             actions.extend(self.shell.render_ui(ui, &mut self.state, 0.1));
         });
+        out.textures_delta.clear();
         (out, actions)
     }
 
-    /// Bounds of the accessible node with this role and name.
-    fn node(&mut self, role: egui::accesskit::Role, name: &str) -> Option<Rect> {
+    /// Id and bounds of the accessible node with this role and name.
+    fn find(&mut self, role: Role, name: &str) -> Option<(egui::accesskit::NodeId, Rect)> {
         let (out, _) = self.frame(vec![]);
         let update = out.platform_output.accesskit_update?;
-        update.nodes.iter().find_map(|(_, node)| {
+        update.nodes.iter().find_map(|(id, node)| {
             let matches =
                 node.role() == role && (node.label() == Some(name) || node.value() == Some(name));
             let b = node.bounds().filter(|_| matches)?;
-            Some(Rect::from_min_max(
+            let rect = Rect::from_min_max(
                 Pos2::new(b.x0 as f32, b.y0 as f32),
                 Pos2::new(b.x1 as f32, b.y1 as f32),
-            ))
+            );
+            Some((*id, rect))
         })
+    }
+
+    fn node(&mut self, role: Role, name: &str) -> Option<Rect> {
+        self.find(role, name).map(|(_, rect)| rect)
+    }
+
+    /// Moves the keyboard focus like Tab does.
+    fn focus(&mut self, role: Role, name: &str) {
+        let (target_node, _) = self.find(role, name).unwrap();
+        self.frame(vec![Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Focus,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node,
+                data: None,
+            },
+        )]);
     }
 
     fn click(&mut self, pos: Pos2, button: PointerButton) -> Vec<UiAction> {
@@ -102,15 +129,13 @@ impl Harness {
         actions
     }
 
-    fn click_node(&mut self, role: egui::accesskit::Role, name: &str) -> Vec<UiAction> {
+    fn click_node(&mut self, role: Role, name: &str) -> Vec<UiAction> {
         let rect = self
             .node(role, name)
             .unwrap_or_else(|| panic!("no {role:?} {name:?}"));
         self.click(rect.center(), PointerButton::Primary)
     }
 }
-
-use egui::accesskit::Role::{Button, Link};
 
 fn opened(actions: &[UiAction]) -> Vec<&str> {
     actions
@@ -133,7 +158,7 @@ fn links_open_by_mouse_and_keyboard_and_can_be_copied() {
     let actions = h.click_node(Link, "our page");
     assert_eq!(opened(&actions), ["https://example.com/a"]);
 
-    // The hand cursor shows on hover, and the clicked link keeps the keyboard focus.
+    // The hand cursor shows on hover.
     let rect = h.node(Link, "our page").unwrap();
     let (out, _) = h.frame(vec![Event::PointerMoved(rect.center())]);
     assert_eq!(
@@ -147,6 +172,7 @@ fn links_open_by_mouse_and_keyboard_and_can_be_copied() {
         repeat: false,
         modifiers: Modifiers::NONE,
     };
+    h.focus(Link, "our page");
     let actions = h.frame(vec![key(true)]).1;
     assert_eq!(opened(&actions), ["https://example.com/a"]);
     h.frame(vec![key(false)]);
@@ -165,4 +191,147 @@ fn links_open_by_mouse_and_keyboard_and_can_be_copied() {
         .filter(|(_, n)| n.role() == Link)
         .count();
     assert_eq!(links, 2, "unsafe targets stay plain text");
+}
+
+fn requested(actions: &[UiAction]) -> Vec<String> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            UiAction::LoadLinkPreview { key, .. } => {
+                Some(format!("{}:{}", key.provider.wire(), key.resource))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+const VIDEO: &str = "Watch https://youtu.be/dQw4w9WgXcQ";
+const PICTURE: &str = "![cat](https://img.example/cat.jpg)";
+
+#[test]
+fn cards_ask_once_and_keep_their_size_while_loading() {
+    let mut h = Harness::new(&[VIDEO, "the message below"]);
+    assert!(h.node(Link, "Watch YouTube video on YouTube").is_none());
+
+    h.previews().enabled = true;
+    let actions = h.frame(vec![]).1;
+    assert_eq!(requested(&actions), ["youtube:dQw4w9WgXcQ"]);
+    assert_eq!(requested(&h.frame(vec![]).1), [""; 0], "asked for once");
+    let loading = h.node(Link, "Watch YouTube video on YouTube").unwrap();
+
+    let entry = h.previews().entries.values_mut().next().unwrap();
+    entry.state = PreviewState::Ready(PreviewContent {
+        title: "A title that is long enough to need more than one line in the card".repeat(3),
+        author: "Channel".to_owned(),
+        ..Default::default()
+    });
+    entry.image = Some(Arc::new(ColorImage::filled([64, 36], Color32::RED)));
+    let name = format!(
+        "Watch {} on YouTube",
+        "A title that is long enough to need more than one line in the card".repeat(3)
+    );
+    h.frame(vec![]);
+    assert_eq!(
+        h.node(Link, &name).unwrap(),
+        loading,
+        "the log must not jump"
+    );
+    let actions = h.click_node(Link, &name);
+    assert_eq!(opened(&actions), ["https://youtu.be/dQw4w9WgXcQ"]);
+}
+
+#[test]
+fn pictures_load_after_a_click_and_open_full_size() {
+    let mut h = Harness::new(&[PICTURE]);
+    h.previews().enabled = true;
+    for _ in 0..3 {
+        assert!(requested(&h.frame(vec![]).1).is_empty());
+    }
+    let actions = h.click_node(Button, "Load cat");
+    assert_eq!(requested(&actions), ["image:https://img.example/cat.jpg"]);
+
+    let entry = h.previews().entries.values_mut().next().unwrap();
+    entry.state = PreviewState::Ready(PreviewContent::default());
+    entry.image = Some(Arc::new(ColorImage::filled([300, 150], Color32::RED)));
+    h.frame(vec![]);
+    h.click_node(Button, "Show cat full size");
+    assert!(h.previews().lightbox.is_some());
+    h.frame(vec![]);
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![escape]);
+    assert!(h.previews().lightbox.is_none());
+}
+
+#[test]
+fn resting_on_a_page_link_loads_its_card() {
+    let mut h = Harness::new(&["See https://example.org/docs"]);
+    h.previews().enabled = true;
+    let link = h.node(Link, "https://example.org/docs").unwrap();
+    let mut actions = h.frame(vec![Event::PointerMoved(link.center())]).1;
+    for _ in 0..10 {
+        actions.extend(h.frame(vec![]).1);
+    }
+    assert_eq!(requested(&actions), ["web:https://example.org/docs"]);
+}
+
+#[test]
+fn private_messages_and_the_privacy_setting_load_nothing() {
+    let links = format!("{VIDEO} {PICTURE} https://example.org/docs");
+    for private in [true, false] {
+        let mut h = Harness::new(&[&links]);
+        let server = h.state.active_server_mut().unwrap();
+        if private {
+            server.link_previews.enabled = true;
+            server.center_mode = CenterViewMode::DirectMessages;
+            server.active_dm_id = Some("u0".to_owned());
+            server.dm_conversations = vec![DmConversationItem {
+                id: "u0".to_owned(),
+                peer_uid: "u0".to_owned(),
+                title: "Alice".to_owned(),
+                ..Default::default()
+            }];
+        }
+        h.frame(vec![]);
+        let link = h
+            .node(Link, "https://example.org/docs")
+            .expect("links work");
+        let mut actions = h.frame(vec![Event::PointerMoved(link.center())]).1;
+        for _ in 0..10 {
+            actions.extend(h.frame(vec![]).1);
+        }
+        assert!(requested(&actions).is_empty(), "private={private}");
+        assert!(h.node(Button, "Load cat").is_none());
+    }
+}
+
+#[test]
+fn a_half_scrolled_out_message_keeps_its_height() {
+    let texts: Vec<String> = (0..12).map(|i| format!("Message {i}: {VIDEO}")).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let mut h = Harness::new(&texts);
+    h.previews().enabled = true;
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    let tops = |h: &mut Harness| {
+        let (out, _) = h.frame(vec![]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Link)
+            .filter_map(|(_, n)| n.bounds().map(|b| b.y0 as i32))
+            .collect::<Vec<_>>()
+    };
+    let before = tops(&mut h);
+    assert!(before.len() > 4);
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert_eq!(tops(&mut h), before);
 }

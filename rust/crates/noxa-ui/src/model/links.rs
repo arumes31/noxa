@@ -528,6 +528,27 @@ pub fn message_previews(text: &str) -> Vec<PreviewTarget> {
     groups.into_iter().flatten().collect()
 }
 
+/// Whether a message with this text may ask the server for `key`. The host checks this
+/// again before every request.
+#[must_use]
+pub fn message_wants_preview(text: &str, key: &PreviewKey) -> bool {
+    if key.provider == PreviewProvider::Web {
+        has_hover_card(&key.resource) && message_links(text).iter().any(|l| l.url == key.resource)
+    } else {
+        message_previews(text).iter().any(|card| card.key == *key)
+    }
+}
+
+/// Whether resting on this link shows a card of the page: https pages without a card of
+/// their own.
+#[must_use]
+pub fn has_hover_card(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        && provider_preview(url).is_none()
+        && !direct_image(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,5 +735,34 @@ mod tests {
         assert_eq!(of(PreviewProvider::Image), 1);
         assert_eq!(cards.len(), 5);
         assert!(message_previews("plain https://example.org/page").is_empty());
+    }
+
+    #[test]
+    fn only_links_of_the_message_may_be_requested() {
+        let text =
+            "see https://example.org/a and https://youtu.be/dQw4w9WgXcQ `https://example.org/code`";
+        let key = |provider, resource: &str| PreviewKey {
+            provider,
+            resource: resource.to_owned(),
+        };
+        use PreviewProvider::{Image, Web, YouTube};
+        assert!(message_wants_preview(
+            text,
+            &key(Web, "https://example.org/a")
+        ));
+        assert!(message_wants_preview(text, &key(YouTube, "dQw4w9WgXcQ")));
+        for other in [
+            key(Web, "https://example.org/b"),
+            key(Web, "https://example.org/code"),
+            key(Web, "https://youtu.be/dQw4w9WgXcQ"),
+            key(Image, "https://example.org/a"),
+            key(YouTube, "aaaaaaaaaaa"),
+        ] {
+            assert!(!message_wants_preview(text, &other), "{other:?}");
+        }
+        assert!(!message_wants_preview(
+            "http://example.org/",
+            &key(Web, "http://example.org/")
+        ));
     }
 }

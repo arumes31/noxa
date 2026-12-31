@@ -8,15 +8,17 @@ use egui::{Id, ScrollArea, Ui, accesskit::Role};
 use super::attachments::publish_playback;
 use super::composer::{render_composer, submit_draft, submit_message};
 use super::dm::render_arctic_typing_bubble;
+use super::lightbox::render_lightbox;
+use super::link_preview::{LinkContext, estimated_height};
 use super::message_row::{
     publish_editing, render_channel_message_row, render_dm_bubble_row, take_editing,
 };
-use super::tools::{render_file_strip, take_dropped_files};
 use super::rich_text::reset_link_menu;
+use super::tools::{render_file_strip, take_dropped_files};
 use crate::animations::AnimationClock;
 use crate::model::{
-    CenterViewMode, ChatMessageItem, ComposerScope, ConversationKey, ServerTabState, UiAction,
-    sanitize_display_text,
+    CenterViewMode, ChatMessageItem, ComposerScope, ConversationKey, LinkPreviews, ServerTabState,
+    UiAction, sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button};
@@ -33,6 +35,7 @@ fn message_layout_fingerprint(
     grouped: bool,
     bubble_mode: bool,
     editing: bool,
+    previews: bool,
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     msg.is_system.hash(&mut h);
@@ -50,7 +53,7 @@ fn message_layout_fingerprint(
         a.is_voice_note.hash(&mut h);
     }
     msg.poll.as_ref().map(|p| p.options.len()).hash(&mut h);
-    msg.link_preview.is_some().hash(&mut h);
+    previews.hash(&mut h);
     msg.reactions.len().hash(&mut h);
     (msg.thread_count > 0).hash(&mut h);
     h.finish()
@@ -101,9 +104,6 @@ fn estimate_message_height(
     }
     if let Some(poll) = &msg.poll {
         h += 44.0 + (poll.options.len() as f32) * 38.0;
-    }
-    if msg.link_preview.is_some() {
-        h += 120.0;
     }
     if !msg.reactions.is_empty() || msg.thread_count > 0 {
         h += 36.0;
@@ -306,19 +306,36 @@ pub(super) fn render_chat_body_and_composer(
     };
 
     let editing = publish_editing(ui, srv);
+    // Private messages never get previews, also not in the chat next to a call.
+    let private = bubble_mode || srv.center_mode == CenterViewMode::DirectMessages;
+    let mut previews = std::mem::take(&mut srv.link_previews);
+    let show_previews = previews.enabled && !private;
+    let mut no_previews = LinkPreviews::default();
+
     let mut offsets = Vec::with_capacity(visible_count + 1);
     offsets.push(0.0_f32);
     for pos in 0..visible_count {
         let msg_idx = filtered_indices.as_ref().map_or(pos, |v| v[pos]);
         let msg = &srv.messages[msg_idx];
         let grouped = is_grouped_at(pos);
-        let fp = message_layout_fingerprint(msg, grouped, bubble_mode, editing == Some(msg.id));
+        let fp = message_layout_fingerprint(
+            msg,
+            grouped,
+            bubble_mode,
+            editing == Some(msg.id),
+            show_previews,
+        );
         let h = cache
             .heights
             .get(&msg.id)
             .and_then(|&(cached_fp, cached_h)| (cached_fp == fp).then_some(cached_h))
             .unwrap_or_else(|| {
-                estimate_message_height(msg, row_width, theme, grouped, bubble_mode)
+                let cards = if show_previews {
+                    estimated_height(msg, row_width - 64.0)
+                } else {
+                    0.0
+                };
+                estimate_message_height(msg, row_width, theme, grouped, bubble_mode) + cards
             });
         let next = offsets.last().copied().unwrap_or(0.0) + h;
         offsets.push(next);
@@ -420,6 +437,15 @@ pub(super) fn render_chat_body_and_composer(
                                     msg,
                                     grouped,
                                     allow_thread_drawer,
+                                    LinkContext {
+                                        tab_id: &srv.tab_id,
+                                        message_id: msg.id,
+                                        previews: if private {
+                                            &mut no_previews
+                                        } else {
+                                            &mut previews
+                                        },
+                                    },
                                     actions,
                                     anim,
                                     &mut open_thread_local,
@@ -427,7 +453,7 @@ pub(super) fn render_chat_body_and_composer(
                                 ui.add_space(if grouped { 2.0 } else { theme.spacing.row_gap });
                             }
                             let measured = (ui.cursor().min.y - y0).max(18.0);
-                            let fp = message_layout_fingerprint(msg, grouped, bubble_mode, editing == Some(msg.id));
+let fp = message_layout_fingerprint(msg, grouped, bubble_mode, editing == Some(msg.id), show_previews);
                             let prev = cache.heights.insert(msg.id, (fp, measured));
                             if prev.map(|(_, h)| (h - measured).abs()).unwrap_or(10.0) > 0.5 {
                                 height_changed = true;
@@ -444,6 +470,17 @@ pub(super) fn render_chat_body_and_composer(
     });
 
     take_editing(ui, srv);
+    if let Some(key) = previews.lightbox.clone() {
+        let picture = previews
+            .entries
+            .get_mut(&key)
+            .and_then(|e| e.texture(ui.ctx()));
+        if picture.is_none_or(|picture| render_lightbox(ui.ctx(), &picture, "Picture")) {
+            previews.lightbox = None;
+        }
+    }
+    srv.link_previews = previews;
+
     if let Some(tid) = open_thread_local {
         srv.active_thread_msg_id = Some(tid);
         actions.push(UiAction::OpenThread(tid));
