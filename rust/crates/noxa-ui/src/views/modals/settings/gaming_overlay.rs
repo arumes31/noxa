@@ -169,34 +169,48 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Blue hue span assigned to other speakers (180-220 start, 200-240 end).",
         |ui| {
             ui.vertical(|ui| {
-                if labeled_slider(
-                    ui,
-                    &mut s.gaming_overlay_blue_start,
-                    180..=220,
-                    "Peer blue hue start",
-                    Some("°"),
-                )
-                .changed()
-                {
-                    if s.gaming_overlay_blue_end < s.gaming_overlay_blue_start + 20 {
-                        s.gaming_overlay_blue_end = (s.gaming_overlay_blue_start + 20).min(240);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Start")
+                            .size(theme.typography.xs)
+                            .color(theme.colors.text_dim),
+                    );
+                    if labeled_slider(
+                        ui,
+                        &mut s.gaming_overlay_blue_start,
+                        180..=220,
+                        "Peer blue hue start",
+                        Some("°"),
+                    )
+                    .changed()
+                    {
+                        if s.gaming_overlay_blue_end < s.gaming_overlay_blue_start + 20 {
+                            s.gaming_overlay_blue_end = (s.gaming_overlay_blue_start + 20).min(240);
+                        }
+                        draft.dirty = true;
                     }
-                    draft.dirty = true;
-                }
-                if labeled_slider(
-                    ui,
-                    &mut s.gaming_overlay_blue_end,
-                    200..=240,
-                    "Peer blue hue end",
-                    Some("°"),
-                )
-                .changed()
-                {
-                    if s.gaming_overlay_blue_start > s.gaming_overlay_blue_end - 20 {
-                        s.gaming_overlay_blue_start = (s.gaming_overlay_blue_end - 20).max(180);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("End")
+                            .size(theme.typography.xs)
+                            .color(theme.colors.text_dim),
+                    );
+                    if labeled_slider(
+                        ui,
+                        &mut s.gaming_overlay_blue_end,
+                        200..=240,
+                        "Peer blue hue end",
+                        Some("°"),
+                    )
+                    .changed()
+                    {
+                        if s.gaming_overlay_blue_start > s.gaming_overlay_blue_end - 20 {
+                            s.gaming_overlay_blue_start = (s.gaming_overlay_blue_end - 20).max(180);
+                        }
+                        draft.dirty = true;
                     }
-                    draft.dirty = true;
-                }
+                });
             });
         },
     );
@@ -397,29 +411,46 @@ fn render_gaming_overlay_preview_and_anchors(
                         },
                         rgb(0x081320),
                     );
-                    // Safe-zone indicators when Avoid HUD safe zones is enabled
+                    // Safe-zone indicators driven by the selected Game UI preset (`gaming_overlay_game_ui`)
                     if s.gaming_overlay_avoid_zones {
-                        let minimap = Rect::from_min_size(
-                            pos2(
-                                stage_r.right() - stage_w * 0.24,
-                                stage_r.bottom() - stage_h * 0.28,
-                            ),
-                            vec2(stage_w * 0.21, stage_h * 0.22),
-                        );
-                        ui.painter().rect(
-                            minimap,
-                            CornerRadius::same(4),
-                            c.danger.gamma_multiply(0.18),
-                            Stroke::new(1.0, c.danger.gamma_multiply(0.75)),
-                            StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            minimap.center(),
-                            Align2::CENTER_CENTER,
-                            "MINIMAP",
-                            theme.typography.bold_font(8.5),
-                            Color32::WHITE,
-                        );
+                        let zones: &[(&str, f32, f32, f32, f32)] =
+                            match s.gaming_overlay_game_ui.as_str() {
+                                "shooter" => &[
+                                    ("RADAR", 0.03, 0.06, 0.20, 0.22),
+                                    ("HP", 0.03, 0.76, 0.22, 0.18),
+                                    ("AMMO", 0.76, 0.76, 0.21, 0.18),
+                                ],
+                                "mmo" => &[
+                                    ("PARTY", 0.03, 0.06, 0.18, 0.30),
+                                    ("MINIMAP", 0.76, 0.06, 0.21, 0.24),
+                                    ("ACTION BAR", 0.26, 0.78, 0.48, 0.16),
+                                ],
+                                "moba" => &[
+                                    ("SKILLS", 0.28, 0.76, 0.42, 0.18),
+                                    ("MINIMAP", 0.76, 0.72, 0.21, 0.22),
+                                ],
+                                _ => &[("MINIMAP", 0.76, 0.72, 0.21, 0.22)],
+                            };
+                        for &(label, rx, ry, rw, rh) in zones {
+                            let zr = Rect::from_min_size(
+                                pos2(stage_r.left() + stage_w * rx, stage_r.top() + stage_h * ry),
+                                vec2(stage_w * rw, stage_h * rh),
+                            );
+                            ui.painter().rect(
+                                zr,
+                                CornerRadius::same(4),
+                                c.danger.gamma_multiply(0.18),
+                                Stroke::new(1.0, c.danger.gamma_multiply(0.75)),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                zr.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                theme.typography.bold_font(8.5),
+                                Color32::WHITE,
+                            );
+                        }
                     }
 
                     // Active overlay sample badge at selected anchor

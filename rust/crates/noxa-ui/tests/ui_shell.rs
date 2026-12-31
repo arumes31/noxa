@@ -3909,6 +3909,40 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
     assert_eq!(saved_payload.hotkey_ptt, "ö");
     assert_eq!(saved_payload.ui_font, "sora");
     assert_eq!(saved_payload.window_opacity, 85);
+    assert_ne!(
+        state
+            .settings_draft
+            .committed_snapshot
+            .as_ref()
+            .map(|c| c.window_opacity),
+        Some(85),
+        "Apply must NOT overwrite committed_snapshot before bridge confirms persistence"
+    );
+
+    // 2a. Invalid deafen hotkey must block Apply/Save just like inline validation.
+    state.settings_draft.settings.hotkey_deafen = "NotARealKey".to_owned();
+    let (bad_hk_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let apply_rect = find_ak_node_rect(&bad_hk_out, "Apply").expect("Apply button must exist");
+    let (_, bad_hk_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        apply_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert!(
+        !bad_hk_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::SaveSettings(_))),
+        "invalid deafen hotkey must block SaveSettings"
+    );
+    state.settings_draft.settings.hotkey_deafen.clear();
 
     // 2b. Reset Defaults on Account & Identity must NOT erase the user's display_name.
     state.settings_draft.active_tab = SettingsTab::AccountIdentity;
@@ -3970,8 +4004,53 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
         find_ak_node_rect(&combo_out, "System Default").is_some(),
         "System Default must remain selectable even when real audio devices are populated"
     );
+    // ArrowDown while the ComboBox popup is open must NOT steal navigation to switch Settings tabs.
+    let mut down_in_combo = raw_input_sized(1400.0, 900.0);
+    down_in_combo.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, down_in_combo, 0.016);
+    assert_eq!(
+        state.settings_draft.active_tab,
+        SettingsTab::AudioVoice,
+        "ArrowDown with open ComboBox popup must not switch Settings tab"
+    );
 
-    // 4. Bilingual German settings search + match count + keyboard rail navigation.
+    // 3b. Video tab preserves and displays 'custom' background scene as 'Custom image'.
+    state.settings_draft.active_tab = SettingsTab::VideoCapture;
+    state.settings_draft.settings.camera_background = "replace".to_owned();
+    state.settings_draft.settings.camera_background_scene = "custom".to_owned();
+    let (vid_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&vid_out, "Custom image").is_some(),
+        "existing custom camera scene must display as 'Custom image' instead of 'Slate'"
+    );
+
+    // 4. Bilingual German settings search (including uppercase Unicode 'GERÄTE') + match count
+    //    + keyboard rail navigation both when a rail item is focused and when focus is idle.
+    state.settings_draft.search_query = "GERÄTE".to_owned();
+    let (de_upper_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&de_upper_out, "Devices & E2EE Trust").is_some(),
+        "uppercase German query 'GERÄTE' must match Devices & E2EE Trust via Unicode lowercase"
+    );
+
     state.settings_draft.search_query = "mikrofon".to_owned();
     let (de_out, _) = run_shell_frame(
         &ctx,
@@ -3991,12 +4070,39 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
 
     state.settings_draft.search_query.clear();
     state.settings_draft.active_tab = SettingsTab::AccountIdentity;
-    // Ensure no text edit holds keyboard focus when testing rail End/Home keys.
-    ctx.memory_mut(|m| {
-        if let Some(fid) = m.focused() {
-            m.surrender_focus(fid);
-        }
+    // Focus the Account & Identity rail item directly, then verify ArrowDown and End still work
+    // even though egui_wants_keyboard_input() is true while a rail item holds focus.
+    let (rail_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let rail_rect = find_ak_node_rect(&rail_out, "Account & Identity")
+        .expect("Account & Identity rail tab must exist");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        rail_rect.center(),
+        (1400.0, 900.0),
+    );
+    ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("settings-rail-tab", 0usize))));
+    let mut down_key = raw_input_sized(1400.0, 900.0);
+    down_key.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
     });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, down_key, 0.016);
+    assert_eq!(
+        state.settings_draft.active_tab,
+        SettingsTab::DevicesE2eeTrust,
+        "ArrowDown while a rail item is focused must advance to the next category"
+    );
     let mut end_key = raw_input_sized(1400.0, 900.0);
     end_key.events.push(egui::Event::Key {
         key: egui::Key::End,

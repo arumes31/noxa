@@ -94,11 +94,25 @@ pub(super) fn labeled_slider<Num: egui::emath::Numeric>(
 }
 
 /// Validate a draft `Settings` before saving or applying (`SET-020`), accepting
-/// everything the original Go client accepted (including DE/EN layout keys like `"ö"`).
+/// everything the original Go client accepted (including DE/EN layout keys like `"ö"` and `"+"`).
 pub(super) fn validate_draft_settings(s: &noxa_client::Settings) -> Result<(), String> {
-    noxa_client::validate_settings(s)?;
-    let accent = s.accent_color.trim();
-    if !accent.is_empty() && !noxa_client::valid_overlay_color(accent) {
+    let mut normalized = s.clone();
+    normalized.accent_color = normalized.accent_color.trim().to_owned();
+    normalized.gaming_overlay_self_color = normalized.gaming_overlay_self_color.trim().to_owned();
+    noxa_client::validate_settings(&normalized)?;
+    if let Err(err) =
+        noxa_client::security::hotkeyspec::validate_hotkey_spec(&normalized.hotkey_deafen)
+    {
+        return Err(format!("deafen hotkey: {err}"));
+    }
+    if let Err(err) =
+        noxa_client::security::hotkeyspec::validate_hotkey_spec(&normalized.hotkey_compact)
+    {
+        return Err(format!("compact hotkey: {err}"));
+    }
+    if !normalized.accent_color.is_empty()
+        && !noxa_client::valid_overlay_color(&normalized.accent_color)
+    {
         return Err("custom accent color must be #RRGGBB (e.g. #34d9ef)".to_owned());
     }
     Ok(())
@@ -109,6 +123,8 @@ pub(super) fn validate_draft_settings(s: &noxa_client::Settings) -> Result<(), S
 /// concurrent background updates.
 fn build_transactional_settings(draft: &crate::model::SettingsDraft) -> noxa_client::Settings {
     let mut payload = draft.settings.clone();
+    payload.accent_color = payload.accent_color.trim().to_owned();
+    payload.gaming_overlay_self_color = payload.gaming_overlay_self_color.trim().to_owned();
     if payload.settings_base.is_empty()
         && let Some(committed) = &draft.committed_snapshot
         && !committed.settings_base.is_empty()
@@ -168,6 +184,10 @@ fn settings_tab_keywords(tab: SettingsTab) -> &'static str {
     }
 }
 
+fn settings_rail_item_id(tab: SettingsTab) -> egui::Id {
+    egui::Id::unique(("settings-rail-tab", tab as usize))
+}
+
 fn render_settings_rail_item(
     ui: &mut Ui,
     theme: &Theme,
@@ -176,7 +196,8 @@ fn render_settings_rail_item(
 ) -> egui::Response {
     let c = &theme.colors;
     let w = ui.available_width().max(160.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
+    let resp = ui.interact(rect, settings_rail_item_id(tab), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, active, tab.label()));
     if ui.is_rect_visible(rect) {
         let fill = if active {
@@ -272,23 +293,29 @@ pub(super) fn render_settings_modal(
                                 "Filter settings",
                             );
                             ui.add_space(8.0);
-                            let q = state
-                                .settings_draft
-                                .search_query
-                                .trim()
-                                .to_ascii_lowercase();
+                            let q = state.settings_draft.search_query.trim().to_lowercase();
                             let visible_tabs: Vec<SettingsTab> = SettingsTab::ALL
                                 .iter()
                                 .copied()
                                 .filter(|&tab| {
                                     q.is_empty()
-                                        || tab.label().to_ascii_lowercase().contains(&q)
-                                        || tab.description().to_ascii_lowercase().contains(&q)
+                                        || tab.label().to_lowercase().contains(&q)
+                                        || tab.description().to_lowercase().contains(&q)
                                         || settings_tab_keywords(tab).contains(&q)
                                 })
                                 .collect();
-                            // Rail keyboard navigation (`A11Y-008`: Up/Down/Home/End when no text input is focused).
-                            if !visible_tabs.is_empty() && !ui.ctx().egui_wants_keyboard_input() {
+                            // Rail keyboard navigation (`A11Y-008`: Up/Down/Home/End when focus is
+                            // on a rail tab item, or when idle with no text input / popup active).
+                            let focused = ui.ctx().memory(|m| m.focused());
+                            let rail_focused = focused.is_some_and(|fid| {
+                                visible_tabs
+                                    .iter()
+                                    .any(|&t| settings_rail_item_id(t) == fid)
+                            });
+                            let allow_rail_keys = (rail_focused
+                                || (focused.is_none() && !ui.ctx().egui_wants_keyboard_input()))
+                                && !egui::Popup::is_any_open(ui.ctx());
+                            if !visible_tabs.is_empty() && allow_rail_keys {
                                 let (up, down, home, end) = ui.input_mut(|i| {
                                     (
                                         i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
@@ -319,6 +346,11 @@ pub(super) fn render_settings_modal(
                                     && tab != state.settings_draft.active_tab
                                 {
                                     state.settings_draft.active_tab = tab;
+                                    if rail_focused {
+                                        ui.ctx().memory_mut(|m| {
+                                            m.request_focus(settings_rail_item_id(tab));
+                                        });
+                                    }
                                     actions.push(UiAction::OpenSettings(tab));
                                 }
                             }
@@ -397,7 +429,25 @@ pub(super) fn render_settings_modal(
                     ui.separator();
                     ui.add_space(8.0);
 
-                    // Footer: Reset (current page only, draft-only until Save), Status, Cancel, Save
+                    // Status banner on its own line above the footer row so long validation
+                    // or conflict errors never clip Cancel / Apply / Save Settings.
+                    if let Some(status) = &state.settings_draft.save_status {
+                        let is_err = status.starts_with("Invalid:")
+                            || status.contains("must be")
+                            || status.contains("invalid")
+                            || status.contains("hotkey:");
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(sanitize_display_text(status))
+                                    .size(theme.typography.xs)
+                                    .color(if is_err { c.danger } else { c.text_faint }),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                    }
+
+                    // Footer: Reset (current page only, draft-only until Save), Cancel, Apply, Save
                     ui.horizontal(|ui| {
                         if button(ui, theme, "Reset Defaults", ButtonVariant::Ghost).clicked() {
                             reset_settings_tab_defaults(
@@ -413,17 +463,6 @@ pub(super) fn render_settings_modal(
                                 active_tab.label()
                             ));
                         }
-                        if let Some(status) = &state.settings_draft.save_status {
-                            let is_err = status.starts_with("Invalid:")
-                                || status.contains("must be")
-                                || status.contains("invalid")
-                                || status.contains("hotkey:");
-                            ui.label(
-                                egui::RichText::new(sanitize_display_text(status))
-                                    .size(theme.typography.xs)
-                                    .color(if is_err { c.danger } else { c.text_faint }),
-                            );
-                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if button(ui, theme, "Save Settings", ButtonVariant::Primary).clicked()
                             {
@@ -431,7 +470,8 @@ pub(super) fn render_settings_modal(
                                     Ok(()) => {
                                         let payload =
                                             build_transactional_settings(&state.settings_draft);
-                                        state.settings_draft.commit_edit();
+                                        // Keep `committed_snapshot` intact until persistence succeeds
+                                        // so a failed save can reopen Settings and still Cancel cleanly.
                                         actions.push(UiAction::SaveSettings(Box::new(payload)));
                                         state.dialog = DialogState::None;
                                     }
@@ -446,11 +486,10 @@ pub(super) fn render_settings_modal(
                                     Ok(()) => {
                                         let payload =
                                             build_transactional_settings(&state.settings_draft);
-                                        state.settings_draft.committed_snapshot =
-                                            Some(state.settings_draft.settings.clone());
-                                        state.settings_draft.dirty = false;
+                                        // Do not overwrite `committed_snapshot` or clear `dirty`
+                                        // before the bridge confirms persistence.
                                         state.settings_draft.save_status =
-                                            Some("Applied".to_owned());
+                                            Some("Applying…".to_owned());
                                         actions.push(UiAction::SaveSettings(Box::new(payload)));
                                     }
                                     Err(err) => {

@@ -94,6 +94,14 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                                 },
                                 StrokeKind::Inside,
                             );
+                            if resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    r.expand(2.0),
+                                    CornerRadius::same(11),
+                                    Stroke::new(2.0, c.border_accent),
+                                    StrokeKind::Outside,
+                                );
+                            }
                         }
                         if resp
                             .on_hover_cursor(CursorIcon::PointingHand)

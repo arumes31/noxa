@@ -44,10 +44,10 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     setting_row(
         ui,
         theme,
-        "Application audio (effects and speech)",
-        "Master switch for all desktop sound effects and spoken announcements.",
+        "Sound playback (effects)",
+        "Master mute switch for desktop sound effects (spoken announcements are controlled separately below).",
         |ui| {
-            if toggle_switch(ui, theme, &mut s.play_sounds, "Enable application audio").changed() {
+            if toggle_switch(ui, theme, &mut s.play_sounds, "Enable sound playback").changed() {
                 draft.dirty = true;
             }
         },

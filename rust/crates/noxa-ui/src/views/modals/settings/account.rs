@@ -76,7 +76,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Identity key protection",
-        "Protect the private identity key at rest with your OS user account (takes effect on next restart).",
+        "Protect private identity keys written after the next restart with your OS user account (applies to later identity writes).",
         |ui| {
             let mut mode = if s.identity_key_protection.eq_ignore_ascii_case("off") {
                 "off"

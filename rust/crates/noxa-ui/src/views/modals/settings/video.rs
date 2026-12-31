@@ -15,6 +15,7 @@ const CAMERA_BACKGROUNDS: &[&str] = &["none", "blur", "replace"];
 
 /// Supported built-in replacement scenes (`OPT-087`).
 const CAMERA_SCENES: &[&str] = &["slate", "warm", "studio"];
+const CAMERA_SCENES_WITH_CUSTOM: &[&str] = &["slate", "warm", "studio", "custom"];
 
 fn camera_fps_label(fps: i32) -> &'static str {
     match fps {
@@ -38,6 +39,7 @@ fn camera_scene_label(scene: &str) -> &'static str {
     match scene {
         "warm" => "Warm",
         "studio" => "Studio",
+        "custom" => "Custom image",
         _ => "Slate",
     }
 }
@@ -128,9 +130,17 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             "Replacement scene",
             "Built-in backdrop used when Replace with scene is active.",
             |ui| {
+                let has_custom = s.camera_background_scene == "custom"
+                    || !s.camera_background_image.trim().is_empty();
+                let options = if has_custom {
+                    CAMERA_SCENES_WITH_CUSTOM
+                } else {
+                    CAMERA_SCENES
+                };
                 let mut scene = match s.camera_background_scene.as_str() {
                     "warm" => "warm",
                     "studio" => "studio",
+                    "custom" => "custom",
                     _ => "slate",
                 };
                 if dropdown(
@@ -138,7 +148,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                     theme,
                     "set-camera-scene",
                     &mut scene,
-                    CAMERA_SCENES,
+                    options,
                     camera_scene_label,
                 ) {
                     s.camera_background_scene = scene.to_owned();

@@ -150,16 +150,33 @@ pub fn validate_hotkey_spec(spec: &str) -> Result<(), String> {
     match parse_hotkey_spec(trimmed) {
         Ok(_) => Ok(()),
         Err(err) => {
-            let parts: Vec<&str> = trimmed.split('+').collect();
-            for part in &parts[..parts.len().saturating_sub(1)] {
-                if !matches!(
-                    part.trim().to_ascii_lowercase().as_str(),
-                    "ctrl" | "alt" | "shift" | "win"
-                ) {
+            // Handle literal '+' as the final key before splitting on '+' (e.g. "+" or "Ctrl++").
+            let (mod_prefix, key_part) = if trimmed == "+" {
+                ("", "+")
+            } else if let Some(prefix) = trimmed.strip_suffix("++") {
+                if prefix.trim().is_empty() {
                     return Err(err);
                 }
+                (prefix, "+")
+            } else if let Some((prefix, last)) = trimmed.rsplit_once('+') {
+                if prefix.trim().is_empty() {
+                    return Err(err);
+                }
+                (prefix, last)
+            } else {
+                ("", trimmed)
+            };
+            if !mod_prefix.is_empty() {
+                for part in mod_prefix.split('+') {
+                    if !matches!(
+                        part.trim().to_ascii_lowercase().as_str(),
+                        "ctrl" | "alt" | "shift" | "win"
+                    ) {
+                        return Err(err);
+                    }
+                }
             }
-            let lower = parts[parts.len() - 1].trim().to_lowercase();
+            let lower = key_part.trim().to_lowercase();
             let mut chars = lower.chars();
             if let (Some(ch), None) = (chars.next(), chars.next())
                 && LEGACY_LAYOUT_CHARS.contains(ch)
@@ -291,5 +308,28 @@ fn lookup_letter_or_digit(name: &str) -> Option<Key> {
         Some(Key::Digit(b as char))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_hotkey_spec_accepts_legacy_layout_keys_including_plus() {
+        for valid in [
+            "", "Space", "Ctrl+M", "ö", "Ctrl+ö", "Alt+ü", "ß", "+", "Ctrl++",
+        ] {
+            assert!(
+                validate_hotkey_spec(valid).is_ok(),
+                "expected hotkey spec {valid:?} to be valid"
+            );
+        }
+        for invalid in ["NotARealKey", "BadMod++", "Ctrl+", "++"] {
+            assert!(
+                validate_hotkey_spec(invalid).is_err(),
+                "expected hotkey spec {invalid:?} to be rejected"
+            );
+        }
     }
 }
