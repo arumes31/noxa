@@ -1635,36 +1635,48 @@ impl Actor {
                     }
                 }
                 MicCheckCommand::Loopback(on) => {
-                    let active_test = mic.running()
-                        && lock(&shared).status.ui.mic_check.phase == MicCheckPhase::Testing;
-                    if !active_test {
-                        return;
+                    {
+                        let ui = &mut lock(&shared).status.ui.mic_check;
+                        if !mic.running() || ui.phase != MicCheckPhase::Testing {
+                            return;
+                        }
+                        // Publish requested loopback state BEFORE launching the
+                        // output worker so an immediate asynchronous `OutputFailed`
+                        // event cannot be overwritten by `Ok(())`.
+                        ui.loopback = on;
+                        ui.error = None;
                     }
-                    match mic.set_loopback(on) {
-                        Ok(()) => {
-                            let ui = &mut lock(&shared).status.ui.mic_check;
-                            ui.loopback = on;
-                            ui.error = None;
-                        }
-                        Err(error) => {
-                            let ui = &mut lock(&shared).status.ui.mic_check;
-                            ui.loopback = false;
-                            ui.error = Some(error);
-                        }
+                    if let Err(error) = mic.set_loopback(on) {
+                        let ui = &mut lock(&shared).status.ui.mic_check;
+                        ui.loopback = false;
+                        ui.error = Some(error);
                     }
                 }
                 MicCheckCommand::Play => {
+                    // Reject stale playback requests queued behind a newly started
+                    // capture so we never reset an active mic check's phase to Idle.
+                    if mic.running() {
+                        return;
+                    }
                     if !mic.has_recording() {
                         let ui = &mut lock(&shared).status.ui.mic_check;
                         ui.has_recording = false;
-                        ui.phase = MicCheckPhase::Idle;
+                        if ui.phase == MicCheckPhase::Playing {
+                            ui.phase = MicCheckPhase::Idle;
+                        }
                         return;
+                    }
+                    // Publish `Playing` BEFORE spawning the playback worker so an
+                    // immediate `OutputFailed` event transitions back to `Idle`
+                    // without being overwritten by `Ok(())`.
+                    {
+                        let ui = &mut lock(&shared).status.ui.mic_check;
+                        ui.phase = MicCheckPhase::Playing;
+                        ui.error = None;
                     }
                     match mic.play_recording(&playback.device_id) {
                         Ok(()) => {
                             let ui = &mut lock(&shared).status.ui.mic_check;
-                            ui.phase = MicCheckPhase::Playing;
-                            ui.error = None;
                             ui.has_recording = mic.has_recording();
                         }
                         Err(error) => {
@@ -2038,6 +2050,40 @@ pub(super) mod tests {
         assert_eq!(check.phase, MicCheckPhase::Idle);
         assert!(!check.loopback);
         assert_eq!(check.error.as_deref(), Some("mic failed"));
+
+        // 4. Stale Play queued right after starting capture must NOT clobber Testing -> Idle.
+        let devices = PretendDevices::new(500.0);
+        devices.set_microphones(&["microphone"]);
+        let pretend = devices.clone();
+        actor.start_check = Arc::new(move |mic, mode, capture, output| {
+            pretend.start_check(mic, mode, capture, output)
+        });
+        actor.mic_check(
+            MicCheckCommand::Start {
+                mode: MicCheckMode::Test,
+                loopback: false,
+            },
+            Box::default(),
+        );
+        actor.mic_check(MicCheckCommand::Play, Box::default());
+        let (done_tx2, done_rx2) = oneshot::channel();
+        let _ = actor.checks.send(Box::new(move || {
+            let _ = done_tx2.send(());
+        }));
+        done_rx2.await.expect("mic check worker barrier 2");
+        assert!(lock(&actor.mic).running());
+        assert_eq!(
+            lock(&actor.shared).status.ui.mic_check.phase,
+            MicCheckPhase::Testing,
+            "stale Play while capture is active must not reset Testing phase to Idle"
+        );
+        actor.mic_check(MicCheckCommand::Stop, Box::default());
+        let (done_tx3, done_rx3) = oneshot::channel();
+        let _ = actor.checks.send(Box::new(move || {
+            let _ = done_tx3.send(());
+        }));
+        done_rx3.await.expect("mic check worker barrier 3");
+        assert!(!lock(&actor.mic).running());
     }
 
     #[test]

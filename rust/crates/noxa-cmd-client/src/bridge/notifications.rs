@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use noxa_client::desktop::{NativeToastActivation, NativeToastRequest};
-use noxa_ui::{CenterViewMode, ComposerScope, DialogState, ToastTone, UiAction};
+use noxa_ui::{ComposerScope, DialogState, ToastTone, UiAction};
 use serde_json::Value;
 
 use super::chat::current_view_scope;

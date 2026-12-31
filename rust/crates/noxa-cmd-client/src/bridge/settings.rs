@@ -667,21 +667,29 @@ impl ClientUiBridge {
             self.recorded_ptt_guard_spec = None;
         }
         // Clear tracked suppressed PTT chords once the OS confirms release.
-        // Once `ptt_awaiting_release` has cleared (e.g. via a real `ptt_up` on a
-        // non-passive backend where `spec_chord_pressed` returns `None`), also
-        // prune non-passive `None` entries so they cannot accumulate forever.
+        // On non-passive backends where `spec_chord_pressed` returns `None`,
+        // only evict the currently active profile's PTT spec once its own real
+        // `ptt_up` cleared `ptt_awaiting_release`, preserving any other profile's
+        // independently held chord until that profile's PTT is released.
         {
             let awaiting = self.ptt_awaiting_release.load(Ordering::Acquire);
             let suspended = self.ui_state.settings_draft.hotkeys_suspended;
+            let effective = supported_hotkey_settings(&self.app.get_settings());
+            let active_profile = self.hotkeys.active_profile();
+            let active_ptt_spec =
+                noxa_client::desktop::hotkey_profile_specs(&effective, &active_profile)
+                    .get("ptt")
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default();
             let mut suppressed = self
                 .suppressed_ptt_specs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !awaiting && !suspended {
-                suppressed.retain(|spec| self.hotkeys.spec_chord_pressed(spec) == Some(true));
-            } else {
-                suppressed.retain(|spec| self.hotkeys.spec_chord_pressed(spec) != Some(false));
-            }
+            suppressed.retain(|spec| match self.hotkeys.spec_chord_pressed(spec) {
+                Some(false) => false,
+                Some(true) => true,
+                None => awaiting || suspended || spec != &active_ptt_spec,
+            });
         }
         // Disarm the post-recording PTT release guard once the OS backend
         // confirms the bound PTT chord is no longer pressed (covers the case
