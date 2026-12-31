@@ -376,9 +376,9 @@ where
             observe(&frame)?;
             match MessageType(frame.msg_type) {
                 MSG_ERROR => {
-                    return Err(ProtocolError::Message(
-                        "server rejected media setup".to_owned(),
-                    ));
+                    let reply: WireError =
+                        decode(Some(&frame)).map_err(|_| ProtocolError::MalformedServerReply)?;
+                    return Err(ProtocolError::ServerReply { code: reply.code });
                 }
                 MSG_WEBRTC_OFFER => {
                     // A peer can have only one unanswered local offer. Bound buffering
