@@ -14,6 +14,7 @@ mod draft;
 mod emoji;
 mod links;
 mod login;
+pub(crate) mod markdown;
 mod previews;
 mod server;
 mod settings;
