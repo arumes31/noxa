@@ -587,7 +587,7 @@ impl Store {
                 false
             };
 
-            let counts = query_reactions(&tx, message_id).await?;
+            let counts = query_reactions(&*tx, message_id).await?;
             Ok((counts, added))
         }
         .await;

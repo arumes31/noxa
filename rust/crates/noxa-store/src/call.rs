@@ -1,9 +1,9 @@
 //! Private direct and group call history persistence (port of
 //! `internal/store/call.go`).
 
-use deadpool_postgres::GenericClient;
 use noxa_netproto::{CallParticipant, CallSession, Conversation, ConversationError};
 use serde::{Deserialize, Serialize};
+use tokio_postgres::GenericClient;
 
 use crate::conversation::lock_conversation;
 use crate::error::Error;
@@ -199,7 +199,7 @@ impl Store {
     /// Persists or monotonically advances a private call record by revision.
     pub async fn save_private_call(&self, call: &CallSession) -> Result<(), Error> {
         let client = self.get_client("saving private call").await?;
-        save_private_call_on(&client, call).await
+        save_private_call_on(&**client, call).await
     }
 
     /// Locks `group_id` `FOR SHARE`, checks that `uid` is an accepted member,
@@ -250,7 +250,7 @@ impl Store {
                 return Err(ConversationError::Denied.into());
             }
             let call = build(group).await?;
-            save_private_call_on(&tx, &call).await?;
+            save_private_call_on(&**tx, &call).await?;
             Ok(call)
         }
         .await;

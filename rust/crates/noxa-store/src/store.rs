@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use deadpool_postgres::{Hook, HookError, Object, Pool, Runtime, Timeouts, WeakPool};
+use deadpool_postgres::{Hook, HookError, Pool, Runtime, Timeouts, WeakPool};
 use noxa_gocompat_strconv::quote;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -22,6 +22,7 @@ use crate::migration_legacy::{
 use crate::migration_sql::{canonical_migration_sql, no_transaction_migration};
 use crate::olm_pending::OlmPendingBudgets;
 use crate::pii::PIICipher;
+use crate::pool::{DbConn, DbPool};
 
 include!(concat!(env!("OUT_DIR"), "/embedded_migrations.rs"));
 
@@ -174,8 +175,8 @@ pub fn load_embedded_migrations() -> Vec<EmbeddedMigration> {
 /// PostgreSQL store wrapping a `deadpool-postgres` pool, parsed DSN for
 /// dedicated migration sessions, and optional PII field cipher.
 pub struct Store {
-    pool: Pool,
-    dsn: ParsedDsn,
+    pool: DbPool,
+    dsn: Arc<ParsedDsn>,
     pii: RwLock<Option<Arc<PIICipher>>>,
     wait_count: AtomicU64,
     wait_duration_nanos: AtomicU64,
@@ -266,8 +267,9 @@ impl Store {
             Arc::clone(&max_idle_closed),
         ));
 
+        let dsn = Arc::new(dsn);
         let store = Self {
-            pool,
+            pool: DbPool::new(pool, Arc::clone(&dsn)),
             dsn,
             pii: RwLock::new(None),
             wait_count: AtomicU64::new(0),
@@ -347,9 +349,9 @@ impl Store {
         &self.pending_warned_at
     }
 
-    /// Returns a reference to the underlying `deadpool_postgres::Pool`.
+    /// The connection pool.
     #[must_use]
-    pub fn pool(&self) -> &Pool {
+    pub fn pool(&self) -> &DbPool {
         &self.pool
     }
 
@@ -368,7 +370,7 @@ impl Store {
     /// Snapshots current pool statistics.
     #[must_use]
     pub fn stats(&self) -> DbPoolStats {
-        let status = self.pool.status();
+        let status = self.pool.inner.status();
         let in_use = status.size.saturating_sub(status.available);
         DbPoolStats {
             max_open_connections: status.max_size,
@@ -387,7 +389,7 @@ impl Store {
     /// Closes the connection pool, preventing new checkouts and dropping idle
     /// connections.
     pub fn close(&self) {
-        self.pool.close();
+        self.pool.inner.close();
     }
 
     /// Verifies database connectivity (`SELECT 1`).
@@ -469,8 +471,8 @@ impl Store {
         }
     }
 
-    pub(crate) async fn get_client(&self, context: &str) -> Result<Object, Error> {
-        let status_before = self.pool.status();
+    pub(crate) async fn get_client(&self, context: &str) -> Result<DbConn, Error> {
+        let status_before = self.pool.inner.status();
         let started =
             if status_before.available == 0 && status_before.size >= status_before.max_size {
                 Some(Instant::now())

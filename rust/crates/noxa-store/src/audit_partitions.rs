@@ -262,7 +262,7 @@ impl Store {
                 .await
                 .map_err(|e| Error::database("audit partitions: locking maintenance", e))?;
 
-            let state = audit_partition_state_of(&*tx, &name, from, to).await?;
+            let state = audit_partition_state_of(&**tx, &name, from, to).await?;
             if state.attached && state.bounds_match {
                 return Ok(None);
             }
