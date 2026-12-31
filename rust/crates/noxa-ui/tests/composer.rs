@@ -4,10 +4,12 @@ use egui::{
     Event, ImeEvent, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, vec2,
 };
 use noxa_client::Settings;
+use noxa_client::app::{ContactVerification, SavedMessageReference};
+use noxa_client::e2ee::E2eeDiagnostics;
 use noxa_ui::{
-    CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel, ComposerScope,
-    DmConversationItem, NoxaUiShell, OlderMessages, ServerTabState, Theme, UiAction, UiState,
-    UploadItem,
+    BlockedPerson, CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel,
+    ComposerScope, DialogState, DmConversationItem, EncryptionDetails, EncryptionDialog,
+    MemberEntry, NoxaUiShell, OlderMessages, ServerTabState, Theme, UiAction, UiState, UploadItem,
 };
 
 const TOOLS: [&str; 6] = [
@@ -444,5 +446,151 @@ fn older_messages_load_at_the_top_and_keep_the_place() {
         log(&mut screen, 50..150, OlderMessages::Failed);
         let retry = screen.click("Could not load older messages. Try again");
         assert!(retry.contains(&UiAction::LoadOlderMessages));
+    }
+}
+
+#[test]
+fn a_jump_shows_the_message_and_ends() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.srv().messages = messages(0..150);
+    for wanted in [20, 149, 3] {
+        screen.srv().highlighted_msg_id = Some(messages(wanted..wanted + 1)[0].id);
+        let text = messages(wanted..wanted + 1)[0].text.clone();
+        let rect = screen.rect(&text);
+        assert!(
+            rect.top() > 60.0 && rect.bottom() < 780.0,
+            "{wanted}: {rect}"
+        );
+        assert_eq!(screen.srv().highlighted_msg_id, None);
+        // At the end the last rows may still settle by a few points.
+        let moved = (screen.rect(&text).top() - rect.top()).abs();
+        assert!(moved < 30.0, "{wanted} moved by {moved}");
+    }
+}
+
+#[test]
+fn saved_messages_are_filtered_moved_and_opened() {
+    let saved = |id: i64, collection: &str| {
+        let reference = SavedMessageReference {
+            kind: "channel".to_owned(),
+            channel_id: 2,
+            message_id: id,
+            collection: collection.to_owned(),
+            ..Default::default()
+        };
+        (format!("general · Message {id}"), reference)
+    };
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.state.saved_messages = vec![saved(7, "work"), saved(8, "")];
+    screen.state.dialog = DialogState::SavedMessages {
+        collection: Some("work".to_owned()),
+    };
+    let opened = screen.click("general · Message 7");
+    assert!(opened.contains(&UiAction::OpenSavedMessage(saved(7, "work").1)));
+    let removed = screen.click("Remove");
+    assert!(removed.contains(&UiAction::RemoveSavedMessage(saved(7, "work").1)));
+
+    screen.state.saved_messages = vec![saved(8, "")];
+    screen.click("Collection of this message");
+    screen.typing(" later ");
+    let moved = screen.click("Move");
+    assert!(moved.contains(&UiAction::MoveSavedMessage(saved(8, "later").1)));
+}
+
+#[test]
+fn the_encryption_dialog_shows_a_number_only_when_it_can_be_compared() {
+    const NUMBER: &str = "12345 67890";
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.srv().center_mode = CenterViewMode::DirectMessages;
+    screen.srv().active_dm_id = Some("dm-1".to_owned());
+    let opened = screen.click("Encryption diagnostics");
+    assert!(opened.contains(&UiAction::OpenEncryptionDetails));
+
+    let shows = |screen: &mut Screen, label: &str| {
+        let (out, _) = screen.frame(vec![]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let mut texts = nodes.iter().filter_map(|(_, n)| n.label().or(n.value()));
+        texts.any(|text| text.contains(label))
+    };
+    let mut open = |peer: &str, details| {
+        screen.state.dialog = DialogState::Encryption(EncryptionDialog {
+            request: 1,
+            tab_id: "tab-1".to_owned(),
+            peer_uid: peer.to_owned(),
+            peer_name: "Bob".to_owned(),
+            details,
+        });
+        screen.frame(vec![]);
+        let number = shows(&mut screen, NUMBER);
+        let button = shows(&mut screen, "Mark verified");
+        (number, button)
+    };
+    let loaded = |verification| {
+        let found = E2eeDiagnostics {
+            safety_number: NUMBER.to_owned(),
+            ..Default::default()
+        };
+        EncryptionDetails::Loaded(Box::new(found), verification)
+    };
+    assert_eq!(
+        open("bob", loaded(ContactVerification::Verified)),
+        (true, false)
+    );
+    assert_eq!(
+        open("bob", loaded(ContactVerification::Changed)),
+        (true, true)
+    );
+    assert_eq!(
+        open("bob", loaded(ContactVerification::Unavailable)),
+        (false, false)
+    );
+    assert_eq!(
+        open("", loaded(ContactVerification::Unavailable)),
+        (false, false)
+    );
+    let failed = EncryptionDetails::Failed("no answer".to_owned());
+    assert_eq!(open("bob", failed), (false, false));
+    assert_eq!(
+        open("bob", loaded(ContactVerification::Unverified)),
+        (true, true)
+    );
+    let verified = screen.click("Mark verified");
+    assert!(verified.contains(&UiAction::VerifySafetyNumber));
+}
+
+#[test]
+fn a_new_direct_message_lists_people() {
+    let person = |uid: &str, name: &str| BlockedPerson {
+        unique_id: uid.to_owned(),
+        name: name.to_owned(),
+    };
+    let member = |uid: &str, name: &str, is_self| MemberEntry {
+        unique_id: uid.to_owned(),
+        nickname: name.to_owned(),
+        is_self,
+        ..Default::default()
+    };
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.srv().members = vec![member("me", "Myself", true), member("eve", "Eve", false)];
+    let open = |query: &str| DialogState::NewDirectMessage {
+        query: query.to_owned(),
+        contacts: vec![person("eve", "Eve again"), person("zoe", "Zoë")],
+    };
+    for (query, label, uid) in [
+        ("", "Eve", "eve"),
+        ("ZOË", "Zoë", "zoe"),
+        (
+            "account-1234",
+            "Use account ID account-1234",
+            "account-1234",
+        ),
+    ] {
+        screen.state.dialog = open(query);
+        let actions = screen.click(label);
+        assert!(
+            actions.contains(&UiAction::OpenMemberDm(uid.to_owned())),
+            "{label}"
+        );
+        assert_eq!(screen.state.dialog, DialogState::None);
     }
 }

@@ -649,7 +649,7 @@ impl MediaRecorderBackend for MockRecorder {
         })
     }
 
-    fn stop(&self, channel_id: i64) -> Result<(), BackendError> {
+    async fn stop(&self, channel_id: i64) -> Result<(), BackendError> {
         if self.active.lock().unwrap().remove(&channel_id).is_some() {
             self.stopped.lock().unwrap().push(channel_id);
             Ok(())

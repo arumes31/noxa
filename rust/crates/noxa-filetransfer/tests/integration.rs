@@ -3011,3 +3011,78 @@ async fn cr_detached_finalizer_keeps_auth_lease_and_blocks_server_close() {
         body.len() as i64
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn slow_download_of_a_user_outlives_the_connection_deadline() {
+    let dir = TempDir::new("slow-dl");
+    let store = FakeFileStore::new();
+    let payload = vec![7u8; CHUNK_SIZE * 200];
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    fs::write(dir.path().join("7/slow.bin"), &payload).unwrap();
+    store
+        .add_file(FileRecord {
+            id: 0,
+            channel_id: 7,
+            folder: String::new(),
+            name: "slow.bin".into(),
+            size: payload.len() as i64,
+            sha256: sha256_hex(&payload),
+            uploader: "uid-1".into(),
+            encrypted: false,
+            uploaded_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+        store,
+    );
+    let ctx = RequestContext::new().with_principal(Principal {
+        user_id: 1,
+        session_id: "slow".into(),
+    });
+    let (transfer_id, token) = srv.init_download(&ctx, 7, "", "slow.bin").await.unwrap();
+    let (mut client, server_side) = tokio::io::duplex(4096);
+    let serving = Arc::clone(&srv);
+    let served = tokio::spawn(async move {
+        serving
+            .serve_external_conn(server_side, "127.0.0.1:50003")
+            .await
+    });
+    write_json_async(
+        &mut client,
+        FRAME_INIT,
+        &InitMsg {
+            token,
+            transfer_id,
+            offset: 0,
+        },
+    )
+    .await
+    .unwrap();
+
+    let start = tokio::time::Instant::now();
+    let mut got = 0;
+    while got < payload.len() {
+        // Slow, but always inside the write limit of one chunk.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let frame = read_frame_async(&mut client).await.unwrap();
+        assert_eq!(
+            frame.msg_type, FRAME_CHUNK,
+            "download ended after {got} bytes"
+        );
+        got += frame.payload.len();
+    }
+    assert!(start.elapsed() > noxa_filetransfer::CONN_TIMEOUT);
+    let digest = read_frame_async(&mut client).await.unwrap();
+    assert_eq!(digest.msg_type, FRAME_DIGEST);
+    assert_eq!(
+        decode_json::<DigestMsg>(&digest).unwrap().sha256,
+        sha256_hex(&payload)
+    );
+    drop(client);
+    let _ = served.await;
+}

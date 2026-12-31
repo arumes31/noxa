@@ -15,11 +15,14 @@ mod desktop;
 mod dialogs;
 mod direct_messages;
 mod dispatch;
+mod encryption;
 mod events;
 mod files;
 mod groups;
 mod helpers;
 mod invite_links;
+#[cfg(test)]
+mod live_server_tests;
 mod moderation;
 mod notifications;
 mod polls;
@@ -27,8 +30,10 @@ mod presence;
 mod previews;
 mod privacy;
 mod reconnect;
+mod saved_messages;
 mod settings;
 mod speech;
+mod subscriptions;
 mod tabs;
 mod updater;
 mod voice;
@@ -251,6 +256,8 @@ pub struct ClientUiBridge {
     host: Arc<dyn DesktopWindowHost>,
     tray: Arc<TrayController>,
     tray_backend: Arc<BridgeTrayBackend>,
+    #[cfg(test)]
+    desktop_hooks: Arc<BridgeDesktopHooks>,
     hotkeys: Arc<HotkeyManager>,
     toasts: Arc<NativeToastManager>,
     gaming_overlay: Arc<GamingOverlayController>,
@@ -279,6 +286,9 @@ pub struct ClientUiBridge {
     next_periodic_update_check: Option<std::time::Instant>,
     settings_snapshot: Arc<Mutex<Settings>>,
     e2ee_hooks: Option<Arc<HostE2eeHooks>>,
+    /// The device list last loaded, with its tab: confirming a device signs
+    /// the keys that were shown, not whatever the server lists by then.
+    device_views: (String, Vec<noxa_client::e2ee::DeviceView>),
     dm_e2ee_supported: bool,
     event_tx: mpsc::Sender<BridgeEvent>,
     event_rx: mpsc::Receiver<BridgeEvent>,
@@ -301,7 +311,9 @@ pub struct ClientUiBridge {
     scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
     /// What lies before the loaded messages; 1:1 messages are always complete.
     older_messages: HashMap<(String, ChatScope), OlderMessages>,
+    saved: saved_messages::SavedMessages,
     channel_history_loaded: HashSet<(String, i64)>,
+    subscriptions_asked: HashSet<(String, i64)>,
     channel_history_in_flight: HashSet<(String, i64)>,
     preview_queues: HashMap<String, previews::PreviewQueue>,
     dm_history_loaded_tabs: HashSet<String>,
@@ -316,7 +328,7 @@ pub struct ClientUiBridge {
     ratchet_msg_lookup: HashMap<(String, String), (ChatScope, u64)>,
     pending_ratchet_changes: HashMap<(String, String), Vec<RatchetRecord>>,
     client_id_to_uid: HashMap<String, HashMap<String, String>>,
-    toast_origins: HashMap<String, (String, String)>,
+    toast_origins: HashMap<String, notifications::ToastOrigin>,
     toast_origin_order: VecDeque<String>,
     closed_tab_ids: HashSet<String>,
     closed_tab_order: VecDeque<String>,
@@ -364,6 +376,27 @@ pub struct ClientUiBridge {
     ptt_pointer: bool,
     /// The keyboard writes into a field of this window.
     typing: Arc<AtomicBool>,
+    /// Global hotkeys are temporarily suspended while recording a new shortcut.
+    hotkeys_suspended: Arc<AtomicBool>,
+    /// Push-to-talk chord was still held when hotkey recording ended; suppress
+    /// `"ptt_down"` until that chord is actually released (`"ptt_up"` or key up).
+    ptt_awaiting_release: Arc<AtomicBool>,
+    /// True strictly while the bridge or desktop hook is re-applying hotkey
+    /// registrations so a teardown's synthetic `"ptt_up"` does not prematurely
+    /// clear `ptt_awaiting_release`.
+    hotkeys_reapplying: Arc<AtomicBool>,
+    /// Serializes hotkey suspension/restoration on the UI thread with
+    /// `BridgeDesktopHooks::apply_hotkey_profile` on `App` worker threads so
+    /// neither can clobber `hotkeys_reapplying` or re-register while suspended.
+    hotkey_apply_lock: Arc<Mutex<()>>,
+    /// Currently suppressed recorded PTT chord spec (e.g. `"Space"`), tracked
+    /// independently of the active hotkey profile so switching away to another
+    /// profile (e.g. `"F8"`) and back before release still suppresses `"Space"`.
+    suppressed_ptt_spec: Arc<Mutex<Option<String>>>,
+    /// Draft PTT spec recorded while still held when exiting the Hotkeys tab
+    /// before saving (e.g. recorded `Space` over committed `F8`, switched tabs
+    /// or dialog temporarily replaced, then clicked Apply while `Space` remained held).
+    recorded_ptt_guard_spec: Option<String>,
 }
 
 impl Drop for ClientUiBridge {
@@ -465,6 +498,14 @@ impl ClientUiBridge {
         let hk_voice = voice.clone();
         let typing = Arc::new(AtomicBool::new(false));
         let hk_typing = Arc::clone(&typing);
+        let hotkeys_suspended = Arc::new(AtomicBool::new(false));
+        let hk_suspended = Arc::clone(&hotkeys_suspended);
+        let ptt_awaiting_release = Arc::new(AtomicBool::new(false));
+        let hk_ptt_wait = Arc::clone(&ptt_awaiting_release);
+        let hotkeys_reapplying = Arc::new(AtomicBool::new(false));
+        let hk_reapplying = Arc::clone(&hotkeys_reapplying);
+        let hotkey_apply_lock = Arc::new(Mutex::new(()));
+        let suppressed_ptt_spec = Arc::new(Mutex::new(None::<String>));
         let hk_tx = event_tx.clone();
         let hk_repaint = Arc::clone(&repaint_ctx);
         let hk_backend = cfg
@@ -477,11 +518,23 @@ impl ClientUiBridge {
                 // Push-to-talk must not wait for the next frame.
                 if let HotkeyEvent::Triggered(action) = &ev {
                     match action.as_str() {
-                        // Typing never opens the microphone; letting go of
-                        // the key always counts.
-                        "ptt_down" if hk_typing.load(Ordering::Relaxed) => return,
+                        // Typing, recording a shortcut, or waiting for a
+                        // still-held recorded chord to release never opens the
+                        // microphone; letting go of the key always counts.
+                        "ptt_down"
+                            if hk_typing.load(Ordering::Relaxed)
+                                || hk_suspended.load(Ordering::Acquire)
+                                || hk_ptt_wait.load(Ordering::Acquire) =>
+                        {
+                            return;
+                        }
                         "ptt_down" => hk_voice.send(VoiceCommand::PushToTalk(true)),
-                        "ptt_up" => hk_voice.send(VoiceCommand::PushToTalk(false)),
+                        "ptt_up" => {
+                            if !hk_reapplying.load(Ordering::Acquire) {
+                                hk_ptt_wait.store(false, Ordering::Release);
+                            }
+                            hk_voice.send(VoiceCommand::PushToTalk(false));
+                        }
                         _ => {}
                     }
                 }
@@ -575,14 +628,21 @@ impl ClientUiBridge {
             Arc::clone(&event_overflowed),
             Arc::clone(&repaint_ctx),
         ));
-        let desktop_hooks = BridgeDesktopHooks::new(
+        let desktop_hooks = BridgeDesktopHooks::with_hotkey_guards(
             Arc::clone(&cfg.host),
             Arc::clone(&tray),
             Arc::clone(&hotkeys),
             Arc::clone(&settings_snapshot),
+            Arc::clone(&hotkeys_suspended),
+            Arc::clone(&ptt_awaiting_release),
+            Arc::clone(&hotkeys_reapplying),
+            Arc::clone(&hotkey_apply_lock),
+            Arc::clone(&suppressed_ptt_spec),
         );
 
         cfg.app_config.event_sink = Some(Arc::clone(&event_sink) as Arc<dyn EventSink>);
+        #[cfg(test)]
+        let desktop_hooks_ref = Arc::clone(&desktop_hooks);
         cfg.app_config.desktop_hooks = desktop_hooks;
 
         let app = App::with_config(cfg.app_config);
@@ -668,6 +728,8 @@ impl ClientUiBridge {
             host: cfg.host,
             tray,
             tray_backend,
+            #[cfg(test)]
+            desktop_hooks: desktop_hooks_ref,
             hotkeys,
             toasts,
             gaming_overlay,
@@ -699,6 +761,7 @@ impl ClientUiBridge {
             next_periodic_update_check: None,
             settings_snapshot,
             e2ee_hooks,
+            device_views: Default::default(),
             dm_e2ee_supported,
             event_tx,
             event_rx,
@@ -720,7 +783,9 @@ impl ClientUiBridge {
             tab_muted_fallback: HashMap::new(),
             scoped_messages: HashMap::new(),
             older_messages: HashMap::new(),
+            saved: Default::default(),
             channel_history_loaded: HashSet::new(),
+            subscriptions_asked: HashSet::new(),
             channel_history_in_flight: HashSet::new(),
             preview_queues: HashMap::new(),
             dm_history_loaded_tabs: HashSet::new(),
@@ -772,6 +837,12 @@ impl ClientUiBridge {
             comparing_call: None,
             ptt_pointer: false,
             typing,
+            hotkeys_suspended,
+            ptt_awaiting_release,
+            hotkeys_reapplying,
+            hotkey_apply_lock,
+            suppressed_ptt_spec,
+            recorded_ptt_guard_spec: None,
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();
@@ -1024,11 +1095,14 @@ impl ClientUiBridge {
         self.pump_cues();
         self.watch_push_to_talk();
         self.poll_voice();
+        // After the voice: it says whether a call still rings.
+        self.pump_focus();
         self.watch_mic_check();
         self.sync_admin_panel_active_tab();
         count += self.drain_audio_ends();
         self.forget_new_webhook();
         self.end_left_recording();
+        self.sync_hotkey_recording_suspension();
         if count > 0 {
             self.apply_privacy_view();
         }

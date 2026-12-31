@@ -1124,7 +1124,10 @@ where
         && let Ok(exe) = std::env::current_exe().map(|exe| plain_windows_path(&exe))
         && let Some(exe_str) = exe.to_str()
     {
-        let _ = bridge.toasts().init(exe_str, "");
+        // Windows answers slowly; the first window must not wait for it.
+        let toasts = Arc::clone(bridge.toasts());
+        let (exe, icon) = (exe_str.to_owned(), notification_icon(&data_dir));
+        std::thread::spawn(move || toasts.init(&exe, &icon));
     }
     if !cfg.headless {
         let check_connections = connection_checker(Arc::clone(bridge.app()));
@@ -1562,6 +1565,17 @@ impl tracing::Subscriber for DailyLogSubscriber {
     fn enter(&self, _span: &tracing::span::Id) {}
 
     fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// Writes the picture that Windows shows next to our notifications. It is
+/// rewritten on every start, so an update replaces it.
+fn notification_icon(data_dir: &Path) -> String {
+    let path = data_dir.join("notification-icon.png");
+    match std::fs::write(&path, noxa_client::desktop::EMBEDDED_TRAY_ICON_192_PNG) {
+        Ok(()) => path.to_string_lossy().into_owned(),
+        // Windows then shows its default picture.
+        Err(_) => String::new(),
+    }
 }
 
 /// UTC, in the form of the previous client (`log.LstdFlags|Lmicroseconds|LUTC`).

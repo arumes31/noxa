@@ -4,6 +4,10 @@
 use std::sync::Arc;
 
 use noxa_client::ChannelOverride;
+use noxa_client::desktop::{
+    ToastActivationCallback, ToastBackend, WinToast, WinToastAppData, WinToastError,
+    WinToastUserData,
+};
 use noxa_cmd_client::audio_cues::RecordingAudioPlayback;
 use noxa_cmd_client::bridge::{BridgeAsyncOutcome, BridgeConfig, BridgeEvent, ClientUiBridge};
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
@@ -779,6 +783,248 @@ async fn join_and_connection_popups_have_their_own_switches() {
     }
 }
 
+// --- Windows notifications and badges ----------------------------------------------------
+
+#[derive(Default)]
+struct Toasts {
+    shown: std::sync::Mutex<Vec<String>>,
+    removed: std::sync::Mutex<Vec<String>>,
+}
+
+impl ToastBackend for Toasts {
+    fn set_callback(&self, _: Option<ToastActivationCallback>) {}
+    fn register(&self, _: &WinToastAppData) -> Result<(), WinToastError> {
+        Ok(())
+    }
+    fn show(&self, _: &str, toast: &WinToast) -> Result<(), WinToastError> {
+        self.shown.lock().unwrap().push(toast.xml.clone());
+        Ok(())
+    }
+    fn remove(&self, _: &str, _: &str, tag: &str) -> Result<(), WinToastError> {
+        self.removed.lock().unwrap().push(tag.to_owned());
+        Ok(())
+    }
+    fn clear(&self, _: &str) -> Result<(), WinToastError> {
+        Ok(())
+    }
+}
+
+impl Toasts {
+    /// Presses a button of the newest notification.
+    fn press(&self, bridge: &mut ClientUiBridge, action: &str, reply: &str) {
+        let xml = self.shown.lock().unwrap().last().unwrap().clone();
+        let marker = format!("noxa-toast:v1:{action}:");
+        let at = xml.find(&marker).expect("the button exists") + marker.len();
+        let input = WinToastUserData {
+            key: "reply".to_owned(),
+            value: reply.to_owned(),
+        };
+        bridge.toasts().handle_activation(
+            &format!("{marker}{}", &xml[at..at + 32]),
+            &[input],
+            std::time::Instant::now(),
+        );
+        bridge.drain_events();
+    }
+}
+
+fn mention(id: u64) -> Value {
+    json!({"id": id, "channel_id": 2, "from": "Bob", "from_unique_id": "bob-uid",
+        "text": "are you there?", "mentions": ["me-uid"]})
+}
+
+#[tokio::test]
+async fn a_notification_is_answered_in_the_channel_it_came_from() {
+    let toasts = Arc::new(Toasts::default());
+    let backend = Arc::clone(&toasts);
+    let mut bridge = bridge_with(|cfg| cfg.toast_backend = Some(backend));
+    assert!(bridge.toasts().init("noxa-client", ""));
+    snapshot(&mut bridge, room(1, None));
+    bridge.dispatch_ui_action(UiAction::SelectChannel(1));
+
+    event(&mut bridge, "chat", mention(5));
+    assert_eq!(tab(&bridge).unread_count, 1);
+    toasts.press(&mut bridge, "read", "");
+    assert_eq!(tab(&bridge).unread_count, 0);
+    assert_eq!(tab(&bridge).active_channel_id, 1, "reading opens nothing");
+
+    event(&mut bridge, "chat", mention(6));
+    toasts.press(&mut bridge, "reply", "on my way");
+    let srv = tab(&bridge);
+    assert_eq!(srv.composer_scope, ComposerScope::Channel);
+    assert_eq!(srv.active_channel_id, 2);
+    assert!(
+        !toasts.removed.lock().unwrap().is_empty(),
+        "the opened conversation takes its notification down"
+    );
+    // This test has no connection, so the answer comes back to that channel.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tab(&bridge).composer_text != "on my way" {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        bridge.drain_events();
+    }
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn blocking_somebody_takes_their_channel_message_off_the_screen() {
+    let toasts = Arc::new(Toasts::default());
+    let backend = Arc::clone(&toasts);
+    let mut bridge = bridge_with(|cfg| cfg.toast_backend = Some(backend));
+    assert!(bridge.toasts().init("noxa-client", ""));
+    snapshot(&mut bridge, room(1, None));
+    event(&mut bridge, "chat", mention(5));
+    assert_eq!(toasts.shown.lock().unwrap().len(), 1);
+    assert!(toasts.removed.lock().unwrap().is_empty());
+    bridge.dispatch_ui_action(UiAction::SetUserBlocked {
+        unique_id: "bob-uid".to_owned(),
+        blocked: true,
+    });
+    assert_eq!(toasts.removed.lock().unwrap().len(), 1);
+    bridge.shutdown().await;
+}
+
+fn direct(id: u64, name: &str, uid: &str) -> Value {
+    json!({"id": id, "direct": true, "from": name, "from_unique_id": uid,
+        "to_unique_id": "me-uid", "text": "hi", "client_msg_id": format!("m{id}")})
+}
+
+#[tokio::test]
+async fn reading_a_notification_takes_only_its_conversation_out_of_the_badges() {
+    let toasts = Arc::new(Toasts::default());
+    let backend = Arc::clone(&toasts);
+    let mut bridge = bridge_with(|cfg| cfg.toast_backend = Some(backend));
+    assert!(bridge.toasts().init("noxa-client", ""));
+    snapshot(&mut bridge, room(1, None));
+    bridge.dispatch_ui_action(UiAction::SelectChannel(2));
+    // The open channel, twice, and somebody else directly.
+    event(&mut bridge, "chat", direct(4, "Cleo", "cleo-uid"));
+    event(&mut bridge, "chat", mention(5));
+    event(&mut bridge, "chat", mention(6));
+    assert_eq!(bridge.tray().status().unread, 3);
+    toasts.press(&mut bridge, "read", "");
+    assert_eq!(bridge.tray().status().unread, 1, "Cleo is still unread");
+    assert_eq!(bridge.tray().status().mentions, 1);
+    event(&mut bridge, "chat", direct(7, "Cleo", "cleo-uid"));
+    toasts.press(&mut bridge, "read", "");
+    assert_eq!(bridge.tray().status().unread, 0);
+    assert_eq!(bridge.tray().status().mentions, 0);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_muted_channel_counts_nothing_while_it_is_open() {
+    let mut bridge = bridge_with(|_| {});
+    snapshot(&mut bridge, room(1, None));
+    bridge.dispatch_ui_action(UiAction::SelectChannel(2));
+    let muted = ChannelOverride {
+        muted: true,
+        ..Default::default()
+    };
+    let key = format!("{}#2", tab(&bridge).addr);
+    bridge
+        .app()
+        .update_settings(|s| {
+            s.channel_notify.insert(key, muted);
+        })
+        .unwrap();
+    event(&mut bridge, "chat", mention(5));
+    assert_eq!(bridge.tray().status().unread, 0);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn reading_the_last_mention_takes_the_mark_off_the_server() {
+    let toasts = Arc::new(Toasts::default());
+    let backend = Arc::clone(&toasts);
+    let mut bridge = bridge_with(|cfg| cfg.toast_backend = Some(backend));
+    assert!(bridge.toasts().init("noxa-client", ""));
+    snapshot(&mut bridge, room(1, None));
+    // Another server is in front.
+    bridge.ui_state_mut().active_server_idx = 1;
+    let in_channel = |id: u64, channel: i64| {
+        let mut message = mention(id);
+        message["channel_id"] = channel.into();
+        message
+    };
+    event(&mut bridge, "chat", in_channel(5, 1));
+    let first = toasts.shown.lock().unwrap().clone();
+    event(&mut bridge, "chat", in_channel(6, 2));
+    assert!(bridge.ui_state().servers[0].has_mention);
+    toasts.press(&mut bridge, "read", "");
+    assert!(bridge.ui_state().servers[0].has_mention, "one is left");
+    *toasts.shown.lock().unwrap() = first;
+    toasts.press(&mut bridge, "read", "");
+    assert!(!bridge.ui_state().servers[0].has_mention);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn blocking_somebody_takes_only_their_messages_out_of_the_counts() {
+    let mut bridge = bridge_with(|_| {});
+    snapshot(&mut bridge, room(1, None));
+    bridge.dispatch_ui_action(UiAction::SelectChannel(2));
+    // Read in the list, so no longer counted there.
+    event(&mut bridge, "chat", mention(4));
+    bridge.dispatch_ui_action(UiAction::OpenNotifications);
+    event(&mut bridge, "chat", mention(5));
+    let mut from_cleo = mention(6);
+    from_cleo["from"] = "Cleo".into();
+    from_cleo["from_unique_id"] = "cleo-uid".into();
+    event(&mut bridge, "chat", from_cleo);
+    assert_eq!(bridge.ui_state().unread_notifications, 2);
+    assert_eq!(bridge.tray().status().unread, 3);
+    // A deleted message that was read before lowers nothing either.
+    event(
+        &mut bridge,
+        "chat_deleted",
+        json!({"id": 4, "channel_id": 2}),
+    );
+    assert_eq!(bridge.ui_state().notifications.len(), 2);
+    assert_eq!(bridge.ui_state().unread_notifications, 2);
+    bridge.dispatch_ui_action(UiAction::SetUserBlocked {
+        unique_id: "bob-uid".to_owned(),
+        blocked: true,
+    });
+    assert_eq!(bridge.ui_state().unread_notifications, 1);
+    assert_eq!(bridge.tray().status().unread, 1);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn badges_count_what_arrives_in_the_background_until_the_window_is_back() {
+    let mut bridge = bridge_with(|_| {});
+    snapshot(&mut bridge, room(1, None));
+    bridge.dispatch_ui_action(UiAction::SelectChannel(2));
+    event(&mut bridge, "chat", mention(5));
+    assert_eq!(tab(&bridge).unread_count, 0, "the conversation is open");
+    assert_eq!(bridge.tray().status().unread, 1);
+    event(
+        &mut bridge,
+        "chat",
+        json!({"id": 6, "direct": true, "from": "Bob", "from_unique_id": "bob-uid",
+            "to_unique_id": "me-uid", "text": "hi", "client_msg_id": "m1"}),
+    );
+    assert_eq!(bridge.tray().status().unread, 2);
+    assert_eq!(bridge.tray().status().mentions, 1);
+
+    // A window that has the focus.
+    let window = egui::Context::default();
+    let focused = egui::RawInput {
+        focused: true,
+        ..Default::default()
+    };
+    window.run_ui(focused, |_| {}).textures_delta.clear();
+    bridge.attach_repaint_context(window);
+    bridge.drain_events();
+    assert_eq!(bridge.tray().status().mentions, 0);
+    assert_eq!(bridge.tray().status().unread, 1, "Bob is still unread");
+    event(&mut bridge, "chat", mention(7));
+    assert_eq!(bridge.tray().status().unread, 1);
+    bridge.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_deleted_encrypted_message_leaves_the_notification_list() {
     let mut bridge = bridge_with(|_| {});
@@ -814,6 +1060,7 @@ async fn a_deleted_encrypted_message_leaves_the_notification_list() {
     };
     send(&mut bridge, chat);
     assert!(bridge.ui_state().notifications[0].body.contains("secret"));
+    assert_eq!(bridge.tray().status().mentions, 1);
     send(&mut bridge, delete);
     assert!(bridge.ui_state().notifications.is_empty());
     assert_eq!(bridge.ui_state().unread_notifications, 0);

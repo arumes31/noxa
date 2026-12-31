@@ -32,18 +32,18 @@ use noxa_netproto::{
     Goodbye, IceServer, KeyPublish, MAX_FRAME_SIZE, MAX_PAYLOAD_SIZE, MSG_AUTH_CHALLENGE,
     MSG_AUTH_RESPONSE, MSG_AUTH_SIGNATURE, MSG_AUTHENTICATE, MSG_AVATAR_DATA, MSG_AVATAR_GET,
     MSG_CHANNEL_ICON_GET, MSG_CHANNEL_INVITE_REQUEST, MSG_CHANNEL_INVITE_RESULT, MSG_CHANNEL_KEY,
-    MSG_CHAT_BROADCAST, MSG_CHAT_KEY_BUNDLE, MSG_CLIENT_INFO_QUERY, MSG_CONVERSATION_REQUEST,
-    MSG_DEVICE_EVENT, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_EMOJI_GET, MSG_ERROR, MSG_EVENT,
-    MSG_FILE_LINK_RESPONSE, MSG_FILE_TRANSFER_INIT_RESPONSE, MSG_GOODBYE, MSG_HANDOVER_COMMIT,
-    MSG_ICE_CANDIDATE, MSG_JOIN_CHANNEL, MSG_KEY_PUBLISH, MSG_KEY_RESPONSE,
-    MSG_LINK_PREVIEW_REQUEST, MSG_MEDIA_LIMITS_CHANGED, MSG_PING, MSG_POLL_REQUEST, MSG_PONG,
-    MSG_POW_CHALLENGE, MSG_RELAY_REQUEST, MSG_RELAY_RESPONSE, MSG_ROLE_CHANNEL_CHANGE,
-    MSG_SERVER_BANNER_GET, MSG_SERVER_ICON_GET, MSG_SERVER_INFO_QUERY, MSG_SERVER_RULES,
-    MSG_SNAPSHOT, MSG_SPOKEN_NAME_GET, MSG_SUBSCRIPTION_STATE, MSG_WEBHOOK_REQUEST,
-    MSG_WEBHOOK_RESULT, MSG_WEBRTC_OFFER, MediaLimits, MessageType, Ping, Pong, PowChallenge,
-    REASON_HANDOVER_UNAVAILABLE, REASON_NO_SERVER_BINDING, REASON_SERVER_BUSY, RelayResponse,
-    ServerRules, WireEncode, decode, encode, normalize_display_name, parse_restarting_reason,
-    solve_pow,
+    MSG_CHANNEL_SUBSCRIBE, MSG_CHAT_BROADCAST, MSG_CHAT_KEY_BUNDLE, MSG_CLIENT_INFO_QUERY,
+    MSG_CONVERSATION_REQUEST, MSG_DEVICE_EVENT, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT,
+    MSG_EMOJI_GET, MSG_ERROR, MSG_EVENT, MSG_FILE_LINK_RESPONSE, MSG_FILE_TRANSFER_INIT_RESPONSE,
+    MSG_GOODBYE, MSG_HANDOVER_COMMIT, MSG_ICE_CANDIDATE, MSG_JOIN_CHANNEL, MSG_KEY_PUBLISH,
+    MSG_KEY_RESPONSE, MSG_LINK_PREVIEW_REQUEST, MSG_MEDIA_LIMITS_CHANGED, MSG_PING,
+    MSG_POLL_REQUEST, MSG_PONG, MSG_POW_CHALLENGE, MSG_RELAY_REQUEST, MSG_RELAY_RESPONSE,
+    MSG_ROLE_CHANNEL_CHANGE, MSG_SERVER_BANNER_GET, MSG_SERVER_ICON_GET, MSG_SERVER_INFO_QUERY,
+    MSG_SERVER_RULES, MSG_SNAPSHOT, MSG_SPOKEN_NAME_GET, MSG_SUBSCRIPTION_STATE,
+    MSG_WEBHOOK_REQUEST, MSG_WEBHOOK_RESULT, MSG_WEBRTC_OFFER, MediaLimits, MessageType, Ping,
+    Pong, PowChallenge, REASON_HANDOVER_UNAVAILABLE, REASON_NO_SERVER_BINDING, REASON_SERVER_BUSY,
+    RelayResponse, ServerRules, WireEncode, decode, encode, normalize_display_name,
+    parse_restarting_reason, solve_pow,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2884,6 +2884,23 @@ impl ConnManager {
             .await
     }
 
+    /// Like [`Self::request_on`], but sends nothing when `wanted` ended while
+    /// the request waited for its turn.
+    pub(crate) async fn request_on_while<T: WireEncode>(
+        &self,
+        wanted: &Weak<()>,
+        expected_epoch: u64,
+        send: MessageType,
+        reply: MessageType,
+        msg: &T,
+        timeout: Duration,
+    ) -> Result<Frame, ConnError> {
+        let frame = encode(send, msg).map_err(|e| ConnError::Protocol(e.to_string()))?;
+        let epoch = Some(expected_epoch);
+        self.request_frame_inner(epoch, Some(wanted), send, reply, frame.payload, timeout)
+            .await
+    }
+
     /// Sends a pre-encoded request frame and waits for `reply`.
     pub async fn request_raw(
         &self,
@@ -2892,7 +2909,7 @@ impl ConnManager {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<Frame, ConnError> {
-        self.request_frame_inner(None, send, reply, payload, timeout)
+        self.request_frame_inner(None, None, send, reply, payload, timeout)
             .await
     }
 
@@ -2905,13 +2922,14 @@ impl ConnManager {
         timeout: Duration,
     ) -> Result<Frame, ConnError> {
         let frame = encode(send, msg).map_err(|e| ConnError::Protocol(e.to_string()))?;
-        self.request_frame_inner(expected_epoch, send, reply, frame.payload, timeout)
+        self.request_frame_inner(expected_epoch, None, send, reply, frame.payload, timeout)
             .await
     }
 
     async fn request_frame_inner(
         &self,
         expected_epoch: Option<u64>,
+        wanted: Option<&Weak<()>>,
         send: MessageType,
         reply: MessageType,
         payload: Vec<u8>,
@@ -2932,6 +2950,9 @@ impl ConnManager {
 
         let gate = self.request_gate(reply);
         let _guard = gate.lock().await;
+        if wanted.is_some_and(|wanted| wanted.strong_count() == 0) {
+            return Err(ConnError::Closed);
+        }
 
         let frame = Frame::new(send.0, payload);
         let drainable = can_drain_request(send, &frame.payload);
@@ -3347,6 +3368,11 @@ impl ConnManager {
                         self.terminate_epoch(epoch, true, CONTROL_CLOSE_PROTOCOL_ERROR);
                     }
                     if err_body.message.contains("unknown message type") {
+                        return;
+                    }
+                    // The user did not ask for it, so it is no message for them.
+                    if MessageType(err_body.origin_type) == MSG_CHANNEL_SUBSCRIBE {
+                        self.emit("subscription_refused", Value::String(err_body.message));
                         return;
                     }
                     self.emit(

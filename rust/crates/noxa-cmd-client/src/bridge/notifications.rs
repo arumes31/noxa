@@ -4,12 +4,13 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use noxa_client::desktop::{NativeToastActivation, NativeToastRequest};
-use noxa_ui::{CenterViewMode, ComposerScope, DialogState, ToastTone};
+use noxa_ui::{ComposerScope, DialogState, ToastTone, UiAction};
 use serde_json::Value;
 
-use super::ClientUiBridge;
-use super::cues::dnd_active;
+use super::chat::current_view_scope;
+use super::cues::{Notice, dnd_active};
 use super::helpers::current_unix_ms;
+use super::{ChatScope, ClientUiBridge};
 
 fn generate_toast_token(seq: u64) -> String {
     use std::collections::hash_map::RandomState;
@@ -17,6 +18,31 @@ fn generate_toast_token(seq: u64) -> String {
     let h1 = RandomState::new().hash_one((seq, std::process::id(), 1u8));
     let h2 = RandomState::new().hash_one((seq, std::process::id(), 2u8));
     format!("{h1:016x}{h2:016x}")
+}
+
+/// Where a click or an answer on a Windows notification goes.
+pub(super) struct ToastOrigin {
+    tab_id: String,
+    /// Identity that was signed in; another one must not answer for it.
+    uid: String,
+    target: ToastTarget,
+}
+
+enum ToastTarget {
+    Tab,
+    Direct(String),
+    Channel(i64),
+    Call(String),
+}
+
+/// One Windows notification is shown per key.
+fn toast_key(tab_id: &str, target: &ToastTarget, event: &str) -> String {
+    match target {
+        ToastTarget::Tab => format!("{tab_id}|{event}"),
+        ToastTarget::Direct(id) => format!("{tab_id}|dm:{id}"),
+        ToastTarget::Channel(id) => format!("{tab_id}|ch:{id}"),
+        ToastTarget::Call(id) => format!("{tab_id}|call:{id}"),
+    }
 }
 
 impl ClientUiBridge {
@@ -38,104 +64,172 @@ impl ClientUiBridge {
         };
         self.push_toast(title, body, tone);
         let tab_id = self.target_tab_id(origin_tab_id).unwrap_or_default();
-        self.maybe_show_native_toast(&tab_id, "general", title, body, false);
+        self.maybe_show_native_toast(&Notice {
+            tab_id: &tab_id,
+            event: "toast",
+            title,
+            body,
+            ..Default::default()
+        });
     }
 
     pub(super) fn apply_toast_activation(&mut self, activation: NativeToastActivation) {
-        let Some((origin_tab_id, origin_conv)) = self.toast_origins.remove(&activation.token)
-        else {
+        let origin = self.toast_origins.remove(&activation.token);
+        let tab = origin.as_ref().and_then(|o| {
+            let idx = self
+                .ui_state
+                .servers
+                .iter()
+                .position(|s| s.tab_id == o.tab_id)?;
+            (self.self_ids_for_tab(&o.tab_id, Some(&o.tab_id)).1 == o.uid).then_some(idx)
+        });
+        let (Some(ToastOrigin { tab_id, target, .. }), Some(tab_idx)) = (origin, tab) else {
             self.push_answer_toast(
                 "Notification expired",
-                "Could not match notification to an active server tab.",
+                "The server tab of this notification is no longer open.",
                 ToastTone::Error,
             );
             return;
         };
-        let Some(tab_idx) = self
-            .ui_state
-            .servers
-            .iter()
-            .position(|s| s.tab_id == origin_tab_id)
-        else {
-            self.push_answer_toast(
-                "Notification expired",
-                "The originating server tab is no longer open; notification action ignored.",
-                ToastTone::Error,
-            );
-            return;
-        };
-
-        let conv = if !origin_conv.is_empty() {
-            origin_conv
-        } else {
-            activation.conversation
-        };
-
         if activation.action == "read" {
-            if !conv.is_empty()
-                && let Some(srv) = self.ui_state.servers.get_mut(tab_idx)
-                && let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == conv)
-            {
-                srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
-                dm.unread_count = 0;
-            }
-            self.sync_unread_tray();
+            self.mark_toast_target_read(tab_idx, &tab_id, &target);
             return;
         }
-
-        if activation.action == "reply" && !activation.reply.trim().is_empty() {
-            if !self.dm_e2ee_supported {
-                let err = "E2EE direct-message encryption hooks are not configured in this headless host build.";
-                if let Some(srv) = self.ui_state.servers.get_mut(tab_idx) {
-                    srv.send_error = Some(err.to_owned());
+        if self.ui_state.active_server_idx != tab_idx {
+            self.ui_state.active_server_idx = tab_idx;
+            self.app.set_active_tab(&tab_id);
+        }
+        // An answer is sent like one typed in the open conversation.
+        let (channel_id, dm_id, scope) = match target {
+            ToastTarget::Tab => return,
+            ToastTarget::Call(id) => {
+                if activation.action == "open" {
+                    return;
                 }
-                self.push_toast("Direct messages unavailable", err, ToastTone::Error);
+                if !self.call_rings(&tab_id, &id) {
+                    self.push_answer_toast("Private call", "This call is over.", ToastTone::Info);
+                } else if activation.action == "answer" {
+                    self.dispatch_ui_action(UiAction::AcceptPrivateCall(id));
+                } else {
+                    self.dispatch_ui_action(UiAction::DeclinePrivateCall(id));
+                }
                 return;
             }
-            self.ui_state.active_server_idx = tab_idx;
-            self.app.set_active_tab(&origin_tab_id);
-            if !conv.is_empty()
-                && let Some(srv) = self.ui_state.servers.get_mut(tab_idx)
-            {
-                srv.center_mode = CenterViewMode::DirectMessages;
-                srv.composer_scope = ComposerScope::Direct;
-                srv.active_dm_id = Some(conv.clone());
-                if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == conv) {
+            ToastTarget::Direct(id) => {
+                self.action_select_dm_conversation(id.clone());
+                (0, Some(id), ComposerScope::Direct)
+            }
+            ToastTarget::Channel(id) => {
+                self.action_select_channel(id);
+                (id, None, ComposerScope::Channel)
+            }
+        };
+        if activation.action == "reply" {
+            self.send_message_for_tab(tab_id, channel_id, dm_id, scope, activation.reply, None);
+        }
+    }
+
+    fn mark_toast_target_read(&mut self, tab_idx: usize, tab_id: &str, target: &ToastTarget) {
+        let scope = match target {
+            ToastTarget::Direct(id) => Some(ChatScope::Dm(id.clone())),
+            ToastTarget::Channel(id) => Some(ChatScope::Channel(*id)),
+            ToastTarget::Tab | ToastTarget::Call(_) => None,
+        };
+        self.forget_unseen(|tab, seen, _| tab == tab_id && Some(seen) == scope.as_ref());
+        let srv = &mut self.ui_state.servers[tab_idx];
+        let mut group = None;
+        match target {
+            ToastTarget::Tab | ToastTarget::Call(_) => {}
+            ToastTarget::Direct(id) => {
+                if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == *id) {
                     srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
                     dm.unread_count = 0;
+                    group = dm.is_group.then(|| id.clone());
                 }
             }
-            self.refresh_active_server_messages();
+            ToastTarget::Channel(id) => {
+                if let Some(ch) = srv.channels.iter_mut().find(|c| c.id == *id) {
+                    srv.unread_count = srv.unread_count.saturating_sub(ch.unread_count);
+                    ch.unread_count = 0;
+                    ch.mention_count = 0;
+                }
+                srv.has_mention &= srv.channels.iter().any(|c| c.mention_count > 0);
+            }
+        }
+        if let Some(id) = group {
+            self.mark_group_read(tab_id, &id);
+        }
+        self.sync_unread_tray();
+    }
+
+    /// Takes down the Windows notification of a conversation that was opened.
+    pub(super) fn clear_direct_toast(&self, tab_id: &str, dm_id: &str) {
+        let target = ToastTarget::Direct(dm_id.to_owned());
+        self.toasts.clear(&toast_key(tab_id, &target, ""));
+    }
+
+    pub(super) fn clear_channel_toast(&self, tab_id: &str, channel_id: i64) {
+        let target = ToastTarget::Channel(channel_id);
+        self.toasts.clear(&toast_key(tab_id, &target, ""));
+    }
+
+    /// The window came to the front: the user sees what the badges counted.
+    pub(super) fn pump_focus(&mut self) {
+        let focused = self.is_window_focused();
+        if focused && !self.cues.was_focused {
+            self.cues.unseen.clear();
+            self.tray.clear_mentions();
             self.sync_unread_tray();
-            self.send_message_for_tab(
-                origin_tab_id,
-                0,
-                Some(conv),
-                ComposerScope::Direct,
-                activation.reply,
-                None,
-            );
+        }
+        self.cues.was_focused = focused;
+        // Answered, declined or given up: nothing may go on ringing in Windows.
+        if let Some((tab_id, id)) = self.cues.call_toast.take() {
+            if self.call_rings(&tab_id, &id) {
+                self.cues.call_toast = Some((tab_id, id));
+            } else {
+                let target = ToastTarget::Call(id);
+                self.toasts.clear(&toast_key(&tab_id, &target, ""));
+            }
+        }
+    }
+
+    fn call_rings(&self, tab_id: &str, id: &str) -> bool {
+        self.ui_state.servers.iter().any(|s| {
+            let call = s.active_call.as_ref();
+            s.tab_id == tab_id && call.is_some_and(|c| c.call_id == id && c.incoming_ringing)
+        })
+    }
+
+    /// Counts a message that arrived while the window was in the background.
+    pub(super) fn note_unseen(&mut self, tab_id: &str, scope: ChatScope, author: &str) {
+        let Some(srv) = self.ui_state.active_server().filter(|s| s.tab_id == tab_id) else {
+            return;
+        };
+        let open = current_view_scope(srv).as_ref() == Some(&scope);
+        let direct = matches!(scope, ChatScope::Dm(_));
+        if !(open || direct) || self.is_window_focused() || self.replaying_tabs.contains(tab_id) {
             return;
         }
-
-        self.ui_state.active_server_idx = tab_idx;
-        self.app.set_active_tab(&origin_tab_id);
-        if !conv.is_empty()
-            && conv != "general"
-            && let Some(srv) = self.ui_state.servers.get_mut(tab_idx)
-        {
-            srv.center_mode = CenterViewMode::DirectMessages;
-            if self.dm_e2ee_supported {
-                srv.composer_scope = ComposerScope::Direct;
-            }
-            srv.active_dm_id = Some(conv.clone());
-            if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == conv) {
-                srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
-                dm.unread_count = 0;
-            }
-            self.refresh_active_server_messages();
-            self.sync_unread_tray();
+        let key = (tab_id.to_owned(), scope, author.to_owned());
+        let unseen = self.cues.unseen.entry(key).or_default();
+        unseen.open += u32::from(open);
+        unseen.mentions += i32::from(direct);
+        if direct {
+            self.tray.add_mention();
         }
+        self.sync_unread_tray();
+    }
+
+    /// Takes messages out of the badges that were read or hidden.
+    pub(super) fn forget_unseen(&mut self, gone: impl Fn(&str, &ChatScope, &str) -> bool) {
+        let mut mentions = 0;
+        self.cues.unseen.retain(|(tab, scope, author), unseen| {
+            let gone = gone(tab, scope, author);
+            mentions += if gone { unseen.mentions } else { 0 };
+            !gone
+        });
+        self.tray.remove_mentions(mentions);
+        self.sync_unread_tray();
     }
 
     pub(super) fn outcome_mutation_notice(
@@ -209,15 +303,13 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_jump_to_search_hit(&mut self, channel_id: i64) {
-        self.ui_state.dialog = DialogState::None;
-        if let Some(srv) = self.ui_state.active_server_mut() {
-            srv.active_channel_id = channel_id;
-            srv.active_thread_msg_id = None;
-            srv.center_mode = CenterViewMode::ChannelChat;
-            srv.composer_scope = ComposerScope::Channel;
-        }
-        self.refresh_active_server_messages();
+    pub(super) fn action_jump_to_search_hit(&mut self, channel_id: i64, message_id: u64) {
+        self.jump_to_message(noxa_client::app::SavedMessageReference {
+            kind: "channel".to_owned(),
+            channel_id,
+            message_id: i64::try_from(message_id).unwrap_or(0),
+            ..Default::default()
+        });
     }
 
     /// Shows a pop-up; do not disturb only lists it in the notification center.
@@ -247,14 +339,25 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn maybe_show_native_toast(
-        &mut self,
-        tab_id: &str,
-        conversation: &str,
-        title: &str,
-        body: &str,
-        replyable: bool,
-    ) {
+    pub(super) fn maybe_show_native_toast(&mut self, notice: &Notice<'_>) {
+        let (title, body) = (notice.title, notice.body);
+        let message = matches!(notice.event, "channel_message" | "mention" | "keyword");
+        let target = if !notice.call.is_empty() {
+            ToastTarget::Call(notice.call.to_owned())
+        } else if !notice.conversation.is_empty() {
+            ToastTarget::Direct(notice.conversation.to_owned())
+        } else if message && notice.channel_id > 0 {
+            ToastTarget::Channel(notice.channel_id)
+        } else {
+            ToastTarget::Tab
+        };
+        // A notice without a message (news in a discussion) has nothing to answer.
+        let replyable = match target {
+            ToastTarget::Direct(_) => notice.replyable,
+            ToastTarget::Channel(_) => notice.message_id > 0,
+            ToastTarget::Tab | ToastTarget::Call(_) => false,
+        };
+        let call = matches!(target, ToastTarget::Call(_));
         let settings = self.app.get_settings();
         if dnd_active(&settings, current_unix_ms()) || settings.windows_notifications == Some(false)
         {
@@ -263,6 +366,8 @@ impl ClientUiBridge {
         let show_previews = settings.native_notification_previews != Some(false);
         let (effective_title, effective_body) = if show_previews {
             (title, body)
+        } else if call {
+            ("noXa", "Incoming private call")
         } else {
             ("noXa", "New message")
         };
@@ -276,10 +381,11 @@ impl ClientUiBridge {
         let token = generate_toast_token(seq);
         let req = NativeToastRequest {
             token: token.clone(),
-            conversation: conversation.to_owned(),
+            conversation: toast_key(notice.tab_id, &target, notice.event),
             title: effective_title.to_owned(),
             body: effective_body.to_owned(),
             replyable,
+            call,
             placeholder: if replyable {
                 "Reply...".to_owned()
             } else {
@@ -293,8 +399,15 @@ impl ClientUiBridge {
             read_label: "Mark read".to_owned(),
         };
         if self.toasts.show(&req, Instant::now()).is_ok() {
-            self.toast_origins
-                .insert(token.clone(), (tab_id.to_owned(), conversation.to_owned()));
+            if call {
+                self.cues.call_toast = Some((notice.tab_id.to_owned(), notice.call.to_owned()));
+            }
+            let origin = ToastOrigin {
+                tab_id: notice.tab_id.to_owned(),
+                uid: self.self_ids_for_tab(notice.tab_id, Some(notice.tab_id)).1,
+                target,
+            };
+            self.toast_origins.insert(token.clone(), origin);
             self.toast_origin_order.push_back(token);
             while self.toast_origin_order.len() > 256 {
                 if let Some(evicted) = self.toast_origin_order.pop_front() {
@@ -316,8 +429,102 @@ impl ClientUiBridge {
             .servers
             .iter()
             .map(|s| s.unread_count)
-            .fold(0u32, u32::saturating_add);
+            .chain(self.cues.unseen.values().map(|u| u.open))
+            .fold(0, u32::saturating_add);
         let clamped = i32::try_from(total).unwrap_or(i32::MAX);
         self.tray.set_unread(clamped);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use noxa_client::desktop::{
+        ToastActivationCallback, ToastBackend, WinToast, WinToastAppData, WinToastError,
+    };
+
+    use super::*;
+    use crate::bridge::BridgeConfig;
+
+    /// What Windows shows now: tag and content.
+    #[derive(Default)]
+    struct Screen(Mutex<Vec<(String, String)>>);
+
+    impl ToastBackend for Screen {
+        fn set_callback(&self, _: Option<ToastActivationCallback>) {}
+        fn register(&self, _: &WinToastAppData) -> Result<(), WinToastError> {
+            Ok(())
+        }
+        fn show(&self, _: &str, toast: &WinToast) -> Result<(), WinToastError> {
+            let toast = (toast.tag.clone(), toast.xml.clone());
+            self.0.lock().unwrap().push(toast);
+            Ok(())
+        }
+        fn remove(&self, _: &str, _: &str, tag: &str) -> Result<(), WinToastError> {
+            self.0.lock().unwrap().retain(|(shown, _)| shown != tag);
+            Ok(())
+        }
+        fn clear(&self, _: &str) -> Result<(), WinToastError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_notification_of_a_call_goes_when_it_stops_ringing() {
+        // Answering needs a connection: tests/voice_e2e.rs.
+        for button in ["decline", "given up"] {
+            let screen = Arc::new(Screen::default());
+            let host = Arc::new(crate::host::HeadlessWindowHost::default());
+            let mut cfg = BridgeConfig::with_host(host);
+            cfg.toast_backend = Some(Arc::clone(&screen) as Arc<dyn ToastBackend>);
+            let mut bridge = ClientUiBridge::new(cfg);
+            assert!(bridge.toasts().init("noxa-client", ""));
+            bridge.ui_state.servers = vec![noxa_ui::ServerTabState {
+                tab_id: "t".to_owned(),
+                connected: true,
+                active_call: Some(noxa_ui::ActiveCallState {
+                    call_id: "c1".to_owned(),
+                    is_private_call: true,
+                    incoming_ringing: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }];
+            bridge.maybe_show_native_toast(&Notice {
+                tab_id: "t",
+                event: "poke",
+                title: "Private call",
+                body: "Incoming private call from Ann",
+                conversation: "ann-uid",
+                call: "c1",
+                ..Default::default()
+            });
+            bridge.drain_events();
+            let shown = screen.0.lock().unwrap().clone();
+            let [(_, xml)] = &shown[..] else {
+                panic!("the call is on the screen as long as it rings: {shown:?}");
+            };
+            assert!(
+                xml.contains("incomingCall") && xml.contains("from Ann"),
+                "{xml}"
+            );
+
+            if button == "given up" {
+                bridge.ui_state.servers[0].active_call = None;
+            } else {
+                let start = format!("noxa-toast:v1:{button}:");
+                let at = xml.find(&start).unwrap();
+                let arguments = &xml[at..at + start.len() + 32];
+                bridge
+                    .toasts()
+                    .handle_activation(arguments, &[], Instant::now());
+            }
+            bridge.drain_events();
+            bridge.drain_events();
+            let call = bridge.ui_state.servers[0].active_call.as_ref();
+            assert!(call.is_none(), "{button}");
+            assert!(screen.0.lock().unwrap().is_empty(), "{button}");
+        }
     }
 }

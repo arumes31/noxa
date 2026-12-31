@@ -1,11 +1,12 @@
 //! Tray backend, desktop hooks, window actions, and clipboard.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use noxa_client::app::DesktopHooks;
 use noxa_client::desktop::{
-    HotkeyManager, TrayBackend, TrayController, TrayIconKey, TrayMenuState,
+    HotkeyManager, TrayBackend, TrayController, TrayIconKey, TrayMenuState, hotkey_profile_specs,
 };
 use noxa_client::settings::Settings;
 use noxa_ui::{ToastTone, UiAction};
@@ -123,6 +124,11 @@ pub struct BridgeDesktopHooks {
     tray: Arc<TrayController>,
     hotkeys: Arc<HotkeyManager>,
     settings_snapshot: Arc<Mutex<Settings>>,
+    hotkeys_suspended: Arc<AtomicBool>,
+    ptt_awaiting_release: Arc<AtomicBool>,
+    hotkeys_reapplying: Arc<AtomicBool>,
+    hotkey_apply_lock: Arc<Mutex<()>>,
+    suppressed_ptt_spec: Arc<Mutex<Option<String>>>,
 }
 
 impl BridgeDesktopHooks {
@@ -133,11 +139,42 @@ impl BridgeDesktopHooks {
         hotkeys: Arc<HotkeyManager>,
         settings_snapshot: Arc<Mutex<Settings>>,
     ) -> Arc<Self> {
+        Self::with_hotkey_guards(
+            host,
+            tray,
+            hotkeys,
+            settings_snapshot,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn with_hotkey_guards(
+        host: Arc<dyn DesktopWindowHost>,
+        tray: Arc<TrayController>,
+        hotkeys: Arc<HotkeyManager>,
+        settings_snapshot: Arc<Mutex<Settings>>,
+        hotkeys_suspended: Arc<AtomicBool>,
+        ptt_awaiting_release: Arc<AtomicBool>,
+        hotkeys_reapplying: Arc<AtomicBool>,
+        hotkey_apply_lock: Arc<Mutex<()>>,
+        suppressed_ptt_spec: Arc<Mutex<Option<String>>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             host,
             tray,
             hotkeys,
             settings_snapshot,
+            hotkeys_suspended,
+            ptt_awaiting_release,
+            hotkeys_reapplying,
+            hotkey_apply_lock,
+            suppressed_ptt_spec,
         })
     }
 }
@@ -160,13 +197,64 @@ impl DesktopHooks for BridgeDesktopHooks {
     }
 
     fn apply_hotkey_profile(&self, profile: &str) {
+        let _apply_guard = self
+            .hotkey_apply_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.hotkeys_suspended.load(Ordering::Acquire) {
+            // While recording a shortcut, record the profile change without
+            // re-registering global hotkeys until recording finishes.
+            let _ = self.hotkeys.set_active_profile(profile);
+            return;
+        }
         let settings = supported_hotkey_settings(
             &self
                 .settings_snapshot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
+        let mut suppressed = self
+            .suppressed_ptt_spec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref spec) = *suppressed
+            && self.hotkeys.spec_chord_pressed(spec) == Some(false)
+        {
+            *suppressed = None;
+        }
+        let waiting = self.ptt_awaiting_release.load(Ordering::Acquire);
+        let still_suppressed = suppressed.is_some();
+        let normalized_profile = if profile == "default" { "" } else { profile };
+        let new_ptt_spec = hotkey_profile_specs(&settings, normalized_profile)
+            .get("ptt")
+            .cloned()
+            .unwrap_or_default();
+        // Suppress the new profile's PTT chord whenever a recorded chord is
+        // still physically held (even across temporary switches to a profile
+        // with a different PTT key and back before release).
+        let guard_new_ptt = (waiting || still_suppressed)
+            && !new_ptt_spec.trim().is_empty()
+            && match self.hotkeys.spec_chord_pressed(&new_ptt_spec) {
+                Some(pressed) => pressed,
+                None => waiting || suppressed.as_deref() == Some(new_ptt_spec.as_str()),
+            };
+        if waiting || guard_new_ptt {
+            self.hotkeys_reapplying.store(true, Ordering::Release);
+            self.ptt_awaiting_release
+                .store(guard_new_ptt, Ordering::Release);
+        }
         let _ = self.hotkeys.apply_hotkey_profile(profile, &settings);
+        if waiting || guard_new_ptt {
+            self.hotkeys_reapplying.store(false, Ordering::Release);
+            if guard_new_ptt && self.hotkeys.action_chord_pressed(&settings, "ptt") == Some(false) {
+                self.ptt_awaiting_release.store(false, Ordering::Release);
+            }
+            if let Some(ref spec) = *suppressed
+                && self.hotkeys.spec_chord_pressed(spec) == Some(false)
+            {
+                *suppressed = None;
+            }
+        }
     }
 
     fn hide_window_to_tray(&self) {

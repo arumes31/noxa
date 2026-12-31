@@ -16,6 +16,7 @@ pub mod host;
 pub mod instance;
 pub mod native_window;
 pub mod quic_dialer;
+mod video_host;
 
 pub use audio_cues::{
     AudioCueKind, AudioCueResolver, AudioPlaybackBackend, MAX_AUDIO_CUE_BYTES, NullAudioPlayback,

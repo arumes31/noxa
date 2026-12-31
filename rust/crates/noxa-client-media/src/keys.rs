@@ -874,6 +874,15 @@ impl KeyEngine {
         self.advance(clock);
     }
 
+    /// Before the roster names somebody again whom only this device had left
+    /// out: their key is gone here, and they do not know that. A new session
+    /// makes everybody send theirs again.
+    pub fn readmit(&mut self) {
+        if let Ok(session) = new_session() {
+            self.session = session;
+        }
+    }
+
     /// A local track started or stopped.
     pub fn publications_changed(&mut self, clock: Clock) {
         let delay = self.join_debounce(Reason::Publication);

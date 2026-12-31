@@ -28,6 +28,7 @@ use tokio::sync::mpsc;
 
 use super::ClientUiBridge;
 use super::chat::quote_reply;
+use super::encryption::EncryptionAnswer;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::files::{decode_image, friendly_file_error};
 
@@ -128,6 +129,10 @@ pub(super) struct ChatTools {
 
 /// What background work of the chat reports back.
 pub enum ChatOutcome {
+    Encryption {
+        request: u64,
+        answer: EncryptionAnswer,
+    },
     Staged {
         tab_id: String,
         conversation: ConversationKey,
@@ -513,6 +518,9 @@ impl ClientUiBridge {
 
     pub(super) fn outcome_chat(&mut self, outcome: ChatOutcome) {
         match outcome {
+            ChatOutcome::Encryption { request, answer } => {
+                self.outcome_encryption(request, answer);
+            }
             ChatOutcome::Staged {
                 tab_id,
                 conversation,
@@ -1103,6 +1111,20 @@ impl ClientUiBridge {
         };
         let request = panel.refresh();
         srv.composer_panel = ComposerPanel::Discussions(Box::new(panel));
+        self.discussion(request, false);
+    }
+
+    /// Opens one thread of a channel.
+    pub(super) fn open_thread(&mut self, request: DiscussionRequest) {
+        if let Some(srv) = self.ui_state.active_server_mut() {
+            srv.composer_panel = ComposerPanel::Discussions(Box::new(DiscussionsPanel {
+                channel_id: request.channel_id,
+                selected: request.thread_id,
+                busy: true,
+                status: "Loading…".to_owned(),
+                ..Default::default()
+            }));
+        }
         self.discussion(request, false);
     }
 

@@ -1886,11 +1886,8 @@ impl RolesAdminExtension {
             c.revoke_session();
         }
         server.resume.revoke_account(&out.unique_id);
-        let recordings = if target.user_id() > 0 {
-            self.recordings.revoke_for_owner(target.user_id())
-        } else {
-            Vec::new()
-        };
+        // Marked now so nothing more is recorded; stopped after the sessions.
+        let _ = self.recordings.revoke_for_owner(target.user_id());
 
         for c in &sessions {
             let _action = c.lock_role_action().await;
@@ -1911,33 +1908,11 @@ impl RolesAdminExtension {
             }
         }
 
-        for channel_id in recordings {
-            let stop_res = self
-                .media_hooks
-                .as_ref()
-                .and_then(|hooks| hooks.stop_recording(channel_id))
-                .unwrap_or_else(|| match server.deps.recorder.as_ref() {
-                    Some(rec) => rec.stop(channel_id).map_err(|e| e.to_string()),
-                    None => Err("recorder unavailable".to_string()),
-                });
-            match stop_res {
-                Ok(()) => self.recordings.clear_channel(channel_id),
-                Err(msg)
-                    if {
-                        let lower = msg.to_ascii_lowercase();
-                        lower.contains("not recording")
-                            || lower.contains("not being recorded")
-                            || lower.contains("not found")
-                    } =>
-                {
-                    self.recordings.clear_channel(channel_id);
-                }
-                Err(err) => {
-                    out.pending = true;
-                    tracing::warn!(channel_id, error = %err, "banned account recording cleanup pending");
-                }
-            }
-        }
+        out.pending = self
+            .recordings
+            .stop_for_owner(server, self.media_hooks.as_ref(), target.user_id())
+            .await
+            || out.pending;
 
         for &scope in &out.rotated_scopes {
             self.rotate_existing_scope_key_and_fanout(server, evaluator, scope)

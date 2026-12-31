@@ -2246,6 +2246,7 @@ async fn private_calls_authentication_subconnections_key_binding_and_stop() {
             .await
             .unwrap();
         }
+        server
     });
 
     let resolver = MockCallResolver {
@@ -2312,7 +2313,62 @@ async fn private_calls_authentication_subconnections_key_binding_and_stop() {
     assert_eq!(got_ans.kind, "answer");
 
     stop_private_call(&cm, "call-42").await.expect("stop call");
-    srv.await.unwrap();
+    let mut server = srv.await.unwrap();
+
+    // The call connection ends while its description waits for the answer to
+    // another call request: the description is never sent.
+    let read = async |server: &mut DuplexStream| {
+        let frame = read_frame_async(server).await.unwrap();
+        decode::<CallRequest>(Some(&frame)).unwrap()
+    };
+    let answer = |action: &str| {
+        let result = CallResult {
+            action: action.to_owned(),
+            call: Some(call_snapshot.clone()),
+            ..Default::default()
+        };
+        encode(MSG_CALL_RESULT, &result).unwrap()
+    };
+    let (epoch, ended) = (cm.current_epoch(), Arc::downgrade(&peer));
+    let get = || CallRequest {
+        action: "get".to_owned(),
+        id: "call-42".to_owned(),
+        ..Default::default()
+    };
+    let description = send_private_call_description(
+        &cm,
+        epoch,
+        &resolver,
+        "call-42",
+        &call_snapshot.participants[1].unique_id,
+        "",
+        "offer",
+        "v=0\r\na=fingerprint:sha-256 01:02\r\n",
+        &ended,
+    );
+    let other = async {
+        // Asks after the description, so its answer comes second.
+        tokio::task::yield_now().await;
+        private_call(&cm, get()).await
+    };
+    let server_side = async {
+        assert_eq!(read(&mut server).await.action, "get");
+        write_frame_async(&mut server, &answer("get"))
+            .await
+            .unwrap();
+        assert_eq!(read(&mut server).await.action, "get");
+        // By now the description waits behind this one.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(peer);
+        write_frame_async(&mut server, &answer("get"))
+            .await
+            .unwrap();
+        let next = tokio::time::timeout(Duration::from_millis(300), read(&mut server));
+        assert!(next.await.is_err(), "it was sent all the same");
+    };
+    let (sent, other, ()) = tokio::join!(description, other, server_side);
+    assert!(sent.unwrap_err().contains("closed"));
+    other.expect("the other request");
 
     // Ensure json! macro stays used/clean
     let _ = json!({"ok": true});

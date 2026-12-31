@@ -1154,7 +1154,7 @@ impl ClientUiBridge {
             (shared.status.clone(), std::mem::take(&mut shared.notices))
         };
         for notice in notices {
-            self.show_voice_notice(notice);
+            self.show_voice_notice(&status.tab, notice);
         }
         self.show_private_call(&status);
         self.show_channel_call();
@@ -1311,18 +1311,18 @@ impl ClientUiBridge {
         }
     }
 
-    fn show_voice_notice(&mut self, notice: Notice) {
+    fn show_voice_notice(&mut self, tab_id: &str, notice: Notice) {
         match notice {
             Notice::Toast(title, text, tone) => self.push_toast(title, &text, tone),
-            Notice::IncomingCall { caller, name } => {
+            Notice::IncomingCall { id, caller, name } => {
                 let text = format!("Incoming private call from {name}");
-                let tab = self.ui_state.active_server().map(|s| s.tab_id.clone());
                 self.notify(super::cues::Notice {
-                    tab_id: &tab.unwrap_or_default(),
+                    tab_id,
                     event: "poke",
                     title: "Private call",
                     body: &text,
                     conversation: &caller,
+                    call: &id,
                     tone: ToastTone::Info,
                     ..Default::default()
                 });
@@ -1595,6 +1595,39 @@ mod tests {
             let (mut bridge, host) = testing();
             leave(&mut bridge, &host);
             assert_eq!(settle(&mut bridge).await, MicCheckPhase::Idle, "{way}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_microphone_test_starts_anew_with_what_is_chosen() {
+        let (mut bridge, _) = testing();
+        let mut commands = bridge.voice.listen();
+        let changes: [fn(&mut Settings); 3] = [
+            |s| s.capture_device_id = "headset".to_owned(),
+            |s| s.echo_cancellation = !s.echo_cancellation,
+            |s| s.noise_suppression = !s.noise_suppression,
+        ];
+        for change in changes {
+            change(&mut bridge.ui_state.settings_draft.settings);
+            let wanted = tested_settings(&bridge.ui_state.settings_draft.settings);
+            settle(&mut bridge).await;
+            let mut started = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    Command::MicCheck(MicCheckCommand::Start(MicCheckMode::Test), settings) => {
+                        started.push(tested_settings(&settings));
+                    }
+                    Command::MicCheck(..) => panic!("the test goes on"),
+                    _ => {}
+                }
+            }
+            assert_eq!(started, [wanted], "once for each change");
+        }
+        // The volume of the output is nothing to test again for.
+        bridge.ui_state.settings_draft.settings.volume = 12;
+        settle(&mut bridge).await;
+        while let Ok(command) = commands.try_recv() {
+            assert!(!matches!(command, Command::MicCheck(..)));
         }
     }
 

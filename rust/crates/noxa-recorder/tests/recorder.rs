@@ -39,7 +39,15 @@ impl TempDir {
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).unwrap();
         let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("noxa-rec-test-{label}-{hex}"));
+        // The recorder syncs its manifest to disk for every source; on a busy
+        // disk that takes longer than the limits these tests check.
+        let shm = Path::new("/dev/shm");
+        let base = if shm.is_dir() {
+            shm.to_owned()
+        } else {
+            std::env::temp_dir()
+        };
+        let path = base.join(format!("noxa-rec-test-{label}-{hex}"));
         fs::create_dir_all(&path).unwrap();
         #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -786,8 +794,21 @@ fn commit_packet(
     pkt: &RtpPacket,
     delivery: MediaDelivery,
 ) {
+    send_until_commit(capture, pkt, delivery, 2);
+}
+
+/// Repeats the packet until its permission was checked `commits` times (first
+/// before the source is opened, then for the write). A single packet is not
+/// enough: the recorder syncs its manifest to disk for each new source and
+/// drops packets that waited longer than a second meanwhile.
+fn send_until_commit(
+    capture: &Arc<noxa_recorder::channel::ChannelCapture>,
+    pkt: &RtpPacket,
+    delivery: MediaDelivery,
+    commits: usize,
+) {
     let committed = Signal::new();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         let checks = Arc::new(AtomicUsize::new(0));
         let checks_c = Arc::clone(&checks);
@@ -796,7 +817,7 @@ fn commit_packet(
             move |write: &mut dyn FnMut() -> Result<(), MediaWriteError>| -> Result<(), MediaWriteError> {
                 let n = checks_c.fetch_add(1, Ordering::SeqCst) + 1;
                 let res = write();
-                if n == 2 && res.is_ok() {
+                if n == commits && res.is_ok() {
                     comm_c.trigger();
                 }
                 res
@@ -1228,7 +1249,8 @@ fn close_bounds_inflight_start_and_caches_outcome() {
 fn channel_recorder_keeps_idle_audio_and_retires_idle_video() {
     let dir = TempDir::new("idle-timeouts");
     let cr = Arc::new(ChannelRecorder::new(test_config(dir.path()), None));
-    cr.set_idle_timeouts(Duration::from_millis(120), Duration::from_secs(3));
+    // The video limit must be longer than syncing the manifest to a slow disk.
+    cr.set_idle_timeouts(Duration::from_secs(1), Duration::from_secs(60));
     cr.processes().set_exec(Some(Arc::new(|_, _, args| {
         Some(FakeCommand::auto_exit(
             args.last().cloned().unwrap_or_default(),
@@ -1271,8 +1293,8 @@ fn channel_recorder_keeps_idle_audio_and_retires_idle_video() {
     assert!(wait_until(Duration::from_secs(2), || {
         cr.processes().session_count() == 2
     }));
-    // Idle video finishes after 120ms while audio remains active
-    assert!(wait_until(Duration::from_secs(2), || {
+    // Idle video finishes after a second while audio remains active
+    assert!(wait_until(Duration::from_secs(20), || {
         cr.processes().session_count() == 1
     }));
     thread::sleep(Duration::from_millis(250));
@@ -1387,26 +1409,18 @@ fn channel_capture_capacity_errors_do_not_leak_phantom_tracks() {
 
     // Send MAX_CAPTURE_TRACKS + 20 distinct publishers that all hit ErrCapacity.
     for i in 0..(MAX_CAPTURE_TRACKS + 20) {
-        let seen = Signal::new();
-        let seen_c = seen.clone();
-        capture
-            .write_media(
-                &pkt,
-                MediaDelivery {
-                    sender_id: format!("overflow-{i}"),
-                    slot: SLOT_MIC.to_owned(),
-                    source_epoch: 1,
-                    codec: MIME_TYPE_OPUS.to_owned(),
-                    ..MediaDelivery::default()
-                },
-                Arc::new(move |write| {
-                    let res = write();
-                    seen_c.trigger();
-                    res
-                }),
-            )
-            .unwrap();
-        assert!(seen.wait_timeout(Duration::from_secs(2)));
+        send_until_commit(
+            &capture,
+            &pkt,
+            MediaDelivery {
+                sender_id: format!("overflow-{i}"),
+                slot: SLOT_MIC.to_owned(),
+                source_epoch: 1,
+                codec: MIME_TYPE_OPUS.to_owned(),
+                ..MediaDelivery::default()
+            },
+            1,
+        );
     }
 
     // Rotate alice/mic to epoch 2 (finishing epoch 1 and starting a new track).

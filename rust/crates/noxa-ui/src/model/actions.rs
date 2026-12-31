@@ -3,6 +3,7 @@
 use std::fmt;
 
 use noxa_client::Settings;
+use noxa_client::app::SavedMessageReference;
 
 use super::admin::AdminTab;
 use super::call::{StageLayout, StreamQuality};
@@ -201,6 +202,16 @@ pub enum UiAction {
     OpenThread(u64),
     TogglePinMessage(u64),
     ToggleSaveMessage(u64),
+    OpenSavedMessages,
+    /// Encryption of the visible conversation.
+    OpenEncryptionDetails,
+    /// The number in `DialogState::Encryption` was compared.
+    VerifySafetyNumber,
+    /// Shows the message a bookmark names.
+    OpenSavedMessage(SavedMessageReference),
+    /// Puts a bookmark into the collection named in the reference.
+    MoveSavedMessage(SavedMessageReference),
+    RemoveSavedMessage(SavedMessageReference),
     EditMessage {
         message_id: u64,
         new_text: String,
@@ -233,6 +244,9 @@ pub enum UiAction {
     SaveSettings(Box<Settings>),
     ReloadSettingsBaseline,
     RunConnectionBenchmark,
+    SetStartWithWindows(bool),
+    PreviewGamingOverlay(Box<Settings>),
+    SetHotkeyRecording(bool),
     ExportIdentity,
     OpenIdentityBackupFolder,
     RestoreIdentityEncrypted,
@@ -525,6 +539,12 @@ impl fmt::Debug for UiAction {
             Self::OpenThread(v) => f.debug_tuple("OpenThread").field(v).finish(),
             Self::TogglePinMessage(v) => f.debug_tuple("TogglePinMessage").field(v).finish(),
             Self::ToggleSaveMessage(v) => f.debug_tuple("ToggleSaveMessage").field(v).finish(),
+            Self::OpenEncryptionDetails => f.write_str("OpenEncryptionDetails"),
+            Self::VerifySafetyNumber => f.write_str("VerifySafetyNumber"),
+            Self::OpenSavedMessages => f.write_str("OpenSavedMessages"),
+            Self::OpenSavedMessage(_) => f.write_str("OpenSavedMessage"),
+            Self::MoveSavedMessage(_) => f.write_str("MoveSavedMessage"),
+            Self::RemoveSavedMessage(_) => f.write_str("RemoveSavedMessage"),
             Self::EditMessage {
                 message_id,
                 new_text,
@@ -568,6 +588,11 @@ impl fmt::Debug for UiAction {
             Self::SaveSettings(v) => f.debug_tuple("SaveSettings").field(v).finish(),
             Self::ReloadSettingsBaseline => f.write_str("ReloadSettingsBaseline"),
             Self::RunConnectionBenchmark => f.write_str("RunConnectionBenchmark"),
+            Self::SetStartWithWindows(v) => f.debug_tuple("SetStartWithWindows").field(v).finish(),
+            Self::PreviewGamingOverlay(v) => {
+                f.debug_tuple("PreviewGamingOverlay").field(v).finish()
+            }
+            Self::SetHotkeyRecording(v) => f.debug_tuple("SetHotkeyRecording").field(v).finish(),
             Self::ExportIdentity => f.write_str("ExportIdentity"),
             Self::OpenIdentityBackupFolder => f.write_str("OpenIdentityBackupFolder"),
             Self::RestoreIdentityEncrypted => f.write_str("RestoreIdentityEncrypted"),

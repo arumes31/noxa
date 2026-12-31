@@ -26,6 +26,9 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
     s.auto_away_minutes = def.auto_away_minutes;
     s.auto_away_message = def.auto_away_message;
     s.hide_lobby_presence = def.hide_lobby_presence;
+    if SETTINGS_FEATURES.download_folder {
+        s.download_folder = def.download_folder;
+    }
     s.identity_key_protection = def.identity_key_protection;
 }
 
@@ -138,6 +141,65 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                     BadgeTone::Neutral,
                 );
             }
+        },
+    );
+    if draft.start_with_windows_supported {
+        let mut autostart = draft.start_with_windows;
+        let autostart_err = draft.start_with_windows_error.clone();
+        setting_row(
+            ui,
+            theme,
+            "Start with Windows",
+            "Launch noXa automatically when you sign in to Windows.",
+            |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    if toggle_switch(ui, theme, &mut autostart, "Start with Windows").changed() {
+                        draft.start_with_windows = autostart;
+                        draft.start_with_windows_error = None;
+                        actions.push(UiAction::SetStartWithWindows(autostart));
+                    }
+                    if let Some(err) = autostart_err
+                        && !err.trim().is_empty()
+                    {
+                        ui.label(
+                            egui::RichText::new(sanitize_display_text(&err))
+                                .size(theme.typography.xs)
+                                .color(c.danger),
+                        );
+                    }
+                });
+            },
+        );
+    }
+    setting_row_gated(
+        ui,
+        theme,
+        "Download folder",
+        "Optional folder where received files are saved (requires native folder picker).",
+        SETTINGS_FEATURES.download_folder,
+        |ui| {
+            ui.horizontal(|ui| {
+                if text_input_with_width(
+                    ui,
+                    theme,
+                    "set-download-folder",
+                    &mut s.download_folder,
+                    "Default Downloads folder",
+                    false,
+                    "Download folder",
+                    200.0,
+                )
+                .changed()
+                {
+                    draft.dirty = true;
+                }
+                if !s.download_folder.is_empty()
+                    && button(ui, theme, "Clear", ButtonVariant::Ghost).clicked()
+                {
+                    s.download_folder.clear();
+                    draft.dirty = true;
+                }
+            });
         },
     );
     setting_row_gated(

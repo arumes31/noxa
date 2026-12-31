@@ -1,5 +1,7 @@
 //! Active dialog, unified search, notifications, confirmations and toasts.
 
+use noxa_client::app::ContactVerification;
+use noxa_client::e2ee::E2eeDiagnostics;
 use serde::{Deserialize, Serialize};
 
 /// One search result in the Unified Search modal.
@@ -152,6 +154,26 @@ pub enum SafetyNumberTarget {
     },
 }
 
+/// The encryption of a conversation (`DialogState::Encryption`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptionDialog {
+    /// Which opening of the dialog this is; answers to earlier ones are dropped.
+    pub request: u64,
+    pub tab_id: String,
+    /// Empty for channels and groups, which have no safety number.
+    pub peer_uid: String,
+    pub peer_name: String,
+    pub details: EncryptionDetails,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncryptionDetails {
+    Loading,
+    Failed(String),
+    /// The QR code is in `UiState::safety_qr`.
+    Loaded(Box<E2eeDiagnostics>, ContactVerification),
+}
+
 /// Active modal dialog overlay (`Escape` closes).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DialogState {
@@ -175,6 +197,16 @@ pub enum DialogState {
     Confirm(ConfirmDialogState),
     Moderation(ModerationDialog),
     BlockedPeople,
+    /// Person picker for a new private chat, with the contacts that are away.
+    NewDirectMessage {
+        query: String,
+        contacts: Vec<BlockedPerson>,
+    },
+    /// Bookmarks, of one collection or of all.
+    SavedMessages {
+        collection: Option<String>,
+    },
+    Encryption(EncryptionDialog),
     About,
     /// Contents in `UiState::channel_form`.
     ChannelForm,

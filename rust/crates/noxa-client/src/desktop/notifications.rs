@@ -329,6 +329,9 @@ pub struct NativeToastRequest {
     pub body: String,
     #[serde(default)]
     pub replyable: bool,
+    /// A ringing call: it stays on the screen with buttons to answer or decline.
+    #[serde(default)]
+    pub call: bool,
     #[serde(default)]
     pub reply_label: String,
     #[serde(default)]
@@ -421,7 +424,11 @@ pub fn build_toast_xml(req: &NativeToastRequest) -> Result<String, String> {
     }
     let body = clip_runes(&req.body, NATIVE_TOAST_MAX_BODY);
     let mut b = String::with_capacity(512);
-    b.push_str("<toast launch=\"");
+    b.push_str(if req.call {
+        "<toast scenario=\"incomingCall\" launch=\""
+    } else {
+        "<toast launch=\""
+    });
     b.push_str(NATIVE_TOAST_PREFIX);
     b.push_str("open:");
     b.push_str(&req.token);
@@ -434,6 +441,17 @@ pub fn build_toast_xml(req: &NativeToastRequest) -> Result<String, String> {
         b.push_str("</text>");
     }
     b.push_str("</binding></visual><audio silent=\"true\"/>");
+
+    if req.call {
+        let (prefix, token) = (NATIVE_TOAST_PREFIX, &req.token);
+        // Answering brings the window to the front, declining does not.
+        b.push_str(&format!(
+            "<actions><action content=\"Answer\" arguments=\"{prefix}answer:{token}\" activationType=\"foreground\"/>\
+             <action content=\"Decline\" arguments=\"{prefix}decline:{token}\" activationType=\"background\"/>"
+        ));
+        b.push_str("</actions></toast>");
+        return Ok(b);
+    }
 
     let mut read_label = clip_runes(&req.read_label, NATIVE_TOAST_MAX_LABEL);
     if read_label.is_empty() {
@@ -494,7 +512,7 @@ pub fn parse_toast_activation(
         reply: String::new(),
     };
     match action {
-        "open" | "read" => {}
+        "open" | "read" | "answer" | "decline" => {}
         "reply" => {
             for input in inputs {
                 if input.key == NATIVE_TOAST_INPUT_ID {
@@ -749,7 +767,7 @@ impl NativeToastManager {
     }
 
     /// Validates an incoming activation, emits the activation BEFORE raising
-    /// the window, and raises on `"open"` (including stale prior-run toasts).
+    /// the window, and raises on `"open"` and `"answer"` (including stale prior-run toasts).
     pub fn handle_activation(&self, arguments: &str, inputs: &[WinToastUserData], now: Instant) {
         let Ok(mut activation) = parse_toast_activation(arguments, inputs) else {
             if arguments.starts_with(&format!("{NATIVE_TOAST_PREFIX}open:")) || arguments.is_empty()
@@ -767,7 +785,7 @@ impl NativeToastManager {
             activation.conversation = conv;
             (self.emit)(activation.clone());
         }
-        if activation.action == "open" {
+        if matches!(activation.action.as_str(), "open" | "answer") {
             (self.raise)();
         }
     }

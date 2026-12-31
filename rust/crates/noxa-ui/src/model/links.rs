@@ -2,6 +2,7 @@
 //! may be opened, and which preview card they get (`youtube-previews.js`, `x-previews.js`,
 //! `video-portal-previews.js`).
 
+use super::markdown::{Block, Kind, Look, parse_blocks, parse_spans};
 use url::Url;
 
 use super::text::is_safe_http_url;
@@ -470,9 +471,17 @@ fn direct_image(raw: &str) -> bool {
     })
 }
 
+/// A link as the message view shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageLink {
+    pub label: String,
+    pub url: String,
+    pub image: bool,
+}
+
 /// Links in `text` outside code, in order.
 #[must_use]
-pub fn message_links(text: &str) -> Vec<MarkdownLink<'_>> {
+pub fn message_links(text: &str) -> Vec<MessageLink> {
     let mut links = Vec::new();
     if !text.contains("://") {
         return links;
@@ -480,39 +489,32 @@ pub fn message_links(text: &str) -> Vec<MarkdownLink<'_>> {
     // Code blocks come first and end inline code, as in the message view.
     let mut parts = text.split("```").peekable();
     while let Some(part) = parts.next() {
-        inline_links(part, &mut links);
+        links_in(part, &mut links);
         // The part after a closed fence is code; an unclosed fence is text.
         let code = parts.next();
         if let (Some(rest), None) = (code, parts.peek()) {
-            inline_links(rest, &mut links);
+            links_in(rest, &mut links);
         }
     }
     links
 }
 
-fn inline_links<'a>(text: &'a str, links: &mut Vec<MarkdownLink<'a>>) {
-    let mut i = 0usize;
-    while i < text.len() {
-        let rest = &text[i..];
-        if let Some(code) = rest.strip_prefix('`')
-            && let Some(end) = code.find('`').filter(|end| *end > 0)
-        {
-            i += end + 2;
-        } else if let Some(link) = markdown_link(rest) {
-            i += link.len;
-            links.push(link);
-        } else if is_link_boundary(text, i)
-            && let Some(len) = autolink_len(rest)
-        {
-            i += len;
-            links.push(MarkdownLink {
-                label: &rest[..len],
-                url: &rest[..len],
-                image: false,
-                len,
-            });
-        } else {
-            i += rest.chars().next().map_or(1, char::len_utf8);
+fn links_in(text: &str, links: &mut Vec<MessageLink>) {
+    let mut add = |run: &str| {
+        for span in parse_spans(run, Look::default()) {
+            if let Kind::Link { url, image } = span.kind {
+                links.push(MessageLink {
+                    label: span.text.to_owned(),
+                    url: url.to_owned(),
+                    image,
+                });
+            }
+        }
+    };
+    for block in parse_blocks(text) {
+        match block {
+            Block::Text(run) | Block::Heading(_, run) => add(run),
+            Block::Table(rows) => rows.iter().flatten().for_each(|cell| add(cell)),
         }
     }
 }
@@ -527,15 +529,15 @@ pub fn message_previews(text: &str) -> Vec<PreviewTarget> {
                 .url
                 .get(..8)
                 .is_some_and(|s| s.eq_ignore_ascii_case("https://")))
-            || direct_image(link.url)
+            || direct_image(&link.url)
         {
-            let mut image = target(PreviewProvider::Image, link.url, link.url.to_owned());
+            let mut image = target(PreviewProvider::Image, link.url.as_str(), link.url.clone());
             if link.image {
-                image.alt = link.label.to_owned();
+                image.alt = link.label;
             }
             Some(image)
         } else {
-            provider_preview(link.url)
+            provider_preview(&link.url)
         };
         let Some(card) = card else { continue };
         let group = match card.key.provider {
@@ -651,6 +653,14 @@ mod tests {
         assert_eq!(urls("(https://a.example/(x)))"), ["https://a.example/(x)"]);
         assert_eq!(urls("**https://a.example/b**"), ["https://a.example/b"]);
         assert_eq!(
+            urls("__https://youtu.be/ab__cdefghi__"),
+            ["https://youtu.be/ab__cdefghi"]
+        );
+        assert_eq!(
+            urls("|a|b|\n|---|---|\n|https://youtu.be/dQw4w9WgXcQ|text|"),
+            ["https://youtu.be/dQw4w9WgXcQ"]
+        );
+        assert_eq!(
             urls("überall https://ä.example/ü 🎉"),
             ["https://ä.example/ü"]
         );
@@ -659,11 +669,11 @@ mod tests {
             "[the docs](https://a.example/b_(c) \"title\") ![cat](https://b.example/c)",
         );
         assert_eq!(
-            (links[0].label, links[0].url, links[0].image),
+            (&*links[0].label, &*links[0].url, links[0].image),
             ("the docs", "https://a.example/b_(c)", false)
         );
         assert_eq!(
-            (links[1].label, links[1].url, links[1].image),
+            (&*links[1].label, &*links[1].url, links[1].image),
             ("cat", "https://b.example/c", true)
         );
     }

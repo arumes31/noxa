@@ -38,6 +38,7 @@ pub(crate) struct SettingsFeatureAvailability {
     pub video_capture: bool,            // feat/native-client-video
     pub overlay_safe_zones: bool,       // gaming_overlay_game_ui & gaming_overlay_avoid_zones
     pub overlay_chat_peek: bool,        // gaming_overlay_chat_peek
+    pub download_folder: bool,          // native pick_folder grant + bridge/files.rs download_path
 }
 
 pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatureAvailability {
@@ -49,8 +50,9 @@ pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatur
     notification_snooze: true,
     audio_engine: true,
     video_capture: false,
-    overlay_safe_zones: false,
+    overlay_safe_zones: true,
     overlay_chat_peek: false,
+    download_folder: false,
 };
 
 const SYSTEM_DEFAULT: &str = "System Default";
@@ -234,6 +236,16 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         tab: SettingsTab::AccountIdentity,
         title: "Blocked people",
         keywords: "block unblock mute ignore privacy blocked people blockiert sperren",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Start with Windows",
+        keywords: "autostart startup boot login launch windows start",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
+        title: "Download folder",
+        keywords: "downloads save folder directory path ordner speichern",
     },
     SettingSearchEntry {
         tab: SettingsTab::AccountIdentity,
@@ -559,6 +571,11 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
     },
     SettingSearchEntry {
         tab: SettingsTab::GamingOverlay,
+        title: "Overlay monitor",
+        keywords: "monitor screen display output bildschirm overlay",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::GamingOverlay,
         title: "Peer speaker hue range",
         keywords: "blue hue start end color farbton",
     },
@@ -641,7 +658,10 @@ fn matches_all_tokens(haystack: &str, tokens: &[String]) -> bool {
     tokens.iter().all(|tok| lower.contains(tok.as_str()))
 }
 
-fn search_matching_settings(query: &str) -> Vec<&'static SettingSearchEntry> {
+fn search_matching_settings(
+    query: &str,
+    include_start_with_windows: bool,
+) -> Vec<&'static SettingSearchEntry> {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(str::to_lowercase)
@@ -653,6 +673,9 @@ fn search_matching_settings(query: &str) -> Vec<&'static SettingSearchEntry> {
     SETTING_SEARCH_INDEX
         .iter()
         .filter(|entry| {
+            if !include_start_with_windows && entry.title == "Start with Windows" {
+                return false;
+            }
             let combined = format!(
                 "{} {} {} {}",
                 entry.title,
@@ -779,6 +802,16 @@ pub(super) fn render_settings_modal(
 ) {
     // Capture a pre-edit snapshot if the modal was opened directly via state mutation.
     state.settings_draft.begin_edit();
+    // While recording a hotkey, suppress egui's Tab / Shift+Tab / Arrow focus
+    // traversal BEFORE any widget (e.g. Settings search) renders so pressing
+    // Tab or arrows is captured by the recorder instead of moving focus.
+    if state.settings_draft.recording_hotkey_id.is_some() {
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    let was_recording_hotkey = state.settings_draft.hotkeys_suspended
+        || (state.settings_draft.active_tab == SettingsTab::HotkeysPtt
+            && (state.settings_draft.recording_hotkey_id.is_some()
+                || state.settings_draft.awaiting_hotkey_release));
 
     let c = &theme.colors;
     let closed = modal_frame(
@@ -822,7 +855,10 @@ pub(super) fn render_settings_modal(
                             let q = state.settings_draft.search_query.trim().to_lowercase();
                             let query_tokens: Vec<String> =
                                 q.split_whitespace().map(str::to_owned).collect();
-                            let setting_hits = search_matching_settings(&q);
+                            let setting_hits = search_matching_settings(
+                                &q,
+                                state.settings_draft.start_with_windows_supported,
+                            );
                             let visible_tabs: Vec<SettingsTab> = SettingsTab::ALL
                                 .iter()
                                 .copied()
@@ -850,7 +886,9 @@ pub(super) fn render_settings_modal(
                             });
                             let allow_rail_keys = (rail_focused
                                 || (focused.is_none() && !ui.ctx().egui_wants_keyboard_input()))
-                                && !egui::Popup::is_any_open(ui.ctx());
+                                && !egui::Popup::is_any_open(ui.ctx())
+                                && state.settings_draft.recording_hotkey_id.is_none()
+                                && !state.settings_draft.awaiting_hotkey_release;
                             if !visible_tabs.is_empty() && allow_rail_keys {
                                 let (up, down, home, end) = ui.input_mut(|i| {
                                     (
@@ -1068,7 +1106,7 @@ pub(super) fn render_settings_modal(
                     });
 
                     ScrollArea::vertical()
-                        .id_salt("settings-body-scroll")
+                        .id_salt(("settings-body-scroll", active_tab))
                         .max_height(body_scroll_h)
                         .show(ui, |ui| {
                             render_settings_tab_body(ui, theme, state, active_tab, actions);
@@ -1125,6 +1163,11 @@ pub(super) fn render_settings_modal(
                             state.settings_draft.speech_locale = SpeechLocale::from_code(
                                 &state.settings_draft.settings.speech_language,
                             );
+                            state.settings_draft.recording_hotkey_id = None;
+                            state.settings_draft.hotkey_capture_notice = None;
+                            if active_tab == SettingsTab::GamingOverlay {
+                                state.settings_draft.overlay_placement_notice = None;
+                            }
                             state.settings_draft.dirty = true;
                             state.settings_draft.save_status_is_error = false;
                             state.settings_draft.save_conflict = false;
@@ -1136,6 +1179,7 @@ pub(super) fn render_settings_modal(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if button(ui, theme, "Save Settings", ButtonVariant::Primary).clicked()
                             {
+                                state.settings_draft.recording_hotkey_id = None;
                                 match validate_draft_settings(&state.settings_draft.settings) {
                                     Ok(()) => {
                                         let payload =
@@ -1153,6 +1197,7 @@ pub(super) fn render_settings_modal(
                                 }
                             }
                             if button(ui, theme, "Apply", ButtonVariant::Secondary).clicked() {
+                                state.settings_draft.recording_hotkey_id = None;
                                 match validate_draft_settings(&state.settings_draft.settings) {
                                     Ok(()) => {
                                         let payload =
@@ -1188,6 +1233,28 @@ pub(super) fn render_settings_modal(
         state.dialog = DialogState::None;
         actions.push(UiAction::CloseDialog);
     }
+
+    let focused = ctx.input(|i| i.focused);
+    // Only clear `awaiting_hotkey_release` on the UI side when the window is
+    // focused and all keys are confirmed released; leaving the tab, losing
+    // focus, saving, cancelling, or closing hands release tracking to the
+    // bridge's `ptt_awaiting_release` guard so a still-held PTT chord never
+    // opens the microphone on re-registration.
+    if state.settings_draft.awaiting_hotkey_release
+        && focused
+        && ctx.input(|i| i.keys_down.is_empty() && !i.modifiers.any())
+    {
+        state.settings_draft.awaiting_hotkey_release = false;
+    }
+
+    let now_recording_hotkey = state.dialog == DialogState::Settings
+        && state.settings_draft.active_tab == SettingsTab::HotkeysPtt
+        && focused
+        && (state.settings_draft.recording_hotkey_id.is_some()
+            || state.settings_draft.awaiting_hotkey_release);
+    if was_recording_hotkey != now_recording_hotkey {
+        actions.push(UiAction::SetHotkeyRecording(now_recording_hotkey));
+    }
 }
 
 /// Resets only the settings owned by `tab` back to their defaults, preserving
@@ -1217,6 +1284,10 @@ fn render_settings_tab_body(
     tab: SettingsTab,
     actions: &mut Vec<UiAction>,
 ) {
+    if tab != SettingsTab::HotkeysPtt {
+        state.settings_draft.recording_hotkey_id = None;
+        state.settings_draft.hotkey_capture_notice = None;
+    }
     match tab {
         SettingsTab::AccountIdentity => account::render(ui, theme, state, actions),
         SettingsTab::DevicesE2eeTrust => devices::render(ui, theme, state, actions),
@@ -1225,7 +1296,7 @@ fn render_settings_tab_body(
         SettingsTab::HotkeysPtt => hotkeys::render(ui, theme, state),
         SettingsTab::AppearanceThemes => appearance::render(ui, theme, state),
         SettingsTab::NotificationsSounds => notifications::render(ui, theme, state, actions),
-        SettingsTab::GamingOverlay => gaming_overlay::render(ui, theme, state),
+        SettingsTab::GamingOverlay => gaming_overlay::render(ui, theme, state, actions),
         SettingsTab::NetworkDiagnostics => network::render(ui, theme, state, actions),
         SettingsTab::Updates => updates::render(ui, theme, state, actions),
     }

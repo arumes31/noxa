@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use noxa_client::app::AppConfig;
 use noxa_client::desktop::{
     FlagRegistrationHandle, HotkeyBackend, HotkeyPressCallback, HotkeyRegistrationHandle,
-    HotkeySpec,
+    HotkeySpec, ToastActivationCallback, ToastBackend, WinToast, WinToastAppData, WinToastError,
 };
 use noxa_client::identity::IdentityManager;
 use noxa_client::settings::{Settings, default_settings};
@@ -176,6 +176,33 @@ struct Client {
     name: &'static str,
     bridge: ClientUiBridge,
     devices: PretendDevices,
+    toasts: Arc<Toasts>,
+}
+
+/// The notifications of Windows: what is shown, by tag, and every one so far.
+#[derive(Default)]
+struct Toasts {
+    open: Mutex<Vec<String>>,
+    shown: Mutex<Vec<String>>,
+}
+
+impl ToastBackend for Toasts {
+    fn set_callback(&self, _: Option<ToastActivationCallback>) {}
+    fn register(&self, _: &WinToastAppData) -> Result<(), WinToastError> {
+        Ok(())
+    }
+    fn show(&self, _: &str, toast: &WinToast) -> Result<(), WinToastError> {
+        self.open.lock().unwrap().push(toast.tag.clone());
+        self.shown.lock().unwrap().push(toast.xml.clone());
+        Ok(())
+    }
+    fn remove(&self, _: &str, _: &str, tag: &str) -> Result<(), WinToastError> {
+        self.open.lock().unwrap().retain(|t| t != tag);
+        Ok(())
+    }
+    fn clear(&self, _: &str) -> Result<(), WinToastError> {
+        Ok(())
+    }
 }
 
 impl Client {
@@ -205,15 +232,35 @@ impl Client {
             identity_manager: Some(identity),
             ..AppConfig::default()
         };
+        let toasts = Arc::new(Toasts::default());
+        config.toast_backend = Some(Arc::clone(&toasts) as _);
         config.voice_relay_only = relay_only;
         config.audio_starter = Some(Arc::new(move |capture, playback, on_packet, on_event| {
             start.start(capture, playback, on_packet, on_event)
         }));
+        let bridge = ClientUiBridge::new(config);
+        assert!(bridge.toasts().init("noxa-client", ""));
         Self {
             name,
-            bridge: ClientUiBridge::new(config),
+            bridge,
             devices,
+            toasts,
         }
+    }
+
+    /// The notification of the call that rings, the only one on the screen.
+    fn ringing_toast(&self) -> String {
+        assert_eq!(self.toasts.open.lock().unwrap().len(), 1);
+        self.toasts.shown.lock().unwrap().last().unwrap().clone()
+    }
+
+    fn press(&mut self, toast: &str, button: &str) {
+        let marker = format!("noxa-toast:v1:{button}:");
+        let at = toast.find(&marker).expect("the button exists") + marker.len();
+        let arguments = format!("{marker}{}", &toast[at..at + 32]);
+        let toasts = self.bridge.toasts();
+        toasts.handle_activation(&arguments, &[], Instant::now());
+        self.bridge.drain_events();
     }
 
     fn act(&mut self, action: UiAction) {
@@ -652,9 +699,12 @@ async fn voice_works_from_microphone_to_speaker() {
     .await;
     assert!(clients[3].bridge.ui_state().voice.network.relayed);
     assert!(!clients[0].bridge.ui_state().voice.network.relayed);
-    let ada = clients[0].server();
-    let speaking = |name: &str| ada.members.iter().any(|m| m.nickname == name && m.speaking);
-    assert!(speaking("Cleo") && speaking("Dan") && !speaking("Ben"));
+    until("shown as speaking", &mut clients, |all| {
+        let members = &all[0].server().members;
+        let speaking = |name: &str| members.iter().any(|m| m.nickname == name && m.speaking);
+        speaking("Cleo") && speaking("Dan") && !speaking("Ben")
+    })
+    .await;
 
     // Push-to-talk.
     clients[1].act(UiAction::SetPttActive(true));
@@ -705,6 +755,21 @@ async fn voice_works_from_microphone_to_speaker() {
         [&[2, 3], &[0, 2, 3], &[0, 3], &[0, 2]],
     )
     .await;
+
+    // A priority speaker is known to everybody, and lets go of it again.
+    for active in [true, false] {
+        let action = noxa_ui::VoiceAction::SetPrioritySpeaker(active);
+        clients[0].act(UiAction::Voice(action));
+        until("priority speaker", &mut clients, |all| {
+            let shown = |c: &Client| {
+                let members = &c.server().members;
+                let ada = members.iter().find(|m| m.nickname == "Ada");
+                ada.is_some_and(|m| m.priority_speaker == active)
+            };
+            all.iter().all(shown) && all[0].bridge.ui_state().voice.priority_speaker == active
+        })
+        .await;
+    }
 
     // Mute and deafen.
     clients[2].act(UiAction::ToggleMicMute);
@@ -827,9 +892,9 @@ async fn voice_works_from_microphone_to_speaker() {
     clients[2].act(UiAction::ToggleMicMute);
 
     // A private call takes both out of their channels, after a question.
-    let cleo = unique_id(&clients, "Cleo");
+    let cleo_id = unique_id(&clients, "Cleo");
     clients[0].act(UiAction::StartPrivateCall {
-        peer_uid: cleo,
+        peer_uid: cleo_id.clone(),
         video: false,
     });
     confirm(&mut clients[0]);
@@ -863,6 +928,22 @@ async fn voice_works_from_microphone_to_speaker() {
     rest(&mut clients, Duration::from_millis(100)).await;
     assert!(clients[0].call().unwrap().e2ee_verified);
     assert!(!clients[2].call().unwrap().e2ee_verified);
+
+    // Blocking works at once in both directions, and unblocking undoes it.
+    let block = |blocked| UiAction::SetUserBlocked {
+        unique_id: cleo_id.clone(),
+        blocked,
+    };
+    clients[0].act(block(true));
+    hears("blocked in the call", &mut clients, [&[], &[], &[], &[]]).await;
+    assert!(clients[0].call().is_some_and(|c| c.is_private_call));
+    clients[0].act(block(false));
+    hears(
+        "unblocked in the call",
+        &mut clients,
+        [&[2], &[], &[0], &[]],
+    )
+    .await;
 
     clients[2].act(UiAction::DisconnectVoice);
     until("hung up", &mut clients, |all| {
@@ -951,21 +1032,51 @@ async fn voice_works_from_microphone_to_speaker() {
     assert!(agree("held while it rings", &mut clients, 1, 2).await);
     clients[1].act(UiAction::SetPttActive(false));
     all_combinations("while it rings", &mut clients, 1, 2).await;
-    let call = clients[1].call().unwrap().call_id.clone();
-    clients[1].act(UiAction::DeclinePrivateCall(call));
+    let declined = clients[1].ringing_toast();
+    assert!(declined.contains("Incoming private call from Ada"));
+    clients[1].press(&declined, "decline");
     until("declined", &mut clients, |all| {
         all[0].call().is_none() && all[1].live() && !all[1].call().unwrap().is_private_call
     })
     .await;
     clients[1].act(press());
     assert!(agree("after the ringing", &mut clients, 1, 2).await);
+    let silent = |all: &mut [Client]| all[1].toasts.open.lock().unwrap().is_empty();
+    until("the notification went", &mut clients, silent).await;
+
+    // Ada gives up: so does the notification, and it answers nothing later.
+    clients[0].act(ring(&ben));
+    until("it rings once more", &mut clients, ringing).await;
+    let missed = clients[1].ringing_toast();
+    clients[0].act(UiAction::DisconnectVoice);
+    until("given up", &mut clients, |all| {
+        !all[1].call().unwrap().is_private_call && silent(all)
+    })
+    .await;
 
     // Muted before the call, muted in the call.
     clients[1].act(UiAction::ToggleMicMute);
     clients[0].act(ring(&ben));
     until("it rings again", &mut clients, ringing).await;
+    let toast = clients[1].ringing_toast();
     let call = clients[1].call().unwrap().call_id.clone();
-    clients[1].act(UiAction::AcceptPrivateCall(call));
+    // The buttons of other calls do nothing to this one.
+    for (old, button) in [
+        (&missed, "answer"),
+        (&missed, "decline"),
+        (&declined, "answer"),
+    ] {
+        clients[1].press(old, button);
+    }
+    rest(&mut clients, Duration::from_millis(500)).await;
+    assert!(
+        clients[1]
+            .call()
+            .is_some_and(|c| c.incoming_ringing && c.call_id == call)
+    );
+    assert_eq!(clients[1].bridge.ui_state().dialog, DialogState::None);
+    assert!(!clients[0].live());
+    clients[1].press(&toast, "answer");
     confirm(&mut clients[1]);
     until("the second call is live", &mut clients, |all| {
         all[..2]
@@ -973,6 +1084,8 @@ async fn voice_works_from_microphone_to_speaker() {
             .all(|c| c.live() && c.call().unwrap().is_private_call)
     })
     .await;
+    assert_eq!(clients[1].call().unwrap().call_id, call);
+    until("answered, so it is gone", &mut clients, silent).await;
     let call = clients[1].call().unwrap();
     assert!(call.mic_muted && !call.ptt_active);
     assert!(!agree("a call of a muted user", &mut clients, 1, 0).await);

@@ -935,7 +935,7 @@ pub struct StartedRecording {
 #[async_trait]
 pub trait MediaRecorderBackend: Send + Sync {
     async fn start(&self, channel_id: i64) -> Result<StartedRecording, BackendError>;
-    fn stop(&self, channel_id: i64) -> Result<(), BackendError>;
+    async fn stop(&self, channel_id: i64) -> Result<(), BackendError>;
 }
 
 /// Async recording start operation executed under [`ChannelLifecycleBackend::with_channel_lifecycle`].
@@ -2977,7 +2977,7 @@ pub async fn handle_recording_control(
                 {
                     Ok(s) => s,
                     Err(BackendError::NotFound) => {
-                        let _ = recorder.stop(msg.channel_id);
+                        let _ = recorder.stop(msg.channel_id).await;
                         drop(rec_guard);
                         return server
                             .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "channel not found")
@@ -3026,7 +3026,7 @@ pub async fn handle_recording_control(
                             .and_then(|s| s.get_channel(msg.channel_id))
                             .is_none()
                         {
-                            let _ = recorder.stop(msg.channel_id);
+                            let _ = recorder.stop(msg.channel_id).await;
                             drop(rec_guard);
                             return server
                                 .send_error_for(
@@ -3052,27 +3052,30 @@ pub async fn handle_recording_control(
                     }
                 }
             };
+            // Ends an older notice first: from the check below to set_owner nothing
+            // may wait, so a ban either fails the check or finds the owner.
+            recordings.finish_notice(server, msg.channel_id, None).await;
             // Re-verify recording authorization and session validity after the
             // async recorder start finishes so a revocation racing start never
             // leaves an unauthorized recording running.
             if let Err(err) =
                 server.require_role_access(client, msg.channel_id, &Capability::RECORD_CHANNEL)
             {
-                let _ = recorder.stop(msg.channel_id);
+                let _ = recorder.stop(msg.channel_id).await;
                 drop(rec_guard);
                 return server.send_role_error(client, origin, err).await;
             }
             if client.rules_blocked() {
-                let _ = recorder.stop(msg.channel_id);
+                let _ = recorder.stop(msg.channel_id).await;
                 drop(rec_guard);
                 return server
                     .send_role_error(client, origin, AuthzError::RoleForbidden)
                     .await;
             }
+            recordings.set_owner(msg.channel_id, client.user_id());
             recordings
                 .start_notice(server, msg.channel_id, client.unique_id(), started.done)
                 .await;
-            recordings.set_owner(msg.channel_id, client.user_id());
             tracing::info!(
                 client_id = %client.id(),
                 channel_id = msg.channel_id,
@@ -3091,7 +3094,8 @@ pub async fn handle_recording_control(
                     .send_role_error(client, origin, AuthzError::RoleForbidden)
                     .await;
             }
-            if recorder.stop(msg.channel_id).is_err() {
+            if let Err(err) = recorder.stop(msg.channel_id).await {
+                tracing::warn!(channel_id = msg.channel_id, error = %err, "recording stop failed");
                 drop(rec_guard);
                 return server
                     .send_error_for(client, origin, ERR_CODE_NOT_FOUND, "recording stop failed")

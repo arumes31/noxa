@@ -145,7 +145,11 @@ pub(super) enum Note {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Notice {
     Toast(&'static str, String, ToastTone),
-    IncomingCall { caller: String, name: String },
+    IncomingCall {
+        id: String,
+        caller: String,
+        name: String,
+    },
     DeviceReplaced(AudioFlow),
 }
 
@@ -189,7 +193,17 @@ pub(super) struct VoiceSetup {
     pub repaint: Arc<Mutex<Option<egui::Context>>>,
 }
 
-type Commands = mpsc::UnboundedReceiver<Command>;
+#[cfg(test)]
+impl VoiceManager {
+    /// The commands reach the test instead of an actor.
+    pub(super) fn listen(&mut self) -> Commands {
+        let (sender, commands) = mpsc::unbounded_channel();
+        self.commands = Some(sender);
+        commands
+    }
+}
+
+pub(super) type Commands = mpsc::UnboundedReceiver<Command>;
 
 impl VoiceManager {
     /// The manager and what [`Self::run`] needs once the app exists.
@@ -1702,6 +1716,9 @@ impl Actor {
         status.ui.mic_check.clone_from(&old.ui.mic_check);
         let changed = *old != status;
         *old = status;
+        // With the status that shows the call, or its notification would find
+        // nothing that rings.
+        shared.notices.extend(self.calls.notice.take());
         let tell = changed || !shared.notices.is_empty();
         drop(shared);
         if tell {

@@ -1,5 +1,6 @@
 //! `UiState`: the complete UI state rendered each frame.
 
+use noxa_client::app::SavedMessageReference;
 use serde::{Deserialize, Serialize};
 
 use super::admin::AdminPanelState;
@@ -46,8 +47,14 @@ pub struct UiState {
     pub update_transition_blocking: bool,
     pub dialog: DialogState,
     pub channel_form: ChannelFormState,
+    /// QR code of the number in `DialogState::Encryption`.
+    #[serde(skip)]
+    pub safety_qr: Option<std::sync::Arc<egui::ColorImage>>,
     pub toasts: Vec<ToastItem>,
     pub blocked_people: Vec<BlockedPerson>,
+    /// Bookmarks of the active server with their labels.
+    #[serde(skip)]
+    pub saved_messages: Vec<(String, SavedMessageReference)>,
     /// Restores `DialogState::Settings` when closing `DialogState::BlockedPeople`
     /// opened from Settings so unsaved edits and live previews are not orphaned.
     #[serde(skip)]
@@ -80,8 +87,10 @@ impl Default for UiState {
             update_transition_blocking: false,
             dialog: DialogState::None,
             channel_form: ChannelFormState::default(),
+            safety_qr: None,
             toasts: Vec::new(),
             blocked_people: Vec::new(),
+            saved_messages: Vec::new(),
             blocked_people_return_to_settings: false,
             voice: crate::voice_model::VoiceUiState::default(),
         }

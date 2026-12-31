@@ -1,0 +1,366 @@
+#![forbid(unsafe_code)]
+
+//! Confirming a linked device: the verified badge comes from signatures this
+//! device checked, never from the server's flags or from the dialog.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use noxa_auth::{generate_identity_key_pair, sign_challenge, verify_challenge};
+use noxa_client::identity::{Identity, IdentityManager};
+use noxa_client::runtime::{
+    ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
+    write_frame_async,
+};
+use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
+use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
+use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
+use noxa_netproto::{
+    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_LIST, DeviceInfo, DeviceRequest, DeviceResult, DmDevice,
+    KeyRequest, KeyResponse, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_KEY_REQUEST,
+    MSG_KEY_RESPONSE, MessageType, decode, device_approval_transcript, device_key_claim_ref,
+    device_key_claim_transcript, encode, key_fingerprint,
+};
+use noxa_ui::{LinkedDeviceEntry, ServerTabState, SettingsTab, UiAction};
+
+/// The phone as the test server lists it.
+#[derive(Clone, Default)]
+struct Phone {
+    ed25519: String,
+    x25519: String,
+    claim: Vec<u8>,
+    approval: Vec<u8>,
+    /// Shown in the device list instead of the real signing key.
+    listed_ed25519: Option<String>,
+    /// Shown for this desktop instead of its real signing key.
+    desktop_ed25519: Option<String>,
+    /// The list names no device as this desktop.
+    hides_desktop: bool,
+    /// Answers a confirmation with success without keeping it.
+    drops_approvals: bool,
+    endorsements: usize,
+}
+
+fn new_phone(principal: &str) -> Phone {
+    let (ed25519, private) = generate_identity_key_pair().unwrap();
+    let x25519 = STANDARD.encode(
+        Identity::generate("phone")
+            .unwrap()
+            .x25519_public()
+            .unwrap(),
+    );
+    let transcript =
+        device_key_claim_transcript(&device_key_claim_ref(principal), &ed25519, &x25519);
+    let claim = sign_challenge(&private, &transcript).unwrap().to_vec();
+    Phone {
+        ed25519,
+        x25519,
+        claim,
+        ..Phone::default()
+    }
+}
+
+async fn serve(
+    mut io: tokio::io::DuplexStream,
+    desktop: Identity,
+    principal: String,
+    phone: Arc<Mutex<Phone>>,
+) {
+    let desktop_x = STANDARD.encode(desktop.x25519_public().unwrap());
+    while let Ok(frame) = read_frame_async(&mut io).await {
+        let mt = MessageType(frame.msg_type);
+        let reply = if mt == MSG_KEY_REQUEST {
+            let req = decode::<KeyRequest>(Some(&frame)).unwrap();
+            assert_eq!(req.unique_id, principal);
+            let p = phone.lock().unwrap().clone();
+            encode(
+                MSG_KEY_RESPONSE,
+                &KeyResponse {
+                    unique_id: principal.clone(),
+                    devices: vec![
+                        DmDevice {
+                            device_id: "desktop".to_owned(),
+                            kind: "desktop".to_owned(),
+                            ed25519_public: desktop.public_key.clone(),
+                            x25519_public: desktop_x.clone(),
+                            first_device: true,
+                            ..Default::default()
+                        },
+                        DmDevice {
+                            device_id: "phone".to_owned(),
+                            kind: "web".to_owned(),
+                            ed25519_public: p.ed25519,
+                            x25519_public: p.x25519,
+                            approved_by: "desktop".to_owned(),
+                            approval_signature: p.approval,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+        } else if mt == MSG_DEVICE_REQUEST {
+            let req = decode::<DeviceRequest>(Some(&frame)).unwrap();
+            let mut p = phone.lock().unwrap();
+            let shown = p.listed_ed25519.clone().unwrap_or(p.ed25519.clone());
+            let info = DeviceInfo {
+                device_id: "phone".to_owned(),
+                name: "Phone".to_owned(),
+                kind: "web".to_owned(),
+                fingerprint: key_fingerprint(&shown),
+                ed25519_public: shown,
+                x25519_public: p.x25519.clone(),
+                key_claim: p.claim.clone(),
+                // The server always claims the phone is fine.
+                confirmed: true,
+                ..Default::default()
+            };
+            let mut res = DeviceResult {
+                action: req.action.clone(),
+                ..Default::default()
+            };
+            if req.action == DEVICE_ACTION_LIST {
+                let own = p.desktop_ed25519.clone();
+                let own = own.unwrap_or(desktop.public_key.clone());
+                res.devices = vec![
+                    DeviceInfo {
+                        device_id: "desktop".to_owned(),
+                        kind: "desktop".to_owned(),
+                        fingerprint: key_fingerprint(&own),
+                        ed25519_public: own,
+                        x25519_public: desktop_x.clone(),
+                        first_device: true,
+                        current: !p.hides_desktop,
+                        ..Default::default()
+                    },
+                    info,
+                ];
+            } else {
+                assert_eq!(req.action, DEVICE_ACTION_ENDORSE);
+                assert_eq!(req.device_id, "phone");
+                let transcript =
+                    device_approval_transcript(&principal, "desktop", &p.ed25519, &p.x25519);
+                verify_challenge(&desktop.public_key, &transcript, &req.signature).unwrap();
+                if !p.drops_approvals {
+                    p.approval = req.signature;
+                }
+                p.endorsements += 1;
+                res.device = Some(info);
+            }
+            encode(MSG_DEVICE_RESULT, &res)
+        } else {
+            continue;
+        };
+        if write_frame_async(&mut io, &reply.unwrap()).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_for(bridge: &mut ClientUiBridge, what: &str, done: impl Fn(&ClientUiBridge) -> bool) {
+    for _ in 0..1000 {
+        bridge.drain_events();
+        if done(bridge) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn phone_row(bridge: &ClientUiBridge) -> Option<&LinkedDeviceEntry> {
+    let rows = &bridge.ui_state().settings_draft.linked_devices;
+    rows.iter().find(|d| d.device_id == "phone")
+}
+
+fn toasts(bridge: &ClientUiBridge, title: &str) -> usize {
+    let all = &bridge.ui_state().toasts;
+    all.iter().filter(|t| t.title == title).count()
+}
+
+async fn reload(bridge: &mut ClientUiBridge) {
+    bridge.ui_state_mut().settings_draft.linked_devices.clear();
+    bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::DevicesE2eeTrust));
+    wait_for(bridge, "the device list", |b| phone_row(b).is_some()).await;
+}
+
+fn verify(bridge: &mut ClientUiBridge, fingerprint: &str) {
+    bridge.dispatch_ui_action(UiAction::VerifyDeviceSafetyNumber {
+        device_id: "phone".to_owned(),
+        fingerprint: fingerprint.to_owned(),
+    });
+}
+
+#[tokio::test]
+async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
+    let dir = std::env::temp_dir().join(format!("noxa-device-confirm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = IdentityManager::new(&dir, "default", "off", None);
+    let (desktop, _) = ids.active_identity().unwrap();
+    let own_number = key_fingerprint(&desktop.public_key);
+    let principal = desktop.unique_id().unwrap();
+    let hooks = HostE2eeHooks::new(&dir, ids.deletion_fence());
+    let mut cfg = BridgeConfig::with_host(
+        Arc::new(HeadlessWindowHost::default()) as Arc<dyn DesktopWindowHost>
+    )
+    .with_e2ee_hooks(hooks);
+    cfg.app_config.config_dir = Some(dir.clone());
+    cfg.app_config.identity_manager = Some(ids);
+    let mut bridge = ClientUiBridge::new(cfg);
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let cm = ConnManager::new(ConnConfig {
+        tab_id: "tab-1".to_owned(),
+        identity: Some(desktop.clone()),
+        ..ConnConfig::default()
+    });
+    cm.configure_session_for_test(
+        "127.0.0.1:9987",
+        "cid-1",
+        &principal,
+        "desktop",
+        "legacy",
+        ConnCapabilities {
+            devices: true,
+            dm_devices: true,
+            ..ConnCapabilities::default()
+        },
+    );
+    cm.attach_stream(DialedStream {
+        stream: Box::new(client_io),
+        transport: TransportKind::TcpTls,
+        remote_addr: Some("127.0.0.1:9987".to_owned()),
+    });
+    let tab_id =
+        bridge
+            .app()
+            .register_tab_with_cm(Arc::clone(&cm), "127.0.0.1:9987", "Alice", "", true);
+    bridge.ui_state_mut().servers = vec![ServerTabState {
+        tab_id: tab_id.clone(),
+        connected: true,
+        ..Default::default()
+    }];
+    bridge.ui_state_mut().active_server_idx = 0;
+
+    let phone = Arc::new(Mutex::new(new_phone(&principal)));
+    let server = tokio::spawn(serve(
+        server_io,
+        desktop,
+        principal.clone(),
+        Arc::clone(&phone),
+    ));
+
+    // The server's "confirmed" is not enough, and the number is the whole one.
+    reload(&mut bridge).await;
+    let shown = key_fingerprint(&phone.lock().unwrap().ed25519);
+    let row = phone_row(&bridge).unwrap();
+    assert!(!row.verified);
+    assert_eq!(row.fingerprint, shown);
+    let rows = &bridge.ui_state().settings_draft.linked_devices;
+    assert!(rows.iter().any(|d| d.is_current && d.verified));
+
+    // Another number than the one that belongs to the key: nothing is signed.
+    verify(&mut bridge, "0000 0000 0000 0000");
+    assert!(!phone_row(&bridge).unwrap().verified);
+    assert_eq!(toasts(&bridge, "Device not confirmed"), 1);
+
+    // The server swaps the phone's keys after the user compared the number.
+    *phone.lock().unwrap() = new_phone(&principal);
+    verify(&mut bridge, &shown);
+    assert!(!phone_row(&bridge).unwrap().verified);
+    wait_for(&mut bridge, "the refusal", |b| {
+        toasts(b, "Device not confirmed") == 2
+    })
+    .await;
+    assert_eq!(phone.lock().unwrap().endorsements, 0);
+
+    // The server swaps the signing key of this desktop, so that both sides
+    // would compare its numbers: this desktop still shows its own one, warns
+    // and confirms nothing. The same when it does not name this desktop.
+    for hides_desktop in [false, true] {
+        {
+            let mut p = phone.lock().unwrap();
+            p.desktop_ed25519 = Some(new_phone(&principal).ed25519);
+            p.hides_desktop = hides_desktop;
+        }
+        reload(&mut bridge).await;
+        let draft = &bridge.ui_state().settings_draft;
+        assert_eq!(draft.own_key_warning.as_ref(), Some(&own_number));
+        let own = draft.linked_devices.iter().find(|d| d.is_current);
+        assert_eq!(own.is_none(), hides_desktop);
+        assert!(own.is_none_or(|d| d.fingerprint == own_number && !d.verified));
+        let refused = toasts(&bridge, "Device not confirmed");
+        let shown = phone_row(&bridge).unwrap().fingerprint.clone();
+        verify(&mut bridge, &shown);
+        assert_eq!(toasts(&bridge, "Device not confirmed"), refused + 1);
+        // Nor when the list was still right as it was shown.
+        let (ed25519, x25519) = {
+            let p = phone.lock().unwrap();
+            (p.ed25519.clone(), p.x25519.clone())
+        };
+        let app = Arc::clone(bridge.app());
+        let direct = app.confirm_device_for_tab(&tab_id, "phone", &ed25519, &x25519);
+        assert!(direct.await.unwrap_err().contains("wrong key"));
+        assert_eq!(phone.lock().unwrap().endorsements, 0);
+    }
+    {
+        let mut p = phone.lock().unwrap();
+        (p.desktop_ed25519, p.hides_desktop) = (None, false);
+        p.drops_approvals = true;
+    }
+
+    // The server says yes but does not keep the signature: no success.
+    reload(&mut bridge).await;
+    assert_eq!(bridge.ui_state().settings_draft.own_key_warning, None);
+    let shown = phone_row(&bridge).unwrap().fingerprint.clone();
+    let refused = toasts(&bridge, "Device not confirmed");
+    verify(&mut bridge, &shown);
+    wait_for(&mut bridge, "the unproven confirmation", |b| {
+        toasts(b, "Device not confirmed") == refused + 1
+    })
+    .await;
+    assert_eq!(toasts(&bridge, "Device confirmed"), 0);
+    assert!(!phone_row(&bridge).unwrap().verified);
+    {
+        let mut p = phone.lock().unwrap();
+        assert_eq!(p.endorsements, 1);
+        (p.drops_approvals, p.endorsements) = (false, 0);
+    }
+
+    // Compared and confirmed: signed once, then verified from the signature.
+    reload(&mut bridge).await;
+    let shown = phone_row(&bridge).unwrap().fingerprint.clone();
+    verify(&mut bridge, &shown);
+    wait_for(&mut bridge, "the confirmation", |b| {
+        toasts(b, "Device confirmed") == 1 && phone_row(b).is_some_and(|d| d.verified)
+    })
+    .await;
+    assert_eq!(phone.lock().unwrap().endorsements, 1);
+
+    // The list shows another key than the one that was signed.
+    phone.lock().unwrap().listed_ed25519 = Some(new_phone(&principal).ed25519);
+    reload(&mut bridge).await;
+    assert!(!phone_row(&bridge).unwrap().verified);
+    phone.lock().unwrap().listed_ed25519 = None;
+    reload(&mut bridge).await;
+    assert!(phone_row(&bridge).unwrap().verified);
+
+    // New keys under the old signature lose the badge.
+    {
+        let mut p = phone.lock().unwrap();
+        let approval = p.approval.clone();
+        *p = Phone {
+            approval,
+            ..new_phone(&principal)
+        };
+    }
+    reload(&mut bridge).await;
+    assert!(!phone_row(&bridge).unwrap().verified);
+
+    server.abort();
+    bridge.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

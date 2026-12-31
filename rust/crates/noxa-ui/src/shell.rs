@@ -479,6 +479,16 @@ fn release_orphaned_ptt(ctx: &egui::Context, state: &mut UiState, actions: &mut 
 }
 
 fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    // While capturing a hotkey (or waiting for key release right after capture) in
+    // Settings -> Hotkeys & PTT, suppress workspace shortcuts so held key repeats
+    // (e.g. Escape auto-repeat) cannot close Settings or discard edits.
+    if state.dialog == DialogState::Settings
+        && (state.settings_draft.recording_hotkey_id.is_some()
+            || state.settings_draft.awaiting_hotkey_release)
+    {
+        return;
+    }
+
     let (ctrl_k, ctrl_comma, ctrl_f) = ctx.input_mut(|i| {
         let k = i.consume_key(Modifiers::COMMAND, Key::K) || i.consume_key(Modifiers::CTRL, Key::K);
         let comma = i.consume_key(Modifiers::COMMAND, Key::Comma)

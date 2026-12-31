@@ -56,6 +56,13 @@ impl ClientUiBridge {
             "audio_state" | "audio_state_changed" => {
                 self.project_audio_state_changed(origin_tab_id, payload);
             }
+            "subscriptions" => self.event_subscriptions(origin_tab_id),
+            "subscription_refused" => {
+                self.event_subscription_refused(
+                    origin_tab_id,
+                    &super::chat::extract_message_text(payload),
+                );
+            }
             "muted" => self.event_muted(origin_tab_id, payload),
             "ptt" => self.event_ptt(origin_tab_id, payload),
             "tab_update" => self.project_tab_update(payload),
@@ -79,7 +86,7 @@ impl ClientUiBridge {
             "device_revoked" => self.event_device_revoked(origin_tab_id, payload),
             "olm_pending" => self.event_olm_pending(origin_tab_id),
             _ => {
-                // Other informational events (`tab_replay_done`, `subscriptions`,
+                // Other informational events (`tab_replay_done`,
                 // `ft_snapshot`, `offer`, `ice`, `avatar`, `debug_frame`, etc.)
                 // are intentionally ignored by the pure UI projection layer.
             }
@@ -290,6 +297,12 @@ impl ClientUiBridge {
                 Ok(done) => self.push_toast("Secure messaging", done, ToastTone::Success),
                 Err(err) => self.push_toast("Secure messaging", &err, ToastTone::Error),
             },
+            BridgeAsyncOutcome::DeviceConfirmCompleted {
+                tab_id,
+                device,
+                result,
+                devices,
+            } => self.outcome_device_confirm_completed(tab_id, &device, result, devices),
             BridgeAsyncOutcome::DeviceRevokeCompleted {
                 tab_id,
                 device_id,
@@ -600,7 +613,10 @@ impl ClientUiBridge {
             UiAction::StopScreenShare => self.action_stop_screen_share(),
             UiAction::ToggleLowBandwidth => self.action_toggle_low_bandwidth(already_toggled),
             UiAction::DisconnectVoice => self.action_disconnect_voice(),
-            UiAction::OpenVoiceDiagnostics => self.action_open_voice_diagnostics(),
+            UiAction::OpenVoiceDiagnostics => {
+                self.action_open_voice_diagnostics();
+                self.refresh_settings_platform_state();
+            }
             UiAction::AcceptPrivateCall(call_id) => self.action_accept_private_call(call_id),
             UiAction::StartPrivateCall { peer_uid, video } => {
                 if self.is_blocked(&peer_uid) {
@@ -647,6 +663,12 @@ impl ClientUiBridge {
             UiAction::OpenThread(msg_id) => self.action_open_thread(msg_id),
             UiAction::TogglePinMessage(msg_id) => self.action_toggle_pin_message(msg_id),
             UiAction::ToggleSaveMessage(msg_id) => self.action_toggle_save_message(msg_id),
+            UiAction::OpenEncryptionDetails => self.action_open_encryption_details(),
+            UiAction::VerifySafetyNumber => self.action_verify_safety_number(),
+            UiAction::OpenSavedMessages => self.action_open_saved_messages(),
+            UiAction::OpenSavedMessage(to) => self.jump_to_message(to),
+            UiAction::MoveSavedMessage(to) => self.action_edit_saved_message("move", to),
+            UiAction::RemoveSavedMessage(to) => self.action_edit_saved_message("remove", to),
             UiAction::EditMessage {
                 message_id,
                 new_text,
@@ -669,8 +691,8 @@ impl ClientUiBridge {
             } => self.action_load_link_preview(tab_id, message_id, key),
             UiAction::JumpToSearchHit {
                 channel_id,
-                message_id: _,
-            } => self.action_jump_to_search_hit(channel_id),
+                message_id,
+            } => self.action_jump_to_search_hit(channel_id, message_id),
 
             // Settings
             UiAction::ApplyTheme(theme_id) => self.action_apply_theme(theme_id),
@@ -683,6 +705,11 @@ impl ClientUiBridge {
             }
             UiAction::ReloadSettingsBaseline => self.action_reload_settings_baseline(),
             UiAction::RunConnectionBenchmark => self.action_run_connection_benchmark(),
+            UiAction::SetStartWithWindows(enabled) => self.action_set_start_with_windows(enabled),
+            UiAction::PreviewGamingOverlay(settings) => {
+                self.action_preview_gaming_overlay(*settings);
+            }
+            UiAction::SetHotkeyRecording(active) => self.action_set_hotkey_recording(active),
             UiAction::ExportIdentity => self.action_export_identity(),
             UiAction::OpenIdentityBackupFolder => self.action_open_identity_backup_folder(),
             UiAction::RestoreIdentityEncrypted => self.action_restore_identity_encrypted(),

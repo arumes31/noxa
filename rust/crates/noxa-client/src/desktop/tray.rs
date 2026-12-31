@@ -1091,6 +1091,12 @@ impl TrayController {
         self.publish_locked(&mut guard, false);
     }
 
+    pub fn remove_mentions(&self, count: i32) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.status.mentions = guard.status.mentions.saturating_sub(count).max(0);
+        self.publish_locked(&mut guard, false);
+    }
+
     pub fn clear_mentions(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.status.mentions = 0;

@@ -25,9 +25,13 @@ pub mod power;
 pub mod process_watch;
 pub mod rename;
 pub mod system;
+#[cfg(target_os = "windows")]
+mod taskbar;
+pub mod toast;
 pub mod tray;
 pub mod wasapi;
 pub mod window_place;
+pub mod youtube_player;
 
 use std::sync::Arc;
 
@@ -76,11 +80,14 @@ pub use rename::{Win32ExclusiveRename, recovery_windows_extended_path};
 pub use system::{
     Win32BalloonBackend, Win32CpuTimeBackend, Win32DesktopIntegrationBackend,
     Win32DisplayCapturePowerBackend, Win32PriorityBoostBackend, Win32TaskbarBackend,
-    Win32ToastBackend, Win32WindowControlBackend, encode_utf16_bounded_nul,
-    extract_toast_xml_texts,
+    Win32WindowControlBackend, encode_utf16_bounded_nul, extract_toast_xml_texts,
 };
+pub use toast::Win32ToastBackend;
 pub use tray::{Win32TrayBackend, Win32TrayCallbacks};
 pub use window_place::{ForegroundLauncher, Win32WindowPlacement};
+pub use youtube_player::{
+    PixelRect, VideoPlacement, VideoPlayerEvent, YouTubePlayer, purge_player_data,
+};
 
 /// Reports whether a real native OS system tray icon backend is available on
 /// this platform (`true` on Windows, `false` on headless/other targets).
