@@ -679,7 +679,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         ui,
         theme,
         "Compact mode hotkey",
-        "Saved compact-mode shortcut (global capture activates once listen-only shortcuts land; use View → Compact Mode in-app).",
+        "Switch the compact view on and off, like View → Compact mode.",
         |ui| {
             if hotkey_input_with_validation(
                 ui,

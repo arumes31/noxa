@@ -145,15 +145,12 @@ pub(super) fn identity_entry_to_ui(entry: IdentityEntry) -> LocalIdentityItem {
 }
 use super::voice_session::Command as VoiceCommand;
 
-/// Filters out unhandled global hotkeys (`whisper_reply_hotkey`, `hotkey_zen`,
-/// `hotkey_compact`) before registering Win32 system-wide hotkeys so noXa never
-/// hijacks keys from other applications until listen-only hotkeys land on
-/// `fix/client-update-desktop`.
+/// Leaves out the shortcuts whose function does not exist here
+/// (`whisper_reply_hotkey`, `hotkey_zen`).
 pub(super) fn supported_hotkey_settings(settings: &Settings) -> Settings {
     let mut filtered = settings.clone();
     filtered.whisper_reply_hotkey.clear();
     filtered.hotkey_zen.clear();
-    filtered.hotkey_compact.clear();
     filtered
 }
 
@@ -1346,7 +1343,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supported_hotkey_settings_filters_unhandled_including_compact() {
+    fn supported_hotkey_settings_leaves_out_what_does_nothing() {
         let s = Settings {
             hotkey_ptt: "Space".to_owned(),
             hotkey_compact: "Ctrl+Shift+C".to_owned(),
@@ -1357,7 +1354,7 @@ mod tests {
 
         let filtered = supported_hotkey_settings(&s);
         assert_eq!(filtered.hotkey_ptt, "Space");
-        assert!(filtered.hotkey_compact.is_empty());
+        assert_eq!(filtered.hotkey_compact, "Ctrl+Shift+C");
         assert!(filtered.hotkey_zen.is_empty());
         assert!(filtered.whisper_reply_hotkey.is_empty());
     }
