@@ -244,6 +244,7 @@ pub(super) fn render_chat_body_and_composer(
         + if srv.reply_to.is_some() { 34.0 } else { 0.0 }
         + 32.0 * (usize::from(srv.send_error.is_some()) + srv.failed_sends.len()) as f32
         + if typing_active { 30.0 } else { 0.0 };
+    let room = ui.available_height();
     let composer_panel_id = Id::unique(("noxa-chat-composer-panel", embedded));
     egui::Panel::bottom(composer_panel_id)
         .default_size(composer_default_h)
@@ -260,11 +261,12 @@ pub(super) fn render_chat_body_and_composer(
             }
 
             render_send_errors(ui, theme, srv, actions);
-            render_file_strip(ui, theme, srv, actions, if embedded { 10 } else { 18 });
-            render_composer(ui, theme, srv, actions, embedded);
+            let side = if embedded { 10 } else { 18 };
+            render_file_strip(ui, theme, srv, actions, side, room);
+            render_composer(ui, theme, srv, actions, embedded, room);
         });
 
-    let log_height = ui.available_height().max(80.0);
+    let log_height = ui.available_height().max(1.0);
 
     // Apply inline search query ONLY while the search bar is open, and scope channel
     // pinned/saved filters strictly to channel chat (never silently hiding DM messages).
@@ -438,6 +440,8 @@ pub(super) fn render_chat_body_and_composer(
         // Every conversation has its own place; a new one starts at the end.
         area.id_salt(cache_id)
             .max_height(log_height)
+            // The area would else draw over the composer of a low window.
+            .min_scrolled_height(log_height)
             .auto_shrink([false, false])
             // At the end the area would ignore the place to jump to.
             .stick_to_bottom(jump.is_none() && reveal.is_none())

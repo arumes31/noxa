@@ -94,6 +94,7 @@ pub(super) fn render_file_strip(
     srv: &mut ServerTabState,
     actions: &mut Vec<UiAction>,
     side: i8,
+    room: f32,
 ) {
     let conversation = srv.visible_conversation();
     let uploads = srv
@@ -135,7 +136,7 @@ pub(super) fn render_file_strip(
         .show(ui, |ui| {
             ScrollArea::vertical()
                 .id_salt("composer-files")
-                .max_height(120.0)
+                .max_height((room - 200.0).clamp(34.0, 120.0))
                 .show(ui, |ui| {
                     // One file per row: a wrapped row of frames would push Send out of a narrow chat.
                     ui.vertical(|ui| {
