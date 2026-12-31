@@ -14,6 +14,16 @@ use super::{ChatScope, ClientUiBridge};
 /// How long a question about rights rests after it failed.
 const RIGHTS_RETRY_MS: u64 = 30_000;
 
+/// What was asked about the channel opened last.
+pub(super) struct RightsQuestion {
+    tab_id: String,
+    channel_id: i64,
+    /// Tells its answer from one to an older question.
+    id: u64,
+    /// From when on it may be repeated.
+    again: u64,
+}
+
 impl ClientUiBridge {
     /// Asks for the rights on `tab_id`. The server refuses people who may not
     /// manage roles; their rights stay unknown, which is not an error.
@@ -54,11 +64,18 @@ impl ClientUiBridge {
         let now = self.cues.now();
         let asked = self.message_rights_asked.as_ref();
         if channel_id <= 0
-            || asked.is_some_and(|(t, c, again)| t == tab_id && *c == channel_id && now < *again)
+            || asked
+                .is_some_and(|q| q.tab_id == tab_id && q.channel_id == channel_id && now < q.again)
         {
             return;
         }
-        self.message_rights_asked = Some((tab_id.to_owned(), channel_id, u64::MAX));
+        let question = self.next_tool_id();
+        self.message_rights_asked = Some(RightsQuestion {
+            tab_id: tab_id.to_owned(),
+            channel_id,
+            id: question,
+            again: u64::MAX,
+        });
         let (app, report) = (Arc::clone(&self.app), self.reporter());
         let tab_id = tab_id.to_owned();
         self.spawn_task(async move {
@@ -72,6 +89,7 @@ impl ClientUiBridge {
                 .send(ChatOutcome::MessageRights {
                     tab_id,
                     channel_id,
+                    question,
                     moderator: result.map(|r| r.can_moderate),
                 })
                 .await;
@@ -82,8 +100,15 @@ impl ClientUiBridge {
         &mut self,
         tab_id: &str,
         channel_id: i64,
+        question: u64,
         moderator: Result<bool, String>,
     ) {
+        let again = self.cues.now() + RIGHTS_RETRY_MS;
+        let asked = self.message_rights_asked.as_mut();
+        let Some(asked) = asked.filter(|q| q.id == question) else {
+            // Roles changed, or another channel was opened: that asks again.
+            return;
+        };
         match moderator {
             Ok(moderator) => {
                 if let Some(srv) = self.server_mut(tab_id) {
@@ -96,13 +121,7 @@ impl ClientUiBridge {
             }
             Err(error) => {
                 tracing::debug!(tab_id, channel_id, %error, "no answer about moderating");
-                let again = self.cues.now() + RIGHTS_RETRY_MS;
-                if let Some((tab, channel, at)) = &mut self.message_rights_asked
-                    && tab == tab_id
-                    && *channel == channel_id
-                {
-                    *at = again;
-                }
+                asked.again = again;
             }
         }
     }
@@ -112,7 +131,7 @@ impl ClientUiBridge {
         if let Some(srv) = self.server_mut(tab_id) {
             srv.moderated_channels.clear();
         }
-        self.message_rights_asked.take_if(|(t, ..)| t == tab_id);
+        self.message_rights_asked.take_if(|q| q.tab_id == tab_id);
         let shown = self.ui_state.active_server().filter(|s| s.tab_id == tab_id);
         if let Some(ChatScope::Channel(channel_id)) = shown.and_then(current_view_scope) {
             self.load_message_rights(tab_id, channel_id);
@@ -251,13 +270,27 @@ mod tests {
             moderated_channels: [5].into(),
             ..Default::default()
         }];
-        bridge.message_rights_asked = Some(("a".to_owned(), 5, u64::MAX));
-        bridge.outcome_message_rights("a", 5, Err("timeout".to_owned()));
-        let again = bridge.message_rights_asked.as_ref().unwrap().2;
+        let ask = |bridge: &mut ClientUiBridge, id| {
+            bridge.message_rights_asked = Some(RightsQuestion {
+                tab_id: "a".to_owned(),
+                channel_id: 5,
+                id,
+                again: u64::MAX,
+            });
+        };
+        ask(&mut bridge, 1);
+        bridge.outcome_message_rights("a", 5, 1, Err("timeout".to_owned()));
+        let again = bridge.message_rights_asked.as_ref().unwrap().again;
         assert!(again <= bridge.cues.now() + RIGHTS_RETRY_MS);
         let known = &bridge.ui_state.servers[0].moderated_channels;
         assert!(known.contains(&5), "an error is no answer");
-        bridge.outcome_message_rights("a", 5, Ok(false));
+        bridge.outcome_message_rights("a", 5, 1, Ok(false));
+        assert!(bridge.ui_state.servers[0].moderated_channels.is_empty());
+
+        // The answer from before a change of roles comes late.
+        bridge.message_rights_changed("a");
+        ask(&mut bridge, 2);
+        bridge.outcome_message_rights("a", 5, 1, Ok(true));
         assert!(bridge.ui_state.servers[0].moderated_channels.is_empty());
     }
 }

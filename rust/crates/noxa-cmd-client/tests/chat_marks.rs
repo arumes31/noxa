@@ -170,3 +170,43 @@ async fn only_a_retry_of_the_same_text_keeps_its_number() {
     client.close().await;
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_refused_clicks_show_what_the_server_has() {
+    let (mut client, server, tab) = start("marks-twice").await;
+    arrives(&mut client, &tab, 7);
+    let react = || UiAction::ToggleReaction {
+        message_id: 7,
+        emoji: "👍".to_owned(),
+    };
+    for _ in 0..2 {
+        client.bridge.dispatch_ui_action(react());
+        client
+            .bridge
+            .dispatch_ui_action(UiAction::TogglePinMessage(7));
+    }
+    client
+        .until("all four refusals", 20, |b| {
+            let toasts = b.ui_state().toasts.iter();
+            toasts.filter(|t| t.title.ends_with("not saved")).count() == 4
+        })
+        .await;
+    let message = shown(&client.bridge, 7);
+    assert!(!message.pinned && message.reactions.is_empty());
+
+    // Somebody else pins it while the own click is on its way.
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::TogglePinMessage(7));
+    let pinned = json!({ "message_id": 7, "channel_id": CHANNEL });
+    event(&mut client, &tab, "chat_pinned", pinned);
+    client
+        .until("the last refusal", 20, |b| {
+            let toasts = b.ui_state().toasts.iter();
+            toasts.filter(|t| t.title == "Pin not saved").count() == 3
+        })
+        .await;
+    assert!(shown(&client.bridge, 7).pinned);
+    client.close().await;
+    server.stop().await;
+}

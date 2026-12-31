@@ -27,7 +27,7 @@ use noxa_ui::{
 use tokio::sync::mpsc;
 
 use super::ClientUiBridge;
-use super::chat::{MarkUndo, quote_reply};
+use super::chat::{Mark, quote_reply};
 use super::encryption::EncryptionAnswer;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::files::{decode_image, friendly_file_error};
@@ -129,11 +129,11 @@ pub(super) struct ChatTools {
 
 /// What background work of the chat reports back.
 pub enum ChatOutcome {
-    MarkRefused {
+    MarkAnswered {
         tab_id: String,
         message_id: u64,
-        undo: MarkUndo,
-        error: String,
+        mark: Mark,
+        result: Result<(), String>,
     },
     Encryption {
         request: u64,
@@ -142,6 +142,7 @@ pub enum ChatOutcome {
     MessageRights {
         tab_id: String,
         channel_id: i64,
+        question: u64,
         moderator: Result<bool, String>,
     },
     Staged {
@@ -532,17 +533,18 @@ impl ClientUiBridge {
             ChatOutcome::Encryption { request, answer } => {
                 self.outcome_encryption(request, answer);
             }
-            ChatOutcome::MarkRefused {
+            ChatOutcome::MarkAnswered {
                 tab_id,
                 message_id,
-                undo,
-                error,
-            } => self.outcome_mark_refused(&tab_id, message_id, &undo, &error),
+                mark,
+                result,
+            } => self.outcome_mark_answered(tab_id, message_id, mark, result),
             ChatOutcome::MessageRights {
                 tab_id,
                 channel_id,
+                question,
                 moderator,
-            } => self.outcome_message_rights(&tab_id, channel_id, moderator),
+            } => self.outcome_message_rights(&tab_id, channel_id, question, moderator),
             ChatOutcome::Staged {
                 tab_id,
                 conversation,
