@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -16,6 +16,10 @@ use noxa_client::desktop::{
     EMBEDDED_TRAY_ICON_192_PNG, WINDOW_TITLE, WindowControlBackend, normalize_window_opacity,
 };
 use noxa_client::security::external_url::external_url;
+use noxa_client_updater::{
+    Error as UpdaterError, UpdateWindowPlacement, WindowHandoff, WindowPlacementBackend,
+};
+use noxa_client_win32::Win32WindowPlacement;
 use noxa_ui::UiAction;
 use tracing::{info, warn};
 
@@ -98,6 +102,7 @@ pub struct EframeWindowHost {
     drag_count: AtomicU64,
     opened_urls: Mutex<VecDeque<String>>,
     opened_folders: Mutex<VecDeque<PathBuf>>,
+    update_window: OnceLock<WindowHandoff>,
 }
 
 impl Default for EframeWindowHost {
@@ -126,6 +131,7 @@ impl EframeWindowHost {
             drag_count: AtomicU64::new(0),
             opened_urls: Mutex::new(VecDeque::new()),
             opened_folders: Mutex::new(VecDeque::new()),
+            update_window: OnceLock::new(),
         }
     }
 
@@ -149,6 +155,11 @@ impl EframeWindowHost {
     pub fn with_window_control(mut self, backend: Arc<dyn WindowControlBackend>) -> Self {
         self.window_control = Some(backend);
         self
+    }
+
+    /// Place of the previous version's window, used once when the window is made.
+    pub fn set_update_window(&self, handoff: WindowHandoff) {
+        let _ = self.update_window.set(handoff);
     }
 
     /// Reports whether a real OS system tray backend is attached.
@@ -216,6 +227,20 @@ impl EframeWindowHost {
         {
             ctx.request_repaint();
         }
+    }
+}
+
+impl WindowPlacementBackend for EframeWindowHost {
+    fn capture(&self) -> Result<Option<UpdateWindowPlacement>, UpdaterError> {
+        Win32WindowPlacement.capture()
+    }
+
+    fn apply(&self, placement: UpdateWindowPlacement) -> Result<(), UpdaterError> {
+        Win32WindowPlacement.apply(placement)?;
+        if placement.maximized && !self.is_hidden() && !self.maximized.load(Ordering::Acquire) {
+            self.toggle_maximize();
+        }
+        Ok(())
     }
 }
 
@@ -644,6 +669,12 @@ pub fn run_eframe_host_with_ready_hook(
             bridge.attach_repaint_context(cc.egui_ctx.clone());
             // Frames keep running until the goodbye is spoken.
             bridge.app().ready_for_close_notifications();
+            // Before the first frame, so the window does not jump.
+            if let Some(handoff) = host.update_window.get()
+                && let Err(err) = handoff.restore_once(&*host)
+            {
+                warn!(error = %err, "the window keeps its default place");
+            }
             if start_hidden && !host.has_os_tray() && !host.is_minimized() {
                 host.minimize();
             }

@@ -251,9 +251,10 @@ pub fn windows_chord_pressed_vk<F>(modifiers: &[Modifier], vk: u16, key_pressed:
 where
     F: Fn(u16) -> bool,
 {
-    if !key_pressed(vk) {
-        return false;
-    }
+    key_pressed(vk) && modifiers_pressed(modifiers, key_pressed)
+}
+
+fn modifiers_pressed(modifiers: &[Modifier], key_pressed: impl Fn(u16) -> bool) -> bool {
     for &modifier in modifiers {
         let down = match modifier {
             Modifier::Shift => key_pressed(VK_SHIFT),
@@ -278,6 +279,21 @@ pub struct PassiveChordState {
 impl PassiveChordState {
     pub fn new(spec: HotkeySpec) -> Self {
         Self { spec, down: false }
+    }
+
+    /// Watches `action` from now on. A toggle whose key is already down, such
+    /// as one that was just recorded in the settings, waits for the next press.
+    /// Push-to-talk goes on, so that rebinding does not cut the user off.
+    pub fn start<M, K>(action: &str, spec: HotkeySpec, map_scan: M, key_pressed: K) -> Self
+    where
+        M: Fn(u16) -> u16,
+        K: Fn(u16) -> bool,
+    {
+        let mut chord = Self::new(spec);
+        if action != "ptt" {
+            chord.poll(map_scan, key_pressed);
+        }
+        chord
     }
 
     /// Evaluates one poll tick and returns `Some(true)` on key-down transition,
@@ -337,6 +353,11 @@ pub trait HotkeyBackend: Send + Sync {
     fn scan_character(&self, _ch: char) -> Option<u16> {
         None
     }
+
+    /// Whether the key with this Windows virtual-key code is down now.
+    fn key_down(&self, _vk: u16) -> bool {
+        false
+    }
 }
 
 /// Default portable backend reporting passive hotkeys unavailable and returning
@@ -362,6 +383,7 @@ impl HotkeyBackend for UnsupportedHotkeyBackend {
 }
 
 struct ActiveRegistration {
+    spec: HotkeySpec,
     handle: Option<Arc<dyn HotkeyRegistrationHandle>>,
     pressed: bool,
 }
@@ -611,6 +633,7 @@ impl HotkeyManager {
                 guard.registrations.insert(
                     action.to_string(),
                     ActiveRegistration {
+                        spec: parsed.clone(),
                         handle: None,
                         pressed: false,
                     },
@@ -685,12 +708,32 @@ impl HotkeyManager {
         }
     }
 
+    /// Other modifiers may be down while a shortcut is pressed (running in a
+    /// game with Shift), but Ctrl+Shift+M must not do what Ctrl+M does as well.
+    fn longer_chord_held(&self, guard: &HotkeyManagerInner, action: &str) -> bool {
+        let Some(own) = guard.registrations.get(action).map(|reg| &reg.spec) else {
+            return false;
+        };
+        guard.registrations.values().any(|other| {
+            other.spec.key == own.key
+                && other.spec.modifiers.len() > own.modifiers.len()
+                && own
+                    .modifiers
+                    .iter()
+                    .all(|m| other.spec.modifiers.contains(m))
+                && modifiers_pressed(&other.spec.modifiers, |vk| self.backend.key_down(vk))
+        })
+    }
+
     /// Publishes a press/release transition if `generation` is still current.
     pub fn publish_press(&self, action: &str, generation: u64, pressed: bool) {
         let _emit_guard = self.emit_mu.lock().unwrap_or_else(|e| e.into_inner());
         let to_emit = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed || guard.generations.get(action).copied() != Some(generation) {
+                return;
+            }
+            if pressed && action != "ptt" && self.longer_chord_held(&guard, action) {
                 return;
             }
             let Some(reg) = guard.registrations.get_mut(action) else {
@@ -810,5 +853,87 @@ mod tests {
             parse_hotkey_spec_with_char_scanner("++", true, scanner).is_err(),
             "empty modifier '++' must be rejected"
         );
+    }
+
+    /// Keys that are down, by virtual-key code, and the bound callbacks.
+    #[derive(Default)]
+    struct FakeKeys {
+        down: Mutex<Vec<u16>>,
+        press: Mutex<HashMap<String, HotkeyPressCallback>>,
+    }
+
+    impl HotkeyBackend for FakeKeys {
+        fn passive_available(&self) -> bool {
+            true
+        }
+        fn register(
+            &self,
+            action: &str,
+            _: &HotkeySpec,
+            on_press: HotkeyPressCallback,
+        ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String> {
+            let mut press = self.press.lock().unwrap();
+            press.insert(action.to_owned(), on_press);
+            Ok(FlagRegistrationHandle::new())
+        }
+        fn key_down(&self, vk: u16) -> bool {
+            self.down.lock().unwrap().contains(&vk)
+        }
+    }
+
+    #[test]
+    fn a_longer_shortcut_does_not_trigger_the_shorter_one() {
+        let keys = Arc::new(FakeKeys::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let manager = HotkeyManager::new(
+            Arc::clone(&keys) as Arc<dyn HotkeyBackend>,
+            Arc::new(move |event| {
+                if let HotkeyEvent::Triggered(name) = event {
+                    sink.lock().unwrap().push(name);
+                }
+            }),
+        );
+        manager.apply_hotkey("mute_toggle", "Ctrl+M");
+        manager.apply_hotkey("deafen_toggle", "Ctrl+Shift+M");
+        manager.apply_hotkey("ptt", "M");
+        // What the monitors report while these keys are down.
+        let press = |down: &[u16], actions: &[&str]| {
+            *keys.down.lock().unwrap() = down.to_vec();
+            for action in actions {
+                keys.press.lock().unwrap()[*action](true);
+                keys.press.lock().unwrap()[*action](false);
+            }
+            std::mem::take(&mut *events.lock().unwrap())
+        };
+        let m = 0x4D;
+        assert_eq!(
+            press(
+                &[VK_CONTROL, VK_SHIFT, m],
+                &["mute_toggle", "deafen_toggle"]
+            ),
+            ["deafen_toggle"]
+        );
+        assert_eq!(press(&[VK_CONTROL, m], &["mute_toggle"]), ["mute_toggle"]);
+        // A modifier that belongs to no shortcut changes nothing, as before.
+        assert_eq!(
+            press(&[VK_CONTROL, VK_MENU, m], &["mute_toggle"]),
+            ["mute_toggle"]
+        );
+        assert_eq!(
+            press(&[VK_CONTROL, VK_SHIFT, m], &["ptt"]),
+            ["ptt_down", "ptt_up"]
+        );
+    }
+
+    #[test]
+    fn a_toggle_key_that_is_still_held_does_not_fire_when_it_is_bound() {
+        let spec = parse_hotkey_spec("F8").unwrap();
+        let mut toggle = PassiveChordState::start("mute_toggle", spec.clone(), |_| 0, |_| true);
+        assert_eq!(toggle.poll(|_| 0, |_| true), None);
+        assert_eq!(toggle.poll(|_| 0, |_| false), Some(false));
+        assert_eq!(toggle.poll(|_| 0, |_| true), Some(true));
+        let mut ptt = PassiveChordState::start("ptt", spec, |_| 0, |_| true);
+        assert_eq!(ptt.poll(|_| 0, |_| true), Some(true));
     }
 }

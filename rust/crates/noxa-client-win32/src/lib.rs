@@ -26,6 +26,7 @@ pub mod rename;
 pub mod system;
 pub mod tray;
 pub mod wasapi;
+pub mod window_place;
 
 use std::sync::Arc;
 
@@ -77,6 +78,7 @@ pub use system::{
     extract_toast_xml_texts,
 };
 pub use tray::{Win32TrayBackend, Win32TrayCallbacks};
+pub use window_place::{ForegroundLauncher, Win32WindowPlacement};
 
 /// Reports whether a real native OS system tray icon backend is available on
 /// this platform (`true` on Windows, `false` on headless/other targets).

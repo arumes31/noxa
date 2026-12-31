@@ -199,6 +199,7 @@ pub type OsTrayBackendFactory =
 impl ClientUiBridge {
     /// The window closes after the goodbye; `App` bounds how long that may take.
     pub(super) fn event_app_closing(&mut self) {
+        self.cancel_update_restart_for_close();
         if !self.say_goodbye() {
             self.app.complete_close();
         }
@@ -260,6 +261,21 @@ impl ClientUiBridge {
         }
     }
 
+    /// Tells the user once that the previous run hit an internal error, and
+    /// moves its record into the log.
+    pub fn report_last_crash(&mut self) {
+        let crash = self.app.last_crash();
+        if crash.is_empty() {
+            return;
+        }
+        tracing::warn!(crash, "the previous run recorded an internal error");
+        self.push_toast(
+            "Internal error last time",
+            "noXa had an internal error the last time it ran. The details are in client.log.",
+            ToastTone::Warn,
+        );
+    }
+
     pub(super) fn action_window_toggle_maximize(&mut self) {
         let maximized = self.host.toggle_maximize();
         self.ui_state.window_maximized = maximized;
@@ -284,5 +300,51 @@ impl ClientUiBridge {
         }
         self.clipboard_last_copied = Some(text);
         self.push_toast("Copied", "Copied to clipboard.", ToastTone::Info);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use noxa_client::desktop::{HotkeyEvent, NoopTaskbarBackend, UnsupportedHotkeyBackend};
+
+    use super::*;
+
+    #[test]
+    fn a_server_profile_does_not_bring_back_shortcuts_without_a_function() {
+        let bound = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&bound);
+        let hotkeys = HotkeyManager::new(
+            Arc::new(UnsupportedHotkeyBackend),
+            Arc::new(move |event| {
+                if let HotkeyEvent::Binding(binding) = event
+                    && !binding.spec.is_empty()
+                {
+                    sink.lock().unwrap().push(binding.action);
+                }
+            }),
+        );
+        hotkeys.set_allow_registration(false);
+        let settings = Settings {
+            hotkey_mute: "Ctrl+M".to_owned(),
+            whisper_reply_hotkey: "Ctrl+R".to_owned(),
+            ..Settings::default()
+        };
+        let host = Arc::new(crate::host::HeadlessWindowHost::default());
+        let tray = BridgeTrayBackend::new(Arc::clone(&host) as _, mpsc::channel(1).0);
+        let hooks = BridgeDesktopHooks::new(
+            host,
+            Arc::new(TrayController::new(
+                tray,
+                Arc::new(NoopTaskbarBackend),
+                false,
+                false,
+            )),
+            hotkeys,
+            Arc::new(Mutex::new(settings)),
+        );
+        hooks.apply_hotkey_profile("game");
+        let bound = bound.lock().unwrap();
+        assert!(bound.contains(&"mute_toggle".to_owned()));
+        assert!(!bound.contains(&"whisper_reply".to_owned()), "{bound:?}");
     }
 }

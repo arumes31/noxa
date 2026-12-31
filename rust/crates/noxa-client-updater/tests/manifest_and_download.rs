@@ -965,6 +965,105 @@ async fn https_transport_downloads_over_real_tls13_using_noxa_tlscert() {
     srv.abort();
 }
 
+/// A company network: only the proxy reaches GitHub, and it wants a login.
+#[tokio::test]
+async fn https_goes_through_the_proxy() {
+    use noxa_client_updater::HttpsUpdateTransport;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let cert_dir = TempTestDir::new("proxy-cert");
+    let (cert_key, _) = noxa_tlscert::ensure(cert_dir.path(), None, None, &["github.com"]).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_key.chain[0].clone()).unwrap();
+    let server_cfg =
+        rustls::ServerConfig::builder_with_provider(Arc::new(noxa_tlscert::provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(cert_key.chain.clone(), cert_key.key.clone_key())
+            .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy = tokio::spawn(async move {
+        for answer in [
+            "407 Proxy Authentication Required",
+            "200 Connection established",
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap();
+            assert!(
+                head.starts_with("CONNECT github.com:443 HTTP/1.1\r\n"),
+                "{head}"
+            );
+            assert!(
+                head.contains("\r\nProxy-Authorization: Basic dTpw\r\n"),
+                "{head}"
+            );
+            stream
+                .write_all(format!("HTTP/1.1 {answer}\r\nX: y\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            if !answer.starts_with("200") {
+                continue;
+            }
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let _ = tls.read(&mut [0u8; 1024]).await.unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = tls.shutdown().await;
+        }
+    });
+
+    let transport =
+        HttpsUpdateTransport::with_root_store(roots).with_proxy(&format!("http://u:p@{addr}"));
+    let client =
+        UpdateHttpClient::with_transport(UpdateUrlPolicy::production(), Arc::new(transport));
+    let cancel = CancelToken::new();
+    let err = client
+        .get("https://github.com/x", None, None, &cancel)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("407"), "{err}");
+    let answer = client
+        .get("https://github.com/x", None, None, &cancel)
+        .await
+        .unwrap();
+    let body = UpdateHttpClient::read_limited(answer.body, 16, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(body, b"ok");
+    proxy.await.unwrap();
+}
+
+#[tokio::test]
+async fn nothing_is_sent_to_a_proxy_that_expects_tls() {
+    use noxa_client_updater::HttpsUpdateTransport;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let transport = HttpsUpdateTransport::with_root_store(rustls::RootCertStore::empty())
+        .with_proxy(&format!("https://u:p@{addr}"));
+    let client =
+        UpdateHttpClient::with_transport(UpdateUrlPolicy::production(), Arc::new(transport));
+    // The proxy never answers, so without the refusal this would wait for it.
+    let cancel = CancelToken::new();
+    let request = client.get("https://github.com/x", None, None, &cancel);
+    let err = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("refused at once")
+        .unwrap_err();
+    assert!(err.to_string().contains("https:// address"), "{err}");
+    let connection = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+    assert!(connection.is_err(), "the proxy was contacted");
+}
+
 #[tokio::test]
 async fn cancel_update_interrupts_metadata_and_allows_retry() {
     struct HangingMeta {
