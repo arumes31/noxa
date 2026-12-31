@@ -5682,7 +5682,7 @@ fn a_person_can_be_made_quieter_or_silent_for_this_user_only() {
     for member in &mut srv.members {
         member.is_self = false;
     }
-    let actions = click_label(&ctx, &mut shell, &mut state, "Volume for you");
+    let actions = click_label(&ctx, &mut shell, &mut state, "Volume of this person");
     let volume = actions.iter().find_map(|action| match action {
         UiAction::Voice(noxa_ui::VoiceAction::SetUserVolume { unique_id, percent }) => {
             Some((unique_id.as_str(), *percent))

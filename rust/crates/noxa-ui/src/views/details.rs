@@ -675,7 +675,7 @@ fn render_hearing(
     let response = ui.add_enabled(!hearing.muted, slider);
     let percent = hearing.percent;
     response
-        .widget_info(move || egui::WidgetInfo::slider(true, f64::from(percent), "Volume for you"));
+        .widget_info(move || WidgetInfo::slider(true, f64::from(percent), "Volume of this person"));
     if response.dragged() {
         ui.data_mut(|d| d.insert_temp(id, percent));
     } else if response.changed() || response.drag_stopped() {
