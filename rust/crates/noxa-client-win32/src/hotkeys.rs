@@ -55,6 +55,11 @@ impl HotkeyBackend for Win32HotkeyBackend {
             None
         }
     }
+
+    #[cfg(target_os = "windows")]
+    fn key_down(&self, vk: u16) -> bool {
+        win32_impl::key_pressed(vk)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -99,7 +104,7 @@ mod win32_impl {
     }
 
     #[allow(unsafe_code)]
-    fn key_pressed(vk: u16) -> bool {
+    pub(super) fn key_pressed(vk: u16) -> bool {
         // SAFETY: `GetAsyncKeyState` is observational and does not consume input.
         let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
         (state as u16) & 0x8000 != 0
@@ -147,10 +152,10 @@ mod win32_impl {
     ) -> Result<Arc<dyn HotkeyRegistrationHandle>, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
+        let mut chord = PassiveChordState::start(action, spec, map_scan_code, key_pressed);
         let thread = std::thread::Builder::new()
             .name(format!("noxa-hotkey-{action}"))
             .spawn(move || {
-                let mut chord = PassiveChordState::new(spec);
                 while !stop_worker.load(Ordering::Acquire) {
                     if let Some(down) = chord.poll(map_scan_code, key_pressed) {
                         on_press(down);
