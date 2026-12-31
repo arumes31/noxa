@@ -131,16 +131,17 @@ impl ClientUiBridge {
         self.merge_conversation_history(&tab_id, &id, messages);
         let reading = self.is_reading_dm(&tab_id, &id);
         if newest
-            && let Some(dm) = self
+            && let Some(srv) = self
                 .ui_state
                 .servers
                 .iter_mut()
                 .find(|s| s.tab_id == tab_id)
-                .and_then(|s| s.dm_conversations.iter_mut().find(|d| d.id == id))
+            && let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == id)
         {
             dm.last_preview.clone_from(&body);
             dm.last_timestamp = format_unix_ms_timestamp(current_unix_ms());
             if reading {
+                srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
                 dm.unread_count = 0;
             }
         }
@@ -478,8 +479,12 @@ mod tests {
     #[tokio::test]
     async fn an_answer_from_before_the_removal_does_not_bring_the_group_back() {
         let mut bridge = bridge();
+        bridge.ui_state.servers[0].unread_count = 2;
         news(&mut bridge, 1, "bob", 3);
-        bridge.ui_state.servers[0].unread_count = 5;
+        assert_eq!(bridge.ui_state.servers[0].unread_count, 5);
+        // The same number again is nothing new.
+        bridge.merge_conversations_list(TAB, vec![group("g", 3)]);
+        assert_eq!(bridge.ui_state.servers[0].unread_count, 5);
         let late = |removals| {
             BridgeEvent::AsyncOutcome(BridgeAsyncOutcome::GroupNewsLoaded {
                 tab_id: TAB.to_owned(),

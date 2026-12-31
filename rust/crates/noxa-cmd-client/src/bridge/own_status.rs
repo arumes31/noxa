@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
+use noxa_client::app::social_polls::set_status_on;
 use noxa_client::settings::StatusExpiryRecord;
-use noxa_ui::{DialogState, OwnStatus, PresenceStatus, StatusDialog, ToastTone};
+use noxa_ui::{
+    DialogState, MemberEntry, OwnStatus, PresenceStatus, StatusDialog, StatusExpiry, ToastTone,
+};
 
 use super::ClientUiBridge;
 use super::channels::presence_from_str;
@@ -27,7 +30,8 @@ pub enum StatusChange {
 
 impl ClientUiBridge {
     pub(super) fn action_open_status(&mut self) {
-        let status = match self.own_presence() {
+        let tab_id = self.active_tab_id();
+        let status = match self.own_presence(&tab_id) {
             None => {
                 self.push_toast("Status", "Not connected", ToastTone::Warn);
                 return;
@@ -38,11 +42,41 @@ impl ClientUiBridge {
             Some(PresenceStatus::Offline) => OwnStatus::Invisible,
             Some(_) => OwnStatus::Online,
         };
+        let message = self
+            .own_member(&tab_id)
+            .map(|me| me.status_message.clone())
+            .unwrap_or_default();
+        let (server, unique_id) = self.status_owner(&tab_id);
+        let records = self.app.get_settings().status_expiry;
+        let current_end = records
+            .iter()
+            .find(|r| r.server == server && r.unique_id == unique_id)
+            .map_or(0, |r| r.expires_at);
         self.ui_state.dialog = DialogState::Status(StatusDialog {
-            tab_id: self.active_tab_id(),
+            tab_id,
             status,
+            message,
+            expiry: if current_end > 0 {
+                StatusExpiry::Keep(current_end)
+            } else {
+                StatusExpiry::Never
+            },
+            current_end,
             ..Default::default()
         });
+    }
+
+    fn own_member(&mut self, tab_id: &str) -> Option<&mut MemberEntry> {
+        let servers = self.ui_state.servers.iter_mut();
+        servers
+            .filter(|s| s.tab_id == tab_id)
+            .find_map(|s| s.members.iter_mut().find(|m| m.is_self))
+    }
+
+    /// Server and account a status on this tab belongs to.
+    fn status_owner(&self, tab_id: &str) -> (String, String) {
+        let unique_id = self.self_ids_for_tab(tab_id, Some(tab_id)).1;
+        (self.tab_addr(tab_id), unique_id)
     }
 
     pub(super) fn action_set_status(&mut self, status: &str, message: String, expires_at: i64) {
@@ -95,15 +129,16 @@ impl ClientUiBridge {
             }
             return;
         }
-        if let Some(me) = self
-            .ui_state
-            .servers
-            .iter_mut()
-            .find(|s| s.tab_id == tab_id)
-            .and_then(|s| s.members.iter_mut().find(|m| m.is_self))
-        {
+        if let Some(me) = self.own_member(tab_id) {
             me.presence = presence_from_str(status);
+            match &change {
+                StatusChange::Manual { message, .. } => me.status_message.clone_from(message),
+                StatusChange::Expired => me.status_message.clear(),
+                // The server tells the text that was set for the absence.
+                StatusChange::Automatic => {}
+            }
         }
+        let (server, unique_id) = self.status_owner(tab_id);
         match change {
             StatusChange::Automatic if status == "away" => {
                 let minutes = self.app.get_settings().auto_away_minutes;
@@ -112,9 +147,11 @@ impl ClientUiBridge {
             StatusChange::Automatic => {}
             StatusChange::Expired => {
                 // A new status with its own end may have been set meanwhile.
+                let now = current_unix_ms();
                 self.change_settings(|s| {
-                    let now = current_unix_ms();
-                    s.status_expiry.take_if(|r| r.expires_at <= now);
+                    s.status_expiry.retain(|r| {
+                        r.server != server || r.unique_id != unique_id || r.expires_at > now
+                    });
                 });
                 self.push_system_line(tab_id, "Your status message expired and was cleared.");
             }
@@ -123,13 +160,18 @@ impl ClientUiBridge {
                 expires_at,
             } => {
                 let expires_at = if status.is_empty() { 0 } else { expires_at };
-                let record = (expires_at > 0).then(|| StatusExpiryRecord {
-                    unique_id: self.self_ids_for_tab(tab_id, Some(tab_id)).1,
-                    server: self.tab_addr(tab_id),
-                    expires_at,
-                });
-                if self.app.get_settings().status_expiry != record {
-                    self.change_settings(|s| s.status_expiry.clone_from(&record));
+                let before = self.app.get_settings().status_expiry;
+                let mut records = before.clone();
+                records.retain(|r| r.server != server || r.unique_id != unique_id);
+                if expires_at > 0 {
+                    records.push(StatusExpiryRecord {
+                        unique_id,
+                        server,
+                        expires_at,
+                    });
+                }
+                if records != before {
+                    self.change_settings(|s| s.status_expiry.clone_from(&records));
                 }
                 let mut line = format!(
                     "status: {}",
@@ -148,36 +190,61 @@ impl ClientUiBridge {
         }
     }
 
-    /// Clears a status whose time is over, on the server and for the account
-    /// that set it. Other connections leave the record alone until that one is
-    /// back in view.
+    /// Clears every status whose time is over, on the server and for the
+    /// account that set it, whether or not that tab is the one in view. A
+    /// record waits while no such connection is up.
     pub(super) fn pump_status_expiry(&mut self, now: u64, unix_ms: i64) {
         if self.activity.status_retry_at > now {
             return;
         }
-        let Some(record) = self.app.get_settings().status_expiry else {
-            return;
-        };
-        let tab_id = self.active_tab_id();
-        let Some(presence) = self.own_presence() else {
-            return;
-        };
-        if record.expires_at > unix_ms || record.server != self.tab_addr(&tab_id) {
-            return;
+        let mut due = self.app.get_settings().status_expiry;
+        due.retain(|r| r.expires_at <= unix_ms);
+        for record in due {
+            let tabs = self.ui_state.servers.iter().filter(|s| s.connected);
+            let tabs: Vec<String> = tabs.map(|s| s.tab_id.clone()).collect();
+            let owner = (record.server.clone(), record.unique_id.clone());
+            let Some((tab_id, presence)) = tabs.into_iter().find_map(|tab_id| {
+                let presence = self.own_presence(&tab_id)?;
+                (self.status_owner(&tab_id) == owner).then_some((tab_id, presence))
+            }) else {
+                continue;
+            };
+            if presence == PresenceStatus::Online {
+                self.change_settings(|s| s.status_expiry.retain(|r| *r != record));
+                continue;
+            }
+            self.activity.status_retry_at = now + EXPIRY_RETRY_MS;
+            self.clear_status(tab_id, record.unique_id);
         }
-        let uid = self.self_ids_for_tab(&tab_id, Some(&tab_id)).1;
-        if record.unique_id != uid || presence == PresenceStatus::Online {
-            self.change_settings(|s| s.status_expiry = None);
-            return;
-        }
-        self.activity.status_retry_at = now + EXPIRY_RETRY_MS;
-        self.send_status(tab_id, "online", String::new(), StatusChange::Expired);
+    }
+
+    fn clear_status(&mut self, tab_id: String, unique_id: String) {
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.spawn_task(async move {
+            // The tab may have reconnected as somebody else meanwhile.
+            let result = match app.tab_cm_by_id(&tab_id) {
+                Some(cm) if cm.session_snapshot().unique_id == unique_id => {
+                    set_status_on(&cm, "", "").await
+                }
+                _ => Err("not connected".to_owned()),
+            };
+            let outcome = BridgeAsyncOutcome::StatusSet {
+                tab_id,
+                status: String::new(),
+                change: StatusChange::Expired,
+                result,
+            };
+            let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
+            wake_repaint(&repaint);
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use noxa_ui::{MemberEntry, ServerTabState};
+    use noxa_ui::ServerTabState;
 
     use super::*;
 
@@ -214,9 +281,9 @@ mod tests {
     async fn a_status_ends_at_its_time_for_the_account_and_server_that_set_it() {
         let mut bridge = bridge();
         manual(&mut bridge, "busy", 5_000);
-        assert_eq!(bridge.own_presence(), Some(PresenceStatus::Busy));
+        assert_eq!(bridge.own_presence(TAB), Some(PresenceStatus::Busy));
         let record = |b: &ClientUiBridge| b.app.get_settings().status_expiry;
-        assert_eq!(record(&bridge).unwrap().expires_at, 5_000);
+        assert_eq!(record(&bridge)[0].expires_at, 5_000);
 
         bridge.pump_status_expiry(1, 4_999);
         assert_eq!(bridge.activity.status_retry_at, 0, "too early");
@@ -230,12 +297,12 @@ mod tests {
         // It failed: the status and its end stay for the next try.
         let failed = Err("offline".to_owned());
         bridge.outcome_status_set(TAB, "", StatusChange::Expired, failed);
-        assert!(record(&bridge).is_some());
+        assert_eq!(record(&bridge).len(), 1);
         assert!(bridge.ui_state.toasts.is_empty());
 
         bridge.outcome_status_set(TAB, "", StatusChange::Expired, Ok(()));
-        assert_eq!(record(&bridge), None);
-        assert_eq!(bridge.own_presence(), Some(PresenceStatus::Online));
+        assert!(record(&bridge).is_empty());
+        assert_eq!(bridge.own_presence(TAB), Some(PresenceStatus::Online));
         bridge.shutdown().await;
     }
 
@@ -245,9 +312,32 @@ mod tests {
         manual(&mut bridge, "away", i64::MAX);
         // The answer to an older expiry leaves the new end alone.
         bridge.outcome_status_set(TAB, "", StatusChange::Expired, Ok(()));
-        assert!(bridge.app.get_settings().status_expiry.is_some());
+        assert_eq!(bridge.app.get_settings().status_expiry.len(), 1);
         manual(&mut bridge, "", 9_000);
-        assert_eq!(bridge.app.get_settings().status_expiry, None);
+        assert!(bridge.app.get_settings().status_expiry.is_empty());
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_dialog_shows_the_present_text_and_end() {
+        let mut bridge = bridge();
+        let open = |bridge: &mut ClientUiBridge| {
+            bridge.action_open_status();
+            let DialogState::Status(dialog) = bridge.ui_state.dialog.clone() else {
+                panic!("no dialog");
+            };
+            (dialog.message, dialog.expiry)
+        };
+        manual(&mut bridge, "busy", 5_000);
+        let lunch = "lunch".to_owned();
+        assert_eq!(
+            open(&mut bridge),
+            (lunch.clone(), StatusExpiry::Keep(5_000))
+        );
+        manual(&mut bridge, "busy", 0);
+        assert_eq!(open(&mut bridge), (lunch, StatusExpiry::Never));
+        bridge.outcome_status_set(TAB, "", StatusChange::Expired, Ok(()));
+        assert_eq!(open(&mut bridge), (String::new(), StatusExpiry::Never));
         bridge.shutdown().await;
     }
 }

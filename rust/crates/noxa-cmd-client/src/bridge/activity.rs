@@ -1196,8 +1196,9 @@ impl ClientUiBridge {
 
     // --- Own status -----------------------------------------------------------------------------
 
-    pub(super) fn own_presence(&self) -> Option<PresenceStatus> {
-        let srv = self.ui_state.active_server().filter(|s| s.connected)?;
+    pub(super) fn own_presence(&self, tab_id: &str) -> Option<PresenceStatus> {
+        let mut servers = self.ui_state.servers.iter();
+        let srv = servers.find(|s| s.tab_id == tab_id && s.connected)?;
         let me = srv.members.iter().find(|m| m.is_self)?;
         Some(me.presence)
     }
@@ -1207,7 +1208,7 @@ impl ClientUiBridge {
         self.activity.last_input = self.cues.now();
         self.activity.idle_handled = false;
         let tab_id = self.active_tab_id();
-        if self.own_presence() == Some(PresenceStatus::Away)
+        if self.own_presence(&tab_id) == Some(PresenceStatus::Away)
             && self.activity.auto_away.remove(&tab_id)
         {
             self.send_status(tab_id, "online", String::new(), StatusChange::Automatic);
@@ -1230,8 +1231,8 @@ impl ClientUiBridge {
             return;
         }
         self.activity.idle_handled = true;
-        if self.own_presence() == Some(PresenceStatus::Online) {
-            let tab_id = self.active_tab_id();
+        let tab_id = self.active_tab_id();
+        if self.own_presence(&tab_id) == Some(PresenceStatus::Online) {
             self.activity.auto_away.insert(tab_id.clone());
             let message = AUTO_AWAY_SENTINEL.to_owned();
             self.send_status(tab_id, "away", message, StatusChange::Automatic);
@@ -1338,7 +1339,7 @@ mod tests {
         bridge.pump_auto_away(start + 5 * 60_000);
         assert!(bridge.activity.auto_away.contains("t"));
         bridge.outcome_status_set("t", "away", StatusChange::Automatic, Ok(()));
-        assert_eq!(bridge.own_presence(), Some(PresenceStatus::Away));
+        assert_eq!(bridge.own_presence("t"), Some(PresenceStatus::Away));
         bridge.note_activity();
         assert!(bridge.activity.auto_away.is_empty());
 
@@ -1350,7 +1351,7 @@ mod tests {
         };
         bridge.outcome_status_set("t", "away", manual, Ok(()));
         bridge.note_activity();
-        assert_eq!(bridge.own_presence(), Some(PresenceStatus::Away));
+        assert_eq!(bridge.own_presence("t"), Some(PresenceStatus::Away));
         bridge.shutdown().await;
     }
 }

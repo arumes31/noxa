@@ -436,9 +436,14 @@ pub struct Settings {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub channel_notify: BTreeMap<String, ChannelOverride>,
-    /// When the own status clears by itself. The server has no such field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_expiry: Option<StatusExpiryRecord>,
+    /// When the own status clears by itself, once for each server and account.
+    /// The server has no such field.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub status_expiry: Vec<StatusExpiryRecord>,
     #[serde(
         default,
         deserialize_with = "deserialize_null_values",
@@ -661,7 +666,7 @@ pub fn default_settings() -> Settings {
 
         notify_matrix: BTreeMap::new(),
         channel_notify: BTreeMap::new(),
-        status_expiry: None,
+        status_expiry: Vec::new(),
         keywords: BTreeMap::new(),
         alpha_dismissed: String::new(),
         mobile_hint: String::new(),

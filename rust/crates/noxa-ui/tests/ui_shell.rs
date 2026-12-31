@@ -5222,6 +5222,7 @@ fn status_dialog_offers_only_what_is_allowed_and_sends_text_and_end() {
         status: OwnStatus::Busy,
         message: " in a meeting ".to_owned(),
         expiry: StatusExpiry::Custom,
+        current_end: 0,
         custom_minutes: "soon".to_owned(),
     };
     state.dialog = DialogState::Status(dialog.clone());
@@ -5247,6 +5248,18 @@ fn status_dialog_offers_only_what_is_allowed_and_sends_text_and_end() {
     let expected = ("busy".to_owned(), "in a meeting".to_owned(), 0);
     assert_eq!(set, Some(expected));
     assert_eq!(state.dialog, DialogState::None);
+
+    // The end the status already has stays when only the text changes.
+    state.dialog = DialogState::Status(StatusDialog {
+        expiry: StatusExpiry::Keep(7_000),
+        current_end: 7_000,
+        ..dialog.clone()
+    });
+    let input = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    assert!(find_ak_node_rect(&out, "As set before").is_some());
+    let set = sent(click_label(&ctx, &mut shell, &mut state, "Set"));
+    assert_eq!(set.map(|(_, _, end)| end), Some(7_000));
 
     for allowed in [false, true] {
         state.active_server_mut().unwrap().can_set_invisible = allowed;
@@ -5390,6 +5403,13 @@ fn channel_notifications_open_from_the_menu_and_a_muted_channel_is_marked() {
         ..Default::default()
     };
     state.dialog = DialogState::ChannelNotify(dialog.clone());
+    // "On" never did more than "Inherit", so it is no choice.
+    let _ = click_label(&ctx, &mut shell, &mut state, "Inherit");
+    let input = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    assert!(find_ak_node_rect(&out, "Off").is_some());
+    assert!(find_ak_node_rect(&out, "On").is_none());
+    let _ = click_label(&ctx, &mut shell, &mut state, "Inherit");
     let _ = click_label(&ctx, &mut shell, &mut state, "Mute channel entirely");
     let actions = click_label(&ctx, &mut shell, &mut state, "Save");
     let saved = ChannelNotifyDialog {

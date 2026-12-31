@@ -86,6 +86,7 @@ export const SETTINGS_OUTSIDE_DIALOG = Object.freeze({
     last_seen_version: "what's-new dialog (Go-owned)",
     active_identity: "identity manager on the Privacy page (Go-owned)",
     channel_notify: "channel notification menu",
+    status_expiry: "own status dialog",
     alpha_dismissed: "alpha notice",
     mobile_hint: "noXa Mobile sidebar hint (device dialog / Help menu)",
     secure_notice_seen: "secure messaging upgrade notice",

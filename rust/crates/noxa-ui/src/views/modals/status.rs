@@ -66,19 +66,23 @@ pub(super) fn render_status_modal(
         if dialog.status != OwnStatus::Online {
             ui.add_space(8.0);
             note(ui, "Clear automatically");
+            let mut choices = vec![
+                StatusExpiry::Never,
+                StatusExpiry::HalfHour,
+                StatusExpiry::Hour,
+                StatusExpiry::FourHours,
+                StatusExpiry::Today,
+                StatusExpiry::Custom,
+            ];
+            if dialog.current_end > 0 {
+                choices.insert(0, StatusExpiry::Keep(dialog.current_end));
+            }
             dropdown(
                 ui,
                 theme,
                 "status-expiry",
                 &mut dialog.expiry,
-                &[
-                    StatusExpiry::Never,
-                    StatusExpiry::HalfHour,
-                    StatusExpiry::Hour,
-                    StatusExpiry::FourHours,
-                    StatusExpiry::Today,
-                    StatusExpiry::Custom,
-                ],
+                &choices,
                 |expiry| match expiry {
                     StatusExpiry::Never => "Never",
                     StatusExpiry::HalfHour => "In 30 minutes",
@@ -86,6 +90,7 @@ pub(super) fn render_status_modal(
                     StatusExpiry::FourHours => "In 4 hours",
                     StatusExpiry::Today => "At the end of today",
                     StatusExpiry::Custom => "Custom…",
+                    StatusExpiry::Keep(_) => "As set before",
                 },
             );
             if dialog.expiry == StatusExpiry::Custom {

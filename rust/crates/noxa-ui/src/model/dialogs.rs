@@ -167,6 +167,8 @@ pub enum StatusExpiry {
     FourHours,
     Today,
     Custom,
+    /// The end the present status already has.
+    Keep(i64),
 }
 
 pub const MAX_STATUS_MINUTES: i64 = 7 * 24 * 60;
@@ -178,6 +180,7 @@ impl StatusExpiry {
         const DAY_MS: i64 = 24 * 60 * 60_000;
         let minutes = match self {
             Self::Never => return Some(0),
+            Self::Keep(end) => return Some(end),
             Self::HalfHour => 30,
             Self::Hour => 60,
             Self::FourHours => 240,
@@ -199,10 +202,12 @@ pub struct StatusDialog {
     pub status: OwnStatus,
     pub message: String,
     pub expiry: StatusExpiry,
+    /// When the present status clears (Unix milliseconds), 0 for never.
+    pub current_end: i64,
     pub custom_minutes: String,
 }
 
-/// Choices for one channel. Each is `""` (as everywhere), `"on"` or `"off"`.
+/// Choices for one channel. Each is `""` (as everywhere) or `"off"`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelNotifyDialog {
     pub tab_id: String,

@@ -34,22 +34,15 @@ pub(super) fn render_channel_notify_modal(
             ("Joins & leaves", &mut dialog.joins),
         ] {
             note(ui, label);
-            let mut choice = match value.as_str() {
-                "on" => "on",
-                "off" => "off",
-                _ => "",
-            };
+            // The old client also offered "on", which did the same as inherit.
+            let mut choice = if value == "off" { "off" } else { "" };
             let changed = dropdown(
                 ui,
                 theme,
                 ("channel-notify", label),
                 &mut choice,
-                &["", "on", "off"],
-                |choice| match choice {
-                    "on" => "On",
-                    "off" => "Off",
-                    _ => "Inherit",
-                },
+                &["", "off"],
+                |choice| if choice == "off" { "Off" } else { "Inherit" },
             );
             if changed {
                 *value = choice.to_owned();

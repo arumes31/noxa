@@ -1042,7 +1042,13 @@ impl ClientUiBridge {
             }
             // An invitation from a blocked person stays invisible.
             if conv.member(&self_uid).is_some_and(|m| m.pending) && app.is_blocked(&conv.owner) {
-                srv.dm_conversations.retain(|d| d.id != conv.id);
+                srv.dm_conversations.retain(|d| {
+                    let keep = d.id != conv.id;
+                    if !keep {
+                        srv.unread_count = srv.unread_count.saturating_sub(d.unread_count);
+                    }
+                    keep
+                });
                 continue;
             }
             let title = if !conv.name.is_empty() {
@@ -1052,6 +1058,13 @@ impl ClientUiBridge {
             };
             let member_count = u32::try_from(conv.members.len()).unwrap_or(u32::MAX);
             let unread = u32::try_from(conv.unread_count.max(0)).unwrap_or(0);
+            // Whoever opens or leaves the group takes its count out of the server's.
+            let before = srv.dm_conversations.iter().find(|d| d.id == conv.id);
+            let before = before.map_or(0, |d| d.unread_count);
+            srv.unread_count = srv
+                .unread_count
+                .saturating_add(unread)
+                .saturating_sub(before);
             if let Some(existing) = srv.dm_conversations.iter_mut().find(|d| d.id == conv.id) {
                 existing.title = title;
                 existing.is_group = true;
