@@ -1202,6 +1202,7 @@ pub fn render(
                                                     parse_hex_color(&member.role_color_hex)
                                                         .map(|col| readable_role_color(col, theme));
                                                 let hover_status = member_hover_status(member);
+                                                let hover_blocked = member.blocked;
                                                 let hover_uid = member.unique_id.clone();
                                                 m_resp.on_hover_ui(|ui| {
                                                     ui.set_max_width(220.0);
@@ -1224,6 +1225,14 @@ pub fn render(
                                                                     hover_role_col
                                                                         .unwrap_or(c.accent),
                                                                 ),
+                                                        );
+                                                    }
+                                                    if hover_blocked {
+                                                        ui.label(
+                                                            egui::RichText::new("Blocked")
+                                                                .size(theme.typography.xs)
+                                                                .strong()
+                                                                .color(c.danger),
                                                         );
                                                     }
                                                     ui.label(
@@ -1253,6 +1262,10 @@ pub fn render(
                                             let nick_menu = safe_nick.clone();
                                             let is_self_menu = member.is_self;
                                             let is_server_muted_menu = member.server_muted;
+                                            let is_blocked_menu = member.blocked;
+                                            let member_voice_channel_id = member.voice_channel_id;
+                                            let can_kick_srv = srv.may_kick();
+                                            let can_ban = srv.may_ban();
                                             show_row_context_menu(&m_resp, open_m_ctx_kbd, |ui| {
                                                 let mut items = vec![ContextMenuItem {
                                                     id: "info".to_owned(),
@@ -1267,6 +1280,18 @@ pub fn render(
                                                         danger: false,
                                                         enabled: true,
                                                     });
+                                                    if !uid_menu.is_empty() {
+                                                        items.push(ContextMenuItem {
+                                                            id: "block".to_owned(),
+                                                            label: if is_blocked_menu {
+                                                                "Unblock".to_owned()
+                                                            } else {
+                                                                "Block".to_owned()
+                                                            },
+                                                            danger: false,
+                                                            enabled: true,
+                                                        });
+                                                    }
                                                     if !cid_menu.is_empty() {
                                                         items.push(ContextMenuItem {
                                                             id: "poke".to_owned(),
@@ -1293,18 +1318,32 @@ pub fn render(
                                                             danger: false,
                                                             enabled: true,
                                                         });
-                                                        items.push(ContextMenuItem {
-                                                            id: "kick_ch".to_owned(),
-                                                            label: "Kick from channel".to_owned(),
-                                                            danger: true,
-                                                            enabled: true,
-                                                        });
-                                                        items.push(ContextMenuItem {
-                                                            id: "kick_srv".to_owned(),
-                                                            label: "Kick from server".to_owned(),
-                                                            danger: true,
-                                                            enabled: true,
-                                                        });
+                                                        if member_voice_channel_id > 0 {
+                                                            items.push(ContextMenuItem {
+                                                                id: "kick_ch".to_owned(),
+                                                                label: "Kick from channel"
+                                                                    .to_owned(),
+                                                                danger: true,
+                                                                enabled: true,
+                                                            });
+                                                        }
+                                                        if can_kick_srv {
+                                                            items.push(ContextMenuItem {
+                                                                id: "kick_srv".to_owned(),
+                                                                label: "Kick from server"
+                                                                    .to_owned(),
+                                                                danger: true,
+                                                                enabled: true,
+                                                            });
+                                                        }
+                                                        if can_ban {
+                                                            items.push(ContextMenuItem {
+                                                                id: "ban".to_owned(),
+                                                                label: "Ban".to_owned(),
+                                                                danger: true,
+                                                                enabled: true,
+                                                            });
+                                                        }
                                                     }
                                                 }
                                                 items.push(ContextMenuItem {
@@ -1324,6 +1363,12 @@ pub fn render(
                                                             UiAction::OpenMemberDm(
                                                                 uid_menu.clone(),
                                                             ),
+                                                        ),
+                                                        "block" => deferred_actions.push(
+                                                            UiAction::SetUserBlocked {
+                                                                unique_id: uid_menu.clone(),
+                                                                blocked: !is_blocked_menu,
+                                                            },
                                                         ),
                                                         "poke" => deferred_actions.push(
                                                             UiAction::PokeMember {
@@ -1349,6 +1394,12 @@ pub fn render(
                                                         ),
                                                         "kick_srv" => deferred_actions.push(
                                                             UiAction::KickMemberFromServer {
+                                                                client_id: cid_menu.clone(),
+                                                                nickname: nick_menu.clone(),
+                                                            },
+                                                        ),
+                                                        "ban" => deferred_actions.push(
+                                                            UiAction::BanMember {
                                                                 client_id: cid_menu.clone(),
                                                                 nickname: nick_menu.clone(),
                                                             },
