@@ -7,9 +7,9 @@ use std::sync::OnceLock;
 use noxa_client::desktop::{EncoderCandidate, EncoderInfo, MultiSliceTracker, rank_encoders};
 use noxa_client_video::vp8::{Vp8Decoder, Vp8Encoder};
 use noxa_client_video::{
-    CodecBackend, CodecError, CodecSupport, DecodedPicture, EncodedUnit, EncoderConfig, Nv12Frame,
-    Support, VideoCodec, VideoDecoder, VideoEncoder, YuvMatrix, h264_matrix,
-    prepend_parameter_sets, tag_h264_bt709,
+    CodecBackend, CodecError, CodecSupport, DecodedPicture, EncodedUnit, EncoderConfig,
+    MAX_PICTURE_PIXELS, Nv12Frame, Support, VideoCodec, VideoDecoder, VideoEncoder, YuvMatrix,
+    h264_matrix, h265_size, prepend_parameter_sets, tag_h264_bt709,
 };
 use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D11::{
@@ -22,8 +22,8 @@ use windows::core::{GUID, HRESULT, Interface};
 use super::gpu::video_device;
 use super::mf::{self, pair};
 
-/// Pictures larger than this are not shown: 8K is far above every sender.
-const MAX_SIDE: u32 = 8192;
+/// Coded pictures are padded to whole blocks of at most 64 pixels.
+const MAX_CODED_PIXELS: u64 = MAX_PICTURE_PIXELS + 64 * (4096 + 2304);
 
 fn failed(what: &str) -> impl Fn(windows::core::Error) -> CodecError + '_ {
     move |e| CodecError::Failed(format!("{what}: {e}"))
@@ -43,6 +43,9 @@ fn video(subtype: GUID) -> Option<MFT_REGISTER_TYPE_INFO> {
         guidSubtype: subtype,
     })
 }
+
+/// Hardware encoders budget badly for lower rates; pictures carry their own times.
+const MIN_FPS: u32 = 30;
 
 /// Encoders that wrote keyframes of several slices, for the whole process.
 fn multi_slice() -> &'static MultiSliceTracker {
@@ -206,6 +209,8 @@ struct MfEncoder {
     codec: VideoCodec,
     wants_input: usize,
     has_output: usize,
+    /// A synchronous encoder was given a picture since it was last found empty.
+    fed: bool,
     header: Vec<u8>,
 }
 
@@ -230,6 +235,7 @@ impl MfEncoder {
                 codec: config.codec,
                 wants_input: 0,
                 has_output: 0,
+                fed: false,
                 header: Vec::new(),
             };
             let transform = &encoder.transform;
@@ -255,7 +261,11 @@ impl MfEncoder {
                     0u32.into(),
                 ),
                 // Keyframes come on demand.
-                ("GOP", CODECAPI_AVEncMPVGOPSize, (config.fps * 300).into()),
+                (
+                    "GOP",
+                    CODECAPI_AVEncMPVGOPSize,
+                    (config.fps.max(MIN_FPS) * 300).into(),
+                ),
             ]
             .into_iter()
             .filter(|(_, key, value)| encoder.set(key, value).is_err())
@@ -347,7 +357,7 @@ fn encoder_type(config: &EncoderConfig, format: GUID) -> windows::core::Result<I
         media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         media.SetGUID(&MF_MT_SUBTYPE, &format)?;
         media.SetUINT64(&MF_MT_FRAME_SIZE, pair(config.width, config.height))?;
-        media.SetUINT64(&MF_MT_FRAME_RATE, pair(config.fps, 1))?;
+        media.SetUINT64(&MF_MT_FRAME_RATE, pair(config.fps.max(MIN_FPS), 1))?;
         media.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
         media.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         media.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
@@ -427,6 +437,7 @@ impl VideoEncoder for MfEncoder {
         // SAFETY: the transform keeps its own reference to the sample.
         unsafe { self.transform.ProcessInput(0, &sample, 0) }.map_err(failed("encode"))?;
         self.wants_input = self.wants_input.saturating_sub(1);
+        self.fed = true;
         Ok(())
     }
 
@@ -438,10 +449,15 @@ impl VideoEncoder for MfEncoder {
                 return Ok(None);
             }
             self.has_output -= 1;
+        } else if !self.fed {
+            return Ok(None); // asking needs a buffer of several MB each time
         }
         loop {
             let sample = match process_output(&self.transform).map_err(failed("encoder output"))? {
-                Output::None => return Ok(None),
+                Output::None => {
+                    self.fed = false;
+                    return Ok(None);
+                }
                 Output::Changed => {
                     // SAFETY: standard renegotiation of a live transform.
                     unsafe {
@@ -621,7 +637,7 @@ impl MfDecoder {
 #[allow(unsafe_code)]
 fn layout(media: &IMFMediaType, codec: VideoCodec) -> Option<Layout> {
     let (w, rows) = mf::frame_size(media);
-    if w == 0 || rows == 0 || w > MAX_SIDE || rows > MAX_SIDE {
+    if w == 0 || rows == 0 || u64::from(w) * u64::from(rows) > MAX_CODED_PIXELS {
         return None;
     }
     // SAFETY: plain attribute reads.
@@ -687,6 +703,12 @@ impl VideoDecoder for MfDecoder {
         if self.codec == VideoCodec::H264 {
             self.matrix = h264_matrix(data).or(self.matrix);
         }
+        if self.codec == VideoCodec::H265
+            && let Some((w, h)) = h265_size(data)?
+            && u64::from(w) * u64::from(h) > MAX_CODED_PIXELS
+        {
+            return Err(CodecError::Failed("video picture is too large".to_owned()));
+        }
         // The decoder shows a picture only when the next one begins, which this
         // access unit delimiter announces.
         let extended;
@@ -719,7 +741,9 @@ impl VideoDecoder for MfDecoder {
             .map_err(failed("decoded picture"))?
             .ok_or_else(|| CodecError::Failed("decoded picture is too short".to_owned()))?;
         // SAFETY: plain read of a live sample.
-        let pts = unsafe { sample.GetSampleTime() }.unwrap_or(pts);
+        let time = unsafe { sample.GetSampleTime() }.unwrap_or(pts);
+        // A frame with two pictures: the second one gets an invented, later time.
+        let pts = time.min(pts);
         Ok(Some(DecodedPicture { picture, pts }))
     }
 }

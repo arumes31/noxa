@@ -84,6 +84,11 @@ impl Default for PipelineConfig {
     }
 }
 
+/// Smaller pictures, such as a window that is dragged small or fades out while
+/// it closes, get a black border: H.264 and H.265 encoders refuse them. NVENC's
+/// limit is the highest known: 145x49.
+const MIN_ENCODED: (i32, i32) = (146, 50);
+
 struct Shared {
     stop: AtomicBool,
     keyframe: AtomicBool,
@@ -161,11 +166,8 @@ impl EncodeSession {
             mirror_preview,
             thread: Mutex::new(Some(thread)),
         };
-        match started.recv() {
-            Ok(Ok(())) => Ok(session),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(CaptureError::Backend("video thread died".to_owned())),
-        }
+        crate::thread::started(&started)?;
+        Ok(session)
     }
 }
 
@@ -223,11 +225,8 @@ impl NativeCaptureSession for EncodeSession {
     fn close(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         let thread = lock(&self.thread).take();
-        // A sink may close its own session: that thread cannot join itself.
-        if let Some(thread) = thread
-            && thread.thread().id() != std::thread::current().id()
-        {
-            let _ = thread.join();
+        if let Some(thread) = thread {
+            crate::thread::stopped(thread);
         }
     }
 }
@@ -252,7 +251,9 @@ struct Pipeline<'a> {
     src: (i32, i32),
     /// Size of the source picture taken last.
     taken: (i32, i32),
+    /// Encoded size, and the size of the picture in its middle.
     out: (i32, i32),
+    picture: (i32, i32),
     hold: SizeHold,
     opened_at: Instant,
     rates: (i64, i32),
@@ -287,6 +288,7 @@ impl<'a> Pipeline<'a> {
             src: (0, 0),
             taken: (0, 0),
             out: (0, 0),
+            picture: (0, 0),
             hold: SizeHold::new(),
             opened_at: now,
             rates: (0, 0),
@@ -342,7 +344,18 @@ impl<'a> Pipeline<'a> {
                 ));
             }
             self.hold = SizeHold::new();
-            self.out = encodable(out);
+            self.picture = out;
+            self.out = match self.config.codec {
+                Some(VideoCodec::H264 | VideoCodec::H265) => {
+                    let limit = |max: i32| if max > 0 { max & !1 } else { i32::MAX };
+                    // Never above the limits: then the encoder decides.
+                    (
+                        out.0.max(MIN_ENCODED.0.min(limit(self.config.max_width))),
+                        out.1.max(MIN_ENCODED.1.min(limit(self.config.max_height))),
+                    )
+                }
+                _ => out,
+            };
             self.src = (crop.w, crop.h);
             self.open_encoder()?;
             let mut stats = lock(&self.shared.stats);
@@ -352,7 +365,10 @@ impl<'a> Pipeline<'a> {
             .encoder
             .as_ref()
             .map_or(YuvMatrix::Bt709, |e| e.matrix());
-        let picture = self.source.render(crop, self.out, matrix)?;
+        let picture = self
+            .source
+            .render(crop, self.picture, matrix)?
+            .padded(self.out);
         *lock(&self.shared.picture) = Some(Arc::new(picture));
         self.captured = now;
         self.pending = true;
@@ -373,7 +389,7 @@ impl<'a> Pipeline<'a> {
                 codec,
                 width: self.out.0 as u32,
                 height: self.out.1 as u32,
-                fps: fps.max(30) as u32,
+                fps: fps as u32,
                 bitrate: bitrate.clamp(1, i64::from(u32::MAX)) as u32,
             })
             .map_err(codec_failure)?;
@@ -551,37 +567,6 @@ impl<'a> Pipeline<'a> {
     }
 }
 
-/// Enlarges tiny pictures, such as a window that is dragged small or fades out
-/// while it closes: encoders refuse them (Windows' own one and hardware ones).
-fn encodable((w, h): (i32, i32)) -> (i32, i32) {
-    const MIN: (i32, i32) = (146, 50); // NVENC's limit is the highest known: 145x49
-    if w >= MIN.0 && h >= MIN.1 {
-        return (w, h);
-    }
-    let scale = (f64::from(MIN.0) / f64::from(w)).max(f64::from(MIN.1) / f64::from(h));
-    // shortcut: beyond 1280 a very thin picture is stretched, letterbox if anyone shares one.
-    let side = |v: i32, min: i32| {
-        let scaled = (f64::from(v) * scale).round() as i32;
-        (scaled & !1).clamp(min, v.max(1280))
-    };
-    (side(w, MIN.0), side(h, MIN.1))
-}
-
 fn codec_failure(e: CodecError) -> CaptureError {
     CaptureError::Backend(e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::encodable;
-
-    #[test]
-    fn tiny_pictures_are_enlarged_for_the_encoder() {
-        assert_eq!(encodable((1920, 1080)), (1920, 1080));
-        assert_eq!(encodable((160, 60)), (160, 60));
-        assert_eq!(encodable((73, 60)), (146, 120));
-        assert_eq!(encodable((14, 2)), (350, 50));
-        assert_eq!(encodable((1920, 2)), (1920, 50));
-        assert_eq!(encodable((2, 1080)), (146, 1280));
-    }
 }

@@ -6,12 +6,9 @@ use vp8_decoder::{DecodeError, Decoder};
 use vp8_encoder::{Encoder, EncoderConfig as Vp8Config, Picture};
 
 use crate::types::{
-    CodecBackend, CodecError, CodecSupport, DecodedPicture, EncodedUnit, EncoderConfig, Nv12Frame,
-    Support, VideoCodec, VideoDecoder, VideoEncoder, YuvMatrix,
+    CodecBackend, CodecError, CodecSupport, DecodedPicture, EncodedUnit, EncoderConfig,
+    MAX_PICTURE_PIXELS, Nv12Frame, Support, VideoCodec, VideoDecoder, VideoEncoder, YuvMatrix,
 };
-
-/// Largest accepted remote picture: 4096x2304 or the same area.
-const MAX_PIXELS: u64 = 4096 * 2304;
 
 /// VP8 only, for platforms without other codecs.
 pub struct Vp8Backend;
@@ -133,7 +130,7 @@ pub struct Vp8Decoder(Decoder);
 impl Default for Vp8Decoder {
     fn default() -> Self {
         let mut decoder = Decoder::new();
-        decoder.set_max_pixels(MAX_PIXELS);
+        decoder.set_max_pixels(MAX_PICTURE_PIXELS);
         Self(decoder)
     }
 }

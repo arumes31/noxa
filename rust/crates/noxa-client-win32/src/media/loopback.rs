@@ -60,10 +60,8 @@ impl NativeAudioSession for Session {
         self.shared.stop.store(true, Ordering::Relaxed);
         let mut thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
         let thread = thread.take();
-        if let Some(thread) = thread
-            && thread.thread().id() != std::thread::current().id()
-        {
-            let _ = thread.join();
+        if let Some(thread) = thread {
+            noxa_client_video::thread::stopped(thread);
         }
     }
 }
@@ -130,24 +128,17 @@ pub(super) fn start_loopback(
                     on_packet(AudioPacket { data, captured });
                 }
             };
-            loop {
-                let begin = Instant::now();
-                // The first message decides; later ones are for a dropped receiver.
-                let result = capture(pid, include, &state.stop, &mut emit, || {
+            let failed = keep_running(&state.stop, REOPEN_AFTER, |running| {
+                capture(pid, include, &state.stop, &mut emit, || {
+                    running();
+                    // The first message decides; later ones have no receiver.
                     let _ = ready.send(Ok(()));
-                });
-                let Err(e) = result else { return };
-                if state.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                if begin.elapsed() < REOPEN_AFTER {
-                    tracing::warn!(error = %e, "share audio ended");
-                    let _ = ready.send(Err(e.clone()));
-                    let mut failure = state.failure.lock().unwrap_or_else(PoisonError::into_inner);
-                    *failure = Some(e);
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(500));
+                })
+            });
+            if let Some(e) = failed {
+                tracing::warn!(error = %e, "share audio ended");
+                let _ = ready.send(Err(e.clone()));
+                *state.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
             }
         })
         .map_err(|e| CaptureError::Backend(format!("start audio thread: {e}")))?;
@@ -156,10 +147,29 @@ pub(super) fn start_loopback(
         shared,
         thread: Mutex::new(Some(thread)),
     };
-    started
-        .recv()
-        .unwrap_or_else(|_| Err(CaptureError::Backend("audio thread died".to_owned())))?;
+    noxa_client_video::thread::started(&started)?;
     Ok(Box::new(session))
+}
+
+/// Repeats `capture` as long as it had been running for `healthy` when it
+/// failed; returns the error that ended it. The time before it calls its
+/// argument does not count: a start that times out is no healthy capture.
+fn keep_running(
+    stop: &AtomicBool,
+    healthy: Duration,
+    mut capture: impl FnMut(&mut dyn FnMut()) -> Result<(), CaptureError>,
+) -> Option<CaptureError> {
+    loop {
+        let mut since = None;
+        let e = capture(&mut || since = Some(Instant::now())).err()?;
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        if since.is_none_or(|at| at.elapsed() < healthy) {
+            return Some(e);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// The generated COM glue is unsafe code.
@@ -364,4 +374,35 @@ fn capture_time(position: u64) -> Instant {
     }
     now.checked_sub(Duration::from_nanos(age.saturating_mul(100)))
         .unwrap_or(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_capture_that_ran_is_opened_again() {
+        let healthy = Duration::from_millis(30);
+        let failure = || Err(CaptureError::Backend("x".to_owned()));
+        let run = |starts: usize| {
+            let mut calls = 0;
+            let ended = keep_running(&AtomicBool::new(false), healthy, |running| {
+                calls += 1;
+                if calls <= starts {
+                    running();
+                }
+                // Longer than `healthy`, like an activation that times out.
+                std::thread::sleep(healthy * 2);
+                failure()
+            });
+            assert!(ended.is_some());
+            calls
+        };
+        assert_eq!(run(0), 1);
+        assert_eq!(run(1), 2);
+        assert_eq!(
+            keep_running(&AtomicBool::new(true), healthy, |_| failure()),
+            None
+        );
+    }
 }

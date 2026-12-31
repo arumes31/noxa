@@ -21,6 +21,7 @@ pub mod quality;
 pub mod receive;
 mod segment;
 mod sps;
+pub mod thread;
 mod types;
 pub mod vp8;
 
@@ -30,9 +31,9 @@ pub use camera::{
 };
 pub use pipeline::{EncodeSession, PictureSource, PipelineConfig};
 pub use receive::{ReceiverStats, VideoReceiver};
-pub use sps::{h264_matrix, tag_h264_bt709};
+pub use sps::{h264_matrix, h265_size, tag_h264_bt709};
 pub use types::{
     CodecBackend, CodecError, CodecSupport, DecodedPicture, EncodedFrame, EncodedUnit,
-    EncoderConfig, Nv12Frame, RgbaFrame, RtpClock, Support, VideoCodec, VideoDecoder, VideoEncoder,
-    YuvMatrix, prepend_parameter_sets,
+    EncoderConfig, MAX_PICTURE_PIXELS, Nv12Frame, RgbaFrame, RtpClock, Support, VideoCodec,
+    VideoDecoder, VideoEncoder, YuvMatrix, prepend_parameter_sets,
 };

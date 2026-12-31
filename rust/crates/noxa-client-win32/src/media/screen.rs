@@ -83,6 +83,13 @@ impl Capturer {
         })
     }
 
+    /// Ends the capture behind this object's back.
+    #[cfg(test)]
+    pub fn end(&self) {
+        close(&self.session);
+        close(&self.pool);
+    }
+
     /// Copies the newest frame, if there is one, into `picture`.
     #[allow(unsafe_code)]
     pub fn latest(
@@ -98,13 +105,20 @@ impl Capturer {
             self.minimized = minimized;
         }
         let mut last = None;
-        // No frame is reported as an error with a success code.
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
-            if let Some(old) = last.replace(frame) {
-                close(&old);
+        loop {
+            match self.pool.TryGetNextFrame() {
+                Ok(frame) => {
+                    if let Some(old) = last.replace(frame) {
+                        close(&old);
+                    }
+                }
+                // "No frame" is an error with a success code.
+                Err(e) if e.code().is_ok() => break,
+                Err(e) => return Err(or_closed(self.window, failed("next screen picture")(e))),
             }
         }
         let Some(frame) = last else {
+            gpu.check()?; // a lost device delivers nothing, and no error either
             self.follow_size(gpu)?;
             return Ok(false);
         };
@@ -143,7 +157,8 @@ impl Capturer {
     ///
     /// Not with `Recreate`: that now and then crashed inside Windows or lost the
     /// only frame of a still window. And only once the size has settled: a window
-    /// also changes size while it closes, and capturing it then can hang.
+    /// also changes size while it closes, and starting a capture then can hang
+    /// inside Windows. So a still window is not captured anew as a precaution.
     // shortcut: a growing window is cut off until it settles, restart sooner if that disturbs.
     fn follow_size(&mut self, gpu: &Gpu) -> Result<(), CaptureError> {
         let (content, since) = self.content;

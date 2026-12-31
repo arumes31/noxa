@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::*;
+
+#[path = "../../../noxa-client-video/tests/damage/mod.rs"]
+mod damage;
 
 #[track_caller]
 fn wait(what: &str, mut done: impl FnMut() -> bool) {
@@ -138,6 +141,76 @@ fn h265_round_trip_where_windows_has_an_encoder() {
     } else {
         println!("SKIPPED: no H.265 encoder and decoder here");
     }
+}
+
+/// The most memory this process has used so far.
+#[allow(unsafe_code)]
+fn peak_memory() -> usize {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = size_of_val(&counters) as u32;
+    // SAFETY: a valid place of the given size.
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) }.unwrap();
+    counters.PeakPagefileUsage
+}
+
+#[test]
+fn damaged_streams_never_stop_a_viewer() {
+    let support = MfCodecBackend.support();
+    for codec in support
+        .iter()
+        .filter(|s| s.encode.min(s.decode) > Support::None)
+    {
+        damage::attack(Arc::new(MfCodecBackend), codec.codec, 48);
+        println!("peak memory: {} MB", peak_memory() >> 20);
+    }
+    // Other tests run at the same time; a claimed 16384x16384 alone needs more.
+    assert!(peak_memory() < 2 << 30);
+}
+
+#[test]
+fn an_idle_encoder_is_not_asked_for_output() {
+    let config = EncoderConfig {
+        codec: VideoCodec::H264,
+        width: 640,
+        height: 360,
+        fps: 15,
+        bitrate: 1_000_000,
+    };
+    let mut encoder = MfCodecBackend.encoder(&config).unwrap();
+    wait("encoder input", || encoder.ready().unwrap());
+    let picture = moving(640, 360, 0, encoder.matrix());
+    encoder.submit(&picture, 0, 333_333, true).unwrap();
+    wait("encoder output", || encoder.poll().unwrap().is_some());
+    assert!(encoder.poll().unwrap().is_none());
+    let before = mf::SAMPLES.get();
+    for _ in 0..100 {
+        assert!(encoder.poll().unwrap().is_none());
+    }
+    assert_eq!(mf::SAMPLES.get(), before, "a buffer for every question");
+}
+
+#[test]
+fn a_dead_capture_is_an_error_not_a_still_picture() {
+    let Some(_screen) = can_capture() else {
+        return;
+    };
+    let window = TestWindow::open(200, 200).expect("test window");
+    let source = Source {
+        window: window.hwnd,
+        ..Source::default()
+    };
+    let gpu = gpu::Gpu::new(Default::default()).unwrap();
+    let mut capturer = screen::Capturer::open(&gpu, &source).unwrap();
+    let mut picture = None;
+    wait("picture", || capturer.latest(&gpu, &mut picture).unwrap());
+    capturer.end();
+    let result = capturer.latest(&gpu, &mut picture);
+    assert!(
+        matches!(result, Err(CaptureError::Backend(_))),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -379,12 +452,16 @@ fn can_capture() -> Option<MutexGuard<'static, ()>> {
 }
 
 /// Starts a share and watches it through the normal receiver.
-fn watch(cfg: CaptureConfig) -> (Box<dyn NativeCaptureSession>, Arc<VideoReceiver>) {
-    let requests = Arc::new(AtomicBool::new(false));
-    let ask = Arc::clone(&requests);
+fn watch(cfg: CaptureConfig) -> (Arc<dyn NativeCaptureSession>, Arc<VideoReceiver>) {
+    let sender = Arc::new(OnceLock::<Weak<dyn NativeCaptureSession>>::new());
+    let asked = Arc::clone(&sender);
     let viewer = VideoReceiver::start(
         Arc::new(MfCodecBackend),
-        Box::new(move || ask.store(true, Ordering::Relaxed)),
+        Box::new(move || {
+            if let Some(session) = asked.get().and_then(Weak::upgrade) {
+                session.request_keyframe();
+            }
+        }),
         Box::new(|| {}),
     );
     let viewer = Arc::new(viewer.unwrap());
@@ -398,7 +475,8 @@ fn watch(cfg: CaptureConfig) -> (Box<dyn NativeCaptureSession>, Arc<VideoReceive
             &mut clock.lock().unwrap(),
         ));
     };
-    let session = start(cfg, Box::new(on_frame)).unwrap();
+    let session: Arc<dyn NativeCaptureSession> = start(cfg, Box::new(on_frame)).unwrap().into();
+    let _ = sender.set(Arc::downgrade(&session));
     (session, viewer)
 }
 
@@ -430,7 +508,18 @@ fn a_window_share_follows_the_window() {
     wait("red window", || shows(400, 300, [255, 0, 0]));
     window.color.store(0x0000_FF00, Ordering::Relaxed);
     let changed = Instant::now();
-    wait("green window", || shows(400, 300, [0, 255, 0]));
+    wait("green window", || {
+        let green = shows(400, 300, [0, 255, 0]);
+        if !green && changed.elapsed() > Duration::from_secs(14) {
+            println!(
+                "{:?} {:?} {:?}",
+                session.take_failure(),
+                session.stats(),
+                viewer.stats()
+            );
+        }
+        green
+    });
     println!(
         "change seen after {:?}, {:?}",
         changed.elapsed(),
@@ -447,7 +536,14 @@ fn a_window_share_follows_the_window() {
         let flags = SWP_NOMOVE | SWP_NOACTIVATE;
         SetWindowPos(window.handle(), std::ptr::null_mut(), 0, 0, 20, 10, flags);
     }
-    wait("tiny window", || shows(146, 72, [0, 255, 0]));
+    // In the middle of a black border, as encoders have a smallest size.
+    wait("tiny window", || {
+        viewer.latest().is_some_and(|p| {
+            (p.width, p.height) == (146, 50)
+                && near(&p.rgba, 146, (72, 24), [0, 255, 0])
+                && near(&p.rgba, 146, (20, 24), [0, 0, 0])
+        })
+    });
     // SAFETY: as above.
     unsafe {
         let flags = SWP_NOMOVE | SWP_NOACTIVATE;

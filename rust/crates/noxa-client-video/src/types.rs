@@ -40,6 +40,10 @@ pub enum YuvMatrix {
     Bt709,
 }
 
+/// Largest accepted remote picture: 4096x2304 or the same area. A sender names
+/// its own size, so this bounds what it makes a viewer allocate.
+pub const MAX_PICTURE_PIXELS: u64 = 4096 * 2304;
+
 /// A tightly packed NV12 picture with even dimensions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nv12Frame {
@@ -65,6 +69,33 @@ impl Nv12Frame {
                 matrix,
                 data,
             })
+    }
+
+    /// The picture in the middle of a black one of at least its size.
+    pub(crate) fn padded(self, (width, height): (i32, i32)) -> Self {
+        let (width, height) = (width as u32, height as u32);
+        if (width, height) == (self.width, self.height) {
+            return self;
+        }
+        let (w, area) = (width as usize, width as usize * height as usize);
+        let left = (((width - self.width) / 2) & !1) as usize;
+        let top = ((height - self.height) / 4) as usize; // in chroma rows
+        let mut data = vec![16; area];
+        data.resize(area + area / 2, 128);
+        let (luma, chroma) = self.planes();
+        let mut put = |rows: &[u8], first: usize| {
+            for (row, y) in rows.chunks_exact(self.width as usize).zip(first..) {
+                data[y * w + left..][..row.len()].copy_from_slice(row);
+            }
+        };
+        put(luma, top * 2);
+        put(chroma, height as usize + top);
+        Self {
+            width,
+            height,
+            matrix: self.matrix,
+            data,
+        }
     }
 
     pub fn planes(&self) -> (&[u8], &[u8]) {

@@ -290,6 +290,13 @@ impl Gpu {
         })
     }
 
+    /// Fails once the graphics device is lost (driver update, GPU reset).
+    #[allow(unsafe_code)]
+    pub fn check(&self) -> Result<(), CaptureError> {
+        // SAFETY: a plain query.
+        unsafe { self.device.GetDeviceRemovedReason() }.map_err(failed("graphics device"))
+    }
+
     #[allow(unsafe_code)]
     fn texture(
         &self,

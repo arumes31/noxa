@@ -105,9 +105,17 @@ pub(super) fn device_manager() -> Result<(IMFDXGIDeviceManager, u32)> {
     Ok((created(out)?, token))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many samples this thread has made.
+    pub(super) static SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A sample with one empty buffer of `size` bytes.
 #[allow(unsafe_code)]
 pub(super) fn empty_sample(size: u32) -> Result<IMFSample> {
+    #[cfg(test)]
+    SAMPLES.set(SAMPLES.get() + 1);
     let (mut buffer, mut sample) = (None, None);
     // SAFETY: both are valid places for the new objects.
     unsafe {

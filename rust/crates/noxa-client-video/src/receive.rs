@@ -2,6 +2,7 @@
 //! so a slow viewer loses pictures instead of falling behind.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -10,13 +11,20 @@ use noxa_client::desktop::{EncoderInfo, OverlayImage};
 use tracing::warn;
 
 use crate::convert::nv12_to_rgba_fit;
-use crate::types::{CodecBackend, CodecError, EncodedFrame, Nv12Frame, RgbaFrame, VideoCodec};
+use crate::types::{
+    CodecBackend, CodecError, DecodedPicture, EncodedFrame, MAX_PICTURE_PIXELS, Nv12Frame,
+    RgbaFrame, VideoCodec, VideoDecoder,
+};
 
 /// More waiting frames than this and the decoder has lost the race: it starts
 /// again at a new keyframe.
 const MAX_QUEUE: usize = 30;
 /// Bytes that may wait: 30 frames of a hostile sender must not fill the memory.
 const MAX_QUEUE_BYTES: usize = 16 << 20;
+/// Largest single frame, far above a 4K keyframe at any allowed bitrate.
+const MAX_FRAME_BYTES: usize = 8 << 20;
+/// A decoder that shows nothing for this many frames has lost its way.
+const MAX_SILENT: usize = 30;
 /// Keyframes are asked for at most this often.
 const KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -31,6 +39,8 @@ pub struct ReceiverStats {
     /// Thrown away undecoded: too late, or without a keyframe to start from.
     pub dropped: u64,
     pub errors: u64,
+    /// What the last of the `errors` was.
+    pub error: String,
     pub keyframe_requests: u64,
     pub width: u32,
     pub height: u32,
@@ -125,7 +135,10 @@ impl VideoReceiver {
     pub fn push(&self, frame: EncodedFrame) {
         let mut state = self.shared.lock();
         state.stats.received += 1;
-        if frame.keyframe {
+        if frame.data.len() > MAX_FRAME_BYTES {
+            state.clear_queue();
+            state.waiting = true;
+        } else if frame.keyframe {
             // Everything before a keyframe is history.
             state.clear_queue();
             state.waiting = false;
@@ -207,18 +220,21 @@ impl Drop for VideoReceiver {
     fn drop(&mut self) {
         self.shared.lock().stop = true;
         self.shared.wake.notify_one();
-        if let Some(thread) = self.thread.take()
-            && thread.thread().id() != std::thread::current().id()
-        {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take() {
+            crate::thread::stopped(thread);
         }
     }
 }
 
-type OpenDecoder = Option<(VideoCodec, Box<dyn crate::types::VideoDecoder>)>;
+struct OpenDecoder {
+    codec: VideoCodec,
+    decoder: Box<dyn VideoDecoder>,
+    /// Frames since the last picture.
+    silent: usize,
+}
 
 fn decode_loop(shared: &Shared, codecs: &dyn CodecBackend, on_picture: &Callback) {
-    let mut decoder: OpenDecoder = None;
+    let mut decoder: Option<OpenDecoder> = None;
     let mut seq = 0;
     let mut timestamp = 0;
     loop {
@@ -240,11 +256,20 @@ fn decode_loop(shared: &Shared, codecs: &dyn CodecBackend, on_picture: &Callback
         drop(state);
         let mut fresh = false;
         if let Some(frame) = frame {
-            match decode(&mut decoder, codecs, &frame) {
+            // A bug in a decoder must not end this thread: the stream would freeze.
+            let result = catch_unwind(AssertUnwindSafe(|| decode(&mut decoder, codecs, &frame)))
+                .unwrap_or_else(|_| {
+                    decoder = None;
+                    Err(CodecError::Failed("the decoder panicked".to_owned()))
+                });
+            match result {
                 Ok(Some((picture, at))) => {
                     timestamp = at;
                     fresh = true;
-                    let info = decoder.as_ref().map(|d| d.1.info()).unwrap_or_default();
+                    let info = decoder
+                        .as_ref()
+                        .map(|d| d.decoder.info())
+                        .unwrap_or_default();
                     let mut state = shared.lock();
                     state.stats.decoded += 1;
                     state.stats.width = picture.width;
@@ -256,6 +281,7 @@ fn decode_loop(shared: &Shared, codecs: &dyn CodecBackend, on_picture: &Callback
                 Err(e) => {
                     let mut state = shared.lock();
                     state.stats.errors += 1;
+                    state.stats.error = e.to_string();
                     if state.stats.errors == 1 {
                         warn!(codec = frame.codec.as_str(), error = %e, "video frame not decoded");
                     }
@@ -303,19 +329,56 @@ fn decode_loop(shared: &Shared, codecs: &dyn CodecBackend, on_picture: &Callback
 }
 
 fn decode(
-    open: &mut OpenDecoder,
+    open: &mut Option<OpenDecoder>,
     codecs: &dyn CodecBackend,
     frame: &EncodedFrame,
 ) -> Result<Option<(Nv12Frame, u32)>, CodecError> {
-    let (_, decoder) = match open {
-        Some(d) if d.0 == frame.codec => d,
-        _ => open.insert((frame.codec, codecs.decoder(frame.codec)?)),
-    };
-    match decoder.decode(&frame.data, i64::from(frame.rtp_timestamp)) {
-        Ok(out) => Ok(out.map(|d| (d.picture, d.pts as u32))),
-        Err(e) => {
-            *open = None; // a failed decoder may keep a broken state
-            Err(e)
-        }
+    let used = open.as_ref().is_some_and(|d| d.codec == frame.codec);
+    let mut result = decode_once(open, codecs, frame);
+    // After damaged frames Windows' decoder can hold healthy pictures back
+    // without an error. A keyframe needs nothing from before: start afresh.
+    if used
+        && frame.keyframe
+        && let Ok(out) = &result
+        && out
+            .as_ref()
+            .is_none_or(|(_, at)| *at != frame.rtp_timestamp)
+    {
+        *open = None;
+        result = decode_once(open, codecs, frame);
     }
+    if result.is_err() {
+        *open = None; // a failed decoder may keep a broken state
+    }
+    result
+}
+
+fn decode_once(
+    open: &mut Option<OpenDecoder>,
+    codecs: &dyn CodecBackend,
+    frame: &EncodedFrame,
+) -> Result<Option<(Nv12Frame, u32)>, CodecError> {
+    let open = match open {
+        Some(d) if d.codec == frame.codec => d,
+        _ => open.insert(OpenDecoder {
+            codec: frame.codec,
+            decoder: codecs.decoder(frame.codec)?,
+            silent: 0,
+        }),
+    };
+    let out = open
+        .decoder
+        .decode(&frame.data, i64::from(frame.rtp_timestamp))?;
+    let Some(DecodedPicture { picture, pts }) = out else {
+        open.silent += 1;
+        if open.silent >= MAX_SILENT {
+            return Err(CodecError::Failed("no picture for many frames".to_owned()));
+        }
+        return Ok(None);
+    };
+    open.silent = 0;
+    if u64::from(picture.width) * u64::from(picture.height) > MAX_PICTURE_PIXELS {
+        return Err(CodecError::Failed("video picture is too large".to_owned()));
+    }
+    Ok(Some((picture, pts as u32)))
 }
