@@ -1479,7 +1479,9 @@ fn watch_wake_up(on_wake_up: impl Fn() + Send + Sync + 'static) {
     });
     match watch {
         // It is needed as long as the process runs.
-        Ok(watch) => std::mem::forget(watch),
+        Ok(watch) => {
+            let _ = Box::leak(Box::new(watch));
+        }
         Err(error) if cfg!(target_os = "windows") => warn!(%error, "no wake-up watch"),
         Err(_) => {}
     }
