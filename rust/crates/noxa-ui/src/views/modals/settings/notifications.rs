@@ -42,15 +42,19 @@ pub(crate) fn compute_audio_silence_reasons(
     now_minute: u16,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
-    if s.notification_snooze_until > now_ms {
-        let mins = ((s.notification_snooze_until - now_ms) + 59_999) / 60_000;
+    if SETTINGS_FEATURES.notification_snooze && s.notification_snooze_until > now_ms {
+        let mins = s
+            .notification_snooze_until
+            .saturating_sub(now_ms)
+            .saturating_add(59_999)
+            / 60_000;
         reasons.push(format!("Notifications are snoozed ({mins} min remaining)."));
     }
     if s.dnd_enabled {
         reasons.push("Do Not Disturb is on — toasts and audio cues are silenced.".to_owned());
     } else if noxa_client::is_in_dnd_quiet_hours(&s.dnd_from, &s.dnd_to, now_minute) {
         reasons.push(format!(
-            "Quiet hours active ({}–{}) — notifications are silenced.",
+            "Quiet hours active ({}–{} UTC) — Windows desktop notifications are silenced.",
             s.dnd_from.trim(),
             s.dnd_to.trim()
         ));

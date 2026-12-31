@@ -1680,10 +1680,21 @@ impl App {
         mgr.delete_identity(id, confirm_unexported)?;
         let next_active = mgr.active_identity_id();
         if next_active != prev_active {
-            let _ = self.update_settings(|s| {
-                s.active_identity = next_active;
-            });
             self.bump_identity_generation();
+            if let Err(err) = self.update_settings(|s| {
+                s.active_identity = next_active.clone();
+            }) {
+                // Keep in-memory settings aligned with the live active identity so
+                // UI/bridge never reflect the deleted key while still surfacing the
+                // disk persistence failure to the caller.
+                self.settings_mu
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .active_identity = next_active.clone();
+                return Err(format!(
+                    "identity deleted, but failed to persist replacement active identity '{next_active}': {err}"
+                ));
+            }
         }
         Ok(())
     }
@@ -1763,12 +1774,41 @@ impl App {
             .as_ref()
             .ok_or_else(|| "identity manager not configured".to_owned())?;
         // Re-check all managed identity paths under `identity_mu` right before
-        // writing so a concurrent import/restore cannot be overwritten.
+        // writing so a concurrent import/restore cannot be overwritten, and
+        // create the destination exclusively (`create_new`) so an existing
+        // backup file for another identity can never be silently replaced.
         ensure_distinct_export_path(dest, &src)?;
         for managed in mgr.managed_identity_paths() {
             ensure_distinct_export_path(dest, &managed)?;
         }
-        write_private_file_atomic(dest, &blob).map_err(|e| e.to_string())?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dir_all_mode(parent, 0o700).map_err(|e| e.to_string())?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(dest).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                format!(
+                    "refusing to overwrite existing backup file {} — choose a new file name",
+                    dest.display()
+                )
+            } else {
+                e.to_string()
+            }
+        })?;
+        if let Err(err) = file.write_all(&blob).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err(err.to_string());
+        }
+        drop(file);
         stamp_identity_exported(
             &src,
             &loaded,

@@ -4580,8 +4580,6 @@ fn p12_sidebar_details_and_review581_recheck_regressions() {
 
 #[test]
 fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark() {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut shell = NoxaUiShell::new(Theme::from_id(ThemeId::Midnight));
@@ -4682,12 +4680,10 @@ fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark(
         "clicking Listen must emit PreviewSoundCue with draft sound_volume: {sound_acts:?}"
     );
 
-    // 3. Notifications modal Snooze bar (`INTERFACE-GAPS.md` #166)
+    // 3. Notifications modal Snooze bar (`INTERFACE-GAPS.md` #166) — gated until
+    //    `bridge/notifications.rs` enforces `notification_snooze_until` on delivery.
     ws.dialog = DialogState::Notifications;
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64);
-    ws.settings_draft.settings.notification_snooze_until = now_ms + 30 * 60_000;
+    ws.settings_draft.settings.notification_snooze_until = i64::MAX; // must not overflow
     let _ = run_shell_frame(
         &ctx,
         &mut shell,
@@ -4702,14 +4698,10 @@ fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark(
         raw_input_sized(sz.0, sz.1),
         0.016,
     );
-    let snooze60_rect = find_ak_node_rect(&notif_modal_out, "60 min")
-        .expect("Notifications modal must render 60 min snooze button");
-    let (_, snooze_acts) = click_at(&ctx, &mut shell, &mut ws, snooze60_rect.center(), sz);
     assert!(
-        snooze_acts
-            .iter()
-            .any(|a| matches!(a, UiAction::SnoozeNotifications(60))),
-        "clicking 60 min must emit SnoozeNotifications(60): {snooze_acts:?}"
+        find_ak_node_rect(&notif_modal_out, "Not available yet").is_some()
+            && find_ak_node_rect(&notif_modal_out, "60 min").is_some(),
+        "Notifications modal must render Snooze bar marked Not available yet while delivery enforcement is pending"
     );
 
     // 4. Account & Identity: Local Identities list, Switch, Restore & redaction (`INTERFACE-GAPS.md` #58)
@@ -4821,13 +4813,54 @@ fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark(
         !red2.contains("hunter2"),
         "escaped JSON must redact: {red2}"
     );
-    let red3 = redact_error_secrets("Cookie: sid=abc; session=xyz private_key=k99 otp=123456");
+    let red3 = redact_error_secrets(
+        "Cookie: sid=abc; auth=SECRET2\nprivate_key=k99 x25519_private=x77 otp=123456",
+    );
     assert!(
         !red3.contains("abc")
-            && !red3.contains("xyz")
+            && !red3.contains("SECRET2")
             && !red3.contains("k99")
+            && !red3.contains("x77")
             && !red3.contains("123456"),
-        "cookie/session/private_key/otp must redact: {red3}"
+        "cookie/second-cookie/private_key/x25519_private/otp must redact: {red3}"
+    );
+    let red_pem = redact_error_secrets(
+        "bad key -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY----- end",
+    );
+    assert!(
+        !red_pem.contains("MIIEvQIBADANBg") && red_pem.contains("[redacted private key]"),
+        "PEM private key block must redact: {red_pem}"
+    );
+    let red_tab_bearer = redact_error_secrets("header Bearer\tTABSECRET123 failed");
+    assert!(
+        !red_tab_bearer.contains("TABSECRET123"),
+        "tab-separated Bearer token must redact: {red_tab_bearer}"
+    );
+    let red_url_comma = redact_error_secrets("GET https://alice:abc,def@example.com/ failed");
+    assert!(
+        !red_url_comma.contains("abc") && !red_url_comma.contains("def"),
+        "comma in URL password must redact: {red_url_comma}"
+    );
+    let red_url_semi = redact_error_secrets("GET https://alice:abc;def@example.com/ failed");
+    assert!(
+        !red_url_semi.contains("abc") && !red_url_semi.contains("def"),
+        "semicolon in URL password must redact: {red_url_semi}"
+    );
+    let keep_port_email =
+        redact_error_secrets("GET https://example.com:8080/users/alice@example.com ok");
+    assert_eq!(
+        keep_port_email, "GET https://example.com:8080/users/alice@example.com ok",
+        "URL with numeric port and @ in path must not be falsely redacted"
+    );
+    let red_pw_prose = redact_error_secrets("password: not my real password");
+    assert!(
+        !red_pw_prose.contains("real"),
+        "password starting with 'not' must still redact: {red_pw_prose}"
+    );
+    let red_pw_unknown = redact_error_secrets("password: unknown");
+    assert!(
+        !red_pw_unknown.contains("unknown"),
+        "single-word password 'unknown' must still redact: {red_pw_unknown}"
     );
     let red4 = redact_error_secrets("dial user:pass@host:12333 failed");
     assert!(

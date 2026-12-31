@@ -167,17 +167,35 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Export identity backup",
-        "Enter a backup passphrase to save an encrypted identity file.",
+        "Enter a backup passphrase to save a unique, encrypted .noxaid backup file.",
         |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut draft.export_passphrase)
-                        .password(true)
-                        .desired_width(180.0)
-                        .hint_text("Backup passphrase"),
-                );
-                if button(ui, theme, "Export Identity", ButtonVariant::Secondary).clicked() {
-                    actions.push(UiAction::ExportIdentity);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.export_passphrase)
+                            .password(true)
+                            .desired_width(180.0)
+                            .hint_text("Backup passphrase"),
+                    );
+                    if button(ui, theme, "Export Identity", ButtonVariant::Secondary).clicked() {
+                        actions.push(UiAction::ExportIdentity);
+                    }
+                });
+                if let Some(exported_path) = draft.last_exported_backup_path.clone() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if button(ui, theme, "Show in folder", ButtonVariant::Ghost).clicked() {
+                            actions.push(UiAction::OpenIdentityBackupFolder);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(sanitize_display_text(&exported_path))
+                                    .font(theme.typography.mono_font(theme.typography.xs))
+                                    .color(c.text_dim),
+                            )
+                            .wrap(),
+                        );
+                    });
                 }
             });
         },
@@ -186,9 +204,27 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Restore encrypted backup",
-        "Import a .noxaid encrypted backup file and switch to it.",
+        "Pick a local .noxaid backup below or enter its path, then enter the passphrase.",
         |ui| {
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                if !draft.backup_files.is_empty() {
+                    for backup in draft.backup_files.iter().take(6) {
+                        let selected = draft.restore_path.trim() == backup.path;
+                        let label = if backup.modified.is_empty() {
+                            sanitize_display_text(&backup.filename)
+                        } else {
+                            format!(
+                                "{} ({})",
+                                sanitize_display_text(&backup.filename),
+                                sanitize_display_text(&backup.modified)
+                            )
+                        };
+                        if ui.selectable_label(selected, label).clicked() {
+                            draft.restore_path = backup.path.clone();
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
                     text_input_with_width(
                         ui,
@@ -319,13 +355,52 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             }
                         });
                     } else if is_confirming_delete {
+                        let safe_name = sanitize_display_text(&item.name);
+                        let short_uid: String = item
+                            .unique_id
+                            .chars()
+                            .filter(char::is_ascii_alphanumeric)
+                            .take(10)
+                            .collect();
+                        let known_backup = (!short_uid.is_empty())
+                            .then(|| {
+                                draft
+                                    .backup_files
+                                    .iter()
+                                    .find(|b| b.filename.contains(&short_uid))
+                                    .map(|b| b.path.as_str())
+                            })
+                            .flatten();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "Delete '{safe_name}'? This permanently erases the identity key and its local data on this device (queued and saved messages, tab layouts, and contact pins). Encrypted messages and account access cannot be recovered without your backup file and its passphrase, and a backup does not restore erased local data."
+                                ))
+                                .size(theme.typography.xs)
+                                .color(c.danger),
+                            )
+                            .wrap(),
+                        );
                         if item.exported_at.is_empty() {
                             ui.label(
                                 egui::RichText::new(
-                                    "Never exported — deleting permanently destroys this identity key.",
+                                    "Warning: this identity has never been exported.",
                                 )
                                 .size(theme.typography.xs)
+                                .strong()
                                 .color(c.danger),
+                            );
+                        } else if let Some(backup_path) = known_backup {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "Known backup file: {}",
+                                        sanitize_display_text(backup_path)
+                                    ))
+                                    .font(theme.typography.mono_font(theme.typography.xs))
+                                    .color(c.text_dim),
+                                )
+                                .wrap(),
                             );
                         }
                         ui.horizontal(|ui| {

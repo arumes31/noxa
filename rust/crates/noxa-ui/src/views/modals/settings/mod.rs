@@ -26,24 +26,26 @@ use crate::widgets::{
 /// Central availability registry for settings whose runtime effect is still
 /// landing on parallel branches (`REVIEW-584-585.md` #1). Each branch flips its
 /// own flag to `true` here when wired so no control looks active without effect.
-pub(super) struct SettingsFeatureAvailability {
+pub(crate) struct SettingsFeatureAvailability {
     pub read_receipts_and_typing: bool, // feat/client-events-speech
     pub link_previews: bool,            // feat/client-link-previews
     pub auto_away: bool,                // feat/client-events-speech
     pub join_leave_alerts: bool,        // feat/client-events-speech
     pub connection_alerts: bool,        // feat/client-events-speech
+    pub notification_snooze: bool,      // feat/client-events-speech (bridge/notifications.rs)
     pub audio_engine: bool,             // feat/client-voice-wiring (includes ptt_release_delay_ms)
     pub video_capture: bool,            // feat/native-client-video
     pub overlay_safe_zones: bool,       // gaming_overlay_game_ui & gaming_overlay_avoid_zones
     pub overlay_chat_peek: bool,        // gaming_overlay_chat_peek
 }
 
-pub(super) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatureAvailability {
+pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatureAvailability {
     read_receipts_and_typing: false,
     link_previews: false,
     auto_away: false,
     join_leave_alerts: false,
     connection_alerts: false,
+    notification_snooze: false,
     audio_engine: false,
     video_capture: false,
     overlay_safe_zones: false,
@@ -1025,10 +1027,15 @@ pub(super) fn render_settings_modal(
                             || status.contains("must be")
                             || status.contains("invalid")
                             || status.contains("hotkey:");
+                        let rendered_status = if is_err {
+                            crate::views::login::redact_error_secrets(status)
+                        } else {
+                            sanitize_display_text(status)
+                        };
                         ui.horizontal_wrapped(|ui| {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(sanitize_display_text(status))
+                                    egui::RichText::new(rendered_status)
                                         .size(theme.typography.xs)
                                         .color(if is_err { c.danger } else { c.text_faint }),
                                 )

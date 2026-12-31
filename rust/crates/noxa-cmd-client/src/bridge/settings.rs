@@ -1,6 +1,6 @@
 //! Settings persistence, appearance toggles, and hotkeys.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,13 +12,121 @@ use noxa_client::settings::{
     Settings, merge_settings_edit, normalize_settings, valid_overlay_color, validate_settings,
 };
 use noxa_ui::{
-    DialogState, LocalIdentityItem, SettingsTab, SpeechLocale, ThemeId, ToastTone, UiAction,
+    DialogState, IdentityBackupFile, LocalIdentityItem, SettingsTab, SpeechLocale, ThemeId,
+    ToastTone, UiAction,
 };
 use zeroize::Zeroizing;
 
 use super::ClientUiBridge;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::shorten_uid;
+
+/// Converts Unix epoch seconds into `(year, month, day, hour, minute, second)` in UTC.
+fn utc_ymdhms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = (rem / 3600) as u32;
+    let minute = ((rem % 3600) / 60) as u32;
+    let second = (rem % 60) as u32;
+    // Howard Hinnant civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d, hour, minute, second)
+}
+
+/// Sanitizes an identity UID into a short filename-safe prefix (`10` ASCII alphanumeric chars).
+pub(super) fn short_backup_uid(uid: &str) -> String {
+    let clean: String = uid
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(10)
+        .collect();
+    if clean.is_empty() {
+        "id".to_owned()
+    } else {
+        clean
+    }
+}
+
+/// Builds a non-colliding per-identity, timestamped backup path inside `dir`:
+/// `identity-backup-<short_uid>-<YYYYMMDD-HHMMSSZ>.noxaid` (or `-2`, `-3`, ...).
+pub(super) fn unique_identity_backup_path(dir: &Path, uid: &str) -> PathBuf {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (y, mo, d, h, mi, s) = utc_ymdhms(now_secs);
+    let short = short_backup_uid(uid);
+    let base = format!("identity-backup-{short}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z");
+    let first = dir.join(format!("{base}.noxaid"));
+    if std::fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    for n in 2u32..10_000 {
+        let candidate = dir.join(format!("{base}-{n}.noxaid"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    first
+}
+
+/// Scans `dir` for `.noxaid` backup files (including legacy `identity-backup.noxaid`),
+/// sorted newest-first by modification time.
+pub(super) fn list_identity_backup_files(dir: &Path) -> Vec<IdentityBackupFile> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u64, IdentityBackupFile)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("noxaid") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let (y, mo, d, h, mi, _) = utc_ymdhms(mtime_secs);
+        let modified = if mtime_secs > 0 {
+            format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02} UTC")
+        } else {
+            String::new()
+        };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        found.push((
+            mtime_secs,
+            IdentityBackupFile {
+                path: path.to_string_lossy().into_owned(),
+                filename,
+                modified,
+            },
+        ));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.filename.cmp(&b.1.filename)));
+    found.into_iter().map(|(_, item)| item).collect()
+}
 
 pub(super) fn identity_entry_to_ui(entry: IdentityEntry) -> LocalIdentityItem {
     LocalIdentityItem {
@@ -69,6 +177,46 @@ fn populate_settings_base(mut snapshot: Settings) -> Settings {
         snapshot.settings_base = raw;
     }
     snapshot
+}
+
+/// Rebases only the fields changed between `old_base` and `draft` onto `fresh`
+/// so concurrent edits to unrelated fields are preserved after a conflict reload.
+fn rebase_changed_settings_fields(
+    old_base: &Settings,
+    draft: &Settings,
+    fresh: &Settings,
+) -> Settings {
+    let mut base_clean = old_base.clone();
+    base_clean.settings_base.clear();
+    let mut draft_clean = draft.clone();
+    draft_clean.settings_base.clear();
+    let mut fresh_clean = fresh.clone();
+    fresh_clean.settings_base.clear();
+
+    let (
+        Ok(serde_json::Value::Object(base_map)),
+        Ok(serde_json::Value::Object(draft_map)),
+        Ok(serde_json::Value::Object(mut fresh_map)),
+    ) = (
+        serde_json::to_value(&base_clean),
+        serde_json::to_value(&draft_clean),
+        serde_json::to_value(&fresh_clean),
+    )
+    else {
+        return draft.clone();
+    };
+
+    for (k, draft_val) in draft_map {
+        if k == "settings_base" {
+            continue;
+        }
+        if base_map.get(&k) != Some(&draft_val) {
+            fresh_map.insert(k, draft_val);
+        }
+    }
+
+    serde_json::from_value::<Settings>(serde_json::Value::Object(fresh_map))
+        .unwrap_or_else(|_| draft.clone())
 }
 
 pub(super) fn sync_quick_toggle_in_draft(
@@ -153,15 +301,35 @@ impl ClientUiBridge {
                     self.push_toast("Hotkey registration failed", &toast_body, ToastTone::Warn);
                 }
             }
-            HotkeyEvent::Binding(_) => {}
+            HotkeyEvent::Binding(binding) => {
+                if binding.spec.trim().is_empty() {
+                    self.ui_state
+                        .settings_draft
+                        .hotkey_errors
+                        .remove(&binding.action);
+                }
+            }
         }
     }
 
     /// Refreshes the 3-way merge baseline (`committed_snapshot` + `settings_base`)
-    /// from the live persisted settings while keeping the user's unsaved edits so
-    /// a subsequent Save/Apply succeeds cleanly after a concurrent change (`REVIEW-584-585.md` #10).
+    /// from the live persisted settings while rebasing ONLY the fields changed by
+    /// the user relative to the original baseline, so unrelated concurrent edits
+    /// (e.g. volume or blocked users) are never silently reverted (`REVIEW-584-585.md` #10).
     pub(super) fn action_reload_settings_baseline(&mut self) {
         let fresh = populate_settings_base(self.app.get_settings());
+        let old_base = self
+            .ui_state
+            .settings_draft
+            .committed_snapshot
+            .clone()
+            .unwrap_or_else(|| fresh.clone());
+        let rebased = rebase_changed_settings_fields(
+            &old_base,
+            &self.ui_state.settings_draft.settings,
+            &fresh,
+        );
+        self.ui_state.settings_draft.settings = rebased;
         self.ui_state.settings_draft.settings.settings_base = fresh.settings_base.clone();
         self.ui_state.settings_draft.committed_snapshot = Some(fresh);
         self.ui_state.settings_draft.save_conflict = false;
@@ -275,6 +443,11 @@ impl ClientUiBridge {
         let entries = self.app.list_identities();
         self.ui_state.settings_draft.identities =
             entries.into_iter().map(identity_entry_to_ui).collect();
+        self.ui_state.settings_draft.backup_files = self
+            .app
+            .config_dir()
+            .map(|dir| list_identity_backup_files(&dir))
+            .unwrap_or_default();
         let uid = self.app.identity_uid();
         self.ui_state.settings_draft.identity_uid = uid.clone();
         self.ui_state.login.identity_uid_short = shorten_uid(&uid);
@@ -288,72 +461,119 @@ impl ClientUiBridge {
         });
     }
 
+    pub(super) fn action_open_identity_backup_folder(&mut self) {
+        let target_dir = self
+            .ui_state
+            .settings_draft
+            .last_exported_backup_path
+            .as_deref()
+            .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+            .filter(|p| p.is_dir())
+            .or_else(|| self.app.config_dir().ok());
+        let Some(dir) = target_dir else {
+            self.push_toast(
+                "Backup folder unavailable",
+                "Could not locate the local backup folder.",
+                ToastTone::Warn,
+            );
+            return;
+        };
+        if let Err(err) = self.host.open_local_folder(&dir) {
+            self.push_toast(
+                "Open folder failed",
+                &format!("Could not open {}: {err}", dir.display()),
+                ToastTone::Warn,
+            );
+        }
+    }
+
     pub(super) fn action_create_identity(&mut self, name: String) {
+        self.ui_state.settings_draft.save_conflict = false;
         match self.app.create_identity(&name) {
             Ok(id) => {
                 self.refresh_local_identities();
                 let msg = format!("Created local identity '{name}' ({id}).");
+                self.ui_state.settings_draft.save_status_is_error = false;
                 self.ui_state.settings_draft.save_status = Some(msg.clone());
                 self.push_toast("Identity created", &msg, ToastTone::Success);
             }
             Err(err) => {
-                self.ui_state.settings_draft.save_status = Some(err.clone());
-                self.push_toast("Create identity failed", &err, ToastTone::Error);
+                let safe = noxa_ui::redact_error_secrets(&err);
+                self.ui_state.settings_draft.save_status_is_error = true;
+                self.ui_state.settings_draft.save_status = Some(safe.clone());
+                self.push_toast("Create identity failed", &safe, ToastTone::Error);
             }
         }
     }
 
     pub(super) fn action_switch_identity(&mut self, id: String) {
+        self.ui_state.settings_draft.save_conflict = false;
         match self.app.switch_identity(&id) {
             Ok(()) => {
                 self.refresh_local_identities();
                 let msg = "Switched active identity (applies on your next connection).".to_owned();
+                self.ui_state.settings_draft.save_status_is_error = false;
                 self.ui_state.settings_draft.save_status = Some(msg.clone());
                 self.push_toast("Identity switched", &msg, ToastTone::Success);
             }
             Err(err) => {
-                self.ui_state.settings_draft.save_status = Some(err.clone());
-                self.push_toast("Switch identity failed", &err, ToastTone::Error);
+                let safe = noxa_ui::redact_error_secrets(&err);
+                self.ui_state.settings_draft.save_status_is_error = true;
+                self.ui_state.settings_draft.save_status = Some(safe.clone());
+                self.push_toast("Switch identity failed", &safe, ToastTone::Error);
             }
         }
     }
 
     pub(super) fn action_rename_identity(&mut self, id: String, name: String) {
+        self.ui_state.settings_draft.save_conflict = false;
         match self.app.rename_identity(&id, &name) {
             Ok(()) => {
                 self.refresh_local_identities();
                 let msg = format!("Renamed identity to '{name}'.");
+                self.ui_state.settings_draft.save_status_is_error = false;
                 self.ui_state.settings_draft.save_status = Some(msg.clone());
                 self.push_toast("Identity renamed", &msg, ToastTone::Success);
             }
             Err(err) => {
-                self.ui_state.settings_draft.save_status = Some(err.clone());
-                self.push_toast("Rename identity failed", &err, ToastTone::Error);
+                let safe = noxa_ui::redact_error_secrets(&err);
+                self.ui_state.settings_draft.save_status_is_error = true;
+                self.ui_state.settings_draft.save_status = Some(safe.clone());
+                self.push_toast("Rename identity failed", &safe, ToastTone::Error);
             }
         }
     }
 
     pub(super) fn action_delete_identity(&mut self, id: String, confirm_unexported: bool) {
+        self.ui_state.settings_draft.save_conflict = false;
         match self.app.delete_identity(&id, confirm_unexported) {
             Ok(()) => {
                 self.refresh_local_identities();
                 let msg = "Local identity deleted.".to_owned();
+                self.ui_state.settings_draft.save_status_is_error = false;
                 self.ui_state.settings_draft.save_status = Some(msg.clone());
                 self.push_toast("Identity deleted", &msg, ToastTone::Success);
             }
             Err(err) => {
-                self.ui_state.settings_draft.save_status = Some(err.clone());
-                self.push_toast("Delete identity failed", &err, ToastTone::Error);
+                let safe = noxa_ui::redact_error_secrets(&err);
+                self.refresh_local_identities();
+                self.ui_state.settings_draft.save_status_is_error = true;
+                self.ui_state.settings_draft.save_status = Some(safe.clone());
+                self.push_toast("Delete identity failed", &safe, ToastTone::Error);
             }
         }
     }
 
     pub(super) fn action_restore_identity_encrypted(&mut self) {
+        self.ui_state.settings_draft.save_conflict = false;
         let passphrase = Zeroizing::new(std::mem::take(
             &mut self.ui_state.settings_draft.restore_passphrase,
         ));
         let path_str = self.ui_state.settings_draft.restore_path.trim().to_owned();
         if path_str.is_empty() {
+            self.ui_state.settings_draft.save_status_is_error = true;
+            self.ui_state.settings_draft.save_status =
+                Some("Select or enter the path to a .noxaid encrypted identity backup.".to_owned());
             self.push_toast(
                 "Restore path required",
                 "Enter the path to a .noxaid encrypted identity backup.",
@@ -362,6 +582,10 @@ impl ClientUiBridge {
             return;
         }
         if passphrase.trim().is_empty() {
+            self.ui_state.settings_draft.save_status_is_error = true;
+            self.ui_state.settings_draft.save_status = Some(
+                "Enter the backup passphrase before restoring an encrypted identity.".to_owned(),
+            );
             self.push_toast(
                 "Backup passphrase required",
                 "Enter the backup passphrase before restoring an encrypted identity.",
@@ -382,12 +606,15 @@ impl ClientUiBridge {
                 let msg = format!(
                     "Restored and activated identity '{adopted_id}' (applies on next connection)."
                 );
+                self.ui_state.settings_draft.save_status_is_error = false;
                 self.ui_state.settings_draft.save_status = Some(msg.clone());
                 self.push_toast("Identity restored", &msg, ToastTone::Success);
             }
             Err(err) => {
-                self.ui_state.settings_draft.save_status = Some(err.clone());
-                self.push_toast("Identity restore failed", &err, ToastTone::Error);
+                let safe = noxa_ui::redact_error_secrets(&err);
+                self.ui_state.settings_draft.save_status_is_error = true;
+                self.ui_state.settings_draft.save_status = Some(safe.clone());
+                self.push_toast("Identity restore failed", &safe, ToastTone::Error);
             }
         }
     }
@@ -496,7 +723,6 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_run_connection_benchmark(&mut self) {
-        self.ui_state.settings_draft.benchmark_running = true;
         let active_tab_id = self
             .ui_state
             .active_server()
@@ -505,11 +731,12 @@ impl ClientUiBridge {
         let Some(tab_id) = active_tab_id else {
             let summary =
                 "Not connected — connect to a server first to run a benchmark.".to_owned();
-            let _ = self.event_tx.try_send(BridgeEvent::AsyncOutcome(
-                BridgeAsyncOutcome::BenchmarkCompleted { summary },
-            ));
+            self.ui_state.settings_draft.benchmark_running = false;
+            self.ui_state.settings_draft.benchmark_summary = Some(summary.clone());
+            self.push_toast("Connection benchmark", &summary, ToastTone::Info);
             return;
         };
+        self.ui_state.settings_draft.benchmark_running = true;
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint_ctx = Arc::clone(&self.repaint_ctx);
@@ -517,7 +744,7 @@ impl ClientUiBridge {
         if !self.spawn_task(async move {
             let summary = match app.probe_tab_rtt_samples(&tid, 5).await {
                 Ok(report) => format_control_benchmark_report(&report),
-                Err(err) => format!("Benchmark failed: {err}"),
+                Err(err) => format!("Benchmark failed: {}", noxa_ui::redact_error_secrets(&err)),
             };
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(
@@ -527,11 +754,10 @@ impl ClientUiBridge {
             wake_repaint(&repaint_ctx);
         }) {
             let sec = self.app.connection_security_for_tab(&tab_id);
-            let _ = self.event_tx.try_send(BridgeEvent::AsyncOutcome(
-                BridgeAsyncOutcome::BenchmarkCompleted {
-                    summary: format!("Transport security: {sec}"),
-                },
-            ));
+            let summary = format!("Transport security: {sec}");
+            self.ui_state.settings_draft.benchmark_running = false;
+            self.ui_state.settings_draft.benchmark_summary = Some(summary.clone());
+            self.push_toast("Connection benchmark", &summary, ToastTone::Info);
         }
     }
 
@@ -577,6 +803,12 @@ impl ClientUiBridge {
             .as_ref()
             .map(|c| c.recents.clone())
             .unwrap_or_else(|| self.ui_state.settings_draft.settings.recents.clone());
+
+        let prev_protection_off = self
+            .app
+            .get_settings()
+            .identity_key_protection
+            .eq_ignore_ascii_case("off");
 
         // Preflight the 3-way merge before entering `update_settings` so an obvious
         // merge conflict fails without an unnecessary disk write.
@@ -648,10 +880,16 @@ impl ClientUiBridge {
                     self.ui_state.settings_draft.save_status = Some("Saved".to_owned());
                 }
                 self.sync_voice_controllers();
-                let protection_res = self
-                    .app
-                    .apply_identity_protection_mode(&saved.identity_key_protection);
-                self.refresh_local_identities();
+                let new_protection_off = saved.identity_key_protection.eq_ignore_ascii_case("off");
+                let protection_res = if new_protection_off != prev_protection_off {
+                    let res = self
+                        .app
+                        .apply_identity_protection_mode(&saved.identity_key_protection);
+                    self.refresh_local_identities();
+                    res
+                } else {
+                    Ok(())
+                };
                 if let Err(err) = protection_res {
                     let msg = format!("Settings saved, but key protection update failed: {err}");
                     self.ui_state.settings_draft.save_status_is_error = true;
@@ -1007,26 +1245,32 @@ mod tests {
                 .map(String::as_str),
             Some("hotkey already in use by another app")
         );
-        bridge.apply_hotkey_event(HotkeyEvent::Status(noxa_client::desktop::HotkeyStatus {
+        // Clearing (unbinding) a failing hotkey via HotkeyEvent::Binding clears stale error.
+        bridge.apply_hotkey_event(HotkeyEvent::Binding(noxa_client::desktop::HotkeyBinding {
             action: "ptt".to_owned(),
-            registered: true,
-            error: String::new(),
+            spec: String::new(),
         }));
         assert!(
             !bridge
                 .ui_state()
                 .settings_draft
                 .hotkey_errors
-                .contains_key("ptt")
+                .contains_key("ptt"),
+            "unbinding a failing hotkey must clear its stale registration error"
         );
 
-        // 7. Merge conflict sets save_status_is_error + save_conflict and ReloadSettingsBaseline lets Save succeed without losing edits.
+        // 7. Merge conflict sets save_status_is_error + save_conflict and ReloadSettingsBaseline
+        //    rebases ONLY user-changed fields so unrelated concurrent edits (sound_volume) survive.
         bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::AppearanceThemes));
         bridge.ui_state_mut().settings_draft.settings.window_opacity = 77;
         bridge.ui_state_mut().settings_draft.dirty = true;
-        // Concurrent write to the same field outside Settings modal.
+        // Concurrent write to both the same field (window_opacity) and several unrelated fields
+        // (sound_volume, ui_font, blocked_users).
         let _ = bridge.app().update_settings(|s| {
             s.window_opacity = 88;
+            s.sound_volume = 142;
+            s.ui_font = "sora".to_owned();
+            s.blocked_users.push("u-concurrent-block".to_owned());
         });
         let conflicting = bridge.ui_state().settings_draft.settings.clone();
         bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(conflicting)));
@@ -1036,9 +1280,124 @@ mod tests {
         bridge.dispatch_ui_action(UiAction::ReloadSettingsBaseline);
         assert!(!bridge.ui_state().settings_draft.save_conflict);
         assert_eq!(bridge.ui_state().settings_draft.settings.window_opacity, 77);
+        assert_eq!(
+            bridge.ui_state().settings_draft.settings.sound_volume,
+            142,
+            "ReloadSettingsBaseline must preserve unrelated concurrent sound_volume edit"
+        );
+        assert_eq!(
+            bridge.ui_state().settings_draft.settings.ui_font,
+            "sora",
+            "ReloadSettingsBaseline must preserve unrelated concurrent ui_font edit"
+        );
+        assert_eq!(
+            bridge.ui_state().settings_draft.settings.blocked_users,
+            vec!["u-concurrent-block".to_owned()],
+            "ReloadSettingsBaseline must preserve unrelated concurrent blocked_users edit"
+        );
         let retry_payload = bridge.ui_state().settings_draft.settings.clone();
         bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(retry_payload)));
         assert!(!bridge.ui_state().settings_draft.save_status_is_error);
         assert_eq!(bridge.app().get_settings().window_opacity, 77);
+        assert_eq!(bridge.app().get_settings().sound_volume, 142);
+        assert_eq!(bridge.app().get_settings().ui_font, "sora");
+        assert_eq!(
+            bridge.app().get_settings().blocked_users,
+            vec!["u-concurrent-block".to_owned()]
+        );
+
+        // 8. Export A, switch to B, export B: unique per-identity backup files never overwrite each
+        //    other, custom existing path is refused, and each file restores its own exact key UID.
+        let ids_now = bridge.ui_state().settings_draft.identities.clone();
+        assert_eq!(ids_now.len(), 2);
+        let id_a = ids_now[0].id.clone();
+        let uid_a = ids_now[0].unique_id.clone();
+        let id_b = ids_now[1].id.clone();
+        let uid_b = ids_now[1].unique_id.clone();
+        assert_ne!(uid_a, uid_b);
+
+        bridge.dispatch_ui_action(UiAction::SwitchIdentity(id_a.clone()));
+        bridge.ui_state_mut().settings_draft.export_path.clear();
+        bridge.ui_state_mut().settings_draft.export_passphrase = "pass-for-A".to_owned();
+        bridge.dispatch_ui_action(UiAction::ExportIdentity);
+        let file_a = bridge
+            .ui_state()
+            .settings_draft
+            .last_exported_backup_path
+            .clone()
+            .expect("export A must record full backup path");
+        assert!(Path::new(&file_a).is_file(), "backup A must exist on disk");
+
+        bridge.dispatch_ui_action(UiAction::SwitchIdentity(id_b.clone()));
+        bridge.ui_state_mut().settings_draft.export_path.clear();
+        bridge.ui_state_mut().settings_draft.export_passphrase = "pass-for-B".to_owned();
+        bridge.dispatch_ui_action(UiAction::ExportIdentity);
+        let file_b = bridge
+            .ui_state()
+            .settings_draft
+            .last_exported_backup_path
+            .clone()
+            .expect("export B must record full backup path");
+        assert!(Path::new(&file_b).is_file(), "backup B must exist on disk");
+        assert_ne!(
+            file_a, file_b,
+            "exporting identity B must never overwrite identity A's backup file"
+        );
+        assert!(
+            Path::new(&file_a).is_file() && Path::new(&file_b).is_file(),
+            "both backup files A and B must coexist on disk"
+        );
+        assert!(
+            bridge
+                .ui_state()
+                .settings_draft
+                .backup_files
+                .iter()
+                .any(|b| b.path == file_a)
+                && bridge
+                    .ui_state()
+                    .settings_draft
+                    .backup_files
+                    .iter()
+                    .any(|b| b.path == file_b),
+            "discovered backup_files must list both A and B backups"
+        );
+
+        // Refusing custom export path that already exists.
+        bridge.ui_state_mut().settings_draft.export_path = file_a.clone();
+        bridge.ui_state_mut().settings_draft.export_passphrase = "pass-overwrite".to_owned();
+        bridge.dispatch_ui_action(UiAction::ExportIdentity);
+        assert!(
+            bridge.ui_state().settings_draft.save_status_is_error,
+            "exporting onto an existing path must fail rather than overwrite"
+        );
+        bridge.ui_state_mut().settings_draft.export_path.clear();
+
+        // Delete A (keep B), restore A from file_a -> recovers uid_a; delete B, restore B from file_b -> recovers uid_b.
+        bridge.dispatch_ui_action(UiAction::DeleteIdentity {
+            id: id_a,
+            confirm_unexported: false,
+        });
+        bridge.ui_state_mut().settings_draft.restore_path = file_a;
+        bridge.ui_state_mut().settings_draft.restore_passphrase = "pass-for-A".to_owned();
+        bridge.dispatch_ui_action(UiAction::RestoreIdentityEncrypted);
+        assert_eq!(
+            bridge.app().identity_uid(),
+            uid_a,
+            "restoring backup A must recover identity A's exact UID"
+        );
+
+        bridge.dispatch_ui_action(UiAction::DeleteIdentity {
+            id: id_b,
+            confirm_unexported: false,
+        });
+        bridge.ui_state_mut().settings_draft.restore_path = file_b;
+        bridge.ui_state_mut().settings_draft.restore_passphrase = "pass-for-B".to_owned();
+        bridge.dispatch_ui_action(UiAction::RestoreIdentityEncrypted);
+        assert_eq!(
+            bridge.app().identity_uid(),
+            uid_b,
+            "restoring backup B must recover identity B's exact UID"
+        );
     }
 }

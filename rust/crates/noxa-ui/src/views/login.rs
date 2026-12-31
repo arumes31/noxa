@@ -210,7 +210,30 @@ pub struct ClassifiedLoginError {
 
 /// Redact obvious inline secret values before displaying raw technical error details.
 pub fn redact_error_secrets(raw: &str) -> String {
-    let mut out = sanitize_display_text(raw);
+    // Normalize tabs to spaces before `sanitize_display_text` strips control
+    // characters so `Bearer\t<token>` and `password:\t<secret>` stay tokenized.
+    let mut out = sanitize_display_text(&raw.replace('\t', " "));
+
+    // 0. Redact PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----...`).
+    loop {
+        let upper = out.to_ascii_uppercase();
+        let Some(begin_idx) = upper.find("-----BEGIN ") else {
+            break;
+        };
+        let Some(hdr_end_rel) = upper[begin_idx..].find("PRIVATE KEY-----") else {
+            break;
+        };
+        let after_hdr = begin_idx + hdr_end_rel + "PRIVATE KEY-----".len();
+        let block_end = if let Some(end_rel) = upper[after_hdr..].find("-----END ") {
+            let end_start = after_hdr + end_rel;
+            upper[end_start..]
+                .find("PRIVATE KEY-----")
+                .map_or(out.len(), |r| end_start + r + "PRIVATE KEY-----".len())
+        } else {
+            out.len()
+        };
+        out.replace_range(begin_idx..block_end, "[redacted private key]");
+    }
 
     // 1. Redact URL userinfo credentials (`scheme://user:secret@host`,
     //    `scheme://user:p/w@host/`, and `scheme://token@host`) and invite URL
@@ -224,10 +247,10 @@ pub fn redact_error_secrets(raw: &str) -> String {
             .map_or(url_from, |(r, c)| url_from + r + c.len_utf8());
         let is_noxa_scheme = out[scheme_start..scheme_sep].eq_ignore_ascii_case("noxa");
         let after_scheme = scheme_sep + 3;
+        // Do not terminate URL scanning at `,` or `;` because both are valid
+        // characters inside URL userinfo passwords (`https://alice:a,b@host/`).
         let url_end = out[after_scheme..]
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
-            })
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}'))
             .map_or(out.len(), |r| after_scheme + r);
         let before_qf = out[after_scheme..url_end]
             .find(['?', '#'])
@@ -241,12 +264,21 @@ pub fn redact_error_secrets(raw: &str) -> String {
             let userinfo = &out[after_scheme..at_idx];
             // If a `/` appeared before `@`, only treat this as userinfo when a
             // `user:` prefix came before the slash (e.g. `https://user:p/w@host/`),
-            // avoiding false positives on URL paths like `https://host/u/a@b`.
+            // and the segment between `:` and `/` is not purely a numeric port
+            // (avoiding false positives on `https://example.com:8080/users/alice@example.com`).
             let slash_before_at = userinfo.find('/');
             let colon_before_at = userinfo.find(':');
             let valid_userinfo = match slash_before_at {
                 None => true,
-                Some(s_pos) => colon_before_at.is_some_and(|c_pos| c_pos < s_pos),
+                Some(s_pos) => colon_before_at.is_some_and(|c_pos| {
+                    if c_pos >= s_pos {
+                        return false;
+                    }
+                    let between = &userinfo[c_pos + 1..s_pos];
+                    let looks_like_port =
+                        !between.is_empty() && between.bytes().all(|b| b.is_ascii_digit());
+                    !looks_like_port
+                }),
             };
             if valid_userinfo {
                 let secret_start = match colon_before_at {
@@ -362,6 +394,7 @@ pub fn redact_error_secrets(raw: &str) -> String {
         ("pwd", false, true),
         ("private_key", false, false),
         ("private-key", false, false),
+        ("x25519_private", false, false),
         ("access_token", false, false),
         ("refresh_token", false, false),
         ("token", false, false),
@@ -520,11 +553,17 @@ pub fn redact_error_secrets(raw: &str) -> String {
                     })
                     .map_or(out.len(), |r| val_start + r);
                 let first_tok_lower = out[val_start..first_end].to_ascii_lowercase();
-                // Avoid hiding harmless English prose status phrases like `the token: expired at`.
-                if sep_is_colon
+                // Narrowly avoid hiding harmless English prose like `the token: expired at`
+                // while NEVER exempting password/passphrase stems (`password: not my real password`
+                // or `password: unknown` must always be redacted).
+                let is_prose_token_phrase = sep_is_colon
+                    && stem == "token"
+                    && !is_password_stem
                     && !is_auth_header
-                    && PROSE_STATUS_WORDS.contains(&first_tok_lower.as_str())
-                {
+                    && (out[..key_start].to_ascii_lowercase().ends_with("the ")
+                        || out[..key_start].to_ascii_lowercase().ends_with("a "))
+                    && PROSE_STATUS_WORDS.contains(&first_tok_lower.as_str());
+                if is_prose_token_phrase {
                     search_from = first_end.max(next_char_boundary(&out, val_start));
                     continue;
                 }
@@ -561,6 +600,12 @@ pub fn redact_error_secrets(raw: &str) -> String {
                     } else {
                         first_end
                     }
+                } else if matches!(stem, "cookie" | "set-cookie") && sep_is_colon {
+                    // Consume all `;`-separated cookie pairs in a `Cookie:` / `Set-Cookie:` header.
+                    let end = out[val_start..]
+                        .find(['\n', '\r', '"', '\''])
+                        .map_or(out.len(), |r| val_start + r);
+                    out[val_start..end].trim_end().len() + val_start
                 } else if is_password_stem && sep_is_colon {
                     // Unquoted `password: hunter two` may contain spaces until a delimiter or next key-value pair.
                     let delim_end = out[val_start..]

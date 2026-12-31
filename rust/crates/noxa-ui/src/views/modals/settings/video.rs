@@ -2,7 +2,7 @@
 
 use egui::{CornerRadius, Ui};
 
-use super::{SETTINGS_FEATURES, device_dropdown, labeled_slider, setting_row, setting_row_gated};
+use super::{SETTINGS_FEATURES, device_dropdown, labeled_slider, setting_row_gated};
 use crate::model::UiState;
 use crate::theme::Theme;
 use crate::widgets::{BadgeTone, badge_pill, dropdown, toggle_switch};
@@ -223,11 +223,12 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
             }
         },
     );
-    setting_row(
+    setting_row_gated(
         ui,
         theme,
         "Low-bandwidth mode",
         "Reduce video bitrate on constrained links.",
+        avail,
         |ui| {
             if toggle_switch(ui, theme, &mut s.low_bandwidth, "Low bandwidth mode").changed() {
                 draft.dirty = true;

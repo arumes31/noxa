@@ -112,6 +112,14 @@ pub struct LocalIdentityItem {
     pub error: String,
 }
 
+/// Discovered encrypted `.noxaid` backup file in the client config directory.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityBackupFile {
+    pub path: String,
+    pub filename: String,
+    pub modified: String,
+}
+
 /// Editable settings draft bound to the Settings modal.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsDraft {
@@ -140,6 +148,12 @@ pub struct SettingsDraft {
     pub hotkey_errors: std::collections::BTreeMap<String, String>,
     pub identity_uid: String,
     pub identities: Vec<LocalIdentityItem>,
+    /// Discovered `.noxaid` encrypted backup files in the config directory (newest first).
+    #[serde(skip)]
+    pub backup_files: Vec<IdentityBackupFile>,
+    /// Full path of the most recently completed encrypted identity backup export.
+    #[serde(skip)]
+    pub last_exported_backup_path: Option<String>,
     #[serde(skip)]
     pub new_identity_name: String,
     #[serde(skip)]
@@ -188,6 +202,8 @@ impl std::fmt::Debug for SettingsDraft {
             .field("hotkey_errors", &self.hotkey_errors)
             .field("identity_uid", &self.identity_uid)
             .field("identities", &self.identities)
+            .field("backup_files", &self.backup_files)
+            .field("last_exported_backup_path", &self.last_exported_backup_path)
             .field("new_identity_name", &self.new_identity_name)
             .field("rename_identity_id", &self.rename_identity_id)
             .field(
@@ -246,6 +262,8 @@ impl SettingsDraft {
             hotkey_errors: std::collections::BTreeMap::new(),
             identity_uid: String::new(),
             identities: Vec::new(),
+            backup_files: Vec::new(),
+            last_exported_backup_path: None,
             new_identity_name: String::new(),
             rename_identity_id: None,
             rename_identity_draft: String::new(),
@@ -283,6 +301,8 @@ impl SettingsDraft {
         self.rename_identity_id = None;
         self.rename_identity_draft.clear();
         self.confirm_delete_identity_id = None;
+        self.highlighted_setting = None;
+        self.highlight_scroll_frames = 0;
         self.save_status_is_error = false;
         self.save_conflict = false;
         self.dirty = false;
@@ -293,6 +313,8 @@ impl SettingsDraft {
         self.committed_snapshot = None;
         self.export_passphrase.zeroize();
         self.restore_passphrase.zeroize();
+        self.highlighted_setting = None;
+        self.highlight_scroll_frames = 0;
         self.save_status_is_error = false;
         self.save_conflict = false;
         self.dirty = false;

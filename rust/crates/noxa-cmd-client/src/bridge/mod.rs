@@ -517,6 +517,10 @@ impl ClientUiBridge {
             .into_iter()
             .map(settings::identity_entry_to_ui)
             .collect();
+        ui_state.settings_draft.backup_files = app
+            .config_dir()
+            .map(|dir| settings::list_identity_backup_files(&dir))
+            .unwrap_or_default();
         ui_state.login.identity_uid_short = shorten_uid(&uid);
         ui_state.login.client_version = app.client_version_short();
         ui_state.login.bookmarks = initial_settings.bookmarks.clone();
