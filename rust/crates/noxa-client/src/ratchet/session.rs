@@ -203,6 +203,14 @@ pub fn ratchet_failure(err: &RatchetError) -> String {
             "secure send failed: device_unavailable — that device is not available for secure messaging"
                 .to_owned()
         }
+        "untrusted_device" => {
+            "secure send failed: untrusted_device — a device in this conversation is not confirmed. If this is a new computer, restore your identity backup here (Settings → Account); otherwise confirm the new device on one you already use (Settings → Devices). Nothing was sent"
+                .to_owned()
+        }
+        "recovery_required" => {
+            "secure send failed: recovery_required — this device has no keys for secure messages. Use Settings → Devices → Recover secure messaging. Nothing was sent"
+                .to_owned()
+        }
         code => format!("secure send failed: {code}"),
     }
 }

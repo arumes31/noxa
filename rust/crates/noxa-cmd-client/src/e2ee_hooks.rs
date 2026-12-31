@@ -1304,6 +1304,10 @@ impl RatchetAppHook for HostRatchetHook {
         self.hooks.erase_cleared_archive_on(cm, peer);
     }
 
+    fn consumer(&self, cm: &ConnManager) -> Option<Arc<RatchetConsumer>> {
+        self.hooks.active_ratchet_consumer(cm)
+    }
+
     fn on_authenticated(&self, cm: &Arc<ConnManager>) {
         let hooks = Arc::clone(&self.hooks);
         let cm = Arc::clone(cm);

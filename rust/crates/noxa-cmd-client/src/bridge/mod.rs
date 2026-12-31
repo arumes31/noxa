@@ -109,6 +109,10 @@ enum PendingConfirmAction {
     AcceptCall {
         call_id: String,
     },
+    SecureRecovery {
+        tab_id: String,
+        cancel: bool,
+    },
 }
 
 /// Optional dependency overrides for constructing a [`ClientUiBridge`].
