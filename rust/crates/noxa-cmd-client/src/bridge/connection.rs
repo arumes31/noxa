@@ -962,7 +962,8 @@ impl ClientUiBridge {
             .clone()
             .or_else(|| self.ui_state.active_server().map(|s| s.tab_id.clone()))
             .unwrap_or_default();
-        if self.app.connected() {
+        // Another tab being offline must not pass for an acceptance here.
+        if self.app.connected() || self.rules_prompt_tab_id.is_some() {
             let req_tab_id = tab_id.clone();
             let req_version = version.clone();
             if !self.spawn_task(async move {
@@ -1002,12 +1003,12 @@ impl ClientUiBridge {
         self.pending_connect = None;
         self.ui_state.login.password.zeroize();
         self.ui_state.login.rules_prompt = None;
-        self.rules_prompt_tab_id = None;
         self.ui_state.show_login = true;
+        // The prompt can belong to a background tab; never disconnect another server.
         let tab_id = self
-            .ui_state
-            .active_server()
-            .map(|s| s.tab_id.clone())
+            .rules_prompt_tab_id
+            .take()
+            .or_else(|| self.ui_state.active_server().map(|s| s.tab_id.clone()))
             .unwrap_or_default();
         let app = Arc::clone(&self.app);
         let _ = self.spawn_task(async move {
