@@ -14,6 +14,7 @@ pub mod file_dialog;
 pub mod gaming_overlay;
 pub mod hotkeys;
 pub mod keyprotect;
+pub mod locale;
 #[cfg(target_os = "windows")]
 mod media;
 pub mod native_capture;
@@ -53,6 +54,7 @@ pub use file_dialog::{FileDialogs, FileKind, SystemFileDialogs, is_dangerous_fil
 pub use gaming_overlay::Win32GamingOverlayBackend;
 pub use hotkeys::Win32HotkeyBackend;
 pub use keyprotect::Win32KeyProtector;
+pub use locale::{local_offset_minutes, system_language_code};
 pub use native_capture::{
     THUMBNAIL_JPEG_QUALITY, Win32MonitorInfo, Win32NativeCaptureBackend, bgra_to_rgba,
     decode_png_rgba, decode_thumbnail_jpeg_rgba, encode_bgra_thumbnail_jpeg, thumbnail_output_size,
