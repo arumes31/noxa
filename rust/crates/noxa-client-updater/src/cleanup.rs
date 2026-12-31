@@ -52,9 +52,14 @@ pub fn plain_windows_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Compares two cleaned paths (case-insensitively on Windows, exact on Unix).
+/// Reports whether both paths lead to the same file, however they are spelled:
+/// Windows keeps short 8.3 names, links and `subst` drives in a process's path.
+/// Paths that do not exist are compared as text (case-insensitively on Windows).
 #[must_use]
 pub fn same_update_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return a == b;
+    }
     let a = normalize_path(&plain_windows_path(a));
     let b = normalize_path(&plain_windows_path(b));
     if cfg!(windows) {

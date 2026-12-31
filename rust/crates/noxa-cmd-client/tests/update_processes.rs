@@ -425,6 +425,60 @@ async fn supervisor_refuses_another_process_as_the_old_client() {
     assert_eq!(starts.load(Ordering::SeqCst), 0);
 }
 
+/// A second spelling of `dir`, as a short 8.3 name or a `subst` drive would be.
+fn junction(dir: &Path) -> PathBuf {
+    let alias = dir.join("alias");
+    let real = dir.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&alias, &real])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(made.success());
+    alias
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_knows_the_old_client_by_its_file_not_by_its_spelling() {
+    let dir = TempDir::new("spelling");
+    let alias = junction(&dir.0);
+    let (target, previous) = install(&alias);
+    let launcher = || Launcher {
+        starts: Arc::default(),
+        restored: AtomicUsize::new(0),
+        updated_role: "client",
+        failing_restores: 0,
+    };
+
+    // Same folder, but a really different program.
+    let (other, identity) = start_old(&target);
+    let plan = go_plan(&target, &previous, identity);
+    let err = supervise(plan, target.clone(), launcher())
+        .await
+        .unwrap_err();
+    assert!(err.contains("another executable"), "{err}");
+    drop(other);
+
+    let (mut old, identity) = start_old(&previous);
+    // Like the old client, quit only once the supervisor watches it.
+    let armed = UpdateReadiness::bind().await.unwrap();
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&go_plan(&target, &previous, identity)).unwrap();
+    plan["armedAddress"] = armed.address().into();
+    plan["armedNonce"] = armed.nonce().into();
+    let plan = serde_json::to_vec(&plan).unwrap();
+    let supervisor = tokio::spawn(supervise(plan, target, launcher()));
+    let timeout = CancelToken::with_timeout(Duration::from_secs(60));
+    armed
+        .wait(&timeout, u64::from(std::process::id()))
+        .await
+        .unwrap();
+    drop(old.0.stdin.take());
+    supervisor.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn restored_client_gets_more_than_one_chance_to_start() {
     let dir = TempDir::new("restore");
@@ -461,14 +515,15 @@ async fn restored_client_gets_more_than_one_chance_to_start() {
 #[test]
 fn leftovers_are_removed_but_never_a_running_or_locked_client() {
     let dir = TempDir::new("sweep");
-    let (target, previous) = install(&dir.0);
-    let failed = dir.0.join(".noxa-previous-99.exe.failed");
-    let unrelated = dir.0.join("my-noxa-previous-1.exe");
+    let folder = junction(&dir.0);
+    let (target, previous) = install(&folder);
+    let failed = folder.join(".noxa-previous-99.exe.failed");
+    let unrelated = folder.join("my-noxa-previous-1.exe");
     std::fs::write(&failed, b"x").unwrap();
     std::fs::write(&unrelated, b"x").unwrap();
 
     let recovery = RecoveryManager::new();
-    let installing = noxa_client_updater::try_lock_target_install(&dir.0)
+    let installing = noxa_client_updater::try_lock_target_install(&folder)
         .unwrap()
         .unwrap();
     assert_eq!(
