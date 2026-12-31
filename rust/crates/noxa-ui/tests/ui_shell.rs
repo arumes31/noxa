@@ -5559,3 +5559,42 @@ fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
         "clicking Blocked people search jump must navigate to AccountIdentity"
     );
 }
+
+#[test]
+fn channel_dialog_sends_the_form_and_wipes_the_password() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    let size = (1400.0, 900.0);
+    let mut click = |state: &mut UiState, label: &str| {
+        let mut out = None;
+        for _ in 0..3 {
+            let input = raw_input_sized(size.0, size.1);
+            out = Some(run_shell_frame(&ctx, &mut shell, state, input, 0.2).0);
+        }
+        let button = find_ak_node_rect(&out.unwrap(), label)
+            .unwrap_or_else(|| panic!("no control \"{label}\""));
+        click_at(&ctx, &mut shell, state, button.center(), size).1
+    };
+
+    state.dialog = DialogState::ChannelForm;
+    state.channel_form.password = "secret".to_owned();
+    let actions = click(&mut state, "Join channel");
+    assert!(actions.contains(&UiAction::SubmitChannelForm));
+
+    // Nothing to save before the settings of the channel are known.
+    state.channel_form.kind = noxa_ui::ChannelFormKind::Edit;
+    let actions = click(&mut state, "Save");
+    assert!(!actions.contains(&UiAction::SubmitChannelForm));
+    state.channel_form.loaded = true;
+    state.channel_form.name = "Lobby".to_owned();
+    let actions = click(&mut state, "Save");
+    assert!(actions.contains(&UiAction::SubmitChannelForm));
+
+    // Another dialog replaces this one.
+    state.dialog = DialogState::About;
+    let input = raw_input_sized(size.0, size.1);
+    run_shell_frame(&ctx, &mut shell, &mut state, input, 0.2);
+    assert!(state.channel_form.password.is_empty());
+}

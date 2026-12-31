@@ -4,6 +4,7 @@
 mod account;
 mod activity;
 mod admin;
+mod channel_form;
 mod channels;
 mod chat;
 mod chat_tools;
@@ -18,6 +19,7 @@ mod events;
 mod files;
 mod groups;
 mod helpers;
+mod invite_links;
 mod moderation;
 mod notifications;
 mod polls;
@@ -93,6 +95,7 @@ enum PendingConfirmAction {
         tab_id: String,
         msg_id: u64,
     },
+    OpenInvite(invite_links::Invite),
 }
 
 /// Optional dependency overrides for constructing a [`ClientUiBridge`].
@@ -309,6 +312,8 @@ pub struct ClientUiBridge {
     pending_reconnect_tofu: Option<PendingReconnectTofu>,
     shutdown_jitter_by_tab: HashMap<String, u64>,
     pending_confirm: Option<(String, PendingConfirmAction)>,
+    channel_form: channel_form::ChannelFormContext,
+    pending_invite: Option<invite_links::PendingInvite>,
     pending_connect: Option<PendingConnectContext>,
     /// Server of the login form and the "remember" value last derived for it.
     remember_hint: (String, bool),
@@ -569,6 +574,10 @@ impl ClientUiBridge {
                 ui_state.login.addr = recent.addr.clone();
             }
         }
+        let startup_link = cfg
+            .deep_link_url
+            .as_deref()
+            .and_then(|link| crate::cli::parse_protocol_url(link).ok());
         if let Some(link) = cfg.deep_link_url {
             let safe_target = redact_deep_link_target(&link);
             ui_state.push_toast(
@@ -675,6 +684,8 @@ impl ClientUiBridge {
             pending_reconnect_tofu: None,
             shutdown_jitter_by_tab: HashMap::new(),
             pending_confirm: None,
+            channel_form: channel_form::ChannelFormContext::default(),
+            pending_invite: None,
             pending_connect: None,
             remember_hint: (String::new(), false),
             identity_protection_apply_pending: false,
@@ -694,6 +705,9 @@ impl ClientUiBridge {
                 "Previous version was restored after the update failed to start cleanly.",
                 ToastTone::Warn,
             );
+        }
+        if let Some(link) = startup_link {
+            bridge.open_protocol_link(&link);
         }
         bridge
     }

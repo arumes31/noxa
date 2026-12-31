@@ -359,6 +359,19 @@ impl ClientUiBridge {
                 hook_id,
                 result,
             } => self.outcome_webhook_revoked(tab_id, hook_id, result),
+            BridgeAsyncOutcome::InviteResolved { tab_id, result } => {
+                self.outcome_invite_resolved(&tab_id, result);
+            }
+            BridgeAsyncOutcome::ChannelFormLoaded { seq, result } => {
+                self.outcome_channel_form_loaded(seq, result);
+            }
+            BridgeAsyncOutcome::ChannelFormSaved {
+                seq,
+                tab_id,
+                name,
+                created,
+                result,
+            } => self.outcome_channel_form_saved(seq, tab_id, &name, created, result),
             BridgeAsyncOutcome::ChannelDeleted {
                 tab_id,
                 new_revision,
@@ -497,6 +510,10 @@ impl ClientUiBridge {
                 self.action_toggle_channel_collapse(channel_id, already_toggled)
             }
             UiAction::CreateChannelPrompt => self.action_create_channel_prompt(),
+            UiAction::EditChannelPrompt(channel_id) => {
+                self.action_open_channel_editor(noxa_ui::ChannelFormKind::Edit, channel_id);
+            }
+            UiAction::SubmitChannelForm => self.action_submit_channel_form(),
             UiAction::OpenDirectMessages => self.action_open_direct_messages(),
             UiAction::SelectDmConversation(dm_id) => self.action_select_dm_conversation(dm_id),
             UiAction::StartNewDm => self.action_start_new_dm(),

@@ -82,6 +82,9 @@ pub enum UiAction {
     ToggleChannelCollapse(i64),
     CollapseAllChannels(bool),
     CreateChannelPrompt,
+    EditChannelPrompt(i64),
+    /// Sends what the channel dialog (`UiState::channel_form`) holds.
+    SubmitChannelForm,
     OpenDirectMessages,
     SelectDmConversation(String),
     StartNewDm,
@@ -364,6 +367,8 @@ impl fmt::Debug for UiAction {
             }
             Self::CollapseAllChannels(v) => f.debug_tuple("CollapseAllChannels").field(v).finish(),
             Self::CreateChannelPrompt => f.write_str("CreateChannelPrompt"),
+            Self::EditChannelPrompt(v) => f.debug_tuple("EditChannelPrompt").field(v).finish(),
+            Self::SubmitChannelForm => f.write_str("SubmitChannelForm"),
             Self::OpenDirectMessages => f.write_str("OpenDirectMessages"),
             Self::SelectDmConversation(v) => {
                 f.debug_tuple("SelectDmConversation").field(v).finish()

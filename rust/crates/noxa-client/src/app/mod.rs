@@ -1141,11 +1141,23 @@ impl App {
 
     /// Joins a channel on `tab_id` (`JoinChannelForTab`).
     pub async fn join_channel_for_tab(&self, tab_id: &str, channel_id: i64) -> Result<(), String> {
+        self.join_channel_with_password_for_tab(tab_id, channel_id, "")
+            .await
+    }
+
+    /// Joins a channel on `tab_id` that may ask for a password.
+    pub async fn join_channel_with_password_for_tab(
+        &self,
+        tab_id: &str,
+        channel_id: i64,
+        password: &str,
+    ) -> Result<(), String> {
         let cm = self.require_tab_cm(tab_id)?;
         join_channel_acknowledged(
             &cm,
             JoinChannel {
                 channel_id,
+                password: password.to_owned(),
                 ..Default::default()
             },
         )

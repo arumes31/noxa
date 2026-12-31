@@ -1131,8 +1131,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_create_channel_prompt(&mut self) {
-        self.ui_state.admin_panel.active_tab = noxa_ui::AdminTab::Roles;
-        self.ui_state.dialog = DialogState::Admin;
+        self.action_open_channel_editor(noxa_ui::ChannelFormKind::Create, 0);
     }
 
     pub(super) fn action_toggle_details_panel(&mut self, already_toggled: bool) {
