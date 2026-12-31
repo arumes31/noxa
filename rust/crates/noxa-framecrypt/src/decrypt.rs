@@ -72,6 +72,7 @@ impl fmt::Display for DropReason {
 impl std::error::Error for DropReason {}
 
 struct Source {
+    first: u32,
     newest: u32,
     frames: HashMap<(u32, u32), ()>,
 }
@@ -88,6 +89,9 @@ impl ReplayWindow {
     const MAX_SOURCES: usize = 8;
     const MAX_FRAMES: usize = 8192;
     const TIMESTAMPS: i32 = 1_800_000;
+    /// How far one source may move under one key. Beyond half the range an old
+    /// timestamp looks new again; a key's lifetime needs a small part of it.
+    const MAX_TRAVEL: u32 = 1 << 30;
 
     /// Accepts and remembers the IV of an authenticated frame.
     pub fn check(&mut self, iv: &[u8; IV_LENGTH]) -> Result<(), DropReason> {
@@ -97,6 +101,7 @@ impl ReplayWindow {
             return Err(DropReason::ReplayFull);
         }
         let source = self.sources.entry(ssrc).or_insert_with(|| Source {
+            first: timestamp,
             newest: timestamp,
             frames: HashMap::new(),
         });
@@ -108,14 +113,24 @@ impl ReplayWindow {
         if distance < -Self::TIMESTAMPS {
             return Err(DropReason::ReplayOld);
         }
-        if distance > 0 {
-            source.newest = timestamp;
-            source.frames.retain(|&(seen, _), ()| {
-                timestamp.wrapping_sub(seen).cast_signed() <= Self::TIMESTAMPS
-            });
-        }
-        if source.frames.len() >= Self::MAX_FRAMES {
+        let newest = if distance > 0 {
+            timestamp
+        } else {
+            source.newest
+        };
+        if newest.wrapping_sub(source.first) > Self::MAX_TRAVEL {
             return Err(DropReason::ReplayFull);
+        }
+        let stays = |seen: u32| newest.wrapping_sub(seen) <= Self::TIMESTAMPS.unsigned_abs();
+        // A rejected frame must not move the window.
+        if source.frames.len() >= Self::MAX_FRAMES
+            && source.frames.keys().all(|&(seen, _)| stays(seen))
+        {
+            return Err(DropReason::ReplayFull);
+        }
+        if distance > 0 {
+            source.newest = newest;
+            source.frames.retain(|&(seen, _), ()| stays(seen));
         }
         source.frames.insert((timestamp, counter), ());
         Ok(())
