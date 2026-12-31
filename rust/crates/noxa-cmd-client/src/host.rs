@@ -1397,7 +1397,9 @@ pub async fn dispatch_cli<S: AsRef<str>>(argv: &[S], out: &mut impl Write) -> Re
             writeln!(out, "{}", noxa_version::string()).map_err(|e| e.to_string())
         }
         CliCommand::Licenses => {
-            write!(out, "{}", noxa_client::notices::THIRD_PARTY_NOTICES).map_err(|e| e.to_string())
+            let crates = include_str!(concat!(env!("OUT_DIR"), "/crate_notices.txt"));
+            write!(out, "{}{crates}", noxa_client::notices::THIRD_PARTY_NOTICES)
+                .map_err(|e| e.to_string())
         }
         CliCommand::Help => write!(out, "{USAGE}").map_err(|e| e.to_string()),
         CliCommand::UpdateSupervisor { args } => run_update_supervisor(&args, out).await,

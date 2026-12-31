@@ -85,6 +85,7 @@ jobs:
     needs: libopus
     env:
       NOXA_REQUIRE_OPUS: "1"
+      NOXA_CRATE_NOTICES: target/crate-notices.txt
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -108,6 +109,18 @@ jobs:
         shell: bash
         working-directory: client/internal/nativecapture/libopus
         run: sha256sum --check --strict opus.dll.sha256
+      # Runs only when a dependency has changed. The release build reuses the file.
+      - name: Cache the crate notices
+        id: notices
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target/crate-notices.txt
+          key: ${{ runner.os }}-crate-notices-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/*/Cargo.toml', 'rust/tools/notices.sh', 'rust/tools/notices/**') }}
+      - name: Collect the crate notices
+        if: steps.notices.outputs.cache-hit != 'true'
+        shell: bash
+        working-directory: rust
+        run: sh tools/notices.sh noxa-cmd-client target/crate-notices.txt x86_64-pc-windows-msvc
       - name: Clippy Windows client crates
         run: cargo clippy --locked -p noxa-client-win32 -p noxa-client-audio -p noxa-cmd-client --all-targets -- -D warnings
       - name: Test Windows client crates
@@ -122,3 +135,6 @@ jobs:
             throw "noxa-client.exe --version failed (exit=$LASTEXITCODE)"
           }
           Write-Host "noxa-client.exe --version => $ver"
+          if (-not (& target\release\noxa-client.exe --licenses | Select-String "^aws-lc-sys-.*: LICENSE")) {
+            throw "noxa-client.exe --licenses lacks the crate notices"
+          }

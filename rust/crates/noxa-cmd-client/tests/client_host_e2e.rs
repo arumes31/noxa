@@ -113,6 +113,7 @@ async fn cli_version_help_supervisor_and_diagnostics() {
         "The WebRTC Project Authors",
         "Alakazam Labs",
         "Apache License",
+        "Third-party Rust crates",
     ] {
         assert!(text.contains(part), "{part}");
     }
