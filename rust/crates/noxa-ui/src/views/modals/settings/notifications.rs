@@ -161,7 +161,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Sound playback (effects)",
-        "Master mute switch for desktop sound effects (spoken announcements are controlled separately below).",
+        "Master switch for sound effects and spoken announcements.",
         |ui| {
             if toggle_switch(ui, theme, &mut s.play_sounds, "Enable sound playback").changed() {
                 draft.dirty = true;
