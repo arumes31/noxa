@@ -61,8 +61,8 @@ use noxa_client::settings::Settings;
 use noxa_client::tofu::KnownServers;
 use noxa_client_updater::{ReconnectCoordinator, RestartHooks, UpdateInfo, UpdaterEngine};
 use noxa_ui::{
-    ActiveCallState, ChatMessageItem, DialogState, NoxaUiShell, OlderMessages, SettingsDraft,
-    Theme, ToastTone, UiAction, UiState, UpdaterPhase, sanitize_display_text,
+    ActiveCallState, ChatMessageItem, ConversationKey, DialogState, NoxaUiShell, OlderMessages,
+    SettingsDraft, Theme, ToastTone, UiAction, UiState, UpdaterPhase, sanitize_display_text,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -235,6 +235,25 @@ enum ChatScope {
     Dm(String),
 }
 
+impl ChatScope {
+    /// Whether the server's events about a message number may mean this
+    /// conversation. Private chats and groups count their messages separately.
+    fn is_channel(&self) -> bool {
+        matches!(self, Self::Channel(_))
+    }
+}
+
+/// A text on its way, or one that failed and may have arrived all the same.
+struct SentText {
+    tab_id: String,
+    conversation: ConversationKey,
+    body: String,
+    reply_to_id: i64,
+    /// The server and the recipients drop a second message with this number.
+    operation_id: String,
+    failed: bool,
+}
+
 struct BridgeRestartHooks {
     app: Arc<App>,
 }
@@ -303,6 +322,7 @@ pub struct ClientUiBridge {
     next_send_seq: AtomicU64,
     next_voice_seq: AtomicU64,
     next_connect_attempt_id: AtomicU64,
+    sent_texts: HashMap<u64, SentText>,
     latest_send_seq_by_tab: HashMap<String, u64>,
     voice_seq_by_tab: HashMap<String, u64>,
     committed_voice: HashMap<String, (i64, Option<ActiveCallState>)>,
@@ -314,8 +334,10 @@ pub struct ClientUiBridge {
     saved: saved_messages::SavedMessages,
     channel_history_loaded: HashSet<(String, i64)>,
     subscriptions_asked: HashSet<(String, i64)>,
-    /// The channel opened last; opening another one asks again.
-    message_rights_asked: Option<(String, i64)>,
+    /// The channel opened last, and from when on its question may be repeated.
+    message_rights_asked: Option<(String, i64, u64)>,
+    /// What decides about the user's rights in each tab, as the last snapshot had it.
+    own_roles: HashMap<String, String>,
     channel_history_in_flight: HashSet<(String, i64)>,
     preview_queues: HashMap<String, previews::PreviewQueue>,
     dm_history_loaded_tabs: HashSet<String>,
@@ -780,6 +802,7 @@ impl ClientUiBridge {
             next_send_seq: AtomicU64::new(1),
             next_voice_seq: AtomicU64::new(1),
             next_connect_attempt_id: AtomicU64::new(1),
+            sent_texts: HashMap::new(),
             latest_send_seq_by_tab: HashMap::new(),
             voice_seq_by_tab: HashMap::new(),
             committed_voice: HashMap::new(),
@@ -791,6 +814,7 @@ impl ClientUiBridge {
             channel_history_loaded: HashSet::new(),
             subscriptions_asked: HashSet::new(),
             message_rights_asked: None,
+            own_roles: HashMap::new(),
             channel_history_in_flight: HashSet::new(),
             preview_queues: HashMap::new(),
             dm_history_loaded_tabs: HashSet::new(),

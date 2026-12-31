@@ -26,8 +26,12 @@ impl ClientUiBridge {
         if tab_id.is_empty() {
             return;
         }
-        self.role_policy_revision
+        let before = self
+            .role_policy_revision
             .insert(tab_id.to_owned(), state.policy.revision);
+        if before.is_some_and(|before| before != state.policy.revision) {
+            self.message_rights_changed(tab_id);
+        }
         self.apply_moderation_rights(tab_id, state);
         let mut by_id = HashMap::with_capacity(state.policy.roles.len());
         let mut entries = Vec::with_capacity(state.policy.roles.len());

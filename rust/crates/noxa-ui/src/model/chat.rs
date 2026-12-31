@@ -119,6 +119,9 @@ pub struct ChatMessageItem {
     pub sent_at_ms: i64,
     pub text: String,
     pub edited: bool,
+    /// Counts the edits; the server refuses an edit of an older version.
+    #[serde(default)]
+    pub version: u64,
     pub is_self: bool,
     pub is_system: bool,
     /// The protocol of this message knows no edit or delete, such as private

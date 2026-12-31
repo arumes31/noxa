@@ -66,6 +66,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
             timestamp: "14:22".to_owned(),
             sent_at_ms: 0,
             text: format!("Message #{i}: testing virtualized cross-message text selection."),
+            version: 1,
             edited: i == 0,
             is_self: i % 2 == 0,
             is_system: false,

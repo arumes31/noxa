@@ -6,9 +6,13 @@ use noxa_authorization::Capability;
 use noxa_netproto::{DiscussionRequest, RoleState};
 use noxa_ui::{BAN_DURATIONS, DialogState, ModerationDialog, ModerationKind, ModerationRights};
 
-use super::ClientUiBridge;
+use super::chat::current_view_scope;
 use super::chat_tools::ChatOutcome;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
+use super::{ChatScope, ClientUiBridge};
+
+/// How long a question about rights rests after it failed.
+const RIGHTS_RETRY_MS: u64 = 30_000;
 
 impl ClientUiBridge {
     /// Asks for the rights on `tab_id`. The server refuses people who may not
@@ -44,12 +48,17 @@ impl ClientUiBridge {
 
     /// Asks whether the user may delete the messages of others in a channel. The
     /// answer comes with its list of threads, for everybody who may read it.
+    /// shortcut: a moderator without READ_HISTORY gets no answer and so no
+    /// button, until the server names the rights per channel.
     pub(super) fn load_message_rights(&mut self, tab_id: &str, channel_id: i64) {
-        let asked = (tab_id.to_owned(), channel_id);
-        if channel_id <= 0 || self.message_rights_asked.as_ref() == Some(&asked) {
+        let now = self.cues.now();
+        let asked = self.message_rights_asked.as_ref();
+        if channel_id <= 0
+            || asked.is_some_and(|(t, c, again)| t == tab_id && *c == channel_id && now < *again)
+        {
             return;
         }
-        self.message_rights_asked = Some(asked);
+        self.message_rights_asked = Some((tab_id.to_owned(), channel_id, u64::MAX));
         let (app, report) = (Arc::clone(&self.app), self.reporter());
         let tab_id = tab_id.to_owned();
         self.spawn_task(async move {
@@ -63,10 +72,51 @@ impl ClientUiBridge {
                 .send(ChatOutcome::MessageRights {
                     tab_id,
                     channel_id,
-                    moderator: result.is_ok_and(|r| r.can_moderate),
+                    moderator: result.map(|r| r.can_moderate),
                 })
                 .await;
         });
+    }
+
+    pub(super) fn outcome_message_rights(
+        &mut self,
+        tab_id: &str,
+        channel_id: i64,
+        moderator: Result<bool, String>,
+    ) {
+        match moderator {
+            Ok(moderator) => {
+                if let Some(srv) = self.server_mut(tab_id) {
+                    if moderator {
+                        srv.moderated_channels.insert(channel_id);
+                    } else {
+                        srv.moderated_channels.remove(&channel_id);
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(tab_id, channel_id, %error, "no answer about moderating");
+                let again = self.cues.now() + RIGHTS_RETRY_MS;
+                if let Some((tab, channel, at)) = &mut self.message_rights_asked
+                    && tab == tab_id
+                    && *channel == channel_id
+                {
+                    *at = again;
+                }
+            }
+        }
+    }
+
+    /// Roles changed: what the server said before counts no more.
+    pub(super) fn message_rights_changed(&mut self, tab_id: &str) {
+        if let Some(srv) = self.server_mut(tab_id) {
+            srv.moderated_channels.clear();
+        }
+        self.message_rights_asked.take_if(|(t, ..)| t == tab_id);
+        let shown = self.ui_state.active_server().filter(|s| s.tab_id == tab_id);
+        if let Some(ChatScope::Channel(channel_id)) = shown.and_then(current_view_scope) {
+            self.load_message_rights(tab_id, channel_id);
+        }
     }
 
     pub(super) fn apply_moderation_rights(&mut self, tab_id: &str, state: &RoleState) {
@@ -185,5 +235,29 @@ impl ClientUiBridge {
                 .await;
             wake_repaint(&repaint);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_question_about_rights_is_asked_again_later() {
+        let host = Arc::new(crate::host::HeadlessWindowHost::default());
+        let mut bridge = ClientUiBridge::new(crate::bridge::BridgeConfig::with_host(host));
+        bridge.ui_state.servers = vec![noxa_ui::ServerTabState {
+            tab_id: "a".to_owned(),
+            moderated_channels: [5].into(),
+            ..Default::default()
+        }];
+        bridge.message_rights_asked = Some(("a".to_owned(), 5, u64::MAX));
+        bridge.outcome_message_rights("a", 5, Err("timeout".to_owned()));
+        let again = bridge.message_rights_asked.as_ref().unwrap().2;
+        assert!(again <= bridge.cues.now() + RIGHTS_RETRY_MS);
+        let known = &bridge.ui_state.servers[0].moderated_channels;
+        assert!(known.contains(&5), "an error is no answer");
+        bridge.outcome_message_rights("a", 5, Ok(false));
+        assert!(bridge.ui_state.servers[0].moderated_channels.is_empty());
     }
 }

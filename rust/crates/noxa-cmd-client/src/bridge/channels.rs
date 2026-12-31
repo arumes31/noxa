@@ -500,6 +500,8 @@ impl ClientUiBridge {
             unassigned_clients: Vec<SnapClient>,
             #[serde(default)]
             own_channel_move: Option<SnapOwnMove>,
+            #[serde(default)]
+            own_authority: String,
             #[serde(default, deserialize_with = "null_default")]
             departures: HashMap<String, String>,
             #[serde(default, deserialize_with = "null_default")]
@@ -711,6 +713,28 @@ impl ClientUiBridge {
             });
         }
 
+        fn own_client<'a>(
+            nodes: &'a [SnapChannel],
+            is_own: &dyn Fn(&SnapClient) -> bool,
+        ) -> Option<&'a SnapClient> {
+            nodes.iter().find_map(|ch| {
+                let mut clients = ch.clients.iter();
+                clients
+                    .find(|c| is_own(c))
+                    .or_else(|| own_client(&ch.children, is_own))
+            })
+        }
+        let is_own =
+            |c: &SnapClient| is_own_client(&self_cid, &self_uid, &c.client_id, &c.unique_id);
+        let own = own_client(&snap.root_channels, &is_own)
+            .or_else(|| snap.unassigned_clients.iter().find(|c| is_own(c)));
+        let mut own_roles = snap.own_authority.clone();
+        for role in own.map_or(&[][..], |c| &c.roles) {
+            own_roles.push_str(&format!("\n{} {}", role.position, role.name));
+        }
+        let before = self.own_roles.insert(tab_id.clone(), own_roles.clone());
+        let roles_changed = before.is_some_and(|before| before != own_roles);
+
         self.client_id_to_uid.insert(tab_id.clone(), client_map);
         let mut roster = PresenceSnapshot {
             self_id: flat_members
@@ -812,6 +836,9 @@ impl ClientUiBridge {
         self.announce_presence(&tab_id, news);
         self.roster_changed(&tab_id);
         if !tab_id.is_empty() && self.app.connected() {
+            if roles_changed {
+                self.message_rights_changed(&tab_id);
+            }
             if active_channel_id > 0 {
                 self.ensure_channel_history_loaded(&tab_id, active_channel_id);
             }
