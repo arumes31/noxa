@@ -11,6 +11,7 @@ mod gcc;
 pub mod keys;
 pub mod link;
 mod peer;
+pub mod quality;
 mod recovery;
 mod session;
 pub mod stats;
