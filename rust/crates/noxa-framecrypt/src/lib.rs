@@ -23,7 +23,7 @@ pub use decrypt::{Decryptor, DropReason, MAX_RECEIVE_EPOCH_AGE, OVERHEAD, Replay
 
 const IV_LENGTH: usize = 12;
 const KEYRING: u8 = 16;
-const MAX_EPOCHS: usize = 4;
+pub const MAX_EPOCHS: usize = 4;
 const RATCHET_SALT: &[u8] = b"LKFrameEncryptionKey";
 
 /// The codecs admitted in encrypted channels.

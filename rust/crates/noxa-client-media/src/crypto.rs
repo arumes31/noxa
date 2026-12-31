@@ -2,7 +2,7 @@
 //! decryptor per publication ("client|slot").
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use noxa_framecrypt::{Codec, Decryptor, DropReason, Encryptor, Error};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,8 @@ use zeroize::Zeroizing;
 
 /// Publications kept for their retired-epoch mark after their keys are gone.
 const MAX_PUBLICATIONS: usize = 4096;
+/// A longer silence starts the watch for a missing key again.
+const MISSING_GAP: Duration = Duration::from_secs(5);
 
 /// What a track carries. Each slot has its own key in every epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -54,6 +56,8 @@ pub type SlotKeys = [Zeroizing<[u8; 32]>; 4];
 pub struct MediaCrypto {
     send: [Encryptor; 4],
     receive: HashMap<(String, Slot), Decryptor>,
+    /// When frames without a key came from a client: the first and the last.
+    missing: HashMap<String, (Instant, Instant)>,
 }
 
 impl Default for MediaCrypto {
@@ -67,6 +71,7 @@ impl MediaCrypto {
         Self {
             send: std::array::from_fn(|_| Encryptor::new()),
             receive: HashMap::new(),
+            missing: HashMap::new(),
         }
     }
 
@@ -137,12 +142,39 @@ impl MediaCrypto {
 
     pub(crate) fn forget_receive(&mut self, client: &str) {
         self.receivers(client, Decryptor::forget);
+        self.missing.remove(client);
     }
 
     /// Removes every key; retired epochs can still never return.
     pub(crate) fn forget_all(&mut self) {
         self.send.iter_mut().for_each(Encryptor::forget);
         self.receive.values_mut().for_each(Decryptor::forget);
+        self.missing.clear();
+    }
+
+    /// Clients that have been sending for `long` without a key we know.
+    pub(crate) fn missing_for(&self, long: Duration) -> impl Iterator<Item = &str> {
+        let missing = self.missing.iter();
+        missing
+            .filter(move |(_, (first, last))| *last - *first >= long)
+            .map(|(client, _)| client.as_str())
+    }
+
+    /// Starts the watch for missing keys again.
+    pub(crate) fn forget_missing(&mut self) {
+        self.missing.clear();
+    }
+
+    fn note_missing(&mut self, client: &str, now: Instant) {
+        if let Some((first, last)) = self.missing.get_mut(client) {
+            // Old frames of another conversation do not count.
+            if now.saturating_duration_since(*last) > MISSING_GAP {
+                *first = now;
+            }
+            *last = now;
+        } else if self.missing.len() < MAX_PUBLICATIONS {
+            self.missing.insert(client.to_owned(), (now, now));
+        }
     }
 
     /// Whether own frames can currently be encrypted.
@@ -172,9 +204,17 @@ impl MediaCrypto {
         frame: &[u8],
         now: Instant,
     ) -> Result<Vec<u8>, DropReason> {
-        self.receive
-            .get_mut(&(client.to_owned(), slot))
-            .ok_or(DropReason::NoKey)?
-            .decrypt(codec, frame, now)
+        let publication = self.receive.get_mut(&(client.to_owned(), slot));
+        let result = publication
+            .ok_or(DropReason::NoKey)
+            .and_then(|d| d.decrypt(codec, frame, now));
+        match &result {
+            Err(DropReason::NoKey) => self.note_missing(client, now),
+            Ok(_) if !self.missing.is_empty() => {
+                self.missing.remove(client);
+            }
+            _ => {}
+        }
+        result
     }
 }

@@ -1317,14 +1317,16 @@ impl RatchetSessionHost for ConnRatchetHost {
 
     fn admission_request(
         &self,
-        _conn_id: u64,
+        conn_id: u64,
         req: OlmAdmissionRequest,
     ) -> Result<Vec<u8>, RatchetError> {
         let cm = Arc::clone(&self.cm);
+        // The connection ID is its epoch: an old session never asks a new server.
         let frame = self
             .runtime
             .block_on(async move {
-                cm.request(
+                cm.request_on(
+                    conn_id,
                     MSG_OLM_ADMISSION_REQUEST,
                     MSG_OLM_ADMISSION_RESULT,
                     &req,
@@ -1338,14 +1340,15 @@ impl RatchetSessionHost for ConnRatchetHost {
 
     fn directory_request(
         &self,
-        _conn_id: u64,
+        conn_id: u64,
         req: OlmDirectoryRequest,
     ) -> Result<OlmDirectoryResult, RatchetError> {
         let cm = Arc::clone(&self.cm);
         let frame = self
             .runtime
             .block_on(async move {
-                cm.request(
+                cm.request_on(
+                    conn_id,
                     MSG_OLM_DIRECTORY_REQUEST,
                     MSG_OLM_DIRECTORY_RESULT,
                     &req,
@@ -1490,7 +1493,60 @@ pub(crate) fn is_loopback_addr(addr: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_addr;
+    use std::time::Duration;
+
+    use noxa_client::runtime::{ConnConfig, DialedStream, TransportKind, read_frame_async};
+
+    use super::*;
+
+    /// A secure session of the old connection may still be at work while the
+    /// next login is there already.
+    #[tokio::test]
+    async fn an_old_secure_session_never_asks_the_server_of_the_next_login() {
+        let cm = ConnManager::new(ConnConfig {
+            heartbeat_interval: Duration::ZERO,
+            ..ConnConfig::default()
+        });
+        let attach = || {
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let epoch = cm.attach_stream(DialedStream {
+                stream: Box::new(near),
+                transport: TransportKind::TcpTls,
+                remote_addr: None,
+            });
+            (epoch, far)
+        };
+        let (old, _first) = attach();
+        let (new, mut second) = attach();
+        let host = Arc::new(ConnRatchetHost {
+            cm: Arc::clone(&cm),
+            hooks: HostE2eeHooks::new(std::env::temp_dir(), Arc::new(DeletionFence::new())),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let admission = || OlmAdmissionRequest {
+            request_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            action: "pending".to_owned(),
+            ..OlmAdmissionRequest::default()
+        };
+        let asking = Arc::clone(&host);
+        let request = admission();
+        let refused = tokio::task::spawn_blocking(move || {
+            let directory = asking.directory_request(old, OlmDirectoryRequest::default());
+            (asking.admission_request(old, request), directory)
+        });
+        let (admitted, listed) = refused.await.unwrap();
+        assert!(admitted.is_err() && listed.is_err());
+
+        // The first thing the new server hears is the new session.
+        let request = admission();
+        tokio::task::spawn_blocking(move || host.admission_request(new, request));
+        let heard = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut second));
+        assert_eq!(
+            heard.await.unwrap().unwrap().msg_type,
+            MSG_OLM_ADMISSION_REQUEST.0
+        );
+        cm.close_now();
+    }
 
     #[test]
     fn is_loopback_addr_enforces_strict_ipv6_brackets_and_ports() {

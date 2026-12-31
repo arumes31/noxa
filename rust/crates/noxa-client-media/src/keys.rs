@@ -28,6 +28,7 @@ use noxa_client::e2ee::{
     CALL_MEDIA_SCOPE_TYPE, MEDIA_KEY_CONTROL_KIND, MediaControlScope, MediaKeyEvent,
     MediaKeyRequest,
 };
+use noxa_framecrypt::MAX_EPOCHS;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -41,6 +42,8 @@ const DATA_VERSION: i64 = 1;
 const RATCHET_FEATURE: &str = "r1";
 const RATCHET_INFO: &str = "noxa-media-ratchet-v1";
 const MAX_PENDING: usize = 64;
+/// So that one account cannot take the places of the others.
+const MAX_PENDING_PER_SENDER: usize = 8;
 const CONCURRENCY: usize = 6;
 
 const fn ms(n: u64) -> Duration {
@@ -68,6 +71,11 @@ pub const CONTROL_TTL_SECONDS: u64 = 120;
 pub const PENDING: Duration = ms(15_000);
 pub const MEMBERSHIP_SETTLE: Duration = ms(5_000);
 const STATUS_THROTTLE: Duration = ms(250);
+/// How long somebody sends without a key we know before it counts as lost.
+const KEY_LOST: Duration = ms(5_000);
+/// The wait after asking for a lost key; it doubles with every try.
+const ASK_AGAIN: Duration = ms(10_000);
+const MAX_ASKS: u32 = 4;
 const RETRY_REKEY_MAX: Duration = ms(2_000);
 
 /// The monotonic and the wall clock at one moment.
@@ -104,6 +112,12 @@ impl MediaScope {
             scope_type: scope_type.to_owned(),
             id,
         }
+    }
+
+    /// The voice channel a control is for.
+    pub(crate) fn channel_of(event: &MediaKeyEvent) -> Option<Self> {
+        let scope = Self::Channel(event.scope.id.parse().ok()?);
+        (scope.valid() && scope.wire() == event.scope).then_some(scope)
     }
 
     fn valid(&self) -> bool {
@@ -172,26 +186,34 @@ pub fn recipients_of(
     own: &Identity,
     scope: &MediaScope,
 ) -> Vec<Recipient> {
-    let mut seen = BTreeMap::new();
-    for m in roster {
-        if m.scope == *scope
-            && !m.invisible
-            && !m.client_id.is_empty()
-            && m.client_id != own.client_id
-            && m.media_device != own.device
-            && valid_id(&m.media_device)
-            && valid_id(&m.unique_id)
-        {
-            let r = Recipient {
-                principal: m.unique_id.clone(),
-                device: m.media_device.clone(),
-                client_id: m.client_id.clone(),
-                nickname: m.nickname.clone(),
-            };
-            seen.insert(r.id(), r);
-        }
-    }
+    let each = recipients_of_each(roster, own, scope);
+    let seen: BTreeMap<Id, Recipient> = each.map(|r| (r.id(), r)).collect();
     seen.into_values().collect()
+}
+
+/// The same, one entry per session.
+fn recipients_of_each<'a>(
+    roster: &'a [RosterMember],
+    own: &'a Identity,
+    scope: &'a MediaScope,
+) -> impl Iterator<Item = Recipient> + 'a {
+    roster
+        .iter()
+        .filter(move |m| {
+            m.scope == *scope
+                && !m.invisible
+                && !m.client_id.is_empty()
+                && m.client_id != own.client_id
+                && m.media_device != own.device
+                && valid_id(&m.media_device)
+                && valid_id(&m.unique_id)
+        })
+        .map(|m| Recipient {
+            principal: m.unique_id.clone(),
+            device: m.media_device.clone(),
+            client_id: m.client_id.clone(),
+            nickname: m.nickname.clone(),
+        })
 }
 
 /// Whether `scope` has a member that was not in it before.
@@ -322,6 +344,11 @@ fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, String> {
     Ok(out)
 }
 
+fn new_session() -> Result<String, String> {
+    let id = URL_SAFE_NO_PAD.encode(&random::<16>()?[..]);
+    Ok(format!("{id}.{RATCHET_FEATURE}"))
+}
+
 fn uuid_v4() -> Result<String, String> {
     let mut b = random::<16>()?;
     b[6] = b[6] & 0x0f | 0x40;
@@ -349,8 +376,9 @@ fn issued(id: &Id) -> u64 {
     map.get(id).copied().unwrap_or(0)
 }
 
-/// Holds controls that arrive before the engine runs, the newest per
-/// publisher device, for one channel join.
+/// Holds controls that arrive before the engine runs in their scope, the
+/// newest per publisher device: the server may deliver a key for the next
+/// channel before we hear that we were moved there.
 #[derive(Default)]
 pub struct KeyInbox {
     pending: BTreeMap<(String, String, String), (Instant, MediaKeyEvent)>,
@@ -384,19 +412,25 @@ impl KeyInbox {
         );
         match self.pending.get(&key) {
             Some((_, old)) if old.epoch >= event.epoch => return Err("stale"),
-            None if self.pending.len() >= MAX_PENDING => return Err("pending-full"),
+            None if self.pending.len() >= MAX_PENDING
+                || self.pending.keys().filter(|k| k.0 == key.0).count()
+                    >= MAX_PENDING_PER_SENDER =>
+            {
+                return Err("pending-full");
+            }
             _ => {}
         }
         self.pending.insert(key, (clock.mono, event));
         Ok(())
     }
 
-    /// Takes everything that has not expired.
-    pub fn drain(&mut self, clock: Clock) -> Vec<MediaKeyEvent> {
-        std::mem::take(&mut self.pending)
-            .into_values()
-            .filter(|(at, e)| Self::fresh(e, *at, clock))
-            .map(|(_, e)| e)
+    /// Takes everything for `scope` that has not expired.
+    pub fn drain(&mut self, scope: &MediaScope, clock: Clock) -> Vec<MediaKeyEvent> {
+        let scope = scope.wire();
+        self.pending
+            .extract_if(.., |_, (_, e)| e.scope == scope)
+            .filter(|(_, (at, e))| Self::fresh(e, *at, clock))
+            .map(|(_, (_, e))| e)
             .collect()
     }
 }
@@ -639,6 +673,10 @@ pub struct KeyEngine {
     status_at: Option<Instant>,
     error: String,
     ignored: BTreeMap<&'static str, u64>,
+
+    /// Tries to get a lost key, per client, and when the next one may run.
+    asks: BTreeMap<String, u32>,
+    ask_at: Instant,
 }
 
 impl KeyEngine {
@@ -671,10 +709,7 @@ impl KeyEngine {
             return Err("encrypted media needs a signed-in device".to_owned());
         }
         let own_id = (own.principal.clone(), own.device.clone());
-        let session = format!(
-            "{}.{RATCHET_FEATURE}",
-            URL_SAFE_NO_PAD.encode(&random::<16>()?[..])
-        );
+        let session = new_session()?;
         let now = clock.mono;
         let mut engine = Self {
             crypto,
@@ -719,6 +754,8 @@ impl KeyEngine {
             status_at: Some(now),
             error: String::new(),
             ignored: BTreeMap::new(),
+            asks: BTreeMap::new(),
+            ask_at: now,
         };
         engine.schedule(Reason::Start, Duration::ZERO, now);
         engine.handle_timeout(clock);
@@ -777,7 +814,7 @@ impl KeyEngine {
 
     pub fn set_roster(&mut self, roster: Vec<RosterMember>, clock: Clock) {
         let now = clock.mono;
-        self.roster = roster;
+        let old = std::mem::replace(&mut self.roster, roster);
         if self.is_invisible() {
             return;
         }
@@ -795,10 +832,26 @@ impl KeyEngine {
             self.publishers.remove(&client);
             self.crypto.forget_receive(&client);
         }
+        let named = |client: &String| self.roster.iter().any(|m| m.client_id == *client);
+        self.asks.retain(|client, _| named(client));
         self.drain_pending(clock);
         let recipients = self.current_recipients();
         let ids: BTreeSet<Id> = recipients.iter().map(Recipient::id).collect();
         let before: BTreeSet<Id> = self.recipients.iter().map(Recipient::id).collect();
+        // The new session of a device that is still listed has none of the
+        // keys its old one got.
+        let was_here = |r: &Recipient| {
+            recipients_of_each(&old, &self.own, &self.scope)
+                .any(|o| o.id() == r.id() && o.client_id == r.client_id)
+        };
+        let restarted = recipients_of_each(&self.roster, &self.own, &self.scope)
+            .any(|r| before.contains(&r.id()) && !was_here(&r));
+        if ids == before {
+            self.recipients.clone_from(&recipients);
+        }
+        if restarted {
+            self.schedule(Reason::Renewal, DEBOUNCE, now);
+        }
         if ids != before {
             let removal = !before.is_subset(&ids);
             if removal {
@@ -1351,6 +1404,9 @@ impl KeyEngine {
             Ok(control) => control,
             Err(reason) => return self.ignore(reason),
         };
+        if !valid_id(&event.sender) || !valid_id(&event.sender_device) {
+            return self.ignore("sender");
+        }
         if event.sender_device == self.own.device {
             return self.ignore("own");
         }
@@ -1360,18 +1416,77 @@ impl KeyEngine {
         } else {
             self.pending
                 .retain(|p| now.saturating_duration_since(p.at) < PENDING);
-            if self.pending.len() >= MAX_PENDING {
-                return self.ignore("pending-full");
-            }
-            self.pending.push(PendingControl {
+            let line = |p: &PendingControl| {
+                let e = &p.event;
+                (
+                    e.sender.clone(),
+                    e.sender_device.clone(),
+                    p.control.client.clone(),
+                )
+            };
+            let new = PendingControl {
                 event,
                 control,
                 at: now,
-            });
+            };
+            // Not only the newest: its publisher still sends under the one
+            // before until everybody has it.
+            let same =
+                |p: &PendingControl| line(p) == line(&new) && p.event.epoch == new.event.epoch;
+            if self.pending.iter().any(same) {
+                return self.ignore("stale");
+            }
+            let theirs = |p: &PendingControl| p.event.sender == new.event.sender;
+            if self.pending.iter().filter(|p| theirs(p)).count() >= MAX_PENDING_PER_SENDER {
+                let oldest = self.pending.iter().position(theirs).expect("counted");
+                self.pending.remove(oldest);
+            }
+            if self.pending.len() >= MAX_PENDING {
+                return self.ignore("pending-full");
+            }
+            self.pending.push(new);
             Err("pending")
         };
         self.advance(clock);
         result
+    }
+
+    /// Members whose key got lost: they send, but not under a key we have.
+    fn lost(&self) -> Vec<String> {
+        let clients = self.crypto.missing_for(KEY_LOST);
+        let sends_keys = |client: &&str| {
+            let mut each = recipients_of_each(&self.roster, &self.own, &self.scope);
+            each.any(|r| r.client_id == *client && !self.revoked.contains(&r.id()))
+        };
+        clients
+            .filter(|c| self.asks.get(*c).is_none_or(|n| *n < MAX_ASKS))
+            .filter(sends_keys)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Nobody repeats a control that was delivered and then lost. Every client,
+    /// the web one too, sends its key again to a device with a new session.
+    /// shortcut: all members answer, not only the one whose key is missing;
+    /// add a request to the protocol if channels get so big that it matters.
+    fn ask_for_lost_keys(&mut self, clock: Clock) {
+        let now = clock.mono;
+        if self.ask_at > now || self.is_invisible() {
+            return;
+        }
+        let lost = self.lost();
+        let Some(tries) = lost.iter().map(|c| self.asks.get(c).unwrap_or(&0)).max() else {
+            return;
+        };
+        self.ask_at = now + ASK_AGAIN * 2u32.pow(*tries);
+        let Ok(session) = new_session() else { return };
+        tracing::debug!("asking again for the keys of {} members", lost.len());
+        self.session = session;
+        self.crypto.forget_missing();
+        for client in lost {
+            *self.asks.entry(client).or_default() += 1;
+        }
+        self.schedule(Reason::Renewal, DEBOUNCE, now);
     }
 
     /// The roster names this device for this client, in this scope.
@@ -1380,7 +1495,11 @@ impl KeyEngine {
             .iter()
             .find(|m| m.client_id == client)
             .is_some_and(|m| {
-                m.scope == self.scope && m.unique_id == principal && m.media_device == device
+                m.scope == self.scope
+                    && !m.invisible
+                    && !device.is_empty()
+                    && m.unique_id == principal
+                    && m.media_device == device
             })
     }
 
@@ -1449,7 +1568,14 @@ impl KeyEngine {
             return self.ignore("install");
         }
         state.installed = epoch;
+        self.asks.remove(&client);
         if previous != 0 {
+            // Installing already retired what is older than MAX_EPOCHS keys.
+            let mut theirs = self.grace.iter().filter(|g| g.1 == client);
+            if theirs.clone().count() >= MAX_EPOCHS {
+                let oldest = theirs.next().map(|g| g.2);
+                self.grace.retain(|g| g.1 != client || Some(g.2) != oldest);
+            }
             self.grace
                 .push((now + SWITCH_GRACE, client.clone(), previous));
         }
@@ -1554,10 +1680,7 @@ impl KeyEngine {
             delivered: holders.len(),
             waiting: current.len() - holders.len() - failed.len(),
             // Keys go to devices; rows and tiles are per client.
-            participants: self
-                .roster
-                .iter()
-                .flat_map(|m| recipients_of(std::slice::from_ref(m), &self.own, &self.scope))
+            participants: recipients_of_each(&self.roster, &self.own, &self.scope)
                 .map(|r| KeyParticipant {
                     sent: holds(&r.id()),
                     received: ready(&r.client_id),
@@ -1586,6 +1709,7 @@ impl KeyEngine {
             self.run_retry,
             self.settle_at,
             self.status_at,
+            (!self.is_invisible() && !self.lost().is_empty()).then_some(self.ask_at),
             retry,
             activation,
         ]
@@ -1623,6 +1747,7 @@ impl KeyEngine {
         if self.settle_at.take_if(|at| *at <= now).is_some() {
             self.check_membership(now);
         }
+        self.ask_for_lost_keys(clock);
         if self
             .retry
             .as_ref()
@@ -1656,5 +1781,59 @@ impl KeyEngine {
             self.run(clock);
         }
         self.pump(clock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_publisher_cannot_pile_up_key_changes() {
+        let scope = MediaScope::Channel(5);
+        let member = |n: u8| RosterMember {
+            client_id: format!("c{n}"),
+            unique_id: format!("grace-u{n}"),
+            media_device: format!("d{n}"),
+            scope: scope.clone(),
+            invisible: false,
+            nickname: String::new(),
+        };
+        let own = Identity {
+            client_id: "c1".to_owned(),
+            principal: "grace-u1".to_owned(),
+            device: "d1".to_owned(),
+        };
+        let mut clock = Clock::now();
+        let roster = vec![member(1), member(2), member(3)];
+        let mut e = KeyEngine::start(own, scope.clone(), "grace", roster, clock).unwrap();
+        let text = STANDARD.encode([7; 32]);
+        let install = |e: &mut KeyEngine, n: u8, epoch: i64| {
+            let event = json!({
+                "sender": format!("grace-u{n}"), "sender_device": format!("d{n}"),
+                "kind": MEDIA_KEY_CONTROL_KIND, "scope": scope.wire(),
+                "epoch": epoch, "expires_at": 0,
+                "data": {
+                    "v": 1, "client": format!("c{n}"), "session": "s", "kid": epoch % 16,
+                    "members": "", "n": 1,
+                    "keys": { "mic": text, "cam": text, "screen": text, "screenaudio": text },
+                },
+            });
+            let event = serde_json::from_value(event).unwrap();
+            assert_eq!(e.receive(event, clock), Ok(epoch.unsigned_abs()));
+        };
+        install(&mut e, 3, 1);
+        install(&mut e, 3, 2);
+        for epoch in 1..200 {
+            install(&mut e, 2, epoch);
+        }
+        assert_eq!(e.grace.len(), MAX_EPOCHS + 1);
+        let last = e.grace.iter().filter(|g| g.1 == "c2").map(|g| g.2).max();
+        assert_eq!(last, Some(198));
+        clock.mono += SWITCH_GRACE;
+        e.handle_timeout(clock);
+        assert!(e.grace.is_empty());
     }
 }

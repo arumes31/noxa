@@ -122,6 +122,8 @@ fn identity(n: usize, tag: &str) -> Identity {
 enum Route {
     After(u64),
     Never,
+    /// The server takes it, and it never reaches the other engine.
+    Lost,
     Fail(&'static str),
 }
 
@@ -205,6 +207,11 @@ impl World {
                     Route::After(ms) => (ms, Ok(send.request)),
                     Route::Fail(code) => (5, Err(code.to_owned())),
                     Route::Never => continue,
+                    Route::Lost => {
+                        self.wire
+                            .push((self.clock.mono, from, 0, send.id, Ok(send.request)));
+                        continue;
+                    }
                 };
                 let at = self.clock.mono + Duration::from_millis(after);
                 self.wire.push((at, from, to, send.id, outcome));
@@ -631,10 +638,10 @@ fn the_inbox_keeps_the_newest_key_per_publisher() {
         inbox.receive(event(&body, "u", "d"), &CHANNEL, clock),
         Ok(())
     );
-    let kept = inbox.drain(clock);
+    let kept = inbox.drain(&CHANNEL, clock);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].epoch, 1_700_000_000_999);
-    assert!(inbox.drain(clock).is_empty());
+    assert!(inbox.drain(&CHANNEL, clock).is_empty());
 }
 
 #[test]
@@ -689,4 +696,166 @@ fn a_late_result_of_the_old_channel_does_not_count_in_the_new_one() {
     };
     e.handle_timeout(later);
     assert_eq!(e.poll_send().unwrap().request.device, "d3");
+}
+
+#[test]
+fn one_account_cannot_take_the_waiting_places_of_the_others() {
+    let mut w = World::new("queue");
+    w.join(1);
+    w.advance(1_000);
+    let clock = w.clock;
+    let mut body = vectors()["body"].clone();
+    body["expires_at"] = json!(clock.wall_ms / 1000 + 100);
+    let mut inbox = KeyInbox::default();
+    let e = w.engines.get_mut(&1).unwrap();
+    for n in 0..200 {
+        body["data"]["client"] = json!(format!("x{n}"));
+        let device = format!("x{}", n % 100);
+        let _ = inbox.receive(event(&body, "mallory", &device), &CHANNEL, clock);
+        let _ = e.receive(event(&body, "mallory", &device), clock);
+    }
+    body["data"]["client"] = json!("c2");
+    let early = || event(&body, "queue-u2", "d2");
+    assert_eq!(inbox.receive(early(), &CHANNEL, clock), Ok(()));
+    assert_eq!(e.receive(early(), clock), Err("pending"));
+    assert_eq!(e.receive(early(), clock), Err("stale"), "it already waits");
+    assert_eq!(inbox.drain(&CHANNEL, clock).len(), 9);
+    w.ghost(2);
+    assert_eq!(w.engines[&1].verified_publisher("c2"), Some("queue-u2"));
+}
+
+#[test]
+fn a_key_counts_only_for_a_visible_member_with_that_device() {
+    let mut w = World::new("bound");
+    w.join(1);
+    let clock = w.clock;
+    let e = w.engines.get_mut(&1).unwrap();
+    let mut body = vectors()["body"].clone();
+    body["data"]["client"] = json!("c2");
+    let mut roster = vec![member(1, "bound"), member(2, "bound")];
+    roster[1].media_device.clear();
+    e.set_roster(roster.clone(), clock);
+    let sender = |uid: &str, device: &str| event(&body, uid, device);
+    assert_eq!(e.receive(sender("bound-u2", ""), clock), Err("sender"));
+    assert_eq!(e.receive(sender("", "d2"), clock), Err("sender"));
+    assert_eq!(e.receive(sender("bound u2", "d2"), clock), Err("sender"));
+    roster[1] = member(2, "bound");
+    roster[1].invisible = true;
+    e.set_roster(roster.clone(), clock);
+    let mut later = clock;
+    let mut sent_to = |e: &mut KeyEngine| {
+        later.mono += Duration::from_secs(1);
+        later.wall_ms += 1_000;
+        e.handle_timeout(later);
+        e.poll_send().map(|s| s.request.device)
+    };
+    assert_eq!(sent_to(e), None);
+    assert_eq!(e.receive(sender("bound-u2", "d2"), clock), Err("pending"));
+    roster[1].invisible = false;
+    e.set_roster(roster, clock);
+    assert_eq!(sent_to(e).as_deref(), Some("d2"));
+    assert_eq!(e.verified_publisher("c2"), Some("bound-u2"));
+}
+
+#[test]
+fn a_device_that_comes_back_as_another_session_gets_keys_at_once() {
+    let mut w = World::new("again");
+    w.join(1);
+    w.join(2);
+    w.advance(20_000);
+    let (old, sent) = (w.status(1).epoch, w.sends.len());
+    // The server keeps the lost session for a while.
+    let mut roster = w.members();
+    let mut back = member(2, "again");
+    back.client_id = "c2-again".to_owned();
+    let device = std::mem::take(&mut back.media_device);
+    roster.push(back);
+    let clock = w.clock;
+    // Its device is known a moment later.
+    let e = w.engines.get_mut(&1).unwrap();
+    e.set_roster(roster.clone(), clock);
+    roster.last_mut().unwrap().media_device = device;
+    let e = w.engines.get_mut(&1).unwrap();
+    e.set_roster(roster.clone(), clock);
+    w.collect();
+    w.advance(5_000);
+    let new: Vec<_> = w.sends[sent..].iter().filter(|s| s.1 == 1).collect();
+    assert_eq!(new.len(), 1);
+    assert!(new[0].2 == 2 && new[0].3 > old);
+    assert!(w.encrypt(1).is_some());
+    // The old one ending changes nothing.
+    let sent = w.sends.len();
+    roster.remove(1);
+    let clock = w.clock;
+    w.engines.get_mut(&1).unwrap().set_roster(roster, clock);
+    w.collect();
+    w.advance(5_000);
+    assert!(w.sends[sent..].iter().all(|s| s.1 != 1));
+    assert_eq!(w.status(1).key_holders[0].client_id, "c2-again");
+}
+
+#[test]
+fn the_inbox_gives_a_key_only_to_its_own_channel() {
+    let clock = Clock::now();
+    let mut inbox = KeyInbox::default();
+    let mut body = vectors()["body"].clone();
+    body["expires_at"] = json!(clock.wall_ms / 1000 + 120);
+    let six = MediaScope::Channel(6);
+    body["scope"]["id"] = json!("6");
+    let early = event(&body, "u", "d");
+    assert_eq!(inbox.receive(early.clone(), &CHANNEL, clock), Err("scope"));
+    assert_eq!(inbox.receive(early, &six, clock), Ok(()));
+    assert!(inbox.drain(&CHANNEL, clock).is_empty());
+    assert_eq!(inbox.drain(&six, clock).len(), 1);
+}
+
+#[test]
+fn a_key_that_got_lost_after_its_delivery_is_sent_again() {
+    let mut w = World::new("lost");
+    w.join(1);
+    w.advance(1_000);
+    w.route = Box::new(|from, to| match (from, to) {
+        (1, 2) => Route::Lost,
+        _ => Route::After(20),
+    });
+    w.join(2);
+    w.advance(1_000);
+    assert_eq!(w.status(1).delivered, 1, "the sender knows of no problem");
+    assert!(!w.heard(1, 2));
+    w.route = Box::new(|_, _| Route::After(20));
+    // Nothing happens while nobody talks.
+    let sent = w.sends.len();
+    w.advance(20_000);
+    assert_eq!(w.sends.len(), sent);
+    let mut back = false;
+    for _ in 0..120 {
+        back |= w.heard(1, 2);
+        w.advance(100);
+    }
+    assert!(back && w.heard(1, 2) && w.heard(2, 1));
+}
+
+#[test]
+fn asking_for_a_lost_key_has_an_end() {
+    let mut w = World::new("mute");
+    w.join(1);
+    w.join(2);
+    w.advance(20_000);
+    // Garbage in the name of a member that sends no key.
+    w.ghost(3);
+    w.advance(20_000);
+    let frame = w.encrypt(1).unwrap();
+    let sent = w.sends.len();
+    for _ in 0..2_400 {
+        w.opens(3, 2, &frame);
+        w.advance(100);
+    }
+    let epochs: HashSet<u64> = w.sends[sent..]
+        .iter()
+        .filter(|s| s.1 == 2)
+        .map(|s| s.3)
+        .collect();
+    // Four tries and at most one regular renewal.
+    assert!((4..=5).contains(&epochs.len()), "{}", epochs.len());
+    assert!(w.heard(1, 2) && w.heard(2, 1));
 }

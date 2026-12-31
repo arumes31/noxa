@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::e2ee::{DmTrustedDevice, open_dm, parse_device_x25519, seal_dm};
 
-use super::conn::ConnManager;
+use super::conn::{ConnManager, SessionSnapshot};
 
 /// Feature token advertised in main offers/answers when native screen
 /// sub-connections are supported (`callFeatureScreenSub`).
@@ -32,6 +32,9 @@ pub const CALL_FEATURES: [&str; 1] = [CALL_FEATURE_SCREEN_SUB];
 /// Minimum spacing between outbound call signals for one session
 /// (`callSignalSpacing`, stays safely under the server's 32/s per-account limit).
 pub const CALL_SIGNAL_SPACING: Duration = Duration::from_millis(55);
+
+/// Largest sealed body of a call signal.
+pub const MAX_CALL_SIGNAL_BODY: usize = 96_000;
 
 /// Sealed private call SDP / ICE candidate description (`PrivateCallDescription`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,14 +168,36 @@ pub fn call_participant_visible(participant: &CallParticipant, client_id: &str) 
     participant.state == CALL_STATE_ELSEWHERE
 }
 
-/// Sends a `CallRequest` and validates the returned `CallResult` against this
-/// session (`privateCallRequest`).
+/// The session of the connection `epoch`, never the one of a later login.
+pub fn session_on(cm: &ConnManager, epoch: u64) -> Result<SessionSnapshot, String> {
+    let snap = cm.session_snapshot();
+    if snap.connected && snap.epoch == epoch {
+        Ok(snap)
+    } else {
+        Err("the connection has changed".to_owned())
+    }
+}
+
+/// Sends a `CallRequest` on the current connection and validates the returned
+/// `CallResult` against its session (`privateCallRequest`).
 pub async fn private_call_request(
     cm: &ConnManager,
     request: CallRequest,
 ) -> Result<CallResult, String> {
+    private_call_request_on(cm, cm.current_epoch(), request).await
+}
+
+/// [`private_call_request`] on the connection `epoch` only.
+pub async fn private_call_request_on(
+    cm: &ConnManager,
+    epoch: u64,
+    request: CallRequest,
+) -> Result<CallResult, String> {
+    // Before the request: the server may close right after the last answer.
+    let snap = session_on(cm, epoch)?;
     let frame = cm
-        .request(
+        .request_on(
+            epoch,
             MSG_CALL_REQUEST,
             MSG_CALL_RESULT,
             &request,
@@ -196,7 +221,6 @@ pub async fn private_call_request(
         {
             return Err("invalid call state".to_owned());
         }
-        let snap = cm.session_snapshot();
         let Some(participant) = call.participant(&snap.unique_id) else {
             return Err("call belongs to another session".to_owned());
         };
@@ -218,8 +242,10 @@ pub async fn private_call(cm: &ConnManager, request: CallRequest) -> Result<Call
 /// Stops (declines or leaves) an existing active call on `cm` without starting
 /// media (`StopPrivateCallForTab`).
 pub async fn stop_private_call(cm: &ConnManager, call_id: &str) -> Result<(), String> {
-    let result = private_call_request(
+    let epoch = cm.current_epoch();
+    let result = private_call_request_on(
         cm,
+        epoch,
         CallRequest {
             action: "get".to_owned(),
             id: call_id.to_owned(),
@@ -233,7 +259,7 @@ pub async fn stop_private_call(cm: &ConnManager, call_id: &str) -> Result<(), St
     if call.ended_at != 0 {
         return Ok(());
     }
-    let snap = cm.session_snapshot();
+    let snap = session_on(cm, epoch)?;
     let Some(participant) = call.participant(&snap.unique_id) else {
         return Ok(());
     };
@@ -244,8 +270,9 @@ pub async fn stop_private_call(cm: &ConnManager, call_id: &str) -> Result<(), St
     } else {
         return Ok(());
     };
-    private_call_request(
+    private_call_request_on(
         cm,
+        epoch,
         CallRequest {
             action: action.to_owned(),
             id: call_id.to_owned(),
@@ -265,7 +292,7 @@ pub fn open_private_call_description(
     peer_pub: &[u8; 32],
     own_priv: &[u8; 32],
 ) -> Result<PrivateCallDescription, String> {
-    if signal.body.len() > 96_000 || signal.to != uid {
+    if signal.body.len() > MAX_CALL_SIGNAL_BODY || signal.to != uid {
         return Err("invalid call signal recipient".to_owned());
     }
     let plain = Zeroizing::new(open_dm(&signal.body, peer_pub, own_priv)?);
@@ -312,16 +339,19 @@ pub trait CallPeerKeyResolver: Send + Sync {
 }
 
 /// Resolves and verifies a peer's pinned X25519 call key from an authoritative
-/// `CallRequest { action: "get" }` snapshot (`privateCallPeerKey`).
+/// `CallRequest { action: "get" }` snapshot (`privateCallPeerKey`) of the
+/// connection `epoch`.
 pub async fn private_call_peer_key(
     cm: &ConnManager,
+    epoch: u64,
     resolver: &dyn CallPeerKeyResolver,
     call_id: &str,
     target: &str,
     own_pub: &[u8; 32],
 ) -> Result<[u8; 32], String> {
-    let result = private_call_request(
+    let result = private_call_request_on(
         cm,
+        epoch,
         CallRequest {
             action: "get".to_owned(),
             id: call_id.to_owned(),
@@ -329,8 +359,7 @@ pub async fn private_call_peer_key(
         },
     )
     .await?;
-    let snap = cm.session_snapshot();
-    let uid = snap.unique_id;
+    let uid = session_on(cm, epoch)?.unique_id;
     let call = result.call.ok_or_else(|| "invalid call state".to_owned())?;
     let Some(me) = call.participant(&uid) else {
         return Err("call participant is no longer active".to_owned());
@@ -398,9 +427,12 @@ pub fn verify_call_device_key(
 }
 
 /// Seals and relays one private call description with pacing
-/// (`sendPrivateCallDescription`).
+/// (`sendPrivateCallDescription`). It belongs to the connection `epoch`: after
+/// another login it fails instead of reaching the new server.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_private_call_description(
     cm: &ConnManager,
+    epoch: u64,
     resolver: &dyn CallPeerKeyResolver,
     call_id: &str,
     target: &str,
@@ -429,8 +461,8 @@ pub async fn send_private_call_description(
     let id = cm.identity()?;
     let (own_pub, own_priv) = id.x25519()?;
     let own_priv = Zeroizing::new(own_priv);
-    let peer_pub = private_call_peer_key(cm, resolver, call_id, target, &own_pub).await?;
-    let snap = cm.session_snapshot();
+    let peer_pub = private_call_peer_key(cm, epoch, resolver, call_id, target, &own_pub).await?;
+    let snap = session_on(cm, epoch)?;
     description.call_id = call_id.to_owned();
     description.from = snap.unique_id;
     description.to = target.to_owned();
@@ -447,8 +479,9 @@ pub async fn send_private_call_description(
         }
     }
     *next_slot = Some(Instant::now() + CALL_SIGNAL_SPACING);
-    let res = private_call_request(
+    let res = private_call_request_on(
         cm,
+        epoch,
         CallRequest {
             action: "signal".to_owned(),
             id: call_id.to_owned(),
@@ -466,6 +499,7 @@ pub async fn send_private_call_description(
 /// Answers a peer's native screen sub-connection (`SendPrivateCallScreenReplyForTab`).
 pub async fn send_private_call_screen_reply(
     cm: &ConnManager,
+    epoch: u64,
     resolver: &dyn CallPeerKeyResolver,
     call_id: &str,
     target: &str,
@@ -474,6 +508,7 @@ pub async fn send_private_call_screen_reply(
 ) -> Result<(), String> {
     send_private_call_description(
         cm,
+        epoch,
         resolver,
         call_id,
         target,
@@ -485,17 +520,23 @@ pub async fn send_private_call_screen_reply(
 }
 
 /// Verifies the sender's pinned key for `signal` and opens the sealed
-/// [`PrivateCallDescription`] (`OpenPrivateCallDescriptionForTab`).
+/// [`PrivateCallDescription`] (`OpenPrivateCallDescriptionForTab`) on the
+/// connection `epoch`.
 pub async fn open_private_call_description_for_conn(
     cm: &ConnManager,
+    epoch: u64,
     resolver: &dyn CallPeerKeyResolver,
     signal: &CallSignal,
 ) -> Result<PrivateCallDescription, String> {
+    // Before the server is asked: anyone in the call can send garbage.
+    if signal.body.len() > MAX_CALL_SIGNAL_BODY || signal.to != session_on(cm, epoch)?.unique_id {
+        return Err("invalid call signal recipient".to_owned());
+    }
     let id = cm.identity()?;
     let (own_pub, own_priv) = id.x25519()?;
     let own_priv = Zeroizing::new(own_priv);
-    let peer_pub =
-        private_call_peer_key(cm, resolver, &signal.call_id, &signal.from, &own_pub).await?;
-    let snap = cm.session_snapshot();
+    let (call_id, from) = (&signal.call_id, &signal.from);
+    let peer_pub = private_call_peer_key(cm, epoch, resolver, call_id, from, &own_pub).await?;
+    let snap = session_on(cm, epoch)?;
     open_private_call_description(signal, &snap.unique_id, &peer_pub, &own_priv)
 }

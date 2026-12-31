@@ -188,3 +188,32 @@ fn replay_window_rules() {
     }
     assert_eq!(w.check(&iv(1, 5, 9000)), Err(DropReason::ReplayFull));
 }
+
+#[test]
+fn a_jumping_timestamp_neither_fills_the_window_nor_reopens_it() {
+    let mut w = ReplayWindow::default();
+    for counter in 0..8192 {
+        assert_eq!(w.check(&iv(1, 5, counter)), Ok(()));
+    }
+    // Refused, and therefore without effect.
+    let window = 1_800_000;
+    assert_eq!(w.check(&iv(1, 5 + window, 1)), Err(DropReason::ReplayFull));
+    assert_eq!(w.check(&iv(1, 5, 1)), Err(DropReason::Replay));
+    // The next frame time moves the full window on.
+    assert_eq!(w.check(&iv(1, 6 + window, 1)), Ok(()));
+    assert_eq!(w.check(&iv(1, 5, 1)), Err(DropReason::ReplayOld));
+
+    // Half the timestamp range ahead old frames would look like new ones.
+    let mut w = ReplayWindow::default();
+    assert_eq!(w.check(&iv(1, window, 1)), Ok(()));
+    assert_eq!(w.check(&iv(1, 0, 1)), Ok(()));
+    let far = window + i32::MAX as u32;
+    assert_eq!(w.check(&iv(1, far, 1)), Err(DropReason::ReplayFull));
+    for step in 1..=4 {
+        let _ = w.check(&iv(1, window + step * (1 << 29), 1));
+    }
+    for old in [0, window] {
+        assert!(w.check(&iv(1, old, 1)).is_err(), "{old} was replayed");
+    }
+    assert_eq!(w.check(&iv(1, window + (1 << 30) - 1, 1)), Ok(()));
+}

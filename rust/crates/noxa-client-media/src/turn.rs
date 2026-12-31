@@ -22,6 +22,9 @@ use tokio::time::{sleep_until, timeout};
 use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an address may take to make the allocation while there are others.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(3);
+const NO_ANSWER: &str = "the relay server did not answer";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Datagrams waiting for the relay; more are dropped like on a full socket.
 const QUEUE: usize = 512;
@@ -93,7 +96,11 @@ pub(crate) fn spawn<M: Send + 'static>(
         if inbound.is_closed() {
             return;
         }
-        let result = run(&url, username, password, &mut inbound, &events, &wrap).await;
+        let user = (username, password);
+        let result = match resolve(&url).await {
+            Ok(servers) => run_any(&url, servers, user, &mut inbound, &events, &wrap).await,
+            Err(e) => Err(e),
+        };
         if let Err(reason) = result {
             let _ = events.send(wrap(RelayEvent::Failed(reason))).await;
         }
@@ -177,23 +184,23 @@ fn take_message(buf: &mut BytesMut) -> io::Result<Option<BytesMut>> {
     Ok(Some(out))
 }
 
-async fn connect(url: &Url) -> Result<(Link, SocketAddr, SocketAddr), String> {
-    let host = url.host.trim_matches(['[', ']']).to_owned();
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), url.port))
-        .await
-        .map_err(|e| format!("resolving the relay server: {e}"))?
-        .collect();
-    let mut last = "the relay server has no address".to_owned();
-    for server in addresses {
-        match connect_to(url, &host, server).await {
-            Ok((link, local)) => return Ok((link, server, local)),
-            Err(e) => last = format!("connecting to the relay server: {e}"),
-        }
-    }
-    Err(last)
+fn host(url: &Url) -> &str {
+    url.host.trim_matches(['[', ']'])
 }
 
-async fn connect_to(url: &Url, host: &str, server: SocketAddr) -> io::Result<(Link, SocketAddr)> {
+async fn resolve(url: &Url) -> Result<Vec<SocketAddr>, String> {
+    let found = timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host(url), url.port)),
+    );
+    let found = found.await.map_err(|_| NO_ANSWER.to_owned())?;
+    let found = found.map_err(|e| format!("resolving the relay server: {e}"))?;
+    let mut found: Vec<SocketAddr> = found.collect();
+    found.sort_by_key(SocketAddr::is_ipv6);
+    Ok(found)
+}
+
+async fn connect_to(url: &Url, server: SocketAddr) -> io::Result<(Link, SocketAddr)> {
     if rank(url) == 0 {
         let any = if server.is_ipv4() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -210,7 +217,7 @@ async fn connect_to(url: &Url, host: &str, server: SocketAddr) -> io::Result<(Li
     tcp.set_nodelay(true)?;
     let local = tcp.local_addr()?;
     let stream: Box<dyn Stream> = if url.scheme == SchemeType::Turns {
-        let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
+        let name = ServerName::try_from(host(url).to_owned()).map_err(io::Error::other)?;
         Box::new(tls_connector()?.connect(name, tcp).await?)
     } else {
         Box::new(tcp)
@@ -235,17 +242,47 @@ fn tls_connector() -> io::Result<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-async fn run<M>(
+/// [`run`] on the first address that makes the allocation: a local connect
+/// does not prove that anybody answers.
+async fn run_any<M>(
     url: &Url,
-    username: String,
-    password: String,
+    servers: Vec<SocketAddr>,
+    user: (String, String),
     inbound: &mut mpsc::Receiver<(SocketAddr, BytesMut)>,
     events: &mpsc::Sender<M>,
     wrap: &impl Fn(RelayEvent) -> M,
 ) -> Result<(), String> {
-    let (mut link, server, local) = timeout(CONNECT_TIMEOUT, connect(url))
+    let mut result = Err("the relay server has no address".to_owned());
+    for (left, server) in (0..servers.len()).rev().zip(servers) {
+        let limit = if left > 0 {
+            ADDRESS_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+        let mut ready = false;
+        let on = (url, server, limit);
+        result = run(on, user.clone(), inbound, events, wrap, &mut ready).await;
+        if ready || result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+/// Keeps an allocation on one address until it is lost or not needed.
+async fn run<M>(
+    (url, server, limit): (&Url, SocketAddr, Duration),
+    (username, password): (String, String),
+    inbound: &mut mpsc::Receiver<(SocketAddr, BytesMut)>,
+    events: &mpsc::Sender<M>,
+    wrap: &impl Fn(RelayEvent) -> M,
+    ready: &mut bool,
+) -> Result<(), String> {
+    let give_up = Instant::now() + limit;
+    let (mut link, local) = timeout(limit, connect_to(url, server))
         .await
-        .map_err(|_| "the relay server did not answer".to_owned())??;
+        .map_err(|_| NO_ANSWER.to_owned())?
+        .map_err(|e| format!("connecting to the relay server: {e}"))?;
     let protocol = match link {
         Link::Udp(..) => TransportProtocol::UDP,
         Link::Stream(..) => TransportProtocol::TCP,
@@ -271,13 +308,14 @@ async fn run<M>(
             match event {
                 Event::AllocateResponse(_, addr) => {
                     relayed = Some(addr);
+                    *ready = true;
                     if events.send(wrap(RelayEvent::Ready(addr))).await.is_err() {
                         break;
                     }
                 }
                 Event::AllocateError(_, e) => return Err(format!("relay allocation refused: {e}")),
                 Event::TransactionTimeout(_) if relayed.is_none() => {
-                    return Err("the relay server did not answer".to_owned());
+                    return Err(NO_ANSWER.to_owned());
                 }
                 Event::DataIndicationOrChannelData(_, from, data) => {
                     let _ = events.try_send(wrap(RelayEvent::Data(from, data)));
@@ -293,9 +331,15 @@ async fn run<M>(
                 .await
                 .map_err(|e| format!("relay connection lost: {e}"))?;
         }
-        let wake = client
+        let mut wake = client
             .poll_timeout()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+        if relayed.is_none() {
+            if give_up <= Instant::now() {
+                return Err(NO_ANSWER.to_owned());
+            }
+            wake = wake.min(give_up);
+        }
         tokio::select! {
             data = link.recv() => {
                 let message = data.map_err(|e| format!("relay connection lost: {e}"))?;
@@ -347,6 +391,7 @@ async fn run<M>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::call::common::Turn;
 
     #[test]
     fn stream_messages_are_split_with_padding() {
@@ -442,6 +487,33 @@ mod tests {
         };
         assert_eq!((from, &data[..]), (far_addr, &b"pong"[..]));
         server.close();
+    }
+
+    /// The user's network reaches only one of the server's addresses.
+    #[tokio::test]
+    async fn an_address_that_does_not_answer_is_not_the_last_one() {
+        let silent_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Turn::start(Vec::new()).await;
+        for (tcp, silent) in [
+            (false, silent_udp.local_addr().unwrap()),
+            (true, silent_tcp.local_addr().unwrap()),
+        ] {
+            let (url, username, password) = turn_urls(&server.servers("s", tcp)).remove(0);
+            let answers = SocketAddr::new(silent.ip(), url.port);
+            let (_keep, mut inbound) = mpsc::channel(1);
+            let (tx, mut events) = mpsc::channel(8);
+            let servers = vec![silent, answers];
+            let user = (username, password);
+            let running = run_any(&url, servers, user, &mut inbound, &tx, &|e| e);
+            tokio::select! {
+                end = running => panic!("tcp {tcp}: {end:?}"),
+                event = timeout(Duration::from_secs(8), events.recv()) => {
+                    let event = event.expect("the second address").unwrap();
+                    assert!(matches!(event, RelayEvent::Ready(_)), "tcp {tcp}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

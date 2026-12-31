@@ -15,9 +15,10 @@ use noxa_client::runtime::media_control::{
 };
 use noxa_client::runtime::private_calls::{
     CallPeerKeyResolver, PrivateCallDescription, open_private_call_description_for_conn,
-    private_call_request, send_private_call_description, send_private_call_screen_reply,
+    private_call_request_on, send_private_call_description, send_private_call_screen_reply,
+    session_on,
 };
-use noxa_client::runtime::{ConnError, ConnManager};
+use noxa_client::runtime::{ConnError, ConnManager, SessionSnapshot};
 use noxa_netproto::{
     CallSignal, IceCandidate, IceServer, MSG_ICE_CANDIDATE, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER,
     MediaLimits, WebRTCAnswer, WebRTCOffer, decode,
@@ -32,7 +33,6 @@ use crate::voice::VoiceLink;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_POLL: Duration = Duration::from_millis(250);
-const CLOSED: &str = "the connection has changed";
 
 #[derive(Clone)]
 pub struct ConnLink {
@@ -55,12 +55,8 @@ impl ConnLink {
         }
     }
 
-    fn check(&self) -> Result<(), String> {
-        if self.current() {
-            Ok(())
-        } else {
-            Err(CLOSED.to_owned())
-        }
+    fn session(&self) -> Result<SessionSnapshot, String> {
+        session_on(&self.cm, self.epoch)
     }
 }
 
@@ -68,12 +64,11 @@ impl MediaLink for ConnLink {
     async fn identity(&self) -> Result<Identity, MediaReason> {
         let give_up = Instant::now() + READY_TIMEOUT;
         loop {
-            if !self.current() {
+            let Ok(session) = self.session() else {
                 return Err(MediaReason::Closed);
-            }
-            let session = self.cm.session_snapshot();
+            };
             let status = media_e2ee_status(
-                self.cm.capabilities().media_e2ee,
+                session.caps.media_e2ee,
                 session.keyless,
                 &session.unique_id,
                 &session.device_id,
@@ -104,19 +99,22 @@ impl MediaLink for ConnLink {
         if !self.current() {
             return Vec::new();
         }
-        get_ice_servers(&self.cm).await
+        let servers = get_ice_servers(&self.cm).await;
+        // They may be those of a login that happened meanwhile.
+        if self.current() { servers } else { Vec::new() }
     }
 
     async fn relay_generation(&self) -> Result<u64, String> {
-        self.check()?;
-        get_relay_lease(&self.cm)
-            .await
-            .map(|lease| lease.generation)
+        self.session()?;
+        let lease = get_relay_lease(&self.cm).await?;
+        self.session()?;
+        Ok(lease.generation)
     }
 
     async fn send_key(&self, request: MediaKeyRequest) -> Result<(), String> {
-        self.check()?;
+        self.session()?;
         let (link, runtime) = (self.clone(), Handle::current());
+        // It may run after another login, so everything in it names our epoch.
         // The ratchet stores its state and waits for the server.
         let sent = tokio::task::spawn_blocking(move || {
             let (result, _) = send_media_key_with(
@@ -125,10 +123,13 @@ impl MediaLink for ConnLink {
                 Instant::now(),
                 |request| {
                     check_conn_media_key_target(&link.cm, &link.calls, request, |call| {
-                        runtime.block_on(private_call_request(&link.cm, call))
+                        runtime.block_on(private_call_request_on(&link.cm, link.epoch, call))
                     })
                 },
-                |intent| link.ratchet.send_ratchet_control(intent),
+                |intent| {
+                    let consumer = link.ratchet.ratchet_send_consumer(Some(link.epoch))?;
+                    consumer.send_control(intent)
+                },
             );
             result
         });
@@ -231,7 +232,7 @@ impl<R: CallPeerKeyResolver + 'static> CallLink for ConnCallLink<R> {
         kind: &'static str,
         payload: String,
     ) -> Result<(), String> {
-        self.link.check()?;
+        self.link.session()?;
         let (link, keys, id) = (
             self.link.clone(),
             Arc::clone(&self.keys),
@@ -239,11 +240,13 @@ impl<R: CallPeerKeyResolver + 'static> CallLink for ConnCallLink<R> {
         );
         blocking(move |runtime| {
             runtime.block_on(async {
-                let (cm, keys) = (&link.cm, &*keys);
+                let (cm, epoch, keys) = (&link.cm, link.epoch, &*keys);
                 if reply {
-                    send_private_call_screen_reply(cm, keys, &id, &target, kind, &payload).await
+                    send_private_call_screen_reply(cm, epoch, keys, &id, &target, kind, &payload)
+                        .await
                 } else {
-                    send_private_call_description(cm, keys, &id, &target, "", kind, &payload).await
+                    let (to, sdp) = (&target, &payload);
+                    send_private_call_description(cm, epoch, keys, &id, to, "", kind, sdp).await
                 }
             })
         })
@@ -251,11 +254,11 @@ impl<R: CallPeerKeyResolver + 'static> CallLink for ConnCallLink<R> {
     }
 
     async fn open(&self, signal: CallSignal) -> Result<PrivateCallDescription, String> {
-        self.link.check()?;
+        self.link.session()?;
         let (link, keys) = (self.link.clone(), Arc::clone(&self.keys));
         blocking(move |runtime| {
             runtime.block_on(open_private_call_description_for_conn(
-                &link.cm, &*keys, &signal,
+                &link.cm, link.epoch, &*keys, &signal,
             ))
         })
         .await
@@ -272,9 +275,11 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| "call signalling failed".to_owned())?
 }
 
-/// Resolves call keys through the app's contact pins and device lists.
+/// Resolves call keys through the app's contact pins and device lists. Bound
+/// to one login like [`ConnLink`]: a contact pin counts on its server only.
 pub struct PinnedCallKeys {
     cm: Arc<ConnManager>,
+    epoch: u64,
     contacts: Arc<dyn E2eeAppHook>,
     pins: Arc<DmTrustStore>,
     confirm: Option<PeerChangeConfirmer>,
@@ -282,7 +287,8 @@ pub struct PinnedCallKeys {
 }
 
 impl PinnedCallKeys {
-    /// Must be called in the tokio runtime. `confirm` asks the user about a
+    /// Binds to the current login of `cm`, so every call needs its own. Must
+    /// be called in the tokio runtime. `confirm` asks the user about a
     /// contact whose identity changed; without it such a call is refused.
     pub fn new(
         cm: Arc<ConnManager>,
@@ -291,6 +297,7 @@ impl PinnedCallKeys {
         confirm: Option<PeerChangeConfirmer>,
     ) -> Self {
         Self {
+            epoch: cm.current_epoch(),
             cm,
             contacts,
             pins,
@@ -307,11 +314,17 @@ impl PinnedCallKeys {
             waiting.join().ok()
         })
     }
+
+    /// Discards what was asked of the server of a later login.
+    fn ours<T>(&self, answer: T) -> Result<T, String> {
+        session_on(&self.cm, self.epoch).map(|_| answer)
+    }
 }
 
 impl CallPeerKeyResolver for PinnedCallKeys {
     fn peer_pub_key(&self, uid: &str) -> Option<[u8; 32]> {
-        self.wait(self.contacts.lookup_peer_pub_key(&self.cm, uid))?
+        let key = self.wait(self.contacts.lookup_peer_pub_key(&self.cm, uid))??;
+        self.ours(key).ok()
     }
 
     fn verify_own_key(
@@ -321,13 +334,13 @@ impl CallPeerKeyResolver for PinnedCallKeys {
         own_pub: &[u8; 32],
     ) -> Result<[u8; 32], String> {
         let identity = self.cm.identity()?;
-        let addr = self.cm.session_snapshot().addr;
+        let addr = session_on(&self.cm, self.epoch)?.addr;
         self.pins
             .verify_message_key(&identity, &addr, uid, encoded, uid, *own_pub)
     }
 
     fn verify_peer_record(&self, uid: &str, encoded: &str) -> Result<[u8; 32], String> {
-        let addr = self.cm.session_snapshot().addr;
+        let addr = session_on(&self.cm, self.epoch)?.addr;
         let pin = self.pins.peer_pin_path(&self.cm.identity()?, &addr, uid)?;
         // The devices of the old identity must not vouch for the new one.
         let forget = || self.contacts.forget_dm_devices(&self.cm, uid, "");
@@ -336,8 +349,10 @@ impl CallPeerKeyResolver for PinnedCallKeys {
     }
 
     fn dm_device_list(&self, uid: &str, force: bool) -> Result<Vec<DmTrustedDevice>, String> {
-        self.wait(self.contacts.dm_device_list(&self.cm, uid, force))
-            .ok_or_else(|| "device list unavailable".to_owned())?
+        let devices = self
+            .wait(self.contacts.dm_device_list(&self.cm, uid, force))
+            .ok_or_else(|| "device list unavailable".to_owned())??;
+        self.ours(devices)
     }
 }
 
@@ -351,7 +366,9 @@ mod tests {
     use noxa_client::e2ee::{open_dm, seal_dm, signed_e2e_key_record};
     use noxa_client::identity::Identity as Account;
     use noxa_client::identity_local_data::DeletionFence;
-    use noxa_client::ratchet::{OwnedStoreLocks, RatchetError, RatchetSessionHost};
+    use noxa_client::ratchet::{
+        OwnedStoreLocks, RatchetConfig, RatchetConnectionContext, RatchetError, RatchetSessionHost,
+    };
     use noxa_client::runtime::{
         BoxFuture, ConnCapabilities, ConnConfig, DialedStream, TransportKind, read_frame_async,
         write_frame_async,
@@ -439,20 +456,18 @@ mod tests {
         (cm, far)
     }
 
-    /// Reports `call` and passes on what is signalled.
+    /// Answers with `call` and passes on every request.
     async fn call_server(
         mut stream: tokio::io::DuplexStream,
         call: CallSession,
-        signals: tokio::sync::mpsc::UnboundedSender<String>,
+        requests: tokio::sync::mpsc::UnboundedSender<CallRequest>,
     ) {
         while let Ok(frame) = read_frame_async(&mut stream).await {
             if frame.msg_type != MSG_CALL_REQUEST.0 {
                 continue;
             }
             let request = decode::<CallRequest>(Some(&frame)).unwrap();
-            if request.action == "signal" {
-                let _ = signals.send(request.signal);
-            }
+            let _ = requests.send(request.clone());
             let result = CallResult {
                 action: request.action,
                 call: Some(call.clone()),
@@ -509,8 +524,8 @@ mod tests {
             (bare(&impostor), "phone", false),
         ] {
             let (cm, stream) = login(&a, &a_uid);
-            let (signals, mut signalled) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(call_server(stream, call(key, device), signals));
+            let (requests, mut requested) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(call_server(stream, call(key, device), requests));
             let contacts = Arc::new(Contacts {
                 devices: HashMap::from([(
                     b_uid.clone(),
@@ -537,8 +552,10 @@ mod tests {
             let link = ConnCallLink::new(conn_link(&cm), "call-1".to_owned(), Arc::new(keys));
             let sdp = "v=0\r\na=fingerprint:sha-256 01:02\r\n".to_owned();
             let sent = link.describe(b_uid.clone(), false, "offer", sdp).await;
+            let signal = std::iter::from_fn(|| requested.try_recv().ok())
+                .find(|request| request.action == "signal");
             if sent.is_ok() {
-                let body = signalled.recv().await.unwrap();
+                let body = signal.unwrap().signal;
                 let a_pub = a.x25519_public().unwrap();
                 let (_, b_priv) = b.x25519().unwrap();
                 assert!(open_dm(&body, &a_pub, &b_priv).unwrap().contains("01:02"));
@@ -565,13 +582,180 @@ mod tests {
                 assert!(!link.current());
                 assert!(link.open(by(&b)).await.is_err());
             } else {
-                assert!(signalled.try_recv().is_err(), "nothing may be sent");
+                assert!(signal.is_none(), "nothing may be sent");
             }
             result.push(sent.is_ok());
         }
         assert_eq!(result, [true, false, false, true, false]);
         assert!(asked.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The secure messaging of one connection manager, over all its logins.
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<String>>);
+
+    impl Recorder {
+        fn note<T>(&self, asked: String) -> Result<T, RatchetError> {
+            self.0.lock().unwrap().push(asked);
+            Err(RatchetError::uncoded("offline"))
+        }
+    }
+
+    impl RatchetSessionHost for Recorder {
+        fn admission_request(
+            &self,
+            _: u64,
+            request: OlmAdmissionRequest,
+        ) -> Result<Vec<u8>, RatchetError> {
+            self.note(format!("{request:?}"))
+        }
+        fn directory_request(
+            &self,
+            _: u64,
+            request: OlmDirectoryRequest,
+        ) -> Result<OlmDirectoryResult, RatchetError> {
+            self.note(format!("{request:?}"))
+        }
+        fn device_key(&self, who: &str, _: &str, _: bool) -> Result<[u8; 32], RatchetError> {
+            self.note(who.to_owned())
+        }
+    }
+
+    #[test]
+    fn what_waited_during_a_new_login_never_reaches_that_server() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = std::env::temp_dir().join(format!("noxa-relogin-{}", std::process::id()));
+            let (a, b) = (
+                Account::generate("a").unwrap(),
+                Account::generate("b").unwrap(),
+            );
+            let (a_uid, b_uid) = (a.unique_id().unwrap(), "b-account".to_owned());
+            let person = |who: &Account, uid: &str, name: &str| CallParticipant {
+                unique_id: uid.to_owned(),
+                client_id: format!("client-{name}"),
+                state: "accepted".to_owned(),
+                public_key: signed_e2e_key_record(who, uid).unwrap(),
+                device_id: format!("device-{name}"),
+            };
+            let call = CallSession {
+                id: "call-1".to_owned(),
+                revision: 1,
+                key_binding: true,
+                participants: vec![person(&a, &a_uid, "a"), person(&b, &b_uid, "b")],
+                ..CallSession::default()
+            };
+            let (requests, mut requested) = tokio::sync::mpsc::unbounded_channel();
+            let (cm, first) = login(&a, &a_uid);
+            tokio::spawn(call_server(first, call.clone(), requests.clone()));
+
+            let host = Arc::new(Recorder::default());
+            let ratchet = Arc::new(RatchetSessionManager::new(
+                Arc::clone(&host) as Arc<dyn RatchetSessionHost>,
+                Arc::new(DeletionFence::new()),
+                Arc::new(OwnedStoreLocks::new()),
+                true,
+                Some(RatchetConfig {
+                    dir: dir.join("ratchet"),
+                    poll: Duration::from_secs(60),
+                    protection: Some(noxa_e2ee_durable::identity_protection(&[5; 32])),
+                    ..RatchetConfig::default()
+                }),
+            ));
+            let secure = |epoch| {
+                ratchet.attach_connection(RatchetConnectionContext {
+                    conn_id: epoch,
+                    epoch,
+                    identity: Some(a.clone()),
+                    unique_id: a_uid.clone(),
+                    device_id: "device-a".to_owned(),
+                    fingerprint: "a".repeat(64),
+                    keyless: false,
+                    supports_olm: true,
+                });
+                ratchet.start_ratchet(epoch).unwrap();
+            };
+            secure(cm.current_epoch());
+            let pins = Arc::new(DmTrustStore::new(&dir, Arc::new(DeletionFence::new())));
+            let contacts = Arc::new(Contacts {
+                devices: HashMap::new(),
+            });
+            let keys = Arc::new(PinnedCallKeys::new(Arc::clone(&cm), contacts, pins, None));
+            let media = ConnLink::new(Arc::clone(&cm), Arc::clone(&ratchet));
+            let link = ConnCallLink::new(media, "call-1".to_owned(), Arc::clone(&keys));
+
+            // Everything passes the first check, then waits for a thread.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || held.recv());
+            let key = MediaKeyRequest {
+                logical_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+                principal: b_uid.clone(),
+                device: "device-b".to_owned(),
+                kind: noxa_client::e2ee::MEDIA_KEY_CONTROL_KIND.to_owned(),
+                scope: noxa_client::e2ee::MediaControlScope {
+                    scope_type: "channel-media".to_owned(),
+                    id: "5".to_owned(),
+                },
+                epoch: 1,
+                expires_at: i64::MAX / 2,
+                data: b"{}".to_vec(),
+            };
+            let signal = CallSignal {
+                call_id: "call-1".to_owned(),
+                from: b_uid.clone(),
+                to: a_uid.clone(),
+                body: "sealed".to_owned(),
+            };
+            let sdp = "v=0\r\n".to_owned();
+            let to = b_uid.clone();
+            let waiting = tokio::spawn(async move {
+                tokio::join!(
+                    link.send_key(key),
+                    link.describe(to, false, "offer", sdp),
+                    link.open(signal)
+                )
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(requested.try_recv().is_err());
+
+            // The same account and device on another server, where the same
+            // people happen to sit in a channel and a call of the same name.
+            let (near, second) = tokio::io::duplex(64 * 1024);
+            cm.attach_stream(DialedStream {
+                stream: Box::new(near),
+                transport: TransportKind::TcpTls,
+                remote_addr: None,
+            });
+            tokio::spawn(call_server(second, call.clone(), requests));
+            let member = |name: &str, uid: &str| {
+                serde_json::json!({
+                    "client_id": format!("client-{name}"), "unique_id": uid,
+                    "media_device": format!("device-{name}"), "channel_id": 5,
+                })
+            };
+            let clients = [member("a", &a_uid), member("b", &b_uid)];
+            let roster = serde_json::json!({ "root_channels": [{ "clients": clients }] });
+            cm.note_roster_snapshot(roster.to_string().as_bytes());
+            secure(cm.current_epoch());
+            release.send(()).unwrap();
+
+            let (key, described, opened) = waiting.await.unwrap();
+            assert!(key.is_err() && described.is_err() && opened.is_err());
+            assert!(requested.try_recv().is_err(), "the new server was asked");
+            let asked = host.0.lock().unwrap().join("\n");
+            assert!(!asked.contains(&b_uid), "a key was on its way: {asked}");
+            // Nor does the old call pin a contact for the new server.
+            let record = &call.participants[1].public_key;
+            assert!(keys.verify_peer_record(&b_uid, record).is_err());
+            assert!(!dir.join("dm-identities").exists());
+            ratchet.close();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[tokio::test]

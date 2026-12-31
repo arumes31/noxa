@@ -36,9 +36,9 @@ pub use private_calls::{
     CALL_FEATURE_SCREEN_SUB, CALL_FEATURES, CALL_SIGNAL_SPACING, CALL_SUB_SCREEN,
     CALL_SUB_SCREEN_REPLY, CallPeerKeyResolver, PrivateCallDescription, call_participant_visible,
     is_private_call_read, open_private_call_description, open_private_call_description_for_conn,
-    private_call, private_call_peer_key, private_call_request, send_private_call_description,
-    send_private_call_screen_reply, stop_private_call, valid_call_description_shape,
-    valid_private_call_payload, verify_call_device_key,
+    private_call, private_call_peer_key, private_call_request, private_call_request_on,
+    send_private_call_description, send_private_call_screen_reply, session_on, stop_private_call,
+    valid_call_description_shape, valid_private_call_payload, verify_call_device_key,
 };
 pub use session_control::{
     SessionInfo, apply_connection_lobby_privacy, apply_lobby_privacy_many, get_server_config,
