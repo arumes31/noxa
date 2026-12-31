@@ -1137,6 +1137,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
   including all 10 Settings tabs, Admin/Roles/Moderation/Audit/Webhooks/Invites,
   Unified Search, Quick Switcher, and Updater). Live OS window hosting
   (`eframe`/Win32 snap-layout flyout) waits for the desktop binary host wrapper.
+  Large modules are split by area so features can land in parallel: `src/model/`
+  (one file per area, all re-exported from `model`; `UiState` in `state.rs`,
+  `UiAction` in `actions.rs`), `src/views/chat/` (`dm`, `header`, `body`,
+  `message_row`, `rich_text`, `attachments`, `poll`, `link_preview`, `files`,
+  `thread`, `composer`) and `src/views/modals/` (one file per dialog,
+  `settings/` one file per page with its render and reset-defaults functions,
+  `admin/` one file per tab).
 
 - `noxa-cmd-client` (Phase 7 desktop host binary, `noxa-client`): runnable
   native Rust desktop host binary composing `noxa-client` (`App`, `EventSink`,

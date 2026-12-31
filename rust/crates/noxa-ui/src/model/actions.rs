@@ -1,0 +1,518 @@
+//! `UiAction`: everything a view can ask the host to do.
+
+use std::fmt;
+
+use noxa_client::Settings;
+
+use super::admin::AdminTab;
+use super::call::{StageLayout, StreamQuality};
+use super::server::ComposerScope;
+use super::settings::SettingsTab;
+use crate::theme::ThemeId;
+
+/// Typed actions emitted by `NoxaUiShell::render` for the host runtime to handle.
+///
+/// Custom `Debug` redacts credential fields (`ConnectSubmit::password`).
+#[derive(Clone, PartialEq)]
+pub enum UiAction {
+    // Window chrome (ADR-001)
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
+    Quit,
+    WindowStartDrag,
+
+    // Server tabs & navigation
+    SelectServerTab(usize),
+    CloseServerTab(usize),
+    OpenAddServer,
+    OpenNotifications,
+    ClearNotifications,
+    OpenQuickSwitcher,
+    OpenUnifiedSearch,
+    OpenSettings(SettingsTab),
+    OpenAdminPanel(AdminTab),
+    OpenUpdaterModal,
+    OpenAbout,
+    CloseDialog,
+
+    // Login, TOFU & Rules
+    ConnectSubmit {
+        addr: String,
+        nickname: String,
+        display_name: String,
+        password: String,
+        server_password: String,
+        remember_password: bool,
+        guest_mode: bool,
+    },
+    SelectBookmark(usize),
+    SelectRecentServer(usize),
+    ToggleBookmark {
+        addr: String,
+        nickname: String,
+    },
+    RefreshSavedPasswordHint {
+        addr: String,
+        nickname: String,
+    },
+    TriggerPasskeyAuth,
+    TofuAccept {
+        server_addr: String,
+        fingerprint: String,
+    },
+    TofuReject {
+        server_addr: String,
+    },
+    AcceptServerRules {
+        version: String,
+    },
+    DeclineServerRules,
+    RetryTabConnection,
+    StopTabReconnect,
+    OpenTabConnectionSettings,
+
+    // Channels & DMs
+    SelectChannel(i64),
+    JoinVoiceChannel(i64),
+    ToggleChannelCollapse(i64),
+    CollapseAllChannels(bool),
+    CreateChannelPrompt,
+    OpenDirectMessages,
+    SelectDmConversation(String),
+    StartNewDm,
+    ToggleDetailsPanel,
+    SelectMember(Option<String>),
+    OpenMemberDm(String),
+    PokeMember {
+        client_id: String,
+        nickname: String,
+    },
+    MoveMemberToMyChannel {
+        client_id: String,
+    },
+    KickMemberFromChannel {
+        client_id: String,
+    },
+    KickMemberFromServer {
+        client_id: String,
+        nickname: String,
+    },
+    ToggleServerMuteMember {
+        client_id: String,
+        muted: bool,
+    },
+    DeleteChannelPrompt {
+        channel_id: i64,
+        channel_name: String,
+    },
+    CopyText(String),
+    ToggleCompactMode,
+    ToggleDnd,
+    ToggleAlwaysOnTop,
+    DisconnectCurrentTab,
+
+    // Voice & Stage controls
+    ToggleMicMute,
+    ToggleDeafen,
+    SetPttActive(bool),
+    ToggleCamera,
+    ToggleScreenShare,
+    RefreshScreenShareSources,
+    StartScreenShare {
+        source_id: String,
+        include_audio: bool,
+        quality: String,
+    },
+    StopScreenShare,
+    ToggleLowBandwidth,
+    DisconnectVoice,
+    OpenVoiceDiagnostics,
+    AcceptPrivateCall(String),
+    DeclinePrivateCall(String),
+    StartPrivateCall {
+        peer_uid: String,
+        video: bool,
+    },
+    SetStageLayout(StageLayout),
+    OpenStage,
+    ToggleStageFullscreen,
+    FocusVideoTile(String),
+    SetVideoTileQuality {
+        tile_id: String,
+        quality: StreamQuality,
+    },
+    SelectStageAudioSource(String),
+    VerifyCallSafetyNumber,
+    VerifyDeviceSafetyNumber {
+        device_id: String,
+        fingerprint: String,
+    },
+
+    // Chat & messages
+    SetComposerScope(ComposerScope),
+    LoadOlderMessages {
+        channel_id: i64,
+        before_id: i64,
+    },
+    SendMessage {
+        channel_id: i64,
+        dm_id: Option<String>,
+        scope: ComposerScope,
+        text: String,
+        reply_to_id: Option<u64>,
+    },
+    CopyMessageText(u64),
+    ReplyToMessage(u64),
+    ToggleReaction {
+        message_id: u64,
+        emoji: String,
+    },
+    OpenThread(u64),
+    TogglePinMessage(u64),
+    ToggleSaveMessage(u64),
+    EditMessage {
+        message_id: u64,
+        new_text: String,
+    },
+    DeleteMessage(u64),
+    VotePoll {
+        poll_id: String,
+        option_id: String,
+    },
+    OpenAttachment(String),
+    TriggerAttachFiles,
+    TriggerVoiceNote,
+    OpenCreatePoll,
+    OpenEmojiPicker,
+    OpenLinkUrl(String),
+    JumpToSearchHit {
+        channel_id: i64,
+        message_id: u64,
+    },
+
+    // Settings
+    ApplyTheme(ThemeId),
+    SaveSettings(Box<Settings>),
+    RunConnectionBenchmark,
+    ExportIdentity,
+    RevokeDevice(String),
+
+    // Admin
+    LoadAdminTab(AdminTab),
+    SaveRolePermissions {
+        role_id: String,
+        capabilities: Vec<(String, bool)>,
+    },
+    RevokeBan(String),
+    CreateWebhook {
+        name: String,
+    },
+    RevokeWebhook(String),
+    RegenerateChannelInvite {
+        channel_id: i64,
+        access_kind: String,
+    },
+    RevokeChannelInvite {
+        channel_id: i64,
+    },
+
+    // Updater & Intro
+    CheckForUpdates,
+    StartUpdateDownload,
+    CancelUpdateDownload,
+    RestartToApplyUpdate,
+    DismissUpdater,
+    DismissUpdateIntro,
+
+    // Dialogs & toasts
+    ConfirmDialogResult {
+        id: String,
+        confirmed: bool,
+    },
+    DismissToast(u64),
+}
+
+impl fmt::Debug for UiAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WindowMinimize => f.write_str("WindowMinimize"),
+            Self::WindowToggleMaximize => f.write_str("WindowToggleMaximize"),
+            Self::WindowClose => f.write_str("WindowClose"),
+            Self::Quit => f.write_str("Quit"),
+            Self::WindowStartDrag => f.write_str("WindowStartDrag"),
+            Self::SelectServerTab(v) => f.debug_tuple("SelectServerTab").field(v).finish(),
+            Self::CloseServerTab(v) => f.debug_tuple("CloseServerTab").field(v).finish(),
+            Self::OpenAddServer => f.write_str("OpenAddServer"),
+            Self::OpenNotifications => f.write_str("OpenNotifications"),
+            Self::ClearNotifications => f.write_str("ClearNotifications"),
+            Self::OpenQuickSwitcher => f.write_str("OpenQuickSwitcher"),
+            Self::OpenUnifiedSearch => f.write_str("OpenUnifiedSearch"),
+            Self::OpenSettings(v) => f.debug_tuple("OpenSettings").field(v).finish(),
+            Self::OpenAdminPanel(v) => f.debug_tuple("OpenAdminPanel").field(v).finish(),
+            Self::OpenUpdaterModal => f.write_str("OpenUpdaterModal"),
+            Self::OpenAbout => f.write_str("OpenAbout"),
+            Self::CloseDialog => f.write_str("CloseDialog"),
+            Self::ConnectSubmit {
+                addr,
+                nickname,
+                display_name,
+                password: _,
+                server_password: _,
+                remember_password,
+                guest_mode,
+            } => f
+                .debug_struct("ConnectSubmit")
+                .field("addr", addr)
+                .field("nickname", nickname)
+                .field("display_name", display_name)
+                .field("password", &"[REDACTED]")
+                .field("server_password", &"[REDACTED]")
+                .field("remember_password", remember_password)
+                .field("guest_mode", guest_mode)
+                .finish(),
+            Self::SelectBookmark(v) => f.debug_tuple("SelectBookmark").field(v).finish(),
+            Self::SelectRecentServer(v) => f.debug_tuple("SelectRecentServer").field(v).finish(),
+            Self::ToggleBookmark { addr, nickname } => f
+                .debug_struct("ToggleBookmark")
+                .field("addr", addr)
+                .field("nickname", nickname)
+                .finish(),
+            Self::RefreshSavedPasswordHint { addr, nickname } => f
+                .debug_struct("RefreshSavedPasswordHint")
+                .field("addr", addr)
+                .field("nickname", nickname)
+                .finish(),
+            Self::TriggerPasskeyAuth => f.write_str("TriggerPasskeyAuth"),
+            Self::TofuAccept {
+                server_addr,
+                fingerprint,
+            } => f
+                .debug_struct("TofuAccept")
+                .field("server_addr", server_addr)
+                .field("fingerprint", fingerprint)
+                .finish(),
+            Self::TofuReject { server_addr } => f
+                .debug_struct("TofuReject")
+                .field("server_addr", server_addr)
+                .finish(),
+            Self::AcceptServerRules { version } => f
+                .debug_struct("AcceptServerRules")
+                .field("version", version)
+                .finish(),
+            Self::DeclineServerRules => f.write_str("DeclineServerRules"),
+            Self::RetryTabConnection => f.write_str("RetryTabConnection"),
+            Self::StopTabReconnect => f.write_str("StopTabReconnect"),
+            Self::OpenTabConnectionSettings => f.write_str("OpenTabConnectionSettings"),
+            Self::SelectChannel(v) => f.debug_tuple("SelectChannel").field(v).finish(),
+            Self::JoinVoiceChannel(v) => f.debug_tuple("JoinVoiceChannel").field(v).finish(),
+            Self::ToggleChannelCollapse(v) => {
+                f.debug_tuple("ToggleChannelCollapse").field(v).finish()
+            }
+            Self::CollapseAllChannels(v) => f.debug_tuple("CollapseAllChannels").field(v).finish(),
+            Self::CreateChannelPrompt => f.write_str("CreateChannelPrompt"),
+            Self::OpenDirectMessages => f.write_str("OpenDirectMessages"),
+            Self::SelectDmConversation(v) => {
+                f.debug_tuple("SelectDmConversation").field(v).finish()
+            }
+            Self::StartNewDm => f.write_str("StartNewDm"),
+            Self::ToggleDetailsPanel => f.write_str("ToggleDetailsPanel"),
+            Self::SelectMember(v) => f.debug_tuple("SelectMember").field(v).finish(),
+            Self::OpenMemberDm(v) => f.debug_tuple("OpenMemberDm").field(v).finish(),
+            Self::PokeMember {
+                client_id,
+                nickname,
+            } => f
+                .debug_struct("PokeMember")
+                .field("client_id", client_id)
+                .field("nickname", nickname)
+                .finish(),
+            Self::MoveMemberToMyChannel { client_id } => f
+                .debug_struct("MoveMemberToMyChannel")
+                .field("client_id", client_id)
+                .finish(),
+            Self::KickMemberFromChannel { client_id } => f
+                .debug_struct("KickMemberFromChannel")
+                .field("client_id", client_id)
+                .finish(),
+            Self::KickMemberFromServer {
+                client_id,
+                nickname,
+            } => f
+                .debug_struct("KickMemberFromServer")
+                .field("client_id", client_id)
+                .field("nickname", nickname)
+                .finish(),
+            Self::ToggleServerMuteMember { client_id, muted } => f
+                .debug_struct("ToggleServerMuteMember")
+                .field("client_id", client_id)
+                .field("muted", muted)
+                .finish(),
+            Self::DeleteChannelPrompt {
+                channel_id,
+                channel_name,
+            } => f
+                .debug_struct("DeleteChannelPrompt")
+                .field("channel_id", channel_id)
+                .field("channel_name", channel_name)
+                .finish(),
+            Self::CopyText(_) => f.write_str("CopyText([REDACTED])"),
+            Self::ToggleCompactMode => f.write_str("ToggleCompactMode"),
+            Self::ToggleDnd => f.write_str("ToggleDnd"),
+            Self::ToggleAlwaysOnTop => f.write_str("ToggleAlwaysOnTop"),
+            Self::DisconnectCurrentTab => f.write_str("DisconnectCurrentTab"),
+            Self::ToggleMicMute => f.write_str("ToggleMicMute"),
+            Self::ToggleDeafen => f.write_str("ToggleDeafen"),
+            Self::SetPttActive(v) => f.debug_tuple("SetPttActive").field(v).finish(),
+            Self::ToggleCamera => f.write_str("ToggleCamera"),
+            Self::ToggleScreenShare => f.write_str("ToggleScreenShare"),
+            Self::RefreshScreenShareSources => f.write_str("RefreshScreenShareSources"),
+            Self::StartScreenShare {
+                source_id,
+                include_audio,
+                quality,
+            } => f
+                .debug_struct("StartScreenShare")
+                .field("source_id", source_id)
+                .field("include_audio", include_audio)
+                .field("quality", quality)
+                .finish(),
+            Self::StopScreenShare => f.write_str("StopScreenShare"),
+            Self::ToggleLowBandwidth => f.write_str("ToggleLowBandwidth"),
+            Self::DisconnectVoice => f.write_str("DisconnectVoice"),
+            Self::OpenVoiceDiagnostics => f.write_str("OpenVoiceDiagnostics"),
+            Self::AcceptPrivateCall(v) => f.debug_tuple("AcceptPrivateCall").field(v).finish(),
+            Self::DeclinePrivateCall(v) => f.debug_tuple("DeclinePrivateCall").field(v).finish(),
+            Self::StartPrivateCall { peer_uid, video } => f
+                .debug_struct("StartPrivateCall")
+                .field("peer_uid", peer_uid)
+                .field("video", video)
+                .finish(),
+            Self::SetStageLayout(v) => f.debug_tuple("SetStageLayout").field(v).finish(),
+            Self::OpenStage => f.write_str("OpenStage"),
+            Self::ToggleStageFullscreen => f.write_str("ToggleStageFullscreen"),
+            Self::FocusVideoTile(v) => f.debug_tuple("FocusVideoTile").field(v).finish(),
+            Self::SetVideoTileQuality { tile_id, quality } => f
+                .debug_struct("SetVideoTileQuality")
+                .field("tile_id", tile_id)
+                .field("quality", quality)
+                .finish(),
+            Self::SelectStageAudioSource(v) => {
+                f.debug_tuple("SelectStageAudioSource").field(v).finish()
+            }
+            Self::VerifyCallSafetyNumber => f.write_str("VerifyCallSafetyNumber"),
+            Self::VerifyDeviceSafetyNumber {
+                device_id,
+                fingerprint,
+            } => f
+                .debug_struct("VerifyDeviceSafetyNumber")
+                .field("device_id", device_id)
+                .field("fingerprint", fingerprint)
+                .finish(),
+            Self::SetComposerScope(v) => f.debug_tuple("SetComposerScope").field(v).finish(),
+            Self::LoadOlderMessages {
+                channel_id,
+                before_id,
+            } => f
+                .debug_struct("LoadOlderMessages")
+                .field("channel_id", channel_id)
+                .field("before_id", before_id)
+                .finish(),
+            Self::SendMessage {
+                channel_id,
+                dm_id,
+                scope,
+                text,
+                reply_to_id,
+            } => f
+                .debug_struct("SendMessage")
+                .field("channel_id", channel_id)
+                .field("dm_id", dm_id)
+                .field("scope", scope)
+                .field("text", text)
+                .field("reply_to_id", reply_to_id)
+                .finish(),
+            Self::CopyMessageText(v) => f.debug_tuple("CopyMessageText").field(v).finish(),
+            Self::ReplyToMessage(v) => f.debug_tuple("ReplyToMessage").field(v).finish(),
+            Self::ToggleReaction { message_id, emoji } => f
+                .debug_struct("ToggleReaction")
+                .field("message_id", message_id)
+                .field("emoji", emoji)
+                .finish(),
+            Self::OpenThread(v) => f.debug_tuple("OpenThread").field(v).finish(),
+            Self::TogglePinMessage(v) => f.debug_tuple("TogglePinMessage").field(v).finish(),
+            Self::ToggleSaveMessage(v) => f.debug_tuple("ToggleSaveMessage").field(v).finish(),
+            Self::EditMessage {
+                message_id,
+                new_text,
+            } => f
+                .debug_struct("EditMessage")
+                .field("message_id", message_id)
+                .field("new_text", new_text)
+                .finish(),
+            Self::DeleteMessage(v) => f.debug_tuple("DeleteMessage").field(v).finish(),
+            Self::VotePoll { poll_id, option_id } => f
+                .debug_struct("VotePoll")
+                .field("poll_id", poll_id)
+                .field("option_id", option_id)
+                .finish(),
+            Self::OpenAttachment(v) => f.debug_tuple("OpenAttachment").field(v).finish(),
+            Self::TriggerAttachFiles => f.write_str("TriggerAttachFiles"),
+            Self::TriggerVoiceNote => f.write_str("TriggerVoiceNote"),
+            Self::OpenCreatePoll => f.write_str("OpenCreatePoll"),
+            Self::OpenEmojiPicker => f.write_str("OpenEmojiPicker"),
+            Self::OpenLinkUrl(v) => f.debug_tuple("OpenLinkUrl").field(v).finish(),
+            Self::JumpToSearchHit {
+                channel_id,
+                message_id,
+            } => f
+                .debug_struct("JumpToSearchHit")
+                .field("channel_id", channel_id)
+                .field("message_id", message_id)
+                .finish(),
+            Self::ApplyTheme(v) => f.debug_tuple("ApplyTheme").field(v).finish(),
+            Self::SaveSettings(v) => f.debug_tuple("SaveSettings").field(v).finish(),
+            Self::RunConnectionBenchmark => f.write_str("RunConnectionBenchmark"),
+            Self::ExportIdentity => f.write_str("ExportIdentity"),
+            Self::RevokeDevice(v) => f.debug_tuple("RevokeDevice").field(v).finish(),
+            Self::LoadAdminTab(v) => f.debug_tuple("LoadAdminTab").field(v).finish(),
+            Self::SaveRolePermissions {
+                role_id,
+                capabilities,
+            } => f
+                .debug_struct("SaveRolePermissions")
+                .field("role_id", role_id)
+                .field("capabilities", capabilities)
+                .finish(),
+            Self::RevokeBan(v) => f.debug_tuple("RevokeBan").field(v).finish(),
+            Self::CreateWebhook { name } => {
+                f.debug_struct("CreateWebhook").field("name", name).finish()
+            }
+            Self::RevokeWebhook(v) => f.debug_tuple("RevokeWebhook").field(v).finish(),
+            Self::RegenerateChannelInvite {
+                channel_id,
+                access_kind,
+            } => f
+                .debug_struct("RegenerateChannelInvite")
+                .field("channel_id", channel_id)
+                .field("access_kind", access_kind)
+                .finish(),
+            Self::RevokeChannelInvite { channel_id } => f
+                .debug_struct("RevokeChannelInvite")
+                .field("channel_id", channel_id)
+                .finish(),
+            Self::CheckForUpdates => f.write_str("CheckForUpdates"),
+            Self::StartUpdateDownload => f.write_str("StartUpdateDownload"),
+            Self::CancelUpdateDownload => f.write_str("CancelUpdateDownload"),
+            Self::RestartToApplyUpdate => f.write_str("RestartToApplyUpdate"),
+            Self::DismissUpdater => f.write_str("DismissUpdater"),
+            Self::DismissUpdateIntro => f.write_str("DismissUpdateIntro"),
+            Self::ConfirmDialogResult { id, confirmed } => f
+                .debug_struct("ConfirmDialogResult")
+                .field("id", id)
+                .field("confirmed", confirmed)
+                .finish(),
+            Self::DismissToast(v) => f.debug_tuple("DismissToast").field(v).finish(),
+        }
+    }
+}
