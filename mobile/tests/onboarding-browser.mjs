@@ -52,6 +52,7 @@ export const activityShared=()=>false,isMuted=()=>false,syncMuted=()=>{},watchCa
 export const enqueue=()=>{},flush=async()=>{},showPending=async()=>{},waitingCount=async()=>0;
 export const announceRead=()=>{},closeAllNotifications=async()=>{},closeNotifications=()=>{},dropPushSubscription=async()=>{},reportVisibility=()=>{},setBadge=()=>{},syncPush=async()=>({});
 export const addServer=()=>{};
+export const cleanDevice=device=>device;
 // (#52) reconnect jitter imported by app.js.
 export const holdUpdates=()=>()=>{};
 export const takeShutdownJitterMs=()=>0,noteShutdownJitter=()=>{},clearShutdownJitter=()=>{};
