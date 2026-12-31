@@ -263,9 +263,18 @@ where
         if self.closed.load(Ordering::Acquire) {
             return Err(AuthzError::Unavailable(None));
         }
-        self.inner.with_policy(&Background, |e| {
-            RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
-        })
+        self.inner.with_policy(&Background, |e| Ok(e.clone()))
+    }
+
+    /// The voice packet gate. `evaluator` waits while a role change writes to
+    /// the database, which would stall the media threads for that long.
+    fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
+        let mut current = Err(AuthzError::Busy);
+        self.try_with_policy(Box::new(|e| {
+            current = Ok(e.clone());
+            Ok(())
+        }))?;
+        current
     }
 
     async fn acquire_shared_policy_lease(
@@ -352,9 +361,7 @@ where
         let inner = Arc::clone(&self.inner);
         let evaluator = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT);
-            inner.with_policy(&ctx, |e| {
-                RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
-            })
+            inner.with_policy(&ctx, |e| Ok(e.clone()))
         })
         .await
         .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))??;
@@ -380,9 +387,7 @@ where
         let inner = Arc::clone(&self.inner);
         let evaluator = tokio::task::spawn_blocking(move || {
             let ctx = DeadlineAuthContext::new(ROLE_POLICY_LEASE_TIMEOUT);
-            inner.with_exclusive_policy(&ctx, |e| {
-                RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
-            })
+            inner.with_exclusive_policy(&ctx, |e| Ok(e.clone()))
         })
         .await
         .map_err(|e| AuthzError::Unavailable(Some(e.to_string())))??;

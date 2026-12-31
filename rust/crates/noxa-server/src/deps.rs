@@ -2023,14 +2023,11 @@ where
         + 'static,
 {
     fn evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
-        self.inner.with_policy(&Background, |e| {
-            RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from)
-        })
+        self.inner.with_policy(&Background, |e| Ok(e.clone()))
     }
 
     fn try_evaluator(&self) -> Result<RoleEvaluator, AuthzError> {
-        self.inner
-            .try_with_policy(|e| RoleEvaluator::new(e.policy().clone()).map_err(AuthzError::from))
+        self.inner.try_with_policy(|e| Ok(e.clone()))
     }
 
     async fn refresh_if_changed(

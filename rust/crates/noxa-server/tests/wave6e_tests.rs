@@ -3501,6 +3501,18 @@ async fn full_authority_handle_excludes_try_with_policy_and_avoids_metadata_dead
         full_auth.try_with_policy(Box::new(|_| Ok(()))),
         Err(AuthzError::Busy)
     );
+    // The voice packet gate must not wait for the mutation either.
+    let packet_gate = Arc::clone(&full_auth);
+    let decision = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            packet_gate.try_evaluator().map(|e| e.policy().revision)
+        }),
+    )
+    .await
+    .expect("the packet gate must not block")
+    .unwrap();
+    assert_eq!(decision, Err(AuthzError::Busy));
     let bridge_clone = Arc::clone(&bridge);
     let snap_task = tokio::spawn(async move {
         let principal = IntegrationPrincipal::default();
