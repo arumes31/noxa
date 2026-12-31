@@ -18,6 +18,7 @@ use noxa_client::settings::default_settings;
 use noxa_client::tofu::KnownServers;
 use noxa_cmd_client::audio_cues::RecordingAudioPlayback;
 use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
+use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_config::Config;
 use noxa_netproto::{Frame, MessageType};
@@ -217,9 +218,21 @@ impl TestClient {
     }
 
     pub fn with(prefix: &str, change: impl FnOnce(&mut BridgeConfig)) -> Self {
+        Self::build(prefix, false, change)
+    }
+
+    /// A client that can also send private and group messages.
+    pub fn with_private_messages(prefix: &str) -> Self {
+        Self::build(prefix, true, |cfg| {
+            cfg.app_config.settings.reconnect_on_loss = false;
+        })
+    }
+
+    fn build(prefix: &str, private_messages: bool, change: impl FnOnce(&mut BridgeConfig)) -> Self {
         let dir = temp_dir(prefix);
         let identities = IdentityManager::new(&dir, "default", "off", None);
         let (identity, _) = identities.active_identity().expect("client identity");
+        let fence = identities.deletion_fence();
         let user = User {
             id: 42,
             unique_id: identity.unique_id().expect("client uid"),
@@ -242,6 +255,9 @@ impl TestClient {
             identity_manager: Some(identities),
             ..AppConfig::default()
         };
+        if private_messages {
+            cfg = cfg.with_e2ee_hooks(HostE2eeHooks::new(&dir, fence));
+        }
         change(&mut cfg);
         Self {
             bridge: ClientUiBridge::new(cfg),

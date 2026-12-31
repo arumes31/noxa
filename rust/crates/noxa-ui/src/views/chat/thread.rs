@@ -118,7 +118,9 @@ pub(super) fn render_thread_drawer(
                                 );
                             });
                         ui.add_space(8.0);
-                        if button(ui, theme, "Reply in thread", ButtonVariant::Secondary).clicked()
+                        if !root.unquotable
+                            && button(ui, theme, "Reply in thread", ButtonVariant::Secondary)
+                                .clicked()
                         {
                             actions.push(UiAction::ReplyToMessage(root.id));
                         }

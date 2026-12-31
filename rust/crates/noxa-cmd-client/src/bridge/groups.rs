@@ -100,6 +100,7 @@ impl ClientUiBridge {
             format!("New message in {name}")
         };
         let news = messages.iter().find(|m| m.id == message_id);
+        let sender_uid = news.map_or_else(String::new, |m| m.from_unique_id.clone());
         let own = news.is_some_and(|m| m.from_unique_id == self_uid);
         if let Some(message) = news
             && message.enc_verified
@@ -137,7 +138,7 @@ impl ClientUiBridge {
         if own || self.is_conversation_muted(&id) || reading {
             return;
         }
-        self.notify_message(&tab_id, &id, &name, &body, "", 0);
+        self.notify_message(&tab_id, &id, &name, &body, "", &sender_uid);
     }
 
     /// Sums up group messages that arrived while this client was away.
@@ -156,7 +157,7 @@ impl ClientUiBridge {
             }
             let name = sanitize_display_text(&group.name);
             let body = format!("{} unread messages in {name}", group.unread_count);
-            self.notify_message(tab_id, &group.id, &name, &body, "", 0);
+            self.notify_message(tab_id, &group.id, &name, &body, "", "");
         }
     }
 

@@ -141,6 +141,8 @@ pub(super) enum NoticeClass {
 #[derive(Default)]
 pub(super) struct Notice<'a> {
     pub tab_id: &'a str,
+    /// Who caused it, if it was a person.
+    pub sender_uid: &'a str,
     /// Row of the notification matrix.
     pub event: &'static str,
     pub title: &'a str,
@@ -614,6 +616,7 @@ impl ClientUiBridge {
                 tab_id: notice.tab_id.to_owned(),
                 event: notice.event.to_owned(),
                 message_id: notice.message_id,
+                sender_uid: notice.sender_uid.to_owned(),
             },
         );
         list.truncate(MAX_NOTIFICATIONS);
@@ -643,7 +646,7 @@ impl ClientUiBridge {
         title: &str,
         body: &str,
         timestamp: &str,
-        message_id: u64,
+        sender_uid: &str,
     ) {
         self.notify(Notice {
             tab_id,
@@ -651,7 +654,7 @@ impl ClientUiBridge {
             title,
             body,
             timestamp,
-            message_id,
+            sender_uid,
             conversation,
             replyable: true,
             ..Default::default()

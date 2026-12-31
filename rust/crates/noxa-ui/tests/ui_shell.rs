@@ -57,6 +57,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
     let messages: Vec<ChatMessageItem> = (0..message_count)
         .map(|i| ChatMessageItem {
             read_only: false,
+            unquotable: false,
             id: i as u64 + 1,
             author_uid: if i % 2 == 0 { "u-alice" } else { "u-bob" }.to_owned(),
             author_name: if i % 2 == 0 { "Alice" } else { "Bob" }.to_owned(),
@@ -129,7 +130,6 @@ fn sample_workspace_state(message_count: usize) -> UiState {
                 ..Default::default()
             }),
             receipt: Some(DeliveryReceipt::Read),
-            ..Default::default()
         })
         .collect();
 
@@ -5017,6 +5017,28 @@ fn profile_blocks_kicks_and_bans_only_as_far_as_the_user_may() {
     let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
     for label in ["Kick", "Ban"] {
         assert!(find_ak_node_rect(&out, label).is_none(), "{label} shown");
+    }
+}
+
+#[test]
+fn a_hidden_message_offers_no_reply() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    for hidden in [false, true] {
+        let mut state = sample_workspace_state(0);
+        state.servers[0].messages = vec![ChatMessageItem {
+            id: 7,
+            author_name: "Eve".to_owned(),
+            text: "placeholder".to_owned(),
+            unquotable: hidden,
+            ..Default::default()
+        }];
+        let input = raw_input_sized(1400.0, 900.0);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+        assert!(find_ak_node_rect(&out, "placeholder").is_some());
+        let reply = find_ak_node_rect(&out, "Reply to message");
+        assert_eq!(reply.is_none(), hidden);
     }
 }
 
