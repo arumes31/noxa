@@ -858,16 +858,16 @@ mod tests {
         let (busy, busy_line) = connected(&server, "busy");
         let (stuck, stuck_line) = connected(&server, "stuck");
         let _never_ends = stuck.wmu.lock().await;
-        let writes = busy.wmu.lock().await;
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            drop(writes);
-        });
 
         let started = tokio::time::Instant::now();
         server.send_terminal_event(&stuck, "kicked", &()).await;
         assert_eq!(started.elapsed().as_millis() / 10, 15);
 
+        let writes = busy.wmu.lock().await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(writes);
+        });
         server.shutdown(Duration::from_secs(5)).await.unwrap();
         assert!(started.elapsed() < Duration::from_millis(400));
         assert!(busy.is_closed() && stuck.is_closed());
