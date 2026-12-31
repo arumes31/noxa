@@ -3683,6 +3683,17 @@ async fn guard_role_media_fences_lock_role_action_and_rejects_session_revoked() 
     .unwrap();
     assert!(delivered);
 
+    // A file, avatar or key request in progress must not drop voice.
+    let request = sender_client.lock_role_request().await;
+    let mut during_request = false;
+    ext.guard_role_media(&server, &delivery, || {
+        during_request = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(during_request);
+    drop(request);
+
     // Holding Client::lock_role_action() on sender fences media delivery!
     let action_guard = sender_client.lock_role_action().await;
     let mut fenced_sender = false;

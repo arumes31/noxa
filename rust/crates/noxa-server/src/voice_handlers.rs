@@ -3148,7 +3148,7 @@ pub async fn handle_audio_state_set(
     };
     let saved = {
         let _meta = server.role_metadata_mu.lock().await;
-        let _action = client.lock_role_action().await;
+        let _action = client.lock_role_request().await;
         if server.deps.authority.is_some()
             && let Err(err) = server.require_role_session(client)
         {
