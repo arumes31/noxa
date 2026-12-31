@@ -1,23 +1,46 @@
 //! Quick switcher dialog.
 
+use std::collections::HashSet;
+
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Id, Key, Rect, ScrollArea, Sense, Stroke,
     StrokeKind, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 
 use crate::model::{
-    CenterViewMode, DialogState, SettingsTab, UiAction, UiState, sanitize_display_text,
+    BlockedPerson, CenterViewMode, DialogState, ServerTabState, SettingsTab, UiAction, UiState,
+    sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{modal_frame, search_input};
 
+/// Everybody the user can write to: online, in a private chat, or a contact
+/// (`buildMemberCandidates`), each once, with ID, name and kind.
+fn people(srv: &ServerTabState, contacts: &[BlockedPerson]) -> Vec<(String, String, &'static str)> {
+    let me = srv.members.iter().filter(|m| m.is_self || m.blocked);
+    let mut seen: HashSet<&str> = me.map(|m| m.unique_id.as_str()).collect();
+    let online = srv.members.iter();
+    let online = online.map(|m| (&m.unique_id, &m.nickname, "Online"));
+    let chats = srv.dm_conversations.iter().filter(|dm| !dm.is_group);
+    let chats = chats.map(|dm| (&dm.peer_uid, &dm.title, "DM"));
+    let contacts = contacts.iter().map(|c| (&c.unique_id, &c.name, "Contact"));
+    online
+        .chain(chats)
+        .chain(contacts)
+        .filter(|(uid, ..)| !uid.is_empty() && seen.insert(uid.as_str()))
+        .map(|(uid, name, kind)| (uid.clone(), sanitize_display_text(name), kind))
+        .collect()
+}
+
 /// Spotlight `Ctrl+K` Quick Switcher (`480px`) with keyboard `ArrowUp`/`ArrowDown`/`Enter`
 /// navigation, right-aligned kind hints, auto-focus on open, and help footer.
+/// With `contacts` it lists only people, for a new private chat.
 pub(super) fn render_quick_switcher_modal(
     ctx: &egui::Context,
     theme: &Theme,
     state: &mut UiState,
     mut query: String,
+    contacts: Option<Vec<BlockedPerson>>,
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
@@ -38,7 +61,11 @@ pub(super) fn render_quick_switcher_modal(
         ctx,
         theme,
         "quick-switcher-modal",
-        "Quick Switcher",
+        if contacts.is_some() {
+            "New direct message"
+        } else {
+            "Quick Switcher"
+        },
         vec2(480.0, 440.0),
         |ui| {
             // Consume ArrowUp / ArrowDown / Enter BEFORE search_input so focused TextEdit
@@ -56,7 +83,11 @@ pub(super) fn render_quick_switcher_modal(
                 theme,
                 "qs-input",
                 &mut query,
-                "Jump to a channel, DM, or settings page…",
+                if contacts.is_some() {
+                    "Name or account ID…"
+                } else {
+                    "Jump to a channel, person, DM, or settings page…"
+                },
                 "Quick switcher query",
             );
             if just_opened {
@@ -69,11 +100,23 @@ pub(super) fn render_quick_switcher_modal(
             enum QuickTarget {
                 Channel(i64),
                 Dm(String),
+                Person(String),
                 Settings(SettingsTab),
             }
 
             let mut items: Vec<(String, &'static str, QuickTarget)> = Vec::new();
-            if let Some(srv) = state.active_server() {
+            if let (Some(contacts), Some(srv)) = (&contacts, state.active_server()) {
+                for (uid, name, kind) in people(srv, contacts) {
+                    if name.to_lowercase().contains(&query.trim().to_lowercase()) {
+                        items.push((name, kind, QuickTarget::Person(uid)));
+                    }
+                }
+                let id = query.trim();
+                if items.is_empty() && id.len() >= 8 && !id.contains(char::is_whitespace) {
+                    let label = format!("Use account ID {}", sanitize_display_text(id));
+                    items.push((label, "ID", QuickTarget::Person(id.to_owned())));
+                }
+            } else if let Some(srv) = state.active_server() {
                 for ch in &srv.channels {
                     if !needle.is_empty() && !ch.name.to_ascii_lowercase().contains(&needle) {
                         continue;
@@ -88,8 +131,16 @@ pub(super) fn render_quick_switcher_modal(
                     let label = format!("DM: {}", sanitize_display_text(&dm.title));
                     items.push((label, "DM", QuickTarget::Dm(dm.id.clone())));
                 }
+                for (uid, name, kind) in people(srv, &[]) {
+                    if kind == "Online" && name.to_ascii_lowercase().contains(&needle) {
+                        items.push((name, "Person", QuickTarget::Person(uid)));
+                    }
+                }
             }
             for &tab in SettingsTab::ALL {
+                if contacts.is_some() {
+                    break;
+                }
                 if !needle.is_empty() && !tab.label().to_ascii_lowercase().contains(&needle) {
                     continue;
                 }
@@ -185,9 +236,13 @@ pub(super) fn render_quick_switcher_modal(
                     }
                     if items.is_empty() {
                         ui.label(
-                            egui::RichText::new("No matching channels, DMs, or settings.")
-                                .size(theme.typography.sm)
-                                .color(c.text_faint),
+                            egui::RichText::new(if contacts.is_some() {
+                                "Nobody found. You can also paste an account ID."
+                            } else {
+                                "No matching channels, people, DMs, or settings."
+                            })
+                            .size(theme.typography.sm)
+                            .color(c.text_faint),
                         );
                     }
                 });
@@ -228,13 +283,21 @@ pub(super) fn render_quick_switcher_modal(
                     actions.push(UiAction::SelectDmConversation(dm_id));
                     state.dialog = DialogState::None;
                 }
+                Some(QuickTarget::Person(uid)) => {
+                    ui.ctx().data_mut(|d| d.insert_temp(sel_id, 0usize));
+                    actions.push(UiAction::OpenMemberDm(uid));
+                    state.dialog = DialogState::None;
+                }
                 Some(QuickTarget::Settings(tab)) => {
                     ui.ctx().data_mut(|d| d.insert_temp(sel_id, 0usize));
                     actions.push(UiAction::OpenSettings(tab));
                     state.dialog = DialogState::None;
                 }
                 None => {
-                    state.dialog = DialogState::QuickSwitcher { query };
+                    state.dialog = match contacts {
+                        Some(contacts) => DialogState::NewDirectMessage { query, contacts },
+                        None => DialogState::QuickSwitcher { query },
+                    };
                 }
             }
         },

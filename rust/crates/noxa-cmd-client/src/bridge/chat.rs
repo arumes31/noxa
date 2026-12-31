@@ -1054,14 +1054,6 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_toggle_save_message(&mut self, msg_id: u64) {
-        if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) {
-            self.mutate_tab_message(&tab_id, msg_id, |msg| {
-                msg.saved = !msg.saved;
-            });
-        }
-    }
-
     /// Peer and ratchet ID of an own direct message; `None` for messages whose
     /// protocol knows no edit or delete.
     pub(super) fn direct_message_target(
@@ -1475,6 +1467,8 @@ impl ClientUiBridge {
                 older.unwrap_or_default()
             };
         }
+        self.mark_saved_messages();
+        self.continue_jump();
     }
 
     fn message_is_encrypted(&self, tab_id: &str, msg_id: u64) -> bool {

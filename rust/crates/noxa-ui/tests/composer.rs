@@ -4,10 +4,11 @@ use egui::{
     Event, ImeEvent, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, vec2,
 };
 use noxa_client::Settings;
+use noxa_client::app::SavedMessageReference;
 use noxa_ui::{
-    CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel, ComposerScope,
-    DmConversationItem, NoxaUiShell, OlderMessages, ServerTabState, Theme, UiAction, UiState,
-    UploadItem,
+    BlockedPerson, CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel,
+    ComposerScope, DialogState, DmConversationItem, MemberEntry, NoxaUiShell, OlderMessages,
+    ServerTabState, Theme, UiAction, UiState, UploadItem,
 };
 
 const TOOLS: [&str; 6] = [
@@ -444,5 +445,90 @@ fn older_messages_load_at_the_top_and_keep_the_place() {
         log(&mut screen, 50..150, OlderMessages::Failed);
         let retry = screen.click("Could not load older messages. Try again");
         assert!(retry.contains(&UiAction::LoadOlderMessages));
+    }
+}
+
+#[test]
+fn a_jump_shows_the_message_and_ends() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.srv().messages = messages(0..150);
+    for wanted in [20, 149, 3] {
+        screen.srv().highlighted_msg_id = Some(messages(wanted..wanted + 1)[0].id);
+        let text = messages(wanted..wanted + 1)[0].text.clone();
+        let rect = screen.rect(&text);
+        assert!(
+            rect.top() > 60.0 && rect.bottom() < 780.0,
+            "{wanted}: {rect}"
+        );
+        assert_eq!(screen.srv().highlighted_msg_id, None);
+        // At the end the last rows may still settle by a few points.
+        let moved = (screen.rect(&text).top() - rect.top()).abs();
+        assert!(moved < 30.0, "{wanted} moved by {moved}");
+    }
+}
+
+#[test]
+fn saved_messages_are_filtered_moved_and_opened() {
+    let saved = |id: i64, collection: &str| {
+        let reference = SavedMessageReference {
+            kind: "channel".to_owned(),
+            channel_id: 2,
+            message_id: id,
+            collection: collection.to_owned(),
+            ..Default::default()
+        };
+        (format!("general · Message {id}"), reference)
+    };
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.state.saved_messages = vec![saved(7, "work"), saved(8, "")];
+    screen.state.dialog = DialogState::SavedMessages {
+        collection: Some("work".to_owned()),
+    };
+    let opened = screen.click("general · Message 7");
+    assert!(opened.contains(&UiAction::OpenSavedMessage(saved(7, "work").1)));
+    let removed = screen.click("Remove");
+    assert!(removed.contains(&UiAction::RemoveSavedMessage(saved(7, "work").1)));
+
+    screen.state.saved_messages = vec![saved(8, "")];
+    screen.click("Collection of this message");
+    screen.typing(" later ");
+    let moved = screen.click("Move");
+    assert!(moved.contains(&UiAction::MoveSavedMessage(saved(8, "later").1)));
+}
+
+#[test]
+fn a_new_direct_message_lists_people() {
+    let person = |uid: &str, name: &str| BlockedPerson {
+        unique_id: uid.to_owned(),
+        name: name.to_owned(),
+    };
+    let member = |uid: &str, name: &str, is_self| MemberEntry {
+        unique_id: uid.to_owned(),
+        nickname: name.to_owned(),
+        is_self,
+        ..Default::default()
+    };
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.srv().members = vec![member("me", "Myself", true), member("eve", "Eve", false)];
+    let open = |query: &str| DialogState::NewDirectMessage {
+        query: query.to_owned(),
+        contacts: vec![person("eve", "Eve again"), person("zoe", "Zoë")],
+    };
+    for (query, label, uid) in [
+        ("", "Eve", "eve"),
+        ("ZOË", "Zoë", "zoe"),
+        (
+            "account-1234",
+            "Use account ID account-1234",
+            "account-1234",
+        ),
+    ] {
+        screen.state.dialog = open(query);
+        let actions = screen.click(label);
+        assert!(
+            actions.contains(&UiAction::OpenMemberDm(uid.to_owned())),
+            "{label}"
+        );
+        assert_eq!(screen.state.dialog, DialogState::None);
     }
 }

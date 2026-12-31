@@ -209,15 +209,13 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_jump_to_search_hit(&mut self, channel_id: i64) {
-        self.ui_state.dialog = DialogState::None;
-        if let Some(srv) = self.ui_state.active_server_mut() {
-            srv.active_channel_id = channel_id;
-            srv.active_thread_msg_id = None;
-            srv.center_mode = CenterViewMode::ChannelChat;
-            srv.composer_scope = ComposerScope::Channel;
-        }
-        self.refresh_active_server_messages();
+    pub(super) fn action_jump_to_search_hit(&mut self, channel_id: i64, message_id: u64) {
+        self.jump_to_message(noxa_client::app::SavedMessageReference {
+            kind: "channel".to_owned(),
+            channel_id,
+            message_id: i64::try_from(message_id).unwrap_or(0),
+            ..Default::default()
+        });
     }
 
     /// Shows a pop-up; do not disturb only lists it in the notification center.

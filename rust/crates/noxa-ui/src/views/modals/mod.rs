@@ -10,6 +10,7 @@ mod notifications;
 mod pokes;
 mod quick_switcher;
 mod safety_number;
+mod saved_messages;
 mod screen_share;
 mod search;
 mod settings;
@@ -31,6 +32,7 @@ use notifications::render_notifications_modal;
 pub(crate) use pokes::render_pokes;
 use quick_switcher::render_quick_switcher_modal;
 use safety_number::render_safety_number_modal;
+use saved_messages::render_saved_messages_modal;
 use screen_share::{ScreenShareThumbCache, render_screen_share_picker_modal};
 use search::render_unified_search_modal;
 use settings::render_settings_modal;
@@ -63,7 +65,10 @@ pub fn render(
         DialogState::Admin => render_admin_modal(ctx, theme, state, actions),
         DialogState::UnifiedSearch => render_unified_search_modal(ctx, theme, state, actions),
         DialogState::QuickSwitcher { query } => {
-            render_quick_switcher_modal(ctx, theme, state, query, actions);
+            render_quick_switcher_modal(ctx, theme, state, query, None, actions);
+        }
+        DialogState::NewDirectMessage { query, contacts } => {
+            render_quick_switcher_modal(ctx, theme, state, query, Some(contacts), actions);
         }
         DialogState::Updater => render_updater_modal(ctx, theme, state, actions, anim),
         DialogState::Notifications => render_notifications_modal(ctx, theme, state, actions),
@@ -118,6 +123,9 @@ pub fn render(
         }
         DialogState::Moderation(dialog) => {
             render_moderation_modal(ctx, theme, state, dialog, actions);
+        }
+        DialogState::SavedMessages { collection } => {
+            render_saved_messages_modal(ctx, theme, state, collection, actions);
         }
         DialogState::BlockedPeople => render_blocked_people_modal(ctx, theme, state, actions),
         DialogState::About => render_about_modal(ctx, theme, state, actions),

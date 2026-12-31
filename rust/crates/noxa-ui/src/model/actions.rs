@@ -3,6 +3,7 @@
 use std::fmt;
 
 use noxa_client::Settings;
+use noxa_client::app::SavedMessageReference;
 
 use super::admin::AdminTab;
 use super::call::{StageLayout, StreamQuality};
@@ -201,6 +202,12 @@ pub enum UiAction {
     OpenThread(u64),
     TogglePinMessage(u64),
     ToggleSaveMessage(u64),
+    OpenSavedMessages,
+    /// Shows the message a bookmark names.
+    OpenSavedMessage(SavedMessageReference),
+    /// Puts a bookmark into the collection named in the reference.
+    MoveSavedMessage(SavedMessageReference),
+    RemoveSavedMessage(SavedMessageReference),
     EditMessage {
         message_id: u64,
         new_text: String,
@@ -528,6 +535,10 @@ impl fmt::Debug for UiAction {
             Self::OpenThread(v) => f.debug_tuple("OpenThread").field(v).finish(),
             Self::TogglePinMessage(v) => f.debug_tuple("TogglePinMessage").field(v).finish(),
             Self::ToggleSaveMessage(v) => f.debug_tuple("ToggleSaveMessage").field(v).finish(),
+            Self::OpenSavedMessages => f.write_str("OpenSavedMessages"),
+            Self::OpenSavedMessage(_) => f.write_str("OpenSavedMessage"),
+            Self::MoveSavedMessage(_) => f.write_str("MoveSavedMessage"),
+            Self::RemoveSavedMessage(_) => f.write_str("RemoveSavedMessage"),
             Self::EditMessage {
                 message_id,
                 new_text,

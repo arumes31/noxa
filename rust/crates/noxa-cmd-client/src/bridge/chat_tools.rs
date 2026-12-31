@@ -1106,6 +1106,20 @@ impl ClientUiBridge {
         self.discussion(request, false);
     }
 
+    /// Opens one thread of a channel.
+    pub(super) fn open_thread(&mut self, request: DiscussionRequest) {
+        if let Some(srv) = self.ui_state.active_server_mut() {
+            srv.composer_panel = ComposerPanel::Discussions(Box::new(DiscussionsPanel {
+                channel_id: request.channel_id,
+                selected: request.thread_id,
+                busy: true,
+                status: "Loading…".to_owned(),
+                ..Default::default()
+            }));
+        }
+        self.discussion(request, false);
+    }
+
     fn discussion(&mut self, mut request: DiscussionRequest, append: bool) {
         let Some(srv) = self.ui_state.active_server_mut() else {
             return;

@@ -10,7 +10,7 @@ use noxa_client::ratchet::{
 };
 use noxa_netproto::{ConversationMessage, ConversationRequest, ConversationResult};
 use noxa_ui::{
-    CenterViewMode, ChatMessageItem, ComposerScope, DialogState, DmConversationItem,
+    BlockedPerson, CenterViewMode, ChatMessageItem, ComposerScope, DialogState, DmConversationItem,
     E2eeBadgeState, OlderMessages, ToastTone, UiAction, sanitize_display_text,
 };
 use serde_json::Value;
@@ -211,6 +211,11 @@ impl ClientUiBridge {
             ..Default::default()
         };
         let msg_scope = ChatScope::Dm(dm_id.clone());
+        if !is_group && !rec.logical_id.is_empty() {
+            self.saved
+                .client_ids
+                .insert((tab_id.clone(), id), rec.logical_id.clone());
+        }
         if editable {
             self.chat_tools
                 .logical_ids
@@ -709,8 +714,24 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_start_new_dm(&mut self) {
-        self.ui_state.dialog = DialogState::QuickSwitcher {
+        let settings = self.app.get_settings();
+        let blocked = &settings.blocked_users;
+        let contacts = settings
+            .contacts
+            .iter()
+            .filter(|c| !blocked.contains(&c.unique_id))
+            .map(|c| BlockedPerson {
+                unique_id: c.unique_id.clone(),
+                name: [Some(&c.label), c.nick_history.last()]
+                    .into_iter()
+                    .flatten()
+                    .find(|name| !name.is_empty())
+                    .map_or_else(|| shorten_uid(&c.unique_id), Clone::clone),
+            })
+            .collect();
+        self.ui_state.dialog = DialogState::NewDirectMessage {
             query: String::new(),
+            contacts,
         };
     }
 
@@ -976,6 +997,11 @@ impl ClientUiBridge {
                             && m.text == clean_text)
                 }) {
                     continue;
+                }
+                if !entry.client_msg_id.is_empty() {
+                    self.saved
+                        .client_ids
+                        .insert((tab_id.to_owned(), msg_id), entry.client_msg_id);
                 }
                 scoped.push(ChatMessageItem {
                     id: msg_id,
