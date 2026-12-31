@@ -699,6 +699,7 @@ impl ClientUiBridge {
             UiAction::VotePoll { poll_id, option_id } => {
                 self.action_vote_poll(&poll_id, &option_id)
             }
+            UiAction::LoadPicture(id) => self.action_load_picture(id),
             UiAction::OpenAttachment(att_id) => self.action_open_attachment(att_id),
             UiAction::TriggerAttachFiles => self.pick_attachments(FileKind::Any),
             UiAction::TriggerVoiceNote => self.open_voice_recorder(),

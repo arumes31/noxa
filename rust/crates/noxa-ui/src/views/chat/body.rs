@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use egui::{Id, ScrollArea, Ui, accesskit::Role};
 
+use super::attachments::PICTURE_SIZE;
 use super::attachments::publish_playback;
 use super::composer::{render_composer, submit_draft, submit_message};
 use super::dm::render_arctic_typing_bubble;
@@ -98,6 +99,7 @@ fn message_layout_fingerprint(
     for a in &msg.attachments {
         (a.upload_progress.is_some() || a.download_progress.is_some()).hash(&mut h);
         a.is_voice_note.hash(&mut h);
+        a.shows_picture().hash(&mut h);
     }
     msg.poll.as_ref().map(|p| p.options.len()).hash(&mut h);
     previews.hash(&mut h);
@@ -144,7 +146,13 @@ fn estimate_message_height(
         h += 24.0;
     }
     for att in &msg.attachments {
-        h += if att.is_voice_note { 54.0 } else { 62.0 };
+        h += if att.is_voice_note {
+            54.0
+        } else if att.shows_picture() {
+            PICTURE_SIZE.y + 4.0
+        } else {
+            62.0
+        };
         if att.upload_progress.is_some() || att.download_progress.is_some() {
             h += 20.0;
         }
@@ -355,6 +363,8 @@ pub(super) fn render_chat_body_and_composer(
     // Private messages never get previews, also not in the chat next to a call.
     let private = bubble_mode || srv.center_mode == CenterViewMode::DirectMessages;
     let mut previews = std::mem::take(&mut srv.link_previews);
+    let mut pictures = std::mem::take(&mut srv.pictures);
+    pictures.place = srv.visible_conversation();
     let show_previews = previews.enabled && !private;
     let playing = previews.player.as_ref().map(|p| p.message_id);
     let mut no_previews = LinkPreviews::default();
@@ -514,6 +524,7 @@ pub(super) fn render_chat_body_and_composer(
                                     msg,
                                     row_width,
                                     is_group_dm,
+                                    &mut pictures,
                                     actions,
                                 );
                                 ui.add_space(8.0);
@@ -534,6 +545,7 @@ pub(super) fn render_chat_body_and_composer(
                                             &mut previews
                                         },
                                     },
+                                    &mut pictures,
                                     actions,
                                     anim,
                                     &mut open_thread_local,
@@ -613,6 +625,7 @@ pub(super) fn render_chat_body_and_composer(
         }
     }
     srv.link_previews = previews;
+    srv.pictures = pictures;
 
     if let Some(tid) = open_thread_local {
         srv.active_thread_msg_id = Some(tid);

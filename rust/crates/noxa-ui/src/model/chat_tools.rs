@@ -9,6 +9,7 @@ use egui::ColorImage;
 use noxa_netproto::{ChatHistoryEntry, DiscussionRequest, DiscussionResult, DiscussionThread};
 
 use super::draft::ConversationKey;
+use super::pictures::Picture;
 
 /// Actions of the chat tools, handled together by `bridge/chat_tools.rs`.
 #[derive(Clone, PartialEq)]
@@ -295,7 +296,7 @@ impl DiscussionsPanel {
 pub enum AttachmentContent {
     /// Fetching, with the share done when it is known.
     Loading(Option<f32>),
-    Image(Arc<ColorImage>),
+    Image(Picture),
     Text(String),
     /// No preview for this type or size; the file can still be saved.
     #[default]

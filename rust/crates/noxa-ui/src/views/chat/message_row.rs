@@ -5,14 +5,16 @@ use egui::{
     accesskit::Role, pos2, vec2,
 };
 
-use super::attachments::{render_arctic_file_chip, render_attachment_card, render_voice_note_card};
+use super::attachments::{
+    render_arctic_file_chip, render_attachment_card, render_picture, render_voice_note_card,
+};
 use super::composer::take_submit_key;
 use super::link_preview::{LinkContext, render_message_previews};
 use super::poll::render_poll_card;
 use super::rich_text::{link_menu_items, render_rich_message_body};
 use crate::animations::AnimationClock;
 use crate::model::{
-    ChatMessageItem, DeliveryReceipt, E2eeBadgeState, ServerTabState, UiAction,
+    ChatMessageItem, DeliveryReceipt, E2eeBadgeState, Pictures, ServerTabState, UiAction,
     sanitize_display_text, sanitize_multiline_text,
 };
 use crate::theme::{Theme, avatar_color_for_key, parse_hex_color};
@@ -158,6 +160,7 @@ pub(super) fn render_dm_bubble_row(
     msg: &ChatMessageItem,
     row_width: f32,
     is_group_dm: bool,
+    pictures: &mut Pictures,
     actions: &mut Vec<UiAction>,
 ) {
     let c = &theme.colors;
@@ -249,6 +252,8 @@ pub(super) fn render_dm_bubble_row(
                             ui.add_space(4.0);
                             if att.is_voice_note {
                                 render_voice_note_card(ui, theme, att, actions);
+                            } else if att.shows_picture() {
+                                render_picture(ui, theme, att, pictures, actions);
                             } else {
                                 render_arctic_file_chip(ui, theme, att, actions);
                             }
@@ -388,6 +393,7 @@ pub(super) fn render_channel_message_row(
     allow_thread_drawer: bool,
     can_delete: bool,
     mut link: LinkContext<'_>,
+    pictures: &mut Pictures,
     actions: &mut Vec<UiAction>,
     _anim: &AnimationClock,
     open_thread_local: &mut Option<u64>,
@@ -538,6 +544,8 @@ pub(super) fn render_channel_message_row(
                             ui.add_space(4.0);
                             if att.is_voice_note {
                                 render_voice_note_card(ui, theme, att, actions);
+                            } else if att.shows_picture() {
+                                render_picture(ui, theme, att, pictures, actions);
                             } else {
                                 render_attachment_card(ui, theme, att, actions);
                             }
