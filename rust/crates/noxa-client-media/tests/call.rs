@@ -335,6 +335,28 @@ async fn whoever_unblocks_the_other_talks_to_them_again() {
     assert_eq!(bob.seen.lock().unwrap().closed, None);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_that_was_blocked_is_made_again_after_unblocking() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let server = Arc::new(Server::default());
+    let turn = Turn::start(Vec::new()).await;
+    let two = call_of(&["ann", "bob"], 1);
+    // The higher account blocks before the first offer of the lower one comes.
+    let bob = Client::join(&server, &turn, "bob", two.clone());
+    let blocked = HashSet::from(["ann".to_owned()]);
+    bob.handle.set_call(two.clone(), blocked);
+    let ann = Client::join(&server, &turn, "ann", two.clone());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(bob.got("ann", Slot::Mic), 0);
+    bob.handle.set_call(two, HashSet::new());
+    until("both talk", 20, || {
+        ann.got("bob", Slot::Mic) > 20 && bob.got("ann", Slot::Mic) > 20
+    })
+    .await;
+    assert_eq!(ann.seen.lock().unwrap().closed, None);
+    assert_eq!(bob.seen.lock().unwrap().closed, None);
+}
+
 // One thread: what is handed in between two waits is still queued.
 #[tokio::test]
 async fn a_restarted_camera_does_not_show_what_was_queued() {

@@ -37,6 +37,8 @@ use crate::{Codec, EncodedFrame, ReceivedFrame, TransportStats};
 
 const TICK: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Both offered at once: how long the answer to the offer that stands may take.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 const CANDIDATE_DELAY: Duration = Duration::from_millis(150);
 const CANDIDATE_BATCH: usize = 16;
 const MAX_CANDIDATES: usize = 64;
@@ -296,6 +298,9 @@ struct Connection {
     screen: bool,
     peer: Peer,
     offering: bool,
+    /// Our first offer stood against theirs. Without an answer until then,
+    /// ours never arrived: they had blocked us.
+    answer_by: Option<Instant>,
     sends_added: bool,
     trickle: Trickle,
     care: RelayCare,
@@ -646,6 +651,7 @@ impl<L: CallLink> Call<L> {
                 screen,
                 peer,
                 offering: false,
+                answer_by: None,
                 sends_added: false,
                 trickle: Trickle::default(),
                 care: RelayCare::new(self.generation, now),
@@ -779,12 +785,18 @@ impl<L: CallLink> Call<L> {
             },
             None => return,
         };
-        if let Err(e) = self.apply(id, &from, &d) {
+        if let Err(e) = self.apply(id, &from, &d, now) {
             self.fail(id, CallEnd::Signaling(e));
         }
     }
 
-    fn apply(&mut self, id: u64, from: &str, d: &PrivateCallDescription) -> Result<(), String> {
+    fn apply(
+        &mut self,
+        id: u64,
+        from: &str,
+        d: &PrivateCallDescription,
+        now: Instant,
+    ) -> Result<(), String> {
         let Some(c) = self.connections.get_mut(&id) else {
             return Ok(());
         };
@@ -805,6 +817,9 @@ impl<L: CallLink> Call<L> {
                 if c.offering {
                     // Both offered: the lower account's offer stands.
                     if self.uid.as_str() < from {
+                        if c.peer.remote_sdp().is_none() {
+                            c.answer_by.get_or_insert(now + ANSWER_TIMEOUT);
+                        }
                         return Ok(());
                     }
                     c.peer.rollback();
@@ -824,6 +839,7 @@ impl<L: CallLink> Call<L> {
             }
             "answer" if c.offering => {
                 c.offering = false;
+                c.answer_by = None;
                 c.peer.accept_answer(&d.sdp)?;
                 c.bind(&d.sdp);
             }
@@ -1172,6 +1188,9 @@ impl<L: CallLink> Call<L> {
                 let _ = self.events.send(CallEvent::Keys(status));
             }
         }
+        // `connect` offers again.
+        self.connections
+            .retain(|_, c| c.answer_by.is_none_or(|at| at > now));
         if let Err(end) = self.connect(now).await {
             return self.close(end);
         }
