@@ -18,8 +18,6 @@ pub(crate) struct VideoHost {
     fullscreen: bool,
     /// Window size of the full screen that is ending, until the window is small again.
     leaving: Option<Vec2>,
-    /// On screen at the last look; it pauses once when it leaves the screen.
-    playing: bool,
     purged: bool,
 }
 
@@ -45,7 +43,11 @@ impl VideoHost {
         let Some(video) = wanted else { return };
         if self.open.is_none() {
             match self.start(ctx, bridge, &video) {
-                Ok(player) => self.open = Some((video.clone(), player)),
+                Ok(player) => {
+                    self.open = Some((video.clone(), player));
+                    // The chat makes room for it in the next frame.
+                    return ctx.request_repaint();
+                }
                 Err(reason) => return self.give_up(ctx, bridge, &video, &reason),
             }
         }
@@ -68,6 +70,7 @@ impl VideoHost {
             }
         }
         if self.fullscreen {
+            player.hold(false);
             let rect = player.client_rect();
             player.place(Some(&VideoPlacement {
                 rect,
@@ -88,10 +91,7 @@ impl VideoHost {
                 }
                 ctx.request_repaint();
             }
-            if on_screen.is_none() && !leaving && std::mem::take(&mut self.playing) {
-                player.pause();
-            }
-            self.playing = on_screen.is_some() || leaving && self.playing;
+            player.hold(on_screen.is_none() && !leaving);
             player.place(on_screen.and_then(|area| placement(ctx, &area)).as_ref());
             if ctx.input(|i| i.pointer.any_pressed()) {
                 player.focus_app();
@@ -101,10 +101,8 @@ impl VideoHost {
 
     /// Pauses the video while the app window is minimized or in the tray.
     pub(crate) fn window_hidden(&mut self) {
-        if let Some((_, player)) = &self.open
-            && std::mem::take(&mut self.playing)
-        {
-            player.pause();
+        if let Some((_, player)) = &self.open {
+            player.hold(true);
         }
     }
 

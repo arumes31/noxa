@@ -235,11 +235,18 @@ impl ClientUiBridge {
                 srv.link_previews.drop_stale(Instant::now());
             }
             queue.view = view;
-            // The video ends with its message.
-            if let Some(player) = &srv.link_previews.player
-                && !srv.messages.iter().any(|m| m.id == player.message_id)
-            {
-                srv.link_previews.player = None;
+            // The video ends with its message, or when an edit removes its link.
+            if let Some(player) = &srv.link_previews.player {
+                let key = PreviewKey {
+                    provider: PreviewProvider::YouTube,
+                    resource: player.video_id.clone(),
+                };
+                let message = srv.messages.iter().find(|m| m.id == player.message_id);
+                if !message
+                    .is_some_and(|m| message_wants_preview(&sanitize_multiline_text(&m.text), &key))
+                {
+                    srv.link_previews.player = None;
+                }
             }
         }
     }

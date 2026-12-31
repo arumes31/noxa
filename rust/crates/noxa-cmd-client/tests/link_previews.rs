@@ -241,6 +241,20 @@ async fn a_video_ends_with_its_channel_its_message_and_the_setting() {
     }));
     client.bridge.ui_state_mut().active_server_idx -= 1;
     client.bridge.drain_events();
+    let edit = |c: &mut TestClient, text: &str| {
+        let srv = c.bridge.ui_state_mut().active_server_mut().unwrap();
+        let message = srv.messages.iter_mut().find(|m| m.id == 1).unwrap();
+        message.text = text.to_owned();
+    };
+    assert!(still_playing(&mut client, |c| edit(
+        c,
+        "look: https://youtu.be/aqz-KE-bpKQ"
+    )));
+    assert!(!still_playing(&mut client, |c| edit(
+        c,
+        "https://youtu.be/dQw4w9WgXcQ"
+    )));
+    edit(&mut client, "https://youtu.be/aqz-KE-bpKQ");
     assert!(!still_playing(&mut client, |c| {
         let srv = c.bridge.ui_state_mut().active_server_mut().unwrap();
         srv.messages.retain(|m| m.id != 1);

@@ -148,10 +148,13 @@ impl YouTubePlayer {
         let _ = placement;
     }
 
-    /// Pauses the video; the user starts it again in the player.
-    pub fn pause(&self) {
+    /// While on hold the video neither plays nor sounds, also when it is still loading.
+    /// Afterwards the user starts it again in the player.
+    pub fn hold(&self, on: bool) {
         #[cfg(target_os = "windows")]
-        self.inner.pause();
+        self.inner.hold(on);
+        #[cfg(not(target_os = "windows"))]
+        let _ = on;
     }
 
     /// The app window's client area, for full screen.
@@ -203,7 +206,7 @@ mod win32_impl {
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, CreateCoreWebView2EnvironmentWithOptions,
         GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_4,
-        ICoreWebView2_18, ICoreWebView2Controller, ICoreWebView2Controller2,
+        ICoreWebView2_8, ICoreWebView2_18, ICoreWebView2Controller, ICoreWebView2Controller2,
         ICoreWebView2Controller4, ICoreWebView2Environment, ICoreWebView2Environment10,
         ICoreWebView2EnvironmentOptions, ICoreWebView2Frame, ICoreWebView2Frame2,
         ICoreWebView2Settings3, ICoreWebView2Settings4,
@@ -263,6 +266,12 @@ mod win32_impl {
         }
     }
 
+    /// Pauses the video, and also one that the page starts later.
+    const HOLD: PCWSTR = w!("window.noxaHold ??= e => e.target.pause();\
+         document.addEventListener('play', window.noxaHold, true);\
+         document.querySelector('video')?.pause()");
+    const RELEASE: PCWSTR = w!("document.removeEventListener('play', window.noxaHold, true)");
+
     /// State the browser's callbacks share with the player. They run on the window thread
     /// while it dispatches messages, so no borrow may be held across a COM call.
     struct Shared {
@@ -275,6 +284,7 @@ mod win32_impl {
         events: RefCell<Vec<VideoPlayerEvent>>,
         size: Cell<(i32, i32)>,
         visible: Cell<bool>,
+        held: Cell<bool>,
         closed: Cell<bool>,
         loaded: Cell<bool>,
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -298,6 +308,33 @@ mod win32_impl {
 
         fn controller(&self) -> Option<ICoreWebView2Controller> {
             self.controller.borrow().clone()
+        }
+
+        /// Brings the browser to `held`. Called again for everything that loads later.
+        fn apply_hold(&self) {
+            let on = self.held.get();
+            if let Some(controller) = self.controller() {
+                // SAFETY: the controller is alive and used on its own thread.
+                let muted = unsafe {
+                    controller
+                        .CoreWebView2()
+                        .and_then(|webview| webview.cast::<ICoreWebView2_8>())
+                        .and_then(|webview| webview.SetIsMuted(on))
+                };
+                if let Err(err) = muted {
+                    self.fail("mute", &err);
+                }
+            }
+            let Some(frame) = self.frame.borrow().clone() else {
+                return;
+            };
+            let script = if on { HOLD } else { RELEASE };
+            // SAFETY: the frame is used on the browser's thread; the script is a static string.
+            let _ = unsafe {
+                frame
+                    .cast::<ICoreWebView2Frame2>()
+                    .and_then(|frame| frame.ExecuteScript(script, None))
+            };
         }
 
         fn apply_layout(&self) {
@@ -363,6 +400,7 @@ mod win32_impl {
                 events: RefCell::new(Vec::new()),
                 size: Cell::new((0, 0)),
                 visible: Cell::new(false),
+                held: Cell::new(false),
                 closed: Cell::new(false),
                 loaded: Cell::new(false),
                 wake,
@@ -421,16 +459,10 @@ mod win32_impl {
             }
         }
 
-        pub(super) fn pause(&self) {
-            let Some(frame) = self.shared.frame.borrow().clone() else {
-                return;
-            };
-            // SAFETY: the frame is used on the browser's thread; the script is a static string.
-            let _ = unsafe {
-                frame.cast::<ICoreWebView2Frame2>().and_then(|frame| {
-                    frame.ExecuteScript(w!("document.querySelector('video')?.pause()"), None)
-                })
-            };
+        pub(super) fn hold(&self, on: bool) {
+            if self.shared.held.replace(on) != on {
+                self.shared.apply_hold();
+            }
         }
 
         pub(super) fn client_rect(&self) -> PixelRect {
@@ -671,6 +703,7 @@ mod win32_impl {
             serve_page(shared, environment, &webview)?;
             add_handlers(shared, &webview, controller)?;
             shared.apply_layout();
+            shared.apply_hold();
             webview.Navigate(&HSTRING::from(PLAYER_PAGE))
         }
     }
@@ -796,6 +829,9 @@ mod win32_impl {
                     // Later failures are links that were followed and handled above.
                     if ok.as_bool() {
                         state.loaded.set(true);
+                        if state.held.get() {
+                            state.apply_hold();
+                        }
                     } else if !state.loaded.get() {
                         state.fail("load video", &"YouTube could not be reached");
                     }
