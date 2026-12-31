@@ -951,8 +951,10 @@ fn every_line_of_the_golden_file() {
                     reencoded.msg_type,
                     hx(&reencoded.payload)
                 ));
-                // This example has no list of layers; the Go server always sent one.
-                hx(&reencoded.payload).replace(&hx(br#""layers":[]"#), &hx(br#""layers":null"#))
+                // Two examples lack a list; the Go server always sent one.
+                hx(&reencoded.payload)
+                    .replace(&hx(br#""layers":[]"#), &hx(br#""layers":null"#))
+                    .replace(&hx(br#""messages":[]"#), &hx(br#""messages":null"#))
             }
             ["wire_decode_nil"] => match decode::<Ping>(None) {
                 Ok(_) => "ok".to_string(),
