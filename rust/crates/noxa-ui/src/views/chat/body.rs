@@ -23,6 +23,9 @@ use crate::model::{
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button};
 
+/// Space above and below the messages.
+const LOG_MARGIN: f32 = 14.0;
+
 /// Per-conversation measured row-height cache for variable-height virtualization.
 #[derive(Clone, Default)]
 struct ChatHeightCache {
@@ -271,8 +274,7 @@ pub(super) fn render_chat_body_and_composer(
         embedded,
         bubble_mode,
         srv.tab_id.as_str(),
-        srv.active_channel_id,
-        srv.active_dm_id.as_deref().unwrap_or(""),
+        srv.visible_conversation(),
     ));
     let h_margin: i8 = if embedded { 10 } else { 24 };
     let row_width = (ui.available_width() - f32::from(h_margin) * 2.0).max(160.0);
@@ -378,7 +380,7 @@ pub(super) fn render_chat_body_and_composer(
             .stick_to_bottom(true)
             .show_viewport(ui, |ui, viewport| {
                 egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(h_margin, 14))
+                    .inner_margin(egui::Margin::symmetric(h_margin, LOG_MARGIN as i8))
                     .show(ui, |ui| {
                         ui.set_min_width(row_width);
                         if visible_count == 0 {
@@ -485,7 +487,7 @@ let fp = message_layout_fingerprint(msg, grouped, bubble_mode, editing == Some(m
     let end = scrolled.content_size.y - scrolled.inner_rect.height();
     cache.anchor = (cache.offset < end - 1.0 && visible_count > 0).then(|| {
         let pos = offsets
-            .partition_point(|&y| y <= cache.offset)
+            .partition_point(|&y| y + LOG_MARGIN <= cache.offset)
             .saturating_sub(1)
             .min(visible_count - 1);
         (id_at(pos), offsets[pos])

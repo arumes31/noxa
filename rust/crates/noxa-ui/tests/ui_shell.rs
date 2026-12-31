@@ -5775,6 +5775,20 @@ fn chat_opens_at_the_newest_message_and_scrolls() {
     let back = frames(&mut state, 20, 0.0, "back again");
     assert_eq!(back, before);
 
+    // The chat of the whole server is its own conversation; a selected direct
+    // message does not change the channel that is on screen.
+    let srv = state.active_server_mut().unwrap();
+    srv.composer_scope = ComposerScope::Server;
+    srv.messages = all[100..180].to_vec();
+    let server = frames(&mut state, 20, 0.0, "server chat");
+    assert_eq!(newest(&server), Some(179));
+    let srv = state.active_server_mut().unwrap();
+    srv.composer_scope = ComposerScope::Channel;
+    srv.active_dm_id = Some("dm-other".to_owned());
+    srv.messages = all[..51].to_vec();
+    let back = frames(&mut state, 20, 0.0, "back to the channel");
+    assert_eq!(back, before);
+
     frames(&mut state, 100, 5.0, "to the top");
     assert_eq!(frames(&mut state, 20, 0.0, "  settled").first(), Some(&0));
     frames(&mut state, 150, -5.0, "to the end");
