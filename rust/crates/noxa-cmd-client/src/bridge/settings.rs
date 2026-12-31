@@ -757,20 +757,27 @@ impl ClientUiBridge {
             self.recorded_ptt_guard_spec = None;
         }
         // Clear tracked suppressed PTT chords once the OS confirms release.
-        // On non-passive backends where `spec_chord_pressed` returns `None`,
-        // only evict the currently active profile's PTT spec once its own real
-        // `ptt_up` cleared `ptt_awaiting_release`, preserving any other profile's
-        // independently held chord until that profile's PTT is released.
-        {
+        // Skip all work on the common idle path when no chords are suppressed,
+        // and only resolve `active_ptt_spec` when non-passive fallback pruning
+        // actually needs it.
+        let has_suppressed = !self
+            .suppressed_ptt_specs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if has_suppressed {
             let awaiting = self.ptt_awaiting_release.load(Ordering::Acquire);
             let suspended = self.ui_state.settings_draft.hotkeys_suspended;
-            let effective = supported_hotkey_settings(&self.app.get_settings());
-            let active_profile = self.hotkeys.active_profile();
-            let active_ptt_spec =
+            let active_ptt_spec = if !awaiting && !suspended {
+                let effective = supported_hotkey_settings(&self.app.get_settings());
+                let active_profile = self.hotkeys.active_profile();
                 noxa_client::desktop::hotkey_profile_specs(&effective, &active_profile)
                     .get("ptt")
                     .map(|s| s.trim().to_owned())
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let mut suppressed = self
                 .suppressed_ptt_specs
                 .lock()

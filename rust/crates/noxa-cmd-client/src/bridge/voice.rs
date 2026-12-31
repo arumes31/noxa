@@ -1047,22 +1047,26 @@ impl ClientUiBridge {
                     ));
                 }
                 MicCheckPhase::Recording => {
-                    self.voice.send(Command::MicCheck(
-                        MicCheckCommand::Start {
-                            mode: MicCheckMode::Record,
-                            loopback: false,
-                        },
-                        settings,
-                    ));
+                    if capture_changed {
+                        self.voice.send(Command::MicCheck(
+                            MicCheckCommand::Start {
+                                mode: MicCheckMode::Record,
+                                loopback: false,
+                            },
+                            settings,
+                        ));
+                    }
                 }
                 MicCheckPhase::CalibratingSilence | MicCheckPhase::CalibratingSpeech => {
-                    self.voice.send(Command::MicCheck(
-                        MicCheckCommand::Start {
-                            mode: MicCheckMode::Calibration,
-                            loopback: false,
-                        },
-                        settings,
-                    ));
+                    if capture_changed {
+                        self.voice.send(Command::MicCheck(
+                            MicCheckCommand::Start {
+                                mode: MicCheckMode::Calibration,
+                                loopback: false,
+                            },
+                            settings,
+                        ));
+                    }
                 }
                 MicCheckPhase::Playing => {
                     self.voice
@@ -1770,6 +1774,23 @@ mod tests {
             ) if s.playback_device_id == "speakers-3"
         ));
         assert!(rx.try_recv().is_err(), "no extra commands expected");
+
+        // 2b. Changing only `playback_device_id` during Recording or Calibration
+        //     must NOT discard capture by restarting the check.
+        bridge.ui_state.voice.mic_check.phase = MicCheckPhase::Recording;
+        bridge.ui_state.settings_draft.settings.playback_device_id = "speakers-4".to_owned();
+        bridge.watch_mic_check();
+        assert!(
+            rx.try_recv().is_err(),
+            "playback-only change during Recording must not restart capture"
+        );
+        bridge.ui_state.voice.mic_check.phase = MicCheckPhase::CalibratingSpeech;
+        bridge.ui_state.settings_draft.settings.playback_device_id = "speakers-3".to_owned();
+        bridge.watch_mic_check();
+        assert!(
+            rx.try_recv().is_err(),
+            "playback-only change during Calibration must not restart capture"
+        );
 
         // 3. Changing capture settings while Idle invalidates a prior calibration suggestion.
         bridge.ui_state.voice.mic_check.phase = MicCheckPhase::Idle;

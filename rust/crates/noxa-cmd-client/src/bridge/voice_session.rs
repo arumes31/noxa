@@ -1667,9 +1667,12 @@ impl Actor {
                         }
                         return;
                     }
-                    // Publish `Playing` BEFORE spawning the playback worker so an
-                    // immediate `OutputFailed` event transitions back to `Idle`
-                    // without being overwritten by `Ok(())`.
+                    // Stop any prior playback worker BEFORE publishing `Playing`
+                    // so a double-click's previous worker cannot emit
+                    // `PlaybackFinished` and reset the new playback's phase to `Idle`,
+                    // while publishing `Playing` before spawning the new worker keeps
+                    // an immediate `OutputFailed` from being overwritten by `Ok(())`.
+                    mic.stop_playback();
                     {
                         let ui = &mut lock(&shared).status.ui.mic_check;
                         ui.phase = MicCheckPhase::Playing;
