@@ -1,5 +1,5 @@
 //! TS3-style ServerQuery TCP/TLS line protocol server, roles-v1 command
-//! dispatch, and SSH session helpers (port of `internal/query`).
+//! dispatch, and the SSH front end (port of `internal/query`).
 
 pub mod backend;
 pub mod json_codec;
@@ -31,6 +31,6 @@ pub use server::{
 };
 pub use ssh::{
     CHANNEL_SETUP_TIMEOUT, HANDSHAKE_TIMEOUT, HostKey, MAX_SSH_CHANNELS, MAX_SSH_CHANNELS_PER_CONN,
-    MAX_SSH_HANDSHAKES, MAX_SSH_HANDSHAKES_PER_SOURCE, SshQuotaTracker, apply_ssh_env,
-    exec_command, load_or_create_host_key, read_private_key_file,
+    MAX_SSH_HANDSHAKES, MAX_SSH_HANDSHAKES_PER_SOURCE, SshQuotaTracker, SshServer, apply_ssh_env,
+    load_or_create_host_key, read_private_key_file,
 };

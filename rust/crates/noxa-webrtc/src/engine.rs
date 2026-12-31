@@ -18,7 +18,7 @@ use tracing::{info, warn};
 use crate::codec::VideoBounds;
 use crate::context_rwmutex::{CancelFlag, ContextRwMutex, LockError};
 use crate::media_egress::MediaEgressRegistry;
-use crate::media_socket::MediaUdpSocket;
+use crate::media_socket::{MEDIA_RECEIVE_BUFFER_BYTES, MediaUdpSocket};
 use crate::peer::{
     ConnectionState, MediaPolicy, OnStateFn, PeerConnectionWrapper, format_host_candidate,
 };
@@ -358,6 +358,17 @@ impl Engine {
                     PeerError::Other(format!("webrtc: listening on shared UDP address: {e}"))
                 })?,
             );
+            match socket.request_receive_buffer() {
+                Ok(effective_bytes) => info!(
+                    requested_bytes = MEDIA_RECEIVE_BUFFER_BYTES,
+                    effective_bytes, "webrtc: shared UDP receive buffer configured"
+                ),
+                Err(err) => warn!(
+                    requested_bytes = MEDIA_RECEIVE_BUFFER_BYTES,
+                    error = %err,
+                    "webrtc: shared UDP receive buffer request failed"
+                ),
+            }
             let demux = Arc::new(SharedDemux {
                 socket,
                 external_ips: network.external_ips.clone(),

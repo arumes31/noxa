@@ -695,6 +695,24 @@ impl MediaVoiceBackend for WebRtcMediaVoiceBackend {
             .map_err(|e| e.to_string())
     }
 
+    fn supports_receiver_recovery(&self) -> bool {
+        true
+    }
+
+    fn reset_stream_receiver(
+        &self,
+        subscriber: &str,
+        publisher: &str,
+        slot: &str,
+        generation: u64,
+        session: u64,
+        revision: u64,
+    ) -> Result<(), String> {
+        self.voice
+            .reset_stream_receiver(subscriber, publisher, slot, generation, session, revision)
+            .map_err(|e| e.to_string())
+    }
+
     fn request_viewer_keyframe(&self, subscriber: &str, publisher: &str, slot: &str) -> bool {
         self.voice
             .request_viewer_keyframe(subscriber, publisher, slot)

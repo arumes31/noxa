@@ -2,6 +2,7 @@
 
 pub mod nacl;
 pub mod protocol;
+pub mod relay;
 pub mod role_protocol;
 pub mod tls;
 pub mod webrtc_client;
@@ -40,9 +41,7 @@ pub use tls::{
     parse_tls_fingerprint, server_name_for_address, server_name_for_host, split_host_port,
     verify_pinned_certs,
 };
-pub use webrtc_client::{
-    OpusPublisher, RELAY_ONLY_UNSUPPORTED_ERR, answer_renegotiation, start_opus_publisher,
-};
+pub use webrtc_client::{OpusPublisher, answer_renegotiation, start_opus_publisher};
 
 /// Load-test parameters matching `cmd/loadtest`'s CLI flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,9 +342,6 @@ pub fn validate_cli_options(opts: &Options) -> Result<(), String> {
     if opts.clients < 1 {
         return Err("-clients must be >= 1".to_owned());
     }
-    if opts.relay_only {
-        return Err(RELAY_ONLY_UNSUPPORTED_ERR.to_owned());
-    }
     Ok(())
 }
 
@@ -637,9 +633,6 @@ static LOGGED_FP: AtomicBool = AtomicBool::new(false);
 /// over `opts.ramp`, runs for `opts.duration`, and checks `stats.result`.
 pub async fn run(opts: Options, stats: Arc<Stats>) -> Result<(), String> {
     validate_authorization_model(&opts.authorization_model)?;
-    if opts.relay_only {
-        return Err(RELAY_ONLY_UNSUPPORTED_ERR.to_owned());
-    }
 
     let duration_ns = opts.duration.as_nanos().max(0) as u64;
     let duration = Duration::from_nanos(duration_ns);
@@ -1066,6 +1059,7 @@ async fn run_client_session<R, W>(
     let reader_client_id = resp.client_id.clone();
     let reader_cancel = cancel_rx.clone();
     let reader_pc = publisher.as_ref().map(|p| Arc::clone(p.peer()));
+    let reader_relay = publisher.as_ref().and_then(|p| p.relay().cloned());
     let reader_handle = tokio::spawn(async move {
         let res: Result<(), ProtocolError> = async {
             loop {
@@ -1102,8 +1096,15 @@ async fn run_client_session<R, W>(
                     }
                     MSG_ICE_CANDIDATE => {
                         if let Some(ref pc) = reader_pc
-                            && let Ok(cand) = decode::<IceCandidate>(Some(&frame))
+                            && let Ok(mut cand) = decode::<IceCandidate>(Some(&frame))
                         {
+                            if let Some(relay) = &reader_relay {
+                                let Some(stand_in) = relay.remote_candidate(&cand.candidate).await
+                                else {
+                                    continue;
+                                };
+                                cand.candidate = stand_in;
+                            }
                             let _ = pc.add_ice_candidate(
                                 &cand.candidate,
                                 Some(&cand.sdp_mid),
@@ -1113,7 +1114,13 @@ async fn run_client_session<R, W>(
                     }
                     MSG_WEBRTC_OFFER => {
                         if let Some(ref pc) = reader_pc
-                            && let Err(err) = answer_renegotiation(&reader_writer, pc, &frame).await
+                            && let Err(err) = answer_renegotiation(
+                                &reader_writer,
+                                pc,
+                                reader_relay.as_deref(),
+                                &frame,
+                            )
+                            .await
                         {
                             if !*reader_cancel.borrow() {
                                 reader_stats.webrtc_fail.fetch_add(1, Ordering::Relaxed);

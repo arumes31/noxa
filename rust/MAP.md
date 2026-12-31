@@ -557,7 +557,8 @@ feature `deterministic-for-parity` outside a dev-dependency.
   scrape handler (`handle_scrape(accept)` in place of `http.Handler`;
   `METRICS_HANDLER_TIMEOUT` is exported for HTTP server wiring rather than
   enforced inside the synchronous renderer). Go's
-  runtime/process collectors (`go_*`, `process_*`) are not emitted;
+  process collector is ported (`process_*` without `process_network_*`, Linux only, added by
+  `handle_scrape`); its runtime collector (`go_*`) has no counterpart;
   `Metrics::new()` populates `noxa_build_info` from `noxa_version::Metadata::default()`
   and an empty commit string until build metadata is wired via `with_build_info`.
 - `noxa-botvoice`: `OggOpusReader::next_packet` returns `Result<Option<Packet>, Error>`
@@ -663,9 +664,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   pool. `Store::new` enforces `conn_max_lifetime` on connection recycle via a
   `deadpool` `pre_recycle` hook (reporting retired connections in
   `DbPoolStats::max_lifetime_closed`); `deadpool` has no separate idle-count
-  cap distinct from `max_size`, so `max_idle` is retained for configuration
-  inspection (`Store::max_idle_conns`) and `max_idle_closed` /
-  `max_idle_time_closed` remain 0. `PIICipher` uses `aes-gcm` with identical 12-byte nonce +
+  cap, so a background task closes unused connections above `max_idle` every
+  5 seconds (Go closed them on return; counted in `max_idle_closed`);
+  `max_idle_time_closed` remains 0. `PIICipher` uses `aes-gcm` with identical 12-byte nonce +
   ciphertext + 16-byte tag format and `voicx:pii:<user_id>:<field>` AAD
   (bidirectional Go↔Rust interop verified via `golden.sh -verify`); OS
   filesystem error wording on key files is Rust's, `PIICipher::open`
@@ -725,10 +726,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   and refusing to hijack connected peer addresses) or per-peer UDP sockets,
   `noxa-mediacc-gcc` `SendSideBwe`, `noxa-keyframe` `FeedbackGate`,
   `noxa-traffic::Counter` metering, and `noxa-recorder` `TapRouter`-compatible
-  tap methods (`add_tap`/`remove_tap`/`request_source_keyframe`). Per-packet
-  Linux `IP_TOS` DSCP `sendmsg` cmsg marking and `SO_RCVBUF`/`SO_SNDBUF` raw
-  `setsockopt` are omitted under `unsafe_code = "forbid"` (voice priority is
-  enforced in `SocketWriteGate`). Times use `noxa-gocompat-time::Time`
+  tap methods (`add_tap`/`remove_tap`/`request_source_keyframe`). Voice
+  packets carry DSCP EF through a per-packet `IP_TOS` control message on Linux
+  (`nix`), and media sockets request 4 MiB buffers (`socket2`). Times use `noxa-gocompat-time::Time`
   (nanosecond precision without monotonic clock readings;
   `claim_keyframe_request` guards backwards clock steps by bypassing throttling
   and evicting future entries); `SourceTimingTable` identifies bound owners
@@ -842,9 +842,9 @@ feature `deterministic-for-parity` outside a dev-dependency.
   pure-Rust NaCl `secretbox` / `box.OpenAnonymous` (bidirectional Go↔Rust
   interop verified via `NOXA_GOLDEN_IN` and `rust/golden/cmd-loadtest/gen.go -verify`),
   and live WebRTC Opus RTP publishing + renegotiation via `noxa-webrtc`
-  (`rtc` 0.21.5, `crypto-aws-lc-rs`, zero `ring`). `-ice-relay-only` fails
-  closed with an explicit error because `noxa-webrtc`'s sans-IO `Engine` does
-  not yet implement TURN relay-only ICE transport policy.
+  (`rtc` 0.21.5, `crypto-aws-lc-rs`, zero `ring`). `-ice-relay-only`
+  sends all media through `noxa_turn::TurnClient` (`relay.rs`) and offers only
+  the relayed candidate; `turns:` URIs are skipped.
 - `noxa-cmd-e2e`: ports all 8 non-test Go files of `cmd/e2e` (`main.go`,
   `role_chat_rejection.go`, `role_files.go`, `role_hierarchy.go`,
   `role_native.go`, `role_profile.go`, `role_protocol.go`, `role_scenarios.go`)
@@ -878,8 +878,8 @@ feature `deterministic-for-parity` outside a dev-dependency.
   verified by Go's `golang.org/x/crypto/ssh.ParsePrivateKey` in
   `rust/golden/query/gen.go -verify`), `exec_command`, handshake/channel
   quotas, per-channel `NOXA_AUTHORIZATION_MODEL` env negotiation, and the
-  isolated `"ssh"` login-limiter namespace; the SSH-2 binary wire transport
-  itself waits for a ring-free Rust SSH server crate. Logging goes through
+  isolated `"ssh"` login-limiter namespace; the SSH-2 transport is `russh`
+  with its `aws-lc-rs` backend. Only Ed25519 host keys are supported. Logging goes through
   `tracing` rather than `*zap.Logger`.
 - `noxa-grpcserver`: ports `voicx.v1.Control` (all 36 active roles-v1 RPCs
   plus closed/deprecated rejections) and `voicx.v1.Events/Subscribe` directly
@@ -1172,14 +1172,13 @@ feature `deterministic-for-parity` outside a dev-dependency.
   `/api/v1/schema/version`, streaming `/dl/`, WebSocket upgrade `/events`,
   `/hooks/` incoming webhooks, loopback diagnostics `/debug/voice`,
   `/debug/streams`, `/debug/stream-route`, `/debug/stream-timing`, opt-in
-  `/debug/pprof/*`), `noxa-query` (TCP + SSH host-key verification),
+  `/debug/pprof/*`), `noxa-query` (TCP + SSH),
   `noxa-grpcserver`, `noxa-web`, `noxa-recorder`, `noxa-speechnames`,
   `noxa-retention`, CLI entrypoints (`--version`/`-version`,
   `rewrap-chat-keys`, `--reset-chat-keys`), shutdown grace reminders with
   second-signal skip, and ordered graceful shutdown. Zero `unsafe`, zero
-  `ring`; `/debug/pprof/{profile,trace}` return safe diagnostic stubs rather
-  than Go runtime profiles, and `query_ssh_enabled` verifies the persistent
-  host key while the SSH-2 wire listener awaits a ring-free Rust SSH crate.
+  `ring`; `/debug/pprof/` serves only its index and `cmdline`; the Go runtime
+  profiles answer 501.
 
 ## Verification crates
 

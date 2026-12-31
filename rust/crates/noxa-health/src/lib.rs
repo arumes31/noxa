@@ -27,7 +27,6 @@ use hyper_util::server::graceful::GracefulShutdown;
 use ipnet::IpNet;
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
@@ -859,7 +858,9 @@ impl Server {
         listening: Option<oneshot::Sender<SocketAddr>>,
     ) -> Result<(), Error> {
         let tls_cfg = self.tls.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let listener = TcpListener::bind(&self.addr).await.map_err(Error::Io)?;
+        let listener = noxa_traffic::listen::bind_tcp(&self.addr)
+            .await
+            .map_err(Error::Io)?;
         let local_addr = listener.local_addr().map_err(Error::Io)?;
         tracing::info!(
             addr = %local_addr,
@@ -883,9 +884,9 @@ impl Server {
                 res = listener.accept() => res,
             };
             let (stream, peer_addr) = match accept {
-                Ok(pair) => {
+                Ok((stream, peer)) => {
                     accept_backoff = ACCEPT_BACKOFF_MIN;
-                    pair
+                    (stream, noxa_traffic::listen::canonical(peer))
                 }
                 Err(err) => {
                     tracing::warn!(

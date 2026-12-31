@@ -19,7 +19,6 @@ use rustls::ServerConfig;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
@@ -2750,7 +2749,7 @@ impl<S: FileStore> Server<S> {
             None
         };
 
-        let listener = match TcpListener::bind(&self.cfg.addr).await {
+        let listener = match noxa_traffic::listen::bind_tcp(&self.cfg.addr).await {
             Ok(l) => l,
             Err(e) => {
                 reset_started();
@@ -2792,7 +2791,7 @@ impl<S: FileStore> Server<S> {
                 res = listener.accept() => res,
             };
             let (tcp, peer_addr) = match accept {
-                Ok(pair) => pair,
+                Ok((stream, peer)) => (stream, noxa_traffic::listen::canonical(peer)),
                 Err(err) => {
                     if *self.stop_rx.borrow() {
                         return Ok(());

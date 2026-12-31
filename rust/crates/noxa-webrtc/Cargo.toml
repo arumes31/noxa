@@ -22,7 +22,13 @@ rtc = { version = "=0.21.5", default-features = false, features = ["crypto-aws-l
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+# MIT OR Apache-2.0; UDP buffer sizes.
+socket2 = "0.6.7"
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# MIT; per-packet IP_TOS for voice.
+nix = { version = "0.32.0", default-features = false, features = ["net", "socket", "uio"] }
 
 [lints]
 workspace = true

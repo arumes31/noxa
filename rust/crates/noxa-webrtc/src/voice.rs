@@ -410,6 +410,27 @@ impl Voice {
             .request_viewer_keyframe(subscriber_id, publisher_id, slot)
     }
 
+    /// Replaces a viewer's stalled video output
+    /// (`video_receiver_recovery.go:ResetStreamReceiver`).
+    pub fn reset_stream_receiver(
+        &self,
+        subscriber_id: &str,
+        publisher_id: &str,
+        slot: &str,
+        generation: u64,
+        session: u64,
+        revision: u64,
+    ) -> Result<(), crate::ReceiverRecoveryError> {
+        self.router.reset_stream_receiver(
+            subscriber_id,
+            publisher_id,
+            slot,
+            generation,
+            session,
+            revision,
+        )
+    }
+
     /// Coordinates video bitrate and dimension bounds updates across engine
     /// and router (`voice_video_runtime.go:SetVideoLimits`).
     pub fn set_video_limits(

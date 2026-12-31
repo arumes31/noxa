@@ -150,55 +150,36 @@ pub fn register_pprof_endpoints(health_server: &HealthServer, enabled: bool) {
     if !enabled {
         return;
     }
-    let index_body = concat!(
-        "noxa runtime diagnostics (Rust)\n",
-        "endpoints:\n",
-        "  /debug/pprof/\n",
-        "  /debug/pprof/cmdline\n",
-        "  /debug/pprof/profile\n",
-        "  /debug/pprof/symbol\n",
-        "  /debug/pprof/trace\n",
-    );
     health_server.handle_local_get(
         "/debug/pprof/",
-        handler_fn(move |_req| async move { plain_text_ok(index_body.to_owned()) }),
+        handler_fn(|req| async move {
+            if req.uri().path() == "/debug/pprof/" {
+                return plain_text(
+                    StatusCode::OK,
+                    "noxa runtime diagnostics (Rust)\nendpoints:\n  /debug/pprof/cmdline\n"
+                        .to_owned(),
+                );
+            }
+            // The Go runtime's profilers have no counterpart in this build. An
+            // error status keeps tooling from taking the answer for a profile.
+            plain_text(
+                StatusCode::NOT_IMPLEMENTED,
+                "not available in the Rust server; use perf on the host instead\n".to_owned(),
+            )
+        }),
     );
     health_server.handle_local_get(
         "/debug/pprof/cmdline",
         handler_fn(|_req| async {
             let cmdline = std::env::args().collect::<Vec<_>>().join("\0");
-            plain_text_ok(cmdline)
-        }),
-    );
-    health_server.handle_local_get(
-        "/debug/pprof/profile",
-        handler_fn(|_req| async {
-            plain_text_ok(format!(
-                "profile capture unsupported in Rust build (pid={}, version={})\n",
-                std::process::id(),
-                noxa_version::string()
-            ))
-        }),
-    );
-    health_server.handle_local_get(
-        "/debug/pprof/symbol",
-        handler_fn(|_req| async { plain_text_ok("num_symbols: 0\n".to_owned()) }),
-    );
-    health_server.handle_local_get(
-        "/debug/pprof/trace",
-        handler_fn(|_req| async {
-            plain_text_ok(format!(
-                "execution trace unsupported in Rust build (pid={}, version={})\n",
-                std::process::id(),
-                noxa_version::string()
-            ))
+            plain_text(StatusCode::OK, cmdline)
         }),
     );
 }
 
-fn plain_text_ok(body: String) -> Response<Bytes> {
+fn plain_text(status: StatusCode, body: String) -> Response<Bytes> {
     let mut res = Response::new(Bytes::from(body));
-    *res.status_mut() = StatusCode::OK;
+    *res.status_mut() = status;
     res.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),

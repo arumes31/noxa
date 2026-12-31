@@ -136,7 +136,7 @@ pub use role_process_lease::{ROLE_PROCESS_LOCK_ID, RoleProcessLease, acquire_rol
 pub use role_setup::{RoleSetupIdentity, RoleSetupOwner, RoleSetupReport};
 pub use store::{
     DEFAULT_MAX_PENDING_PER_MAILBOX, DEFAULT_MAX_PENDING_PER_SENDER, DMKeyBinding, DbPoolStats,
-    EmbeddedMigration, MIGRATION_ADVISORY_LOCK_ID, PendingFilter, SpooledMessage, Store,
-    load_embedded_migrations,
+    EmbeddedMigration, IDLE_TRIM_INTERVAL, MIGRATION_ADVISORY_LOCK_ID, PendingFilter,
+    SpooledMessage, Store, load_embedded_migrations,
 };
 pub use webhook::{WEBHOOK_RATE_LIMIT, WEBHOOK_RATE_WINDOW, WebhookIdentity};

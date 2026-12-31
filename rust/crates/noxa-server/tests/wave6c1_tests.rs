@@ -2204,6 +2204,145 @@ async fn channel_invite_and_access_preview() {
     assert_eq!(f_bad.msg_type, MSG_ERROR.raw());
 }
 
+/// Two accounts with a push subscription and no session; records who got a push.
+#[derive(Default)]
+struct OfflinePush {
+    sent: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl noxa_server::PushStore for OfflinePush {
+    async fn save_push_subscription(
+        &self,
+        _: &noxa_store::PushSubscription,
+    ) -> Result<(), BackendError> {
+        unreachable!()
+    }
+    async fn set_push_preferences(
+        &self,
+        _: &str,
+        _: &str,
+        _: bool,
+        _: bool,
+    ) -> Result<(), BackendError> {
+        unreachable!()
+    }
+    async fn set_push_filters(&self, _: &str, _: &str, _: &[u8]) -> Result<(), BackendError> {
+        unreachable!()
+    }
+    async fn push_subscription_for_device(
+        &self,
+        principal: &str,
+        _: &str,
+    ) -> Result<noxa_store::PushSubscription, BackendError> {
+        Ok(self.push_subscriptions(principal).await?.remove(0))
+    }
+    async fn push_subscriptions(
+        &self,
+        principal: &str,
+    ) -> Result<Vec<noxa_store::PushSubscription>, BackendError> {
+        Ok(vec![noxa_store::PushSubscription {
+            device_id: "d".into(),
+            principal: principal.into(),
+            endpoint: format!("https://push.example.com/{principal}"),
+            p256dh: vec![1; 65],
+            auth: vec![2; 16],
+            hide_details: false,
+            always_notify: false,
+            filters: Vec::new(),
+            created_at: time::OffsetDateTime::now_utc(),
+            updated_at: time::OffsetDateTime::now_utc(),
+            failures: 0,
+        }])
+    }
+    async fn push_accounts(&self) -> Result<Vec<noxa_store::PushAccount>, BackendError> {
+        Ok([("u-1", 1, "Admin"), ("u-9", 9, "Zoe")]
+            .map(|(principal, user_id, nickname)| noxa_store::PushAccount {
+                principal: principal.into(),
+                user_id,
+                nickname: nickname.into(),
+            })
+            .into())
+    }
+    async fn delete_push_subscription(&self, _: &str, _: &str) -> Result<(), BackendError> {
+        Ok(())
+    }
+    async fn delete_push_endpoint(&self, _: &str) -> Result<(), BackendError> {
+        Ok(())
+    }
+    async fn record_push_result(&self, _: &str, _: bool, _: i32) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl noxa_server::PushSender for OfflinePush {
+    async fn send(
+        &self,
+        sub: &noxa_webpush::Subscription,
+        _: &noxa_webpush::Message,
+    ) -> Result<(), noxa_webpush::Error> {
+        self.sent.lock().unwrap().push(sub.endpoint.clone());
+        Ok(())
+    }
+    fn public_key(&self) -> String {
+        String::new()
+    }
+}
+
+#[tokio::test]
+async fn channel_message_pushes_to_an_offline_account_mentioned_by_nickname() {
+    let h = make_harness(None);
+    let push = Arc::new(OfflinePush::default());
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(Arc::clone(&h.auth) as Arc<dyn AuthBackend>),
+            state: Some(Arc::clone(&h.state)),
+            broadcast: Some(Broadcaster::new(
+                Some(Arc::clone(&h.state)),
+                Observers::default(),
+            )),
+            chat_key_sealer: Some(Arc::clone(&h.keys) as Arc<dyn ChatKeySealer>),
+            authority: Some(Arc::clone(&h.authority) as Arc<dyn RoleAuthorityBackend>),
+            extension_dispatcher: Some(Arc::clone(&h.ext) as Arc<dyn ExtensionDispatcher>),
+            push_store: Some(Arc::clone(&push) as Arc<dyn noxa_server::PushStore>),
+            push_sender: Some(Arc::clone(&push) as Arc<dyn noxa_server::PushSender>),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+    let mut alice = attach_client(&h, "c-alice", "u-2", "Alice", 2, "203.0.113.2:5000", false);
+    h.state.move_client("c-alice", 10).unwrap();
+    let (key_id, key) = h.keys.ensure_scope(10).await.unwrap();
+    send_msg(
+        &server,
+        &alice.client,
+        MSG_CHAT_SEND,
+        &ChatSend {
+            ack_requested: true,
+            channel_id: "10".into(),
+            text: seal_scope_body(&key, "ping @admin").unwrap(),
+            enc: true,
+            key_id,
+            client_msg_id: "m-1".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        read_next_frame(&mut alice.rx).await.msg_type,
+        MSG_CHAT_ACCEPTED.raw()
+    );
+    for _ in 0..100 {
+        if !push.sent.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(*push.sent.lock().unwrap(), ["https://push.example.com/u-1"]);
+}
+
 // =========================================================================
 // 3. Chat Send, Ack, Filters, Slow Mode, Anti-Spam, Mentions, History, Edit,
 //    Delete, Pins, Reactions, Typing, Emoji, Sealed Settings Tests
