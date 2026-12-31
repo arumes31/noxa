@@ -1986,6 +1986,7 @@ pub(crate) struct QueuedFeedback {
     data: BytesMut,
     to: SocketAddr,
     at: Instant,
+    id: Option<u64>,
     upstream: Arc<UpstreamFeedback>,
 }
 
@@ -2002,7 +2003,7 @@ pub(crate) fn spawn_feedback_writer(socket: Arc<MediaUdpSocket>) -> SyncSender<Q
             } else {
                 FeedbackOutcome::Expired
             };
-            report.upstream.end(outcome, now_time());
+            report.upstream.end(report.id, outcome, now_time());
         }
     });
     tx
@@ -2060,9 +2061,10 @@ impl PeerInner {
         let mut first_err: Option<PeerError> = None;
         for (data, to) in datagrams {
             let feedback = is_bandwidth_feedback(&data);
+            let id = feedback.then(|| self.upstream.sending()).flatten();
             if !self.remote_policy.permits(to.ip()) {
                 if feedback {
-                    self.upstream.end(FeedbackOutcome::Failed, now_time());
+                    self.upstream.end(id, FeedbackOutcome::Failed, now_time());
                 }
                 continue;
             }
@@ -2071,16 +2073,18 @@ impl PeerInner {
                     data,
                     to,
                     at: Instant::now(),
+                    id,
                     upstream: Arc::clone(&self.upstream),
                 };
                 if queue.try_send(report).is_err() {
-                    self.upstream.end(FeedbackOutcome::QueueFull, now_time());
+                    self.upstream
+                        .end(id, FeedbackOutcome::QueueFull, now_time());
                 }
                 continue;
             }
             let sent = self.socket.send_to(&data, to);
             if feedback {
-                self.upstream.end(feedback_outcome(&sent), now_time());
+                self.upstream.end(id, feedback_outcome(&sent), now_time());
             }
             if self.settle_late_write(&data, &sent) {
                 continue;

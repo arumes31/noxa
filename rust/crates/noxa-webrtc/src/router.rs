@@ -1427,9 +1427,24 @@ impl Router {
                 router.native_track_loop(&publisher, &pc_clone, remote);
             });
         }));
+
+        let router_for_rtcp = Arc::downgrade(self);
+        let publisher = publisher_id.to_owned();
+        let connection = pc.inner.peer_instance_id;
+        pc.set_on_rtcp(Arc::new(move |rtcp: InboundRtcp| {
+            if let InboundRtcp::SenderReport { report, clock_rate } = rtcp
+                && let Some(router) = router_for_rtcp.upgrade()
+            {
+                let now = now_time();
+                let sources = &router.source_timing;
+                sources.observe_from(&publisher, connection, &report, clock_rate, now);
+            }
+        }));
     }
 
     pub fn detach_native_peer(&self, publisher_id: &str, pc: &Arc<PeerConnectionWrapper>) {
+        self.source_timing
+            .forget_connection(publisher_id, pc.inner.peer_instance_id);
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let matches = st
             .native_peers

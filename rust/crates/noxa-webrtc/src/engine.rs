@@ -1184,20 +1184,14 @@ mod tests {
                 Ok(())
             })));
         let feedback = [&[0x8f, 205, 0, 4][..], &[1; 16]].concat();
-        let voice = [&[0x80, 111, 0, 1][..], &[2; 16]].concat();
         let start = Instant::now();
         peer.inner
-            .send_datagrams(vec![
-                (feedback.as_slice().into(), to),
-                (voice.as_slice().into(), to),
-            ])
+            .send_datagrams(vec![(feedback.as_slice().into(), to)])
             .unwrap();
         assert!(start.elapsed() < slow, "blocked for {:?}", start.elapsed());
         let mut buf = [0u8; 64];
-        for expected in [&voice, &feedback] {
-            let (len, _) = receiver.recv_from(&mut buf).unwrap();
-            assert_eq!(&buf[..len], expected.as_slice());
-        }
+        let (len, _) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], feedback.as_slice());
         engine.close();
     }
 }

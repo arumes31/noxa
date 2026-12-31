@@ -23,6 +23,9 @@ pub(crate) enum FeedbackOutcome {
 }
 
 struct PendingWrite {
+    id: u64,
+    /// Set once the encrypted datagram of this compound is known.
+    sent: bool,
     at: Time,
     capture: Option<(Arc<UpstreamTimingSession>, Vec<usize>)>,
 }
@@ -34,6 +37,7 @@ struct FeedbackState {
     last_attempt: Option<Time>,
     /// Reports handed to the transport and not yet written, oldest first.
     pending: VecDeque<PendingWrite>,
+    next_id: u64,
 }
 
 /// Observes the transport-wide feedback of one peer.
@@ -60,6 +64,7 @@ impl UpstreamFeedback {
                 dispatch: VideoUpstreamTwccDispatchDiagnostics::default(),
                 last_attempt: None,
                 pending: VecDeque::new(),
+                next_id: 0,
             }),
         }
     }
@@ -154,27 +159,47 @@ impl UpstreamFeedback {
         }
         st.last_attempt = Some(now);
         if st.pending.len() == FEEDBACK_SLOTS {
-            // A compound the transport could not encrypt never reaches `end`.
+            // The transport is far behind or could not encrypt this compound.
             st.pending.pop_front();
             st.counters.in_flight_overflow += 1;
         }
-        st.pending.push_back(PendingWrite { at: now, capture });
+        let id = st.next_id;
+        st.next_id += 1;
+        st.pending.push_back(PendingWrite {
+            id,
+            sent: false,
+            at: now,
+            capture,
+        });
         st.dispatch.accepted += 1;
     }
 
-    /// Notes what became of the oldest compound from [`Self::begin`].
-    pub(crate) fn end(&self, outcome: FeedbackOutcome, now: Time) {
+    /// Names the compound of the next encrypted datagram: they leave the
+    /// transport in the order of [`Self::begin`], but may end in another one.
+    pub(crate) fn sending(&self) -> Option<u64> {
+        let mut st = self.state();
+        let write = st.pending.iter_mut().find(|w| !w.sent)?;
+        write.sent = true;
+        Some(write.id)
+    }
+
+    /// Notes what became of the compound `id` from [`Self::sending`].
+    pub(crate) fn end(&self, id: Option<u64>, outcome: FeedbackOutcome, now: Time) {
+        let Some(id) = id else {
+            return;
+        };
         let write = {
             let mut st = self.state();
-            let Some(write) = st.pending.pop_front() else {
-                return;
-            };
             match outcome {
                 FeedbackOutcome::Written(_) => st.dispatch.written += 1,
                 FeedbackOutcome::Failed => st.dispatch.write_errors += 1,
                 FeedbackOutcome::QueueFull => st.dispatch.dropped_overflow += 1,
                 FeedbackOutcome::Expired => st.dispatch.dropped_expired += 1,
             }
+            let found = st.pending.iter().position(|w| w.id == id);
+            let Some(write) = found.and_then(|at| st.pending.remove(at)) else {
+                return;
+            };
             let d = &mut st.counters;
             d.completed_writes += 1;
             if !matches!(outcome, FeedbackOutcome::Written(_)) {
@@ -226,5 +251,34 @@ impl UpstreamFeedback {
             }),
             ..st.counters
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtp::now_time;
+
+    #[test]
+    fn a_dropped_report_does_not_end_the_one_that_waits() {
+        let start = now_time();
+        let after = |ms: i64| start.add(ms * MILLISECOND);
+        let feedback = UpstreamFeedback::new(start);
+        feedback.begin(&[], after(0));
+        let first = feedback.sending();
+        feedback.begin(&[], after(100));
+        let second = feedback.sending();
+        assert_ne!(first, second);
+        // The queue was full for the second one; the first is written later.
+        feedback.end(second, FeedbackOutcome::QueueFull, after(100));
+        let waiting = feedback.snapshot(after(100));
+        assert_eq!(waiting.in_flight, 1);
+        assert_eq!(waiting.in_flight_oldest_age_us, Some(100_000));
+        assert_eq!(waiting.duration_max_us, 0);
+        feedback.end(first, FeedbackOutcome::Written(60), after(200));
+        let done = feedback.snapshot(after(200));
+        assert_eq!((done.in_flight, done.duration_max_us), (0, 200_000));
+        let dispatch = done.dispatch.unwrap();
+        assert_eq!((dispatch.written, dispatch.dropped_overflow), (1, 1));
     }
 }

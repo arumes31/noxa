@@ -2368,10 +2368,80 @@ fn listeners_get_the_capture_clock_of_the_speaker() {
     voice.close();
 }
 
+#[test]
+fn a_native_share_reports_its_own_capture_clock() {
+    let (voice, alice, bob) = connected_clients();
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("native client engine");
+    let pc = engine.new_peer_connection("alice-native").unwrap();
+    let capability = |mime: &str, clock_rate, channels| RtpCodecCapability {
+        mime_type: mime.to_owned(),
+        clock_rate,
+        channels,
+        ..RtpCodecCapability::default()
+    };
+    let vp8 = capability(MIME_TYPE_VP8, 90_000, 0);
+    let opus = capability(MIME_TYPE_OPUS, 48_000, 2);
+    let screen = pc.add_track("s", "screen", true, vp8, false).unwrap();
+    let sound = pc.add_track("a", "sound", false, opus, false).unwrap();
+    let offer = pc.create_offer().unwrap();
+    let slots = HashMap::from([
+        (screen.track_id().to_owned(), SLOT_SCREEN.to_owned()),
+        (sound.track_id().to_owned(), SLOT_SCREEN_AUDIO.to_owned()),
+    ]);
+    let client = Arc::clone(&pc);
+    let answer = voice
+        .handle_native_offer(
+            "alice",
+            &offer,
+            &slots,
+            Some(Arc::new(move |cand: &str, mid: &str, idx: u16| {
+                let _ = client.add_ice_candidate(cand, Some(mid), Some(idx));
+            })),
+        )
+        .expect("native offer");
+    pc.handle_answer(&answer).unwrap();
+
+    let sources = voice.router().source_timing();
+    let ssrcs = [media_ssrc(&pc, "video"), media_ssrc(&pc, "audio")];
+    let known = |ssrc: &u32| sources.mapping("alice", *ssrc, now_time()).is_some();
+    let mut seq = 0u16;
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            seq += 1;
+            let ts = u32::from(seq);
+            let picture = make_vp8_keyframe(seq, ts * 1800, 640, 360, seq);
+            let _ = screen.write_rtp_packet(&picture);
+            let voice = make_opus_packet(seq, ts * 960, &[0xf8, 0xff, 0xfe], None);
+            let _ = sound.write_rtp_packet(&voice);
+            ssrcs.iter().all(known)
+        }),
+        "no sender report of the native share was kept"
+    );
+    voice.close_native_peer("alice");
+    assert!(!ssrcs.iter().any(known), "timing of a closed share is kept");
+    pc.close();
+    engine.close();
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
 /// The SSRC of the microphone track that `client` sends.
 fn microphone_ssrc(client: &LoopbackClient) -> u32 {
-    let sdp = client.pc.local_description().expect("local description");
-    let audio = sdp.split("m=").find(|m| m.starts_with("audio")).unwrap();
+    media_ssrc(&client.pc, "audio")
+}
+
+fn media_ssrc(pc: &PeerConnectionWrapper, kind: &str) -> u32 {
+    let sdp = pc.local_description().expect("local description");
+    let audio = sdp.split("m=").find(|m| m.starts_with(kind)).unwrap();
     let line = audio
         .lines()
         .find_map(|l| l.strip_prefix("a=ssrc:"))

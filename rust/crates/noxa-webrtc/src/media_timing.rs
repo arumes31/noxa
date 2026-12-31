@@ -202,6 +202,12 @@ impl SourceTimingTable {
         }
     }
 
+    /// Removes what `publisher` reported on the connection `owner`.
+    pub fn forget_connection(&self, publisher: &str, owner: u64) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(p, _), entry| p != publisher || entry.owner != owner);
+    }
+
     /// Removes all entries belonging to `publisher`.
     pub fn forget_publisher(&self, publisher: &str) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
