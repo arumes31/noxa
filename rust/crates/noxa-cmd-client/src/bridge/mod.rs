@@ -29,6 +29,7 @@ mod privacy;
 mod reconnect;
 mod settings;
 mod speech;
+mod subscriptions;
 mod tabs;
 mod updater;
 mod voice;
@@ -302,6 +303,7 @@ pub struct ClientUiBridge {
     /// What lies before the loaded messages; 1:1 messages are always complete.
     older_messages: HashMap<(String, ChatScope), OlderMessages>,
     channel_history_loaded: HashSet<(String, i64)>,
+    subscriptions_asked: HashSet<(String, i64)>,
     channel_history_in_flight: HashSet<(String, i64)>,
     preview_queues: HashMap<String, previews::PreviewQueue>,
     dm_history_loaded_tabs: HashSet<String>,
@@ -721,6 +723,7 @@ impl ClientUiBridge {
             scoped_messages: HashMap::new(),
             older_messages: HashMap::new(),
             channel_history_loaded: HashSet::new(),
+            subscriptions_asked: HashSet::new(),
             channel_history_in_flight: HashSet::new(),
             preview_queues: HashMap::new(),
             dm_history_loaded_tabs: HashSet::new(),
