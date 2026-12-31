@@ -119,6 +119,7 @@ pub(super) fn render_client_info_modal(
     );
     if closed || should_close {
         state.dialog = DialogState::None;
+        actions.push(UiAction::CloseDialog);
     }
 }
 
@@ -245,9 +246,16 @@ fn render_connection_grid(
                 ui.horizontal(|ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut info.local_note)
+                            .id(egui::Id::unique((
+                                "client-info-local-note",
+                                info.unique_id.as_str(),
+                            )))
                             .hint_text(copy::LOCAL_NOTE_HINT)
                             .desired_width(220.0),
                     );
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::TextInput, true, copy::LOCAL_NOTE)
+                    });
                     let dirty = info.local_note.trim() != info.saved_note.trim();
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (enter && dirty)
@@ -256,8 +264,6 @@ fn render_connection_grid(
                                 .clicked())
                     {
                         let trimmed = info.local_note.trim().to_owned();
-                        info.local_note = trimmed.clone();
-                        info.saved_note = trimmed.clone();
                         actions.push(UiAction::SaveUserNote {
                             unique_id: info.unique_id.clone(),
                             note: trimmed,

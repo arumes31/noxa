@@ -1390,6 +1390,7 @@ impl ClientUiBridge {
                     member.muted = member.self_muted || member.server_muted;
                     member.deafened = member.self_deafened || member.server_deafened;
                 }
+                self.sync_voice_controllers();
                 self.push_toast(title, success_msg, ToastTone::Info);
             }
             Err(err) => {

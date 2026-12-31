@@ -7383,8 +7383,12 @@ fn server_info_client_info_and_server_deafen_ui() {
         "Copy button must emit CopyText with server address: {copy_acts:?}"
     );
     let close_rect = find_button_rect(&si_out, "Close").expect("ServerInfo Close button");
-    let _ = click_at(&ctx, &mut shell, &mut ws, close_rect.center(), sz);
+    let (_, close_acts) = click_at(&ctx, &mut shell, &mut ws, close_rect.center(), sz);
     assert_eq!(ws.dialog, DialogState::None);
+    assert!(
+        close_acts.contains(&UiAction::CloseDialog),
+        "ServerInfo Close must emit CloseDialog: {close_acts:?}"
+    );
 
     // 3. Render DialogState::ClientInfo (#152) with connection stats, voice stats, and note save.
     ws.client_info = ClientInfoDialogState {
@@ -7442,9 +7446,17 @@ fn server_info_client_info_and_server_deafen_ui() {
         }),
         "clicking Save on local note must emit SaveUserNote: {note_acts:?}"
     );
+    assert!(
+        ws.client_info.saved_note.is_empty(),
+        "saved_note must remain unchanged until bridge persistence succeeds so failed saves stay retryable"
+    );
     let ci_close = find_button_rect(&ci_out, "Close").expect("ClientInfo Close button");
-    let _ = click_at(&ctx, &mut shell, &mut ws, ci_close.center(), sz);
+    let (_, ci_close_acts) = click_at(&ctx, &mut shell, &mut ws, ci_close.center(), sz);
     assert_eq!(ws.dialog, DialogState::None);
+    assert!(
+        ci_close_acts.contains(&UiAction::CloseDialog),
+        "ClientInfo Close must emit CloseDialog: {ci_close_acts:?}"
+    );
 
     // 4. Member inspector (#152 + #160): shows "Server deafened" and fetched member stats
     //    without showing our own latency on another member's card.

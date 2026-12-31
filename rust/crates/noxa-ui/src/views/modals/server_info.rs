@@ -134,6 +134,7 @@ pub(super) fn render_server_info_modal(
     );
     if closed || should_close {
         state.dialog = DialogState::None;
+        actions.push(UiAction::CloseDialog);
     }
 }
 
@@ -547,7 +548,7 @@ fn paint_sparkline(
 ) {
     let c = &theme.colors;
     let width = ui.available_width().clamp(200.0, 560.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(4), c.bg);
     painter.rect_stroke(
@@ -567,7 +568,13 @@ fn paint_sparkline(
         .copied()
         .fold(0.0_f64, f64::max)
         .max(1.0);
-    if !values.iter().any(Option::is_some) {
+    let has_samples = values.iter().any(Option::is_some);
+    let latest_summary = values.iter().rev().flatten().next().map_or_else(
+        || copy::NO_SAMPLES.to_owned(),
+        |v| format!("Latest {v:.1} {unit}, max {max_val:.1} {unit}"),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, latest_summary.clone()));
+    if !has_samples {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -592,8 +599,8 @@ fn paint_sparkline(
                 std::mem::take(&mut segment),
                 Stroke::new(1.5, color),
             ));
-        } else {
-            segment.clear();
+        } else if let Some(pt) = segment.pop() {
+            painter.circle_filled(pt, 2.5, color);
         }
     }
     if segment.len() >= 2 {

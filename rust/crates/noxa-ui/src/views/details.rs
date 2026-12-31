@@ -115,9 +115,13 @@ pub fn render(
                     muted: muted_for_me.contains(&member.unique_id),
                 };
                 let matching_info = inspected_info.as_ref().filter(|info| {
-                    info.tab_id == srv.tab_id
-                        && ((!member.client_id.is_empty() && info.client_id == member.client_id)
-                            || (!member.unique_id.is_empty() && info.unique_id == member.unique_id))
+                    srv.connected
+                        && info.tab_id == srv.tab_id
+                        && if !member.client_id.is_empty() {
+                            info.client_id == member.client_id
+                        } else {
+                            !member.unique_id.is_empty() && info.unique_id == member.unique_id
+                        }
                 });
                 render_member_inspector(
                     ui,

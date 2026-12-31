@@ -41,6 +41,18 @@ fn non_neg_u64(v: i64) -> Option<u64> {
     (v >= 0).then_some(v as u64)
 }
 
+/// Returns `true` when the server disclosed connection statistics (`VIEW_CONNECTION_INFO`
+/// or own session). When withheld, `noxa-server` leaves `connected_at`, `idle_seconds`,
+/// `bytes_in`, `bytes_out` at `0` and `transport` empty, so zeros must not be presented
+/// as measured values.
+fn connection_stats_disclosed(resp: &ClientInfoResponse) -> bool {
+    resp.connected_at > 0
+        || !resp.transport.is_empty()
+        || resp.bytes_in > 0
+        || resp.bytes_out > 0
+        || resp.idle_seconds > 0
+}
+
 fn map_server_overview(ov: &ServerOverview) -> ServerOverviewView {
     let traffic = ov.traffic.map(|t| {
         let to_view = |in_bytes: i64, out_bytes: i64| TrafficCountsView {
@@ -69,8 +81,16 @@ fn map_server_overview(ov: &ServerOverview) -> ServerOverviewView {
     }
 }
 
-/// Builds scoped voice stats for one member by combining local media transport stats
-/// with optional server-provided `VoiceDiagnostics`.
+/// Builds scoped voice stats for one member strictly for the direction labeled
+/// in the UI:
+/// - `is_self` ("Voice (sent from here)"): only outgoing microphone sender
+///   telemetry from `server_diag.client_report.senders` (never inbound
+///   `voice.network.jitter_ms`, total transport `kbps_out`, or inbound
+///   `transport.receiver_reports`).
+/// - `!is_self` ("Voice (received here)"): strictly our local reception of that
+///   member (`voice.peer_stats` and `voice.user_levels`), never the remote
+///   member's own inbound `server_diag` (which describes what they hear from
+///   other speakers).
 pub(super) fn build_client_voice_stats(
     voice: &VoiceUiState,
     in_voice: bool,
@@ -85,132 +105,56 @@ pub(super) fn build_client_voice_stats(
         ..ClientVoiceStatsView::default()
     };
 
+    if !in_voice {
+        stats.status_note = Some("No active voice session".to_owned());
+        return stats;
+    }
+
     if is_self {
-        if in_voice {
-            if voice.network.loss_out_pct.is_finite() && voice.network.loss_out_pct >= 0.0 {
-                stats.loss_percent = Some(f64::from(voice.network.loss_out_pct));
-            }
-            if voice.network.jitter_ms.is_finite() && voice.network.jitter_ms >= 0.0 {
-                stats.jitter_ms = Some(f64::from(voice.network.jitter_ms));
-            }
-            if voice.network.kbps_out > 0 {
-                stats.bitrate_bps = Some(u64::from(voice.network.kbps_out) * 1000);
-            }
+        if let Some(diag) = server_diag
+            && let Some(report) = &diag.client_report
+            && let Some(sender) = report.report.senders.first()
+        {
+            stats.packets_sent = sender
+                .packets_sent
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as u64);
+            stats.bitrate_bps = sender
+                .bitrate_bps
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as u64);
         }
-        if let Some(diag) = server_diag {
-            if let Some(report) = &diag.client_report
-                && let Some(sender) = report.report.senders.first()
-            {
-                stats.packets_sent = sender.packets_sent.filter(|v| *v >= 0.0).map(|v| v as u64);
-                if stats.bitrate_bps.is_none() {
-                    stats.bitrate_bps = sender.bitrate_bps.filter(|v| *v >= 0.0).map(|v| v as u64);
-                }
-            }
-            if let Some(transport) = &diag.transport
-                && let Some(rr) = transport
-                    .receiver_reports
-                    .iter()
-                    .find(|r| r.publisher_id == client_id || r.publisher_id.is_empty())
-            {
-                if stats.loss_percent.is_none() && rr.fraction_lost.is_finite() {
-                    stats.loss_percent = Some((rr.fraction_lost * 100.0).clamp(0.0, 100.0));
-                }
-                if stats.jitter_ms.is_none() && rr.jitter_ms.is_finite() && rr.jitter_ms >= 0.0 {
-                    stats.jitter_ms = Some(rr.jitter_ms);
-                }
-                if rr.packets_lost >= 0 {
-                    stats.packets_lost = Some(rr.packets_lost as u64);
-                }
-            }
-        }
-        if !in_voice && stats.loss_percent.is_none() {
-            stats.status_note = Some("No active voice session".to_owned());
+        if stats.packets_sent.is_none() && stats.bitrate_bps.is_none() {
+            stats.status_note = Some("No outgoing voice telemetry yet".to_owned());
         }
         return stats;
     }
 
-    // Another member: prefer our live received track stats for that publisher.
-    if in_voice {
-        if let Some(peer) = voice.peer_stats.iter().find(|p| p.client_id == client_id) {
-            let total = peer.packets_received.saturating_add(peer.packets_lost);
-            stats.loss_percent = Some(if total > 0 {
-                (peer.packets_lost as f64 / total as f64) * 100.0
-            } else {
-                0.0
-            });
-            if peer.jitter_ms.is_finite() && peer.jitter_ms >= 0.0 {
-                stats.jitter_ms = Some(peer.jitter_ms);
-            }
-            stats.packets_received = Some(peer.packets_received);
-            stats.packets_lost = Some(peer.packets_lost);
-            if peer.bitrate_bps > 0 {
-                stats.bitrate_bps = Some(peer.bitrate_bps);
-            }
+    // Another member: strictly use our own live received track stats for that publisher.
+    if let Some(peer) = voice.peer_stats.iter().find(|p| p.client_id == client_id) {
+        let total = peer.packets_received.saturating_add(peer.packets_lost);
+        stats.loss_percent = Some(if total > 0 {
+            (peer.packets_lost as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        });
+        if peer.jitter_ms.is_finite() && peer.jitter_ms >= 0.0 {
+            stats.jitter_ms = Some(peer.jitter_ms);
         }
-        if let Some(&level) = voice.user_levels.get(unique_id)
-            && level.is_finite()
-        {
-            stats.audio_level_pct = Some(f64::from(level.clamp(0.0, 1.0)) * 100.0);
+        stats.packets_received = Some(peer.packets_received);
+        stats.packets_lost = Some(peer.packets_lost);
+        if peer.bitrate_bps > 0 {
+            stats.bitrate_bps = Some(peer.bitrate_bps);
         }
     }
-
-    // Supplement with server-side receiver/correlated diagnostics when present
-    // (jitter buffer delay, concealment, audio level, or fallback loss/jitter).
-    if let Some(diag) = server_diag {
-        let track = diag
-            .paths
-            .iter()
-            .find(|p| p.publisher_id == client_id || p.slot.is_empty() || p.slot == "mic")
-            .and_then(|p| p.receiver.as_ref())
-            .or_else(|| {
-                diag.client_report.as_ref().and_then(|r| {
-                    r.report
-                        .tracks
-                        .iter()
-                        .find(|t| t.publisher_id == client_id)
-                        .or_else(|| r.report.tracks.first())
-                })
-            });
-        if let Some(t) = track {
-            if stats.loss_percent.is_none() {
-                stats.loss_percent = t.loss_percent;
-            }
-            if stats.jitter_ms.is_none() {
-                stats.jitter_ms = t.jitter_ms;
-            }
-            stats.jitter_buffer_ms = t.buffer_ms;
-            stats.jitter_buffer_target_ms = t.buffer_target_ms;
-            stats.concealment_percent = t.concealment_percent;
-            stats.concealment_events = t
-                .concealment_events
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .map(|v| v as u64);
-            if stats.packets_received.is_none() {
-                stats.packets_received = t
-                    .packets_received
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .map(|v| v as u64);
-            }
-            if stats.packets_lost.is_none() {
-                stats.packets_lost = t
-                    .packets_lost
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .map(|v| v as u64);
-            }
-            if stats.audio_level_pct.is_none()
-                && let Some(lvl) = t.audio_level.filter(|v| v.is_finite() && *v >= 0.0)
-            {
-                stats.audio_level_pct = Some((lvl * 100.0).clamp(0.0, 100.0));
-            }
-        }
+    if let Some(&level) = voice.user_levels.get(unique_id)
+        && level.is_finite()
+    {
+        stats.audio_level_pct = Some(f64::from(level.clamp(0.0, 1.0)) * 100.0);
     }
 
     if stats.loss_percent.is_none() && stats.packets_received.is_none() {
-        stats.status_note = Some(if in_voice {
-            "No active voice stream from this user".to_owned()
-        } else {
-            "No active voice session".to_owned()
-        });
+        stats.status_note = Some("No active voice stream from this user".to_owned());
     }
     stats
 }
@@ -251,6 +195,7 @@ impl ClientUiBridge {
             ..ServerInfoDialogState::default()
         };
         self.ui_state.dialog = DialogState::ServerInfo;
+        self.info_poll.server_seq = self.info_poll.server_seq.wrapping_add(1);
         self.info_poll.server_in_flight = false;
         self.info_poll.server_last_poll = None;
         self.request_server_info_refresh();
@@ -273,14 +218,16 @@ impl ClientUiBridge {
             );
             return;
         }
-        let member = srv
-            .members
-            .iter()
-            .find(|m| {
-                (!client_id.is_empty() && m.client_id == client_id)
-                    || (!unique_id.is_empty() && m.unique_id == unique_id)
-            })
-            .cloned();
+        // Match by exact session `client_id` first so multi-session accounts open
+        // the clicked session rather than whichever session appears first by UID.
+        let member = if !client_id.is_empty() {
+            srv.members.iter().find(|m| m.client_id == client_id)
+        } else if !unique_id.is_empty() {
+            srv.members.iter().find(|m| m.unique_id == unique_id)
+        } else {
+            None
+        }
+        .cloned();
         let resolved_cid = member
             .as_ref()
             .map(|m| m.client_id.clone())
@@ -350,6 +297,7 @@ impl ClientUiBridge {
             ..ClientInfoDialogState::default()
         };
         self.ui_state.dialog = DialogState::ClientInfo;
+        self.info_poll.client_seq = self.info_poll.client_seq.wrapping_add(1);
         self.info_poll.client_in_flight = false;
         self.info_poll.client_last_poll = None;
         self.request_client_info_refresh();
@@ -386,8 +334,9 @@ impl ClientUiBridge {
     pub(super) fn poll_info_dialogs(&mut self) {
         let now = Instant::now();
         let now_unix = now_unix_secs();
+        let visible = !self.host.is_hidden() && !self.host.is_minimized();
 
-        // 1. Server Info modal lifecycle + 2s refresh
+        // 1. Server Info modal lifecycle + 2s refresh while visible
         if self.ui_state.dialog == DialogState::ServerInfo {
             let still_valid = self
                 .ui_state
@@ -396,7 +345,7 @@ impl ClientUiBridge {
             if !still_valid {
                 self.ui_state.dialog = DialogState::None;
                 self.info_poll.server_in_flight = false;
-            } else {
+            } else if visible {
                 self.ui_state.server_info.now_unix = now_unix;
                 let due = self
                     .info_poll
@@ -408,73 +357,50 @@ impl ClientUiBridge {
             }
         }
 
-        // 2. Client Info modal lifecycle + 2s refresh + live local voice stats
+        // 2. Client Info modal lifecycle + 2s refresh while visible + live local voice stats
         if self.ui_state.dialog == DialogState::ClientInfo {
             let active = self.ui_state.active_server().and_then(|srv| {
                 (srv.connected && srv.tab_id == self.ui_state.client_info.tab_id)
                     .then(|| srv.voice_channel_id > 0 || srv.active_call.is_some())
             });
-            let Some(in_voice) = active else {
-                self.ui_state.dialog = DialogState::None;
-                self.info_poll.client_in_flight = false;
-                return;
-            };
-            self.ui_state.client_info.now_unix = now_unix;
-            // Refresh live role chip from roster snapshot if it changed.
-            let live_role = self.ui_state.active_server().and_then(|srv| {
-                srv.members
-                    .iter()
-                    .find(|m| m.client_id == self.ui_state.client_info.client_id)
-                    .map(|m| (m.role_name.clone(), m.role_color_hex.clone()))
-            });
-            if let Some((role_name, role_color_hex)) = live_role {
-                self.ui_state.client_info.role_name = role_name;
-                self.ui_state.client_info.role_color_hex = role_color_hex;
-            }
-            if !self.info_poll.client_in_flight {
-                let due = self
-                    .info_poll
-                    .client_last_poll
-                    .is_none_or(|t| now.saturating_duration_since(t) >= DIALOG_POLL_INTERVAL);
-                if due {
-                    self.request_client_info_refresh();
-                } else {
-                    // Keep live audio level / peer stats fresh between server polls.
-                    let cid = self.ui_state.client_info.client_id.clone();
-                    let uid = self.ui_state.client_info.unique_id.clone();
-                    let is_self = self.ui_state.client_info.is_self;
-                    if let Some(&level) = self.ui_state.voice.user_levels.get(&uid)
-                        && !is_self
-                        && in_voice
-                        && level.is_finite()
-                    {
-                        self.ui_state.client_info.voice_stats.audio_level_pct =
-                            Some(f64::from(level.clamp(0.0, 1.0)) * 100.0);
+            if let Some(in_voice) = active {
+                if visible {
+                    self.ui_state.client_info.now_unix = now_unix;
+                    // Refresh live role chip from roster snapshot if it changed.
+                    let live_role = self.ui_state.active_server().and_then(|srv| {
+                        srv.members
+                            .iter()
+                            .find(|m| m.client_id == self.ui_state.client_info.client_id)
+                            .map(|m| (m.role_name.clone(), m.role_color_hex.clone()))
+                    });
+                    if let Some((role_name, role_color_hex)) = live_role {
+                        self.ui_state.client_info.role_name = role_name;
+                        self.ui_state.client_info.role_color_hex = role_color_hex;
                     }
-                    if let Some(peer) = self
-                        .ui_state
-                        .voice
-                        .peer_stats
-                        .iter()
-                        .find(|p| p.client_id == cid)
-                        && !is_self
-                        && in_voice
-                    {
-                        let total = peer.packets_received.saturating_add(peer.packets_lost);
-                        self.ui_state.client_info.voice_stats.loss_percent = Some(if total > 0 {
-                            (peer.packets_lost as f64 / total as f64) * 100.0
-                        } else {
-                            0.0
+                    if !self.info_poll.client_in_flight {
+                        let due = self.info_poll.client_last_poll.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= DIALOG_POLL_INTERVAL
                         });
-                        if peer.jitter_ms.is_finite() && peer.jitter_ms >= 0.0 {
-                            self.ui_state.client_info.voice_stats.jitter_ms = Some(peer.jitter_ms);
+                        if due {
+                            self.request_client_info_refresh();
+                        } else if !self.ui_state.client_info.is_self {
+                            // Keep live received voice stats & audio level current between polls.
+                            let cid = self.ui_state.client_info.client_id.clone();
+                            let uid = self.ui_state.client_info.unique_id.clone();
+                            self.ui_state.client_info.voice_stats = build_client_voice_stats(
+                                &self.ui_state.voice,
+                                in_voice,
+                                &cid,
+                                &uid,
+                                false,
+                                None,
+                            );
                         }
-                        self.ui_state.client_info.voice_stats.packets_received =
-                            Some(peer.packets_received);
-                        self.ui_state.client_info.voice_stats.packets_lost =
-                            Some(peer.packets_lost);
                     }
                 }
+            } else {
+                self.ui_state.dialog = DialogState::None;
+                self.info_poll.client_in_flight = false;
             }
         }
 
@@ -504,12 +430,13 @@ impl ClientUiBridge {
                     self.info_poll.inspector_last_poll = None;
                     self.ui_state.inspected_member_info = None;
                 }
-                let due = self
-                    .info_poll
-                    .inspector_last_poll
-                    .is_none_or(|t| now.saturating_duration_since(t) >= INSPECTOR_POLL_INTERVAL);
-                if due && !self.info_poll.inspector_in_flight {
-                    self.request_inspector_info_refresh(&target.0, &target.1);
+                if visible {
+                    let due = self.info_poll.inspector_last_poll.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= INSPECTOR_POLL_INTERVAL
+                    });
+                    if due && !self.info_poll.inspector_in_flight {
+                        self.request_inspector_info_refresh(&target.0, &target.1);
+                    }
                 }
             }
         }
@@ -517,29 +444,33 @@ impl ClientUiBridge {
 
     fn request_server_info_refresh(&mut self) {
         let tab_id = self.ui_state.server_info.tab_id.clone();
+        self.info_poll.server_last_poll = Some(Instant::now());
         if tab_id.is_empty() || !self.app.connected() {
+            self.ui_state.server_info.loading = false;
             return;
         }
         let self_cid = self.self_ids_for_tab(&tab_id, Some(&tab_id)).0;
         self.info_poll.server_seq = self.info_poll.server_seq.wrapping_add(1);
         let seq = self.info_poll.server_seq;
         self.info_poll.server_in_flight = true;
-        self.info_poll.server_last_poll = Some(Instant::now());
 
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         let spawned = self.spawn_task(async move {
-            let server = app.server_info_for_tab(&tab_id).await.map(Box::new);
-            let self_info = if self_cid.is_empty() {
-                None
-            } else {
-                Some(
-                    app.get_client_info_for_tab(&tab_id, &self_cid)
-                        .await
-                        .map(Box::new),
-                )
+            let server_fut = async { app.server_info_for_tab(&tab_id).await.map(Box::new) };
+            let self_fut = async {
+                if self_cid.is_empty() {
+                    None
+                } else {
+                    Some(
+                        app.get_client_info_for_tab(&tab_id, &self_cid)
+                            .await
+                            .map(Box::new),
+                    )
+                }
             };
+            let (server, self_info) = tokio::join!(server_fut, self_fut);
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(
                     BridgeAsyncOutcome::ServerInfoLoaded {
@@ -554,19 +485,21 @@ impl ClientUiBridge {
         });
         if !spawned {
             self.info_poll.server_in_flight = false;
+            self.ui_state.server_info.loading = false;
         }
     }
 
     fn request_client_info_refresh(&mut self) {
         let tab_id = self.ui_state.client_info.tab_id.clone();
         let client_id = self.ui_state.client_info.client_id.clone();
+        self.info_poll.client_last_poll = Some(Instant::now());
         if tab_id.is_empty() || client_id.is_empty() || !self.app.connected() {
+            self.ui_state.client_info.loading = false;
             return;
         }
         self.info_poll.client_seq = self.info_poll.client_seq.wrapping_add(1);
         let seq = self.info_poll.client_seq;
         self.info_poll.client_in_flight = true;
-        self.info_poll.client_last_poll = Some(Instant::now());
 
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
@@ -590,17 +523,18 @@ impl ClientUiBridge {
         });
         if !spawned {
             self.info_poll.client_in_flight = false;
+            self.ui_state.client_info.loading = false;
         }
     }
 
     fn request_inspector_info_refresh(&mut self, tab_id: &str, client_id: &str) {
+        self.info_poll.inspector_last_poll = Some(Instant::now());
         if tab_id.is_empty() || client_id.is_empty() || !self.app.connected() {
             return;
         }
         self.info_poll.inspector_seq = self.info_poll.inspector_seq.wrapping_add(1);
         let seq = self.info_poll.inspector_seq;
         self.info_poll.inspector_in_flight = true;
-        self.info_poll.inspector_last_poll = Some(Instant::now());
 
         let tab_id = tab_id.to_owned();
         let client_id = client_id.to_owned();
@@ -723,6 +657,7 @@ impl ClientUiBridge {
 
         match result {
             Ok(resp) => {
+                let stats_disclosed = connection_stats_disclosed(&resp);
                 info.error = None;
                 if !resp.nickname.is_empty() {
                     info.nickname = sanitize_display_text(&resp.nickname);
@@ -732,13 +667,18 @@ impl ClientUiBridge {
                 }
                 info.client_version = sanitize_display_text(&resp.client_version);
                 info.connected_at = (resp.connected_at > 0).then_some(resp.connected_at);
-                info.idle_seconds = (resp.idle_seconds >= 0).then_some(resp.idle_seconds);
+                info.idle_seconds =
+                    (stats_disclosed && resp.idle_seconds >= 0).then_some(resp.idle_seconds);
                 info.ping_ms = (resp.ping_ms >= 0).then_some(resp.ping_ms);
                 info.ip = resp.ip;
                 info.port = resp.port;
                 info.transport = resp.transport;
-                info.bytes_in = non_neg_u64(resp.bytes_in);
-                info.bytes_out = non_neg_u64(resp.bytes_out);
+                info.bytes_in = stats_disclosed
+                    .then(|| non_neg_u64(resp.bytes_in))
+                    .flatten();
+                info.bytes_out = stats_disclosed
+                    .then(|| non_neg_u64(resp.bytes_out))
+                    .flatten();
                 info.voice_stats = build_client_voice_stats(
                     &voice,
                     in_voice,
@@ -807,6 +747,7 @@ impl ClientUiBridge {
             is_self,
             resp.voice_diagnostics.as_ref(),
         );
+        let stats_disclosed = connection_stats_disclosed(&resp);
         self.ui_state.inspected_member_info = Some(ClientInfoDialogState {
             tab_id,
             client_id,
@@ -817,13 +758,17 @@ impl ClientUiBridge {
             error: None,
             client_version: sanitize_display_text(&resp.client_version),
             connected_at: (resp.connected_at > 0).then_some(resp.connected_at),
-            idle_seconds: (resp.idle_seconds >= 0).then_some(resp.idle_seconds),
+            idle_seconds: (stats_disclosed && resp.idle_seconds >= 0).then_some(resp.idle_seconds),
             ping_ms: (resp.ping_ms >= 0).then_some(resp.ping_ms),
             ip: resp.ip,
             port: resp.port,
             transport: resp.transport,
-            bytes_in: non_neg_u64(resp.bytes_in),
-            bytes_out: non_neg_u64(resp.bytes_out),
+            bytes_in: stats_disclosed
+                .then(|| non_neg_u64(resp.bytes_in))
+                .flatten(),
+            bytes_out: stats_disclosed
+                .then(|| non_neg_u64(resp.bytes_out))
+                .flatten(),
             voice_stats,
             now_unix: now_unix_secs(),
             ..ClientInfoDialogState::default()
@@ -1227,10 +1172,33 @@ mod tests {
         assert_eq!(ci.bytes_in, Some(65_536));
         assert_eq!(ci.bytes_out, Some(131_072));
         assert_eq!(ci.local_note, "Squad lead (editing)");
-        assert_eq!(ci.voice_stats.jitter_buffer_ms, Some(42.0));
-        assert_eq!(ci.voice_stats.concealment_events, Some(3));
+        // Remote member's own VoiceDiagnostics receiver tracks (what Bob hears from others)
+        // must NEVER be mixed into our local "Voice (received here)" stats for Bob.
+        assert_eq!(ci.voice_stats.jitter_buffer_ms, None);
+        assert_eq!(ci.voice_stats.concealment_events, None);
         assert_eq!(ci.voice_stats.packets_received, Some(950));
         assert_eq!(ci.voice_stats.packets_lost, Some(50));
+        assert_eq!(ci.voice_stats.bitrate_bps, Some(48_000));
+
+        // Withheld VIEW_CONNECTION_INFO (connected_at=0, transport="", bytes=0, idle=0)
+        // must yield None instead of fake zero idle time / zero traffic.
+        bridge.apply_async_outcome(BridgeAsyncOutcome::ClientInfoLoaded {
+            tab_id: "tab-a".to_owned(),
+            client_id: "cid-bob".to_owned(),
+            seq,
+            result: Ok(Box::new(ClientInfoResponse {
+                client_version: "0.7.70".to_owned(),
+                client_id: "cid-bob".to_owned(),
+                unique_id: "uid-bob".to_owned(),
+                nickname: "Bob".to_owned(),
+                ping_ms: 31,
+                ..ClientInfoResponse::default()
+            })),
+        });
+        assert_eq!(bridge.ui_state.client_info.connected_at, None);
+        assert_eq!(bridge.ui_state.client_info.idle_seconds, None);
+        assert_eq!(bridge.ui_state.client_info.bytes_in, None);
+        assert_eq!(bridge.ui_state.client_info.bytes_out, None);
 
         // SaveUserNote persists to settings; empty string removes the entry.
         bridge.dispatch_ui_action(UiAction::SaveUserNote {
@@ -1273,8 +1241,106 @@ mod tests {
         assert_eq!(insp.client_version, "0.7.70");
         assert_eq!(insp.ping_ms, Some(31));
 
-        bridge.ui_state.servers[0].details_open = false;
+        // Disconnecting while BOTH ClientInfo and inspector are open closes ClientInfo AND
+        // clears inspected_member_info on the same drain_events pass.
+        bridge.ui_state.dialog = DialogState::ClientInfo;
+        bridge.ui_state.client_info.tab_id = "tab-a".to_owned();
+        bridge.ui_state.servers[0].connected = false;
         bridge.drain_events();
+        assert_eq!(bridge.ui_state.dialog, DialogState::None);
         assert!(bridge.ui_state.inspected_member_info.is_none());
+    }
+
+    #[test]
+    fn multi_session_client_info_and_self_voice_stats_scoping() {
+        let mut bridge = test_bridge();
+        // Add a second session for Bob with the same unique_id ("uid-bob").
+        bridge.ui_state.servers[0].members.push(MemberEntry {
+            unique_id: "uid-bob".to_owned(),
+            client_id: "cid-bob-mobile".to_owned(),
+            nickname: "Bob (Mobile)".to_owned(),
+            voice_channel_id: 1,
+            on_mobile: true,
+            ..MemberEntry::default()
+        });
+
+        // Clicking the 2nd session must resolve to "cid-bob-mobile", NOT the earlier "cid-bob".
+        bridge.dispatch_ui_action(UiAction::OpenClientInfo {
+            client_id: "cid-bob-mobile".to_owned(),
+            unique_id: "uid-bob".to_owned(),
+            nickname: "Bob (Mobile)".to_owned(),
+        });
+        assert_eq!(bridge.ui_state.client_info.client_id, "cid-bob-mobile");
+        assert_eq!(bridge.ui_state.client_info.nickname, "Bob (Mobile)");
+
+        // Self outgoing voice stats must NOT pull inbound jitter_ms or total transport kbps_out.
+        bridge.ui_state.voice.network.jitter_ms = 14.5;
+        bridge.ui_state.voice.network.kbps_out = 2500;
+        let self_stats = super::build_client_voice_stats(
+            &bridge.ui_state.voice,
+            true,
+            "cid-alice",
+            "uid-alice",
+            true,
+            None,
+        );
+        assert_eq!(self_stats.jitter_ms, None);
+        assert_eq!(self_stats.bitrate_bps, None);
+        assert!(self_stats.status_note.is_some());
+
+        // Not in voice: never leaks remote VoiceDiagnostics under "Voice (received here)".
+        let remote_diag = VoiceDiagnostics {
+            client_report: Some(VoiceClientReport {
+                report: VoiceTelemetry {
+                    tracks: vec![VoiceReceiverDiagnostics {
+                        publisher_id: "cid-carol".to_owned(),
+                        loss_percent: Some(9.5),
+                        jitter_ms: Some(12.0),
+                        buffer_ms: Some(50.0),
+                        ..VoiceReceiverDiagnostics::default()
+                    }],
+                    ..VoiceTelemetry::default()
+                },
+                ..VoiceClientReport::default()
+            }),
+            ..VoiceDiagnostics::default()
+        };
+        let off_voice = super::build_client_voice_stats(
+            &bridge.ui_state.voice,
+            false,
+            "cid-bob",
+            "uid-bob",
+            false,
+            Some(&remote_diag),
+        );
+        assert_eq!(off_voice.loss_percent, None);
+        assert_eq!(off_voice.jitter_ms, None);
+        assert_eq!(off_voice.jitter_buffer_ms, None);
+        assert_eq!(
+            off_voice.status_note.as_deref(),
+            Some("No active voice session")
+        );
+
+        // Local toggle-deafen while server_deafened=true preserves server_deafened and
+        // never clobbers self_deafened.
+        if let Some(me) = bridge.ui_state.servers[0]
+            .members
+            .iter_mut()
+            .find(|m| m.is_self)
+        {
+            me.server_deafened = true;
+            me.deafened = true;
+            me.self_deafened = false;
+        }
+        bridge.dispatch_ui_action(UiAction::ToggleDeafen);
+        bridge.dispatch_ui_action(UiAction::ToggleDeafen);
+        let me = bridge.ui_state.servers[0]
+            .members
+            .iter()
+            .find(|m| m.is_self)
+            .unwrap();
+        assert!(!me.self_deafened);
+        assert!(me.server_deafened);
+        assert!(me.deafened);
     }
 }
