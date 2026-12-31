@@ -12,6 +12,7 @@ use noxa_client::security::hotkeyspec::validate_hotkey_spec;
 use noxa_client::settings::{
     Settings, merge_settings_edit, normalize_settings, valid_overlay_color, validate_settings,
 };
+use noxa_client::{BenchmarkResult, ERR_CONNECTION_BENCHMARK_E2EE_RUNTIME};
 use noxa_ui::{
     DialogState, IdentityBackupFile, LocalIdentityItem, SettingsTab, SpeechLocale, ThemeId,
     ToastTone, UiAction,
@@ -280,6 +281,26 @@ pub(super) fn format_control_benchmark_report(report: &ControlBenchmarkReport) -
         report.samples_ms.len(),
         report.security
     )
+}
+
+fn format_voice_benchmark(outcome: &Result<BenchmarkResult, String>) -> String {
+    match outcome {
+        Ok(r) if r.returned > 0 => {
+            let lost = r.unreturned as f64 * 100.0 / r.sent.max(1) as f64;
+            let time = r.round_trip.map_or_else(String::new, |t| {
+                format!(" • RTT {:.0} ms, 95% below {:.0} ms", t.p50, t.p95)
+            });
+            format!(
+                "Voice path: {}/{} test packets came back ({lost:.1}% loss){time}",
+                r.returned, r.sent
+            )
+        }
+        Ok(r) => format!("Voice path: none of {} test packets came back", r.sent),
+        Err(err) if err == ERR_CONNECTION_BENCHMARK_E2EE_RUNTIME => {
+            "Voice path: not tested, because this server only takes encrypted voice".to_owned()
+        }
+        Err(err) => format!("Voice path: {}", noxa_ui::redact_error_secrets(err)),
+    }
 }
 
 impl ClientUiBridge {
@@ -1030,7 +1051,14 @@ impl ClientUiBridge {
         let tid = tab_id.clone();
         if !self.spawn_task(async move {
             let summary = match app.probe_tab_rtt_samples(&tid, 5).await {
-                Ok(report) => format_control_benchmark_report(&report),
+                Ok(report) => {
+                    let voice = app.run_voice_benchmark(&tid).await;
+                    format!(
+                        "{}\n{}",
+                        format_control_benchmark_report(&report),
+                        format_voice_benchmark(&voice)
+                    )
+                }
                 Err(err) => format!("Benchmark failed: {}", noxa_ui::redact_error_secrets(&err)),
             };
             let _ = tx
@@ -1310,6 +1338,26 @@ mod tests {
             vec!["u-spammer".to_owned()],
             "concurrent background writes must survive Settings save"
         );
+    }
+
+    #[test]
+    fn the_voice_test_says_what_it_measured_or_why_it_could_not() {
+        let timing = |p50, p95| noxa_client::BenchmarkTiming { p50, p95, max: p95 };
+        let mut result = BenchmarkResult {
+            sent: 1000,
+            returned: 990,
+            unreturned: 10,
+            round_trip: Some(timing(21.4, 38.0)),
+            ..BenchmarkResult::default()
+        };
+        assert_eq!(
+            format_voice_benchmark(&Ok(result.clone())),
+            "Voice path: 990/1000 test packets came back (1.0% loss) • RTT 21 ms, 95% below 38 ms"
+        );
+        result.returned = 0;
+        assert!(format_voice_benchmark(&Ok(result)).contains("none of 1000"));
+        let refused = Err(ERR_CONNECTION_BENCHMARK_E2EE_RUNTIME.to_owned());
+        assert!(format_voice_benchmark(&refused).contains("only takes encrypted voice"));
     }
 
     #[test]

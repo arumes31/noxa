@@ -1172,6 +1172,38 @@ async fn connection_benchmark_scoping_e2ee_rejection_and_error_sanitization() {
     assert!(!final_st.error.contains("secret-credential"));
 }
 
+#[tokio::test]
+async fn a_benchmark_run_waits_for_its_result_or_reason() {
+    let cm = ConnManager::new(ConnConfig {
+        heartbeat_interval: Duration::ZERO,
+        ..Default::default()
+    });
+    let (_ep, _srv) = attach_duplex(&cm);
+    cm.set_tls_metadata_for_test(true, &"ab".repeat(32), false);
+    let run = async |caps: ConnCapabilities, fail: Option<&str>| {
+        let model = AUTHORIZATION_MODEL_ROLES_V1;
+        cm.configure_session_for_test("127.0.0.1:9987", "c1", "u1", "d1", model, caps);
+        let manager = ConnectionBenchmarkManager::new(Arc::new(StubBenchmarkRunner {
+            fail_with: fail.map(str::to_owned),
+            seen_opts: Arc::new(Mutex::new(None)),
+            wait_cancel: false,
+        }));
+        manager
+            .run("a", Arc::clone(&cm), Zeroizing::new(String::new()))
+            .await
+    };
+    let plain = ConnCapabilities::default();
+    assert_eq!(run(plain, None).await, Ok(BenchmarkResult::default()));
+    let refused = run(plain, Some("dial 10.0.0.1")).await.unwrap_err();
+    assert!(refused.contains("Echo Test") && !refused.contains("10.0.0.1"));
+    let encrypted = ConnCapabilities {
+        media_e2ee: true,
+        ..plain
+    };
+    let refused = run(encrypted, None).await.unwrap_err();
+    assert_eq!(refused, noxa_client::ERR_CONNECTION_BENCHMARK_E2EE_RUNTIME);
+}
+
 // --- 7. Session Control (Shield, Lobby Privacy, ServerConfig, SessionInfo, Member Ack) ---
 
 #[tokio::test]

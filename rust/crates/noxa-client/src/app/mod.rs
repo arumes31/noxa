@@ -28,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
+use noxa_connectionbenchmark::BenchmarkResult;
 use noxa_netproto::{
     AvatarData, ChatSend, ClientInfoQuery, ClientInfoResponse, DEVICE_ACTION_LIST,
     DEVICE_ACTION_REVOKE, DeviceInfo, DeviceResult, IceCandidate, IceServer, JoinChannel,
@@ -59,7 +60,9 @@ use crate::identity_local_data::DeletionFence;
 use crate::ratchet::{ConversationSendResult, RatchetConsumer};
 use crate::runtime::media_control::media_control;
 use crate::runtime::session_control::{join_channel_acknowledged, move_client_acknowledged};
-use crate::runtime::{BoxFuture, ConnManager, EventSink, QuicDialer, connection_security};
+use crate::runtime::{
+    BoxFuture, ConnManager, ConnectionBenchmarkManager, EventSink, QuicDialer, connection_security,
+};
 use crate::security::log_redaction::redact_log_secrets;
 use crate::security::logrotate::DailyLogCache;
 use crate::security::srv::{SrvLookupFn, server_address};
@@ -1509,6 +1512,24 @@ impl App {
             attempted,
             security,
         })
+    }
+
+    /// Sends test sound to the server's echo channel for 20 seconds. A separate
+    /// guest session does it, so the user's channel and microphone stay as they
+    /// are. Fails with [`ERR_CONNECTION_BENCHMARK_E2EE_RUNTIME`] when the server
+    /// takes encrypted voice only.
+    pub async fn run_voice_benchmark(&self, tab_id: &str) -> Result<BenchmarkResult, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        let password = {
+            let st = self.tabs_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let tab = st.tabs.get(tab_id).filter(|t| Arc::ptr_eq(&t.cm, &cm));
+            tab.and_then(|t| t.login_passwords.as_ref())
+                .map(|p| p.server_password.clone())
+                .unwrap_or_default()
+        };
+        ConnectionBenchmarkManager::default()
+            .run(tab_id, cm, Zeroizing::new(password))
+            .await
     }
 
     /// Returns the active tab's MOTD (`MOTD`).
