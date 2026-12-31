@@ -2338,6 +2338,12 @@ fn listeners_get_the_capture_clock_of_the_speaker() {
         std::thread::sleep(Duration::from_millis(20));
         if !arrived {
             arrived = sources.mapping("alice", ssrc, now_time()).is_some();
+            if arrived {
+                // Real reports come once a second, like those to the listener.
+                // In step with them they would replace the shifted clock each time.
+                let speaker = voice.engine().peer_connection("alice").unwrap();
+                speaker.set_on_rtcp(Arc::new(|_| {}));
+            }
             continue;
         }
         let now = now_time();
