@@ -340,7 +340,7 @@ impl FileIdentity {
 pub(crate) struct FileFacts {
     /// Hash of device and file number, which is all a handle is hashed from.
     object: u64,
-    size: u64,
+    pub(crate) size: u64,
     modified: SystemTime,
 }
 

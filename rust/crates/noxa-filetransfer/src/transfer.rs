@@ -18,8 +18,9 @@ use tokio::sync::watch;
 use crate::authorization::RequestContext;
 use crate::error::Error;
 use crate::fs_confined::{
-    BlobRoot, ENCRYPTED_NAME_LEN, ENCRYPTED_SUFFIX, LEGACY_PARTIAL_PREFIX, MAX_FILE_VERSIONS,
-    blob_path, hex_encode, is_encrypted_attachment, random_hex, rel_parent, split_blob_path,
+    BlobRoot, ENCRYPTED_NAME_LEN, ENCRYPTED_SUFFIX, FileFacts, LEGACY_PARTIAL_PREFIX,
+    MAX_FILE_VERSIONS, blob_path, hex_encode, is_encrypted_attachment, random_hex, rel_parent,
+    split_blob_path,
 };
 use crate::protocol::{
     CHUNK_SIZE, DigestMsg, FRAME_CHUNK, FRAME_DIGEST, FRAME_INIT, INIT_FRAME_LIMIT, InitMsg,
@@ -33,6 +34,46 @@ use crate::store_trait::FileStore;
 /// Bounds final status frame writes and half-close shutdowns so stalled or
 /// unresponsive peers can never wedge connection slots or `Server::close()`.
 const STATUS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Stored files whose bytes were found to match an upload.
+#[derive(Default)]
+struct StoredCopies(Vec<(String, FileFacts)>);
+
+impl StoredCopies {
+    /// Whether `path` was read and is still the same file.
+    async fn unchanged(&self, root: &Arc<BlobRoot>, path: &str) -> bool {
+        let Some((path, facts)) = self.0.iter().find(|(p, _)| p == path).cloned() else {
+            return false;
+        };
+        let root = Arc::clone(root);
+        tokio::task::spawn_blocking(move || {
+            root.open_regular_blob(&path)
+                .and_then(|f| FileFacts::from_file(&f))
+                .is_ok_and(|now| now == facts)
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+/// Reads the file at `path`; `None` unless it has this size and SHA-256.
+fn verified_facts(root: &BlobRoot, path: &str, size: i64, sum: &str) -> Option<FileFacts> {
+    let mut file = root.open_regular_blob(path).ok()?;
+    let facts = FileFacts::from_file(&file).ok()?;
+    if u64::try_from(size).ok()? != facts.size {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        match file.read(&mut buf).ok()? {
+            0 => break,
+            n => hash.update(&buf[..n]),
+        }
+    }
+    let still = FileFacts::from_file(&file).ok()?;
+    (hex_encode(&hash.finalize()) == sum && still == facts).then_some(facts)
+}
 
 /// Bounds DB rollback/cleanup calls in version rotation so a stalled store
 /// cannot hold `file_ops_mu` indefinitely.
@@ -594,6 +635,11 @@ impl<S: FileStore> Server<S> {
             let tmp_inner = tmp_path.clone();
             let final_inner = final_path.clone();
             let sum_inner = sum.clone();
+            // Reading a large file must hold up neither other file changes nor
+            // a kick of this user, so it comes before both locks.
+            let stored_copies = this
+                .verify_stored_copies(&tr, &root, &final_path, size, &sum)
+                .await;
 
             let res = this
                 .with_transfer_access(RequestContext::new(), &tr, move |ctx| {
@@ -608,6 +654,7 @@ impl<S: FileStore> Server<S> {
                                 size,
                                 &sum_inner,
                                 resumable,
+                                &stored_copies,
                             )
                             .await
                     })
@@ -625,6 +672,54 @@ impl<S: FileStore> Server<S> {
         .map_err(|e| Error::other(format!("finalizing file task failed: {e}")))?
     }
 
+    /// Reads the stored files that already hold the content of an upload: the
+    /// one it replaces and the one it could be linked to. What the store says
+    /// may change until the upload takes the file lock; then the copy is simply
+    /// not used.
+    async fn verify_stored_copies(
+        &self,
+        tr: &Transfer,
+        root: &Arc<BlobRoot>,
+        final_path: &str,
+        size: i64,
+        sum: &str,
+    ) -> StoredCopies {
+        let lookup = async {
+            let (channel, folder, name) = (tr.channel_id, &tr.folder, &tr.name);
+            let current = self.store.get_file(channel, folder, name).await;
+            let same = self
+                .store
+                .find_file_by_sha(channel, sum, folder, name)
+                .await;
+            let replaced = current
+                .is_ok_and(|rec| rec.sha256 == sum)
+                .then(|| final_path.to_owned());
+            let linkable = same
+                .ok()
+                .flatten()
+                .map(|rec| blob_path(channel, &rec.folder, &rec.name));
+            [replaced, linkable]
+        };
+        let paths = tokio::time::timeout(ROTATION_STORE_TIMEOUT, lookup)
+            .await
+            .unwrap_or_default();
+        let (root, sum) = (Arc::clone(root), sum.to_owned());
+        tokio::task::spawn_blocking(move || {
+            StoredCopies(
+                paths
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|path| {
+                        let facts = verified_facts(&root, &path, size, &sum)?;
+                        Some((path, facts))
+                    })
+                    .collect(),
+            )
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn finalize_upload_authorized(
         self: &Arc<Self>,
@@ -636,6 +731,7 @@ impl<S: FileStore> Server<S> {
         size: i64,
         sum: &str,
         resumable: bool,
+        stored_copies: &StoredCopies,
     ) -> Result<(), Error> {
         let _ops_write = Arc::clone(&self.file_ops_mu).write_owned().await;
         let store_timeout = self
@@ -715,33 +811,7 @@ impl<S: FileStore> Server<S> {
         if let Some(ref cur_rec) = cur
             && cur_rec.sha256 == sum
         {
-            let root_stat = Arc::clone(root);
-            let fp = final_path.to_owned();
-            let expected_sum = sum.to_owned();
-            let expected_size = u64::try_from(size).ok();
-            let same_content = tokio::task::spawn_blocking(move || {
-                let Ok(mut f) = root_stat.open_regular_blob(&fp) else {
-                    return false;
-                };
-                let Ok(meta) = f.metadata() else {
-                    return false;
-                };
-                if expected_size.is_some_and(|s| meta.len() != s) {
-                    return false;
-                }
-                let mut h = Sha256::new();
-                let mut buf = [0u8; 32 * 1024];
-                loop {
-                    match f.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => h.update(&buf[..n]),
-                        Err(_) => return false,
-                    }
-                }
-                hex_encode(&h.finalize()) == expected_sum
-            })
-            .await
-            .unwrap_or(false);
+            let same_content = stored_copies.unchanged(root, final_path).await;
             if same_content {
                 cleanup_tmp(self, root, tmp_path).await;
                 let add_res = tokio::time::timeout(
@@ -826,47 +896,22 @@ impl<S: FileStore> Server<S> {
         .await;
         if let Ok(Some(ex)) = dedup_res {
             let existing_path = blob_path(tr.channel_id, &ex.folder, &ex.name);
-            let root_dedup = Arc::clone(root);
-            let fp = final_path.to_owned();
-            let tp = tmp_path.to_owned();
-            let expected_sum = sum.to_owned();
-            let expected_size = u64::try_from(size).ok();
-            linked = tokio::task::spawn_blocking(move || {
-                // Verify the deduplication candidate's actual on-disk size and
-                // SHA-256 before hard-linking and discarding our verified temp
-                // upload so a corrupted or truncated peer blob can never be
-                // silently propagated.
-                let Ok(mut f) = root_dedup.open_regular_blob(&existing_path) else {
-                    return false;
-                };
-                let Ok(meta) = f.metadata() else {
-                    return false;
-                };
-                if expected_size.is_some_and(|s| meta.len() != s) {
-                    return false;
-                }
-                let mut h = Sha256::new();
-                let mut buf = [0u8; 32 * 1024];
-                loop {
-                    match f.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => h.update(&buf[..n]),
-                        Err(_) => return false,
+            // Only a copy whose bytes were just read may stand in for the
+            // verified upload, so a damaged one never spreads.
+            if stored_copies.unchanged(root, &existing_path).await {
+                let root_dedup = Arc::clone(root);
+                let fp = final_path.to_owned();
+                let tp = tmp_path.to_owned();
+                linked = tokio::task::spawn_blocking(move || {
+                    let linked = root_dedup.hard_link(&existing_path, &fp).is_ok();
+                    if linked {
+                        let _ = root_dedup.remove_file(&tp);
                     }
-                }
-                drop(f);
-                if hex_encode(&h.finalize()) != expected_sum {
-                    return false;
-                }
-                if root_dedup.hard_link(&existing_path, &fp).is_ok() {
-                    let _ = root_dedup.remove_file(&tp);
-                    true
-                } else {
-                    false
-                }
-            })
-            .await
-            .unwrap_or(false);
+                    linked
+                })
+                .await
+                .unwrap_or(false);
+            }
         }
         if !linked {
             let root_mv = Arc::clone(root);

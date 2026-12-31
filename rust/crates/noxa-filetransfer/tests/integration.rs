@@ -2297,6 +2297,7 @@ struct GatedStore {
     list_folders_release: Option<Arc<Notify>>,
     add_file_entered: Option<Arc<Notify>>,
     add_file_release: Option<Arc<Notify>>,
+    content_lookups: AtomicUsize,
 }
 
 impl FileStore for GatedStore {
@@ -2406,6 +2407,7 @@ impl FileStore for GatedStore {
         excl_folder: &'a str,
         excl_name: &'a str,
     ) -> BoxFuture<'a, Result<Option<FileRecord>, Error>> {
+        self.content_lookups.fetch_add(1, Ordering::SeqCst);
         self.inner
             .find_file_by_sha(channel_id, sha256, excl_folder, excl_name)
     }
@@ -2452,6 +2454,7 @@ async fn cr_delete_folder_barrier_blocks_new_uploads_during_drain_and_allows_aft
         list_folders_release: Some(Arc::clone(&release)),
         add_file_entered: None,
         add_file_release: None,
+        content_lookups: AtomicUsize::new(0),
     });
     let srv = Server::new(
         Config {
@@ -2547,6 +2550,7 @@ async fn cr_finalize_upload_is_cancel_safe_and_bounds_stalled_add_file() {
         list_folders_release: None,
         add_file_entered: Some(Arc::clone(&entered)),
         add_file_release: Some(Arc::clone(&release)),
+        content_lookups: AtomicUsize::new(0),
     });
     let srv = Server::new(
         Config {
@@ -2943,6 +2947,7 @@ async fn cr_detached_finalizer_keeps_auth_lease_and_blocks_server_close() {
         list_folders_release: None,
         add_file_entered: Some(Arc::clone(&entered)),
         add_file_release: Some(Arc::clone(&release)),
+        content_lookups: AtomicUsize::new(0),
     });
     let srv = Server::new(
         Config {
@@ -3246,4 +3251,126 @@ async fn a_stalled_upload_is_told_why_and_keeps_its_bytes() {
     assert_eq!(kept, half.len() as u64);
     srv.close().await;
     handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn stored_copies_are_read_before_the_file_lock_and_checked_under_it() {
+    let dir = TempDir::new("copies");
+    fs::create_dir_all(dir.path().join("7")).unwrap();
+    let body = b"the same content twice";
+    fs::write(dir.path().join("7/first.txt"), body).unwrap();
+    let inner = FakeFileStore::new();
+    inner
+        .add_file(FileRecord {
+            id: 0,
+            channel_id: 7,
+            folder: String::new(),
+            name: "first.txt".into(),
+            size: body.len() as i64,
+            sha256: sha256_hex(body),
+            uploader: "u1".into(),
+            encrypted: false,
+            uploaded_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let store = Arc::new(GatedStore {
+        inner,
+        list_folders_entered: None,
+        list_folders_release: None,
+        add_file_entered: Some(Arc::clone(&entered)),
+        add_file_release: Some(Arc::clone(&release)),
+        content_lookups: AtomicUsize::new(0),
+    });
+    let srv = Server::new(
+        Config {
+            root_dir: dir.path().clone(),
+            ..Config::default()
+        },
+        Arc::clone(&store),
+    );
+    let slow_body = b"this one holds the file lock";
+    let mut clients = Vec::new();
+    for (name, body) in [("slow.txt", &slow_body[..]), ("second.txt", &body[..])] {
+        let size = body.len() as i64;
+        let (transfer_id, token) = srv
+            .init_upload(&RequestContext::new(), 7, "", name, size, "u1", 0)
+            .await
+            .unwrap();
+        let (mut client, served) = tokio::io::duplex(4096);
+        let conn = Arc::clone(&srv);
+        tokio::spawn(async move { conn.serve_external_conn(served, "127.0.0.1:50000").await });
+        let init = InitMsg {
+            token,
+            transfer_id,
+            offset: 0,
+        };
+        write_json_async(&mut client, FRAME_INIT, &init)
+            .await
+            .unwrap();
+        write_frame_async(&mut client, FRAME_CHUNK, body)
+            .await
+            .unwrap();
+        clients.push((client, sha256_hex(body)));
+    }
+    // Let both files arrive: opening them needs the file lock too.
+    let arrived = || {
+        let files = fs::read_dir(dir.path().join("7")).unwrap().flatten();
+        files
+            .filter(|f| fs::metadata(f.path()).unwrap().len() > 0)
+            .count()
+            == 3
+    };
+    for _ in 0..500 {
+        if arrived() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(arrived());
+
+    let [(slow, slow_sum), (second, second_sum)] = &mut clients[..] else {
+        unreachable!()
+    };
+    let locked = entered.notified();
+    let digest = DigestMsg {
+        sha256: slow_sum.clone(),
+    };
+    write_json_async(slow, FRAME_DIGEST, &digest).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), locked)
+        .await
+        .unwrap();
+    let before = store.content_lookups.load(Ordering::SeqCst);
+    let digest = DigestMsg {
+        sha256: second_sum.clone(),
+    };
+    write_json_async(second, FRAME_DIGEST, &digest)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.content_lookups.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the stored copy waited for the file lock");
+
+    // The copy is damaged after it was read and before it could be linked.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let damaged = vec![b'x'; body.len()];
+    fs::write(dir.path().join("7/damaged"), &damaged).unwrap();
+    fs::rename(dir.path().join("7/damaged"), dir.path().join("7/first.txt")).unwrap();
+    let done = async { (read_status(slow).await, read_status(second).await) };
+    let release_all = async {
+        loop {
+            release.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        (slow, second) = done => assert!(slow.ok && second.ok),
+        () = release_all => unreachable!(),
+    }
+    assert_eq!(fs::read(dir.path().join("7/second.txt")).unwrap(), body);
 }
