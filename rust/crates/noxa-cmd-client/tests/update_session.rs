@@ -574,13 +574,15 @@ async fn the_real_program_signs_in_again() {
         .expect("ready");
     // The file goes when the last tab has its drafts back.
     let end = tokio::time::Instant::now() + Duration::from_secs(40);
-    while before.dir.join(DRAFTS).exists() {
+    // A server counts a request a moment after the client got its answer.
+    while before.dir.join(DRAFTS).exists()
+        || seen(&before.a.0) <= earlier.0
+        || seen(&before.b.0) <= earlier.1
+    {
         assert!(updated.0.try_wait().unwrap().is_none(), "the client ended");
         assert!(tokio::time::Instant::now() < end, "not signed in again");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(seen(&before.a.0) > earlier.0);
-    assert!(seen(&before.b.0) > earlier.1);
     drop(updated);
     before.stop().await;
 }
