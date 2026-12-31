@@ -79,7 +79,8 @@ fn message_layout_fingerprint(
     grouped: bool,
     bubble_mode: bool,
     editing: bool,
-    previews: bool,
+    // Whether the message has cards, and whether its video is playing.
+    previews: (bool, bool),
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     msg.is_system.hash(&mut h);
@@ -353,6 +354,7 @@ pub(super) fn render_chat_body_and_composer(
     let private = bubble_mode || srv.center_mode == CenterViewMode::DirectMessages;
     let mut previews = std::mem::take(&mut srv.link_previews);
     let show_previews = previews.enabled && !private;
+    let playing = previews.player.as_ref().map(|p| p.message_id);
     let mut no_previews = LinkPreviews::default();
 
     let older = srv.older_messages;
@@ -373,7 +375,7 @@ pub(super) fn render_chat_body_and_composer(
             grouped,
             bubble_mode,
             editing == Some(msg.id),
-            show_previews,
+            (show_previews, playing == Some(msg.id)),
         );
         let h = cache
             .heights
@@ -409,13 +411,23 @@ pub(super) fn render_chat_body_and_composer(
         .accessibility_role(Role::List)
         .accessibility_label("Message history");
 
+    let reveal = std::mem::take(&mut previews.reveal_player)
+        .then(|| {
+            (0..visible_count).find(|&pos| {
+                let index = filtered_indices.as_ref().map_or(pos, |v| v[pos]);
+                playing == Some(srv.messages[index].id)
+            })
+        })
+        .flatten();
     let mut height_changed = false;
     let mut open_thread_local: Option<u64> = None;
 
     let mut retry_older = false;
     let scrolled = ui.scope_builder(list_builder, |ui| {
         let mut area = ScrollArea::vertical();
-        if let Some(by) = moved {
+        if let Some(pos) = reveal {
+            area = area.vertical_scroll_offset(offsets[pos]);
+        } else if let Some(by) = moved {
             // The new place can lie past the end of the old content; without this
             // the area takes it for a pull over the edge and springs back.
             ui.spacing_mut().scroll.kinetic.rubber_band = false;
@@ -425,7 +437,8 @@ pub(super) fn render_chat_body_and_composer(
         area.id_salt(cache_id)
             .max_height(log_height)
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
+            // At the bottom, this would win over the offset above.
+            .stick_to_bottom(reveal.is_none())
             .show_viewport(ui, |ui, viewport| {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(h_margin, LOG_MARGIN as i8))
@@ -524,7 +537,7 @@ pub(super) fn render_chat_body_and_composer(
                                 grouped,
                                 bubble_mode,
                                 editing == Some(msg.id),
-                                show_previews,
+                                (show_previews, playing == Some(msg.id)),
                             );
                             let prev = cache.heights.insert(msg.id, (fp, measured));
                             if prev.map(|(_, h)| (h - measured).abs()).unwrap_or(10.0) > 0.5 {

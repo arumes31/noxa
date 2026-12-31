@@ -13,7 +13,7 @@ use noxa_client::app::PREVIEW_THUMBNAIL_PREFIX;
 use noxa_netproto::LinkPreviewResult;
 use noxa_ui::{
     LinkPreviews, PreviewContent, PreviewEntry, PreviewKey, PreviewProvider, PreviewState,
-    message_wants_preview, sanitize_display_text, sanitize_multiline_text,
+    ToastTone, message_wants_preview, sanitize_display_text, sanitize_multiline_text,
 };
 use url::Url;
 
@@ -197,6 +197,19 @@ impl ClientUiBridge {
         self.start_next_preview(&tab_id);
     }
 
+    /// The video cannot play here; the caller opens it in the browser.
+    pub(crate) fn video_player_failed(&mut self, reason: &str) {
+        tracing::warn!(reason, "inline video player");
+        for srv in &mut self.ui_state.servers {
+            srv.link_previews.player = None;
+        }
+        self.push_toast(
+            "Video opened in the browser",
+            &format!("It cannot play in the chat: {reason}."),
+            ToastTone::Warn,
+        );
+    }
+
     /// Follows the privacy setting and the open conversation: requests that still wait for
     /// a conversation nobody looks at any more are dropped.
     pub(super) fn sync_link_previews(&mut self) {
@@ -218,9 +231,16 @@ impl ClientUiBridge {
             } else if queue.view != view {
                 queue.waiting.clear();
                 srv.link_previews.lightbox = None;
+                srv.link_previews.player = None;
                 srv.link_previews.drop_stale(Instant::now());
             }
             queue.view = view;
+            // The video ends with its message.
+            if let Some(player) = &srv.link_previews.player
+                && !srv.messages.iter().any(|m| m.id == player.message_id)
+            {
+                srv.link_previews.player = None;
+            }
         }
     }
 }

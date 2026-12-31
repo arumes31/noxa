@@ -28,6 +28,7 @@ pub mod system;
 pub mod tray;
 pub mod wasapi;
 pub mod window_place;
+pub mod youtube_player;
 
 use std::sync::Arc;
 
@@ -81,6 +82,9 @@ pub use system::{
 };
 pub use tray::{Win32TrayBackend, Win32TrayCallbacks};
 pub use window_place::{ForegroundLauncher, Win32WindowPlacement};
+pub use youtube_player::{
+    PixelRect, VideoPlacement, VideoPlayerEvent, YouTubePlayer, purge_player_data,
+};
 
 /// Reports whether a real native OS system tray icon backend is available on
 /// this platform (`true` on Windows, `false` on headless/other targets).
