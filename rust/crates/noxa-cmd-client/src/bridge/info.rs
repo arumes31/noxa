@@ -111,6 +111,11 @@ pub(super) fn build_client_voice_stats(
     }
 
     if is_self {
+        // Remote receiver reports about our own packets: outgoing by definition.
+        let loss_out = voice.network.loss_out_pct;
+        if loss_out.is_finite() && loss_out >= 0.0 {
+            stats.loss_percent = Some(f64::from(loss_out));
+        }
         if let Some(diag) = server_diag
             && let Some(report) = &diag.client_report
             && let Some(sender) = report.report.senders.first()
@@ -124,7 +129,10 @@ pub(super) fn build_client_voice_stats(
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .map(|v| v as u64);
         }
-        if stats.packets_sent.is_none() && stats.bitrate_bps.is_none() {
+        if stats.loss_percent.is_none()
+            && stats.packets_sent.is_none()
+            && stats.bitrate_bps.is_none()
+        {
             stats.status_note = Some("No outgoing voice telemetry yet".to_owned());
         }
         return stats;
@@ -147,7 +155,10 @@ pub(super) fn build_client_voice_stats(
             stats.bitrate_bps = Some(peer.bitrate_bps);
         }
     }
-    if let Some(&level) = voice.user_levels.get(unique_id)
+    // Callers pass an empty `unique_id` when the account has several sessions:
+    // levels are kept per account, so they could belong to another device.
+    if !unique_id.is_empty()
+        && let Some(&level) = voice.user_levels.get(unique_id)
         && level.is_finite()
     {
         stats.audio_level_pct = Some(f64::from(level.clamp(0.0, 1.0)) * 100.0);
@@ -160,6 +171,26 @@ pub(super) fn build_client_voice_stats(
 }
 
 impl ClientUiBridge {
+    /// The account key of `uid` for audio levels, or empty when the account has
+    /// another session in this tab: levels are kept per account, not per device.
+    fn level_key(&self, tab_id: &str, client_id: &str, uid: &str) -> String {
+        let shared = self
+            .ui_state
+            .servers
+            .iter()
+            .find(|s| s.tab_id == tab_id)
+            .is_some_and(|s| {
+                s.members
+                    .iter()
+                    .any(|m| m.unique_id == uid && m.client_id != client_id)
+            });
+        if shared {
+            String::new()
+        } else {
+            uid.to_owned()
+        }
+    }
+
     pub(super) fn action_open_server_info(&mut self) {
         let Some(srv) = self.ui_state.active_server() else {
             self.push_toast(
@@ -272,11 +303,12 @@ impl ClientUiBridge {
                 .cloned()
                 .unwrap_or_default()
         };
+        let level_uid = self.level_key(&tab_id, &resolved_cid, &resolved_uid);
         let voice_stats = build_client_voice_stats(
             &self.ui_state.voice,
             in_voice,
             &resolved_cid,
-            &resolved_uid,
+            &level_uid,
             is_self,
             None,
         );
@@ -386,7 +418,9 @@ impl ClientUiBridge {
                         } else if !self.ui_state.client_info.is_self {
                             // Keep live received voice stats & audio level current between polls.
                             let cid = self.ui_state.client_info.client_id.clone();
-                            let uid = self.ui_state.client_info.unique_id.clone();
+                            let tab = self.ui_state.client_info.tab_id.clone();
+                            let uid =
+                                self.level_key(&tab, &cid, &self.ui_state.client_info.unique_id);
                             self.ui_state.client_info.voice_stats = build_client_voice_stats(
                                 &self.ui_state.voice,
                                 in_voice,
@@ -622,11 +656,10 @@ impl ClientUiBridge {
             None => {}
         }
 
-        let loss_sample = (in_voice
-            && self.ui_state.voice.network.loss_in_pct.is_finite()
-            && self.ui_state.voice.network.loss_in_pct >= 0.0)
-            .then_some(f64::from(self.ui_state.voice.network.loss_in_pct));
-        state.push_history_sample(ping_sample, loss_sample);
+        let loss_sample = in_voice
+            .then(|| self.ui_state.voice.incoming_mic_quality().0)
+            .flatten();
+        state.push_history_sample(now_unix, ping_sample, loss_sample);
         state.error = (!errors.is_empty()).then(|| errors.join(". "));
     }
 
@@ -651,6 +684,7 @@ impl ClientUiBridge {
             s.tab_id == tab_id && (s.voice_channel_id > 0 || s.active_call.is_some())
         });
         let voice = self.ui_state.voice.clone();
+        let level_uid = self.level_key(&tab_id, &client_id, &self.ui_state.client_info.unique_id);
         let info = &mut self.ui_state.client_info;
         info.loading = false;
         info.now_unix = now_unix_secs();
@@ -673,17 +707,18 @@ impl ClientUiBridge {
                 info.ip = resp.ip;
                 info.port = resp.port;
                 info.transport = resp.transport;
+                // The server counts what it receives as `bytes_in`; for the member that is "out".
                 info.bytes_in = stats_disclosed
-                    .then(|| non_neg_u64(resp.bytes_in))
+                    .then(|| non_neg_u64(resp.bytes_out))
                     .flatten();
                 info.bytes_out = stats_disclosed
-                    .then(|| non_neg_u64(resp.bytes_out))
+                    .then(|| non_neg_u64(resp.bytes_in))
                     .flatten();
                 info.voice_stats = build_client_voice_stats(
                     &voice,
                     in_voice,
                     &info.client_id,
-                    &info.unique_id,
+                    &level_uid,
                     info.is_self,
                     resp.voice_diagnostics.as_ref(),
                 );
@@ -694,7 +729,7 @@ impl ClientUiBridge {
                     &voice,
                     in_voice,
                     &info.client_id,
-                    &info.unique_id,
+                    &level_uid,
                     info.is_self,
                     None,
                 );
@@ -739,11 +774,12 @@ impl ClientUiBridge {
                 )
             })
             .unwrap_or((false, false, resp.unique_id.clone()));
+        let level_uid = self.level_key(&tab_id, &client_id, &uid);
         let voice_stats = build_client_voice_stats(
             &self.ui_state.voice,
             in_voice,
             &client_id,
-            &uid,
+            &level_uid,
             is_self,
             resp.voice_diagnostics.as_ref(),
         );
@@ -763,11 +799,12 @@ impl ClientUiBridge {
             ip: resp.ip,
             port: resp.port,
             transport: resp.transport,
+            // The server counts what it receives as `bytes_in`; for the member that is "out".
             bytes_in: stats_disclosed
-                .then(|| non_neg_u64(resp.bytes_in))
+                .then(|| non_neg_u64(resp.bytes_out))
                 .flatten(),
             bytes_out: stats_disclosed
-                .then(|| non_neg_u64(resp.bytes_out))
+                .then(|| non_neg_u64(resp.bytes_in))
                 .flatten(),
             voice_stats,
             now_unix: now_unix_secs(),
@@ -870,7 +907,15 @@ mod tests {
         assert_eq!(bridge.ui_state.server_info.addr, "alpha.example:9443");
 
         let seq = bridge.info_poll.server_seq;
-        bridge.ui_state.voice.network.loss_in_pct = 1.25;
+        // Incoming audio loss comes from the received microphones only (5 of 100 lost).
+        bridge.ui_state.voice.network.loss_in_pct = 40.0;
+        bridge.ui_state.voice.peer_stats.push(PeerAudioStats {
+            client_id: "cid-bob".to_owned(),
+            packets_received: 95,
+            packets_lost: 5,
+            jitter_ms: 2.0,
+            bitrate_bps: 32_000,
+        });
         let server_resp = ServerInfoResponse {
             name: "Alpha Voice".to_owned(),
             version: "0.7.70".to_owned(),
@@ -931,7 +976,7 @@ mod tests {
         assert_eq!(info.self_control_out_bytes, Some(4096));
         assert_eq!(info.history.len(), 1);
         assert_eq!(info.history[0].ping_ms, Some(19.0));
-        assert_eq!(info.history[0].loss_pct, Some(1.25));
+        assert_eq!(info.history[0].loss_pct, Some(5.0));
         let ov = info.overview.as_ref().expect("overview populated");
         assert_eq!(ov.clients, 14);
         assert!(!ov.traffic.as_ref().expect("traffic").storage_ok);
@@ -948,17 +993,39 @@ mod tests {
         });
         assert_eq!(bridge.ui_state.server_info.name, "Alpha Voice");
 
-        // History caps at MAX_CONNECTION_HISTORY_SAMPLES.
-        for _ in 0..(MAX_CONNECTION_HISTORY_SAMPLES + 5) {
+        // History caps at MAX_CONNECTION_HISTORY_SAMPLES and keeps only the last 60 seconds.
+        for i in 0..(MAX_CONNECTION_HISTORY_SAMPLES as i64 + 5) {
             bridge
                 .ui_state
                 .server_info
-                .push_history_sample(Some(10.0), Some(0.0));
+                .push_history_sample(10_000 + i, Some(10.0), Some(0.0));
         }
         assert_eq!(
             bridge.ui_state.server_info.history.len(),
             MAX_CONNECTION_HISTORY_SAMPLES
         );
+        // Slow answers: a sample older than 60 s drops out even below the cap.
+        bridge.ui_state.server_info.history.clear();
+        bridge
+            .ui_state
+            .server_info
+            .push_history_sample(20_000, Some(1.0), None);
+        bridge
+            .ui_state
+            .server_info
+            .push_history_sample(20_030, Some(2.0), None);
+        bridge
+            .ui_state
+            .server_info
+            .push_history_sample(20_061, Some(3.0), None);
+        let kept: Vec<_> = bridge
+            .ui_state
+            .server_info
+            .history
+            .iter()
+            .map(|s| s.at_unix)
+            .collect();
+        assert_eq!(kept, vec![20_030, 20_061]);
 
         // Switching to another tab closes the per-server dialog on drain_events.
         bridge.ui_state.active_server_idx = 1;
@@ -1058,6 +1125,19 @@ mod tests {
             bob.server_deafened,
             "stale revision must not revert server_deafened"
         );
+
+        // A snapshot taken before revision 2 must not undo the server deafen either.
+        bridge.project_snapshot(Some("tab-a"), &snap);
+        let bob = bridge.ui_state.servers[0]
+            .members
+            .iter()
+            .find(|m| m.client_id == "cid-bob")
+            .unwrap();
+        assert!(
+            bob.server_deafened,
+            "old snapshot must keep server_deafened"
+        );
+        assert_eq!(bob.voice_revision, 2);
 
         // Acknowledged MemberVoiceUpdated applies newer revision and clears deafened when self_deafened=false.
         bridge.apply_async_outcome(BridgeAsyncOutcome::MemberVoiceUpdated {
@@ -1169,8 +1249,8 @@ mod tests {
         );
         assert_eq!(ci.ping_ms, Some(31));
         assert_eq!(ci.idle_seconds, Some(125));
-        assert_eq!(ci.bytes_in, Some(65_536));
-        assert_eq!(ci.bytes_out, Some(131_072));
+        assert_eq!(ci.bytes_in, Some(131_072));
+        assert_eq!(ci.bytes_out, Some(65_536));
         assert_eq!(ci.local_note, "Squad lead (editing)");
         // Remote member's own VoiceDiagnostics receiver tracks (what Bob hears from others)
         // must NEVER be mixed into our local "Voice (received here)" stats for Bob.
@@ -1276,6 +1356,7 @@ mod tests {
         // Self outgoing voice stats must NOT pull inbound jitter_ms or total transport kbps_out.
         bridge.ui_state.voice.network.jitter_ms = 14.5;
         bridge.ui_state.voice.network.kbps_out = 2500;
+        bridge.ui_state.voice.network.loss_out_pct = 1.5;
         let self_stats = super::build_client_voice_stats(
             &bridge.ui_state.voice,
             true,
@@ -1286,7 +1367,30 @@ mod tests {
         );
         assert_eq!(self_stats.jitter_ms, None);
         assert_eq!(self_stats.bitrate_bps, None);
-        assert!(self_stats.status_note.is_some());
+        // Loss reported by the receivers of our own packets is outgoing.
+        assert_eq!(self_stats.loss_percent, Some(1.5));
+        assert!(self_stats.status_note.is_none());
+
+        // Two sessions of one account share the per-account level: not shown.
+        bridge
+            .ui_state
+            .voice
+            .user_levels
+            .insert("uid-bob".to_owned(), 0.8);
+        assert_eq!(bridge.level_key("tab-a", "cid-bob-mobile", "uid-bob"), "");
+        assert_eq!(
+            bridge.level_key("tab-a", "cid-alice", "uid-alice"),
+            "uid-alice"
+        );
+        let mobile = super::build_client_voice_stats(
+            &bridge.ui_state.voice,
+            true,
+            "cid-bob-mobile",
+            "",
+            false,
+            None,
+        );
+        assert_eq!(mobile.audio_level_pct, None);
 
         // Not in voice: never leaks remote VoiceDiagnostics under "Voice (received here)".
         let remote_diag = VoiceDiagnostics {

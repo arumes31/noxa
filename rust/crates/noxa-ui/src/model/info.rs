@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 /// Maximum number of 2-second samples retained for the 60-second history charts.
 pub const MAX_CONNECTION_HISTORY_SAMPLES: usize = 30;
 
+/// Time span of the history charts in seconds.
+pub const CONNECTION_HISTORY_WINDOW_SECS: i64 = 60;
+
 /// Byte counts for one traffic window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficCountsView {
@@ -37,9 +40,12 @@ pub struct ServerOverviewView {
     pub traffic: Option<ServerTrafficSummaryView>,
 }
 
-/// One 2-second sample for the latency & audio-loss sparklines in `DialogState::ServerInfo`.
+/// One sample for the latency & audio-loss sparklines in `DialogState::ServerInfo`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionHistorySample {
+    /// Unix time (seconds) of the measurement.
+    #[serde(default)]
+    pub at_unix: i64,
     pub ping_ms: Option<f64>,
     pub loss_pct: Option<f64>,
 }
@@ -96,10 +102,21 @@ impl ServerInfoDialogState {
         Some(self.now_unix.saturating_sub(since).max(0) as u64)
     }
 
-    /// Appends a latency/loss sample, capping the ring buffer to [`MAX_CONNECTION_HISTORY_SAMPLES`].
-    pub fn push_history_sample(&mut self, ping_ms: Option<f64>, loss_pct: Option<f64>) {
+    /// Appends a latency/loss sample taken at `at_unix` and keeps only the last
+    /// [`CONNECTION_HISTORY_WINDOW_SECS`] (slow answers must not stretch the window).
+    pub fn push_history_sample(
+        &mut self,
+        at_unix: i64,
+        ping_ms: Option<f64>,
+        loss_pct: Option<f64>,
+    ) {
+        self.history.push(ConnectionHistorySample {
+            at_unix,
+            ping_ms,
+            loss_pct,
+        });
         self.history
-            .push(ConnectionHistorySample { ping_ms, loss_pct });
+            .retain(|s| at_unix.saturating_sub(s.at_unix) < CONNECTION_HISTORY_WINDOW_SECS);
         if self.history.len() > MAX_CONNECTION_HISTORY_SAMPLES {
             let overflow = self.history.len() - MAX_CONNECTION_HISTORY_SAMPLES;
             self.history.drain(0..overflow);

@@ -7360,10 +7360,12 @@ fn server_info_client_info_and_server_deafen_ui() {
         self_control_out_bytes: Some(512),
         history: vec![
             ConnectionHistorySample {
+                at_unix: 1003,
                 ping_ms: Some(16.0),
                 loss_pct: Some(0.0),
             },
             ConnectionHistorySample {
+                at_unix: 1005,
                 ping_ms: Some(18.0),
                 loss_pct: Some(0.2),
             },

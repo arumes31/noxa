@@ -40,6 +40,7 @@ mod copy {
     pub const AUDIO_LEVEL: &str = "Audio level";
     pub const UNKNOWN: &str = "Unknown";
     pub const DASH: &str = "—";
+    pub const NOT_AVAILABLE: &str = "Not available";
     pub const FOOTER_HINT: &str = "Updates every 2 seconds while visible";
     pub const CLOSE: &str = "Close";
 }
@@ -294,12 +295,12 @@ fn render_voice_stats_grid(ui: &mut Ui, theme: &Theme, info: &ClientInfoDialogSt
     } else if let Some(note) = vs.status_note.as_deref().filter(|s| !s.is_empty()) {
         sanitize_display_text(note)
     } else {
-        copy::DASH.to_owned()
+        copy::NOT_AVAILABLE.to_owned()
     };
     let jitter = vs
         .jitter_ms
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .map_or_else(|| copy::DASH.to_owned(), |v| format!("{v:.1} ms"));
+        .map_or_else(|| copy::NOT_AVAILABLE.to_owned(), |v| format!("{v:.1} ms"));
     let jbd = match (
         vs.jitter_buffer_ms.filter(|v| v.is_finite() && *v >= 0.0),
         vs.jitter_buffer_target_ms
@@ -307,7 +308,7 @@ fn render_voice_stats_grid(ui: &mut Ui, theme: &Theme, info: &ClientInfoDialogSt
     ) {
         (Some(avg), Some(target)) => format!("{avg:.0} ms avg (target {target:.0} ms)"),
         (Some(avg), None) => format!("{avg:.0} ms avg"),
-        _ => copy::DASH.to_owned(),
+        _ => copy::NOT_AVAILABLE.to_owned(),
     };
     let concealment = match (
         vs.concealment_percent
@@ -316,26 +317,29 @@ fn render_voice_stats_grid(ui: &mut Ui, theme: &Theme, info: &ClientInfoDialogSt
     ) {
         (Some(pct), Some(events)) => format!("{pct:.2} % ({events} events)"),
         (Some(pct), None) => format!("{pct:.2} %"),
-        _ => copy::DASH.to_owned(),
+        _ => copy::NOT_AVAILABLE.to_owned(),
     };
     let packets = if vs.is_self {
         match (vs.packets_sent, vs.packets_lost) {
             (Some(sent), Some(lost)) => format!("{sent} sent, {lost} lost"),
             (Some(sent), None) => format!("{sent} sent"),
-            _ => copy::DASH.to_owned(),
+            _ => copy::NOT_AVAILABLE.to_owned(),
         }
     } else {
         match (vs.packets_received, vs.packets_lost) {
             (Some(recv), Some(lost)) => format!("{recv} recv, {lost} lost"),
             (Some(recv), None) => format!("{recv} recv"),
-            _ => copy::DASH.to_owned(),
+            _ => copy::NOT_AVAILABLE.to_owned(),
         }
     };
-    let bitrate = format_bitrate(vs.bitrate_bps);
+    let bitrate = vs.bitrate_bps.map_or_else(
+        || copy::NOT_AVAILABLE.to_owned(),
+        |b| format_bitrate(Some(b)),
+    );
     let level = vs
         .audio_level_pct
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .map_or_else(|| copy::DASH.to_owned(), |v| format!("{v:.0} %"));
+        .map_or_else(|| copy::NOT_AVAILABLE.to_owned(), |v| format!("{v:.0} %"));
 
     egui::Grid::new("client-info-voice-grid")
         .num_columns(2)

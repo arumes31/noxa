@@ -126,6 +126,31 @@ pub struct VoiceUiState {
     pub mic_check: MicCheckState,
 }
 
+impl VoiceUiState {
+    /// Loss in percent and highest jitter in ms of the received microphones
+    /// only; the transport totals include video and screen sharing.
+    pub fn incoming_mic_quality(&self) -> (Option<f64>, Option<f64>) {
+        if self.peer_stats.is_empty() {
+            return (None, None);
+        }
+        let (got, lost) = self.peer_stats.iter().fold((0u64, 0u64), |(g, l), p| {
+            (
+                g.saturating_add(p.packets_received),
+                l.saturating_add(p.packets_lost),
+            )
+        });
+        let total = got.saturating_add(lost);
+        let loss = (total > 0).then(|| lost as f64 * 100.0 / total as f64);
+        let jitter = self
+            .peer_stats
+            .iter()
+            .map(|p| p.jitter_ms)
+            .filter(|j| j.is_finite() && *j >= 0.0)
+            .reduce(f64::max);
+        (loss, jitter)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum VoiceAction {
     /// Tries the microphone and a failed session again.

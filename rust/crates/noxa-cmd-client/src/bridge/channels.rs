@@ -800,6 +800,21 @@ impl ClientUiBridge {
             }
         }
         srv.channels = flat_channels;
+        // A snapshot taken before a newer moderation change must not undo it.
+        for m in &mut flat_members {
+            if let Some(old) = srv
+                .members
+                .iter()
+                .find(|o| !m.client_id.is_empty() && o.client_id == m.client_id)
+                && old.voice_revision > m.voice_revision
+            {
+                m.voice_revision = old.voice_revision;
+                m.server_muted = old.server_muted;
+                m.server_deafened = old.server_deafened;
+                m.muted = m.self_muted || m.server_muted;
+                m.deafened = m.self_deafened || m.server_deafened;
+            }
+        }
         srv.members = flat_members;
         srv.voice_channel_id = self_voice_channel;
         // Muting is decided here. A new login starts unmuted on the server

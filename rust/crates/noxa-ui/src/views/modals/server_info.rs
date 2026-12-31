@@ -4,9 +4,9 @@
 use egui::{CornerRadius, Pos2, Rect, Stroke, Ui, pos2, vec2};
 
 use crate::model::{
-    ConnectionHistorySample, DialogState, ServerInfoDialogState, ServerOverviewView, UiAction,
-    UiState, format_bitrate, format_bytes, format_duration, format_transport,
-    sanitize_display_text,
+    CONNECTION_HISTORY_WINDOW_SECS, ConnectionHistorySample, DialogState, ServerInfoDialogState,
+    ServerOverviewView, UiAction, UiState, format_bitrate, format_bytes, format_duration,
+    format_transport, sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::voice_model::VoiceNetwork;
@@ -66,6 +66,7 @@ pub(super) fn render_server_info_modal(
 ) {
     let info = state.server_info.clone();
     let voice_net = state.voice.network.clone();
+    let mic_quality = state.voice.incoming_mic_quality();
     let in_voice = state
         .active_server()
         .is_some_and(|s| s.voice_channel_id > 0 || s.active_call.is_some());
@@ -103,7 +104,7 @@ pub(super) fn render_server_info_modal(
                     ui.separator();
                     ui.add_space(10.0);
 
-                    render_your_connection(ui, theme, &info, &voice_net, in_voice);
+                    render_your_connection(ui, theme, &info, &voice_net, mic_quality, in_voice);
 
                     if let Some(err) = info.error.as_deref().filter(|s| !s.is_empty()) {
                         ui.add_space(10.0);
@@ -314,6 +315,7 @@ fn render_your_connection(
     theme: &Theme,
     info: &ServerInfoDialogState,
     voice_net: &VoiceNetwork,
+    (mic_loss, mic_jitter): (Option<f64>, Option<f64>),
     in_voice: bool,
 ) {
     let c = &theme.colors;
@@ -328,16 +330,12 @@ fn render_your_connection(
         .self_ping_ms
         .filter(|&v| v >= 0)
         .map_or_else(|| copy::DASH.to_owned(), |v| format!("{v} ms"));
-    let loss = if in_voice && voice_net.loss_in_pct.is_finite() && voice_net.loss_in_pct >= 0.0 {
-        format!("{:.2} %", voice_net.loss_in_pct)
-    } else {
-        copy::DASH.to_owned()
-    };
-    let jitter = if in_voice && voice_net.jitter_ms.is_finite() && voice_net.jitter_ms >= 0.0 {
-        format!("{:.1} ms", voice_net.jitter_ms)
-    } else {
-        copy::DASH.to_owned()
-    };
+    let loss = mic_loss
+        .filter(|_| in_voice)
+        .map_or_else(|| copy::DASH.to_owned(), |v| format!("{v:.2} %"));
+    let jitter = mic_jitter
+        .filter(|_| in_voice)
+        .map_or_else(|| copy::DASH.to_owned(), |v| format!("{v:.1} ms"));
 
     render_metric_strip(
         ui,
@@ -558,18 +556,19 @@ fn paint_sparkline(
         egui::StrokeKind::Inside,
     );
 
-    let values: Vec<Option<f64>> = samples
+    let values: Vec<(i64, Option<f64>)> = samples
         .iter()
-        .map(|s| extract(s).filter(|v| v.is_finite() && *v >= 0.0))
+        .map(|s| (s.at_unix, extract(s).filter(|v| v.is_finite() && *v >= 0.0)))
         .collect();
+    // The highest real value for the label; the scale never goes below 1 so
+    // a flat 0 % line stays at the bottom instead of claiming a 1 % peak.
     let max_val = values
         .iter()
-        .flatten()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let has_samples = values.iter().any(Option::is_some);
-    let latest_summary = values.iter().rev().flatten().next().map_or_else(
+        .filter_map(|(_, v)| *v)
+        .fold(0.0_f64, f64::max);
+    let scale = max_val.max(1.0);
+    let has_samples = values.iter().any(|(_, v)| v.is_some());
+    let latest_summary = values.iter().rev().find_map(|(_, v)| *v).map_or_else(
         || copy::NO_SAMPLES.to_owned(),
         |v| format!("Latest {v:.1} {unit}, max {max_val:.1} {unit}"),
     );
@@ -586,12 +585,15 @@ fn paint_sparkline(
     }
 
     let inner = rect.shrink2(vec2(6.0, 8.0));
-    let count = values.len().max(2);
+    // The x axis is the last 60 seconds of wall time, ending at the newest sample.
+    let end = values.iter().map(|(at, _)| *at).max().unwrap_or(0);
+    let window = CONNECTION_HISTORY_WINDOW_SECS as f32;
     let mut segment: Vec<Pos2> = Vec::with_capacity(values.len());
-    for (idx, val) in values.iter().enumerate() {
+    for (at, val) in &values {
         if let Some(v) = val {
-            let x = inner.left() + (idx as f32 / (count - 1) as f32) * inner.width();
-            let norm = (*v / max_val).clamp(0.0, 1.0) as f32;
+            let age = (end.saturating_sub(*at) as f32).clamp(0.0, window);
+            let x = inner.right() - (age / window) * inner.width();
+            let norm = (*v / scale).clamp(0.0, 1.0) as f32;
             let y = inner.bottom() - norm * inner.height();
             segment.push(pos2(x, y));
         } else if segment.len() >= 2 {
