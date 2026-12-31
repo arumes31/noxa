@@ -213,6 +213,11 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
     },
     SettingSearchEntry {
         tab: SettingsTab::AccountIdentity,
+        title: "Blocked people",
+        keywords: "block unblock mute ignore privacy blocked people blockiert sperren",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AccountIdentity,
         title: "Auto-away (minutes)",
         keywords: "idle away timeout minutes abwesend",
     },

@@ -198,6 +198,8 @@ impl ClientUiBridge {
 
     pub(super) fn action_open_blocked_people(&mut self) {
         self.list_blocked_people();
+        self.ui_state.blocked_people_return_to_settings =
+            self.ui_state.dialog == DialogState::Settings;
         self.ui_state.dialog = DialogState::BlockedPeople;
     }
 

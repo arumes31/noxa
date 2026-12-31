@@ -31,6 +31,7 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
 
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &mut Vec<UiAction>) {
     let c = &theme.colors;
+    let mut open_blocked_people = false;
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
 
@@ -106,7 +107,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         ui,
         theme,
         "Hide my presence in the lobby",
-        "Hide your presence while in the server lobby (applied on next connect).",
+        "Hidden from other members while in the lobby. Voice channels stay visible. Server administrators can still see your connection.",
         |ui| {
             if toggle_switch(
                 ui,
@@ -117,6 +118,25 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             .changed()
             {
                 draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Blocked people",
+        "Hide messages and mute voice locally from people you block.",
+        |ui| {
+            if button(ui, theme, "Blocked people", ButtonVariant::Secondary).clicked() {
+                open_blocked_people = true;
+            }
+            if !s.blocked_users.is_empty() {
+                badge_pill(
+                    ui,
+                    theme,
+                    &format!("{} blocked", s.blocked_users.len()),
+                    BadgeTone::Neutral,
+                );
             }
         },
     );
@@ -504,4 +524,8 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             }
         }
     });
+    if open_blocked_people {
+        state.blocked_people_return_to_settings = true;
+        actions.push(UiAction::OpenBlockedPeople);
+    }
 }

@@ -509,6 +509,11 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
                 state.updater.auto_install_secs = None;
                 actions.push(UiAction::CloseDialog);
             }
+            DialogState::BlockedPeople
+                if std::mem::take(&mut state.blocked_people_return_to_settings) =>
+            {
+                state.dialog = DialogState::Settings;
+            }
             _ => {
                 actions.push(UiAction::CloseDialog);
             }

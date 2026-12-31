@@ -5185,3 +5185,411 @@ fn p16_identity_delete_confirmation_notes_found_and_missing_backup_file() {
         "delete confirmation must warn when a backed-up identity's backup file cannot be found"
     );
 }
+
+#[test]
+fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::new(Theme::from_id(ThemeId::Midnight));
+    let mut ws = sample_workspace_state(1);
+    let sz = (1280.0, 900.0);
+
+    // Ensure non-self ("Bob") and self ("Alice") are both rendered under a voice channel.
+    let srv = &mut ws.servers[0];
+    let voice_ch_id = srv
+        .channels
+        .iter()
+        .find(|c| c.kind == noxa_ui::ChannelKind::Voice)
+        .expect("voice channel")
+        .id;
+    let other = srv
+        .members
+        .iter_mut()
+        .find(|m| !m.is_self)
+        .expect("non-self member");
+    other.voice_channel_id = voice_ch_id;
+    other.client_id = "c-other".to_owned();
+    other.blocked = false;
+    let other_uid = other.unique_id.clone();
+    let other_nick = other.nickname.clone();
+
+    let self_member = srv
+        .members
+        .iter_mut()
+        .find(|m| m.is_self)
+        .expect("self member");
+    self_member.voice_channel_id = voice_ch_id;
+    self_member.client_id = "c-self".to_owned();
+    let self_row_label = format!("{} (you)", self_member.nickname);
+
+    // Target specifically the sidebar member `Role::ListItem` (never an unrelated label).
+    let right_click_member = |ctx: &egui::Context,
+                              shell: &mut NoxaUiShell,
+                              ws: &mut UiState,
+                              row_label: &str|
+     -> egui::FullOutput {
+        let (base_out, _) = run_shell_frame(ctx, shell, ws, raw_input_sized(sz.0, sz.1), 0.016);
+        let row_rect = base_out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|ak| {
+                ak.nodes.iter().find_map(|(_, node)| {
+                    if node.role() == Role::ListItem
+                        && node.label() == Some(row_label)
+                        && let Some(b) = node.bounds()
+                    {
+                        Some(Rect::from_min_max(
+                            Pos2::new(b.x0 as f32, b.y0 as f32),
+                            Pos2::new(b.x1 as f32, b.y1 as f32),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| panic!("sidebar member list item '{row_label}' missing"));
+        let pos = row_rect.center();
+        let mut down = raw_input_sized(sz.0, sz.1);
+        down.events.push(Event::PointerMoved(pos));
+        down.events.push(Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_shell_frame(ctx, shell, ws, down, 0.016);
+        let mut up = raw_input_sized(sz.0, sz.1);
+        up.events.push(Event::PointerMoved(pos));
+        up.events.push(Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _ = run_shell_frame(ctx, shell, ws, up, 0.016);
+        run_shell_frame(ctx, shell, ws, raw_input_sized(sz.0, sz.1), 0.016).0
+    };
+
+    let close_popup_with_escape =
+        |ctx: &egui::Context, shell: &mut NoxaUiShell, ws: &mut UiState| {
+            let mut esc = raw_input_sized(sz.0, sz.1);
+            esc.events.push(Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            let _ = run_shell_frame(ctx, shell, ws, esc, 0.016);
+        };
+
+    // 1. Unknown/default rights: Block, Kick from channel, Kick from server, and Ban are shown.
+    let menu_out = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    let block_rect = find_ak_node_rect(&menu_out, "Block").expect("Block item in member menu");
+    assert!(find_ak_node_rect(&menu_out, "Kick from channel").is_some());
+    assert!(find_ak_node_rect(&menu_out, "Kick from server").is_some());
+    assert!(find_ak_node_rect(&menu_out, "Ban").is_some());
+    let (_, block_acts) = click_at(&ctx, &mut shell, &mut ws, block_rect.center(), sz);
+    assert!(
+        block_acts.contains(&UiAction::SetUserBlocked {
+            unique_id: other_uid.clone(),
+            blocked: true,
+        }),
+        "clicking Block must emit SetUserBlocked(true): {block_acts:?}"
+    );
+
+    let menu_out = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    let kick_ch_rect =
+        find_ak_node_rect(&menu_out, "Kick from channel").expect("Kick from channel item");
+    let (_, kick_ch_acts) = click_at(&ctx, &mut shell, &mut ws, kick_ch_rect.center(), sz);
+    assert!(
+        kick_ch_acts.contains(&UiAction::KickMemberFromChannel {
+            client_id: "c-other".to_owned(),
+        }),
+        "clicking Kick from channel must emit KickMemberFromChannel: {kick_ch_acts:?}"
+    );
+
+    let menu_out = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    let ban_rect = find_ak_node_rect(&menu_out, "Ban").expect("Ban item in member menu");
+    let (_, ban_acts) = click_at(&ctx, &mut shell, &mut ws, ban_rect.center(), sz);
+    assert!(
+        ban_acts.contains(&UiAction::BanMember {
+            client_id: "c-other".to_owned(),
+            nickname: other_nick.clone(),
+        }),
+        "clicking Ban must emit BanMember: {ban_acts:?}"
+    );
+
+    let menu_out = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    let kick_rect =
+        find_ak_node_rect(&menu_out, "Kick from server").expect("Kick from server item");
+    let (_, kick_acts) = click_at(&ctx, &mut shell, &mut ws, kick_rect.center(), sz);
+    assert!(
+        kick_acts.contains(&UiAction::KickMemberFromServer {
+            client_id: "c-other".to_owned(),
+            nickname: other_nick.clone(),
+        }),
+        "clicking Kick from server must emit KickMemberFromServer: {kick_acts:?}"
+    );
+
+    // 2. Blocked member + denied kick/ban rights: shows Unblock, hides Kick from server & Ban.
+    ws.servers[0].moderation_rights = Some(ModerationRights {
+        kick: false,
+        ban: false,
+    });
+    for m in &mut ws.servers[0].members {
+        if m.unique_id == other_uid {
+            m.blocked = true;
+        }
+    }
+    let menu_out = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    assert!(find_ak_node_rect(&menu_out, "Block").is_none());
+    assert!(find_ak_node_rect(&menu_out, "Kick from server").is_none());
+    assert!(find_ak_node_rect(&menu_out, "Ban").is_none());
+    let unblock_rect =
+        find_ak_node_rect(&menu_out, "Unblock").expect("Unblock item for blocked member");
+    let (_, unblock_acts) = click_at(&ctx, &mut shell, &mut ws, unblock_rect.center(), sz);
+    assert!(
+        unblock_acts.contains(&UiAction::SetUserBlocked {
+            unique_id: other_uid.clone(),
+            blocked: false,
+        }),
+        "clicking Unblock must emit SetUserBlocked(false): {unblock_acts:?}"
+    );
+
+    // 3. Kick allowed, Ban denied: shows Kick from server, hides Ban.
+    ws.servers[0].moderation_rights = Some(ModerationRights {
+        kick: true,
+        ban: false,
+    });
+    let menu_out = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    assert!(find_ak_node_rect(&menu_out, "Kick from server").is_some());
+    assert!(find_ak_node_rect(&menu_out, "Ban").is_none());
+    close_popup_with_escape(&ctx, &mut shell, &mut ws);
+
+    // 4. Empty unique_id hides Block/Unblock, and voice_channel_id == 0 (lobby) hides Kick from channel.
+    ws.servers[0].channels[0].system_kind = "home".to_owned();
+    for m in &mut ws.servers[0].members {
+        if m.unique_id == other_uid {
+            m.unique_id.clear();
+            m.voice_channel_id = 0;
+        }
+    }
+    let lobby_menu = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    assert!(
+        find_ak_node_rect(&lobby_menu, "Member info").is_some(),
+        "lobby member context menu must open"
+    );
+    assert!(
+        find_ak_node_rect(&lobby_menu, "Block").is_none()
+            && find_ak_node_rect(&lobby_menu, "Unblock").is_none(),
+        "member without unique_id must not offer Block/Unblock"
+    );
+    assert!(
+        find_ak_node_rect(&lobby_menu, "Kick from channel").is_none(),
+        "lobby member (voice_channel_id == 0) must not offer Kick from channel"
+    );
+    close_popup_with_escape(&ctx, &mut shell, &mut ws);
+
+    // 5. Self member context menu opens with Member info + Copy user ID and never offers
+    //    Block, Unblock, Kick from channel, Kick from server, or Ban.
+    ws.servers[0].moderation_rights = None;
+    let self_menu = right_click_member(&ctx, &mut shell, &mut ws, &self_row_label);
+    assert!(
+        find_ak_node_rect(&self_menu, "Member info").is_some()
+            && find_ak_node_rect(&self_menu, "Copy user ID").is_some(),
+        "self member context menu must actually open before asserting forbidden items"
+    );
+    for forbidden in [
+        "Block",
+        "Unblock",
+        "Kick from channel",
+        "Kick from server",
+        "Ban",
+    ] {
+        assert!(
+            find_ak_node_rect(&self_menu, forbidden).is_none(),
+            "self member menu must not offer '{forbidden}'"
+        );
+    }
+    close_popup_with_escape(&ctx, &mut shell, &mut ws);
+
+    // 6. Settings -> Account & Identity: Blocked people button, count badge, search index,
+    //    Hide my presence in the lobby switch, and returning to Settings on BlockedPeople close.
+    let find_control_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
+        let ak = out.platform_output.accesskit_update.as_ref()?;
+        for (_, node) in &ak.nodes {
+            if node.role() != Role::Label
+                && (node.label() == Some(label) || node.value() == Some(label))
+                && let Some(b) = node.bounds()
+            {
+                return Some(Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                ));
+            }
+        }
+        None
+    };
+    ws.dialog = DialogState::Settings;
+    ws.settings_draft.active_tab = SettingsTab::AccountIdentity;
+    ws.settings_draft.settings.hide_lobby_presence = false;
+    ws.settings_draft.settings.blocked_users.clear();
+    ws.settings_draft.dirty = false;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (set_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&set_out, "0 blocked").is_none(),
+        "blocked count pill must be hidden when blocked_users is empty"
+    );
+    let hide_rect = find_control_rect(&set_out, "Hide my presence in the lobby")
+        .expect("Hide my presence in the lobby toggle");
+    let _ = click_at(&ctx, &mut shell, &mut ws, hide_rect.center(), sz);
+    assert!(
+        ws.settings_draft.settings.hide_lobby_presence,
+        "toggling Hide my presence in the lobby must update draft.settings.hide_lobby_presence"
+    );
+    assert!(ws.settings_draft.dirty);
+
+    ws.settings_draft.settings.blocked_users = vec!["u-1".to_owned(), "u-2".to_owned()];
+    let (set_out2, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&set_out2, "2 blocked").is_some(),
+        "blocked count pill must show active blocked count"
+    );
+    let blocked_btn =
+        find_control_rect(&set_out2, "Blocked people").expect("Blocked people button in Settings");
+    let (_, open_blocked_acts) = click_at(&ctx, &mut shell, &mut ws, blocked_btn.center(), sz);
+    assert!(
+        open_blocked_acts.contains(&UiAction::OpenBlockedPeople),
+        "clicking Blocked people in Settings must emit OpenBlockedPeople: {open_blocked_acts:?}"
+    );
+    assert!(
+        ws.blocked_people_return_to_settings,
+        "opening Blocked people from Settings must arm return_to_settings"
+    );
+
+    // Simulate bridge switching to BlockedPeople, then Escape must restore Settings with unsaved draft intact.
+    ws.dialog = DialogState::BlockedPeople;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let mut esc = raw_input_sized(sz.0, sz.1);
+    esc.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, esc_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, esc, 0.016);
+    assert_eq!(
+        ws.dialog,
+        DialogState::Settings,
+        "closing BlockedPeople opened from Settings via Escape must return to Settings"
+    );
+    assert!(
+        !esc_acts.contains(&UiAction::CloseDialog),
+        "returning to Settings must not emit CloseDialog"
+    );
+    assert!(
+        ws.settings_draft.dirty && ws.settings_draft.settings.hide_lobby_presence,
+        "unsaved Settings edits must stay intact when returning from BlockedPeople"
+    );
+
+    // Also verify modal Close button (X) restores Settings when opened from Settings, and
+    // closes to DialogState::None when opened directly outside Settings.
+    ws.blocked_people_return_to_settings = true;
+    ws.dialog = DialogState::BlockedPeople;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (bp_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let close_rect =
+        find_ak_node_rect(&bp_out, "Close dialog").expect("Blocked people Close dialog button");
+    let (_, close_acts) = click_at(&ctx, &mut shell, &mut ws, close_rect.center(), sz);
+    assert_eq!(ws.dialog, DialogState::Settings);
+    assert!(!close_acts.contains(&UiAction::CloseDialog));
+
+    ws.blocked_people_return_to_settings = false;
+    ws.dialog = DialogState::BlockedPeople;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (bp_out2, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let close_rect2 =
+        find_ak_node_rect(&bp_out2, "Close dialog").expect("Blocked people Close dialog button");
+    let (_, close_acts2) = click_at(&ctx, &mut shell, &mut ws, close_rect2.center(), sz);
+    assert_eq!(ws.dialog, DialogState::None);
+    assert!(close_acts2.contains(&UiAction::CloseDialog));
+
+    // Verify Settings search index finds "Blocked people" from another tab and jumps to AccountIdentity.
+    ws.dialog = DialogState::Settings;
+    ws.settings_draft.active_tab = SettingsTab::Updates;
+    ws.settings_draft.search_query = "blocked".to_owned();
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let (search_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(sz.0, sz.1),
+        0.016,
+    );
+    let jump_rect = find_ak_node_rect(&search_out, "Blocked people in Account & Identity")
+        .expect("Settings search must surface Blocked people jump entry");
+    let _ = click_at(&ctx, &mut shell, &mut ws, jump_rect.center(), sz);
+    assert_eq!(
+        ws.settings_draft.active_tab,
+        SettingsTab::AccountIdentity,
+        "clicking Blocked people search jump must navigate to AccountIdentity"
+    );
+}

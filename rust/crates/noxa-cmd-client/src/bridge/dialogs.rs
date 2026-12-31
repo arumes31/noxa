@@ -12,6 +12,13 @@ use super::{ClientUiBridge, PendingConfirmAction};
 
 impl ClientUiBridge {
     pub(super) fn action_close_dialog(&mut self) {
+        if self.ui_state.dialog == DialogState::BlockedPeople
+            && std::mem::take(&mut self.ui_state.blocked_people_return_to_settings)
+        {
+            self.ui_state.dialog = DialogState::Settings;
+            return;
+        }
+        self.ui_state.blocked_people_return_to_settings = false;
         if self.ui_state.dialog == DialogState::Settings {
             self.ui_state.settings_draft.cancel_edit();
         } else if self.ui_state.dialog == DialogState::Notifications {
