@@ -47,8 +47,13 @@ impl Turn {
             realm: "test".to_owned(),
             ..TurnConfig::default()
         };
-        let server = listen(cfg, Arc::clone(&manager), None).await.unwrap();
-        Self { manager, server }
+        // The free UDP port it picks may be one that the system reserves for TCP.
+        for _ in 0..20 {
+            if let Ok(server) = listen(cfg.clone(), Arc::clone(&manager), None).await {
+                return Self { manager, server };
+            }
+        }
+        panic!("no TURN server on {listen_addr}");
     }
 
     /// Credentials of a new lease of `session`.

@@ -29,6 +29,8 @@ struct Server {
     name: String,
     voice: Arc<Voice>,
     udp: String,
+    /// Whose path loses video packets.
+    lossy: Mutex<HashMap<String, Lossy>>,
     clients: Mutex<HashMap<String, VoiceHandle>>,
     roster: Mutex<Vec<RosterMember>>,
 }
@@ -50,6 +52,7 @@ impl Server {
             name: udp.clone(),
             voice: Arc::clone(&voice),
             udp,
+            lossy: Mutex::default(),
             clients: Mutex::default(),
             roster: Mutex::default(),
         });
@@ -85,6 +88,69 @@ impl Server {
         self.voice.leave_channel(id, CHANNEL);
         self.announce();
         handle
+    }
+}
+
+/// Stands between a client and the server and drops every 25th video packet.
+#[derive(Clone)]
+struct Lossy {
+    addr: String,
+    lost: Arc<AtomicU64>,
+}
+
+impl Lossy {
+    async fn new(server: &str, uplink: bool) -> Self {
+        let near = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        far.connect(server).await.unwrap();
+        let addr = near.local_addr().unwrap().to_string();
+        let lost = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&lost);
+        tokio::spawn(async move {
+            let (mut up, mut down, mut video) = (vec![0; 4096], vec![0; 4096], 0u64);
+            let mut client = None;
+            // Big SRTP packets; everything small is audio or control.
+            let mut passes = |packet: &[u8]| {
+                if packet.len() < 600 || packet[0] >> 6 != 2 {
+                    return true;
+                }
+                video += 1;
+                if video % 25 == 0 {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                video % 25 != 0
+            };
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = near.recv_from(&mut up) => {
+                        client = Some(from);
+                        if !uplink || passes(&up[..n]) {
+                            let _ = far.send(&up[..n]).await;
+                        }
+                    }
+                    Ok(n) = far.recv(&mut down) => {
+                        if let Some(client) = client
+                            && (uplink || passes(&down[..n]))
+                        {
+                            let _ = near.send_to(&down[..n], client).await;
+                        }
+                    }
+                }
+            }
+        });
+        Self { addr, lost }
+    }
+
+    /// Our own candidates stay hidden, so the server answers on this path.
+    fn offer(sdp: &str) -> String {
+        let lines = sdp.lines().filter(|l| !l.starts_with("a=candidate"));
+        lines.map(|l| format!("{l}\r\n")).collect()
+    }
+
+    fn answer(&self, sdp: &str, server: &str) -> String {
+        let spaced = |addr: &str| addr.replace(':', " ");
+        assert!(sdp.contains(&spaced(server)), "{sdp}");
+        sdp.replace(&spaced(server), &spaced(&self.addr))
     }
 }
 
@@ -130,11 +196,20 @@ impl VoiceLink for Link {
     async fn offer(&self, offer: WebRTCOffer) -> Result<String, String> {
         assert_eq!(offer.media_e2ee, noxa_netproto::MEDIA_E2EE_VERSION);
         let (server, id) = (Arc::clone(&self.server), self.id.clone());
+        let lossy = server.lossy.lock().unwrap().get(&id).cloned();
         let work = move || {
+            let sdp = match &lossy {
+                Some(_) => Lossy::offer(&offer.sdp),
+                None => offer.sdp.clone(),
+            };
             let slots = offer.tracks.into_iter().map(|t| (t.track_id, t.slot));
             server.voice.declare_track_slots(&id, &slots.collect());
             let handle = server.client(&id).ok_or("client gone")?;
+            let hidden = lossy.is_some();
             let trickle = move |candidate: &str, mid: &str, index: u16| {
+                if hidden {
+                    return;
+                }
                 handle.server_candidate(IceCandidate {
                     candidate: candidate.to_owned(),
                     sdp_mid: mid.to_owned(),
@@ -144,8 +219,12 @@ impl VoiceLink for Link {
             };
             let answer = server
                 .voice
-                .handle_offer(&id, &offer.sdp, Some(Arc::new(trickle)));
-            answer.map_err(|e| e.to_string())
+                .handle_offer(&id, &sdp, Some(Arc::new(trickle)))
+                .map_err(|e| e.to_string())?;
+            Ok(match lossy {
+                Some(lossy) => lossy.answer(&answer, &server.udp),
+                None => answer,
+            })
         };
         tokio::task::spawn_blocking(work).await.unwrap()
     }
@@ -162,6 +241,9 @@ impl VoiceLink for Link {
     }
 
     async fn candidate(&self, c: IceCandidate) -> Result<(), String> {
+        if self.server.lossy.lock().unwrap().contains_key(&self.id) {
+            return Ok(());
+        }
         let voice = &self.server.voice;
         voice
             .add_ice_candidate(&self.id, &c.candidate, &c.sdp_mid, c.sdp_mline_index)
@@ -654,4 +736,63 @@ async fn the_old_relay_stays_until_a_new_one_works() {
     drop(turn);
     all_hear(&[&one, &two], 100).await;
     assert_eq!(two.handle.stats().borrow().local_candidate, "relay");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_video_packets_are_sent_again_in_both_directions() {
+    for uplink in [true, false] {
+        let server = Server::start();
+        let path = Lossy::new(&server.udp, uplink).await;
+        let whose = if uplink { "1" } else { "2" };
+        server
+            .lossy
+            .lock()
+            .unwrap()
+            .insert(whose.to_owned(), path.clone());
+        let one = Client::join(&server, "1", None);
+        let two = Client::join(&server, "2", None);
+        all_hear(&[&one, &two], 50).await;
+        one.handle.publish(Slot::Cam, Codec::Vp8);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let publication = server.voice.publish_video("1", "cam", 0, true).unwrap();
+        let session = server.voice.video_watch_session("2");
+        let watching = server
+            .voice
+            .watch_video("2", "1", "cam", publication, 1, session, true);
+        assert!(watching.unwrap());
+        let camera = one.handle.clone();
+        // One keyframe a second: a loss that is not repaired freezes the rest.
+        let filming = tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_millis(33));
+            for n in 0..u32::MAX {
+                timer.tick().await;
+                let keyframe = n.is_multiple_of(30);
+                let frame = EncodedFrame {
+                    codec: Codec::Vp8,
+                    rtp_timestamp: n * 3000,
+                    data: vp8(keyframe, (n % 251) as u8, 6_000).into(),
+                    keyframe,
+                    audio_level: None,
+                };
+                camera.send_frame(Slot::Cam, frame);
+            }
+        });
+        until("the camera", 30, || two.heard(&one, Slot::Cam) >= 10).await;
+        two.forget();
+        let before = path.lost.load(Ordering::Relaxed);
+        until("300 frames", 30, || two.heard(&one, Slot::Cam) >= 300).await;
+        filming.abort();
+        // The server's reports reach the bandwidth estimate.
+        let measured = one.handle.stats().borrow().available_outgoing_bitrate;
+        assert_ne!(measured, 1_000_000);
+        let lost = path.lost.load(Ordering::Relaxed) - before;
+        let seen = two.seen.lock().unwrap();
+        let frames = seen.frames.iter().filter(|f| f.slot == Slot::Cam);
+        let times: Vec<u32> = frames.map(|f| f.rtp_timestamp / 3000).collect();
+        let missing = (times[times.len() - 1] - times[0] + 1) as usize - times.len();
+        let seen = format!("uplink {uplink}: {lost} packets lost, {missing} frames missing");
+        println!("{seen}");
+        // Without repairs most frames are missing. A busy machine may be late once.
+        assert!(lost >= 30 && missing * 10 <= times.len(), "{seen}");
+    }
 }

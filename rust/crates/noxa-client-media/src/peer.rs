@@ -40,8 +40,8 @@ use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication
 use rtc::rtp::codec::vp8::Vp8Payloader;
 use rtc::rtp::packetizer::Payloader;
 use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-    RTCRtpHeaderExtensionCapability, RTCRtpRtxParameters, RtpCodecKind,
+    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
+    RTCRtpEncodingParameters, RTCRtpHeaderExtensionCapability, RTCRtpRtxParameters, RtpCodecKind,
 };
 use rtc::rtp_transceiver::{RTCRtpReceiverId, RTCRtpSenderId, RTCRtpTransceiverId};
 use rtc::sansio::Protocol;
@@ -62,6 +62,8 @@ use crate::{EncodedFrame, ReceivedFrame, SendDrop, TransportStats};
 const MTU: u16 = 1200;
 /// Repeat interval of keyframe requests while a picture is frozen.
 const PLI_INTERVAL: Duration = Duration::from_millis(500);
+/// How often a request is repeated while nothing arrives at all.
+const PLI_REPEATS: u8 = 20;
 const REMB_EXPIRY: Duration = Duration::from_secs(8);
 const RELAY_RETRY_MAX: Duration = Duration::from_secs(30);
 const MIN_BITRATE: i64 = 100_000;
@@ -128,10 +130,29 @@ struct Receive {
     assembler: Option<Assembler>,
     need_key: bool,
     last_pli: Option<Instant>,
+    /// Repetitions left until something arrives again.
+    pli_repeats: u8,
     ssrc: u32,
     /// The publication was authenticated at least once.
     authenticated: bool,
     packets: u64,
+}
+
+fn mime_type(codec: Codec) -> &'static str {
+    match codec {
+        Codec::Opus => MIME_TYPE_OPUS,
+        Codec::Vp8 => MIME_TYPE_VP8,
+        Codec::H264 => MIME_TYPE_H264,
+    }
+}
+
+impl Receive {
+    /// When to ask again for a keyframe that did not come.
+    fn pli_at(&self) -> Option<Instant> {
+        let waits = self.slot.is_video() && self.need_key && self.authenticated;
+        let at = self.last_pli? + PLI_INTERVAL;
+        (waits && self.pli_repeats > 0).then_some(at)
+    }
 }
 
 pub(crate) struct PeerConfig {
@@ -551,6 +572,7 @@ impl Peer {
     }
 
     fn prefer_codec(&mut self, sender: RTCRtpSenderId, codec: Codec) -> Result<(), String> {
+        self.name_codec(sender, mime_type(codec))?;
         let order: &[(&str, &str, u8)] = match codec {
             Codec::Opus => return Ok(()),
             Codec::H264 => &[
@@ -566,6 +588,13 @@ impl Peer {
                 (MIME_TYPE_RTX, "apt=102", 103),
             ],
         };
+        // Preferences go into the SDP as given: without these nobody resends a
+        // lost packet or asks for a keyframe.
+        let feedback = [("nack", ""), ("nack", "pli"), ("transport-cc", "")];
+        let feedback = feedback.map(|(typ, parameter)| RTCPFeedback {
+            typ: typ.to_owned(),
+            parameter: parameter.to_owned(),
+        });
         let codecs = order
             .iter()
             .map(|&(mime, fmtp, payload_type)| RTCRtpCodecParameters {
@@ -574,7 +603,11 @@ impl Peer {
                     clock_rate: 90_000,
                     channels: 0,
                     sdp_fmtp_line: fmtp.to_owned(),
-                    rtcp_feedback: vec![],
+                    rtcp_feedback: if mime == MIME_TYPE_RTX {
+                        vec![]
+                    } else {
+                        feedback.to_vec()
+                    },
                 },
                 payload_type,
             })
@@ -584,6 +617,29 @@ impl Peer {
             .ok_or("the track has no transceiver")?
             .set_codec_preferences(codecs)
             .map_err(|e| e.to_string())
+    }
+
+    /// `rtc` binds only streams with a codec to the interceptors: without that
+    /// no lost packet is sent again and nothing measures the path. Naming it
+    /// when the track is added would drop all other codecs from the offer.
+    fn name_codec(&mut self, sender: RTCRtpSenderId, mime: &str) -> Result<(), String> {
+        let mut sender = self
+            .pc
+            .rtp_sender(sender)
+            .ok_or("the track has no sender")?;
+        let track = sender.track();
+        let mut codings = track.codings().to_vec();
+        for coding in &mut codings {
+            coding.codec.mime_type = mime.to_owned();
+        }
+        let track = MediaStreamTrack::new(
+            track.stream_id().clone(),
+            track.track_id().clone(),
+            track.label().clone(),
+            track.kind(),
+            codings,
+        );
+        sender.replace_track(track).map_err(|e| e.to_string())
     }
 
     /// Stops sending; the transceiver stays for the next publication.
@@ -793,11 +849,7 @@ impl Peer {
             .as_mut()
             .filter(|s| s.active)
             .ok_or(SendDrop::NotPublished)?;
-        let mime = match frame.codec {
-            Codec::Opus => MIME_TYPE_OPUS,
-            Codec::Vp8 => MIME_TYPE_VP8,
-            Codec::H264 => MIME_TYPE_H264,
-        };
+        let mime = mime_type(frame.codec);
         let mut sender = self
             .pc
             .rtp_sender(send.sender)
@@ -809,6 +861,12 @@ impl Peer {
             .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(mime))
             .map(|c| c.payload_type)
             .ok_or(SendDrop::Codec)?;
+        let apt = format!("apt={payload_type}");
+        let is_rtx = |c: &&RTCRtpCodecParameters| c.rtp_codec.sdp_fmtp_line == apt;
+        if let Some(rtx) = parameters.codecs.iter().find(is_rtx) {
+            let mut feedback = self.feedback.lock().unwrap_or_else(PoisonError::into_inner);
+            feedback.rtx_types.insert(payload_type, rtx.payload_type);
+        }
         let level_id = parameters
             .header_extensions
             .iter()
@@ -924,7 +982,9 @@ impl Peer {
             .receiving
             .values()
             .filter_map(|r| r.assembler.as_ref()?.deadline());
+        let requests = self.receiving.values().filter_map(Receive::pli_at);
         frames
+            .chain(requests)
             .chain(self.pc.poll_timeout())
             .chain(self.relay_retry)
             .min()
@@ -980,6 +1040,18 @@ impl Peer {
                 .map(|a| a.take_frames(now))
                 .unwrap_or_default();
             self.video_frames(&track, frames, crypto, now, out);
+        }
+        let silent: Vec<String> = self
+            .receiving
+            .iter_mut()
+            .filter(|(_, r)| r.pli_at().is_some_and(|at| at <= now))
+            .map(|(track, r)| {
+                r.pli_repeats -= 1;
+                track.clone()
+            })
+            .collect();
+        for track in silent {
+            self.send_pli(&track, now);
         }
         self.take_feedback(now, out);
         self.flush();
@@ -1069,6 +1141,7 @@ impl Peer {
                     assembler: None,
                     need_key: true,
                     last_pli: None,
+                    pli_repeats: PLI_REPEATS,
                     ssrc: header.ssrc,
                     authenticated: false,
                     packets: 0,
@@ -1096,6 +1169,7 @@ impl Peer {
         };
         receive.ssrc = header.ssrc;
         receive.packets += 1;
+        receive.pli_repeats = PLI_REPEATS;
         let Some(codec) = codec.filter(|c| (*c == Codec::Opus) != receive.slot.is_video()) else {
             return self.drop_frame(DropReason::Codec.as_str());
         };
@@ -1258,7 +1332,7 @@ impl Peer {
             return None;
         };
         let relayed = c.candidate_type == RTCIceCandidateType::Relay;
-        Some(relayed.then(|| format!("{}:{}", c.address.as_deref().unwrap_or(""), c.port)))
+        Some(relayed.then(|| endpoint(c.address.as_deref().unwrap_or(""), c.port)))
     }
 
     /// Called every second.
@@ -1295,6 +1369,14 @@ impl Drop for Peer {
             host.reader.abort();
         }
         let _ = self.bwe.close();
+    }
+}
+
+/// Written like a [`SocketAddr`], which puts IPv6 addresses in brackets.
+fn endpoint(address: &str, port: u16) -> String {
+    match address.parse::<IpAddr>() {
+        Ok(ip) => SocketAddr::new(ip, port).to_string(),
+        Err(_) => format!("{address}:{port}"),
     }
 }
 
@@ -1389,5 +1471,77 @@ mod tests {
         assert_eq!(bound.len(), 2);
         assert_eq!(bound["0"], ("bob".to_owned(), Slot::Mic));
         assert_eq!(bound["1"], ("bob".to_owned(), Slot::Screen));
+    }
+
+    async fn peer() -> Peer {
+        let (net, _) = mpsc::channel(1);
+        let config = PeerConfig {
+            id: 1,
+            ice_servers: Vec::new(),
+            relay_only: false,
+        };
+        Peer::new(config, net).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn video_offers_ask_for_repairs() {
+        for codec in [Codec::Vp8, Codec::H264] {
+            let mut peer = peer().await;
+            peer.add_send(Slot::Cam, codec).unwrap();
+            let sdp = peer.offer(false).unwrap();
+            for payload_type in [96, 102] {
+                for feedback in ["nack", "nack pli", "transport-cc"] {
+                    let line = format!("a=rtcp-fb:{payload_type} {feedback}");
+                    assert!(sdp.lines().any(|l| l == line), "{line} is missing\n{sdp}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn endpoints_are_written_like_socket_addresses() {
+        for text in ["192.0.2.1:3478", "[2001:db8::1]:3478"] {
+            let addr: SocketAddr = text.parse().unwrap();
+            assert_eq!(endpoint(&addr.ip().to_string(), addr.port()), text);
+        }
+        assert_eq!(endpoint("2001:DB8:0::1", 1), "[2001:db8::1]:1");
+    }
+
+    #[tokio::test]
+    async fn a_keyframe_request_is_repeated_while_nothing_arrives() {
+        let mut peer = peer().await;
+        let start = Instant::now();
+        let mut crypto = MediaCrypto::new();
+        let frozen = Receive {
+            client: "a".to_owned(),
+            slot: Slot::Cam,
+            assembler: Some(Assembler::new(Codec::Vp8)),
+            need_key: true,
+            last_pli: Some(start),
+            pli_repeats: PLI_REPEATS,
+            ssrc: 1,
+            authenticated: true,
+            packets: 1,
+        };
+        peer.receiving.insert("t".to_owned(), frozen);
+        let asked = |peer: &Peer| peer.receiving["t"].last_pli.unwrap();
+        for n in 1..=u32::from(PLI_REPEATS) {
+            let due = start + PLI_INTERVAL * n;
+            assert!(peer.poll_timeout(start) <= due);
+            let early = due - Duration::from_millis(1);
+            peer.poll(early, &mut crypto, &mut Vec::new());
+            assert!(asked(&peer) < due);
+            peer.poll(due, &mut crypto, &mut Vec::new());
+            assert_eq!(asked(&peer), due);
+        }
+        // Not forever, and not once the picture is back.
+        let last = asked(&peer);
+        peer.poll(last + PLI_INTERVAL * 4, &mut crypto, &mut Vec::new());
+        assert_eq!(asked(&peer), last);
+        let receive = peer.receiving.get_mut("t").unwrap();
+        receive.pli_repeats = PLI_REPEATS;
+        assert!(receive.pli_at().is_some());
+        receive.need_key = false;
+        assert!(receive.pli_at().is_none());
     }
 }
