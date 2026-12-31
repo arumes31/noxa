@@ -52,9 +52,9 @@ pub use devices::{
     build_cancel_device_link_request, build_confirm_device_request, build_create_link_request,
     build_decide_device_link_request, build_device_link_view, build_list_devices_request,
     build_publish_key_claim_request, build_rename_device_request, build_report_read_request,
-    build_signed_revoke_request, connected_host, device_link_qr, mark_trusted_devices,
-    mark_unconfirmed_devices, own_device_listed, process_device_event, resolve_revoke_signing_key,
-    same_host, valid_claimed_device_keys,
+    build_signed_revoke_request, connected_host, device_key_number, device_label, device_link_qr,
+    mark_trusted_devices, mark_unconfirmed_devices, own_device_listed, process_device_event,
+    resolve_revoke_signing_key, same_host, valid_claimed_device_keys,
 };
 pub use dm_binding::{
     ERR_DEVICE_UNCONFIRMED, encrypt_failure, is_recipient_devices_stale, is_recipient_key_stale,

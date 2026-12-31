@@ -8,7 +8,8 @@
 // client/dm_history_copy.go: messages newest first, packed into chunks of at
 // most MaxHistoryChunk sealed bytes, each chunk a JSON array (oldest first)
 // sealed as nacl/box nonce||box from this device to the target device.
-import { deviceKeyClaimTranscript, fromBase64, keyClaimRef, keyFingerprint, publicKeyPEM, sealDM, sign, toBase64, utf8 } from "./crypto.js";
+import { deviceNumber } from "../../../shared/safety-qr.js";
+import { deviceKeyClaimTranscript, fromBase64, keyClaimRef, publicKeyPEM, sealDM, sign, toBase64, utf8 } from "./crypto.js";
 import { HISTORY_ENVELOPE_RESERVE, encodeHistoryChunk } from "./history-envelope.js";
 import { Msg } from "./frame.js";
 import { ed25519FromPEM, revocationTranscript } from "./dm-trust.js";
@@ -52,7 +53,27 @@ function deviceRequest(conn, request, timeout = 10000) {
 
 export async function listDevices(conn) {
     const result = await deviceRequest(conn, { action: "list" });
-    return { devices: result.devices || [], passkeys: result.passkeys || [] };
+    return { devices: (result.devices || []).map(cleanDevice), passkeys: (result.passkeys || []).map(key => ({ ...key, name: shownName(key.name) })) };
+}
+
+/**
+ * A name from the server that is safe to show: short, without control or
+ * invisible characters, and with its digits hidden when there are more than
+ * eight, or five in a row, so that it cannot pass for (part of) a device
+ * number. The same as device_label of the desktop.
+ */
+export function shownName(name) {
+    const shown = Array.from(String(name || "").replace(/[\p{Cc}\p{DI}\u2028\u2029\uFFF9-\uFFFB]/gu, "").trim()).slice(0, 64).join("");
+    const digits = shown.match(/\p{N}/gu)?.length || 0;
+    return (digits > 8 || /\p{N}{5}/u.test(shown) ? shown.replace(/\p{N}/gu, "•") : shown) || "–";
+}
+
+/**
+ * A device as the server describes it, with a name that is safe to show.
+ * editName is the whole one, for the field that renames the device.
+ */
+export function cleanDevice(device) {
+    return { ...device, name: shownName(device.name), editName: String(device.name || ""), kind: ["desktop", "web"].includes(device.kind) ? device.kind : "" };
 }
 
 /** Renames any device of the account (rename: device_id, name). */
@@ -60,7 +81,7 @@ export async function renameDevice(conn, deviceID, name) {
     const trimmed = String(name || "").trim();
     if (!trimmed) throw new Error("name required");
     const result = await deviceRequest(conn, { action: "rename", device_id: deviceID, name: trimmed.slice(0, 64) });
-    return result.device;
+    return result.device && cleanDevice(result.device);
 }
 
 /** Whether a listed device waits for a confirmation this device could give. */
@@ -96,7 +117,7 @@ export function validDeviceKeys(ed25519PEM, x25519B64) {
 /**
  * Whether a listed device carries its own signature over its signing and
  * encryption key (key_claim, netproto.DeviceKeyClaimTranscript with
- * DeviceKeyClaimRef). The fingerprint a user compares covers the signing key
+ * DeviceKeyClaimRef). The number a user compares covers the signing key
  * only; this ties the listed encryption key to it.
  */
 export function hasKeyClaim(principal, device) {
@@ -111,18 +132,46 @@ export function hasKeyClaim(principal, device) {
 }
 
 /**
- * Confirms another device of the account for direct messages. The target's
- * keys come from the server's list: the signing key must match the
- * fingerprint, which the user compares with the one the other device shows,
- * and the encryption key must carry that device's own key claim.
+ * Whether the server lists this device, and only this one as current, with its
+ * ID and real keys. If not, somebody may want both sides to compare a foreign key.
+ * A key the server leaves out is no wrong key: older servers share none.
  */
-export async function endorseDevice(session, target) {
+export function ownDeviceListed(session, devices) {
+    const current = devices.filter(d => d.current), { edPublic, xPublic } = session.identity || {};
+    if (current.length !== 1 || !edPublic || !xPublic) return false;
+    if (session.deviceID && current[0].device_id !== session.deviceID) return false;
+    const { ed25519_public_key: pem, x25519_public_key: x } = current[0], listed = pem && ed25519FromPEM(pem);
+    return (!pem || (!!listed && toBase64(listed) === toBase64(edPublic))) && (!x || x === toBase64(xPublic));
+}
+
+/**
+ * The number to compare for a device, or "" without a usable key. This device's
+ * own comes from its real key, never from what the server lists.
+ */
+export async function numberOf(session, device) {
+    const key = device.current ? session.identity?.edPublic : ed25519FromPEM(device.ed25519_public_key || "");
+    return key ? deviceNumber(key).catch(() => "") : "";
+}
+
+/**
+ * Confirms another device of the account for direct messages. number is what
+ * the user compared with the one that device shows: exactly the key behind it
+ * is signed. The encryption key must carry that device's own key claim.
+ */
+export async function endorseDevice(session, target, number) {
     if (!session.deviceID) throw new Error("this device is not registered yet");
-    if (!target || target.device_id === session.deviceID || target.first_device || target.revoked_at) throw new Error("this device can no longer be confirmed");
+    if (!target || target.current || target.device_id === session.deviceID || target.first_device || target.revoked_at) throw new Error("this device can no longer be confirmed");
     if (!target.ed25519_public_key || !target.x25519_public_key) throw new Error("the server does not share this device's keys");
-    if (keyFingerprint(target.ed25519_public_key) !== target.fingerprint) throw new Error("the device's key does not match its fingerprint");
     if (!validDeviceKeys(target.ed25519_public_key, target.x25519_public_key)) throw new Error("the device's keys are invalid");
+    if (!number || await numberOf(session, target) !== number) throw new Error("the device's key does not match the number you compared");
     if (!hasKeyClaim(session.uniqueID, target)) throw new Error("this device has not proven its encryption key; sign in on it with an up-to-date noXa, then confirm it again");
+    const { devices } = await listDevices(session.conn);
+    if (!ownDeviceListed(session, devices)) throw new Error("the server lists a wrong key for this device; nothing was confirmed");
+    const now = devices.find(d => d.device_id === target.device_id);
+    if (now && (now.revoked_at || now.first_device || now.current)) throw new Error("this device can no longer be confirmed");
+    if (now?.ed25519_public_key !== target.ed25519_public_key || now.x25519_public_key !== target.x25519_public_key) {
+        throw new Error("the device's keys changed since its number was shown; compare it again");
+    }
     const signature = sign(approvalTranscript(session.uniqueID, session.deviceID, target.ed25519_public_key, target.x25519_public_key), session.identity.edSecret);
     let binary = "";
     for (const byte of signature) binary += String.fromCharCode(byte);

@@ -19,7 +19,7 @@ import "./settings-sections.js";
 import { dmPrivacySettings } from "./dm-settings.js";
 import "./chat-settings.js";
 
-import { backupFlow, renderDeviceList, serversSection } from "./devices.js";
+import { backupFlow, ownNumberBlock, renderDeviceList, serversSection } from "./devices.js";
 
 export async function offerPasskey() {
     if (!passkeysSupported() || !app.session) return;
@@ -175,6 +175,8 @@ export function renderYou(root) {
     root.replaceChildren(h("section", { class: "screen" },
         header(t("settings.title")),
         h("div", { class: "screen-body" },
+            // Before any text from the server, so that none can stand in for it.
+            ownNumberBlock(session),
             profile.card,
             guest ? null : adminEntry(session),
             h("p", { class: "section-label" }, t("contacts.title")),

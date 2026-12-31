@@ -79,13 +79,27 @@ pub fn safety_number(me: &str, mine: &str, peer: &str, theirs: &str) -> Option<(
         return None;
     }
     let digest = fingerprint_digest(me, mine, peer, theirs);
+    Some((number_of(&digest), digest))
+}
+
+fn number_of(digest: &[u8; 32]) -> String {
     let groups: Vec<String> = digest[..24]
         .as_chunks::<2>()
         .0
         .iter()
         .map(|pair| format!("{:05}", u16::from_be_bytes(*pair)))
         .collect();
-    Some((groups.join(" "), digest))
+    groups.join(" ")
+}
+
+/// The number of one device: what the user compares before linking or confirming
+/// it. It covers the full signing key and is the same as `deviceNumber` in
+/// `shared/safety-qr.js`.
+#[must_use]
+pub fn device_number(signing_key: &[u8; 32]) -> String {
+    let hash = hex::encode(Sha256::digest(signing_key));
+    let text = format!("noxa-device-key:v1|{hash}");
+    number_of(&Sha256::digest(text.as_bytes()).into())
 }
 
 /// Result of comparing a scanned code (`SafetyScan` in `shared/safety-qr.js`).

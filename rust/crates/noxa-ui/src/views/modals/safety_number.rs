@@ -4,9 +4,16 @@ use egui::{CornerRadius, vec2};
 use noxa_client::app::ContactVerification;
 
 use super::encryption::{NEWEST_VERSION, verification_status, verification_text};
-use crate::model::{DialogState, SafetyNumberTarget, UiAction, UiState, sanitize_display_text};
+use crate::model::{
+    DialogState, SafetyNumberTarget, UiAction, UiState, number_lines, sanitize_display_text,
+};
 use crate::theme::Theme;
 use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, modal_frame};
+
+const COMPARE_DEVICE: &str = "First reload or update noXa on the other device. Then open the page \
+    with its devices there (web app: You, desktop: Settings → Devices & E2EE Trust) and look only \
+    at the block \"Number of this device\". Names and other numbers there do not count. Compare all \
+    twelve groups.";
 
 /// Dialog to compare the fingerprint of a device or call (`DialogState::SafetyNumber`).
 #[allow(clippy::too_many_arguments)]
@@ -67,10 +74,13 @@ pub(super) fn render_safety_number_modal(
                             text
                         }
                         SafetyNumberTarget::Device { .. } => {
-                            "Compare this number with the one shown on that device itself. \
-                             Confirm only if they are the same: a confirmed device can read \
-                             your direct messages."
-                                .to_owned()
+                            format!("{COMPARE_DEVICE} {}", if verified {
+                                "If one group differs, revoke the device: it can read your direct \
+                                 messages."
+                            } else {
+                                "Confirm only if all are the same: a confirmed device can read \
+                                 your direct messages. If there is no such block, do not confirm."
+                            })
                         }
                     })
                     .color(c.text_dim),
@@ -84,7 +94,7 @@ pub(super) fn render_safety_number_modal(
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&safe_fp)
+                                egui::RichText::new(number_lines(&safe_fp))
                                     .font(theme.typography.mono_font(theme.typography.sm))
                                     .color(c.accent),
                             )

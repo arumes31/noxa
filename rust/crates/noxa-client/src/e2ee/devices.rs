@@ -27,7 +27,7 @@ use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::identity::Identity;
-use crate::security::safety_qr::safety_qr_image;
+use crate::security::safety_qr::{device_number, safety_qr_image};
 
 use super::dm_devices::{DmTrustedDevice, parse_device_x25519};
 
@@ -67,6 +67,8 @@ pub struct DeviceLinkView {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DeviceView {
     pub info: DeviceInfo,
+    /// The number to compare, from the listed signing key ([`device_key_number`]).
+    pub number: String,
     pub needs_confirm: bool,
     /// Set by [`mark_trusted_devices`]: a signature of this account covers
     /// exactly the listed keys. Never taken from the server's own flags.
@@ -369,10 +371,14 @@ pub fn mark_unconfirmed_devices(
 }
 
 /// Flags devices in `views` whose listed signing and encryption keys are the
-/// ones `trusted` verified for that device ID.
+/// ones `trusted` verified for that device ID. Such a device shows the number of
+/// its verified key, which receives the messages, whatever key is listed.
 pub fn mark_trusted_devices(views: &mut [DeviceView], trusted: &[DmTrustedDevice]) {
     for v in views.iter_mut() {
         let d = &v.info;
+        if let Some(t) = trusted.iter().find(|t| t.device_id == d.device_id) {
+            v.number = device_number(&t.signing);
+        }
         v.trusted = d.revoked_at == 0
             && trusted.iter().any(|t| {
                 t.device_id == d.device_id
@@ -383,11 +389,16 @@ pub fn mark_trusted_devices(views: &mut [DeviceView], trusted: &[DmTrustedDevice
 }
 
 /// Whether `list` shows the device `own_id` exactly once and with this
-/// device's real signing key. The list's own `current` flag proves nothing.
+/// device's real keys. The list's own `current` flag proves nothing.
 /// Old servers share no signing key of any device; nothing can be confirmed
 /// there, so their lists pass.
 #[must_use]
-pub fn own_device_listed(list: &[DeviceInfo], own_id: &str, own_ed25519: &str) -> bool {
+pub fn own_device_listed(
+    list: &[DeviceInfo],
+    own_id: &str,
+    own_ed25519: &str,
+    own_x25519: &[u8; 32],
+) -> bool {
     if list.iter().all(|d| d.ed25519_public.is_empty()) {
         return true;
     }
@@ -395,8 +406,43 @@ pub fn own_device_listed(list: &[DeviceInfo], own_id: &str, own_ed25519: &str) -
     let (false, Some(own), None) = (own_id.is_empty(), own.next(), own.next()) else {
         return false;
     };
-    load_public_key(&own.ed25519_public)
-        .is_ok_and(|listed| load_public_key(own_ed25519).is_ok_and(|real| listed == real))
+    (own.x25519_public.is_empty()
+        || parse_device_x25519(&own.x25519_public).as_ref() == Some(own_x25519))
+        && load_public_key(&own.ed25519_public)
+            .is_ok_and(|listed| load_public_key(own_ed25519).is_ok_and(|real| listed == real))
+}
+
+/// A device name from the server as it may be shown: short, without control or
+/// invisible characters, and with its digits hidden when there are more than
+/// eight, or five in a row, so that it cannot pass for (part of) a device
+/// number. The same as `shownName` of the web app.
+#[must_use]
+pub fn device_label(name: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            // Default_Ignorable_Code_Point, line separators and annotations.
+            || matches!(u32::from(c), 0xAD | 0x34F | 0x61C | 0x115F..=0x1160 | 0x17B4..=0x17B5
+                | 0x180B..=0x180F | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0x3164
+                | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
+    };
+    let name: String = name.chars().filter(|&c| !hidden(c)).collect();
+    let name: String = name.trim().chars().take(64).collect();
+    let longest_run = name
+        .split(|c: char| !c.is_numeric())
+        .map(|run| run.chars().count());
+    if name.chars().filter(|c| c.is_numeric()).count() > 8 || longest_run.max() >= Some(5) {
+        return name.replace(char::is_numeric, "•");
+    }
+    name
+}
+
+/// The number the user compares for a device, or empty without a usable key.
+#[must_use]
+pub fn device_key_number(ed25519_public: &str) -> String {
+    load_public_key(ed25519_public)
+        .map(|key| device_number(&key))
+        .unwrap_or_default()
 }
 
 /// Builds a `DeviceActionEndorse` request after re-verifying the target device

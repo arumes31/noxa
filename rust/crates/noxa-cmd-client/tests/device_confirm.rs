@@ -9,6 +9,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use noxa_auth::{generate_identity_key_pair, sign_challenge, verify_challenge};
+use noxa_client::e2ee::device_key_number;
 use noxa_client::identity::{Identity, IdentityManager};
 use noxa_client::runtime::{
     ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
@@ -206,8 +207,8 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     std::fs::create_dir_all(&dir).unwrap();
     let ids = IdentityManager::new(&dir, "default", "off", None);
     let (desktop, _) = ids.active_identity().unwrap();
-    let own_number = key_fingerprint(&desktop.public_key);
     let principal = desktop.unique_id().unwrap();
+    let own_number = device_key_number(&desktop.public_key);
     let hooks = HostE2eeHooks::new(&dir, ids.deletion_fence());
     let mut cfg = BridgeConfig::with_host(
         Arc::new(HeadlessWindowHost::default()) as Arc<dyn DesktopWindowHost>
@@ -261,7 +262,8 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
 
     // The server's "confirmed" is not enough, and the number is the whole one.
     reload(&mut bridge).await;
-    let shown = key_fingerprint(&phone.lock().unwrap().ed25519);
+    let shown = device_key_number(&phone.lock().unwrap().ed25519);
+    assert_eq!(shown.split(' ').count(), 12);
     let row = phone_row(&bridge).unwrap();
     assert!(!row.verified);
     assert_eq!(row.fingerprint, shown);
@@ -269,16 +271,20 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     assert!(rows.iter().any(|d| d.is_current && d.verified));
 
     // Another number than the one that belongs to the key: nothing is signed.
-    verify(&mut bridge, "0000 0000 0000 0000");
-    assert!(!phone_row(&bridge).unwrap().verified);
-    assert_eq!(toasts(&bridge, "Device not confirmed"), 1);
+    // Nor for the short code of older versions, though it is of this key.
+    let short = key_fingerprint(&phone.lock().unwrap().ed25519);
+    for (i, other) in ["00000 00000", &short, ""].iter().enumerate() {
+        verify(&mut bridge, other);
+        assert!(!phone_row(&bridge).unwrap().verified);
+        assert_eq!(toasts(&bridge, "Device not confirmed"), i + 1);
+    }
 
     // The server swaps the phone's keys after the user compared the number.
     *phone.lock().unwrap() = new_phone(&principal);
     verify(&mut bridge, &shown);
     assert!(!phone_row(&bridge).unwrap().verified);
     wait_for(&mut bridge, "the refusal", |b| {
-        toasts(b, "Device not confirmed") == 2
+        toasts(b, "Device not confirmed") == 4
     })
     .await;
     assert_eq!(phone.lock().unwrap().endorsements, 0);
@@ -316,9 +322,10 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
         reload(&mut bridge).await;
         let draft = &bridge.ui_state().settings_draft;
         assert_eq!(draft.own_key_warning.as_ref(), Some(&own_number));
+        assert_eq!(draft.own_device_number, own_number);
         for d in &draft.linked_devices {
             assert_eq!(d.is_current, d.device_id == "desktop");
-            assert!(!d.is_current || (d.fingerprint == own_number && !d.verified));
+            assert!(!d.is_current || (d.fingerprint.is_empty() && !d.verified));
         }
         let refused = toasts(&bridge, "Device not confirmed");
         let shown = phone_row(&bridge).unwrap().fingerprint.clone();

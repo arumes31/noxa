@@ -5,6 +5,7 @@
 import "./account-strings.js";
 import "./account.css";
 import { app, connect, disconnect, forgetDevice, rememberLinkedIdentity } from "../app.js";
+import { cleanDevice } from "../core/devices.js";
 import { beginIdentity } from "../core/identity-store.js";
 import { BackupError, importBackup } from "../core/backup.js";
 import { isForThisServer, parseInviteLink, pendingInvite, resolveInvite, setPendingInvite, webInviteURL } from "../core/invite.js";
@@ -304,10 +305,10 @@ export function startSession(session) {
         const { event: kind, device } = event.detail || {};
         if (!device?.device_id || device.device_id === session.deviceID || app.session !== session) return;
         if (kind === "linked") {
-            deviceOffers.set(device.device_id, device);
+            deviceOffers.set(device.device_id, cleanDevice(device));
             offersChanged();
         } else if (kind === "endorsed" && deviceOffers.has(device.device_id)) {
-            deviceOffers.set(device.device_id, { ...deviceOffers.get(device.device_id), ...device });
+            deviceOffers.set(device.device_id, cleanDevice({ ...deviceOffers.get(device.device_id), ...device }));
             offersChanged();
         } else if (kind === "revoked") {
             dismissOffer(device.device_id);

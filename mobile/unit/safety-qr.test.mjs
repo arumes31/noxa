@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import decode from "jsqr";
-import { SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, accountPairDigest, safetyNumber } from "../../shared/safety-qr.js";
+import { SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, accountPairDigest, deviceNumber, safetyNumber } from "../../shared/safety-qr.js";
 import { qrModules } from "../src/ui/qr-image.js";
 import { fileURLToPath } from "node:url";
 import { MOBILE_PACKAGES, frontendNotices } from "../../tools/frontend-notices.mjs";
@@ -44,6 +44,9 @@ test("the safety number is the desktop's and covers the signing keys", async () 
     const foreign = account({ ...vector.bob, signing_key: vector.foreign_signing_key });
     assert.equal(safetyNumber(await accountPairDigest(alice, foreign)), vector.foreign_number);
     assert.notEqual(vector.foreign_number, vector.number);
+    assert.equal(await deviceNumber(bob.signingKey), vector.bob_device_number);
+    assert.equal(await deviceNumber(foreign.signingKey), vector.foreign_device_number);
+    await assert.rejects(deviceNumber(new Uint8Array(31)), TypeError);
     for (const bad of ["", undefined, "ab", digest.toUpperCase()]) assert.throws(() => safetyNumber(bad), TypeError);
     // A separator inside an account ID could stand for another pair.
     for (const uniqueID of ["", "a|b", undefined]) await assert.rejects(accountPairDigest(alice, { ...bob, uniqueID }), TypeError);

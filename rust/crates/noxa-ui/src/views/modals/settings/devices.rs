@@ -5,7 +5,9 @@ use egui::{CornerRadius, Ui};
 use noxa_client::app::ContactVerification;
 
 use super::{SETTINGS_FEATURES, setting_row, setting_row_gated};
-use crate::model::{DialogState, SafetyNumberTarget, UiAction, UiState, sanitize_display_text};
+use crate::model::{
+    DialogState, SafetyNumberTarget, UiAction, UiState, number_lines, sanitize_display_text,
+};
 use crate::theme::Theme;
 use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, toggle_switch};
 
@@ -101,6 +103,41 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         },
     );
     ui.add_space(8.0);
+    // Nothing from the server belongs into or beside this block. The list is
+    // empty until this server's answer has set the number.
+    if !draft.own_device_number.is_empty()
+        && (!draft.linked_devices.is_empty() || draft.own_key_warning.is_some())
+    {
+        egui::Frame::NONE
+            .fill(c.bg_panel)
+            .stroke(c.accent_stroke())
+            .corner_radius(CornerRadius::same(theme.radius.sm))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new("Number of this device")
+                        .strong()
+                        .color(c.text),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(number_lines(&draft.own_device_number))
+                            .font(theme.typography.mono_font(theme.typography.md))
+                            .color(c.accent),
+                    )
+                    .selectable(true),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Calculated from this device's own key. Compare all twelve groups when \
+                         another device asks for them.",
+                    )
+                    .color(c.text_dim),
+                );
+            });
+        ui.add_space(8.0);
+    }
     ui.label(
         egui::RichText::new(format!("Linked Devices ({})", draft.linked_devices.len()))
             .strong()
@@ -116,6 +153,13 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             .wrap(),
         );
     }
+    // Only a device that is confirmed itself, by its own check, compares numbers:
+    // a new one would show a foreign number where the user looks for its own.
+    let may_compare = draft.own_key_warning.is_none()
+        && draft
+            .linked_devices
+            .iter()
+            .any(|d| d.is_current && d.verified);
     let mut revoke_id = None;
     let mut verify_device: Option<(String, String, String, bool)> = None;
     for dev in &draft.linked_devices {
@@ -150,9 +194,13 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             {
                                 revoke_id = Some(dev.device_id.clone());
                             }
+                            // The number shows only in the dialog: here it could
+                            // be taken for the number of this device.
                             if !safe_fp.is_empty()
-                                && draft.own_key_warning.is_none()
-                                && button(ui, theme, "Safety #", ButtonVariant::Ghost).clicked()
+                                && !dev.is_current
+                                && may_compare
+                                && button(ui, theme, "Compare number", ButtonVariant::Ghost)
+                                    .clicked()
                             {
                                 verify_device = Some((
                                     dev.device_id.clone(),
@@ -163,16 +211,6 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             }
                         });
                     });
-                    if !safe_fp.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&safe_fp)
-                                    .font(theme.typography.mono_font(theme.typography.xs))
-                                    .color(c.text_dim),
-                            )
-                            .wrap(),
-                        );
-                    }
                 });
             });
         ui.add_space(4.0);

@@ -230,6 +230,9 @@ pub struct SettingsDraft {
     pub benchmark_summary: Option<String>,
     pub camera_devices: Vec<String>,
     pub linked_devices: Vec<LinkedDeviceEntry>,
+    /// The number of this device, from its own key only.
+    #[serde(skip)]
+    pub own_device_number: String,
     /// Set to this device's real number when the server lists it with another
     /// key. No device can be confirmed then.
     #[serde(skip)]
@@ -297,6 +300,7 @@ impl std::fmt::Debug for SettingsDraft {
             .field("benchmark_summary", &self.benchmark_summary)
             .field("camera_devices", &self.camera_devices)
             .field("linked_devices", &self.linked_devices)
+            .field("own_device_number", &self.own_device_number)
             .field("own_key_warning", &self.own_key_warning)
             .field("speech_locale", &self.speech_locale)
             .finish()
@@ -313,6 +317,7 @@ impl SettingsDraft {
     /// Forgets the devices of a server and the warning about them.
     pub fn clear_linked_devices(&mut self) {
         self.linked_devices.clear();
+        self.own_device_number.clear();
         self.own_key_warning = None;
     }
 
@@ -358,6 +363,7 @@ impl SettingsDraft {
             benchmark_summary: None,
             camera_devices: vec!["System Default".to_owned()],
             linked_devices: Vec::new(),
+            own_device_number: String::new(),
             own_key_warning: None,
             speech_locale,
         }
