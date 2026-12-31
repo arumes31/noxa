@@ -735,9 +735,11 @@ fn a_key_counts_only_for_a_visible_member_with_that_device() {
     roster[1] = member(2, "bound");
     roster[1].invisible = true;
     e.set_roster(roster.clone(), clock);
+    assert_eq!(e.status().recipients, 0);
     assert_eq!(e.receive(sender("bound-u2", "d2"), clock), Err("pending"));
     roster[1].invisible = false;
     e.set_roster(roster, clock);
+    assert_eq!(e.status().recipients, 1);
     assert_eq!(e.verified_publisher("c2"), Some("bound-u2"));
 }
 
