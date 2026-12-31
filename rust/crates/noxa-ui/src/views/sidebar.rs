@@ -91,7 +91,9 @@ fn show_row_context_menu(
 }
 
 fn member_hover_status(member: &MemberEntry) -> &'static str {
-    if member.deafened {
+    if member.server_deafened {
+        "Server deafened"
+    } else if member.deafened {
         "Deafened"
     } else if member.server_muted {
         "Server muted"
@@ -265,7 +267,7 @@ pub fn render(
                                             .on_hover_cursor(CursorIcon::PointingHand)
                                             .clicked()
                                         {
-                                            actions.push(UiAction::OpenVoiceDiagnostics);
+                                            actions.push(UiAction::OpenServerInfo);
                                         }
                                         ui.add(
                                             egui::Label::new(
@@ -334,8 +336,9 @@ pub fn render(
                                                     ],
                                                 ) {
                                                     match id.as_str() {
-                                                        "server_info" => actions
-                                                            .push(UiAction::OpenVoiceDiagnostics),
+                                                        "server_info" => {
+                                                            actions.push(UiAction::OpenServerInfo)
+                                                        }
                                                         "copy_addr" => actions.push(
                                                             UiAction::CopyText(srv.addr.clone()),
                                                         ),
@@ -1355,6 +1358,7 @@ pub fn render(
                                             let nick_menu = safe_nick.clone();
                                             let is_self_menu = member.is_self;
                                             let is_server_muted_menu = member.server_muted;
+                                            let is_server_deafened_menu = member.server_deafened;
                                             let is_blocked_menu = member.blocked;
                                             let member_voice_channel_id = member.voice_channel_id;
                                             let can_kick_srv = srv.may_kick();
@@ -1366,6 +1370,14 @@ pub fn render(
                                                     danger: false,
                                                     enabled: true,
                                                 }];
+                                                if !cid_menu.is_empty() {
+                                                    items.push(ContextMenuItem {
+                                                        id: "client_info".to_owned(),
+                                                        label: "Connection info…".to_owned(),
+                                                        danger: false,
+                                                        enabled: true,
+                                                    });
+                                                }
                                                 if !is_self_menu {
                                                     items.push(ContextMenuItem {
                                                         id: "dm".to_owned(),
@@ -1411,6 +1423,16 @@ pub fn render(
                                                             danger: false,
                                                             enabled: true,
                                                         });
+                                                        items.push(ContextMenuItem {
+                                                            id: "srv_deafen".to_owned(),
+                                                            label: if is_server_deafened_menu {
+                                                                "Server undeafen".to_owned()
+                                                            } else {
+                                                                "Server deafen".to_owned()
+                                                            },
+                                                            danger: false,
+                                                            enabled: true,
+                                                        });
                                                         if member_voice_channel_id > 0 {
                                                             items.push(ContextMenuItem {
                                                                 id: "kick_ch".to_owned(),
@@ -1452,6 +1474,13 @@ pub fn render(
                                                         "info" => {
                                                             inspect_member = Some(uid_menu.clone());
                                                         }
+                                                        "client_info" => deferred_actions.push(
+                                                            UiAction::OpenClientInfo {
+                                                                client_id: cid_menu.clone(),
+                                                                unique_id: uid_menu.clone(),
+                                                                nickname: nick_menu.clone(),
+                                                            },
+                                                        ),
                                                         "dm" => deferred_actions.push(
                                                             UiAction::OpenMemberDm(
                                                                 uid_menu.clone(),
@@ -1478,6 +1507,12 @@ pub fn render(
                                                             UiAction::ToggleServerMuteMember {
                                                                 client_id: cid_menu.clone(),
                                                                 muted: !is_server_muted_menu,
+                                                            },
+                                                        ),
+                                                        "srv_deafen" => deferred_actions.push(
+                                                            UiAction::ToggleServerDeafenMember {
+                                                                client_id: cid_menu.clone(),
+                                                                deafened: !is_server_deafened_menu,
                                                             },
                                                         ),
                                                         "kick_ch" => deferred_actions.push(
@@ -2395,6 +2430,25 @@ fn render_voice_dock(
                         actions.push(UiAction::Voice(crate::voice_model::VoiceAction::Retry));
                     }
                 });
+            }
+            if connected_voice
+                && let Some(me) = srv.members.iter().find(|m| m.is_self)
+                && (me.server_deafened || me.server_muted)
+            {
+                let notice = match (me.server_muted, me.server_deafened) {
+                    (true, true) => "Server muted and deafened by a moderator",
+                    (false, true) => "Server deafened by a moderator",
+                    (true, false) => "Server muted by a moderator",
+                    (false, false) => "",
+                };
+                if !notice.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(notice)
+                            .size(theme.typography.xs)
+                            .color(c.danger),
+                    );
+                }
             }
 
             // 3. Full-width Push-to-talk hold button (ONLY shown in PTT activation mode)

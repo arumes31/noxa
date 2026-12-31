@@ -139,6 +139,13 @@ pub enum ChatOutcome {
         mark: Mark,
         result: Result<(), String>,
     },
+    /// Without the picture when it cannot be shown.
+    PictureLoaded {
+        tab_id: String,
+        place: ConversationKey,
+        id: String,
+        picture: Option<noxa_ui::Picture>,
+    },
     Encryption {
         request: u64,
         answer: EncryptionAnswer,
@@ -294,10 +301,11 @@ impl Reporter {
     }
 }
 
-/// Shown at a picture that waits for the user's answer.
-const DETAILS_STAY: &str = "The place and other details in this picture cannot be removed.";
+/// Shown at a picture or video that waits for the user's answer.
+const DETAILS_STAY: &str = "The place and other details in this file cannot be removed.";
 
-/// What is sent of a file: pictures go without the place they were taken at.
+/// What is sent of a file: pictures and videos go without the
+/// place they were taken at.
 fn read_source(source: AttachmentSource, keep_details: bool) -> Result<Vec<u8>, String> {
     let bytes = match source {
         AttachmentSource::Path(path) => {
@@ -743,6 +751,16 @@ impl ClientUiBridge {
                 id,
                 received,
             } => self.fetch_progress(&tab_id, &id, received),
+            ChatOutcome::PictureLoaded {
+                tab_id,
+                place,
+                id,
+                picture,
+            } => {
+                if let Some(srv) = self.chat_tab_mut(&tab_id) {
+                    srv.pictures.finish(&place, &id, picture);
+                }
+            }
             ChatOutcome::Opened {
                 tab_id,
                 id,
@@ -1028,7 +1046,7 @@ impl ClientUiBridge {
         let id = format!("send-details-{upload}");
         self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
             id: id.clone(),
-            title: "Send the picture with its details?".to_owned(),
+            title: "Send this with its details?".to_owned(),
             body: format!(
                 "{} may say where and when it was taken. This kind of file cannot be cleaned, or \
                  it is damaged. Everyone who gets it can read these details.",

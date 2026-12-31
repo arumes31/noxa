@@ -778,6 +778,18 @@ pub(crate) fn build_pool_manager(dsn: &ParsedDsn) -> Result<deadpool_postgres::M
     }
 }
 
+/// Asks PostgreSQL over a connection of its own to end what `client` runs.
+pub(crate) async fn cancel_query(dsn: &ParsedDsn, client: &Client) -> Result<(), Error> {
+    let token = client.cancel_token();
+    if dsn.ssl_mode == SslMode::Disable {
+        token.cancel_query(NoTls).await
+    } else {
+        let tls = MakeRustlsConnect::new(build_rustls_config(dsn)?);
+        token.cancel_query(tls).await
+    }
+    .map_err(|e| Error::database("cancelling a query", e))
+}
+
 /// A standalone, non-pooled PostgreSQL client whose physical session closes
 /// when dropped (used by migrations and `RoleProcessLease`).
 pub(crate) struct DedicatedClient {

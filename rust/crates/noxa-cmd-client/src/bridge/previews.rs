@@ -225,6 +225,9 @@ impl ClientUiBridge {
                 .map(|scope| (scope, srv.connected));
             let queue = self.preview_queues.entry(srv.tab_id.clone()).or_default();
             srv.link_previews.enabled = enabled;
+            if queue.view != view {
+                srv.pictures.forget_failures();
+            }
             if !enabled {
                 queue.waiting.clear();
                 srv.link_previews = LinkPreviews::default();

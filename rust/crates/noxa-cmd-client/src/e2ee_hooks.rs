@@ -4,34 +4,34 @@
 //! `OwnRevocationsStore`, `SignedRevocationsStore`, `RatchetSessionManager`,
 //! and `"olm_pending"` doorbell consumption.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use noxa_client::KeyProtector;
 use noxa_client::app::chat_tools::ChatOutboxEntry;
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
     DmDeviceCache, DmTrustStore, DmTrustedDevice, E2eeDiagnostics, ERR_DM_DEVICES_UNVERIFIED,
     ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, MediaKeyEvent,
-    OwnDeviceRevocations, OwnRevocationsStore, PubKeyCache, RATCHET_CIPHER_DESCRIPTION,
-    RevocationNoticeTracker, SignedRevocationsStore, apply_device_revocations, build_dm_copies,
-    contact_safety_number, media_key_event_from_control, open_device_copy_with, open_dm, seal_dm,
-    sync_own_revocations_on_start, verify_dm_devices, without_own_revoked_devices,
-    without_pinned_revocations, without_revoked_approvers,
+    OwnDeviceRevocations, OwnRevocationsStore, PEER_CONFIRMATION_TIMEOUT, PinTarget, PubKeyCache,
+    RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore,
+    apply_device_revocations, build_dm_copies, contact_safety_number, media_key_event_from_control,
+    open_device_copy_with, open_dm, pinned_safety_number, seal_dm, sync_own_revocations_on_start,
+    verify_dm_devices, without_own_revoked_devices, without_pinned_revocations,
+    without_revoked_approvers,
 };
+use noxa_client::identity::Identity;
 use noxa_client::identity_local_data::DeletionFence;
 use noxa_client::ratchet::{
     ConversationSendResult, ERR_RATCHET_GUEST, ERR_RATCHET_SERVER_OUTDATED,
     ERR_RATCHET_UNAVAILABLE, OwnedStoreLocks, RATCHET_PROTOCOL, RatchetConfig,
     RatchetConnectionContext, RatchetConsumer, RatchetError, RatchetRecord, RatchetSessionHost,
-    RatchetSessionManager, new_client_msg_id, ratchet_body_disappearing, ratchet_failure,
-    ratchet_semantic_key, rfail,
+    RatchetSessionManager, RatchetTrustResetStore, new_client_msg_id, ratchet_body_disappearing,
+    ratchet_failure, ratchet_semantic_key, rfail,
 };
 use noxa_client::runtime::{BoxFuture, ConnError, ConnManager, SessionSnapshot};
 use noxa_netproto::{
@@ -117,6 +117,31 @@ pub struct HostE2eeHooks {
     ratchets: Mutex<HashMap<String, TabRatchetEntry>>,
     olm_pending_count: AtomicU64,
     on_media_key: Mutex<Option<MediaKeyHandler>>,
+    /// Pins a question about a changed key is running for.
+    key_questions: Mutex<HashSet<PathBuf>>,
+    me: Weak<Self>,
+}
+
+/// The confirmed key changes whose old secure sessions must still go, read
+/// from the contact pins of one connection.
+struct PinResets {
+    trust: Arc<DmTrustStore>,
+    identity: Identity,
+    addr: String,
+}
+
+impl RatchetTrustResetStore for PinResets {
+    fn trust_reset(&self, principal: &str) -> Result<Option<String>, RatchetError> {
+        self.trust
+            .ratchet_reset_pending(&self.identity, &self.addr, principal)
+            .map_err(RatchetError::uncoded)
+    }
+
+    fn trust_reset_done(&self, principal: &str, token: &str) -> Result<(), RatchetError> {
+        self.trust
+            .clear_ratchet_reset(&self.identity, &self.addr, principal, token)
+            .map_err(RatchetError::uncoded)
+    }
 }
 
 impl HostE2eeHooks {
@@ -142,7 +167,9 @@ impl HostE2eeHooks {
     ) -> Arc<Self> {
         let dir = config_dir.into();
         let trust = Arc::new(DmTrustStore::new(dir.clone(), Arc::clone(&fence)));
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: Weak::clone(me),
+            key_questions: Mutex::new(HashSet::new()),
             config_dir: dir,
             trust,
             own_revocations: Arc::new(OwnRevocationsStore::new()),
@@ -278,15 +305,7 @@ impl HostE2eeHooks {
 
     /// The running session of `cm`; starts none.
     pub fn active_ratchet_consumer(&self, cm: &ConnManager) -> Option<Arc<RatchetConsumer>> {
-        let key = Self::tab_key(cm);
-        let mgr = self
-            .ratchets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
-            .filter(|e| std::ptr::eq(Arc::as_ptr(&e.cm), cm))
-            .map(|e| Arc::clone(&e.mgr))?;
-        mgr.ratchet_consumer_on(None).ok()
+        self.ratchet_manager_for(cm)?.ratchet_consumer_on(None).ok()
     }
 
     /// Ensures a `RatchetSessionManager` exists and is attached for `cm` when
@@ -497,14 +516,142 @@ impl HostE2eeHooks {
         }
 
         let target = self.trust.peer_pin_path(&identity, &addr, uid)?;
-        let key =
-            self.trust
-                .verify_peer_record_at(uid, &resp.public_key, false, &target, None, || {})?;
+        let key = self
+            .trust
+            .verify_peer_record_at(uid, &resp.public_key, false, &target, None, || {})
+            .inspect_err(|err| {
+                if err == ERR_DM_IDENTITY_CHANGED {
+                    self.ask_about_changed_key(cm, conn, uid, false);
+                }
+            })?;
 
         let _ = caches
             .pub_keys
             .put_at(uid, key, epoch, Some(&resp.public_key));
         Ok(Some(key))
+    }
+
+    /// Asks the user whether the changed key of `uid` may be trusted, once at
+    /// a time per contact (`promptRatchetIdentity`). The contact stays blocked
+    /// until the user says yes. A key the user declined is not asked about
+    /// again for ten minutes, unless the user `requested` it.
+    pub fn ask_about_changed_key(&self, cm: &ConnManager, conn: u64, uid: &str, requested: bool) {
+        let (Some(me), Some(cm), Ok(runtime)) = (
+            self.me.upgrade(),
+            self.resolve_arc_cm(cm),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return;
+        };
+        let target = cm.identity().and_then(|identity| {
+            self.trust
+                .peer_pin_path(&identity, &snapshot_of(&cm, conn)?.addr, uid)
+        });
+        let Ok(target) = target else {
+            return;
+        };
+        if !requested && self.trust.recently_declined(&target, uid) {
+            return;
+        }
+        let mut asking = self
+            .key_questions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !asking.insert(target.path.clone()) {
+            return;
+        }
+        drop(asking);
+        let uid = uid.to_owned();
+        runtime.spawn(async move {
+            if let Err(err) = me.confirm_changed_key(&cm, conn, &uid, &target).await {
+                warn!(error = %err, "contact stays blocked: its key changed");
+            }
+            me.key_questions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&target.path);
+        });
+    }
+
+    async fn confirm_changed_key(
+        self: &Arc<Self>,
+        cm: &Arc<ConnManager>,
+        conn: u64,
+        uid: &str,
+        target: &PinTarget,
+    ) -> Result<(), String> {
+        let request = KeyRequest {
+            unique_id: uid.to_owned(),
+            devices: false,
+        };
+        let frame = cm
+            .request_on(
+                conn,
+                MSG_KEY_REQUEST,
+                MSG_KEY_RESPONSE,
+                &request,
+                KEY_REQUEST_TIMEOUT,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let record = decode::<KeyResponse>(Some(&frame))
+            .map_err(|e| e.to_string())?
+            .public_key;
+        let (identity, own_uid) = (cm.identity()?, cm.session_snapshot().unique_id);
+        let (me, target, uid) = (Arc::clone(self), target.clone(), uid.to_owned());
+        let cm = Arc::clone(cm);
+        // Waits for the answer of the user.
+        tokio::task::spawn_blocking(move || {
+            let wake = Arc::clone(&me);
+            let ask = me.trust.confirmations().numbered_confirmer(
+                Arc::new(move |_| wake.repaint()),
+                PEER_CONFIRMATION_TIMEOUT,
+                move |uid, key| Some(pinned_safety_number(&identity, &own_uid, uid, key)?.0),
+            );
+            let mut confirmed = false;
+            me.trust
+                .verify_peer_record_at(&uid, &record, true, &target, Some(&ask), || {
+                    confirmed = true;
+                })?;
+            if confirmed {
+                let caches = me.caches_for(&cm);
+                caches.dm_devices.forget(&[&uid]);
+                // The user may have signed in elsewhere before answering.
+                if snapshot_of(&cm, conn).is_ok()
+                    && let Some(mgr) = me.ratchet_manager_for(&cm)
+                {
+                    mgr.apply_ratchet_trust_reset(&uid);
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    fn ratchet_manager_for(&self, cm: &ConnManager) -> Option<Arc<RatchetSessionManager>> {
+        self.ratchets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&Self::tab_key(cm))
+            .filter(|e| std::ptr::eq(Arc::as_ptr(&e.cm), cm))
+            .map(|e| Arc::clone(&e.mgr))
+    }
+
+    fn repaint(&self) {
+        let sink = self
+            .local_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(sink) = sink.as_ref()
+            && let Some(ctx) = sink
+                .repaint_ctx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+        {
+            ctx.request_repaint();
+        }
     }
 
     async fn fetch_verified_dm_devices(
@@ -1131,9 +1278,9 @@ impl E2eeAppHook for HostE2eeHooks {
 
             let blob = seal_dm(text, &peer_key, &own_priv)?;
             let caches = self.caches_for(cm);
-            let mut recipient_record = caches.pub_keys.record_for(target, peer_key);
+            let recipient_record = caches.pub_keys.record_for(target, peer_key);
             if recipient_record.is_empty() {
-                recipient_record = BASE64_STD.encode(peer_key);
+                return Err("encryption identity changed during send; retry".to_owned());
             }
             Ok(ChatSend {
                 to_unique_id: target.to_owned(),
@@ -1561,6 +1708,9 @@ impl RatchetSessionHost for ConnRatchetHost {
                 )
                 .map_err(|e| {
                     if e == ERR_DM_IDENTITY_CHANGED {
+                        let _in_runtime = self.runtime.enter();
+                        self.hooks
+                            .ask_about_changed_key(&self.cm, conn_id, principal, false);
                         RatchetError::wrapped("identity_changed", e)
                     } else if e == ERR_DM_DEVICES_UNVERIFIED
                         || e == noxa_e2ee::KeyRecordError.to_string()
@@ -1575,6 +1725,14 @@ impl RatchetSessionHost for ConnRatchetHost {
             }
         }
         Err(rfail("untrusted_device"))
+    }
+
+    fn trust_reset_store(&self) -> Option<Arc<dyn RatchetTrustResetStore>> {
+        Some(Arc::new(PinResets {
+            trust: Arc::clone(&self.hooks.trust),
+            identity: self.cm.identity().ok()?,
+            addr: self.cm.session_snapshot().addr,
+        }))
     }
 
     fn on_sync_own_revocations(&self, consumer: &RatchetConsumer) {
@@ -1762,6 +1920,115 @@ mod tests {
         cm.close_now();
     }
 
+    /// A contact whose key changed stays blocked until the user trusts the
+    /// new key; a refused key is not asked about again by itself.
+    #[tokio::test]
+    async fn a_changed_contact_key_is_used_only_after_the_user_trusts_it() {
+        let dir = std::env::temp_dir().join(format!("noxa-key-question-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let me = Identity::generate("Me").unwrap();
+        let cm = ConnManager::new(ConnConfig {
+            tab_id: "tab-1".to_owned(),
+            heartbeat_interval: Duration::ZERO,
+            identity: Some(me.clone()),
+            ..ConnConfig::default()
+        });
+        cm.configure_session_for_test(
+            "127.0.0.1:9987",
+            "cid-1",
+            &me.unique_id().unwrap(),
+            "desktop",
+            "legacy",
+            noxa_client::runtime::ConnCapabilities::default(),
+        );
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        let conn = cm.attach_stream(DialedStream {
+            stream: Box::new(near),
+            transport: TransportKind::TcpTls,
+            remote_addr: None,
+        });
+        let record = |key: [u8; 32]| {
+            let contact = Identity::generate("Bob").unwrap();
+            let private = noxa_auth::load_private_key(&contact.private_key).unwrap();
+            noxa_e2ee::sign_key_record("bob", &key, &private[..]).unwrap()
+        };
+        let listed = Arc::new(Mutex::new(record([1; 32])));
+        let answer = Arc::clone(&listed);
+        tokio::spawn(async move {
+            while read_frame_async(&mut far).await.is_ok() {
+                let response = KeyResponse {
+                    unique_id: "bob".to_owned(),
+                    public_key: answer.lock().unwrap().clone(),
+                    ..KeyResponse::default()
+                };
+                let frame = noxa_netproto::encode(MSG_KEY_RESPONSE, &response).unwrap();
+                write_frame_async(&mut far, &frame).await.unwrap();
+            }
+        });
+        let hooks = HostE2eeHooks::new(&dir, Arc::new(DeletionFence::new()));
+        let app = App::with_config(noxa_client::app::AppConfig {
+            config_dir: Some(dir.clone()),
+            settings_path: Some(dir.join("settings.json")),
+            ..Default::default()
+        });
+        app.register_tab_with_cm(Arc::clone(&cm), "127.0.0.1:9987", "Me", "", true);
+        hooks.bind_app(&app);
+        let questions = hooks.trust_store().confirmations();
+        let question = || async {
+            for _ in 0..200 {
+                if let Some(change) = questions.first() {
+                    return Some(change);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            None
+        };
+        // The answer reaches the waiting task a moment later.
+        let settled = || async {
+            for _ in 0..500 {
+                if hooks.key_questions.lock().unwrap().is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the question did not end");
+        };
+        let lookup = || hooks.lookup_peer_pub_key_on(&cm, conn, "bob");
+        assert_eq!(lookup().await, Some([1; 32]));
+
+        *listed.lock().unwrap() = record([2; 32]);
+        hooks.close_tab("tab-1");
+        assert_eq!(lookup().await, None);
+        let change = question().await.expect("the user is asked");
+        assert_eq!(change.contact, "bob");
+        assert_ne!(change.old_fingerprint, change.new_fingerprint);
+        assert!(questions.answer(&change.request_id, false));
+        settled().await;
+        assert_eq!(lookup().await, None);
+        assert!(hooks.key_questions.lock().unwrap().is_empty());
+
+        hooks.ask_about_changed_key(&cm, conn, "bob", true);
+        let change = question().await.expect("asked again on request");
+        assert_eq!(lookup().await, None);
+        assert!(questions.answer(&change.request_id, true));
+        settled().await;
+        assert_eq!(lookup().await, Some([2; 32]));
+        // The old secure sessions go before the next message.
+        let resets = PinResets {
+            trust: Arc::clone(&hooks.trust),
+            identity: me,
+            addr: "127.0.0.1:9987".to_owned(),
+        };
+        let token = resets.trust_reset("bob").unwrap().expect("a reset waits");
+        assert_eq!(token, change.new_fingerprint);
+        resets.trust_reset_done("bob", "another").unwrap();
+        assert!(resets.trust_reset("bob").unwrap().is_some());
+        resets.trust_reset_done("bob", &token).unwrap();
+        assert!(resets.trust_reset("bob").unwrap().is_none());
+        cm.close_now();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The answers of a server to one admission and one directory request.
     async fn answers(
         admission: impl FnOnce(String) -> Frame + Send + 'static,
@@ -1923,23 +2190,34 @@ mod tests {
         };
         let listed = Arc::new(Mutex::new([record(0, &ids[0]), record(1, &ids[1])]));
         let second = Identity::generate("ada").unwrap();
+        let ben_now = Mutex::new(ids[1].clone());
+        let ada_hooks = Mutex::new(Vec::new());
         let side = |i: usize, run: &str| {
             let dir = base.join(format!("{}{run}", names[i]));
             let settings = base.join(format!("{}.json", names[i]));
             let hooks = HostE2eeHooks::new(&dir, Arc::new(DeletionFence::new()));
+            let me = match i {
+                0 => {
+                    ada_hooks.lock().unwrap().push(Arc::clone(&hooks));
+                    if run == "-second" {
+                        second.clone()
+                    } else {
+                        ids[0].clone()
+                    }
+                }
+                _ => ben_now.lock().unwrap().clone(),
+            };
             let app = App::with_config(noxa_client::app::AppConfig {
                 settings: noxa_client::settings::load_settings_at(&settings),
                 settings_path: Some(settings),
                 config_dir: Some(dir),
-                e2ee_hook: Some(hooks),
+                e2ee_hook: Some(Arc::clone(&hooks) as Arc<dyn E2eeAppHook>),
                 ..Default::default()
             });
+            hooks.bind_app(&app);
             let cm = ConnManager::new(ConnConfig {
                 heartbeat_interval: Duration::ZERO,
-                identity: Some(match run {
-                    "-second" => second.clone(),
-                    _ => ids[i].clone(),
-                }),
+                identity: Some(me),
                 ..ConnConfig::default()
             });
             let caps = noxa_client::runtime::ConnCapabilities::default();
@@ -2096,12 +2374,32 @@ mod tests {
         cm.close_now();
 
         // The server lists another key for Ben: nothing is shown or accepted.
-        listed.lock().unwrap()[1] = record(1, &Identity::generate("ben").unwrap());
+        ben_cm.close_now();
+        *ben_now.lock().unwrap() = Identity::generate("ben").unwrap();
+        listed.lock().unwrap()[1] = record(1, &ben_now.lock().unwrap());
+        let (ben, ben_tab, ben_cm) = side(1, "-new");
+        let bens = ben.e2ee_diagnostics_for_tab(&ben_tab, "ada").await.unwrap();
         ada_cm.close_now();
         let (again, tab, cm) = side(0, "");
         assert!(again.e2ee_diagnostics_for_tab(&tab, "ben").await.is_err());
         let verified = again.verify_contact_for_tab(&tab, "ben", number).await;
         assert!(verified.is_err());
+        // The question shows what both encryption dialogs show: the number
+        // from before, and the one that Ben sees now.
+        let hooks = Arc::clone(ada_hooks.lock().unwrap().last().unwrap());
+        let mut asked = None;
+        for _ in 0..500 {
+            asked = hooks.trust_store().confirmations().first();
+            if asked.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let asked = asked.expect("the user is asked");
+        assert_eq!(asked.old_number, *number);
+        assert_eq!(asked.new_number, bens.safety_number);
+        assert_ne!(asked.old_number, asked.new_number);
+        hooks.trust_store().confirmations().shut_down();
         cm.close_now();
         // Trusted on a computer that never saw the old key: compare again.
         let (fresh, tab, cm) = side(0, "-fresh");

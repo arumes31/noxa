@@ -19,11 +19,11 @@ use noxa_e2ee::{
 };
 use noxa_netproto::{
     CAPABILITY_DEVICES, CAPABILITY_DM_DEVICES, CallRequest, CallResult, ChannelKey, ChatBroadcast,
-    ChatKeyBundle, ChatKeyRequest, ChatSend, DEVICE_ACTION_HISTORY_PUT, DEVICE_ACTION_LIST,
-    DEVICE_ACTION_REVOKE, DeviceEvent, DeviceInfo, DeviceRequest, DeviceResult, Error as WireError,
-    Frame, HistoryChunk, KeyPublish, KeyRequest, KeyResponse, MSG_CALL_REQUEST, MSG_CALL_RESULT,
-    MSG_CHAT_KEY_REQUEST, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_KEY_PUBLISH, MSG_KEY_REQUEST,
-    MSG_KEY_RESPONSE, MessageType, ServerRules, WireDecode as _, WireEncode as _, valid_dm_action,
+    ChatKeyBundle, ChatKeyRequest, ChatSend, DEVICE_ACTION_HISTORY_PUT, DEVICE_ACTION_REVOKE,
+    DeviceEvent, DeviceInfo, DeviceRequest, DeviceResult, Error as WireError, Frame, HistoryChunk,
+    KeyPublish, KeyRequest, KeyResponse, MSG_CALL_REQUEST, MSG_CALL_RESULT, MSG_CHAT_KEY_REQUEST,
+    MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_KEY_PUBLISH, MSG_KEY_REQUEST, MSG_KEY_RESPONSE,
+    MessageType, ServerRules, WireDecode as _, WireEncode as _, valid_dm_action,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -45,9 +45,8 @@ use super::devices::{
     build_activity_request, build_cancel_device_link_request, build_confirm_device_request,
     build_create_link_request, build_decide_device_link_request, build_device_link_view,
     build_list_devices_request, build_publish_key_claim_request, build_rename_device_request,
-    build_report_read_request, build_signed_revoke_request, compute_passkey_endorsements,
-    mark_trusted_devices, mark_unconfirmed_devices, process_device_event,
-    resolve_revoke_signing_key,
+    build_report_read_request, build_signed_revoke_request, mark_trusted_devices,
+    mark_unconfirmed_devices, process_device_event, resolve_revoke_signing_key,
 };
 use super::dm_binding::{is_self_device_trusted, send_chat_with_key_retry_ops};
 use super::dm_changes::{
@@ -225,8 +224,20 @@ pub fn contact_safety_number(
     if record.public_key() != *encryption {
         return None;
     }
+    pinned_safety_number(id, own_uid, peer_uid, &record.fingerprint())
+}
+
+/// [`contact_safety_number`] for a signing key of which only the fingerprint is
+/// known, as in a pin. The caller vouches for its encryption key.
+#[must_use]
+pub fn pinned_safety_number(
+    id: &Identity,
+    own_uid: &str,
+    peer_uid: &str,
+    fingerprint: &str,
+) -> Option<(String, [u8; 32])> {
     let own = hex::encode(Sha256::digest(load_public_key(&id.public_key).ok()?));
-    safety_number(own_uid, &own, peer_uid, &record.fingerprint())
+    safety_number(own_uid, &own, peer_uid, fingerprint)
 }
 
 // --- Pure crypto & framing helpers -------------------------------------------
@@ -3069,97 +3080,6 @@ impl E2eeController {
             Duration::from_secs(10),
         ) {
             warn!(error = %err, "devices: publishing key claim failed");
-        }
-    }
-
-    /// Auto-endorses newly linked `"web"` devices with valid key-bound passkey
-    /// delegation proofs (`approvePasskeyDevices`).
-    pub fn approve_passkey_devices(&self, conn_id: u64) {
-        let st = self.state();
-        if st.conn_id != Some(conn_id) || !st.supports_dm_devices || st.is_guest {
-            return;
-        }
-        let Some(identity) = st.identity.clone() else {
-            return;
-        };
-        let Ok(pins) =
-            self.signed_revocations
-                .load_pins(&self.trust, &identity, &st.addr, &st.unique_id)
-        else {
-            return;
-        };
-        let Ok(own_revoked) =
-            self.own_revocations
-                .load(&self.trust, &identity, &st.addr, &st.unique_id)
-        else {
-            return;
-        };
-        let Ok(directory) = self.request_device_directory(Some(conn_id), &st.unique_id) else {
-            return;
-        };
-        let Ok(list_res) = self.request_wire::<DeviceRequest, DeviceResult>(
-            Some(conn_id),
-            MSG_DEVICE_REQUEST,
-            MSG_DEVICE_RESULT,
-            &build_list_devices_request(),
-            Duration::from_secs(10),
-        ) else {
-            return;
-        };
-        if list_res.action != DEVICE_ACTION_LIST {
-            return;
-        }
-        let consumer = self
-            .ratchet_consumer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Ok(endorsements) = compute_passkey_endorsements(
-            &st.unique_id,
-            &st.device_id,
-            &st.addr,
-            &identity,
-            &directory,
-            &list_res.devices,
-            pins,
-            &own_revoked,
-            |trusted| {
-                let (_, applied_pins, events) = apply_device_revocations(
-                    &self.signed_revocations,
-                    &self.revocation_notices,
-                    &self.trust,
-                    Some(&identity),
-                    &st.addr,
-                    &st.tab_id,
-                    &st.unique_id,
-                    trusted,
-                    &directory.revocations,
-                    consumer.as_deref(),
-                )?;
-                for ev in events {
-                    if let Ok(json) = serde_json::to_string(&ev) {
-                        self.transport.emit_event("device_revoked", &json);
-                    }
-                }
-                Ok(applied_pins)
-            },
-        ) else {
-            return;
-        };
-        for req in endorsements {
-            if self
-                .request_wire::<DeviceRequest, DeviceResult>(
-                    Some(conn_id),
-                    MSG_DEVICE_REQUEST,
-                    MSG_DEVICE_RESULT,
-                    &req,
-                    Duration::from_secs(10),
-                )
-                .is_err()
-            {
-                return;
-            }
-            self.forget_dm_devices(&[st.unique_id.as_str()]);
         }
     }
 

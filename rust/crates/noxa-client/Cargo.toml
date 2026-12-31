@@ -20,7 +20,6 @@ noxa-admission = { path = "../noxa-admission" }
 noxa-auth = { path = "../noxa-auth" }
 noxa-authorization = { path = "../noxa-authorization" }
 noxa-connectionbenchmark = { path = "../noxa-connectionbenchmark" }
-noxa-deviceproof = { path = "../noxa-deviceproof" }
 noxa-devicetrust = { path = "../noxa-devicetrust" }
 noxa-e2ee = { path = "../noxa-e2ee" }
 noxa-e2ee-durable = { path = "../noxa-e2ee-durable" }

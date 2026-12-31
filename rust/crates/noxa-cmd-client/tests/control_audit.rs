@@ -279,6 +279,10 @@ controls! {
         |c| c.bridge.dispatch_ui_action(UiAction::SetUserBlocked { unique_id: text("uid-other"), blocked: true }), Changes("disk.settings.json");
     UiAction::OpenBlockedPeople, UiAction::OpenBlockedPeople, none, Changes("ui.dialog");
     UiAction::ToggleServerMuteMember { .. }, UiAction::ToggleServerMuteMember { client_id: text(OTHER), muted: true }, none, Sends(MSG_MEMBER_VOICE_SET);
+    UiAction::ToggleServerDeafenMember { .. }, UiAction::ToggleServerDeafenMember { client_id: text(OTHER), deafened: true }, none, Sends(MSG_MEMBER_VOICE_SET);
+    UiAction::OpenServerInfo, UiAction::OpenServerInfo, none, Changes("ui.server_info.version");
+    UiAction::OpenClientInfo { .. }, UiAction::OpenClientInfo { client_id: text(OTHER), unique_id: text("uid-other"), nickname: text("Other") }, none, Changes("ui.client_info.error");
+    UiAction::SaveUserNote { .. }, UiAction::SaveUserNote { unique_id: text("uid-other"), note: text("Squad lead") }, none, Changes("disk.settings.json");
     UiAction::DeleteChannelPrompt { .. }, UiAction::DeleteChannelPrompt { channel_id: CHANNEL, channel_name: text("Lobby") }, none, Changes("ui.dialog");
     UiAction::CopyText(_), UiAction::CopyText(text("copied")), none, Changes("clipboard");
     UiAction::ToggleCompactMode, UiAction::ToggleCompactMode, none, Changes("disk.settings.json");
@@ -340,6 +344,7 @@ controls! {
     UiAction::DeleteMessage(_), UiAction::DeleteMessage(MESSAGE), none, Changes("ui.dialog");
     UiAction::VotePoll { .. }, UiAction::VotePoll { poll_id: text("20"), option_id: text("0") }, poll, Sends(MSG_POLL_REQUEST);
     UiAction::ClosePoll(_), UiAction::ClosePoll(20), poll, Sends(MSG_POLL_REQUEST);
+    UiAction::LoadPicture(_), UiAction::LoadPicture(text("file")), none, Elsewhere("chat_controls.rs");
     UiAction::OpenAttachment(_), UiAction::OpenAttachment(text("file")), none, Elsewhere("chat_controls.rs");
     UiAction::TriggerAttachFiles, UiAction::TriggerAttachFiles, channel, Changes("dialogs");
     UiAction::TriggerVoiceNote, UiAction::TriggerVoiceNote, channel, Changes("chat.panel");

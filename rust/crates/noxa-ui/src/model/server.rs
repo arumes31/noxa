@@ -7,6 +7,7 @@ use super::call::{ActiveCallState, StageLayout, StageSideTab, VideoTileState};
 use super::chat::{ChatMessageItem, DmConversationItem, ReplyPreview};
 use super::chat_tools::{AttachmentView, ComposerPanel, ServerEmoji, UploadItem, VoicePlayback};
 use super::draft::{ComposerDraft, ConversationKey, FailedSend, PendingAttachment};
+use super::pictures::Pictures;
 use super::previews::LinkPreviews;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -101,8 +102,16 @@ pub struct MemberEntry {
     pub voice_channel_id: i64,
     pub muted: bool,
     #[serde(default)]
+    pub self_muted: bool,
+    #[serde(default)]
     pub server_muted: bool,
     pub deafened: bool,
+    #[serde(default)]
+    pub self_deafened: bool,
+    #[serde(default)]
+    pub server_deafened: bool,
+    #[serde(default)]
+    pub voice_revision: i64,
     pub speaking: bool,
     pub streaming: bool,
     pub watching_stream: bool,
@@ -309,6 +318,9 @@ pub struct ServerTabState {
     pub older_messages: OlderMessages,
     #[serde(skip)]
     pub link_previews: LinkPreviews,
+    /// Decrypted pictures of messages.
+    #[serde(skip)]
+    pub pictures: Pictures,
     pub dm_conversations: Vec<DmConversationItem>,
     pub active_call: Option<ActiveCallState>,
     pub video_tiles: Vec<VideoTileState>,

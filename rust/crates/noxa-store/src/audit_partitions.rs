@@ -213,8 +213,14 @@ impl Store {
         let client = self
             .get_client("audit partitions: checking coverage")
             .await?;
-        let state =
-            audit_partition_state_of(&**client, &audit_partition_for(next), next, next_end).await?;
+        let state = client
+            .answered(audit_partition_state_of(
+                &***client.object(),
+                &audit_partition_for(next),
+                next,
+                next_end,
+            ))
+            .await?;
         let row = client
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM public.audit_log_default)",
@@ -262,7 +268,7 @@ impl Store {
                 .await
                 .map_err(|e| Error::database("audit partitions: locking maintenance", e))?;
 
-            let state = audit_partition_state_of(&*tx, &name, from, to).await?;
+            let state = audit_partition_state_of(&**tx, &name, from, to).await?;
             if state.attached && state.bounds_match {
                 return Ok(None);
             }

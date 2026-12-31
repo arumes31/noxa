@@ -14,11 +14,14 @@ impl Store {
         self.check_fresh_install().await?;
         let migrations = load_embedded_migrations();
         let client = self.get_client("reading migration ledger").await?;
-        let applied = applied_migrations_on(&**client).await.map_err(|e| {
-            Error::message(format!(
-                "reading migration ledger; run noxa-migrate offline: {e}"
-            ))
-        })?;
+        let applied = client
+            .answered(applied_migrations_on(&***client.object()))
+            .await
+            .map_err(|e| {
+                Error::message(format!(
+                    "reading migration ledger; run noxa-migrate offline: {e}"
+                ))
+            })?;
 
         if applied.len() != migrations.len() {
             return Err(Error::message(

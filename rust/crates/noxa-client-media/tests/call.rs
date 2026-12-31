@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -25,6 +26,8 @@ static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 #[derive(Default)]
 struct Server {
     clients: Mutex<HashMap<String, CallHandle>>,
+    /// How long offers and answers take, in milliseconds.
+    delay: [AtomicU64; 2],
 }
 
 impl Server {
@@ -87,6 +90,10 @@ impl CallLink for Link {
             sdp: payload,
             ..PrivateCallDescription::default()
         };
+        if let Some(n) = ["offer", "answer"].iter().position(|k| *k == kind) {
+            let delay = self.server.delay[n].load(Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         let to = self.server.client(&target).ok_or("not connected")?;
         to.signal(CallSignal {
             call_id: "three".to_owned(),
@@ -333,6 +340,91 @@ async fn whoever_unblocks_the_other_talks_to_them_again() {
     }
     assert_eq!(ann.seen.lock().unwrap().closed, None);
     assert_eq!(bob.seen.lock().unwrap().closed, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_that_was_blocked_is_made_again_after_unblocking() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let server = Arc::new(Server::default());
+    let turn = Turn::start(Vec::new()).await;
+    let two = call_of(&["ann", "bob"], 1);
+    // The higher account blocks before the first offer of the lower one comes.
+    let bob = Client::join(&server, &turn, "bob", two.clone());
+    let blocked = HashSet::from(["ann".to_owned()]);
+    bob.handle.set_call(two.clone(), blocked);
+    let ann = Client::join(&server, &turn, "ann", two.clone());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(bob.got("ann", Slot::Mic), 0);
+    bob.handle.set_call(two, HashSet::new());
+    until("both talk", 20, || {
+        ann.got("bob", Slot::Mic) > 20 && bob.got("ann", Slot::Mic) > 20
+    })
+    .await;
+    assert_eq!(ann.seen.lock().unwrap().closed, None);
+    assert_eq!(bob.seen.lock().unwrap().closed, None);
+}
+
+/// Ann's offer is on its way when Bob unblocks Ann and offers too.
+async fn crossing_offers(turn: &Turn, answer: u64) -> [Client; 2] {
+    let server = Arc::new(Server {
+        delay: [AtomicU64::new(1_500), AtomicU64::new(answer)],
+        ..Server::default()
+    });
+    let two = call_of(&["ann", "bob"], 1);
+    let bob = Client::join(&server, turn, "bob", two.clone());
+    let blocked = HashSet::from(["ann".to_owned()]);
+    bob.handle.set_call(two.clone(), blocked);
+    let ann = Client::join(&server, turn, "ann", two.clone());
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    bob.handle.set_call(two, HashSet::new());
+    // As the server does; without it the relay stops after 15 seconds.
+    let relay = Arc::downgrade(&turn.manager);
+    tokio::spawn(async move {
+        while let Some(relay) = relay.upgrade() {
+            relay.authorize("ann", true);
+            relay.authorize("bob", true);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    [ann, bob]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crossing_offers_connect_when_the_answer_takes_long() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let turn = Turn::start(Vec::new()).await;
+    for answer in [4_000, 8_000] {
+        let [ann, bob] = crossing_offers(&turn, answer).await;
+        until("both talk", 25, || {
+            ann.got("bob", Slot::Mic) > 20 && bob.got("ann", Slot::Mic) > 20
+        })
+        .await;
+        // The offer that came twice, and its answer, change nothing.
+        tokio::time::sleep(Duration::from_millis(answer + 1_000)).await;
+        let before = (ann.got("bob", Slot::Mic), bob.got("ann", Slot::Mic));
+        until("they still talk", 5, || {
+            ann.got("bob", Slot::Mic) > before.0 + 50 && bob.got("ann", Slot::Mic) > before.1 + 50
+        })
+        .await;
+        assert_eq!(ann.seen.lock().unwrap().closed, None);
+        assert_eq!(bob.seen.lock().unwrap().closed, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_never_comes_ends_the_call_in_time() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let turn = Turn::start(Vec::new()).await;
+    let start = std::time::Instant::now();
+    let [ann, _bob] = crossing_offers(&turn, 600_000).await;
+    until("ann gives up", 40, || {
+        ann.seen.lock().unwrap().closed.is_some()
+    })
+    .await;
+    let failed = Some(CallEnd::ConnectFailed("bob".to_owned()));
+    assert_eq!(ann.seen.lock().unwrap().closed, failed);
+    let after = start.elapsed().as_secs();
+    assert!((29..36).contains(&after), "after {after} s");
 }
 
 // One thread: what is handed in between two waits is still queued.

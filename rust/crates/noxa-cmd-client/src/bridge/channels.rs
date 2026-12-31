@@ -424,16 +424,18 @@ impl ClientUiBridge {
             channel_id: i64,
             #[serde(default)]
             muted: bool,
-            #[serde(default)]
+            #[serde(default, alias = "SelfMuted")]
             self_muted: bool,
-            #[serde(default)]
+            #[serde(default, alias = "ServerMuted")]
             server_muted: bool,
             #[serde(default)]
             deafened: bool,
-            #[serde(default)]
+            #[serde(default, alias = "SelfDeafened")]
             self_deafened: bool,
-            #[serde(default)]
+            #[serde(default, alias = "ServerDeafened")]
             server_deafened: bool,
+            #[serde(default, alias = "VoiceRevision")]
+            voice_revision: i64,
             #[serde(default, alias = "is_speaking")]
             speaking: bool,
             #[serde(default)]
@@ -589,8 +591,10 @@ impl ClientUiBridge {
                     if !m.unique_id.is_empty() {
                         client_map.insert(m.unique_id.clone(), cid_or_uid.clone());
                     }
-                    let eff_muted = m.muted || m.self_muted || m.server_muted;
-                    let eff_deafened = m.deafened || m.self_deafened || m.server_deafened;
+                    let own_muted = m.muted || m.self_muted;
+                    let own_deafened = m.deafened || m.self_deafened;
+                    let eff_muted = own_muted || m.server_muted;
+                    let eff_deafened = own_deafened || m.server_deafened;
                     if is_self {
                         is_current_voice = true;
                         *self_voice_channel = if m.channel_id > 0 {
@@ -598,8 +602,11 @@ impl ClientUiBridge {
                         } else {
                             ch.id
                         };
-                        *self_muted = eff_muted;
-                        *self_deafened = eff_deafened;
+                        // Keep self audio state strictly scoped to the user's own mute/deafen
+                        // so server-deafen never pushes `engine.set_deafened(true)` (which would
+                        // close the user's microphone; the server already withholds audio).
+                        *self_muted = own_muted;
+                        *self_deafened = own_deafened;
                     }
                     members.push(MemberEntry {
                         unique_id: cid_or_uid,
@@ -613,8 +620,12 @@ impl ClientUiBridge {
                             ch.id
                         },
                         muted: eff_muted,
+                        self_muted: own_muted,
                         server_muted: m.server_muted,
                         deafened: eff_deafened,
+                        self_deafened: own_deafened,
+                        server_deafened: m.server_deafened,
+                        voice_revision: m.voice_revision,
                         speaking: m.speaking,
                         streaming: m.sharing,
                         connecting: m.connecting,
@@ -694,6 +705,8 @@ impl ClientUiBridge {
             if !m.unique_id.is_empty() {
                 client_map.insert(m.unique_id.clone(), uid.clone());
             }
+            let own_muted = m.muted || m.self_muted;
+            let own_deafened = m.deafened || m.self_deafened;
             flat_members.push(MemberEntry {
                 unique_id: uid,
                 client_id: m.client_id.clone(),
@@ -701,9 +714,13 @@ impl ClientUiBridge {
                 avatar_initials: initials_of(&m.nickname),
                 presence: presence_from_str(&m.status),
                 voice_channel_id: 0,
-                muted: m.muted || m.self_muted || m.server_muted,
+                muted: own_muted || m.server_muted,
+                self_muted: own_muted,
                 server_muted: m.server_muted,
-                deafened: m.deafened || m.self_deafened || m.server_deafened,
+                deafened: own_deafened || m.server_deafened,
+                self_deafened: own_deafened,
+                server_deafened: m.server_deafened,
+                voice_revision: m.voice_revision,
                 speaking: m.speaking,
                 streaming: m.sharing,
                 connecting: m.connecting,
@@ -786,6 +803,21 @@ impl ClientUiBridge {
             }
         }
         srv.channels = flat_channels;
+        // A snapshot taken before a newer moderation change must not undo it.
+        for m in &mut flat_members {
+            if let Some(old) = srv
+                .members
+                .iter()
+                .find(|o| !m.client_id.is_empty() && o.client_id == m.client_id)
+                && old.voice_revision > m.voice_revision
+            {
+                m.voice_revision = old.voice_revision;
+                m.server_muted = old.server_muted;
+                m.server_deafened = old.server_deafened;
+                m.muted = m.self_muted || m.server_muted;
+                m.deafened = m.self_deafened || m.server_deafened;
+            }
+        }
         srv.members = flat_members;
         srv.voice_channel_id = self_voice_channel;
         // Muting is decided here. A new login starts unmuted on the server
@@ -794,7 +826,9 @@ impl ClientUiBridge {
         if let Some(chosen) = chosen {
             (self_muted, self_deafened) = chosen;
             if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
-                (me.muted, me.deafened) = chosen;
+                (me.self_muted, me.self_deafened) = chosen;
+                me.muted = me.self_muted || me.server_muted;
+                me.deafened = me.self_deafened || me.server_deafened;
             }
         }
         let mut cleared_channel_call = false;
@@ -1280,6 +1314,38 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_toggle_server_mute_member(&mut self, client_id: String, muted: bool) {
+        self.request_member_voice_moderation(
+            client_id,
+            Some(muted),
+            None,
+            if muted {
+                "Server muted user"
+            } else {
+                "Server unmuted user"
+            },
+        );
+    }
+
+    pub(super) fn action_toggle_server_deafen_member(&mut self, client_id: String, deafened: bool) {
+        self.request_member_voice_moderation(
+            client_id,
+            None,
+            Some(deafened),
+            if deafened {
+                "Server deafened user"
+            } else {
+                "Server undeafened user"
+            },
+        );
+    }
+
+    fn request_member_voice_moderation(
+        &mut self,
+        client_id: String,
+        muted: Option<bool>,
+        deafened: Option<bool>,
+        success_msg: &'static str,
+    ) {
         if let Some((tab_id, target_ch)) = self.ui_state.active_server().map(|s| {
             let ch = s
                 .members
@@ -1297,29 +1363,57 @@ impl ClientUiBridge {
                 let change = MemberVoiceSet {
                     client_id,
                     channel_id: target_ch,
-                    muted: Some(muted),
-                    deafened: None,
+                    muted,
+                    deafened,
                 };
-                let result = app
-                    .set_member_voice_for_tab(&tab_id, &change)
-                    .await
-                    .map(|_| {
-                        if muted {
-                            "Server muted user".to_owned()
-                        } else {
-                            "Server unmuted user".to_owned()
-                        }
-                    });
+                let result = app.set_member_voice_for_tab(&tab_id, &change).await;
                 let _ = tx
                     .send(BridgeEvent::AsyncOutcome(
-                        BridgeAsyncOutcome::MutationNotice {
+                        BridgeAsyncOutcome::MemberVoiceUpdated {
+                            tab_id,
                             title: "Voice moderation".to_owned(),
+                            success_msg: success_msg.to_owned(),
                             result,
                         },
                     ))
                     .await;
                 wake_repaint(&repaint);
             });
+        }
+    }
+
+    pub(super) fn outcome_member_voice_updated(
+        &mut self,
+        tab_id: &str,
+        title: &str,
+        success_msg: &str,
+        result: Result<noxa_netproto::MemberVoiceState, String>,
+    ) {
+        match result {
+            Ok(state) => {
+                if let Some(srv) = self
+                    .ui_state
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.tab_id == tab_id)
+                    && let Some(member) = srv
+                        .members
+                        .iter_mut()
+                        .find(|m| m.client_id == state.client_id)
+                    && state.revision >= member.voice_revision
+                {
+                    member.voice_revision = state.revision;
+                    member.server_muted = state.muted;
+                    member.server_deafened = state.deafened;
+                    member.muted = member.self_muted || member.server_muted;
+                    member.deafened = member.self_deafened || member.server_deafened;
+                }
+                self.sync_voice_controllers();
+                self.push_toast(title, success_msg, ToastTone::Info);
+            }
+            Err(err) => {
+                self.push_toast(title, &err, ToastTone::Error);
+            }
         }
     }
 

@@ -92,6 +92,16 @@ pub struct VoiceNetwork {
     pub relayed: bool,
 }
 
+/// Per-publisher received audio statistics from the live media transport.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerAudioStats {
+    pub client_id: String,
+    pub packets_received: u64,
+    pub packets_lost: u64,
+    pub jitter_ms: f64,
+    pub bitrate_bps: u64,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceUiState {
     /// One line about the session as it is right now; empty without one.
@@ -109,9 +119,36 @@ pub struct VoiceUiState {
     /// Unique IDs of those whose encryption keys did not arrive.
     pub key_failures: Vec<String>,
     pub network: VoiceNetwork,
+    #[serde(default)]
+    pub peer_stats: Vec<PeerAudioStats>,
     pub input_devices: Vec<AudioDeviceItem>,
     pub output_devices: Vec<AudioDeviceItem>,
     pub mic_check: MicCheckState,
+}
+
+impl VoiceUiState {
+    /// Loss in percent and highest jitter in ms of the received microphones
+    /// only; the transport totals include video and screen sharing.
+    pub fn incoming_mic_quality(&self) -> (Option<f64>, Option<f64>) {
+        if self.peer_stats.is_empty() {
+            return (None, None);
+        }
+        let (got, lost) = self.peer_stats.iter().fold((0u64, 0u64), |(g, l), p| {
+            (
+                g.saturating_add(p.packets_received),
+                l.saturating_add(p.packets_lost),
+            )
+        });
+        let total = got.saturating_add(lost);
+        let loss = (total > 0).then(|| lost as f64 * 100.0 / total as f64);
+        let jitter = self
+            .peer_stats
+            .iter()
+            .map(|p| p.jitter_ms)
+            .filter(|j| j.is_finite() && *j >= 0.0)
+            .reduce(f64::max);
+        (loss, jitter)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

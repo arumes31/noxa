@@ -47,7 +47,12 @@ impl std::fmt::Debug for FileKey {
 /// File or voice-note attachment on a message.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentItem {
+    /// Differs for every file reference: the same [`Self::storage`] with another key is
+    /// another attachment.
     pub id: String,
+    /// Name of the file on the server.
+    #[serde(default)]
+    pub storage: String,
     pub file_name: String,
     pub size_bytes: u64,
     pub mime_type: String,

@@ -83,6 +83,7 @@ impl ClientUiBridge {
             "toast" => self.event_toast(origin_tab_id, payload),
             "ft_progress" => self.project_ft_progress(origin_tab_id, payload),
             "app_closing" => self.event_app_closing(),
+            "device_event" => self.event_device_event(payload),
             "device_revoked" => self.event_device_revoked(origin_tab_id, payload),
             "olm_pending" => self.event_olm_pending(origin_tab_id),
             _ => {
@@ -458,6 +459,30 @@ impl ClientUiBridge {
                 message_id,
                 result,
             } => self.outcome_poll_loaded(&tab_id, message_id, &result),
+            BridgeAsyncOutcome::ServerInfoLoaded {
+                tab_id,
+                seq,
+                server,
+                self_info,
+            } => self.outcome_server_info_loaded(tab_id, seq, server, self_info),
+            BridgeAsyncOutcome::ClientInfoLoaded {
+                tab_id,
+                client_id,
+                seq,
+                result,
+            } => self.outcome_client_info_loaded(tab_id, client_id, seq, result),
+            BridgeAsyncOutcome::InspectedMemberInfoLoaded {
+                tab_id,
+                client_id,
+                seq,
+                result,
+            } => self.outcome_inspected_member_info_loaded(tab_id, client_id, seq, result),
+            BridgeAsyncOutcome::MemberVoiceUpdated {
+                tab_id,
+                title,
+                success_msg,
+                result,
+            } => self.outcome_member_voice_updated(&tab_id, &title, &success_msg, result),
         }
     }
 
@@ -600,6 +625,19 @@ impl ClientUiBridge {
             UiAction::ToggleServerMuteMember { client_id, muted } => {
                 self.action_toggle_server_mute_member(client_id, muted)
             }
+            UiAction::ToggleServerDeafenMember {
+                client_id,
+                deafened,
+            } => self.action_toggle_server_deafen_member(client_id, deafened),
+            UiAction::OpenServerInfo => self.action_open_server_info(),
+            UiAction::OpenClientInfo {
+                client_id,
+                unique_id,
+                nickname,
+            } => self.action_open_client_info(client_id, unique_id, nickname),
+            UiAction::SaveUserNote { unique_id, note } => {
+                self.action_save_user_note(unique_id, note)
+            }
             UiAction::DeleteChannelPrompt {
                 channel_id,
                 channel_name,
@@ -700,6 +738,7 @@ impl ClientUiBridge {
             UiAction::VotePoll { poll_id, option_id } => {
                 self.action_vote_poll(&poll_id, &option_id)
             }
+            UiAction::LoadPicture(id) => self.action_load_picture(id),
             UiAction::OpenAttachment(att_id) => self.action_open_attachment(att_id),
             UiAction::TriggerAttachFiles => self.pick_attachments(FileKind::Any),
             UiAction::TriggerVoiceNote => self.open_voice_recorder(),

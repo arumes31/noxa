@@ -823,23 +823,30 @@ mod tests {
         let cm = Arc::clone(&actor.calls.current.as_ref().unwrap().cm);
         actor.tab = app.register_tab_with_cm(cm, "127.0.0.1", "me", "", true);
         actor.app = Arc::downgrade(&app);
-        let swapped = CallSession {
-            id: "call".to_owned(),
-            revision: 1,
-            participants: vec![person("me"), person("eve")],
-            ..CallSession::default()
-        };
-        actor.apply_call(swapped);
-        let asked = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut server));
-        let asked: KeyRequest = decode(Some(&asked.await.unwrap().unwrap())).unwrap();
-        assert_eq!(asked.unique_id, "eve");
-        for late in [false, true] {
-            if late {
-                actor.safety_number(login, &id, same());
-            }
+        for (revision, others) in [&["eve"][..], &["ben"], &["ben", "eve"], &["ben"]]
+            .into_iter()
+            .enumerate()
+        {
+            let people = std::iter::once("me").chain(others.iter().copied());
+            actor.apply_call(CallSession {
+                id: "call".to_owned(),
+                revision: revision as i64 + 1,
+                participants: people.map(person).collect(),
+                ..CallSession::default()
+            });
             let view = actor.call_view().unwrap();
-            assert_eq!(view.peers, ["eve"]);
+            assert_eq!(view.peers, others);
             assert_eq!((view.safety_number, &*view.comparison), (None, ""));
+            // Only a call between two has a number. A known key needs no question.
+            if others == ["eve"] {
+                let asked = read_frame_async(&mut server);
+                let asked = tokio::time::timeout(Duration::from_secs(5), asked).await;
+                let asked: KeyRequest = decode(Some(&asked.unwrap().unwrap())).unwrap();
+                assert_eq!(asked.unique_id, "eve");
+            }
+            actor.safety_number(login, &id, same());
+            let shown = actor.call_view().unwrap().safety_number.is_some();
+            assert_eq!(shown, others == ["ben"], "{others:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

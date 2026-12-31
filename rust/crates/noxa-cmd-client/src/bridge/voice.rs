@@ -197,6 +197,7 @@ impl ClientUiBridge {
         let muted = obj.get("muted").and_then(Value::as_bool);
         let server_muted = obj.get("server_muted").and_then(Value::as_bool);
         let deafened = obj.get("deafened").and_then(Value::as_bool);
+        let server_deafened = obj.get("server_deafened").and_then(Value::as_bool);
         let (self_cid, self_uid) = self.self_ids_for_tab(&tab_id, origin_tab_id);
         let is_self = uid.is_empty()
             || is_own_client(&self_cid, &self_uid, raw_cid.unwrap_or_default(), &uid);
@@ -210,14 +211,19 @@ impl ClientUiBridge {
         {
             let m = &mut srv.members[pos];
             if let Some(v) = muted.filter(|_| !chosen) {
-                m.muted = v;
+                m.self_muted = v;
             }
             if let Some(v) = server_muted {
                 m.server_muted = v;
             }
             if let Some(v) = deafened.filter(|_| !chosen) {
-                m.deafened = v;
+                m.self_deafened = v;
             }
+            if let Some(v) = server_deafened {
+                m.server_deafened = v;
+            }
+            m.muted = m.self_muted || m.server_muted;
+            m.deafened = m.self_deafened || m.server_deafened;
         }
         if is_self && !chosen {
             let entry = self
@@ -476,7 +482,8 @@ impl ClientUiBridge {
                 now_deafened = entry.1;
             }
             if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
-                me.muted = now_muted;
+                me.self_muted = now_muted;
+                me.muted = me.self_muted || me.server_muted;
             }
         }
         self.app.set_muted(now_muted);
@@ -525,8 +532,10 @@ impl ClientUiBridge {
                 now_muted = entry.0;
             }
             if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
-                me.deafened = now_deafened;
-                me.muted = now_muted;
+                me.self_deafened = now_deafened;
+                me.self_muted = now_muted;
+                me.deafened = me.self_deafened || me.server_deafened;
+                me.muted = me.self_muted || me.server_muted;
             }
         }
         self.app.set_muted(now_muted);
@@ -1047,22 +1056,26 @@ impl ClientUiBridge {
                     ));
                 }
                 MicCheckPhase::Recording => {
-                    self.voice.send(Command::MicCheck(
-                        MicCheckCommand::Start {
-                            mode: MicCheckMode::Record,
-                            loopback: false,
-                        },
-                        settings,
-                    ));
+                    if capture_changed {
+                        self.voice.send(Command::MicCheck(
+                            MicCheckCommand::Start {
+                                mode: MicCheckMode::Record,
+                                loopback: false,
+                            },
+                            settings,
+                        ));
+                    }
                 }
                 MicCheckPhase::CalibratingSilence | MicCheckPhase::CalibratingSpeech => {
-                    self.voice.send(Command::MicCheck(
-                        MicCheckCommand::Start {
-                            mode: MicCheckMode::Calibration,
-                            loopback: false,
-                        },
-                        settings,
-                    ));
+                    if capture_changed {
+                        self.voice.send(Command::MicCheck(
+                            MicCheckCommand::Start {
+                                mode: MicCheckMode::Calibration,
+                                loopback: false,
+                            },
+                            settings,
+                        ));
+                    }
                 }
                 MicCheckPhase::Playing => {
                     self.voice
@@ -1152,13 +1165,27 @@ impl ClientUiBridge {
             return;
         };
         let client_id = data.get("client_id").and_then(Value::as_str);
+        let revision = data.get("revision").and_then(Value::as_i64);
         let members = &mut self.ui_state.servers[idx].members;
         if let Some(member) = members
             .iter_mut()
             .find(|m| Some(m.client_id.as_str()) == client_id)
-            && let Some(muted) = data.get("muted").and_then(Value::as_bool)
         {
-            member.server_muted = muted;
+            if let Some(rev) = revision {
+                if rev < member.voice_revision {
+                    return;
+                }
+                member.voice_revision = rev;
+            }
+            if let Some(muted) = data.get("muted").and_then(Value::as_bool) {
+                member.server_muted = muted;
+            }
+            if let Some(deafened) = data.get("deafened").and_then(Value::as_bool) {
+                member.server_deafened = deafened;
+            }
+            member.muted = member.self_muted || member.server_muted;
+            member.deafened = member.self_deafened || member.server_deafened;
+            self.sync_voice_controllers();
         }
     }
 
@@ -1185,7 +1212,9 @@ impl ClientUiBridge {
                 (call.mic_muted, call.deafened) = (muted, false);
             }
             if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
-                (me.muted, me.deafened) = (muted, false);
+                (me.self_muted, me.self_deafened) = (muted, false);
+                me.muted = me.self_muted || me.server_muted;
+                me.deafened = me.self_deafened || me.server_deafened;
             }
         }
         self.voice.send(Command::Audio {
@@ -1319,6 +1348,18 @@ impl ClientUiBridge {
     }
 
     fn show_private_call(&mut self, status: &VoiceStatus) {
+        // The dialog shows a copy: it closes when the call's contact or number
+        // is another one.
+        let number = status.call.as_ref().and_then(|c| c.safety_number.clone());
+        let open = self.compared_call_number();
+        if open.is_some() && open != number {
+            self.ui_state.dialog = DialogState::None;
+            self.push_toast(
+                "Safety number",
+                "The call ended or its safety number changed. Compare it again.",
+                ToastTone::Warn,
+            );
+        }
         let shown = self.shown_call.take();
         let Some(view) = &status.call else {
             // Ended by somebody else or replaced by a channel.
@@ -1605,6 +1646,7 @@ impl ClientUiBridge {
 mod tests {
     use super::*;
     use crate::bridge::BridgeConfig;
+    use crate::bridge::voice_call::CallView;
     use crate::host::{DesktopWindowHost, HeadlessWindowHost};
 
     /// A microphone test that runs while its page is shown.
@@ -1658,6 +1700,37 @@ mod tests {
             let (mut bridge, host) = testing();
             leave(&mut bridge, &host);
             assert_eq!(settle(&mut bridge).await, MicCheckPhase::Idle, "{way}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_safety_number_dialog_closes_when_the_call_has_another_number() {
+        let call = |peer: &str, number: Option<&str>| CallView {
+            id: "call".to_owned(),
+            peers: vec![peer.to_owned()],
+            safety_number: number.map(str::to_owned),
+            comparison: format!("v2 me {peer}"),
+            ..CallView::default()
+        };
+        let changes = [
+            ("another contact", Some(call("eve", None))),
+            ("another number", Some(call("ben", Some("33333 44444")))),
+            ("the end of the call", None),
+        ];
+        for (change, next) in changes {
+            let (mut bridge, _) = testing();
+            let show = |bridge: &mut ClientUiBridge, call| {
+                lock(&bridge.voice.shared).status.call = call;
+                bridge.poll_voice();
+            };
+            show(&mut bridge, Some(call("ben", Some("11111 22222"))));
+            bridge.action_verify_call_safety_number();
+            show(&mut bridge, Some(call("ben", Some("11111 22222"))));
+            let open = bridge.compared_call_number();
+            assert_eq!(open.as_deref(), Some("11111 22222"));
+            show(&mut bridge, next);
+            assert_eq!(bridge.ui_state.dialog, DialogState::None, "{change}");
+            assert!(bridge.app.get_settings().e2ee_verified.is_empty());
         }
     }
 
@@ -1770,6 +1843,23 @@ mod tests {
             ) if s.playback_device_id == "speakers-3"
         ));
         assert!(rx.try_recv().is_err(), "no extra commands expected");
+
+        // 2b. Changing only `playback_device_id` during Recording or Calibration
+        //     must NOT discard capture by restarting the check.
+        bridge.ui_state.voice.mic_check.phase = MicCheckPhase::Recording;
+        bridge.ui_state.settings_draft.settings.playback_device_id = "speakers-4".to_owned();
+        bridge.watch_mic_check();
+        assert!(
+            rx.try_recv().is_err(),
+            "playback-only change during Recording must not restart capture"
+        );
+        bridge.ui_state.voice.mic_check.phase = MicCheckPhase::CalibratingSpeech;
+        bridge.ui_state.settings_draft.settings.playback_device_id = "speakers-3".to_owned();
+        bridge.watch_mic_check();
+        assert!(
+            rx.try_recv().is_err(),
+            "playback-only change during Calibration must not restart capture"
+        );
 
         // 3. Changing capture settings while Idle invalidates a prior calibration suggestion.
         bridge.ui_state.voice.mic_check.phase = MicCheckPhase::Idle;

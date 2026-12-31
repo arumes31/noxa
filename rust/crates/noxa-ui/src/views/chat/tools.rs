@@ -792,7 +792,7 @@ fn render_attachment_view(
                 );
             }
             AttachmentContent::Image(image) => {
-                let handle = texture(ctx, Id::unique("attachment-image"), image);
+                let handle = image.texture(ctx);
                 ui.vertical_centered(|ui| {
                     ui.add(
                         egui::Image::new(&handle)

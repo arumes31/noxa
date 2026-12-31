@@ -7,6 +7,7 @@ mod blocked;
 mod channel_access;
 mod channel_form;
 mod channel_notify;
+mod client_info;
 mod encryption;
 mod moderation;
 mod notifications;
@@ -17,6 +18,7 @@ mod safety_number;
 mod saved_messages;
 mod screen_share;
 mod search;
+mod server_info;
 mod settings;
 mod status;
 mod updater;
@@ -37,6 +39,7 @@ use blocked::render_blocked_people_modal;
 use channel_access::render_channel_access_modal;
 use channel_form::render_channel_form_modal;
 use channel_notify::render_channel_notify_modal;
+use client_info::render_client_info_modal;
 use encryption::render_encryption_modal;
 use moderation::render_moderation_modal;
 use notifications::render_notifications_modal;
@@ -47,6 +50,7 @@ use safety_number::render_safety_number_modal;
 use saved_messages::render_saved_messages_modal;
 use screen_share::{ScreenShareThumbCache, render_screen_share_picker_modal};
 use search::render_unified_search_modal;
+use server_info::render_server_info_modal;
 use settings::render_settings_modal;
 use status::render_status_modal;
 use updater::render_updater_modal;
@@ -160,6 +164,8 @@ pub fn render(
         }
         DialogState::About => render_about_modal(ctx, theme, state, actions),
         DialogState::ChannelForm => render_channel_form_modal(ctx, theme, state, actions),
+        DialogState::ServerInfo => render_server_info_modal(ctx, theme, state, actions),
+        DialogState::ClientInfo => render_client_info_modal(ctx, theme, state, actions),
         DialogState::ChannelAccess => render_channel_access_modal(ctx, theme, state, actions),
     }
 }

@@ -289,7 +289,7 @@ pub fn render(
                 if show_latency && let Some((live_latency, quality, stale)) = active_latency_info {
                     ui.add_space(tools_gap);
                     if render_latency_pill(ui, theme, live_latency, quality, stale).clicked() {
-                        actions.push(UiAction::OpenVoiceDiagnostics);
+                        actions.push(UiAction::OpenServerInfo);
                     }
                 }
 
@@ -1333,8 +1333,8 @@ fn render_application_menubar(
             if menu_row(ui, theme, "Unified Search…", true).clicked() {
                 actions.push(UiAction::OpenUnifiedSearch);
             }
-            if menu_row(ui, theme, "Connection stats…", true).clicked() {
-                actions.push(UiAction::OpenVoiceDiagnostics);
+            if menu_row(ui, theme, "Server information…", true).clicked() {
+                actions.push(UiAction::OpenServerInfo);
             }
         });
     }

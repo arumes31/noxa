@@ -11,6 +11,7 @@ use super::dialogs::{
     BlockedPerson, DialogState, NotificationEntry, PokeEntry, ToastItem, ToastTone,
     UnifiedSearchState,
 };
+use super::info::{ClientInfoDialogState, ServerInfoDialogState};
 use super::login::{ConnectSplashState, LoginFormState};
 use super::server::{ConnectionOverlayState, ServerTabState};
 use super::settings::SettingsDraft;
@@ -48,6 +49,13 @@ pub struct UiState {
     pub update_transition_blocking: bool,
     pub dialog: DialogState,
     pub channel_form: ChannelFormState,
+    #[serde(default)]
+    pub server_info: ServerInfoDialogState,
+    #[serde(default)]
+    pub client_info: ClientInfoDialogState,
+    /// Latest `ClientInfo` snapshot for the member currently inspected in the right-hand details drawer.
+    #[serde(skip)]
+    pub inspected_member_info: Option<ClientInfoDialogState>,
     /// QR code of the number in `DialogState::Encryption`.
     #[serde(skip)]
     pub safety_qr: Option<std::sync::Arc<egui::ColorImage>>,
@@ -89,6 +97,9 @@ impl Default for UiState {
             update_transition_blocking: false,
             dialog: DialogState::None,
             channel_form: ChannelFormState::default(),
+            server_info: ServerInfoDialogState::default(),
+            client_info: ClientInfoDialogState::default(),
+            inspected_member_info: None,
             safety_qr: None,
             channel_access: ChannelAccessState::default(),
             toasts: Vec::new(),

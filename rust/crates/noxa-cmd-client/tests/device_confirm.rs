@@ -34,10 +34,8 @@ struct Phone {
     approval: Vec<u8>,
     /// Shown in the device list instead of the real signing key.
     listed_ed25519: Option<String>,
-    /// Shown for this desktop instead of its real signing key.
-    desktop_ed25519: Option<String>,
-    /// The list names no device as this desktop.
-    hides_desktop: bool,
+    /// Lists these devices instead of this desktop's real entry.
+    desktop_rows: Option<fn(DeviceInfo) -> Vec<DeviceInfo>>,
     /// Answers a confirmation with success without keeping it.
     drops_approvals: bool,
     endorsements: usize,
@@ -59,6 +57,16 @@ fn new_phone(principal: &str) -> Phone {
         x25519,
         claim,
         ..Phone::default()
+    }
+}
+
+/// `own` with a signing key that is not the one of this desktop.
+fn swapped(own: DeviceInfo) -> DeviceInfo {
+    let (ed25519_public, _) = generate_identity_key_pair().unwrap();
+    DeviceInfo {
+        fingerprint: key_fingerprint(&ed25519_public),
+        ed25519_public,
+        ..own
     }
 }
 
@@ -122,21 +130,19 @@ async fn serve(
                 ..Default::default()
             };
             if req.action == DEVICE_ACTION_LIST {
-                let own = p.desktop_ed25519.clone();
-                let own = own.unwrap_or(desktop.public_key.clone());
-                res.devices = vec![
-                    DeviceInfo {
-                        device_id: "desktop".to_owned(),
-                        kind: "desktop".to_owned(),
-                        fingerprint: key_fingerprint(&own),
-                        ed25519_public: own,
-                        x25519_public: desktop_x.clone(),
-                        first_device: true,
-                        current: !p.hides_desktop,
-                        ..Default::default()
-                    },
-                    info,
-                ];
+                let own = DeviceInfo {
+                    device_id: "desktop".to_owned(),
+                    kind: "desktop".to_owned(),
+                    fingerprint: key_fingerprint(&desktop.public_key),
+                    ed25519_public: desktop.public_key.clone(),
+                    x25519_public: desktop_x.clone(),
+                    first_device: true,
+                    current: true,
+                    ..Default::default()
+                };
+                let rows = p.desktop_rows.unwrap_or(|own| vec![own]);
+                res.devices = rows(own);
+                res.devices.push(info);
             } else {
                 assert_eq!(req.action, DEVICE_ACTION_ENDORSE);
                 assert_eq!(req.device_id, "phone");
@@ -277,21 +283,43 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     .await;
     assert_eq!(phone.lock().unwrap().endorsements, 0);
 
-    // The server swaps the signing key of this desktop, so that both sides
-    // would compare its numbers: this desktop still shows its own one, warns
-    // and confirms nothing. The same when it does not name this desktop.
-    for hides_desktop in [false, true] {
-        {
-            let mut p = phone.lock().unwrap();
-            p.desktop_ed25519 = Some(new_phone(&principal).ed25519);
-            p.hides_desktop = hides_desktop;
-        }
+    // The server lists this desktop with a wrong key, so that both sides would
+    // compare its numbers, or hides it in another way: this desktop still
+    // shows its own number, warns and confirms nothing.
+    let lists: [fn(DeviceInfo) -> Vec<DeviceInfo>; 5] = [
+        |own| vec![swapped(own)],
+        |_| Vec::new(),
+        |own| vec![own.clone(), swapped(own)],
+        // Another device carries the real key and claims to be this one.
+        |own| {
+            let other = DeviceInfo {
+                device_id: "other".to_owned(),
+                ..own.clone()
+            };
+            let real = DeviceInfo {
+                current: false,
+                ..swapped(own)
+            };
+            vec![other, real]
+        },
+        // Only this desktop has no key, the phone has one.
+        |own| {
+            vec![DeviceInfo {
+                ed25519_public: String::new(),
+                fingerprint: String::new(),
+                ..own
+            }]
+        },
+    ];
+    for rows in lists {
+        phone.lock().unwrap().desktop_rows = Some(rows);
         reload(&mut bridge).await;
         let draft = &bridge.ui_state().settings_draft;
         assert_eq!(draft.own_key_warning.as_ref(), Some(&own_number));
-        let own = draft.linked_devices.iter().find(|d| d.is_current);
-        assert_eq!(own.is_none(), hides_desktop);
-        assert!(own.is_none_or(|d| d.fingerprint == own_number && !d.verified));
+        for d in &draft.linked_devices {
+            assert_eq!(d.is_current, d.device_id == "desktop");
+            assert!(!d.is_current || (d.fingerprint == own_number && !d.verified));
+        }
         let refused = toasts(&bridge, "Device not confirmed");
         let shown = phone_row(&bridge).unwrap().fingerprint.clone();
         verify(&mut bridge, &shown);
@@ -308,9 +336,15 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     }
     {
         let mut p = phone.lock().unwrap();
-        (p.desktop_ed25519, p.hides_desktop) = (None, false);
+        p.desktop_rows = None;
         p.drops_approvals = true;
     }
+
+    // The warning belongs to one server: it goes with that server's list.
+    assert!(bridge.ui_state().settings_draft.own_key_warning.is_some());
+    bridge.dispatch_ui_action(UiAction::SelectServerTab(0));
+    let draft = &bridge.ui_state().settings_draft;
+    assert!(draft.own_key_warning.is_none() && draft.linked_devices.is_empty());
 
     // The server says yes but does not keep the signature: no success.
     reload(&mut bridge).await;

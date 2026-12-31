@@ -3130,7 +3130,6 @@ dependencies = [
  "noxa-auth",
  "noxa-authorization",
  "noxa-connectionbenchmark",
- "noxa-deviceproof",
  "noxa-devicetrust",
  "noxa-e2ee",
  "noxa-e2ee-durable",

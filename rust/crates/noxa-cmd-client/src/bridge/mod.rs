@@ -22,6 +22,7 @@ mod events;
 mod files;
 mod groups;
 mod helpers;
+mod info;
 mod invite_links;
 #[cfg(test)]
 mod live_server_tests;
@@ -117,6 +118,9 @@ enum PendingConfirmAction {
     },
     AcceptCall {
         call_id: String,
+    },
+    TrustContactKey {
+        request_id: String,
     },
     SecureRecovery {
         tab_id: String,
@@ -441,6 +445,8 @@ pub struct ClientUiBridge {
     recorded_ptt_guard_spec: Option<String>,
     /// Reads the keyboard while a shortcut is recorded and until it is released.
     hotkey_capture: Option<Arc<Mutex<noxa_client::desktop::HotkeyCapture>>>,
+    /// Polling & sequence state for `ServerInfo`, `ClientInfo`, and member inspector.
+    info_poll: info::InfoPollState,
 }
 
 impl Drop for ClientUiBridge {
@@ -463,6 +469,7 @@ impl Drop for ClientUiBridge {
         self.ui_state.settings_draft.export_passphrase.zeroize();
         self.ui_state.settings_draft.restore_passphrase.zeroize();
         if let Some(ref hooks) = self.e2ee_hooks {
+            hooks.trust_store().confirmations().shut_down();
             let managers = hooks.detach_all();
             if !managers.is_empty() {
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -896,6 +903,7 @@ impl ClientUiBridge {
             suppressed_ptt_specs,
             recorded_ptt_guard_spec: None,
             hotkey_capture: None,
+            info_poll: info::InfoPollState::default(),
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();
@@ -1152,6 +1160,7 @@ impl ClientUiBridge {
         self.pump_focus();
         self.watch_mic_check();
         self.sync_admin_panel_active_tab();
+        self.poll_info_dialogs();
         count += self.drain_audio_ends();
         self.forget_new_webhook();
         self.end_left_recording();
@@ -1160,6 +1169,7 @@ impl ClientUiBridge {
             self.apply_privacy_view();
         }
         self.sync_link_previews();
+        self.show_contact_key_change();
         count
     }
 
@@ -1190,6 +1200,9 @@ impl ClientUiBridge {
     /// Cleanly shuts down the underlying `App`, desktop controllers, and in-flight
     /// worker tasks.
     pub async fn shutdown(&mut self) {
+        if let Some(hooks) = &self.e2ee_hooks {
+            hooks.trust_store().confirmations().shut_down();
+        }
         self.voice.stop().await;
         for handle in self.in_flight_tasks.drain(..) {
             handle.abort();
