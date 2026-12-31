@@ -725,8 +725,11 @@ Decision:
 
 Consequences:
 - Binary releases must reproduce the BSD-3-Clause notices of the VP8 crates and
-  the Apache-2.0 licence of the model
-  (`rust/crates/noxa-client-video/assets/selfie_segmenter-LICENSE.txt`).
+  the Apache-2.0 licence of the model. A client release is a single file, so all
+  notices are in it: `noxa_client::notices`, printed by `noxa-client --licenses`.
+- `vp8-decoder` has `unsafe` SSE2/NEON loop filters. `RUSTFLAGS="--cfg
+  vp8_portable"` leaves them out; decoding then takes about twice as long. The
+  damaged-stream tests found no memory fault, so SIMD stays on.
 
 ## ADR-018: Dependencies of the native voice engine
 

@@ -97,6 +97,26 @@ async fn cli_version_help_supervisor_and_diagnostics() {
         assert_eq!(text.trim(), noxa_version::string());
     }
 
+    let mut out = Vec::new();
+    dispatch_cli(&["noxa-client", "--licenses"], &mut out)
+        .await
+        .expect("licences");
+    let text = String::from_utf8(out).expect("utf8");
+    for part in [
+        "The Sora Project Authors",
+        "The Outfit Project Authors",
+        "The JetBrains Mono Project Authors",
+        "UBUNTU FONT LICENCE",
+        "John Slegers",
+        "Kenney",
+        "Xiph.Org",
+        "The WebRTC Project Authors",
+        "Alakazam Labs",
+        "Apache License",
+    ] {
+        assert!(text.contains(part), "{part}");
+    }
+
     // --noxa-update-supervisor detection, strict arg rejection, and empty-plan rejection
     let parsed = parse_cli_args(&["noxa-client", UPDATE_SUPERVISOR_ARGUMENT]).expect("parse");
     assert!(matches!(parsed, CliCommand::UpdateSupervisor { .. }));

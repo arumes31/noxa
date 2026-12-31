@@ -23,6 +23,7 @@ USAGE:
 
 OPTIONS:
     --version, -version         Print build version and exit
+    --licenses                  Print third-party licence notices and exit
     --help, -h                  Print this help text and exit
     --data-dir <PATH>           Override local client data/config directory
     --assets-dir <PATH>         Override local frontend audio assets directory
@@ -159,6 +160,7 @@ impl ClientLaunchConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Version,
+    Licenses,
     Help,
     UpdateSupervisor { args: Vec<String> },
     PrintDiagnostics(ClientLaunchConfig),
@@ -196,6 +198,7 @@ pub fn parse_cli_tail<S: AsRef<str>>(args: &[S]) -> Result<CliCommand, String> {
         let arg = raw_args[i].as_str();
         match arg {
             "--version" | "-version" | "-V" => return Ok(CliCommand::Version),
+            "--licenses" => return Ok(CliCommand::Licenses),
             "--help" | "-help" | "-h" => return Ok(CliCommand::Help),
             "--headless" => {
                 cfg.headless = true;

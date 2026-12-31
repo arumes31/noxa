@@ -8,6 +8,7 @@
 //! and returns clean portable fallbacks.
 
 pub mod audio_playback;
+pub mod console;
 pub mod dns;
 pub mod gaming_overlay;
 pub mod hotkeys;

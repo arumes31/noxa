@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-// Hide the Windows console window for the desktop GUI binary; redirected
-// stdout/stderr pipes for CLI subcommands (`--version`, `--help`) still work.
+// Hide the Windows console window for the desktop GUI binary. CLI options
+// connect to the console they were started from (`attach_parent_console`).
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 use std::io::Write as _;
@@ -17,6 +17,15 @@ fn main() -> ExitCode {
     let mut stderr = std::io::stderr();
 
     let parsed = parse_cli_args(&args);
+    // The app itself stays away from the console: Ctrl+C there would end it.
+    let app = match &parsed {
+        Ok(CliCommand::Run(cfg)) => !cfg.headless,
+        Ok(CliCommand::UpdateSupervisor { .. }) => true,
+        _ => false,
+    };
+    if !app {
+        noxa_client_win32::console::attach_parent_console();
+    }
     match &parsed {
         Ok(CliCommand::Version) => {
             if let Err(err) = writeln!(stdout, "{}", noxa_version::string()) {
