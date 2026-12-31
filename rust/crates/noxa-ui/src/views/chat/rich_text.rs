@@ -9,7 +9,7 @@ use crate::theme::Theme;
 use crate::widgets::{Icon, icon_button_sized};
 
 /// Render selectable message text with fenced code blocks (with Copy button), headings,
-/// tables, inline `` `code` ``, `**bold**`, `*italic*`, `__underline__`, `~~struck~~`,
+/// tables, lists, quotes, inline `` `code` ``, `**bold**`, `*italic*`, `__underline__`, `~~struck~~`,
 /// `@mention` accent pills, and clickable links.
 /// Without `link` (private messages) no link is ever looked up.
 pub(super) fn render_rich_message_body(
@@ -19,34 +19,13 @@ pub(super) fn render_rich_message_body(
     mut link: Option<&mut LinkContext<'_>>,
     actions: &mut Vec<UiAction>,
 ) {
-    let c = &theme.colors;
-    // Fast path for plain text without markdown syntax or mentions
-    if !text.contains("```")
-        && !text.contains('`')
-        && !text.contains(['*', '@', '#', '|'])
-        && !text.contains("__")
-        && !text.contains("~~")
-        && !text.contains("://")
-    {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(text)
-                    .size(theme.typography.body)
-                    .color(c.text),
-            )
-            .wrap()
-            .selectable(true),
-        );
-        return;
-    }
-
     // Split by fenced code blocks (```lang\n...\n```)
     let mut rest = text;
     while !rest.is_empty() {
         if let Some(start) = rest.find("```") {
             let before = &rest[..start];
             if !before.trim().is_empty() {
-                render_blocks(ui, theme, before, link.as_deref_mut(), actions);
+                render_blocks(ui, theme, before, 0, link.as_deref_mut(), actions);
             }
             let after_open = &rest[start + 3..];
             if let Some(end) = after_open.find("```") {
@@ -61,11 +40,11 @@ pub(super) fn render_rich_message_body(
                     rest = stripped;
                 }
             } else {
-                render_blocks(ui, theme, &rest[start..], link.as_deref_mut(), actions);
+                render_blocks(ui, theme, &rest[start..], 0, link.as_deref_mut(), actions);
                 break;
             }
         } else {
-            render_blocks(ui, theme, rest, link.as_deref_mut(), actions);
+            render_blocks(ui, theme, rest, 0, link.as_deref_mut(), actions);
             break;
         }
     }
@@ -130,11 +109,12 @@ fn render_blocks(
     ui: &mut Ui,
     theme: &Theme,
     text: &str,
+    depth: usize,
     mut link: Option<&mut LinkContext<'_>>,
     actions: &mut Vec<UiAction>,
 ) {
     let size = theme.typography.body;
-    for block in parse_blocks(text) {
+    for block in parse_blocks(text, depth) {
         match block {
             Block::Text(run) => {
                 let style = (size, Look::default());
@@ -161,8 +141,73 @@ fn render_blocks(
                 );
             }
             Block::Table(rows) => render_table(ui, theme, &rows, link.as_deref_mut(), actions),
+            Block::Rule => {
+                let size = vec2(ui.available_width(), theme.spacing.row_gap.max(9.0));
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.center().y,
+                    theme.colors.border_stroke(),
+                );
+            }
+            Block::Quote(inside) => {
+                let bar = ui.painter().add(egui::Shape::Noop);
+                let rect = render_inside(
+                    ui,
+                    theme,
+                    &inside,
+                    12.0,
+                    depth,
+                    link.as_deref_mut(),
+                    actions,
+                );
+                let bar_rect = egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height()));
+                let color = theme.colors.text_faint;
+                ui.painter()
+                    .set(bar, egui::Shape::rect_filled(bar_rect, 1.0, color));
+            }
+            Block::Item(mark, inside) => {
+                let font = theme.typography.body_font(size);
+                let mark = ui
+                    .painter()
+                    .layout_no_wrap(mark, font, theme.colors.text_dim);
+                let indent = (mark.size().x + 6.0).max(18.0);
+                let place = ui.cursor().min + vec2(indent - 6.0 - mark.size().x, 0.0);
+                ui.painter().galley(place, mark, theme.colors.text_dim);
+                render_inside(
+                    ui,
+                    theme,
+                    &inside,
+                    indent,
+                    depth,
+                    link.as_deref_mut(),
+                    actions,
+                );
+            }
         }
     }
+}
+
+/// The blocks inside a quote or list entry, moved in by `indent`.
+fn render_inside(
+    ui: &mut Ui,
+    theme: &Theme,
+    inside: &str,
+    indent: f32,
+    depth: usize,
+    link: Option<&mut LinkContext<'_>>,
+    actions: &mut Vec<UiAction>,
+) -> egui::Rect {
+    let mut area = ui.available_rect_before_wrap();
+    area.min.x += indent;
+    let text = inside.strip_suffix('\n').unwrap_or(inside);
+    let used = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            render_blocks(ui, theme, text, depth + 1, link, actions);
+        })
+        .response
+        .rect;
+    used.with_min_x(area.min.x - indent)
 }
 
 /// Wider columns wrap; tables wider than the chat scroll sideways.
