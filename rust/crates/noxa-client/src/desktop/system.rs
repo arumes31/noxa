@@ -1263,17 +1263,6 @@ pub fn validate_motw_target_path(path: &Path) -> Result<PathBuf, MotwPathError> 
     {
         return Err(MotwPathError::RelativeTraversal);
     }
-    if bytes.ends_with(b"/") || bytes.ends_with(b"\\") || path.file_name().is_none() {
-        return Err(MotwPathError::MissingFileName);
-    }
-    let last_seg = bytes
-        .rsplit(|&b| b == b'/' || b == b'\\')
-        .next()
-        .unwrap_or(&[]);
-    if last_seg.is_empty() || last_seg == b"." || last_seg == b".." {
-        return Err(MotwPathError::MissingFileName);
-    }
-
     let check_from = if bytes.starts_with(br"\\?\") {
         if bytes.len() >= 6 && bytes[4].is_ascii_alphabetic() && bytes[5] == b':' {
             if bytes.len() == 6 || bytes[6] != b'\\' {
@@ -1291,6 +1280,17 @@ pub fn validate_motw_target_path(path: &Path) -> Result<PathBuf, MotwPathError> 
     } else {
         0
     };
+
+    if bytes.ends_with(b"/") || bytes.ends_with(b"\\") || path.file_name().is_none() {
+        return Err(MotwPathError::MissingFileName);
+    }
+    let last_seg = bytes
+        .rsplit(|&b| b == b'/' || b == b'\\')
+        .next()
+        .unwrap_or(&[]);
+    if last_seg.is_empty() || last_seg == b"." || last_seg == b".." {
+        return Err(MotwPathError::MissingFileName);
+    }
 
     if bytes[check_from..].contains(&b':') {
         return Err(MotwPathError::ContainsStreamColon);
@@ -1401,20 +1401,17 @@ pub struct SystemOpenFolderBackend;
 impl OpenFolderBackend for SystemOpenFolderBackend {
     fn open_folder(&self, path: &Path) -> Result<(), String> {
         validate_local_folder(path)?;
-        let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let canonical = crate::fs_util::canonicalize(path).map_err(|e| e.to_string())?;
+        validate_local_folder(&canonical)?;
         let mut cmd = if cfg!(target_os = "windows") {
-            let target = strip_windows_verbatim_drive(&canonical);
-            validate_local_folder(&target)?;
             let mut c = Command::new(resolve_windows_explorer_path());
-            c.arg(&target);
+            c.arg(&canonical);
             c
         } else if cfg!(target_os = "macos") {
-            validate_local_folder(&canonical)?;
             let mut c = Command::new("/usr/bin/open");
             c.arg("--").arg(&canonical);
             c
         } else {
-            validate_local_folder(&canonical)?;
             let mut c = Command::new("xdg-open");
             c.arg(&canonical);
             c
@@ -1426,20 +1423,6 @@ impl OpenFolderBackend for SystemOpenFolderBackend {
         });
         Ok(())
     }
-}
-
-fn strip_windows_verbatim_drive(path: &Path) -> PathBuf {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes.len() >= 7
-        && bytes.starts_with(br"\\?\")
-        && bytes[4].is_ascii_alphabetic()
-        && bytes[5] == b':'
-        && bytes[6] == b'\\'
-        && let Ok(s) = std::str::from_utf8(&bytes[4..])
-    {
-        return PathBuf::from(s);
-    }
-    path.to_path_buf()
 }
 
 /// Convenience snapshot of per-process Windows registry values for tests.
