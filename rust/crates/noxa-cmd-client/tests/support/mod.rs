@@ -379,9 +379,12 @@ impl TestClient {
         });
         let want = addr.clone();
         self.until("the connection", 20, move |bridge| {
-            bridge.ui_state().active_server().is_some_and(|s| {
-                s.connected && s.addr == want && s.channels.iter().any(|c| c.id == CHANNEL)
-            })
+            // The channels can arrive before the login is reported as done.
+            let ui = bridge.ui_state();
+            !ui.login.connecting
+                && ui.active_server().is_some_and(|s| {
+                    s.connected && s.addr == want && s.channels.iter().any(|c| c.id == CHANNEL)
+                })
         })
         .await;
         let tab = self.bridge.ui_state().active_server().unwrap();
