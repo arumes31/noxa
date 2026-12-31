@@ -2,11 +2,12 @@
 //! (port of `client/download_destination.go` and `client/download_folder.go`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
+
+use crate::fs_util::canonicalize;
 
 /// Dedicated hidden subdirectory inside the destination parent directory holding
 /// resumable partial downloads so completed downloads (including files ending in
@@ -112,7 +113,7 @@ impl DownloadReservationRegistry {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let resolved_dir =
-            fs::canonicalize(parent).map_err(|e| format!("resolve download directory: {e}"))?;
+            canonicalize(parent).map_err(|e| format!("resolve download directory: {e}"))?;
         let base = abs
             .file_name()
             .ok_or_else(|| "resolve download destination: missing file name".to_string())?;
@@ -248,7 +249,7 @@ fn make_absolute(path: &Path) -> std::io::Result<PathBuf> {
     // Resolve symlinks along the longest existing ancestor BEFORE lexical
     // cleaning so `/tmp/link/../out.bin` and `/srv/out.bin` map to the same
     // canonical key.
-    if let Ok(canon) = std::fs::canonicalize(&abs) {
+    if let Ok(canon) = canonicalize(&abs) {
         return Ok(canon);
     }
     let mut tail = Vec::new();
@@ -257,7 +258,7 @@ fn make_absolute(path: &Path) -> std::io::Result<PathBuf> {
         if let Some(name) = cur.file_name() {
             tail.push(name.to_os_string());
         }
-        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+        if let Ok(mut canon) = canonicalize(parent) {
             for comp in tail.into_iter().rev() {
                 canon.push(comp);
             }

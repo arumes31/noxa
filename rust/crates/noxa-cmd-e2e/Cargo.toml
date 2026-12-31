@@ -27,6 +27,7 @@ noxa-config = { path = "../noxa-config" }
 noxa-gocompat-strconv = { path = "../noxa-gocompat-strconv" }
 noxa-netproto = { path = "../noxa-netproto" }
 noxa-tlscert = { path = "../noxa-tlscert" }
+noxa-traffic = { path = "../noxa-traffic" }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1.16.0"

@@ -14,6 +14,7 @@ use noxa_nativesender::{
     AUDIO_RATE, CLOCK_RATE, Error as SenderError, H264_FMTP, IceCandidate, OPUS_FMTP, PEER_NATIVE,
     PeerConnectionState, RtpHeader, RtpPacket, Sender, Signaling, WebRtcAnswer, WebRtcOffer,
 };
+use noxa_traffic::udp::TimedUdpSocket;
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtc::peer_connection::certificate::{CertificateParams, RTCCertificate};
@@ -187,7 +188,7 @@ struct MediaQueues {
 
 struct LoopbackInner {
     pc: Mutex<RtcPeerState>,
-    socket: RwLock<Option<UdpSocket>>,
+    socket: RwLock<Option<TimedUdpSocket>>,
     local_addr: SocketAddr,
     local_candidate_line: String,
     queues: Mutex<MediaQueues>,
@@ -410,8 +411,7 @@ impl RtcLoopbackReceiver {
         let local_addr = socket
             .local_addr()
             .map_err(|e| format!("reading loopback receiver UDP addr: {e}"))?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(5)))
+        let socket = TimedUdpSocket::new(socket, Duration::from_millis(5))
             .map_err(|e| format!("setting loopback receiver read timeout: {e}"))?;
         let local_candidate_line = format_host_candidate(local_addr)?;
 

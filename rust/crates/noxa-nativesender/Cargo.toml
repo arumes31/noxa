@@ -14,6 +14,7 @@ noxa-framecrypt = { path = "../noxa-framecrypt" }
 noxa-gocompat-time = { path = "../noxa-gocompat-time" }
 noxa-mediacc-gcc = { path = "../noxa-mediacc-gcc" }
 noxa-netproto = { path = "../noxa-netproto" }
+noxa-traffic = { path = "../noxa-traffic" }
 rtc = { version = "=0.21.5", default-features = false, features = ["crypto-aws-lc-rs"] }
 
 [dev-dependencies]

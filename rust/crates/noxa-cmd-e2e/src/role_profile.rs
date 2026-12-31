@@ -12,6 +12,7 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use noxa_authorization::{Capability, RoleEvaluator, RolePolicy};
 use noxa_netproto::{AUTHORIZATION_MODEL_ROLES_V1, UDP_MSG_PING, UDP_MSG_PONG, WireEncode};
+use noxa_traffic::udp::TimedUdpSocket;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
@@ -252,8 +253,8 @@ pub fn check_udp_addrs(addrs: &[SocketAddr], timeout: Duration) -> Result<(), St
         };
         let sock = match UdpSocket::bind(bind_addr).and_then(|s| {
             s.connect(target)?;
-            s.set_read_timeout(Some(attempt_timeout))?;
-            Ok(s)
+            s.send(&[UDP_MSG_PING])?;
+            TimedUdpSocket::new(s, attempt_timeout)
         }) {
             Ok(s) => s,
             Err(e) => {
@@ -261,14 +262,10 @@ pub fn check_udp_addrs(addrs: &[SocketAddr], timeout: Duration) -> Result<(), St
                 continue;
             }
         };
-        if let Err(e) = sock.send(&[UDP_MSG_PING]) {
-            last_err = Some(e);
-            continue;
-        }
         let mut buf = [0u8; 64];
-        match sock.recv(&mut buf) {
-            Ok(n) if n >= 1 && buf[0] == UDP_MSG_PONG => return Ok(()),
-            Ok(n) => return Err(format!("reply = {}, want pong", hex::encode(&buf[..n]))),
+        match sock.recv_from(&mut buf) {
+            Ok((n, _)) if n >= 1 && buf[0] == UDP_MSG_PONG => return Ok(()),
+            Ok((n, _)) => return Err(format!("reply = {}, want pong", hex::encode(&buf[..n]))),
             Err(e) => last_err = Some(e),
         }
     }

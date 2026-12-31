@@ -378,7 +378,7 @@ pub fn canonical_file_path(path: &Path) -> Result<PathBuf, String> {
         return Err("invalid filename".to_owned());
     }
     let parent = abs.parent().ok_or_else(|| "invalid filename".to_owned())?;
-    let resolved_parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    let resolved_parent = crate::fs_util::canonicalize(parent).map_err(|e| e.to_string())?;
     Ok(resolved_parent.join(leaf))
 }
 
@@ -392,7 +392,7 @@ impl FileGrantStore {
     /// `"download"`, or `"folder"`) (`grantNativePath`).
     pub fn grant_native_path(&self, kind: &str, path: &Path) -> Result<PathBuf, String> {
         let canonical = if kind == "folder" {
-            fs::canonicalize(path).map_err(|e| e.to_string())?
+            crate::fs_util::canonicalize(path).map_err(|e| e.to_string())?
         } else {
             canonical_file_path(path)?
         };
@@ -529,7 +529,7 @@ impl FileGrantStore {
         if incoming.is_empty() || incoming == current {
             return Ok(());
         }
-        let canonical = fs::canonicalize(Path::new(incoming))
+        let canonical = crate::fs_util::canonicalize(Path::new(incoming))
             .map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
         let grant = self
             .native_grant("folder", &canonical)
@@ -567,7 +567,7 @@ impl FileGrantStore {
                 if configured_download_folder.is_empty() {
                     return Err(ERR_NATIVE_FILE_SELECTION.to_owned());
                 }
-                let dir = fs::canonicalize(Path::new(configured_download_folder))
+                let dir = crate::fs_util::canonicalize(Path::new(configured_download_folder))
                     .map_err(|_| ERR_NATIVE_FILE_SELECTION.to_owned())?;
                 let canon_parent = canonical
                     .parent()

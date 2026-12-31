@@ -1033,7 +1033,8 @@ async fn run_client_session<R, W>(
         .await
         {
             Ok(p) => Some(p),
-            Err(_) => {
+            Err(err) => {
+                eprintln!("loadtest: client {index}: WebRTC setup failed: {err}");
                 stats.webrtc_fail.fetch_add(1, Ordering::Relaxed);
                 return;
             }
