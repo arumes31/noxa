@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex, Weak};
 use noxa_authorization::Role;
 use noxa_client::app::{App, ConnectTabResult};
 use noxa_client::desktop::{HotkeyEvent, NativeToastActivation};
-use noxa_client::e2ee::{DmEntry, DmPeer};
+use noxa_client::e2ee::{DeviceView, DmEntry, DmPeer};
 use noxa_client::ratchet::RatchetRecord;
 use noxa_client::runtime::EventSink;
 use noxa_client_updater::UpdateInfo;
 use noxa_netproto::{
     AuditLogResponse, BanListResponse, ChannelInviteResult, ChatHistoryResponse,
-    ConversationResult, DeviceInfo, PollState, RoleChannelResult, RoleChannelState, RoleState,
-    SpokenNameData, WebhookResult,
+    ConversationResult, PollState, RoleChannelResult, RoleChannelState, RoleState, SpokenNameData,
+    WebhookResult,
 };
 use noxa_ui::{
     ActiveCallState, ConversationKey, ReplyPreview, ScreenShareSourceItem, UpdaterPhase,
@@ -206,7 +206,12 @@ pub enum BridgeAsyncOutcome {
     },
     DevicesLoaded {
         tab_id: String,
-        result: Result<Vec<DeviceInfo>, String>,
+        result: Result<Vec<DeviceView>, String>,
+    },
+    DeviceConfirmCompleted {
+        tab_id: String,
+        device_id: String,
+        result: Result<(), String>,
     },
     /// What a recovery of secure messaging did, or why it did not.
     SecureRecovery(Result<&'static str, String>),

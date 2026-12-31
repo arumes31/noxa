@@ -47,7 +47,8 @@ use super::devices::{
     build_create_link_request, build_decide_device_link_request, build_device_link_view,
     build_list_devices_request, build_publish_key_claim_request, build_rename_device_request,
     build_report_read_request, build_signed_revoke_request, compute_passkey_endorsements,
-    mark_unconfirmed_devices, process_device_event, resolve_revoke_signing_key,
+    mark_trusted_devices, mark_unconfirmed_devices, process_device_event,
+    resolve_revoke_signing_key,
 };
 use super::dm_binding::{is_self_device_trusted, send_chat_with_key_retry_ops};
 use super::dm_changes::{
@@ -2851,12 +2852,13 @@ impl E2eeController {
             .into_iter()
             .map(|info| DeviceView {
                 info,
-                needs_confirm: false,
+                ..Default::default()
             })
             .collect();
         if self.dm_devices_active() {
             let st = self.state();
             if let Ok(trusted) = self.dm_device_list(&st.unique_id, true) {
+                mark_trusted_devices(&mut views, &trusted);
                 mark_unconfirmed_devices(&mut views, &st.device_id, &trusted);
             }
         }

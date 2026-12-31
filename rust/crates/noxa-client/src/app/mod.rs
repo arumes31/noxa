@@ -44,8 +44,9 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::e2ee::{
-    DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, ERR_DEVICES_UNSUPPORTED,
-    build_list_devices_request, build_signed_revoke_request, resolve_revoke_signing_key,
+    DeviceView, DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, ERR_DEVICES_UNSUPPORTED,
+    build_confirm_device_request, build_list_devices_request, build_signed_revoke_request,
+    mark_trusted_devices, mark_unconfirmed_devices, resolve_revoke_signing_key,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
@@ -891,11 +892,72 @@ impl App {
         self.lookup_peer_pub_key(&cm, uid).await
     }
 
-    /// Lists linked devices for the authenticated account on `tab_id` via
-    /// `MSG_DEVICE_REQUEST` (`DEVICE_ACTION_LIST`).
-    pub async fn list_devices_for_tab(&self, tab_id: &str) -> Result<Vec<DeviceInfo>, String> {
+    /// Lists linked devices for the authenticated account on `tab_id`
+    /// (`DevicesForTab`), marking the ones this device verified itself and the
+    /// ones it could confirm.
+    pub async fn list_devices_for_tab(&self, tab_id: &str) -> Result<Vec<DeviceView>, String> {
         let cm = self.require_tab_cm(tab_id)?;
-        self.device_list(&cm).await
+        let mut views: Vec<DeviceView> = self
+            .device_list(&cm)
+            .await?
+            .into_iter()
+            .map(|info| DeviceView {
+                info,
+                ..Default::default()
+            })
+            .collect();
+        if self.dm_devices_active(&cm) {
+            let snap = cm.session_snapshot();
+            // Without a verified list nothing is marked: every device then
+            // shows as unverified.
+            if let Ok(trusted) = self.lookup_dm_device_list(&cm, &snap.unique_id, true).await {
+                mark_trusted_devices(&mut views, &trusted);
+                mark_unconfirmed_devices(&mut views, &snap.device_id, &trusted);
+            }
+        }
+        Ok(views)
+    }
+
+    /// Confirms one of the account's devices by signing its keys
+    /// (`ConfirmDeviceForTab`). `ed25519_public` and `x25519_public` are the
+    /// keys the user reviewed; a device whose keys changed since is refused.
+    pub async fn confirm_device_for_tab(
+        &self,
+        tab_id: &str,
+        device_id: &str,
+        ed25519_public: &str,
+        x25519_public: &str,
+    ) -> Result<DeviceInfo, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        let snap = cm.session_snapshot();
+        let req = build_confirm_device_request(
+            &snap.unique_id,
+            &snap.device_id,
+            device_id,
+            ed25519_public,
+            x25519_public,
+            &self.device_list(&cm).await?,
+            &cm.identity()?,
+        )?;
+        if !req.valid() {
+            return Err("invalid device request".to_owned());
+        }
+        let frame = cm
+            .request(
+                MSG_DEVICE_REQUEST,
+                MSG_DEVICE_RESULT,
+                &req,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| e.to_string());
+        self.forget_dm_devices(&cm, &snap.unique_id, &snap.unique_id);
+        let res = decode::<DeviceResult>(Some(&frame?)).map_err(|e| e.to_string())?;
+        if res.action != req.action {
+            return Err("invalid device response".to_owned());
+        }
+        res.device
+            .ok_or_else(|| "invalid device response".to_owned())
     }
 
     async fn device_list(&self, cm: &ConnManager) -> Result<Vec<DeviceInfo>, String> {

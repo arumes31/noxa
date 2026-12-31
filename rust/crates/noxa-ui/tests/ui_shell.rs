@@ -2897,7 +2897,8 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         UiAction::VerifyDeviceSafetyNumber { device_id, .. } if device_id == "dev-laptop"
     )));
     assert_eq!(state.dialog, DialogState::Settings);
-    assert!(state.settings_draft.linked_devices[0].verified);
+    // Only a checked signature makes it verified, never the button.
+    assert!(!state.settings_draft.linked_devices[0].verified);
 
     // 4. Unified Search: per-row "Jump" works + scope tabs (Files / Members / Channels) render distinct views
     state.unified_search.hits = vec![SearchHit {
