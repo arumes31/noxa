@@ -10,6 +10,8 @@ use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, toggle_switch
 /// Resets the settings owned by this page to their defaults.
 pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Settings) {
     s.allow_plaintext = def.allow_plaintext;
+    s.hide_chat_activity = def.hide_chat_activity;
+    s.link_previews = def.link_previews;
 }
 
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &mut Vec<UiAction>) {
@@ -31,6 +33,39 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             )
             .changed()
             {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Send read receipts and typing indicators",
+        "Share read marks and typing activity in direct messages and private groups.",
+        |ui| {
+            let mut share_activity = !s.hide_chat_activity;
+            if toggle_switch(
+                ui,
+                theme,
+                &mut share_activity,
+                "Send read receipts and typing indicators",
+            )
+            .changed()
+            {
+                s.hide_chat_activity = !share_activity;
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Link and YouTube previews",
+        "Fetch link preview cards for URLs posted in chat.",
+        |ui| {
+            let mut previews = s.link_previews.unwrap_or(true);
+            if toggle_switch(ui, theme, &mut previews, "Link and YouTube previews").changed() {
+                s.link_previews = Some(previews);
                 draft.dirty = true;
             }
         },

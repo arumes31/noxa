@@ -2,15 +2,29 @@
 
 use egui::Ui;
 
-use super::setting_row;
+use super::{labeled_slider, setting_row};
 use crate::model::{UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
-use crate::widgets::{ButtonVariant, button, text_input_with_width};
+use crate::widgets::{ButtonVariant, button, dropdown, text_input_with_width, toggle_switch};
 
-/// Resets the settings owned by this page to their defaults.
+/// Supported identity key protection modes (`OPT-136`).
+const KEY_PROTECTION_MODES: &[&str] = &["auto", "off"];
+
+fn key_protection_label(mode: &str) -> &'static str {
+    if mode.eq_ignore_ascii_case("off") {
+        "Off (unprotected local file)"
+    } else {
+        "Auto (OS account protection / DPAPI)"
+    }
+}
+
+/// Resets the settings owned by this page to their defaults while keeping the
+/// user's chosen `display_name` intact (`INTERFACE-GAPS.md` #54).
 pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Settings) {
-    s.display_name = def.display_name;
     s.auto_away_minutes = def.auto_away_minutes;
+    s.auto_away_message = def.auto_away_message;
+    s.hide_lobby_presence = def.hide_lobby_presence;
+    s.identity_key_protection = def.identity_key_protection;
 }
 
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &mut Vec<UiAction>) {
@@ -61,12 +75,85 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
     setting_row(
         ui,
         theme,
-        "Auto-away (minutes)",
-        "0 disables automatic away status.",
+        "Identity key protection",
+        "Protect the private identity key at rest with your OS user account (takes effect on next restart).",
         |ui| {
-            if ui
-                .add(egui::Slider::new(&mut s.auto_away_minutes, 0..=120))
-                .changed()
+            let mut mode = if s.identity_key_protection.eq_ignore_ascii_case("off") {
+                "off"
+            } else {
+                "auto"
+            };
+            if dropdown(
+                ui,
+                theme,
+                "set-identity-key-protection",
+                &mut mode,
+                KEY_PROTECTION_MODES,
+                key_protection_label,
+            ) {
+                s.identity_key_protection = if mode == "auto" {
+                    String::new()
+                } else {
+                    mode.to_owned()
+                };
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Hide my presence in the lobby",
+        "Hide your presence while in the server lobby (applied on next connect).",
+        |ui| {
+            if toggle_switch(
+                ui,
+                theme,
+                &mut s.hide_lobby_presence,
+                "Hide my presence in the lobby",
+            )
+            .changed()
+            {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Auto-away (minutes)",
+        "0 disables automatic away status (0-240 min).",
+        |ui| {
+            if labeled_slider(
+                ui,
+                &mut s.auto_away_minutes,
+                0..=240,
+                "Auto-away minutes",
+                Some(" min"),
+            )
+            .changed()
+            {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Auto-away status message",
+        "Status line shown to others while automatically away.",
+        |ui| {
+            if text_input_with_width(
+                ui,
+                theme,
+                "set-auto-away-message",
+                &mut s.auto_away_message,
+                noxa_client::DEFAULT_AUTO_AWAY_MESSAGE,
+                false,
+                "Auto-away status message",
+                220.0,
+            )
+            .changed()
             {
                 draft.dirty = true;
             }

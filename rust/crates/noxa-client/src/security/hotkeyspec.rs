@@ -135,13 +135,40 @@ fn parse_hotkey_spec_with_mode(spec: &str, windows_keys: bool) -> Result<HotkeyS
     Err(format!("unsupported key {raw_key:?}"))
 }
 
+/// Legacy hand-authored DE/EN single-character bindings accepted by Go's
+/// `hotkeyspec_windows.go::platformSpecKey` alongside canonical key codes.
+const LEGACY_LAYOUT_CHARS: &str = "öäüß+-.,#;:!?\"'[]{}()=<>/\\`~^&*%$@€|";
+
 /// Validates a hotkey spec, accepting empty/whitespace-only specs as an
-/// explicit unbind (matches Go's `validateHotkeySpec`).
+/// explicit unbind and legacy single-character DE/EN layout keys (such as `"ö"`
+/// or `"Ctrl+ö"`) so existing user profiles can always be saved (`CLIENT-GAPS.md` Gap 19).
 pub fn validate_hotkey_spec(spec: &str) -> Result<(), String> {
-    if spec.trim().is_empty() {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
         return Ok(());
     }
-    parse_hotkey_spec(spec).map(|_| ())
+    match parse_hotkey_spec(trimmed) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let parts: Vec<&str> = trimmed.split('+').collect();
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                if !matches!(
+                    part.trim().to_ascii_lowercase().as_str(),
+                    "ctrl" | "alt" | "shift" | "win"
+                ) {
+                    return Err(err);
+                }
+            }
+            let lower = parts[parts.len() - 1].trim().to_lowercase();
+            let mut chars = lower.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next())
+                && LEGACY_LAYOUT_CHARS.contains(ch)
+            {
+                return Ok(());
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Decomposes a Windows `VkKeyScanExW` result into required modifiers and
