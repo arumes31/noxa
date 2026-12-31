@@ -13,10 +13,13 @@ use noxa_broadcast::{Broadcaster, Observers};
 use noxa_chatcrypto::load_kek_ring;
 use noxa_client::app::{AppConfig, ConnectTabResult};
 use noxa_client::desktop::{
-    DisplayCapturePower, DisplayCapturePowerBackend, GamingOverlayBackend, GamingOverlayController,
-    GamingOverlayMonitor, GamingOverlaySnapshot, GamingOverlayWindow, NATIVE_TOAST_PREFIX,
-    ToastBackend, UPDATE_HANDOVER_ENV, UPDATE_SUPERVISOR_ARGUMENT, WinToast, WinToastAppData,
-    WinToastError, WinToastUserData,
+    AudioMode, AudioPacket, Camera, CaptureConfig, CaptureError, CaptureStats, CapturedFrame,
+    DisplayCapturePower, DisplayCapturePowerBackend, EncoderInfo, GamingOverlayBackend,
+    GamingOverlayController, GamingOverlayMonitor, GamingOverlaySnapshot, GamingOverlayWindow,
+    MonitorTarget, NATIVE_TOAST_PREFIX, NativeAudioSession, NativeCaptureBackend,
+    NativeCaptureSession, OverlayImage, Scene, Source, ToastBackend, UPDATE_HANDOVER_ENV,
+    UPDATE_SUPERVISOR_ARGUMENT, WinToast, WinToastAppData, WinToastError, WinToastUserData,
+    WindowTarget,
 };
 use noxa_client::e2ee::{DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT};
 use noxa_client::identity::IdentityManager;
@@ -418,12 +421,15 @@ impl GamingOverlayBackend for RecordingOverlayBackend {
     }
 }
 
+#[derive(Default)]
 struct RecordingPowerBackend {
+    awake: AtomicBool,
     shut_down: AtomicBool,
 }
 
 impl DisplayCapturePowerBackend for RecordingPowerBackend {
     fn create(&self) -> Result<usize, String> {
+        self.awake.store(true, Ordering::Release);
         Ok(1)
     }
     fn set(&self, _handle: usize, _kind: u32) -> Result<(), String> {
@@ -433,6 +439,7 @@ impl DisplayCapturePowerBackend for RecordingPowerBackend {
         Ok(())
     }
     fn close(&self, _handle: usize) -> Result<(), String> {
+        self.awake.store(false, Ordering::Release);
         Ok(())
     }
     fn state(&self) -> Result<(u64, bool), String> {
@@ -444,6 +451,100 @@ impl DisplayCapturePowerBackend for RecordingPowerBackend {
     }
 }
 
+struct FakeCapture;
+
+impl NativeCaptureSession for FakeCapture {
+    fn request_keyframe(&self) {}
+    fn set_paused(&self, _: bool) {}
+    fn set_fps(&self, _: i32) {}
+    fn set_bitrate(&self, _: i64) {}
+    fn set_max_size(&self, _: i32, _: i32) {}
+    fn set_scene(&self, _: Scene, _: Vec<OverlayImage>) {}
+    fn info(&self) -> EncoderInfo {
+        EncoderInfo::default()
+    }
+    fn stats(&self) -> CaptureStats {
+        CaptureStats::default()
+    }
+    fn close(&self) {}
+}
+
+impl NativeCaptureBackend for FakeCapture {
+    fn supported(&self) -> bool {
+        true
+    }
+    fn monitors(&self) -> Vec<MonitorTarget> {
+        Vec::new()
+    }
+    fn windows(&self) -> Vec<WindowTarget> {
+        Vec::new()
+    }
+    fn cameras(&self) -> Vec<Camera> {
+        Vec::new()
+    }
+    fn foreground_window(&self) -> u64 {
+        0
+    }
+    fn window_state(&self, _: u64) -> (bool, bool) {
+        (true, false)
+    }
+    fn thumbnails(&self, _: &[Source], _: i32, _: i32, _: Duration) -> HashMap<Source, Vec<u8>> {
+        HashMap::new()
+    }
+    fn start(
+        &self,
+        _: CaptureConfig,
+        _: Box<dyn Fn(CapturedFrame) + Send + Sync>,
+    ) -> Result<Box<dyn NativeCaptureSession>, CaptureError> {
+        Ok(Box::new(FakeCapture))
+    }
+    fn start_audio(
+        &self,
+        _: AudioMode,
+        _: u64,
+        _: Box<dyn Fn(AudioPacket) + Send + Sync>,
+    ) -> Result<Box<dyn NativeAudioSession>, CaptureError> {
+        Err(CaptureError::AudioUnsupported)
+    }
+}
+
+#[tokio::test]
+async fn every_capture_of_the_bridge_keeps_the_computer_awake_until_it_ends() {
+    let power = Arc::new(RecordingPowerBackend::default());
+    let mut cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+    cfg.display_power = Some(Arc::new(DisplayCapturePower::new(
+        Arc::clone(&power) as Arc<dyn DisplayCapturePowerBackend>
+    )));
+    cfg.native_capture_backend = Some(Arc::new(FakeCapture));
+    let mut bridge = ClientUiBridge::new(cfg);
+    let awake = async |expected: bool| {
+        for _ in 0..1000 {
+            if power.awake.load(Ordering::Acquire) == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("awake is not {expected}");
+    };
+    let start = |bridge: &ClientUiBridge| {
+        let capture = bridge.native_capture();
+        capture
+            .start(CaptureConfig::default(), Box::new(|_| {}))
+            .unwrap()
+    };
+
+    let share = start(&bridge);
+    awake(true).await;
+    share.close();
+    awake(false).await;
+
+    // The app is closed while a share still runs.
+    let _share = start(&bridge);
+    awake(true).await;
+    bridge.shutdown().await;
+    assert!(!power.awake.load(Ordering::Acquire));
+}
+
 #[tokio::test]
 async fn bridge_projection_actions_controllers_settings_and_shutdown() {
     let data_dir = temp_test_dir("bridge-unit");
@@ -451,9 +552,7 @@ async fn bridge_projection_actions_controllers_settings_and_shutdown() {
     let audio = Arc::new(RecordingAudioPlayback::new());
     let toast_backend = RecordingToastBackend::new();
     let (overlay_backend, overlay_win) = RecordingOverlayBackend::new();
-    let power_backend = Arc::new(RecordingPowerBackend {
-        shut_down: AtomicBool::new(false),
-    });
+    let power_backend = Arc::new(RecordingPowerBackend::default());
 
     let mut settings = default_settings();
     settings.gaming_overlay = true;

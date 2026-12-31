@@ -3,6 +3,7 @@
 //! overlay, native screen/call share, sender trace, and native capture
 //! pipeline core (Phase 7 Wave 7D-2b).
 
+pub mod capture_awake;
 pub mod gaming_overlay;
 pub mod hotkeys;
 pub mod native_capture;
@@ -12,6 +13,7 @@ pub mod startup;
 pub mod system;
 pub mod tray;
 
+pub use capture_awake::{AwakeCaptureBackend, keep_awake};
 pub use gaming_overlay::{
     AlphaMask, FallbackLabelRasterizer, GamingOverlayBackend, GamingOverlayController,
     GamingOverlayMonitor, GamingOverlayPeek, GamingOverlaySnapshot, GamingOverlaySpeaker,
