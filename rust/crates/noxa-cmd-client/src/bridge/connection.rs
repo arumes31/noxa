@@ -24,6 +24,16 @@ use super::invite_links::Invite;
 use super::{ClientUiBridge, PendingConnectContext, PendingReconnectTofu};
 use crate::cli::parse_protocol_url;
 
+/// The server of a pasted invite; any other address stays as it is.
+fn server_of_invite(addr: &str) -> String {
+    let link = addr.trim();
+    if link.to_ascii_lowercase().starts_with("noxa://") {
+        redact_deep_link_target(link)
+    } else {
+        addr.to_owned()
+    }
+}
+
 /// Checks whether `addr` already has a pinned certificate in `known_servers`.
 pub fn known_server_status(
     known_servers: &KnownServers,
@@ -801,7 +811,7 @@ impl ClientUiBridge {
         display_name: String,
         password: String,
         server_password: String,
-        remember_password: bool,
+        mut remember_password: bool,
         guest_mode: bool,
     ) {
         // Zeroize raw passwords from LoginFormState immediately after submission.
@@ -822,6 +832,11 @@ impl ClientUiBridge {
             let addr = invite.addr.clone();
             self.ui_state.login.addr = addr.clone();
             self.expect_invite(invite);
+            // An unticked box deletes saved passwords, but only if it was shown for this server.
+            if self.remember_hint.0 != addr.to_ascii_lowercase() {
+                self.sync_saved_password_hint(&addr, &nickname, false);
+                remember_password |= self.ui_state.login.has_saved_password;
+            }
             addr
         } else {
             addr
@@ -904,11 +919,7 @@ impl ClientUiBridge {
 
     pub(super) fn action_toggle_bookmark(&mut self, addr: String, nickname: String) {
         // A pasted invite is saved as its server, without the secret token.
-        let addr = if addr.trim().to_ascii_lowercase().starts_with("noxa://") {
-            redact_deep_link_target(addr.trim())
-        } else {
-            addr
-        };
+        let addr = server_of_invite(&addr);
         let addr_norm = addr.trim().to_ascii_lowercase();
         let nick_trim = nickname.trim().to_owned();
         if let Ok(updated) = self.app.update_settings(|s| {
@@ -1139,6 +1150,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn sync_saved_password_hint(&mut self, addr: &str, nickname: &str, typing: bool) {
+        let addr = &server_of_invite(addr);
         let has_saved = self.login_password_store.as_ref().is_some_and(|store| {
             store.is_available()
                 && store

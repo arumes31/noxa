@@ -53,7 +53,7 @@ pub enum Reply {
 #[derive(Default)]
 pub struct Script {
     pub seen: Mutex<Vec<(MessageType, Vec<u8>)>>,
-    replies: Mutex<HashMap<MessageType, Reply>>,
+    pub replies: Mutex<HashMap<MessageType, Reply>>,
 }
 
 impl Script {

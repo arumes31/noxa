@@ -130,8 +130,24 @@ async fn creates_a_protected_channel() {
         serde_json::to_string(client.bridge.ui_state()).unwrap()
     );
     assert!(!shown.contains(SECRET), "password left the dialog");
+    // After a refusal the second try must still protect the channel.
+    let accepted = server
+        .script
+        .replies
+        .lock()
+        .unwrap()
+        .remove(&MSG_ROLE_CHANNEL_CHANGE);
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::SubmitChannelForm);
+    client
+        .until("the refusal", 10, |b| {
+            b.ui_state().channel_form.error.is_some()
+        })
+        .await;
+    server.script.on(MSG_ROLE_CHANNEL_CHANGE, accepted.unwrap());
     save(&mut client).await;
-    let change = &sent(&server, MSG_ROLE_CHANNEL_CHANGE)[0];
+    let change = &sent(&server, MSG_ROLE_CHANNEL_CHANGE)[1];
     assert_eq!(change["kind"], "channel_create");
     assert_eq!(change["expected_revision"], 7);
     assert_eq!(change["channel_type"], 2);
@@ -146,7 +162,7 @@ async fn creates_a_protected_channel() {
     form.password = SECRET.to_owned();
     form.text_only = true;
     save(&mut client).await;
-    let change = &sent(&server, MSG_ROLE_CHANNEL_CHANGE)[1];
+    let change = &sent(&server, MSG_ROLE_CHANNEL_CHANGE)[2];
     assert_eq!(change["text_only"], true);
     assert_eq!(change.get("password"), None);
     client.close().await;

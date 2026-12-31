@@ -36,7 +36,8 @@ pub(super) fn render(
                     theme,
                     "Create Webhook",
                     ButtonVariant::Primary,
-                    !state.admin_panel.new_webhook_name.trim().is_empty(),
+                    state.admin_panel.can_create_webhook()
+                        && !state.admin_panel.new_webhook_name.trim().is_empty(),
                 )
                 .clicked()
                 {
@@ -46,7 +47,9 @@ pub(super) fn render(
             });
             ui.add_space(8.0);
             if let Some(hook) = &state.admin_panel.new_webhook {
-                render_new_webhook(ui, theme, hook, actions);
+                if render_new_webhook(ui, theme, hook, actions) {
+                    state.admin_panel.new_webhook = None;
+                }
                 ui.add_space(8.0);
             }
             for hook in &state.admin_panel.webhooks {
@@ -73,7 +76,13 @@ pub(super) fn render(
         });
 }
 
-fn render_new_webhook(ui: &mut Ui, theme: &Theme, hook: &NewWebhook, actions: &mut Vec<UiAction>) {
+/// Returns whether the token is no longer needed.
+fn render_new_webhook(
+    ui: &mut Ui,
+    theme: &Theme,
+    hook: &NewWebhook,
+    actions: &mut Vec<UiAction>,
+) -> bool {
     let c = &theme.colors;
     egui::Frame::NONE
         .fill(c.bg_panel)
@@ -126,5 +135,8 @@ fn render_new_webhook(ui: &mut Ui, theme: &Theme, hook: &NewWebhook, actions: &m
                 .size(theme.typography.sm)
                 .color(c.text_dim),
             );
-        });
+            ui.add_space(6.0);
+            button(ui, theme, "Token saved", ButtonVariant::Primary).clicked()
+        })
+        .inner
 }

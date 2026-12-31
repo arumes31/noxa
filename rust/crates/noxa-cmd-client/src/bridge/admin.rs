@@ -404,6 +404,11 @@ impl ClientUiBridge {
         name: String,
         result: Result<WebhookResult, String>,
     ) {
+        self.sync_admin_panel_active_tab();
+        self.webhook_creations.remove(&tab_id);
+        if self.admin_panel_tab_id.as_ref() == Some(&tab_id) {
+            self.ui_state.admin_panel.creating_webhook = false;
+        }
         let hook = match result {
             Ok(res) => NewWebhook {
                 id: res.id,
@@ -413,7 +418,6 @@ impl ClientUiBridge {
             },
             Err(err) => return self.outcome_mutation_notice("Webhooks".to_owned(), Err(err)),
         };
-        self.sync_admin_panel_active_tab();
         if self.ui_state.dialog != DialogState::Admin || self.admin_panel_tab_id != Some(tab_id) {
             let text = format!(
                 "Created webhook {}, but its token was not shown because the dialog was closed. \
@@ -711,6 +715,18 @@ impl ClientUiBridge {
             );
             return;
         }
+        if self.webhook_creations.contains(&tab_id)
+            || !self.ui_state.admin_panel.can_create_webhook()
+        {
+            self.push_toast(
+                "Webhooks",
+                "Save the token of the last webhook first.",
+                ToastTone::Warn,
+            );
+            return;
+        }
+        self.webhook_creations.insert(tab_id.clone());
+        self.ui_state.admin_panel.creating_webhook = true;
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -922,6 +938,7 @@ impl ClientUiBridge {
         ap.audit_entries.clear();
         ap.webhooks.clear();
         ap.new_webhook = None;
+        ap.creating_webhook = false;
         ap.invite_url.clear();
         ap.invite_active = false;
         ap.invite_access_kind.clear();

@@ -801,6 +801,7 @@ impl ClientUiBridge {
             }
             self.ensure_dm_and_conversations_loaded(&tab_id);
         }
+        self.invite_channels_known(&tab_id);
     }
 
     pub(super) fn project_channel_joined(&mut self, origin_tab_id: Option<&str>, payload: &Value) {

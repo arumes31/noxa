@@ -103,6 +103,9 @@ pub struct AdminPanelState {
     pub audit_filter: String,
     pub webhooks: Vec<WebhookEntry>,
     pub new_webhook_name: String,
+    /// The server has not answered the last creation yet.
+    #[serde(default)]
+    pub creating_webhook: bool,
     #[serde(skip)]
     pub new_webhook: Option<NewWebhook>,
     pub invite_channel_id: i64,
@@ -114,4 +117,11 @@ pub struct AdminPanelState {
     pub invite_url: String,
     pub invite_active: bool,
     pub status_message: Option<String>,
+}
+
+impl AdminPanelState {
+    /// One webhook at a time, so that no token is replaced before it was seen.
+    pub const fn can_create_webhook(&self) -> bool {
+        !self.creating_webhook && self.new_webhook.is_none()
+    }
 }

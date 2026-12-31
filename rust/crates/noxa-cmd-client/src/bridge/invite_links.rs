@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use noxa_netproto::{ChannelInviteRequest, valid_invite_token};
-use noxa_ui::{ConfirmDialogState, DialogState, ToastTone, sanitize_display_text};
+use noxa_ui::{ChannelKind, ConfirmDialogState, DialogState, ToastTone, sanitize_display_text};
 use zeroize::Zeroizing;
 
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
@@ -48,6 +48,8 @@ impl Invite {
 pub(super) struct PendingInvite {
     invite: Invite,
     tab_id: Option<String>,
+    /// Valid, but the server has not sent its channels yet.
+    needs_channels: bool,
 }
 
 impl ClientUiBridge {
@@ -114,6 +116,7 @@ impl ClientUiBridge {
         self.pending_invite = Some(PendingInvite {
             invite,
             tab_id: None,
+            needs_channels: false,
         });
     }
 
@@ -164,19 +167,42 @@ impl ClientUiBridge {
         });
     }
 
+    /// The channels of `tab_id` arrived.
+    pub(super) fn invite_channels_known(&mut self, tab_id: &str) {
+        if let Some(pending) = &mut self.pending_invite
+            && pending.tab_id.as_deref() == Some(tab_id)
+            && std::mem::take(&mut pending.needs_channels)
+        {
+            self.outcome_invite_resolved(tab_id, Ok(true));
+        }
+    }
+
     pub(super) fn outcome_invite_resolved(&mut self, tab_id: &str, result: Result<bool, String>) {
-        let Some(pending) = self
+        let Some(mut pending) = self
             .pending_invite
             .take_if(|p| p.tab_id.as_deref() == Some(tab_id))
         else {
             return;
         };
-        let active = self
-            .ui_state
-            .active_server()
-            .is_some_and(|s| s.tab_id == tab_id);
+        let shown = self.ui_state.active_server().filter(|s| s.tab_id == tab_id);
+        let channel_id = pending.invite.channel_id;
         match result {
-            Ok(true) if active => self.action_join_voice_channel(pending.invite.channel_id, false),
+            Ok(true) if shown.is_some_and(|s| s.channels.is_empty()) => {
+                pending.needs_channels = true;
+                self.pending_invite = Some(pending);
+            }
+            Ok(true) if shown.is_some() => {
+                let is_text = shown.is_some_and(|s| {
+                    s.channels
+                        .iter()
+                        .any(|c| c.id == channel_id && c.kind == ChannelKind::Text)
+                });
+                if is_text {
+                    self.action_select_channel(channel_id);
+                } else {
+                    self.action_join_voice_channel(channel_id, false);
+                }
+            }
             // The user moved to another server while it was checked.
             Ok(true) => {}
             // The server answers nothing before its rules are accepted.

@@ -303,6 +303,8 @@ pub struct ClientUiBridge {
     webhooks_channel_id: i64,
     /// Role saves without an answer, as (tab, role).
     role_saves: HashSet<(String, String)>,
+    /// Tabs whose server has not answered a webhook creation yet.
+    webhook_creations: HashSet<String>,
     webhook_channel_by_id: HashMap<String, i64>,
     invite_url_cache: HashMap<(String, i64), String>,
     reconnect_attempt_by_tab: HashMap<String, u32>,
@@ -675,6 +677,7 @@ impl ClientUiBridge {
             admin_panel_tab_id: None,
             webhooks_channel_id: 0,
             role_saves: HashSet::new(),
+            webhook_creations: HashSet::new(),
             webhook_channel_by_id: HashMap::new(),
             invite_url_cache: HashMap::new(),
             reconnect_attempt_by_tab: HashMap::new(),

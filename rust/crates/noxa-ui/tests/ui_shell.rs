@@ -5624,4 +5624,23 @@ fn a_new_webhook_shows_its_address_and_token_to_copy() {
         let actions = click_at(&ctx, &mut shell, &mut state, button.center(), size).1;
         assert!(actions.contains(&UiAction::CopyText(copied.to_owned())));
     }
+
+    // No second webhook before this token was saved.
+    state.admin_panel.new_webhook_name = "next".to_owned();
+    let mut click = |state: &mut UiState, label: &str| {
+        let mut out = None;
+        for _ in 0..3 {
+            let input = raw_input_sized(size.0, size.1);
+            out = Some(run_shell_frame(&ctx, &mut shell, state, input, 0.2).0);
+        }
+        let button = find_ak_node_rect(&out.unwrap(), label).expect(label);
+        click_at(&ctx, &mut shell, state, button.center(), size).1
+    };
+    let next = UiAction::CreateWebhook {
+        name: "next".to_owned(),
+    };
+    assert!(!click(&mut state, "Create Webhook").contains(&next));
+    click(&mut state, "Token saved");
+    assert!(state.admin_panel.new_webhook.is_none());
+    assert!(click(&mut state, "Create Webhook").contains(&next));
 }

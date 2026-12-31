@@ -112,7 +112,8 @@ impl ClientUiBridge {
         }
         let form = &mut self.ui_state.channel_form;
         form.error = None;
-        let password = Zeroizing::new(std::mem::take(&mut form.password));
+        // The form keeps it: a second try after a refusal must not lose the protection.
+        let password = Zeroizing::new(form.password.clone());
         let tab_id = form.tab_id.clone();
         let channel_id = form.channel_id;
         let kind = form.kind;
@@ -126,6 +127,7 @@ impl ClientUiBridge {
                     Some("This channel is on another server than the one shown now.".to_owned());
                 return;
             }
+            self.ui_state.channel_form.password.zeroize();
             self.ui_state.dialog = DialogState::None;
             self.channel_form.join_password = Some((tab_id, channel_id, password));
             self.action_join_voice_channel(channel_id, false);
@@ -201,6 +203,7 @@ impl ClientUiBridge {
                     self.role_policy_revision.insert(tab_id, saved.revision);
                 }
                 if open {
+                    self.ui_state.channel_form.password.zeroize();
                     self.ui_state.dialog = DialogState::None;
                 }
                 let verb = if created { "Created" } else { "Saved" };

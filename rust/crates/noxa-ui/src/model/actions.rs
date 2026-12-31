@@ -11,6 +11,7 @@ use super::dialogs::ModerationDialog;
 use super::links::PreviewKey;
 use super::server::ComposerScope;
 use super::settings::SettingsTab;
+use super::text::without_invite_token;
 use crate::audio_catalog::SpeechLocale;
 use crate::theme::ThemeId;
 
@@ -319,7 +320,7 @@ impl fmt::Debug for UiAction {
                 guest_mode,
             } => f
                 .debug_struct("ConnectSubmit")
-                .field("addr", addr)
+                .field("addr", &without_invite_token(addr))
                 .field("nickname", nickname)
                 .field("display_name", display_name)
                 .field("password", &"[REDACTED]")
@@ -331,12 +332,12 @@ impl fmt::Debug for UiAction {
             Self::SelectRecentServer(v) => f.debug_tuple("SelectRecentServer").field(v).finish(),
             Self::ToggleBookmark { addr, nickname } => f
                 .debug_struct("ToggleBookmark")
-                .field("addr", addr)
+                .field("addr", &without_invite_token(addr))
                 .field("nickname", nickname)
                 .finish(),
             Self::RefreshSavedPasswordHint { addr, nickname } => f
                 .debug_struct("RefreshSavedPasswordHint")
-                .field("addr", addr)
+                .field("addr", &without_invite_token(addr))
                 .field("nickname", nickname)
                 .finish(),
             Self::TriggerPasskeyAuth => f.write_str("TriggerPasskeyAuth"),

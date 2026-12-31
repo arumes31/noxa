@@ -233,6 +233,7 @@ async fn a_new_webhook_belongs_to_the_channel_on_screen() {
     client.bridge.dispatch_ui_action(UiAction::CreateWebhook {
         name: "ci".to_owned(),
     });
+    assert!(!client.bridge.ui_state().admin_panel.can_create_webhook());
     let script = Arc::clone(&server.script);
     client
         .until("the webhook to be created", 10, move |_| {
@@ -272,6 +273,21 @@ async fn a_new_webhook_belongs_to_the_channel_on_screen() {
             hooks.iter().any(|h| h.name == "ci")
         })
         .await;
+
+    // The answer with the token can come after the refreshed list.
+    client
+        .until("the token", 20, |b| {
+            b.ui_state().admin_panel.new_webhook.is_some()
+        })
+        .await;
+
+    // A second one waits, so that it cannot replace this token.
+    let before = server.script.count(MSG_WEBHOOK_REQUEST);
+    client.bridge.dispatch_ui_action(UiAction::CreateWebhook {
+        name: "too early".to_owned(),
+    });
+    assert!(!client.bridge.ui_state().admin_panel.creating_webhook);
+    assert_eq!(server.script.count(MSG_WEBHOOK_REQUEST), before);
 
     // The token is in its own field and nowhere else.
     let token = "t".repeat(43);
