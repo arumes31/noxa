@@ -22,6 +22,7 @@ pub const THIRD_PARTY_NOTICES: &str = notices! {
     "Sounds and spoken announcements", "../../../../client/frontend/public/noxa-audio-licenses.txt";
     "libopus (opus.dll)", "../../../../client/internal/nativecapture/libopus/COPYING-libopus";
     "sonora (audio processing, from WebRTC)", "../assets/notices/sonora.txt";
+    "WebView2 loader (YouTube player)", "../assets/notices/webview2-sdk.txt";
     "VP8 video codec", "../../noxa-client-video/assets/VP8-NOTICES.txt";
     "MediaPipe Selfie Segmenter model, Copyright Google LLC", "../../noxa-client-video/assets/selfie_segmenter-LICENSE.txt";
 };
