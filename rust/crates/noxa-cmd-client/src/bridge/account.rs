@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use noxa_netproto::DeviceInfo;
-use noxa_ui::{LinkedDeviceEntry, ToastTone};
+use noxa_ui::{ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone};
 use zeroize::Zeroizing;
 
-use super::ClientUiBridge;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::shorten_uid;
+use super::{ClientUiBridge, PendingConfirmAction};
 
 impl ClientUiBridge {
     /// Exports an Argon2id + XSalsa20-Poly1305 encrypted backup of the active
@@ -91,6 +91,73 @@ impl ClientUiBridge {
                 self.push_toast("Device revocation failed", &err, ToastTone::Error);
             }
         }
+    }
+
+    pub(super) fn ask_secure_recovery(&mut self, cancel: bool) {
+        let Some(tab_id) = self
+            .ui_state
+            .active_server()
+            .filter(|s| s.connected)
+            .map(|s| s.tab_id.clone())
+        else {
+            self.push_toast(
+                "Secure messaging",
+                "Connect to a server first.",
+                ToastTone::Warn,
+            );
+            return;
+        };
+        let (title, body, confirm) = if cancel {
+            (
+                "Cancel pending recovery",
+                "Cancel the pending secure-messaging recovery? This device keeps its previous keys \
+                 and you can start a new recovery later.",
+                "Cancel recovery",
+            )
+        } else {
+            (
+                "Recover secure messaging",
+                "Create new secure-message keys for this device? Messages sent to the previous keys \
+                 cannot be read afterwards.",
+                "Recover",
+            )
+        };
+        let id = format!("secure-recovery-{cancel}");
+        self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
+            id: id.clone(),
+            title: title.to_owned(),
+            body: body.to_owned(),
+            confirm_label: confirm.to_owned(),
+            danger: true,
+            ..Default::default()
+        });
+        self.pending_confirm = Some((id, PendingConfirmAction::SecureRecovery { tab_id, cancel }));
+    }
+
+    pub(super) fn run_secure_recovery(&mut self, tab_id: String, cancel: bool) {
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint_ctx = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let recovered = "Secure messaging recovered. New messages use the new keys.";
+            let result = if cancel {
+                let outcome = app.cancel_secure_recovery_for_tab(&tab_id).await;
+                outcome.map(|outcome| match outcome.as_str() {
+                    // The server had applied it already.
+                    "completed" => recovered,
+                    _ => {
+                        "The pending recovery was cancelled. Sending uses this device's previous \
+                         keys again."
+                    }
+                })
+            } else {
+                let done = app.recover_secure_messaging_for_tab(&tab_id).await;
+                done.map(|()| recovered)
+            };
+            let outcome = BridgeAsyncOutcome::SecureRecovery(result);
+            let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
+            wake_repaint(&repaint_ctx);
+        });
     }
 
     pub(super) fn outcome_identity_export_completed(&mut self, result: Result<PathBuf, String>) {

@@ -72,6 +72,22 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             }
         },
     );
+    setting_row(
+        ui,
+        theme,
+        "Secure messaging recovery",
+        "Use this after restoring an identity backup or when secure messages on this device stopped \
+         working because its message store was lost. This device gets new message keys, signed with \
+         your identity. Your readable history stays; messages sent to the lost keys stay unreadable.",
+        |ui| {
+            if button(ui, theme, "Recover...", ButtonVariant::Secondary).clicked() {
+                actions.push(UiAction::RecoverSecureMessaging);
+            }
+            if button(ui, theme, "Cancel pending...", ButtonVariant::Ghost).clicked() {
+                actions.push(UiAction::CancelSecureMessagingRecovery);
+            }
+        },
+    );
     ui.add_space(8.0);
     ui.label(
         egui::RichText::new(format!("Linked Devices ({})", draft.linked_devices.len()))

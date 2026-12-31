@@ -175,6 +175,10 @@ pub enum UiAction {
         device_id: String,
         fingerprint: String,
     },
+    /// Asks, then gives this device new secure-message keys.
+    RecoverSecureMessaging,
+    /// Asks, then gives up a recovery that waits for the server.
+    CancelSecureMessagingRecovery,
 
     // Chat & messages
     SetComposerScope(ComposerScope),
@@ -485,6 +489,8 @@ impl fmt::Debug for UiAction {
                 f.debug_tuple("SelectStageAudioSource").field(v).finish()
             }
             Self::VerifyCallSafetyNumber => f.write_str("VerifyCallSafetyNumber"),
+            Self::RecoverSecureMessaging => f.write_str("RecoverSecureMessaging"),
+            Self::CancelSecureMessagingRecovery => f.write_str("CancelSecureMessagingRecovery"),
             Self::VerifyDeviceSafetyNumber {
                 device_id,
                 fingerprint,

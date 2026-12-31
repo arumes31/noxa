@@ -252,6 +252,11 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         title: "Link and YouTube previews",
         keywords: "url link youtube embed preview vorschau",
     },
+    SettingSearchEntry {
+        tab: SettingsTab::DevicesE2eeTrust,
+        title: "Secure messaging recovery",
+        keywords: "e2ee recover restore lost keys messages wiederherstellen",
+    },
     // Audio & Voice
     SettingSearchEntry {
         tab: SettingsTab::AudioVoice,

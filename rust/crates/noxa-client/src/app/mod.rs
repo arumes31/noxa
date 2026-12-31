@@ -12,6 +12,7 @@ pub mod chat_tools;
 pub mod conversations;
 pub mod files;
 pub mod previews;
+mod secure_recovery;
 pub mod social_polls;
 pub mod tabs;
 
@@ -52,7 +53,7 @@ use crate::identity::{
     load_identity_at_strict, open_identity_backup, seal_identity_backup, stamp_identity_exported,
 };
 use crate::identity_local_data::DeletionFence;
-use crate::ratchet::ConversationSendResult;
+use crate::ratchet::{ConversationSendResult, RatchetConsumer};
 use crate::runtime::media_control::media_control;
 use crate::runtime::session_control::{join_channel_acknowledged, move_client_acknowledged};
 use crate::runtime::{BoxFuture, ConnManager, EventSink, QuicDialer, connection_security};
@@ -201,6 +202,10 @@ pub trait RatchetAppHook: Send + Sync {
     /// Initializes or rebinds the ratchet session when an Olm-capable tab
     /// authenticates or reconnects.
     fn on_authenticated(&self, _cm: &Arc<ConnManager>) {}
+    /// The running ratchet session of `cm`, if there is one.
+    fn consumer(&self, _cm: &ConnManager) -> Option<Arc<RatchetConsumer>> {
+        None
+    }
     /// Records a locally revoked device in persistent own-revocations storage
     /// and any active ratchet consumer for `cm`.
     fn on_device_revoked(

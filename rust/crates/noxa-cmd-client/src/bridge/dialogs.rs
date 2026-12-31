@@ -122,6 +122,9 @@ impl ClientUiBridge {
                             .await;
                     });
                 }
+                PendingConfirmAction::SecureRecovery { tab_id, cancel } => {
+                    self.run_secure_recovery(tab_id, cancel);
+                }
                 PendingConfirmAction::DeleteDirectMessage { tab_id, msg_id } => {
                     self.change_direct_message(tab_id, msg_id, None);
                 }
