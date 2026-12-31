@@ -9,6 +9,7 @@ pub mod assets;
 pub mod chat;
 pub mod chat_attachments;
 pub mod chat_tools;
+mod contact_trust;
 pub mod conversations;
 pub mod files;
 pub mod previews;
@@ -44,9 +45,10 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::e2ee::{
-    DeviceView, DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, ERR_DEVICES_UNSUPPORTED,
-    build_confirm_device_request, build_list_devices_request, build_signed_revoke_request,
-    mark_trusted_devices, mark_unconfirmed_devices, resolve_revoke_signing_key,
+    DeviceView, DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, E2eeDiagnostics,
+    ERR_DEVICES_UNSUPPORTED, build_confirm_device_request, build_list_devices_request,
+    build_signed_revoke_request, mark_trusted_devices, mark_unconfirmed_devices,
+    resolve_revoke_signing_key,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
@@ -280,6 +282,14 @@ pub trait E2eeAppHook: Send + Sync {
     }
     fn dm_disappearing_ttl(&self, _cm: &ConnManager, _peer: &str) -> i64 {
         0
+    }
+    /// The encryption state of `cm` and the safety number with `peer`.
+    fn diagnostics<'a>(
+        &'a self,
+        _cm: &'a ConnManager,
+        _peer: &'a str,
+    ) -> BoxFuture<'a, Result<E2eeDiagnostics, String>> {
+        Box::pin(async { Err("secure messaging is not active on this connection".to_owned()) })
     }
     fn forget_peer_pub_key(&self, _cm: &ConnManager, _uid: &str, _rejected: [u8; 32]) {}
     fn forget_dm_devices(&self, _cm: &ConnManager, _peer_uid: &str, _own_uid: &str) {}
@@ -2540,6 +2550,7 @@ pub use chat_tools::{
     OUTBOX_STAY_QUEUED, OUTBOX_UNCERTAIN_CAP, SavedMessageReference, SavedMessageRequest,
     SavedMessageResult, valid_chat_tab_key, valid_outbox_message,
 };
+pub use contact_trust::ContactVerification;
 pub use conversations::{
     CONVERSATION_ATTACHMENT_ROOT, ConversationPlaintext, MAX_CONVERSATION_TEXT_BYTES,
     conversation_attachment_location, conversation_request_on, open_conversation,
