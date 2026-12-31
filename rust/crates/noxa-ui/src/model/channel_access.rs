@@ -110,6 +110,8 @@ pub enum AccessQuestion {
     Sync(Vec<String>),
     Reload,
     Close,
+    /// Save although the effect on this many members was not shown.
+    Save(usize),
 }
 
 /// State of the access editor. It belongs to the server tab it was opened on.

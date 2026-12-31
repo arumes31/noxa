@@ -68,6 +68,8 @@ pub(super) struct ChannelAccessContext {
     /// The members the shown search found.
     found: Vec<i64>,
     after_save: bool,
+    /// Members with changed rules that the review could not show.
+    unchecked: usize,
 }
 
 fn effect_of(effect: AccessEffect) -> Option<OverrideEffect> {
@@ -662,6 +664,7 @@ impl ClientUiBridge {
                 }
                 Some(AccessQuestion::Reload) if yes => self.load_channel_access(),
                 Some(AccessQuestion::Close) if yes => self.close_channel_access(),
+                Some(AccessQuestion::Save(_)) if yes => self.save_channel_access(),
                 _ => {}
             },
             AccessAction::ResetAll => {
@@ -693,6 +696,9 @@ impl ClientUiBridge {
             AccessAction::SearchMembers => self.search_access_members(),
             AccessAction::Review => self.review_channel_access(),
             AccessAction::Check => self.check_channel_access(),
+            AccessAction::Save if view.can_save() && access.unchecked > 0 => {
+                view.question = Some(AccessQuestion::Save(access.unchecked));
+            }
             AccessAction::Save => self.save_channel_access(),
         }
     }
@@ -912,10 +918,11 @@ impl ClientUiBridge {
                 view.impact = roles.chain(members).collect();
                 let mut missing = access.changed_members();
                 missing.retain(|id| !impact.members.iter().any(|m| m.user_id == *id));
-                view.impact_note = (!missing.is_empty()).then(|| {
+                access.unchecked = missing.len();
+                view.impact_note = (access.unchecked > 0).then(|| {
                     format!(
                         "The server shows at most {MAX_REVIEWED} members at once. {} more with changed rules are not listed here.",
-                        missing.len()
+                        access.unchecked
                     )
                 });
                 // An unchanged draft can be looked at, but there is nothing to save.

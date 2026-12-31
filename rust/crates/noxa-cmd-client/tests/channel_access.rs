@@ -447,6 +447,21 @@ async fn a_review_shows_every_member_with_changed_rules() {
     assert_eq!(asked.user_ids.len(), 100);
     let note = view(&client).impact_note.as_deref().unwrap();
     assert!(note.contains("1 more with changed rules"), "{note}");
+    // Saving says so once more.
+    server.script.on(MSG_ROLE_CHANGE, refusal(MSG_ROLE_CHANGE));
+    act(&mut client, AccessAction::Save);
+    assert_eq!(view(&client).question, Some(AccessQuestion::Save(1)));
+    act(&mut client, AccessAction::Answer(false));
+    assert!(view(&client).can_save());
+    assert_eq!(server.script.count(MSG_ROLE_CHANGE), 0);
+    act(&mut client, AccessAction::Save);
+    act(&mut client, AccessAction::Answer(true));
+    client
+        .until("the save", 15, |b| {
+            b.ui_state().channel_access.error.is_some()
+        })
+        .await;
+    assert_eq!(server.script.count(MSG_ROLE_CHANGE), 1);
     client.close().await;
     server.stop().await;
 }

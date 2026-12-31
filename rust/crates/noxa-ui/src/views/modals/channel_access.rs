@@ -266,7 +266,14 @@ fn question(
     question: &AccessQuestion,
     out: &mut Vec<AccessAction>,
 ) {
+    let unchecked;
     let (text, yes) = match question {
+        AccessQuestion::Save(count) => {
+            unchecked = format!(
+                "Save without checking everybody? The effect on {count} members with changed rules was not shown."
+            );
+            (unchecked.as_str(), "Save anyway")
+        }
         AccessQuestion::Sync(_) => (
             "Follow the parent channel? The own rules of this channel are removed.",
             "Follow parent",
