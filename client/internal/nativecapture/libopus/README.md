@@ -5,5 +5,6 @@
 `tools/libopus/build.sh` and embedded into the Windows client. It is not
 committed: CI builds it from the pinned release tarball (SHA-256 checked) and
 the build must reproduce `opus.dll.sha256` exactly. The client loads it only
-when the embedded bytes match that pin. Without the DLL the client still
-builds; native screen shares then run without audio.
+when the embedded bytes match that pin. Without the DLL a debug build still
+works, but has no voice; a release build, or any build with
+`NOXA_REQUIRE_OPUS=1`, fails.

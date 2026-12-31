@@ -58,8 +58,33 @@ jobs:
       - name: Check advisories, licenses, bans, and sources
         run: cargo deny --locked check
 
+  # The caller's release build uses this artifact too.
+  libopus:
+    name: libopus DLL (reproducible)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Pinned release tarball (SHA-256), pinned image and toolchain; the DLL
+      # must reproduce the committed opus.dll.sha256 byte for byte.
+      - name: build libopus with mingw-w64
+        run: docker run --rm -v "$PWD:/src" -w /src debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc sh tools/libopus/build.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libopus
+          path: client/internal/nativecapture/libopus/opus.dll
+          if-no-files-found: error
+          retention-days: 7
+
   windows-client:
     name: Windows desktop client
+    needs: libopus
+    env:
+      NOXA_REQUIRE_OPUS: "1"
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -74,10 +99,19 @@ jobs:
         run: |
           $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
           rustup toolchain install $channel --profile minimal --component rustfmt --component clippy
+      - name: Download libopus
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: libopus
+          path: client/internal/nativecapture/libopus
+      - name: Verify libopus against its pin
+        shell: bash
+        working-directory: client/internal/nativecapture/libopus
+        run: sha256sum --check --strict opus.dll.sha256
       - name: Clippy Windows client crates
-        run: cargo clippy --locked -p noxa-client-win32 -p noxa-cmd-client --all-targets -- -D warnings
+        run: cargo clippy --locked -p noxa-client-win32 -p noxa-client-audio -p noxa-cmd-client --all-targets -- -D warnings
       - name: Test Windows client crates
-        run: cargo test --locked -p noxa-client-win32 -p noxa-cmd-client
+        run: cargo test --locked -p noxa-client-win32 -p noxa-client-audio -p noxa-cmd-client
       - name: Build release binary
         run: cargo build --release --locked -p noxa-cmd-client --bin noxa-client
       - name: Smoke-check release binary

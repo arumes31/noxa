@@ -700,3 +700,34 @@ Consequences:
   cryptography, networking, or UI rendering.
 - `noxa-cmd-client` remains `#![forbid(unsafe_code)]` while wiring real Windows
   desktop backends on Windows and clean portable fallbacks on Linux/macOS.
+
+## ADR-018: Dependencies of the native voice engine
+
+Decided 2026-12-30 while adding `noxa-client-audio`.
+
+Context: The browser gave the old client its microphone access, echo
+cancellation, noise suppression, gain control and jitter buffer. The native
+client needs all of them itself.
+
+Decision:
+- `windows` 0.62.2 (MIT OR Apache-2.0, already in `rust/Cargo.lock`) for WASAPI
+  in `noxa-client-win32`. This changes the "solely `windows-sys`" rule of
+  ADR-016: `windows-sys` has no COM interfaces, so WASAPI would need
+  hand-written vtables. Everything that is not COM stays on `windows-sys`, and
+  `unsafe` stays in that crate.
+- `sonora` 0.3.0 (BSD-3-Clause) for echo cancellation, noise suppression and
+  gain control. It is a pure Rust port of WebRTC's audio processing, the same
+  algorithms the browser used. In `rust/spikes/client-media/aec` it matched the
+  C++ library within 1 to 2 dB at a third of the CPU time; the C++ library did
+  not build with MSVC.
+- No resampler crate: WASAPI's shared-mode converter delivers 48 kHz.
+- libopus stays the pinned, reproducible `opus.dll`. `noxa-client-win32`
+  embeds it, because the updater replaces only the exe. It is written to
+  `%LocalAppData%\noxa\native` and hashed again on every load. Release builds
+  fail without it; debug builds only lose voice.
+
+Consequences:
+- A release build on Windows needs `opus.dll` from `tools/libopus/build.sh` or
+  from the `libopus` artifact of a CI run.
+- Echo cancellation was measured on generated files only. A test with a real
+  loudspeaker and microphone in a room is still open.
