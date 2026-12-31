@@ -1606,3 +1606,14 @@ fn wire_json_codec_edge_cases() {
     .expect("empty string requirement clears to None");
     assert_eq!(acr.decision.requirement, None);
 }
+
+#[test]
+fn a_poll_without_a_vote_has_an_empty_list_of_choices() {
+    let frame = noxa_netproto::encode(
+        noxa_netproto::MSG_POLL_STATE,
+        &noxa_netproto::PollState::default(),
+    )
+    .unwrap();
+    let text = String::from_utf8(frame.payload).unwrap();
+    assert!(text.contains(r#""choices":[]"#), "{text}");
+}

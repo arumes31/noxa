@@ -1140,7 +1140,8 @@ wire_struct!(PollState {
     action: "action",
     message_id: "message_id",
     counts: "counts",
-    choices: "choices",
+    // Clients refuse a poll without a list here, also an empty one.
+    choices: "choices"(array),
     total_voters: "total_voters",
     closed: "closed",
     closes_at: "closes_at",

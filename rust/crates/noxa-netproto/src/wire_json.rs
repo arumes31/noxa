@@ -1008,6 +1008,10 @@ macro_rules! __wire_encode_field {
             $crate::wire_json::encode_raw(&$self.$field, $out, $depth)?;
         }
     };
+    ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (array)) => {
+        $crate::wire_json::write_field_key($out, $first, $tag);
+        $crate::wire_json::encode_opt_slice(Some(&$self.$field[..]), $out, $depth)?;
+    };
     ($self:ident, $out:ident, $first:ident, $depth:ident, $field:ident : $tag:literal (opt_slice)) => {
         $crate::wire_json::write_field_key($out, $first, $tag);
         $crate::wire_json::encode_opt_slice($self.$field.as_deref(), $out, $depth)?;
@@ -1033,6 +1037,14 @@ macro_rules! __wire_decode_field {
         }
     };
     ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal) => {
+        if $crate::wire_json::field_matches($exact, $name, $tag) {
+            return Some($crate::wire_json::WireDecode::wire_decode(
+                &mut $self.$field,
+                $val,
+            ));
+        }
+    };
+    ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal (array)) => {
         if $crate::wire_json::field_matches($exact, $name, $tag) {
             return Some($crate::wire_json::WireDecode::wire_decode(
                 &mut $self.$field,
@@ -1115,6 +1127,14 @@ macro_rules! __wire_decode_field_strict {
         }
     };
     ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal) => {
+        if $crate::wire_json::field_matches($exact, $name, $tag) {
+            return Some($crate::wire_json::WireDecode::wire_decode_strict(
+                &mut $self.$field,
+                $val,
+            ));
+        }
+    };
+    ($self:ident, $exact:ident, $name:ident, $val:ident, $field:ident : $tag:literal (array)) => {
         if $crate::wire_json::field_matches($exact, $name, $tag) {
             return Some($crate::wire_json::WireDecode::wire_decode_strict(
                 &mut $self.$field,

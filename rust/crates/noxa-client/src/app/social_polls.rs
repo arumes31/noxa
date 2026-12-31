@@ -268,14 +268,11 @@ impl App {
             )
             .await
             .map_err(|e| e.to_string())?;
-        // Mirror Go's `result.Choices == nil` check: a JSON response where
-        // `choices` is omitted or null fails validation.
+        // Rust servers up to 0.7.64 send `null` for "no vote yet"; only a
+        // missing list is an unusable answer.
         let raw_obj: serde_json::Value =
             serde_json::from_slice(&frame.payload).map_err(|e| e.to_string())?;
-        if raw_obj
-            .get("choices")
-            .is_none_or(serde_json::Value::is_null)
-        {
+        if raw_obj.get("choices").is_none() {
             return Err("invalid poll response".to_owned());
         }
         let result = decode::<PollState>(Some(&frame)).map_err(|e| e.to_string())?;
