@@ -58,6 +58,8 @@ pub(super) fn submit_message(
 /// Height of one composer line with its controls (`workspace.css #chat-scope min-height`).
 const ROW_H: f32 = 36.0;
 const GAP: f32 = 4.0;
+/// What the messages keep of a low window while a long text is written.
+const MIN_LOG_H: f32 = 80.0;
 /// Below this width the message field gets its own row, as in the narrow stage panel.
 const MIN_TEXT_W: f32 = 140.0;
 
@@ -272,12 +274,14 @@ fn counter_text(srv: &ServerTabState) -> Option<(String, String, bool)> {
 
 /// Composer row (`#chat-input-row`): scope, message field and tools on one line,
 /// centred; the box grows upwards with the text and long text scrolls inside it.
+/// `room` is the height of the whole chat.
 pub(super) fn render_composer(
     ui: &mut Ui,
     theme: &Theme,
     srv: &mut ServerTabState,
     actions: &mut Vec<UiAction>,
     embedded: bool,
+    room: f32,
 ) {
     let c = &theme.colors;
     srv.sync_composer();
@@ -302,6 +306,7 @@ pub(super) fn render_composer(
         });
     }
 
+    let room = room - MIN_LOG_H - ui.min_rect().height();
     egui::Frame::NONE
         .fill(c.bg_panel)
         .stroke(c.border_stroke())
@@ -320,10 +325,22 @@ pub(super) fn render_composer(
         })
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
-            render_composer_row(ui, theme, srv, actions, in_dm_mode, can_compose, recipient);
+            // The margins of this frame.
+            let room = room - 46.0;
+            render_composer_row(
+                ui,
+                theme,
+                srv,
+                actions,
+                in_dm_mode,
+                can_compose,
+                recipient,
+                room,
+            );
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_composer_row(
     ui: &mut Ui,
     theme: &Theme,
@@ -332,6 +349,7 @@ fn render_composer_row(
     in_dm_mode: bool,
     can_compose: bool,
     recipient: Option<String>,
+    room: f32,
 ) {
     let c = &theme.colors;
     let font = theme.typography.body_font(theme.typography.body);
@@ -406,14 +424,18 @@ fn render_composer_row(
         )
         .size()
         .y;
-    let max_h = (ui.content_rect().height() * 0.33).max(ROW_H);
+    let rows_h = match (stacked, scope_row) {
+        (false, _) => 0.0,
+        (true, false) => GAP + ROW_H,
+        (true, true) => (GAP + ROW_H) * 2.0,
+    };
+    let max_h = (ui.content_rect().height() * 0.33)
+        .min(room - rows_h)
+        // Two lines always fit.
+        .max(ROW_H * 1.6);
     let pad_y = ((ROW_H - ui.fonts_mut(|f| f.row_height(&font))) / 2.0).max(0.0);
     let field_h = (text_h + pad_y * 2.0).clamp(ROW_H, max_h);
-    let total_h = if stacked {
-        field_h + (GAP + ROW_H) * if scope_row { 2.0 } else { 1.0 }
-    } else {
-        field_h
-    };
+    let total_h = field_h + rows_h;
     let (row, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
     let line_y = if stacked {
         row.bottom() - ROW_H / 2.0

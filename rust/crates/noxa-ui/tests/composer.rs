@@ -245,6 +245,49 @@ fn attached_files_never_push_the_buttons_out_of_the_window() {
 }
 
 #[test]
+fn nothing_overlaps_with_a_long_text_and_files_in_a_low_window() {
+    for (width, height, scale) in [(1280.0, 800.0, 1.5), (960.0, 600.0, 1.5)] {
+        for direct in [false, true] {
+            let mut screen = Screen::new(width, height, scale);
+            let srv = screen.srv();
+            if direct {
+                srv.center_mode = CenterViewMode::DirectMessages;
+                srv.active_dm_id = Some("dm-1".to_owned());
+            }
+            srv.messages = (1..30)
+                .map(|id| ChatMessageItem {
+                    id,
+                    text: format!("Message {id}"),
+                    ..Default::default()
+                })
+                .collect();
+            srv.composer_text = "A long line that has to wrap in the field.\n".repeat(12);
+            let conversation = srv.visible_conversation();
+            srv.uploads = ["one", "two"]
+                .map(|id| UploadItem {
+                    id: id.to_owned(),
+                    conversation: conversation.clone(),
+                    name: format!("{id}.pdf"),
+                    progress: Some(0.4),
+                    error: None,
+                })
+                .into();
+            for _ in 0..4 {
+                screen.frame(vec![]);
+            }
+            let last = screen.rect("Message 29");
+            let file = screen.rect("one.pdf");
+            let field = screen.rect("Message composer");
+            let send = screen.rect("Send");
+            let place = format!("{width} {scale} direct {direct}: {last:?} {file:?} {field:?}");
+            assert!(last.bottom() <= file.top(), "{place}");
+            assert!(file.bottom() <= field.top(), "{place}");
+            assert!(send.bottom() <= height / scale, "{place} {send:?}");
+        }
+    }
+}
+
+#[test]
 fn box_grows_with_the_text_and_stops_at_a_third_of_the_window() {
     let mut screen = Screen::new(1280.0, 800.0, 1.0);
     let empty = screen.rect("Message composer");
