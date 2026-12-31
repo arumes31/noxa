@@ -133,15 +133,15 @@ pub(crate) fn parse_blocks(text: &str, depth: usize) -> Vec<Block<'_>> {
     let (mut pos, mut plain_start) = (0usize, 0usize);
     // The number of the list entry that ended just here.
     let mut last_number = None;
+    // Whether only empty lines, or an empty line, came since the last block.
+    let (mut only_blank, mut after_blank) = (true, false);
     while let Some(line) = lines.next() {
         let start = pos;
         pos += line.len();
         // An ordered list starts anywhere only with 1: "born in\n1985. Then" is a sentence.
-        let after_text = !text[plain_start..start].trim().is_empty()
-            && !text[plain_start..start].ends_with("\n\n");
-        let number_before = last_number
-            .take()
-            .filter(|_| text[plain_start..start].trim().is_empty());
+        let after_text = !only_blank && !after_blank;
+        let number_before = last_number.filter(|_| only_blank);
+        let mut number_here = None;
         let block = if let Some((level, title)) = heading(line) {
             Block::Heading(level, title)
         } else if is_rule(line) {
@@ -160,20 +160,20 @@ pub(crate) fn parse_blocks(text: &str, depth: usize) -> Vec<Block<'_>> {
             && (number.is_none_or(|n| n == 1) || !after_text || number_before.is_some())
         {
             let mut inside = line[indent..].to_owned();
-            // Lines indented as far as the text belong to the entry.
-            while let Some(line) = lines.next_if(|line| {
-                !line.trim().is_empty()
-                    && line.len() - line.trim_start_matches(' ').len() >= indent.min(2)
-            }) {
+            let spaces = |line: &str| line.len() - line.trim_start_matches(' ').len();
+            // Two spaces more than the mark are enough to belong to the entry.
+            let needed = spaces(line) + 2;
+            while let Some(line) =
+                lines.next_if(|line| !line.trim().is_empty() && spaces(line) >= needed)
+            {
                 pos += line.len();
-                let spaces = line.len() - line.trim_start_matches(' ').len();
-                inside.push_str(&line[spaces.min(indent)..]);
+                inside.push_str(&line[spaces(line).min(indent)..]);
             }
             let mark = match number {
                 Some(n) => {
                     // Entries count on from the first one, whatever number they have.
                     let n = number_before.map_or(n, |before: u32| before.saturating_add(1));
-                    last_number = Some(n);
+                    number_here = Some(n);
                     format!("{n}.")
                 }
                 None => "•".to_owned(),
@@ -205,11 +205,15 @@ pub(crate) fn parse_blocks(text: &str, depth: usize) -> Vec<Block<'_>> {
             }
             Block::Table(rows)
         } else {
+            after_blank = line.trim().is_empty();
+            only_blank &= after_blank;
             continue;
         };
         blocks.push(Block::Text(&text[plain_start..start]));
         blocks.push(block);
         plain_start = pos;
+        last_number = number_here;
+        (only_blank, after_blank) = (true, false);
     }
     blocks.push(Block::Text(&text[plain_start..]));
     // The line break next to a heading or table is not an empty line.
@@ -563,6 +567,29 @@ mod tests {
         ] {
             assert_eq!(parse_blocks(text, 0), [Block::Text(text)], "{text}");
         }
+        // Entries that are all moved in stand next to each other.
+        assert_eq!(
+            parse_blocks("  - a\n  - b\n    - c\n - d", 0),
+            [item("•", "a\n"), item("•", "b\n- c\n"), item("•", "d")]
+        );
+        assert_eq!(
+            parse_blocks("  1. a\n  1. b\n\n  1. c", 0),
+            [item("1.", "a\n"), item("2.", "b\n"), item("3.", "c")]
+        );
+        // An empty line ends the sentence, also with spaces or a Windows line end.
+        for gap in ["\n", "  \n", "\r\n"] {
+            let text = format!("text\n{gap}4. d");
+            let blocks = parse_blocks(&text, 0);
+            assert_eq!(blocks.last(), Some(&item("4.", "d")), "{gap:?}");
+        }
+        // It runs for every frame, so its time must only grow with the length.
+        let started = std::time::Instant::now();
+        for text in [
+            "\n", " \r\n", "- \n", "1. a\n\n", "  - a\n", "> \n", "a|b\n",
+        ] {
+            parse_blocks(&text.repeat(40 << 10), 0);
+        }
+        assert!(started.elapsed().as_secs() < 5);
         // Thousands of marks must not nest as deep.
         fn depth(text: &str, level: usize) -> usize {
             parse_blocks(text, level)
