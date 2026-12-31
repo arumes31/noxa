@@ -21,9 +21,7 @@ const OTHER: &str = "c-other";
 const MESSAGE: u64 = 7;
 const OLD_TOAST: u64 = u64::MAX;
 
-const CHAT: &str = "feat/client-chat-parity";
 const VIDEO: &str = "feat/native-client-video";
-const CRYPTO: &str = "fix/client-encryption-parity";
 
 const SETTINGS_TEST: &str = "bridge/settings.rs: bridge_snooze_audio_previews_identities";
 const DESKTOP_TEST: &str =
@@ -308,8 +306,7 @@ controls! {
     UiAction::SetVideoTileQuality { .. }, UiAction::SetVideoTileQuality { tile_id: text("tile"), quality: StreamQuality::Low480p30 }, none, Sends(MSG_VIDEO_QUALITY);
     UiAction::SelectStageAudioSource(_), UiAction::SelectStageAudioSource(text("tile")), none, Fake { owner: VIDEO, shows: &["ui.servers.0.video_tiles"] };
     UiAction::VerifyCallSafetyNumber, UiAction::VerifyCallSafetyNumber, none, Elsewhere(WITH_DATABASE);
-    UiAction::VerifyDeviceSafetyNumber { .. }, UiAction::VerifyDeviceSafetyNumber { device_id: text("device"), fingerprint: text("short…key") }, none,
-        Fake { owner: CRYPTO, shows: &["ui.settings_draft", "disk.settings.json"] };
+    UiAction::VerifyDeviceSafetyNumber { .. }, UiAction::VerifyDeviceSafetyNumber { device_id: text("device"), fingerprint: text("short…key") }, none, Elsewhere("device_confirm.rs");
 
     // Chat
     UiAction::SetComposerScope(_), UiAction::SetComposerScope(ComposerScope::Server), none, Changes("ui.servers.0.composer_scope");
@@ -322,7 +319,11 @@ controls! {
     UiAction::ToggleReaction { .. }, UiAction::ToggleReaction { message_id: MESSAGE, emoji: text("👍") }, none, Sends(MSG_CHAT_REACT);
     UiAction::OpenThread(_), UiAction::OpenThread(MESSAGE), none, Changes("ui.servers.0.active_thread_msg_id");
     UiAction::TogglePinMessage(_), UiAction::TogglePinMessage(MESSAGE), none, Sends(MSG_CHAT_PIN);
-    UiAction::ToggleSaveMessage(_), UiAction::ToggleSaveMessage(MESSAGE), none, Fake { owner: CHAT, shows: &["ui.servers.0.messages"] };
+    UiAction::ToggleSaveMessage(_), UiAction::ToggleSaveMessage(MESSAGE), none, Changes("disk.saved-messages");
+    UiAction::OpenSavedMessages, UiAction::OpenSavedMessages, none, Changes("ui.dialog");
+    UiAction::OpenSavedMessage(_), UiAction::OpenSavedMessage(bookmark(CHANNEL)), none, Changes("ui.servers.0.active_channel_id");
+    UiAction::MoveSavedMessage(_), UiAction::MoveSavedMessage(bookmark(0)), saved, Changes("disk.saved-messages");
+    UiAction::RemoveSavedMessage(_), UiAction::RemoveSavedMessage(bookmark(0)), saved, Changes("disk.saved-messages");
     UiAction::EditMessage { .. }, UiAction::EditMessage { message_id: MESSAGE, new_text: text("edited") }, chat_key, Sends(MSG_CHAT_EDIT);
     UiAction::DeleteMessage(_), UiAction::DeleteMessage(MESSAGE), none, Changes("ui.dialog");
     UiAction::VotePoll { .. }, UiAction::VotePoll { poll_id: text("20"), option_id: text("0") }, poll, Sends(MSG_POLL_REQUEST);
@@ -395,7 +396,7 @@ controls! {
     UiAction::Voice(VoiceAction::Retry), UiAction::Voice(VoiceAction::Retry), none, Elsewhere(WITH_DATABASE);
     UiAction::Voice(VoiceAction::SetUserVolume { .. }), UiAction::Voice(VoiceAction::SetUserVolume { unique_id: text("uid-other"), percent: 50 }), none, Changes("disk.settings.json");
     UiAction::Voice(VoiceAction::SetUserMuted { .. }), UiAction::Voice(VoiceAction::SetUserMuted { unique_id: text("uid-other"), muted: true }), none, Changes("disk.settings.json");
-    UiAction::Voice(VoiceAction::SetPrioritySpeaker(_)), UiAction::Voice(VoiceAction::SetPrioritySpeaker(true)), none, Elsewhere("nothing tests it; no view offers it");
+    UiAction::Voice(VoiceAction::SetPrioritySpeaker(_)), UiAction::Voice(VoiceAction::SetPrioritySpeaker(true)), none, Elsewhere(WITH_DATABASE);
     UiAction::Voice(VoiceAction::SetWhisper(_)), UiAction::Voice(VoiceAction::SetWhisper(true)), none, Fake { owner: "nobody; the server refuses whispering", shows: &[] };
     UiAction::Voice(VoiceAction::RefreshDevices), UiAction::Voice(VoiceAction::RefreshDevices), none, Elsewhere(MICROPHONE);
     UiAction::Voice(VoiceAction::StartMicTest { .. }), UiAction::Voice(VoiceAction::StartMicTest { loopback: false }), none, Elsewhere(MICROPHONE);
@@ -428,6 +429,22 @@ controls! {
     UiAction::ConfirmDialogResult { .. }, UiAction::ConfirmDialogResult { id: format!("delete-msg-{MESSAGE}"), confirmed: true },
         |c| c.bridge.dispatch_ui_action(UiAction::DeleteMessage(MESSAGE)), Sends(MSG_CHAT_DELETE);
     UiAction::DismissToast(_), UiAction::DismissToast(OLD_TOAST), |c| ui(c).toasts = vec![ToastItem { id: OLD_TOAST, ..Default::default() }], Changes("old_toast");
+}
+
+/// The bookmark of [`MESSAGE`], in a collection of its own.
+fn bookmark(channel_id: i64) -> noxa_client::app::SavedMessageReference {
+    noxa_client::app::SavedMessageReference {
+        kind: text("channel"),
+        channel_id,
+        message_id: MESSAGE as i64,
+        collection: text("Later"),
+        ..Default::default()
+    }
+}
+
+fn saved(c: &mut TestClient) {
+    c.bridge
+        .dispatch_ui_action(UiAction::ToggleSaveMessage(MESSAGE));
 }
 
 /// The other confirmation shares a variant with deleting a message.
@@ -538,6 +555,14 @@ fn observe(c: &TestClient, server: &TestServer) -> BTreeMap<String, String> {
     for (mt, _) in &seen {
         let count = seen.iter().filter(|(other, _)| other == mt).count();
         put(&format!("server.{}", mt.0), count.to_string());
+    }
+    for file in std::fs::read_dir(c.dir.join("saved-messages"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let data = std::fs::read(file.path()).expect("saved messages");
+        put("disk.saved-messages", format!("{:?}", hash_of(&data)));
     }
     for file in std::fs::read_dir(&c.dir)
         .expect("client directory")

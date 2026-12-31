@@ -29,7 +29,12 @@ fn sources(dir: &Path) -> Vec<(String, String)> {
         .into_iter()
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap();
-            let code = text.split("#[cfg(test)]\nmod ").next().unwrap().to_owned();
+            // `mod name;` has its code in another file, so the file goes on.
+            let tests = text.match_indices("#[cfg(test)]\nmod ").find(|(at, _)| {
+                let module = text[*at..].lines().nth(1);
+                module.is_some_and(|line| line.ends_with('{'))
+            });
+            let code = text[..tests.map_or(text.len(), |(at, _)| at)].to_owned();
             (path.to_string_lossy().replace('\\', "/"), code)
         })
         .collect()
@@ -194,6 +199,8 @@ fn every_available_setting_is_read_somewhere() {
     let found: BTreeSet<&str> = fields
         // Bookkeeping of the save itself, not a setting.
         .filter(|f| *f != "settings_base")
+        // The page itself obeys them: they limit the position it saves.
+        .filter(|f| !["gaming_overlay_avoid_zones", "gaming_overlay_game_ui"].contains(f))
         .filter(|f| {
             pages
                 .iter()
@@ -228,7 +235,7 @@ fn every_available_setting_is_read_somewhere() {
 const MIC_CHECK: &str = "agy; the microphone test page offers only start and stop";
 
 /// Actions the client can do but no view offers, each with its owner.
-const WITHOUT_CONTROL: [(&str, &str); 10] = [
+const WITHOUT_CONTROL: [(&str, &str); 9] = [
     (
         "ApplyTheme",
         "nobody; the settings page saves the theme instead",
@@ -238,7 +245,6 @@ const WITHOUT_CONTROL: [(&str, &str); 10] = [
     ("RecordMicSample", MIC_CHECK),
     ("RefreshDevices", MIC_CHECK),
     ("SetMicLoopback", MIC_CHECK),
-    ("SetPrioritySpeaker", "nobody"),
     ("SetStatus", "nobody"),
     ("SetWhisper", "nobody; the server refuses whispering"),
     (
