@@ -28,6 +28,10 @@ use crate::widgets::{ButtonVariant, button};
 struct ChatHeightCache {
     last_width: f32,
     heights: HashMap<u64, (u64, f32)>,
+    /// Scroll offset, and the first visible message with its place, while the
+    /// log is not at its end.
+    offset: f32,
+    anchor: Option<(u64, f32)>,
 }
 
 fn message_layout_fingerprint(
@@ -342,6 +346,14 @@ pub(super) fn render_chat_body_and_composer(
     }
     let total_height = offsets.last().copied().unwrap_or(0.0);
 
+    // Rows above the first visible one appeared or were measured: stay with it.
+    let id_at = |pos: usize| srv.messages[filtered_indices.as_ref().map_or(pos, |v| v[pos])].id;
+    let moved = cache.anchor.and_then(|(id, y)| {
+        let pos = (0..visible_count).find(|&pos| id_at(pos) == id)?;
+        let by = offsets[pos] - y;
+        (by.abs() > 0.5).then_some(by)
+    });
+
     let list_builder = egui::UiBuilder::new()
         .id_salt(if embedded {
             "embedded-chat-log"
@@ -354,13 +366,13 @@ pub(super) fn render_chat_body_and_composer(
     let mut height_changed = false;
     let mut open_thread_local: Option<u64> = None;
 
-    ui.scope_builder(list_builder, |ui| {
-        ScrollArea::vertical()
-            .id_salt(if embedded {
-                "embedded-chat-log-scroll"
-            } else {
-                "chat-log-scroll"
-            })
+    let scrolled = ui.scope_builder(list_builder, |ui| {
+        let mut area = ScrollArea::vertical();
+        if let Some(by) = moved {
+            area = area.vertical_scroll_offset((cache.offset + by).max(0.0));
+        }
+        // Every conversation has its own place; a new one starts at the end.
+        area.id_salt(cache_id)
             .max_height(log_height)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
@@ -466,7 +478,17 @@ let fp = message_layout_fingerprint(msg, grouped, bubble_mode, editing == Some(m
                             ui.add_space(bottom_space);
                         }
                     });
-            });
+            })
+    });
+    let scrolled = scrolled.inner;
+    cache.offset = scrolled.state.clamped_offset().y;
+    let end = scrolled.content_size.y - scrolled.inner_rect.height();
+    cache.anchor = (cache.offset < end - 1.0 && visible_count > 0).then(|| {
+        let pos = offsets
+            .partition_point(|&y| y <= cache.offset)
+            .saturating_sub(1)
+            .min(visible_count - 1);
+        (id_at(pos), offsets[pos])
     });
 
     take_editing(ui, srv);
