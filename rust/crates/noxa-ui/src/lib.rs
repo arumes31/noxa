@@ -29,10 +29,10 @@ pub use animations::{
     UPDATE_INTRO_SLIDE_DELAY_SECS, UPDATE_INTRO_SLIDE_DUR_SECS, UPDATE_LOGO_BAR_SHARE,
     UPDATE_LOGO_PACKET_WINDOW, UPDATE_LOGO_TWEEN_SECS, UnreadPulse, UpdateCountdownAnim,
     UpdateLogoPacket, UpdatePacketState, alternate_ease_in_out, call_link_spin_angle, connect_quip,
-    css_filter_brightness_saturate, cubic_bezier, cubic_bezier_ease_in_out, logo_bar_meter,
-    logo_comet_position, logo_geometry, logo_geometry_cached, member_key_spin_angle,
-    place_logo_packet, shuffled_quip_indices, update_logo_packets, update_logo_packets_cached,
-    update_packet_state,
+    css_filter_brightness_saturate, cubic_bezier, cubic_bezier_ease, cubic_bezier_ease_in_out,
+    cubic_bezier_ease_out, logo_bar_meter, logo_comet_position, logo_geometry,
+    logo_geometry_cached, member_key_spin_angle, place_logo_packet, shuffled_quip_indices,
+    update_logo_packets, update_logo_packets_cached, update_packet_state,
 };
 pub use audio_catalog::{
     FRONTEND_ASSETS_REL_DIR, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SoundCategory,
@@ -57,7 +57,8 @@ pub use model::{
 pub use shell::NoxaUiShell;
 pub use theme::{
     AVATAR_PALETTE, ColorTokens, RadiusTokens, SpacingTokens, Theme, ThemeId, TypographyTokens,
-    avatar_color_for_key, blend, build_font_definitions, install_fonts, parse_hex_color, rgb,
+    avatar_color_for_key, blend, build_font_definitions, install_fonts, os_prefers_reduced_motion,
+    parse_hex_color, rgb, set_os_reduced_motion_provider,
 };
 pub use widgets::{
     BadgeTone, ButtonVariant, ContextMenuItem, Icon, badge_pill, button, button_enabled,

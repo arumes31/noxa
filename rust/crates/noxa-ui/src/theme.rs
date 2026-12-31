@@ -27,6 +27,31 @@ const FONT_OUTFIT_LATIN: &[u8] = include_bytes!("../assets/fonts/Outfit-latin-wg
 const FONT_OUTFIT_LATIN_EXT: &[u8] = include_bytes!("../assets/fonts/Outfit-latin-ext-wght.ttf");
 const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-latin-wght.ttf");
 
+static OS_REDUCE_MOTION_PROVIDER: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Register a platform callback (for example `noxa_client_win32::os_prefers_reduced_motion`)
+/// used by [`os_prefers_reduced_motion`] while keeping `noxa-ui` `#![forbid(unsafe_code)]`.
+pub fn set_os_reduced_motion_provider(provider: fn() -> bool) {
+    let _ = OS_REDUCE_MOTION_PROVIDER.set(provider);
+}
+
+/// Query the host operating system's reduced-motion accessibility preference.
+///
+/// Honors `NOXA_REDUCE_MOTION` (`1`/`true`/`0`/`false`) as an explicit override,
+/// otherwise delegates to the registered platform provider (if any).
+pub fn os_prefers_reduced_motion() -> bool {
+    if let Ok(val) = std::env::var("NOXA_REDUCE_MOTION") {
+        let trimmed = val.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    OS_REDUCE_MOTION_PROVIDER.get().is_some_and(|f| f())
+}
+
 /// 5-color deterministic Arctic avatar palette matching Go `workspace-ui.js`.
 pub const AVATAR_PALETTE: [Color32; 5] = [
     rgb(0x70b7f5),
@@ -670,11 +695,11 @@ impl Theme {
                 expansion: 0.0,
             },
             active: WidgetVisuals {
-                bg_fill: c.accent_dim,
+                bg_fill: c.accent.gamma_multiply(0.85),
                 weak_bg_fill: c.accent_dim,
                 bg_stroke: Stroke::new(1.5, c.accent),
                 corner_radius: r_sm,
-                fg_stroke: Stroke::new(1.0, c.text),
+                fg_stroke: Stroke::new(1.0, c.on_accent),
                 expansion: 0.0,
             },
             open: WidgetVisuals {

@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.23.1"
 cap-std = "4"
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "accesskit"] }
 egui = { version = "0.38.1", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 noxa-auth = { path = "../noxa-auth" }

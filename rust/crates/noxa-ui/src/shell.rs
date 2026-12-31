@@ -24,6 +24,10 @@ pub struct NoxaUiShell {
     fonts_installed: bool,
     applied_theme_sig: Option<ThemeCacheSignature>,
     last_dialog_open: bool,
+    dialog_opener_focus: Option<Id>,
+    pending_focus_restore: Option<Id>,
+    verify_restored_focus: Option<Id>,
+    last_in_login: Option<bool>,
 }
 
 impl Default for NoxaUiShell {
@@ -41,6 +45,10 @@ impl NoxaUiShell {
             fonts_installed: false,
             applied_theme_sig: None,
             last_dialog_open: false,
+            dialog_opener_focus: None,
+            pending_focus_restore: None,
+            verify_restored_focus: None,
+            last_in_login: None,
         }
     }
 
@@ -107,8 +115,9 @@ impl NoxaUiShell {
             self.theme.apply(&ctx);
             self.applied_theme_sig = Some(sig);
         }
-        self.clock.set_reduce_motion(s.reduce_motion);
-        crate::widgets::set_context_reduce_motion(&ctx, s.reduce_motion);
+        let effective_reduce_motion = s.reduce_motion || crate::theme::os_prefers_reduced_motion();
+        self.clock.set_reduce_motion(effective_reduce_motion);
+        crate::widgets::set_context_reduce_motion(&ctx, effective_reduce_motion);
         self.clock.advance(dt_secs);
         state.tick_toasts(dt_secs);
         if state.tick_overlays(dt_secs, self.clock.reduce_motion()) {
@@ -129,17 +138,52 @@ impl NoxaUiShell {
             handle_shortcuts(&ctx, state, &mut actions);
         }
 
-        // If a dialog just opened (via shortcut or state mutation), immediately
-        // surrender any background widget focus so underlying TextEdits cannot
-        // consume keystrokes or Enter on the opening frame before egui's modal
-        // layer locks interaction.
-        let dialog_open = state.dialog != DialogState::None;
-        if dialog_open && !self.last_dialog_open {
+        // Explicit focus handoff between Login and Connected Workspace (`A11Y-015`).
+        let in_login = state.show_login || state.servers.is_empty();
+        if let Some(was_in_login) = self.last_in_login
+            && was_in_login != in_login
+        {
+            self.dialog_opener_focus = None;
+            self.pending_focus_restore = None;
+            self.verify_restored_focus = None;
             ctx.memory_mut(|m| {
                 if let Some(fid) = m.focused() {
                     m.surrender_focus(fid);
                 }
             });
+            if in_login {
+                state.login.focus_addr_requested = true;
+            }
+        }
+        self.last_in_login = Some(in_login);
+
+        // Dialog focus stack (`A11Y-003`): save the opener's focus ID when a modal
+        // opens and surrender background focus immediately so hidden TextEdits cannot
+        // consume keystrokes. When the modal closes, defer `request_focus` by ONE frame
+        // so egui has already dropped the previous modal layer (otherwise egui's
+        // `ignore_focus` discards requests targeting background layers on the closing
+        // frame). If the opener was transient (e.g. a closed menu item), fall back to
+        // a persistent landmark control after the restore frame renders.
+        let dialog_open = state.dialog != DialogState::None;
+        if dialog_open && !self.last_dialog_open {
+            self.pending_focus_restore = None;
+            self.verify_restored_focus = None;
+            ctx.memory_mut(|m| {
+                self.dialog_opener_focus = m.focused();
+                if let Some(fid) = self.dialog_opener_focus {
+                    m.surrender_focus(fid);
+                }
+            });
+        } else if !dialog_open && self.last_dialog_open {
+            self.pending_focus_restore = self.dialog_opener_focus.take();
+            self.verify_restored_focus = None;
+            if self.pending_focus_restore.is_some() {
+                ctx.request_repaint();
+            }
+        } else if !dialog_open && let Some(opener) = self.pending_focus_restore.take() {
+            ctx.memory_mut(|m| m.request_focus(opener));
+            self.verify_restored_focus = Some(opener);
+            ctx.request_repaint();
         }
         self.last_dialog_open = dialog_open;
 
@@ -222,14 +266,19 @@ impl NoxaUiShell {
                                 bar_rect.height(),
                             );
                             ui.add_space(8.0);
-                            if button(
+                            let exit_resp = button(
                                 ui,
                                 &self.theme,
                                 "Exit compact mode",
                                 ButtonVariant::Secondary,
-                            )
-                            .clicked()
-                            {
+                            );
+                            ctx.data_mut(|d| {
+                                d.insert_temp(
+                                    Id::unique("noxa-workspace-focus-fallback"),
+                                    exit_resp.id,
+                                );
+                            });
+                            if exit_resp.clicked() {
                                 state.compact_mode = false;
                                 actions.push(UiAction::ToggleCompactMode);
                             }
@@ -361,10 +410,36 @@ impl NoxaUiShell {
                     | crate::theme::ThemeId::ArcticDark
                     | crate::theme::ThemeId::ConsoleDark
             );
-        if (!self.clock.reduce_motion() || manual_login_play) && state.has_active_animations() {
+        let has_unread_pulse = !state.show_login
+            && !state.servers.is_empty()
+            && (state.unread_notifications > 0
+                || state
+                    .servers
+                    .iter()
+                    .any(|s| s.unread_count > 0 || s.has_mention));
+        if (!self.clock.reduce_motion() || manual_login_play)
+            && (state.has_active_animations() || has_unread_pulse)
+        {
             ctx.request_repaint_after(Duration::from_secs_f64(PACED_FRAME_INTERVAL_SECS));
         } else if let Some(next_secs) = state.next_timer_repaint_secs() {
             ctx.request_repaint_after(Duration::from_secs_f32(next_secs.max(0.016)));
+        }
+
+        // If a deferred dialog-close focus restore targeted a transient widget (such as a
+        // menu item that no longer exists on screen), fall back to a live landmark control.
+        if !dialog_open && let Some(target) = self.verify_restored_focus.take() {
+            let target_alive =
+                ctx.read_response(target).is_some() && ctx.memory(|m| m.has_focus(target));
+            if !target_alive {
+                if in_login {
+                    state.login.focus_addr_requested = true;
+                } else if let Some(fallback_id) =
+                    ctx.data(|d| d.get_temp::<Id>(Id::unique("noxa-workspace-focus-fallback")))
+                {
+                    ctx.memory_mut(|m| m.request_focus(fallback_id));
+                }
+                ctx.request_repaint();
+            }
         }
 
         // Mirror immediate local dialog-opening actions if the host didn't intercept yet
@@ -450,6 +525,16 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
         return;
     }
 
+    if escape
+        && state.compact_mode
+        && !ctx.egui_wants_keyboard_input()
+        && !egui::Popup::is_any_open(ctx)
+    {
+        state.compact_mode = false;
+        actions.push(UiAction::ToggleCompactMode);
+        return;
+    }
+
     if ctrl_k {
         state.dialog = DialogState::QuickSwitcher {
             query: String::new(),
@@ -467,6 +552,10 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
 fn apply_local_navigation_actions(state: &mut UiState, actions: &[UiAction]) {
     for act in actions {
         match act {
+            UiAction::SelectServerTab(_) => {
+                // Switching server tabs explicitly cancels an active connect splash (`CONN-019`).
+                state.connect_splash = None;
+            }
             UiAction::OpenSettings(tab) => {
                 state.settings_draft.begin_edit();
                 state.settings_draft.active_tab = *tab;

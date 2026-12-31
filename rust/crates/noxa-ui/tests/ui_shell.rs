@@ -3300,3 +3300,506 @@ fn wave2_privacy_direct_recipient_reset_defaults_and_fallback_fonts() {
         "clicking Channel Invites must dispatch LoadAdminTab(ChannelInvites)"
     );
 }
+
+#[test]
+fn p20_p15_reduced_motion_focus_stale_latency_login_errors_and_remember_guard() {
+    use noxa_ui::views::login::classify_login_error;
+    use noxa_ui::{ConnectionOverlayState, LoginErrorField};
+
+    // 1. Login error classifier (1:1 with `login-errors.js`) + full secret redaction.
+    let min_ver = classify_login_error(
+        "client version rejected: installed 0.7.50; required >=0.7.60; update noXa to connect",
+    );
+    assert_eq!(min_ver.category, "Version");
+    assert!(min_ver.offer_update);
+    assert!(
+        min_ver.summary.contains("0.7.50") && min_ver.summary.contains("0.7.60"),
+        "minimumVersion summary must include installed and required versions: {}",
+        min_ver.summary
+    );
+    assert!(min_ver.technical_details.is_some());
+
+    // Must NOT misclassify policy-unavailable as minimumVersion or TLS wrapper as certificate.
+    let policy_unavail =
+        classify_login_error("client version policy unavailable; contact the server administrator");
+    assert_eq!(policy_unavail.category, "");
+    assert!(!policy_unavail.offer_update);
+
+    let tls_refused =
+        classify_login_error("TLS connection failed: dial tcp 1.2.3.4:443: connection refused");
+    assert_eq!(tls_refused.category, "Network");
+    assert_eq!(tls_refused.field, Some(LoginErrorField::Addr));
+
+    let tls_timeout = classify_login_error("TLS handshake timed out");
+    assert_eq!(tls_timeout.category, "Network");
+
+    let cert_err = classify_login_error("x509: certificate has expired or is not yet valid");
+    assert_eq!(cert_err.category, "Secure connection / certificate");
+
+    let banned_reason = classify_login_error("banned: Spamming in Lobby");
+    assert_eq!(banned_reason.category, "Authentication");
+    assert!(
+        banned_reason.summary.contains("Spamming in Lobby"),
+        "ban reason must remain visible in original case: {}",
+        banned_reason.summary
+    );
+
+    let restarting = classify_login_error("server is restarting; try again in 42 seconds");
+    assert_eq!(restarting.category, "Network");
+    assert!(restarting.summary.contains("42"));
+
+    assert_eq!(
+        classify_login_error("server is busy, try again in a moment").category,
+        "Network"
+    );
+    assert_eq!(
+        classify_login_error("permission denied").category,
+        "Authorization"
+    );
+    assert_eq!(
+        classify_login_error("guests are not allowed").category,
+        "Authorization"
+    );
+    assert_eq!(
+        classify_login_error("server address is required").field,
+        Some(LoginErrorField::Addr)
+    );
+    assert_eq!(
+        classify_login_error("nickname is required").field,
+        Some(LoginErrorField::Nickname)
+    );
+    assert_eq!(
+        classify_login_error("display name must be between 1 and 64 characters").field,
+        Some(LoginErrorField::Nickname)
+    );
+    assert_eq!(
+        classify_login_error("saved password is no longer available; enter it again").field,
+        Some(LoginErrorField::Password)
+    );
+
+    let srv_pwd = classify_login_error("invalid server password");
+    assert_eq!(srv_pwd.category, "Authentication");
+    assert_eq!(srv_pwd.field, Some(LoginErrorField::ServerPassword));
+
+    let dns_err = classify_login_error("failed to lookup address information: no such host");
+    assert_eq!(dns_err.category, "Name resolution");
+    assert_eq!(dns_err.field, Some(LoginErrorField::Addr));
+
+    // Secret redaction must scrub all common inline credential forms (including unknown errors).
+    let secret_blob = concat!(
+        "err password: p1 password= p2 \"password\":\"p3\" ",
+        "wss://alice:p4@voice.example/ws noxa://voice.example/invite#p5 ",
+        "Authorization: Basic p6 token=p7&token=p8 ",
+        "Bearer p9 Bearer p10 api_key=p11 passwd=p12"
+    );
+    let redacted = classify_login_error(secret_blob);
+    for leaked in [
+        "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12",
+    ] {
+        assert!(
+            !redacted.summary.contains(leaked),
+            "secret `{leaked}` leaked in redacted summary: {:?}",
+            redacted.summary
+        );
+    }
+    assert!(
+        redacted
+            .summary
+            .contains("wss://alice:[redacted]@voice.example/ws")
+            && redacted
+                .summary
+                .contains("noxa://voice.example/invite#[redacted]")
+            && redacted.summary.contains("Authorization: [redacted]"),
+        "expected redacted placeholders in summary: {:?}",
+        redacted.summary
+    );
+
+    // 2. Login UI: backend `"auth_error"` category classifies, AND a second failed login
+    //    (with stale `error_category` + `error_field` still set) re-classifies & redacts cleanly.
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = UiState {
+        show_login: true,
+        ..Default::default()
+    };
+    state.login.addr = "voice.example".to_owned();
+    state.login.nickname = "Daniel".to_owned();
+    state.login.remember_password = true;
+    state.login.error_category = Some("auth_error".to_owned());
+    state.login.error = Some("invalid credentials".to_owned());
+
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    assert_eq!(
+        state.login.error_category.as_deref(),
+        Some("Authentication")
+    );
+    assert_eq!(state.login.error_field, Some(LoginErrorField::Password));
+
+    // Second failure without clearing stale `error_category` / `error_field`:
+    // must re-classify to Version, clear stale Password field error, and show Update now CTA.
+    state.login.options_expanded = false;
+    state.login.error = Some(
+        "client version rejected: installed 0.7.50; required >=0.7.60; update noXa to connect"
+            .to_owned(),
+    );
+    // Settle measured card height after collapsing Optional details before clicking Update now.
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    let (out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    assert_eq!(state.login.error_category.as_deref(), Some("Version"));
+    assert_eq!(state.login.error_field, None);
+    assert!(state.login.error_technical_details.is_some());
+    let update_rect = find_ak_node_rect(&out, "Update now")
+        .expect("minimum-version login error must render an Update now CTA button");
+    let (_, update_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        update_rect.center(),
+        (1280.0, 960.0),
+    );
+    assert!(
+        update_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::OpenUpdaterModal))
+            && update_acts
+                .iter()
+                .any(|a| matches!(a, UiAction::CheckForUpdates)),
+        "Update now button must open updater modal and trigger update check: {update_acts:?}"
+    );
+
+    // Third failure: unknown error with secret must redact secret and drop stale Update now CTA.
+    state.dialog = DialogState::None;
+    state.login.error = Some("unexpected failure: password=hunter2".to_owned());
+    let (out_next, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    assert_eq!(state.login.error_category, None);
+    assert!(
+        state
+            .login
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("password=[redacted]") && !e.contains("hunter2")),
+        "second unknown failure must still redact secrets: {:?}",
+        state.login.error
+    );
+    assert!(
+        find_ak_node_rect(&out_next, "Update now").is_none(),
+        "stale Update now CTA must not linger on unrelated errors"
+    );
+
+    // 2b. Unchecking "Remember passwords" on Server A must NOT overwrite Server B's saved
+    //     preference, and checking it on Server B must NOT enable it for Server C.
+    state.dialog = DialogState::None;
+    state.login.error = None;
+    state.login.options_expanded = true;
+    state.login.remember_password = true;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    let (rem_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    let rem_rect = find_ak_node_rect(&rem_out, "Remember passwords for this connection")
+        .expect("Remember passwords checkbox must be rendered when optional details are expanded");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        rem_rect.center(),
+        (1280.0, 960.0),
+    );
+    assert!(
+        !state.login.remember_password,
+        "clicking Remember passwords checkbox must toggle it off for Server A"
+    );
+    // Simulate switching to Bookmark B whose bridge lookup set remember_password = true:
+    state.login.addr = "server-b.example".to_owned();
+    state.login.nickname = "Bob".to_owned();
+    state.login.remember_password = true;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    assert!(
+        state.login.remember_password,
+        "Server A's remember_password=false override must not overwrite Server B"
+    );
+    // Submitting Server B must send remember_password: true (never deleting B's saved creds).
+    let (b_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 960.0),
+        0.016,
+    );
+    let connect_rect =
+        find_ak_node_rect(&b_out, "Connect").expect("Connect button must be rendered");
+    let (_, sub_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        connect_rect.center(),
+        (1280.0, 960.0),
+    );
+    assert!(
+        sub_acts.iter().any(|a| matches!(
+            a,
+            UiAction::ConnectSubmit { addr, remember_password: true, .. }
+                if addr == "server-b.example"
+        )),
+        "Connect on Server B must preserve remember_password=true: {sub_acts:?}"
+    );
+
+    // 3. Stale latency after 15 s real elapsed time, hidden when disconnected, and fresh on reconnect.
+    let mut ws = sample_workspace_state(2);
+    ws.dialog = DialogState::None;
+    ws.servers[0].connected = true;
+    ws.servers[0].reconnecting = false;
+    ws.servers[0].latency_ms = Some(24);
+    ws.servers[0].unread_count = 3;
+    ws.servers[0].has_mention = true;
+    ws.unread_notifications = 2;
+
+    let mut fresh_in = raw_input_sized(1400.0, 900.0);
+    fresh_in.time = Some(100.0);
+    let (ws_out_fresh, _) = run_shell_frame(&ctx, &mut shell, &mut ws, fresh_in, 0.016);
+    assert!(
+        find_ak_node_rect(&ws_out_fresh, "Latency 24 ms (good)").is_some(),
+        "fresh 24 ms reading must report good quality"
+    );
+
+    // Advance real input clock past LATENCY_STALE_SECS (15s) even on a single idle frame.
+    let mut stale_in = raw_input_sized(1400.0, 900.0);
+    stale_in.time = Some(116.0);
+    let (ws_out_stale, _) = run_shell_frame(&ctx, &mut shell, &mut ws, stale_in, 0.1);
+    assert!(
+        find_ak_node_rect(&ws_out_stale, "Latency 24 ms (stale)").is_some(),
+        "latency unchanged for >15s real elapsed time must transition to stale state"
+    );
+
+    // Disconnecting must hide the stale latency pill and clear its timestamp so reconnecting
+    // later with the same RTT starts fresh instead of immediately showing stale.
+    // Also verify connection-lost overlay preserves raw kick reason verbatim (`connection-overlay.js:60`).
+    ws.servers[0].connected = false;
+    ws.servers[0].connection_overlay = Some(ConnectionOverlayState::Disconnected {
+        reason: Some("Kicked by Alex: spamming".to_owned()),
+    });
+    let mut disc_in = raw_input_sized(1400.0, 900.0);
+    disc_in.time = Some(117.0);
+    let (ws_out_disc, _) = run_shell_frame(&ctx, &mut shell, &mut ws, disc_in, 0.016);
+    assert!(
+        find_ak_node_rect(&ws_out_disc, "Latency 24 ms (good)").is_none()
+            && find_ak_node_rect(&ws_out_disc, "Latency 24 ms (stale)").is_none(),
+        "disconnected server must not display stale latency pill"
+    );
+    assert!(
+        find_ak_node_rect(&ws_out_disc, "Kicked by Alex: spamming").is_some(),
+        "disconnected overlay must keep raw kick reason verbatim"
+    );
+    ws.servers[0].connection_overlay = None;
+    ws.servers[0].connected = true;
+    let mut reconn_in = raw_input_sized(1400.0, 900.0);
+    reconn_in.time = Some(140.0);
+    let (ws_out_reconn, _) = run_shell_frame(&ctx, &mut shell, &mut ws, reconn_in, 0.016);
+    assert!(
+        find_ak_node_rect(&ws_out_reconn, "Latency 24 ms (good)").is_some(),
+        "reconnecting with same RTT after disconnect must start fresh, not stale"
+    );
+
+    // 4. Dialog focus restoration (`A11Y-003`): closing a modal restores focus to the opener
+    //    on the following frame (after egui drops the modal layer), and falls back to a live
+    //    landmark when the opener was transient (e.g. a closed menu item).
+    let composer_rect = find_ak_node_rect(&ws_out_reconn, "Message composer")
+        .or_else(|| find_ak_node_rect(&ws_out_reconn, "Write a message…"))
+        .expect("composer input must exist in workspace");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        composer_rect.center(),
+        (1400.0, 900.0),
+    );
+    let opener_id = ctx
+        .memory(|m| m.focused())
+        .expect("clicking composer must focus it before opening modal");
+
+    // Open About dialog -> background focus is surrendered.
+    ws.dialog = DialogState::About;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert_ne!(
+        ctx.memory(|m| m.focused()),
+        Some(opener_id),
+        "opening modal must surrender background opener focus"
+    );
+
+    // Close About via Escape, then run the next frame so deferred focus restore runs
+    // after egui has dropped the previous modal layer.
+    let mut esc_modal = raw_input_sized(1400.0, 900.0);
+    esc_modal.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut ws, esc_modal, 0.016);
+    assert_eq!(ws.dialog, DialogState::None);
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(opener_id),
+        "focus must be restored to the dialog opener after modal closes"
+    );
+
+    // Transient opener (e.g. a menu item that no longer exists) must fall back to a live control.
+    let ghost_opener = egui::Id::unique("transient-closed-menu-item");
+    ctx.memory_mut(|m| m.request_focus(ghost_opener));
+    ws.dialog = DialogState::About;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    ws.dialog = DialogState::None;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let fallback_focused = ctx.memory(|m| m.focused());
+    assert!(
+        fallback_focused.is_some() && fallback_focused != Some(ghost_opener),
+        "closing a dialog opened from a transient menu item must fall back to a live control, got: {fallback_focused:?}"
+    );
+
+    // 5. Escape exits stage_fullscreen before compact_mode, then exits compact_mode (`START-018`).
+    //    Ensure no text edit holds keyboard input when testing workspace Escape.
+    ctx.memory_mut(|m| {
+        if let Some(fid) = m.focused() {
+            m.surrender_focus(fid);
+        }
+    });
+    ws.compact_mode = true;
+    ws.servers[0].center_mode = CenterViewMode::Stage;
+    ws.servers[0].stage_fullscreen = true;
+    let mut esc_stage = raw_input_sized(1400.0, 900.0);
+    esc_stage.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (_, esc_stage_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, esc_stage, 0.016);
+    assert!(
+        !ws.servers[0].stage_fullscreen && ws.compact_mode,
+        "Escape must leave stage fullscreen before exiting compact mode"
+    );
+    assert!(
+        esc_stage_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::ToggleStageFullscreen)),
+        "Escape in stage fullscreen must emit ToggleStageFullscreen"
+    );
+
+    let mut esc_input = raw_input_sized(1400.0, 900.0);
+    esc_input.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (_, esc_acts) = run_shell_frame(&ctx, &mut shell, &mut ws, esc_input, 0.016);
+    assert!(!ws.compact_mode, "Escape must exit compact mode");
+    assert!(
+        esc_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::ToggleCompactMode)),
+        "Escape in compact mode must emit ToggleCompactMode"
+    );
+
+    // 6. Reduced motion toggles egui style animation_time from non-zero default to 0.0.
+    assert!(
+        ctx.global_style().animation_time > 0.0,
+        "animation_time should be non-zero when reduced motion is off"
+    );
+    ws.settings_draft.settings.reduce_motion = true;
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut ws,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert_eq!(
+        ctx.global_style().animation_time,
+        0.0,
+        "animation_time must be 0.0 when reduced motion is active"
+    );
+}

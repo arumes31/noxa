@@ -14,7 +14,13 @@ all-features = false
 yanked = "deny"
 unmaintained = "all"
 unsound = "all"
-ignore = []
+ignore = [
+    # Transitive Linux AT-SPI crates pulled by eframe/accesskit_winit -> accesskit_unix -> atspi -> zbus 5.
+    # Standalone crates were merged into zbus 6.0.0; informational unmaintained notices only, no vulnerability.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5 merged into zbus 6; transitive via eframe accesskit_unix -> atspi" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4 merged into zbus 6; transitive via eframe accesskit_unix -> atspi" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5 merged into zbus 6; transitive via eframe accesskit_unix -> atspi" },
+]
 
 [licenses]
 # Strict allow-list (cargo-deny v2 denies all unlisted licenses by default).

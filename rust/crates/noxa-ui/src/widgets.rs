@@ -13,7 +13,9 @@ use egui::{
     vec2,
 };
 
-use crate::animations::{AnimationClock, MODAL_FADE_IN_SECS, ToastSlideAnim};
+use crate::animations::{
+    AnimationClock, MODAL_FADE_IN_SECS, ToastSlideAnim, cubic_bezier_ease, cubic_bezier_ease_out,
+};
 use crate::model::{PresenceStatus, ToastItem, ToastTone, safe_clamp_f32};
 use crate::theme::{Theme, rgb};
 
@@ -1446,19 +1448,31 @@ pub fn search_input(
 const REDUCE_MOTION_CTX_KEY: &str = "noxa-reduce-motion-flag";
 
 /// Sync the active `reduce_motion` preference into `egui::Context` temp memory
-/// so stateless widgets (`toggle_switch`, `modal_frame`) honor it automatically.
+/// and `egui::Style::animation_time` so stateless widgets (`toggle_switch`,
+/// `modal_frame`, popups, and menus) honor it automatically.
 pub fn set_context_reduce_motion(ctx: &egui::Context, reduce_motion: bool) {
-    ctx.data_mut(|d| d.insert_temp(Id::unique(REDUCE_MOTION_CTX_KEY), reduce_motion));
+    let prev = ctx.data(|d| d.get_temp::<bool>(Id::unique(REDUCE_MOTION_CTX_KEY)));
+    if prev != Some(reduce_motion) {
+        ctx.data_mut(|d| d.insert_temp(Id::unique(REDUCE_MOTION_CTX_KEY), reduce_motion));
+        let anim_time = if reduce_motion {
+            0.0
+        } else {
+            egui::Style::default().animation_time
+        };
+        ctx.all_styles_mut(|style| {
+            style.animation_time = anim_time;
+        });
+    }
 }
 
-fn context_reduce_motion(ctx: &egui::Context) -> bool {
+pub(crate) fn context_reduce_motion(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
         d.get_temp::<bool>(Id::unique(REDUCE_MOTION_CTX_KEY))
             .unwrap_or(false)
     })
 }
 
-/// Arctic-style 42x24 pill toggle switch with smooth 150ms knob slide (`arctic-settings.css`).
+/// Arctic-style 42x24 pill toggle switch with 18px knob and 150ms CSS `ease` slide (`arctic-settings.css`).
 pub fn toggle_switch(ui: &mut Ui, theme: &Theme, checked: &mut bool, label: &str) -> Response {
     let c = &theme.colors;
     let (rect, mut resp) = ui.allocate_exact_size(vec2(42.0, 24.0), Sense::click());
@@ -1474,7 +1488,12 @@ pub fn toggle_switch(ui: &mut Ui, theme: &Theme, checked: &mut bool, label: &str
         } else {
             0.15
         };
-        let anim_t = ui.ctx().animate_bool_with_time(resp.id, *checked, dur);
+        let raw_t = ui.ctx().animate_bool_with_time(resp.id, *checked, dur);
+        let anim_t = if dur == 0.0 {
+            raw_t
+        } else {
+            cubic_bezier_ease(f64::from(raw_t))
+        };
         let bg = crate::theme::blend(c.bg_hover, c.accent, anim_t);
         let stroke = if *checked {
             Stroke::NONE
@@ -1489,7 +1508,7 @@ pub fn toggle_switch(ui: &mut Ui, theme: &Theme, checked: &mut bool, label: &str
         let knob_x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), anim_t);
         let knob_color = crate::theme::blend(c.text_dim, c.on_accent, anim_t);
         ui.painter()
-            .circle_filled(pos2(knob_x, rect.center().y), 8.5, knob_color);
+            .circle_filled(pos2(knob_x, rect.center().y), 9.0, knob_color);
     }
 
     resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -1788,8 +1807,8 @@ pub fn modal_frame_custom(
     let dialog_w = max_size.x.min((screen.width() - 32.0).max(300.0));
     let dialog_h = max_size.y.min((screen.height() - 32.0).max(240.0));
 
-    let opacity = if reduce_motion || context_reduce_motion(ctx) {
-        1.0
+    let (opacity, rise_y) = if reduce_motion || context_reduce_motion(ctx) {
+        (1.0, 0.0)
     } else {
         let now = ctx.input(|i| i.time);
         let pass = ctx.cumulative_pass_nr();
@@ -1805,9 +1824,11 @@ pub fn modal_frame_custom(
         let elapsed = (now - opened_at).max(0.0) as f32;
         if elapsed < MODAL_FADE_IN_SECS {
             ctx.request_repaint();
-            (elapsed / MODAL_FADE_IN_SECS).clamp(0.18, 1.0)
+            let eased =
+                cubic_bezier_ease_out(f64::from((elapsed / MODAL_FADE_IN_SECS).clamp(0.0, 1.0)));
+            (eased.clamp(0.0, 1.0), 4.0 * (1.0 - eased))
         } else {
-            1.0
+            (1.0, 0.0)
         }
     };
 
@@ -1822,17 +1843,25 @@ pub fn modal_frame_custom(
             offset: [0, 24],
             blur: 70,
             spread: 0,
-            color: Color32::from_black_alpha(if theme.id.is_dark() { 110 } else { 44 }),
+            color: Color32::from_black_alpha(if theme.id.is_dark() { 110 } else { 44 })
+                .gamma_multiply(opacity),
         })
         .inner_margin(egui::Margin::same(0));
 
-    let modal_resp = egui::Modal::new(Id::unique(id))
+    let modal_id = Id::unique(id);
+    let modal_area =
+        egui::Modal::default_area(modal_id).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, rise_y));
+    let modal_resp = egui::Modal::new(modal_id)
+        .area(modal_area)
         .backdrop_color(theme.colors.overlay_scrim.gamma_multiply(opacity))
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_min_width(dialog_w);
             ui.set_max_width(dialog_w);
             ui.set_max_height(dialog_h);
+            if opacity < 0.999 {
+                ui.multiply_opacity(opacity.max(0.01));
+            }
             named_region(ui, (id, "dialog"), Role::Dialog, accessible_title, |ui| {
                 add_contents(ui);
             });
@@ -1915,7 +1944,7 @@ pub fn toast_overlay(
                     ToastTone::Warn => theme.colors.warn,
                     ToastTone::Error => theme.colors.danger,
                 };
-                ui.add_space(4.0);
+                ui.add_space(4.0 + state.offset_y);
                 ui.horizontal(|ui| {
                     ui.add_space(state.offset_x);
                     egui::Frame::NONE

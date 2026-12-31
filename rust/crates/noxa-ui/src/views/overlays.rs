@@ -14,8 +14,8 @@ use crate::animations::{
     AnimationClock, CONNECT_QUIP_SWAP_SECS, CONNECT_SPLASH_IN_SECS, CONNECT_SPLASH_OUT_SECS,
     LogoChoreography, LogoPacketPart, UPDATE_INTRO_LETTER_DELAYS_SECS,
     UPDATE_INTRO_LETTER_DUR_SECS, UPDATE_INTRO_SLIDE_DELAY_SECS, UPDATE_INTRO_SLIDE_DUR_SECS,
-    call_link_spin_angle, cubic_bezier, logo_bar_meter, logo_comet_position, logo_geometry_cached,
-    place_logo_packet,
+    call_link_spin_angle, cubic_bezier, cubic_bezier_ease_out, logo_bar_meter, logo_comet_position,
+    logo_geometry_cached, place_logo_packet,
 };
 use crate::model::{
     CallConnectionPhase, ConnectSplashState, ConnectionOverlayState, UiAction, UiState,
@@ -307,13 +307,13 @@ pub fn render_connect_splash(
                     ui.painter()
                         .galley(pos2(center.x, title_y), title_galley.clone(), title_col);
 
-                    // Wrapped rotating playful quip (14px, 68% alpha, 320ms translateY(6px -> 0))
+                    // Wrapped rotating playful quip (14px, 68% alpha, 320ms CSS ease-out translateY(6px -> 0))
                     let quip = splash.current_quip();
                     let (quip_alpha, quip_dy) = if reduce {
                         (1.0, 0.0)
                     } else {
                         let t = (splash.quip_swap_elapsed / CONNECT_QUIP_SWAP_SECS).clamp(0.0, 1.0);
-                        let eased = 1.0 - (1.0 - t).powi(3);
+                        let eased = cubic_bezier_ease_out(f64::from(t));
                         (eased, 6.0 * (1.0 - eased))
                     };
                     let quip_max_w = (screen.width() * 0.9).clamp(160.0, 520.0);
@@ -326,11 +326,32 @@ pub fn render_connect_splash(
                     quip_job.wrap.max_width = quip_max_w;
                     quip_job.wrap.max_rows = 2;
                     let quip_galley = ui.painter().layout_job(quip_job);
-                    ui.painter().galley(
-                        pos2(center.x, title_y + title_galley.size().y + 10.0 + quip_dy),
-                        quip_galley,
-                        quip_col,
-                    );
+                    let quip_y = title_y + title_galley.size().y + 10.0 + quip_dy;
+                    ui.painter()
+                        .galley(pos2(center.x, quip_y), quip_galley.clone(), quip_col);
+
+                    // Show real settled connection stage (never timer-faked progress).
+                    if splash.settled {
+                        let stage_text = if splash.german {
+                            "Anmeldung abgeschlossen · Arbeitsbereich wird geladen…"
+                        } else {
+                            "Signed in · Loading workspace…"
+                        };
+                        let stage_col = palette.hi.gamma_multiply(0.75 * alpha);
+                        let mut stage_job = egui::text::LayoutJob::single_section(
+                            stage_text.to_owned(),
+                            egui::TextFormat::simple(theme.typography.body_font(12.0), stage_col),
+                        );
+                        stage_job.halign = egui::Align::Center;
+                        stage_job.wrap.max_width = (screen.width() * 0.9).clamp(160.0, 520.0);
+                        let stage_galley = ui.painter().layout_job(stage_job);
+                        let stage_y = quip_y + quip_galley.size().y + 16.0;
+                        ui.painter().galley(
+                            pos2(center.x - stage_galley.size().x * 0.5, stage_y),
+                            stage_galley,
+                            stage_col,
+                        );
+                    }
                 },
             );
         });
@@ -567,8 +588,9 @@ pub fn render_connection_overlay(
                         ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                             ui.add_space(((inner.height() - 170.0) * 0.35).max(4.0));
 
-                            let (title, body, countdown, reason, show_stop) = match overlay {
+                            let (stage_idx, title, body, countdown, reason, show_stop) = match overlay {
                                 ConnectionOverlayState::Checking => (
+                                    0u8,
                                     "Checking connection…",
                                     Some("Verifying server reachability before reconnecting."),
                                     None,
@@ -587,6 +609,7 @@ pub fn render_connection_overlay(
                                         )
                                     });
                                     (
+                                        1u8,
                                         "Reconnecting…",
                                         Some("Trying to restore the server session automatically."),
                                         cd,
@@ -595,6 +618,7 @@ pub fn render_connection_overlay(
                                     )
                                 }
                                 ConnectionOverlayState::Disconnected { reason } => (
+                                    2u8,
                                     "Server disconnected",
                                     Some("Loaded chat messages remain readable while offline."),
                                     None,
@@ -602,6 +626,43 @@ pub fn render_connection_overlay(
                                     false,
                                 ),
                             };
+
+                            // Compact 3-stage connection progress strip (`Checking` -> `Reconnecting` -> `Offline`)
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for (idx, label) in [(0u8, "Check"), (1u8, "Reconnect"), (2u8, "Offline")] {
+                                    let active = idx == stage_idx;
+                                    let tone_col = if active {
+                                        match idx {
+                                            0 => c.accent,
+                                            1 => c.warn,
+                                            _ => c.danger,
+                                        }
+                                    } else {
+                                        c.text_faint
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(if active {
+                                            tone_col.gamma_multiply(0.16)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if active { tone_col } else { c.border },
+                                        ))
+                                        .corner_radius(CornerRadius::same(99))
+                                        .inner_margin(egui::Margin::symmetric(7, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(label)
+                                                    .size(theme.typography.xs)
+                                                    .color(tone_col),
+                                            );
+                                        });
+                                }
+                            });
+                            ui.add_space(8.0);
 
                             ui.label(
                                 egui::RichText::new(title)
@@ -626,8 +687,10 @@ pub fn render_connection_overlay(
                             }
                             if let Some(reason_text) = reason.filter(|r| !r.trim().is_empty()) {
                                 ui.add_space(6.0);
+                                let safe_reason =
+                                    crate::views::login::redact_error_secrets(reason_text);
                                 ui.label(
-                                    egui::RichText::new(sanitize_display_text(reason_text))
+                                    egui::RichText::new(safe_reason)
                                         .size(theme.typography.sm)
                                         .color(c.text),
                                 );
