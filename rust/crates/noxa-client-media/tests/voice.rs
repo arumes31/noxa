@@ -3,7 +3,7 @@
 mod common;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -787,6 +787,8 @@ async fn lost_video_packets_are_sent_again_in_both_directions() {
             .watch_video("2", "1", "cam", publication, 1, session, true);
         assert!(watching.unwrap());
         let camera = one.handle.clone();
+        let bytes = Arc::new(AtomicUsize::new(6_000));
+        let size = Arc::clone(&bytes);
         // One keyframe a second: a loss that is not repaired freezes the rest.
         let filming = tokio::spawn(async move {
             let mut timer = tokio::time::interval(Duration::from_millis(33));
@@ -796,7 +798,7 @@ async fn lost_video_packets_are_sent_again_in_both_directions() {
                 let frame = EncodedFrame {
                     codec: Codec::Vp8,
                     rtp_timestamp: n * 3000,
-                    data: vp8(keyframe, (n % 251) as u8, 6_000).into(),
+                    data: vp8(keyframe, (n % 251) as u8, size.load(Ordering::Relaxed)).into(),
                     keyframe,
                     audio_level: None,
                 };
@@ -807,14 +809,20 @@ async fn lost_video_packets_are_sent_again_in_both_directions() {
         two.forget();
         let before = path.lost.load(Ordering::Relaxed);
         until("300 frames", 30, || two.heard(&one, Slot::Cam) >= 300).await;
-        filming.abort();
-        // The server's reports reach the bandwidth estimate.
-        let measured = one.handle.stats().borrow().available_outgoing_bitrate;
-        assert_ne!(measured, 1_000_000);
         let lost = path.lost.load(Ordering::Relaxed) - before;
-        let seen = two.seen.lock().unwrap();
-        let frames = seen.frames.iter().filter(|f| f.slot == Slot::Cam);
-        let times: Vec<u32> = frames.map(|f| f.rtp_timestamp / 3000).collect();
+        let times: Vec<u32> = {
+            let seen = two.seen.lock().unwrap();
+            let frames = seen.frames.iter().filter(|f| f.slot == Slot::Cam);
+            frames.map(|f| f.rtp_timestamp / 3000).collect()
+        };
+        // The server's reports reach the bandwidth estimate. It stays where it
+        // starts while the video needs less.
+        bytes.store(12_000, Ordering::Relaxed);
+        until("the estimate", 30, || {
+            one.handle.stats().borrow().available_outgoing_bitrate != 2_500_000
+        })
+        .await;
+        filming.abort();
         let missing = (times[times.len() - 1] - times[0] + 1) as usize - times.len();
         let seen = format!("uplink {uplink}: {lost} packets lost, {missing} frames missing");
         println!("{seen}");

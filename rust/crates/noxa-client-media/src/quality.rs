@@ -11,8 +11,7 @@ use noxa_nativesender::Ladder;
 
 pub use noxa_nativesender::Level;
 
-/// A new share does not start at its full bitrate.
-const START_BITRATE: i64 = 2_500_000;
+use crate::peer::START_BITRATE;
 
 /// The quality of one published camera or screen.
 pub struct VideoQuality {
@@ -149,6 +148,9 @@ mod tests {
         );
         quality.tick(now, Some(&capture));
         assert_eq!(capture.calls(), [], "there is no estimate yet");
+        // The first estimate of a connection keeps the full size.
+        quality.estimate(START_BITRATE, now, Some(&capture));
+        assert_eq!(capture.calls(), [Bitrate(2_125_000), Fps(30)]);
 
         quality.estimate(20_000_000, now, Some(&capture));
         let later = now + Duration::from_secs(8);
