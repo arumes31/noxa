@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use noxa_client::desktop::{FileSingleInstanceLock, UPDATE_SUPERVISOR_ARGUMENT};
 use noxa_client_updater::{
-    CancelToken, ChildProcess, Error, ProcessLauncher, UPDATE_HANDOVER_ENV,
-    UPDATE_READY_ADDRESS_ENV, UPDATE_READY_NONCE_ENV, UPDATE_RESTORED_ENV, UpdateReadiness,
-    confirm_update_readiness, hash_update_executable, sweep_stale_backups,
+    AppliedClientUpdate, CancelToken, ChildProcess, Error, ProcessLauncher, RecoveryManager,
+    UPDATE_HANDOVER_ENV, UPDATE_READY_ADDRESS_ENV, UPDATE_READY_NONCE_ENV, UPDATE_RESTORED_ENV,
+    UpdateReadiness, confirm_update_readiness, hash_update_executable,
 };
 use noxa_client_win32::{InstanceLink, ProcessIdentity, current_process_identity};
 use noxa_cmd_client::instance::instance_id;
@@ -369,6 +369,44 @@ async fn supervisor_starts_the_new_client_only_after_the_old_one_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn supervisor_leaves_the_old_client_running_without_the_install_lock() {
+    let dir = TempDir::new("locked");
+    let (target, previous) = install(&dir.0);
+    let (mut old, identity) = start_old(&previous);
+    let _other = noxa_client_updater::try_lock_target_install(&dir.0)
+        .unwrap()
+        .unwrap();
+    // The old client quits only once this acknowledgement arrives.
+    let armed = UpdateReadiness::bind().await.unwrap();
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&go_plan(&target, &previous, identity)).unwrap();
+    plan["armedAddress"] = armed.address().into();
+    plan["armedNonce"] = armed.nonce().into();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let launcher = Launcher {
+        starts: Arc::clone(&starts),
+        restored: AtomicUsize::new(0),
+        updated_role: "client",
+        failing_restores: 0,
+    };
+    let cancel = CancelToken::new();
+    let pid = u64::from(std::process::id());
+    let (result, acknowledged) = tokio::join!(
+        async {
+            let result = supervise(serde_json::to_vec(&plan).unwrap(), target, launcher).await;
+            cancel.cancel();
+            result
+        },
+        armed.wait(&cancel, pid),
+    );
+    let err = result.unwrap_err();
+    assert!(err.contains("another update is in progress"), "{err}");
+    assert!(acknowledged.is_err(), "the old client would quit now");
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert!(old.0.try_wait().unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn supervisor_refuses_another_process_as_the_old_client() {
     let dir = TempDir::new("identity");
     let (target, previous) = install(&dir.0);
@@ -429,18 +467,35 @@ fn leftovers_are_removed_but_never_a_running_or_locked_client() {
     std::fs::write(&failed, b"x").unwrap();
     std::fs::write(&unrelated, b"x").unwrap();
 
+    let recovery = RecoveryManager::new();
     let installing = noxa_client_updater::try_lock_target_install(&dir.0)
         .unwrap()
         .unwrap();
-    assert_eq!(sweep_stale_backups(&target), 0, "an update is in progress");
+    assert_eq!(
+        recovery.sweep_stale_backups(&target),
+        0,
+        "an update is in progress"
+    );
     drop(installing);
 
     let (old, _) = start_old(&previous);
-    assert_eq!(sweep_stale_backups(&target), 1);
+    assert_eq!(recovery.sweep_stale_backups(&target), 1);
     assert!(!failed.exists());
     assert!(previous.exists(), "a running client must keep its image");
 
     drop(old);
-    assert_eq!(sweep_stale_backups(&target), 1);
+    // Staged, but the user is still in a call.
+    recovery.set_pending_for_test(Some(AppliedClientUpdate {
+        target: target.clone(),
+        previous: previous.clone(),
+        old_hash: [0; 32],
+        new_hash: [0; 32],
+        handoff: false,
+        retain_failed_image: false,
+    }));
+    assert_eq!(recovery.sweep_stale_backups(&target), 0);
+    assert!(previous.exists(), "a rollback still needs it");
+    recovery.set_pending_for_test(None);
+    assert_eq!(recovery.sweep_stale_backups(&target), 1);
     assert!(target.exists() && unrelated.exists());
 }

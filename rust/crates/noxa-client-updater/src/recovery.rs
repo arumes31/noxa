@@ -239,6 +239,17 @@ impl RecoveryManager {
         self.pending.try_lock().ok().and_then(|g| g.clone())
     }
 
+    /// Removes updater-owned leftovers (`.noxa-previous-*.exe` and its `.failed`
+    /// twin) beside `target` and returns how many were deleted. The backup of an
+    /// update that still waits for its restart stays: a rollback needs it.
+    pub fn sweep_stale_backups(&self, target: &Path) -> usize {
+        // Held throughout, so no update is staged meanwhile.
+        let Ok(pending) = self.pending.try_lock() else {
+            return 0;
+        };
+        crate::cleanup::sweep_stale_backups(target, pending.as_ref().map(|p| p.previous.as_path()))
+    }
+
     /// Installs a pre-seeded pending update (primarily for recovery tests).
     pub fn set_pending_for_test(&self, pending: Option<AppliedClientUpdate>) {
         if let Ok(mut guard) = self.pending.try_lock() {

@@ -153,6 +153,27 @@ async fn update_waits_until_the_user_leaves_voice() {
 }
 
 #[tokio::test]
+async fn countdown_waits_until_the_window_is_visible() {
+    let mut f = staged("tray", |_| {});
+    f.host.hide_to_tray();
+    f.download_finished().await;
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 0, "nobody could see or cancel the countdown");
+
+    f.host.show_from_tray();
+    f.bridge.drain_events();
+    assert!(f.bridge.ui_state().updater.countdown_secs.is_some());
+    f.host.hide_to_tray();
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 0, "hidden again during the countdown");
+
+    f.host.show_from_tray();
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 1);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
 async fn joining_voice_stops_a_running_countdown() {
     let mut f = staged("join", |_| {});
     f.download_finished().await;

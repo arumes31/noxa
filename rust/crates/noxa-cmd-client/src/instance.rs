@@ -10,6 +10,7 @@ use std::time::Duration;
 use noxa_client::desktop::{
     FileSingleInstanceLock, SINGLE_INSTANCE_ADOPT_RETRY, SINGLE_INSTANCE_ID, SecondInstanceData,
 };
+use noxa_client_updater::UpdaterEngine;
 use noxa_client_win32::InstanceLink;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
@@ -112,10 +113,10 @@ pub(crate) async fn adopt_when_free(
 }
 
 /// Removes what earlier updates left beside the running executable.
-pub(crate) async fn sweep_update_leftovers() {
+pub(crate) async fn sweep_update_leftovers(updater: Arc<UpdaterEngine>) {
     tokio::time::sleep(BACKUP_SWEEP_DELAY).await;
-    let removed = tokio::task::spawn_blocking(|| {
-        std::env::current_exe().map_or(0, |exe| noxa_client_updater::sweep_stale_backups(&exe))
+    let removed = tokio::task::spawn_blocking(move || {
+        std::env::current_exe().map_or(0, |exe| updater.recovery().sweep_stale_backups(&exe))
     })
     .await
     .unwrap_or(0);

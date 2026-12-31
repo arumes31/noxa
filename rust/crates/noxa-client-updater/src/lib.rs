@@ -40,7 +40,7 @@ pub mod startup;
 pub mod url_policy;
 pub mod window;
 
-pub use cleanup::{canonical_executable, plain_windows_path, sweep_stale_backups};
+pub use cleanup::{canonical_executable, plain_windows_path};
 pub use commit::FileIdentity;
 pub use engine::{RestartHooks, UpdateInfo, UpdaterConfig, UpdaterEngine};
 pub use error::{Error, UPDATE_RESTORED_MESSAGE};

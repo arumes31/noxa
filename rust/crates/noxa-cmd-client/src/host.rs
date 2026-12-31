@@ -378,6 +378,8 @@ pub const MAX_SUPERVISOR_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// attempts to start a restored one (`updateHandoffTimeout` in the Go client).
 const SUPERVISOR_HANDOFF_TIMEOUT: Duration = Duration::from_secs(90);
 const RESTORED_START_ATTEMPTS: u32 = 6;
+/// The Go client waits 20 s for the acknowledgement, file checks included.
+const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod sha256_serde {
     use super::*;
@@ -674,6 +676,9 @@ pub async fn run_update_supervisor_with(
         }
     };
 
+    // Before the acknowledgement: without it the old client keeps running. Held
+    // until the outcome is known, so nobody touches the files checked below.
+    let _install_lock = lock_install_dir(expected_target_exe, INSTALL_LOCK_TIMEOUT).await?;
     let (target_canon, previous_canon) = plan.validate(expected_target_exe)?;
     // The old client renamed its running image to the backup, so its process
     // must report that path. Opened before the acknowledgement below, while the
@@ -702,11 +707,6 @@ pub async fn run_update_supervisor_with(
         }
         plan.validate_files(&target_canon, &previous_canon)?;
     }
-    // Held until the outcome is known, so no client removes the backup meanwhile.
-    let _install_lock = target_canon
-        .parent()
-        .and_then(|dir| try_lock_target_install(dir).ok().flatten());
-
     let recovery = RecoveryManager::new().with_exclusive_rename(renamer);
     recovery.set_pending_for_test(Some(AppliedClientUpdate {
         target: target_canon.clone(),
@@ -735,8 +735,15 @@ pub async fn run_update_supervisor_with(
         }
         Err(err @ UpdaterError::Restored { .. }) => {
             warn!(error = %err, "update supervisor: replacement rolled back, relaunching restored binary");
-            match launch_restored_client(&target_canon, plan.old_hash, base_env, launcher, timing)
-                .await
+            match launch_restored_client(
+                &target_canon,
+                plan.old_hash,
+                base_env,
+                launcher,
+                timing,
+                SUPERVISOR_HANDOFF_TIMEOUT,
+            )
+            .await
             {
                 Ok(()) => Err(format!(
                     "update supervisor failed: {err}; original app relaunched and confirmed ready"
@@ -753,6 +760,24 @@ pub async fn run_update_supervisor_with(
     }
 }
 
+async fn lock_install_dir(target: &Path, timeout: Duration) -> Result<std::fs::File, String> {
+    let dir = target
+        .parent()
+        .ok_or("update target has no parent directory")?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let reason = match try_lock_target_install(dir) {
+            Ok(Some(lock)) => return Ok(lock),
+            Ok(None) => "another update is in progress".to_owned(),
+            Err(err) => err.to_string(),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("lock the install folder: {reason}"));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Starts the restored client, up to six times with growing pauses: the failed
 /// one may still hold its data for a moment.
 async fn launch_restored_client(
@@ -761,8 +786,9 @@ async fn launch_restored_client(
     base_env: &[(String, String)],
     launcher: &dyn ProcessLauncher,
     timing: StartupVerificationConfig,
+    budget: Duration,
 ) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + SUPERVISOR_HANDOFF_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + budget;
     let mut attempt = 0;
     loop {
         let actual = hash_update_executable(target_canon)
@@ -771,6 +797,11 @@ async fn launch_restored_client(
             return Err("restored executable hash mismatch".to_owned());
         }
         attempt += 1;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let timing = StartupVerificationConfig {
+            startup_timeout: timing.startup_timeout.min(left),
+            ..timing
+        };
         let err = match launch_restored_attempt(target_canon, base_env, launcher, timing).await {
             Ok(()) => return Ok(()),
             // Never start a second client beside one that still runs.
@@ -1074,8 +1105,10 @@ where
             .await;
         });
     }
-    if cfg.data_dir.is_none() {
-        tokio::spawn(sweep_update_leftovers());
+    if cfg.data_dir.is_none()
+        && let Some(updater) = updater
+    {
+        tokio::spawn(sweep_update_leftovers(updater));
     }
 
     let bridge = ClientUiBridge::new(bridge_cfg);
@@ -1570,6 +1603,7 @@ pub async fn dispatch_cli<S: AsRef<str>>(argv: &[S], out: &mut impl Write) -> Re
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::{
         BridgeConfig, ClientUiBridge, DesktopWindowHost, HeadlessWindowHost,
@@ -1585,6 +1619,65 @@ mod tests {
             err.contains("not supported on this platform"),
             "unexpected error: {err}"
         );
+    }
+
+    struct SilentClient;
+
+    impl noxa_client_updater::ChildProcess for SilentClient {
+        fn pid(&self) -> u64 {
+            1
+        }
+        fn wait<'a>(
+            &'a mut self,
+        ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<i32>> + Send + 'a>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(1)
+            })
+        }
+        fn kill<'a>(
+            &'a mut self,
+        ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct SilentLauncher;
+
+    impl noxa_client_updater::ProcessLauncher for SilentLauncher {
+        fn spawn(
+            &self,
+            _exe: &std::path::Path,
+            _env: &[(String, String)],
+        ) -> Result<Box<dyn noxa_client_updater::ChildProcess>, noxa_client_updater::Error>
+        {
+            Ok(Box::new(SilentClient))
+        }
+    }
+
+    #[tokio::test]
+    async fn one_silent_restored_client_cannot_use_more_than_the_whole_budget() {
+        let exe = std::env::temp_dir().join(format!("noxa-budget-{}", std::process::id()));
+        std::fs::write(&exe, b"old").unwrap();
+        let hash = noxa_client_updater::hash_update_executable(&exe).unwrap();
+        let timing = noxa_client_updater::StartupVerificationConfig {
+            startup_timeout: Duration::from_secs(600),
+            startup_stability: Duration::ZERO,
+            stop_timeout: Duration::from_secs(5),
+        };
+        let err = super::launch_restored_client(
+            &exe,
+            hash,
+            &[],
+            &SilentLauncher,
+            timing,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        std::fs::remove_file(&exe).unwrap();
+        // Without the limit the client ends by itself first.
+        assert!(err.contains("did not confirm startup"), "{err}");
     }
 
     #[test]

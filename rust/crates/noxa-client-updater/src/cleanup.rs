@@ -221,15 +221,14 @@ pub fn finish_update_backup_cleanup(
     }
 }
 
-/// Removes updater-owned leftovers (`.noxa-previous-*.exe` and its `.failed`
-/// twin) beside `target` and returns how many were deleted.
+/// Body of [`crate::RecoveryManager::sweep_stale_backups`]; spares `keep`.
 ///
 /// A client that updates itself still runs from its backup when the replacement
 /// becomes ready, so that backup can only be removed later. Call this only once
 /// the current start is confirmed. It does nothing while an installation or an
 /// update supervisor holds the install lock; Windows refuses to delete an image
 /// that is still running.
-pub fn sweep_stale_backups(target: &Path) -> usize {
+pub(crate) fn sweep_stale_backups(target: &Path, keep: Option<&Path>) -> usize {
     let Ok(target) = canonical_executable(target) else {
         return 0;
     };
@@ -249,6 +248,7 @@ pub fn sweep_stale_backups(target: &Path) -> usize {
                         .unwrap_or(n)
                         .ends_with(BACKUP_SUFFIX)
             }) && !same_update_path(path, &target)
+                && !keep.is_some_and(|keep| same_update_path(path, keep))
         })
         .collect();
     if entries.is_empty() {

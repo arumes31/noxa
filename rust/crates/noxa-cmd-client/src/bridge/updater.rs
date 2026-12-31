@@ -323,10 +323,14 @@ impl ClientUiBridge {
             return;
         }
         let in_call = self.in_voice_or_call();
+        // The old client ran the countdown in a hidden window too, but it signed
+        // the user in again afterwards. Without that, let them see it first.
+        let unseen =
+            self.update_session.is_none() && (self.host.is_hidden() || self.host.is_minimized());
         self.ui_state.updater.restart_waits_for_call = in_call;
         let now = Instant::now();
         match self.update_restart {
-            _ if in_call => {
+            _ if in_call || unseen => {
                 self.update_restart = UpdateRestart::Waiting;
                 self.ui_state.updater.countdown_secs = None;
             }
