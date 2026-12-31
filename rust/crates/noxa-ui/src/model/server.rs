@@ -328,6 +328,15 @@ pub struct ServerTabState {
 }
 
 impl ServerTabState {
+    /// The tab came into view: its badge starts again from zero.
+    pub fn clear_unread(&mut self) {
+        self.unread_count = 0;
+        self.has_mention = false;
+        for dm in &mut self.dm_conversations {
+            dm.counted_unread = 0;
+        }
+    }
+
     /// `false` only when the server said that the user may not kick.
     pub const fn may_kick(&self) -> bool {
         match self.moderation_rights {

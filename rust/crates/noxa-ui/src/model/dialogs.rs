@@ -171,6 +171,9 @@ pub enum StatusExpiry {
     Keep(i64),
 }
 
+/// The server refuses a longer text of a status or a poke.
+pub const MAX_SHORT_MESSAGE_BYTES: usize = 200;
+
 pub const MAX_STATUS_MINUTES: i64 = 7 * 24 * 60;
 
 impl StatusExpiry {

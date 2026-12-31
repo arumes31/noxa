@@ -153,8 +153,7 @@ impl ClientUiBridge {
         for srv in &mut self.ui_state.servers {
             for dm in &mut srv.dm_conversations {
                 if !dm.is_group && (dm.peer_uid == uid || dm.id == uid) {
-                    srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
-                    dm.unread_count = 0;
+                    srv.unread_count = srv.unread_count.saturating_sub(dm.take_unread());
                     closed.push((srv.tab_id.clone(), ChatScope::Dm(dm.id.clone())));
                 }
             }

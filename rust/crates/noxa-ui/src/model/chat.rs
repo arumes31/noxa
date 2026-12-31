@@ -171,10 +171,22 @@ pub struct DmConversationItem {
     pub last_preview: String,
     pub last_timestamp: String,
     pub unread_count: u32,
+    /// The part of a group's unread messages the server's count contains.
+    #[serde(default)]
+    pub counted_unread: u32,
     pub e2ee_state: E2eeBadgeState,
     pub typing_peers: Vec<String>,
     pub disappearing_ttl_secs: Option<u64>,
     /// Newest group message each member has seen, by unique ID.
     #[serde(default)]
     pub seen_message_ids: BTreeMap<String, i64>,
+}
+
+impl DmConversationItem {
+    /// Everything was read; returns what to take out of the server's count.
+    pub fn take_unread(&mut self) -> u32 {
+        let counted = std::mem::take(&mut self.counted_unread);
+        let unread = std::mem::take(&mut self.unread_count);
+        if self.is_group { counted } else { unread }
+    }
 }
