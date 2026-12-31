@@ -1110,23 +1110,28 @@ fn retention_boundaries_abandoned_unsafe_manifest_symlink_and_batch_resume() {
     let cr4 = Arc::new(ChannelRecorder::new(test_config(dir4.path()), None));
     let (bname, bfiles) =
         write_retained_capture(dir4.path(), 1, now.add(-31 * day), MAX_PRUNE_FILES + 2);
-    cr4.prune_expired_recordings(&CancelToken::new(), now)
-        .unwrap();
-    let remaining = bfiles
-        .iter()
-        .filter(|f| dir4.path().join(f).exists())
-        .count();
-    assert_eq!(remaining, 3);
+    // One call also looks at 128 directory entries only, in any order, so it
+    // may take a second call to find the manifest.
+    let prune_to_next_deletion = || {
+        let count = || {
+            bfiles
+                .iter()
+                .filter(|f| dir4.path().join(f).exists())
+                .count()
+        };
+        let before = count();
+        for _ in 0..3 {
+            cr4.prune_expired_recordings(&CancelToken::new(), now)
+                .unwrap();
+            if count() < before {
+                break;
+            }
+        }
+        count()
+    };
+    assert_eq!(prune_to_next_deletion(), 3);
     assert!(dir4.path().join(&bname).exists());
-    cr4.prune_expired_recordings(&CancelToken::new(), now)
-        .unwrap();
-    assert_eq!(
-        bfiles
-            .iter()
-            .filter(|f| dir4.path().join(f).exists())
-            .count(),
-        0
-    );
+    assert_eq!(prune_to_next_deletion(), 0);
 
     // Root replacement detected between batches
     let dir5 = TempDir::new("ret-replace");
