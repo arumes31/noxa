@@ -362,7 +362,14 @@ pub(super) fn render_dm_bubble_row(
             // Right-click context menu on DM bubbles (no Open Thread in DM view)
             frame_resp.container_context_menu(|ui| {
                 let mut ignored_thread = None;
-                render_message_context_menu(ui, msg, false, actions, &mut ignored_thread);
+                render_message_context_menu(
+                    ui,
+                    msg,
+                    false,
+                    msg.can_delete(),
+                    actions,
+                    &mut ignored_thread,
+                );
             });
         });
     });
@@ -378,6 +385,7 @@ pub(super) fn render_channel_message_row(
     msg: &ChatMessageItem,
     grouped: bool,
     allow_thread_drawer: bool,
+    can_delete: bool,
     mut link: LinkContext<'_>,
     actions: &mut Vec<UiAction>,
     _anim: &AnimationClock,
@@ -639,7 +647,7 @@ pub(super) fn render_channel_message_row(
         let btn_count = 5
             + usize::from(allow_thread_drawer)
             + usize::from(msg.can_edit())
-            + usize::from(msg.can_delete());
+            + usize::from(can_delete);
         let bar_w = (btn_count as f32) * 26.0 + 8.0;
         let bar_rect = Rect::from_min_size(
             pos2(
@@ -788,7 +796,7 @@ pub(super) fn render_channel_message_row(
                         }
                     }
 
-                    if msg.can_delete() {
+                    if can_delete {
                         let del_r = icon_button_sized_visible(
                             ui,
                             theme,
@@ -808,7 +816,14 @@ pub(super) fn render_channel_message_row(
             });
 
         frame_resp.container_context_menu(|ui| {
-            render_message_context_menu(ui, msg, allow_thread_drawer, actions, open_thread_local);
+            render_message_context_menu(
+                ui,
+                msg,
+                allow_thread_drawer,
+                can_delete,
+                actions,
+                open_thread_local,
+            );
         });
 
         let now_hovered = ui.rect_contains_pointer(frame_resp.rect);
@@ -827,6 +842,7 @@ fn render_message_context_menu(
     ui: &mut Ui,
     msg: &ChatMessageItem,
     allow_thread_drawer: bool,
+    can_delete: bool,
     actions: &mut Vec<UiAction>,
     open_thread_local: &mut Option<u64>,
 ) {
@@ -872,7 +888,7 @@ fn render_message_context_menu(
         start_editing(ui, msg);
         ui.close();
     }
-    if msg.can_delete() {
+    if can_delete {
         ui.separator();
         if ui.button("Delete Message").clicked() {
             actions.push(UiAction::DeleteMessage(msg.id));

@@ -145,6 +145,11 @@ impl ChatMessageItem {
         self.is_self && !self.is_system && !self.read_only
     }
 
+    /// A message of somebody else that a moderator of the channel may delete.
+    pub fn can_moderate(&self) -> bool {
+        !self.is_self && !self.is_system && !self.read_only
+    }
+
     /// The text of a poll or an attachment is not all there is to the message.
     pub fn can_edit(&self) -> bool {
         self.can_delete() && self.poll.is_none() && self.attachments.is_empty()

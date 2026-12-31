@@ -314,6 +314,8 @@ pub struct ClientUiBridge {
     saved: saved_messages::SavedMessages,
     channel_history_loaded: HashSet<(String, i64)>,
     subscriptions_asked: HashSet<(String, i64)>,
+    /// The channel opened last; opening another one asks again.
+    message_rights_asked: Option<(String, i64)>,
     channel_history_in_flight: HashSet<(String, i64)>,
     preview_queues: HashMap<String, previews::PreviewQueue>,
     dm_history_loaded_tabs: HashSet<String>,
@@ -786,6 +788,7 @@ impl ClientUiBridge {
             saved: Default::default(),
             channel_history_loaded: HashSet::new(),
             subscriptions_asked: HashSet::new(),
+            message_rights_asked: None,
             channel_history_in_flight: HashSet::new(),
             preview_queues: HashMap::new(),
             dm_history_loaded_tabs: HashSet::new(),
