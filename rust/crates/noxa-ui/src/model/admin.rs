@@ -1,0 +1,90 @@
+//! Administration panel tabs, rows and panel state.
+
+use serde::{Deserialize, Serialize};
+
+/// Admin / server management modal tab.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdminTab {
+    #[default]
+    Roles,
+    Moderation,
+    AuditLog,
+    Webhooks,
+    ChannelInvites,
+}
+
+impl AdminTab {
+    pub const ALL: &'static [AdminTab] = &[
+        Self::Roles,
+        Self::Moderation,
+        Self::AuditLog,
+        Self::Webhooks,
+        Self::ChannelInvites,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Roles => "Roles",
+            Self::Moderation => "Moderation",
+            Self::AuditLog => "Audit Log",
+            Self::Webhooks => "Webhooks",
+            Self::ChannelInvites => "Channel Invites",
+        }
+    }
+}
+
+/// Editable role summary in the Admin panel.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRoleEntry {
+    pub id: String,
+    pub name: String,
+    pub color_hex: String,
+    pub member_count: u32,
+    pub capabilities: Vec<(String, bool)>,
+}
+
+/// Active ban entry in the Moderation tab.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BanEntry {
+    pub id: String,
+    pub target_name: String,
+    pub reason: String,
+    pub expires_at: String,
+}
+
+/// Audit log row in the Admin panel.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub timestamp: String,
+    pub actor: String,
+    pub action: String,
+    pub detail: String,
+}
+
+/// Webhook summary in the Admin panel.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookEntry {
+    pub id: String,
+    pub name: String,
+    pub channel_name: String,
+    pub enabled: bool,
+}
+
+/// Admin / Roles / Moderation / Audit / Webhooks / Invites modal state.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPanelState {
+    pub active_tab: AdminTab,
+    pub roles: Vec<AdminRoleEntry>,
+    pub selected_role_id: Option<String>,
+    pub bans: Vec<BanEntry>,
+    pub ban_filter: String,
+    pub audit_entries: Vec<AuditLogEntry>,
+    pub audit_filter: String,
+    pub webhooks: Vec<WebhookEntry>,
+    pub new_webhook_name: String,
+    pub invite_channel_id: i64,
+    pub invite_access_kind: String,
+    pub invite_url: String,
+    pub invite_active: bool,
+    pub status_message: Option<String>,
+}

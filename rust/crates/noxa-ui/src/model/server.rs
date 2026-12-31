@@ -1,0 +1,247 @@
+//! One server tab: connection, channel tree, members and per-tab view state.
+
+use super::call::{ActiveCallState, StageLayout, StageSideTab, VideoTileState};
+use super::chat::{ChatMessageItem, DmConversationItem, ReplyPreview};
+use serde::{Deserialize, Serialize};
+
+/// Connection quality bucket matching `app-shell.css` & `ui-egui` spike.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionQuality {
+    #[default]
+    Unknown,
+    Good,
+    Fair,
+    Poor,
+}
+
+impl ConnectionQuality {
+    /// Classify a round-trip latency in milliseconds (`<100` good, `<250` fair, else poor).
+    pub const fn from_latency_ms(ms: Option<u32>) -> Self {
+        match ms {
+            None => Self::Unknown,
+            Some(0..=99) => Self::Good,
+            Some(100..=249) => Self::Fair,
+            Some(_) => Self::Poor,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Good => "good",
+            Self::Fair => "fair",
+            Self::Poor => "poor",
+        }
+    }
+}
+
+/// User online presence state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PresenceStatus {
+    #[default]
+    Online,
+    Away,
+    Busy,
+    Offline,
+}
+
+/// Kind of channel in the sidebar tree.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelKind {
+    #[default]
+    Voice,
+    Text,
+}
+
+/// One node in the server channel tree.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelTreeItem {
+    pub id: i64,
+    pub parent_id: i64,
+    pub name: String,
+    pub topic: String,
+    pub kind: ChannelKind,
+    pub depth: u8,
+    pub collapsed: bool,
+    pub locked: bool,
+    pub password_protected: bool,
+    pub recording: bool,
+    pub unread_count: u32,
+    pub mention_count: u32,
+    pub user_limit: u32,
+    pub is_current_voice: bool,
+    #[serde(default)]
+    pub access_denied: bool,
+    #[serde(default)]
+    pub slow_mode_secs: u32,
+    #[serde(default)]
+    pub system_kind: String,
+}
+
+/// One member in the server roster.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberEntry {
+    pub unique_id: String,
+    #[serde(default)]
+    pub client_id: String,
+    pub nickname: String,
+    pub avatar_initials: String,
+    pub avatar_color_hex: String,
+    pub presence: PresenceStatus,
+    pub voice_channel_id: i64,
+    pub muted: bool,
+    #[serde(default)]
+    pub server_muted: bool,
+    pub deafened: bool,
+    pub speaking: bool,
+    pub streaming: bool,
+    pub watching_stream: bool,
+    pub connecting: bool,
+    pub key_pending: bool,
+    pub role_name: String,
+    pub role_color_hex: String,
+    pub is_self: bool,
+}
+
+/// Connection-lost / reconnecting overlay state (`connection-overlay.css`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ConnectionOverlayState {
+    Checking,
+    Reconnecting {
+        attempt: u32,
+        next_retry_secs: Option<f32>,
+    },
+    Disconnected {
+        reason: Option<String>,
+    },
+}
+
+/// Active view mode for the center workspace pane.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CenterViewMode {
+    #[default]
+    ChannelChat,
+    ChannelFiles,
+    DirectMessages,
+    Stage,
+}
+
+/// Scope target selector in the chat composer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComposerScope {
+    #[default]
+    Channel,
+    Server,
+    Direct,
+}
+
+impl ComposerScope {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Channel => "This channel",
+            Self::Server => "Entire server",
+            Self::Direct => "Direct message",
+        }
+    }
+}
+
+/// Sort column for the 5-column channel File Browser (`files.css`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileSortColumn {
+    #[default]
+    Name,
+    Kind,
+    Size,
+    Encrypted,
+}
+
+/// State of one connected (or connecting) server tab.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerTabState {
+    pub tab_id: String,
+    pub label: String,
+    pub addr: String,
+    pub nickname: String,
+    pub server_summary: String,
+    pub server_version: String,
+    pub connected: bool,
+    pub reconnecting: bool,
+    pub connection_overlay: Option<ConnectionOverlayState>,
+    pub latency_ms: Option<u32>,
+    pub unread_count: u32,
+    pub has_mention: bool,
+    pub center_mode: CenterViewMode,
+    pub active_channel_id: i64,
+    pub voice_channel_id: i64,
+    pub active_dm_id: Option<String>,
+    pub selected_member_uid: Option<String>,
+    pub channel_filter: String,
+    #[serde(default)]
+    pub tree_tools_open: bool,
+    pub dm_filter: String,
+    pub file_search_query: String,
+    pub file_sort_col: FileSortColumn,
+    pub file_sort_desc: bool,
+    pub chat_search_query: String,
+    pub chat_search_open: bool,
+    pub pinned_only: bool,
+    pub saved_only: bool,
+    pub active_thread_msg_id: Option<u64>,
+    pub details_open: bool,
+    pub composer_text: String,
+    pub composer_scope: ComposerScope,
+    pub reply_to: Option<ReplyPreview>,
+    #[serde(default)]
+    pub editing_msg_id: Option<u64>,
+    #[serde(default)]
+    pub editing_msg_text: String,
+    #[serde(default)]
+    pub highlighted_msg_id: Option<u64>,
+    #[serde(default)]
+    pub channel_typing_peers: Vec<String>,
+    pub send_error: Option<String>,
+    #[serde(skip)]
+    pub last_submitted_draft: Option<(String, Option<ReplyPreview>)>,
+    pub stage_layout: StageLayout,
+    pub stage_fullscreen: bool,
+    pub stage_split_ratio: f32,
+    pub stage_side_panel_collapsed: bool,
+    pub stage_side_tab: StageSideTab,
+    pub channels: Vec<ChannelTreeItem>,
+    pub members: Vec<MemberEntry>,
+    pub messages: Vec<ChatMessageItem>,
+    pub dm_conversations: Vec<DmConversationItem>,
+    pub active_call: Option<ActiveCallState>,
+    pub video_tiles: Vec<VideoTileState>,
+}
+
+impl ServerTabState {
+    /// Connection quality derived from current RTT latency.
+    pub const fn quality(&self) -> ConnectionQuality {
+        ConnectionQuality::from_latency_ms(self.latency_ms)
+    }
+
+    /// Look up the currently open channel item.
+    pub fn active_channel(&self) -> Option<&ChannelTreeItem> {
+        self.channels
+            .iter()
+            .find(|c| c.id == self.active_channel_id)
+    }
+
+    /// Look up the currently selected DM conversation.
+    pub fn active_dm(&self) -> Option<&DmConversationItem> {
+        let id = self.active_dm_id.as_deref()?;
+        self.dm_conversations.iter().find(|d| d.id == id)
+    }
+
+    /// Restore a failed message draft and reply target without overwriting text
+    /// the user has already started typing since the failed submission.
+    pub fn restore_failed_send(&mut self, text: String, reply_to: Option<ReplyPreview>) {
+        if self.composer_text.trim().is_empty() {
+            self.composer_text = text;
+        }
+        if self.reply_to.is_none() {
+            self.reply_to = reply_to;
+        }
+    }
+}

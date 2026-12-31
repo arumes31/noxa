@@ -1,0 +1,401 @@
+//! Virtualized message log (row-height cache) with typing, send-error and composer panel.
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+use egui::{Id, ScrollArea, Ui, accesskit::Role};
+
+use super::composer::render_composer;
+use super::dm::render_arctic_typing_bubble;
+use super::message_row::{render_channel_message_row, render_dm_bubble_row};
+use crate::animations::AnimationClock;
+use crate::model::{
+    CenterViewMode, ChatMessageItem, ComposerScope, ServerTabState, UiAction, sanitize_display_text,
+};
+use crate::theme::Theme;
+use crate::widgets::{ButtonVariant, button};
+
+/// Per-conversation measured row-height cache for variable-height virtualization.
+#[derive(Clone, Default)]
+struct ChatHeightCache {
+    last_width: f32,
+    heights: HashMap<u64, (u64, f32)>,
+}
+
+fn message_layout_fingerprint(msg: &ChatMessageItem, grouped: bool, bubble_mode: bool) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    msg.is_system.hash(&mut h);
+    grouped.hash(&mut h);
+    bubble_mode.hash(&mut h);
+    msg.text.len().hash(&mut h);
+    msg.edited.hash(&mut h);
+    msg.pinned.hash(&mut h);
+    msg.saved.hash(&mut h);
+    msg.reply_to.is_some().hash(&mut h);
+    msg.attachments.len().hash(&mut h);
+    for a in &msg.attachments {
+        (a.upload_progress.is_some() || a.download_progress.is_some()).hash(&mut h);
+        a.is_voice_note.hash(&mut h);
+    }
+    msg.poll.as_ref().map(|p| p.options.len()).hash(&mut h);
+    msg.link_preview.is_some().hash(&mut h);
+    msg.reactions.len().hash(&mut h);
+    (msg.thread_count > 0).hash(&mut h);
+    h.finish()
+}
+
+fn estimate_message_height(
+    msg: &ChatMessageItem,
+    row_width: f32,
+    theme: &Theme,
+    grouped: bool,
+    bubble_mode: bool,
+) -> f32 {
+    let gap = if grouped { 2.0 } else { theme.spacing.row_gap };
+    if msg.is_system {
+        return 24.0 + gap;
+    }
+    let effective_w = if bubble_mode {
+        (row_width * 0.72).clamp(160.0, 580.0)
+    } else {
+        (row_width - 76.0).max(160.0)
+    };
+    let avg_char_w = (theme.typography.body * 0.52).max(5.5);
+    let chars_per_line = (effective_w / avg_char_w).max(16.0);
+    let line_h = theme.typography.body * 1.45;
+    let explicit_lines = msg
+        .text
+        .split('\n')
+        .map(|seg| ((seg.chars().count().max(1) as f32) / chars_per_line).ceil())
+        .sum::<f32>()
+        .max(1.0);
+
+    let base_h = if bubble_mode {
+        40.0
+    } else if grouped {
+        14.0
+    } else {
+        42.0
+    };
+    let mut h = base_h + explicit_lines * line_h;
+    if msg.reply_to.is_some() {
+        h += 24.0;
+    }
+    for att in &msg.attachments {
+        h += if att.is_voice_note { 54.0 } else { 62.0 };
+        if att.upload_progress.is_some() || att.download_progress.is_some() {
+            h += 20.0;
+        }
+    }
+    if let Some(poll) = &msg.poll {
+        h += 44.0 + (poll.options.len() as f32) * 38.0;
+    }
+    if msg.link_preview.is_some() {
+        h += 120.0;
+    }
+    if !msg.reactions.is_empty() || msg.thread_count > 0 {
+        h += 36.0;
+    }
+    h + gap
+}
+
+/// Shared virtualized message list + typing indicator + send-error banner + composer.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_chat_body_and_composer(
+    ui: &mut Ui,
+    theme: &Theme,
+    srv: &mut ServerTabState,
+    actions: &mut Vec<UiAction>,
+    anim: &AnimationClock,
+    bubble_mode: bool,
+    embedded: bool,
+    allow_thread_drawer: bool,
+) {
+    let c = &theme.colors;
+
+    // Reserve composer at the bottom via stable Panel::bottom ID so toggling Reply
+    // or send errors never drops TextEdit focus, cursor, or undo state.
+    let typing_active = bubble_mode
+        && srv
+            .active_dm()
+            .is_some_and(|dm| !dm.typing_peers.is_empty());
+    let composer_default_h = 76.0
+        + if srv.reply_to.is_some() { 34.0 } else { 0.0 }
+        + if srv.send_error.is_some() { 32.0 } else { 0.0 }
+        + if typing_active { 30.0 } else { 0.0 };
+    let composer_panel_id = Id::unique(("noxa-chat-composer-panel", embedded));
+    egui::Panel::bottom(composer_panel_id)
+        .default_size(composer_default_h)
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            // 3-dot Arctic DM typing indicator (`arctic-dm.css #chat-typing`)
+            if bubble_mode
+                && let Some(dm) = srv.active_dm()
+                && !dm.typing_peers.is_empty()
+            {
+                render_arctic_typing_bubble(ui, theme, &dm.typing_peers);
+            }
+
+            // Send-error banner with non-destructive Restore Draft
+            if let Some(err) = srv.send_error.clone() {
+                let safe_err = sanitize_display_text(&err);
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(16, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&safe_err)
+                                    .size(theme.typography.sm)
+                                    .color(c.danger),
+                            );
+                            if srv.last_submitted_draft.is_some()
+                                && button(ui, theme, "Restore Draft", ButtonVariant::Secondary)
+                                    .clicked()
+                                && let Some((draft_text, draft_reply)) =
+                                    srv.last_submitted_draft.take()
+                            {
+                                srv.restore_failed_send(draft_text, draft_reply);
+                                srv.send_error = None;
+                            }
+                        });
+                    });
+            }
+
+            render_composer(ui, theme, srv, actions, embedded);
+        });
+
+    let log_height = ui.available_height().max(80.0);
+
+    // Apply inline search query ONLY while the search bar is open, and scope channel
+    // pinned/saved filters strictly to channel chat (never silently hiding DM messages).
+    let active_query = if srv.chat_search_open && !embedded {
+        srv.chat_search_query.trim().to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let apply_pin_save_filters = !embedded && !bubble_mode;
+    let needs_filter =
+        (apply_pin_save_filters && (srv.pinned_only || srv.saved_only)) || !active_query.is_empty();
+
+    let filtered_indices: Option<Vec<usize>> = if needs_filter {
+        Some(
+            srv.messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    if apply_pin_save_filters && srv.pinned_only && !m.pinned {
+                        return false;
+                    }
+                    if apply_pin_save_filters && srv.saved_only && !m.saved {
+                        return false;
+                    }
+                    if !active_query.is_empty()
+                        && !m.text.to_ascii_lowercase().contains(&active_query)
+                        && !m.author_name.to_ascii_lowercase().contains(&active_query)
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .map(|(i, _)| i)
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let visible_count = filtered_indices
+        .as_ref()
+        .map_or(srv.messages.len(), Vec::len);
+
+    // Variable-height virtualized chat log with measured & cached per-row heights.
+    let cache_id = Id::unique((
+        "chat-row-heights",
+        embedded,
+        bubble_mode,
+        srv.tab_id.as_str(),
+        srv.active_channel_id,
+        srv.active_dm_id.as_deref().unwrap_or(""),
+    ));
+    let h_margin: i8 = if embedded { 10 } else { 24 };
+    let row_width = (ui.available_width() - f32::from(h_margin) * 2.0).max(160.0);
+    let mut cache = ui
+        .ctx()
+        .data(|d| d.get_temp::<ChatHeightCache>(cache_id).unwrap_or_default());
+    if (cache.last_width - row_width).abs() > 1.0 {
+        cache.heights.clear();
+        cache.last_width = row_width;
+    }
+
+    let is_grouped_at = |pos: usize| -> bool {
+        if bubble_mode || pos == 0 {
+            return false;
+        }
+        let cur_idx = filtered_indices.as_ref().map_or(pos, |v| v[pos]);
+        let prev_idx = filtered_indices.as_ref().map_or(pos - 1, |v| v[pos - 1]);
+        let cur = &srv.messages[cur_idx];
+        let prev = &srv.messages[prev_idx];
+        let same_window = if cur.sent_at_ms > 0 && prev.sent_at_ms > 0 {
+            let delta = (cur.sent_at_ms - prev.sent_at_ms).abs();
+            let same_day =
+                cur.sent_at_ms.div_euclid(86_400_000) == prev.sent_at_ms.div_euclid(86_400_000);
+            same_day && delta <= 300_000
+        } else {
+            !cur.timestamp.is_empty() && cur.timestamp == prev.timestamp
+        };
+        !cur.is_system
+            && !prev.is_system
+            && cur.reply_to.is_none()
+            && !cur.author_uid.is_empty()
+            && cur.author_uid == prev.author_uid
+            && cur.e2ee_state == prev.e2ee_state
+            && same_window
+    };
+
+    let mut offsets = Vec::with_capacity(visible_count + 1);
+    offsets.push(0.0_f32);
+    for pos in 0..visible_count {
+        let msg_idx = filtered_indices.as_ref().map_or(pos, |v| v[pos]);
+        let msg = &srv.messages[msg_idx];
+        let grouped = is_grouped_at(pos);
+        let fp = message_layout_fingerprint(msg, grouped, bubble_mode);
+        let h = cache
+            .heights
+            .get(&msg.id)
+            .and_then(|&(cached_fp, cached_h)| (cached_fp == fp).then_some(cached_h))
+            .unwrap_or_else(|| {
+                estimate_message_height(msg, row_width, theme, grouped, bubble_mode)
+            });
+        let next = offsets.last().copied().unwrap_or(0.0) + h;
+        offsets.push(next);
+    }
+    let total_height = offsets.last().copied().unwrap_or(0.0);
+
+    let list_builder = egui::UiBuilder::new()
+        .id_salt(if embedded {
+            "embedded-chat-log"
+        } else {
+            "virtual-chat-log"
+        })
+        .accessibility_role(Role::List)
+        .accessibility_label("Message history");
+
+    let mut height_changed = false;
+    let mut open_thread_local: Option<u64> = None;
+
+    ui.scope_builder(list_builder, |ui| {
+        ScrollArea::vertical()
+            .id_salt(if embedded {
+                "embedded-chat-log-scroll"
+            } else {
+                "chat-log-scroll"
+            })
+            .max_height(log_height)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show_viewport(ui, |ui, viewport| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(h_margin, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(row_width);
+                        if visible_count == 0 {
+                            let has_filter = !srv.chat_search_query.trim().is_empty();
+                            let empty_msg = if has_filter {
+                                "No messages match your search."
+                            } else if srv.center_mode == CenterViewMode::DirectMessages {
+                                if srv.active_dm().is_none() {
+                                    "Select a direct message conversation from the sidebar."
+                                } else {
+                                    "No messages in this conversation yet."
+                                }
+                            } else if srv.composer_scope == ComposerScope::Server {
+                                "No server-wide messages yet."
+                            } else if srv.active_channel_id <= 0 && srv.voice_channel_id <= 0 {
+                                "Join a channel to see its chat — or pick Server below."
+                            } else if srv
+                                .active_channel()
+                                .is_some_and(|ch| ch.system_kind == "home")
+                            {
+                                "Chat is disabled in the Lobby. Join a voice channel, use a text channel, or send a direct message."
+                            } else {
+                                "No messages in this channel yet."
+                            };
+                            ui.label(
+                                egui::RichText::new(empty_msg)
+                                    .size(13.0)
+                                    .italics()
+                                    .color(c.text_faint),
+                            );
+                            return;
+                        }
+
+                        let first = offsets
+                            .partition_point(|&y| y < viewport.min.y)
+                            .saturating_sub(2)
+                            .min(visible_count);
+                        let last = (offsets.partition_point(|&y| y <= viewport.max.y) + 1)
+                            .min(visible_count);
+
+                        let top_space = offsets[first];
+                        if top_space > 0.0 {
+                            ui.add_space(top_space);
+                        }
+
+                        let mut rendered_delta = 0.0_f32;
+                        for pos in first..last {
+                            let msg_idx = filtered_indices.as_ref().map_or(pos, |v| v[pos]);
+                            let msg = &srv.messages[msg_idx];
+                            let grouped = is_grouped_at(pos);
+                            let est = offsets[pos + 1] - offsets[pos];
+                            let y0 = ui.cursor().min.y;
+                            if bubble_mode {
+                                let is_group_dm = srv.active_dm().is_some_and(|dm| dm.is_group);
+                                render_dm_bubble_row(
+                                    ui,
+                                    theme,
+                                    msg,
+                                    row_width,
+                                    is_group_dm,
+                                    actions,
+                                );
+                                ui.add_space(8.0);
+                            } else {
+                                render_channel_message_row(
+                                    ui,
+                                    theme,
+                                    msg,
+                                    grouped,
+                                    allow_thread_drawer,
+                                    actions,
+                                    anim,
+                                    &mut open_thread_local,
+                                );
+                                ui.add_space(if grouped { 2.0 } else { theme.spacing.row_gap });
+                            }
+                            let measured = (ui.cursor().min.y - y0).max(18.0);
+                            let fp = message_layout_fingerprint(msg, grouped, bubble_mode);
+                            let prev = cache.heights.insert(msg.id, (fp, measured));
+                            if prev.map(|(_, h)| (h - measured).abs()).unwrap_or(10.0) > 0.5 {
+                                height_changed = true;
+                            }
+                            rendered_delta += measured - est;
+                        }
+
+                        let bottom_space = (total_height - offsets[last] - rendered_delta).max(0.0);
+                        if bottom_space > 0.0 {
+                            ui.add_space(bottom_space);
+                        }
+                    });
+            });
+    });
+
+    if let Some(tid) = open_thread_local {
+        srv.active_thread_msg_id = Some(tid);
+        actions.push(UiAction::OpenThread(tid));
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
+    if height_changed {
+        ui.ctx().request_repaint();
+    }
+}
