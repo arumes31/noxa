@@ -595,6 +595,11 @@ impl Generator {
         Ok(())
     }
 
+    /// Whether relayed addresses are IPv6; one server hands out one family.
+    pub(crate) fn relays_ipv6(&self) -> bool {
+        unmap_ip(self.port_range.relay_address).is_ipv6()
+    }
+
     /// Allocates a UDP relay socket for `user_id` in `realm` (optionally
     /// requesting a specific port within `[min_port, max_port]`).
     pub async fn allocate_udp(

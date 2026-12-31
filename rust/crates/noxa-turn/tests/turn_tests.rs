@@ -6,17 +6,17 @@ use noxa_config::TurnConfig;
 use noxa_traffic::Counter;
 use noxa_turn::{
     ATTR_DATA, ATTR_ERROR_CODE, ATTR_LIFETIME, ATTR_MESSAGE_INTEGRITY,
-    ATTR_MESSAGE_INTEGRITY_SHA256, ATTR_NONCE, ATTR_REALM, ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME,
-    ATTR_XOR_MAPPED_ADDRESS, ATTR_XOR_PEER_ADDRESS, ATTR_XOR_RELAYED_ADDRESS, AUTHORIZATION_LEASE,
-    CREDENTIAL_LIFETIME, Error, Generator, LimitedTcpListener, MAX_PENDING_PER_SOURCE,
-    METHOD_ALLOCATE_ERROR, METHOD_ALLOCATE_REQUEST, METHOD_ALLOCATE_SUCCESS,
-    METHOD_CHANNEL_BIND_ERROR, METHOD_CHANNEL_BIND_REQUEST, METHOD_CHANNEL_BIND_SUCCESS,
-    METHOD_CREATE_PERMISSION_ERROR, METHOD_CREATE_PERMISSION_REQUEST,
-    METHOD_CREATE_PERMISSION_SUCCESS, METHOD_DATA_INDICATION, METHOD_REFRESH_ERROR,
-    METHOD_REFRESH_REQUEST, METHOD_REFRESH_SUCCESS, Manager, PortRangeConfig, ProxyListener,
-    RawTcpListener, STUN_MAGIC_COOKIE, StunMessage, TurnClient, credentials, decode_channel_data,
-    destination_policy, encode_channel_data, generate_auth_key, listen, parse_proxy_header_bytes,
-    verify_credentials, verify_message_integrity,
+    ATTR_MESSAGE_INTEGRITY_SHA256, ATTR_NONCE, ATTR_REALM, ATTR_REQUESTED_ADDRESS_FAMILY,
+    ATTR_REQUESTED_TRANSPORT, ATTR_UNKNOWN_ATTRIBUTES, ATTR_USERNAME, ATTR_XOR_MAPPED_ADDRESS,
+    ATTR_XOR_PEER_ADDRESS, ATTR_XOR_RELAYED_ADDRESS, AUTHORIZATION_LEASE, CREDENTIAL_LIFETIME,
+    Error, Generator, LimitedTcpListener, MAX_PENDING_PER_SOURCE, METHOD_ALLOCATE_ERROR,
+    METHOD_ALLOCATE_REQUEST, METHOD_ALLOCATE_SUCCESS, METHOD_CHANNEL_BIND_ERROR,
+    METHOD_CHANNEL_BIND_REQUEST, METHOD_CHANNEL_BIND_SUCCESS, METHOD_CREATE_PERMISSION_ERROR,
+    METHOD_CREATE_PERMISSION_REQUEST, METHOD_CREATE_PERMISSION_SUCCESS, METHOD_DATA_INDICATION,
+    METHOD_REFRESH_ERROR, METHOD_REFRESH_REQUEST, METHOD_REFRESH_SUCCESS, Manager, PortRangeConfig,
+    ProxyListener, RawTcpListener, STUN_MAGIC_COOKIE, StunMessage, TurnClient, credentials,
+    decode_channel_data, destination_policy, encode_channel_data, generate_auth_key, listen,
+    parse_proxy_header_bytes, verify_credentials, verify_message_integrity,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -1465,5 +1465,67 @@ async fn a_vanished_client_does_not_end_the_udp_relay() {
         .unwrap();
     let (from, data) = clients[1].recv_data(Duration::from_secs(2)).await.unwrap();
     assert_eq!((from, &data[..]), (Some(relayed[0]), &b"still here"[..]));
+    srv.close();
+}
+
+#[tokio::test]
+async fn an_allocation_the_server_cannot_give_is_refused_with_the_reason() {
+    let mgr = Manager::new("why", 8, 1 << 20);
+    let cfg = TurnConfig {
+        managed: true,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        public_ip: "127.0.0.1".to_owned(),
+        relay_min_port: 38000,
+        relay_max_port: 38999,
+        max_allocations: 8,
+        bytes_per_second: 1 << 20,
+        realm: "why".to_owned(),
+        ..TurnConfig::default()
+    };
+    let srv = listen(cfg, Arc::clone(&mgr), None).await.unwrap();
+    mgr.register("u", "a");
+    mgr.authorize("u", true);
+    let lease = mgr.issue("u").unwrap();
+    let key = generate_auth_key(&lease.username, "why", &lease.password);
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ask = async |tx: u8, nonce: &str, extra: &[(u16, Vec<u8>)]| {
+        let mut req = StunMessage::new(METHOD_ALLOCATE_REQUEST, [tx; 12]);
+        req.push_attr(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+        for (kind, value) in extra {
+            req.push_attr(*kind, value.clone());
+        }
+        req.push_attr(ATTR_USERNAME, lease.username.as_bytes().to_vec());
+        req.push_attr(ATTR_REALM, b"why".to_vec());
+        req.push_attr(ATTR_NONCE, nonce.as_bytes().to_vec());
+        let wire = req.encode_signed(Some(&key), false).unwrap();
+        sock.send_to(&wire, srv.udp_addr()).await.unwrap();
+        let mut buf = [0u8; 1024];
+        let read = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut buf));
+        let (n, _) = read.await.unwrap().unwrap();
+        StunMessage::decode(&buf[..n]).unwrap()
+    };
+    let code = |resp: &StunMessage| resp.get_error_code().map(|(code, _)| code);
+
+    let nonce = ask(1, "", &[])
+        .await
+        .get_str(ATTR_NONCE)
+        .unwrap()
+        .to_owned();
+    // DONT-FRAGMENT is not offered, 0x7ff0 does not exist, 0x8000 is optional.
+    let unknown = [
+        (0x001A, vec![]),
+        (0x7FF0, vec![1, 2, 3, 4]),
+        (0x8000, vec![2, 0, 0, 0]),
+    ];
+    let resp = ask(2, &nonce, &unknown).await;
+    assert_eq!(code(&resp), Some(420));
+    assert_eq!(
+        resp.get_attr(ATTR_UNKNOWN_ATTRIBUTES),
+        Some(&[0x00, 0x1A, 0x7F, 0xF0][..])
+    );
+    let family = |f: u8| [(ATTR_REQUESTED_ADDRESS_FAMILY, vec![f, 0, 0, 0])];
+    assert_eq!(code(&ask(3, &nonce, &family(2)).await), Some(440));
+    let resp = ask(4, &nonce, &family(1)).await;
+    assert_eq!(resp.msg_type, METHOD_ALLOCATE_SUCCESS);
     srv.close();
 }
