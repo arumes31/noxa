@@ -511,12 +511,10 @@ impl NoxaEframeApp {
             bridge.dispatch_rendered_ui_action(action);
         }
         self.video.sync(ui.ctx(), bridge);
-        let persisted_opacity = if !self.initial_opacity_applied {
-            Some(normalize_window_opacity(
-                bridge.app().get_settings().window_opacity,
-            ))
+        let opacity = if self.initial_opacity_applied {
+            self.host.opacity()
         } else {
-            None
+            normalize_window_opacity(bridge.app().get_settings().window_opacity)
         };
 
         resize_edges(ui);
@@ -530,12 +528,8 @@ impl NoxaEframeApp {
             s.close_requested = self.host.is_close_requested();
         }
 
-        if let Some(opacity) = persisted_opacity {
-            self.initial_opacity_applied = true;
-            if opacity < 100 {
-                let _ = self.host.set_opacity(opacity);
-            }
-        }
+        // Again in every frame: winit drops it when it shows the window or changes its style.
+        self.initial_opacity_applied |= opacity == 100 || self.host.set_opacity(opacity).is_ok();
 
         if let Some(cb) = self.on_first_frame.take() {
             cb();
