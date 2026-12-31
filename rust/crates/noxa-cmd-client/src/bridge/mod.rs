@@ -298,6 +298,8 @@ pub struct ClientUiBridge {
     admin_roles_tab_id: Option<String>,
     admin_panel_tab_id: Option<String>,
     webhooks_channel_id: i64,
+    /// Role saves without an answer, as (tab, role).
+    role_saves: HashSet<(String, String)>,
     webhook_channel_by_id: HashMap<String, i64>,
     invite_url_cache: HashMap<(String, i64), String>,
     reconnect_attempt_by_tab: HashMap<String, u32>,
@@ -663,6 +665,7 @@ impl ClientUiBridge {
             admin_roles_tab_id: None,
             admin_panel_tab_id: None,
             webhooks_channel_id: 0,
+            role_saves: HashSet::new(),
             webhook_channel_by_id: HashMap::new(),
             invite_url_cache: HashMap::new(),
             reconnect_attempt_by_tab: HashMap::new(),

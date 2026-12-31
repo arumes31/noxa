@@ -265,6 +265,11 @@ pub enum BridgeAsyncOutcome {
         notify_on_success: bool,
         result: Result<ChannelInviteResult, String>,
     },
+    BanRevoked {
+        tab_id: String,
+        ban_id: String,
+        result: Result<String, String>,
+    },
     WebhookRevoked {
         tab_id: String,
         hook_id: String,

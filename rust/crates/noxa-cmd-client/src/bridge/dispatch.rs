@@ -349,6 +349,11 @@ impl ClientUiBridge {
                 notify_on_success,
                 result,
             } => self.outcome_channel_invite_loaded(tab_id, channel_id, notify_on_success, result),
+            BridgeAsyncOutcome::BanRevoked {
+                tab_id,
+                ban_id,
+                result,
+            } => self.outcome_ban_revoked(&tab_id, &ban_id, result),
             BridgeAsyncOutcome::WebhookRevoked {
                 tab_id,
                 hook_id,

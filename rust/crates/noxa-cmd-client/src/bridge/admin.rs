@@ -121,6 +121,7 @@ impl ClientUiBridge {
         previous_capabilities: Vec<(String, bool)>,
         result: Result<i64, String>,
     ) {
+        self.role_saves.remove(&(tab_id.clone(), role_id.clone()));
         match result {
             Ok(new_revision) => {
                 if self.ui_state.servers.iter().any(|s| s.tab_id == tab_id) {
@@ -136,6 +137,20 @@ impl ClientUiBridge {
                 self.push_toast("Roles", &msg, ToastTone::Success);
             }
             Err(err) => {
+                // The roles may have been loaded again since the save.
+                let confirmed = role_id
+                    .parse()
+                    .ok()
+                    .and_then(|id: i64| self.server_roles_by_tab.get(&tab_id)?.get(&id));
+                let previous_capabilities = previous_capabilities
+                    .into_iter()
+                    .map(|(name, was)| {
+                        let granted = confirmed.map_or(was, |role| {
+                            role.permissions.iter().any(|p| p.as_str() == name)
+                        });
+                        (name, granted)
+                    })
+                    .collect();
                 if self
                     .ui_state
                     .active_server()
@@ -245,7 +260,7 @@ impl ClientUiBridge {
         if !self
             .ui_state
             .active_server()
-            .is_some_and(|s| s.tab_id == tab_id && s.active_channel_id == channel_id)
+            .is_some_and(|s| s.tab_id == tab_id)
             || self.webhooks_channel_id != channel_id
         {
             return;
@@ -362,6 +377,27 @@ impl ClientUiBridge {
         }
     }
 
+    pub(super) fn outcome_ban_revoked(
+        &mut self,
+        tab_id: &str,
+        ban_id: &str,
+        result: Result<String, String>,
+    ) {
+        match result {
+            Ok(msg) => {
+                if self
+                    .ui_state
+                    .active_server()
+                    .is_some_and(|s| s.tab_id == tab_id)
+                {
+                    self.ui_state.admin_panel.bans.retain(|b| b.id != ban_id);
+                }
+                self.push_toast("Moderation", &msg, ToastTone::Success);
+            }
+            Err(err) => self.push_toast("Moderation", &err, ToastTone::Error),
+        }
+    }
+
     pub(super) fn outcome_webhook_revoked(
         &mut self,
         tab_id: String,
@@ -453,6 +489,11 @@ impl ClientUiBridge {
             }
             return;
         }
+        if self.role_saves.contains(&(tab_id.clone(), role_id.clone())) {
+            let msg = "This role is still being saved. Save again when that is done.";
+            self.push_toast("Roles", msg, ToastTone::Warn);
+            return;
+        }
         let Some(expected_revision) = self.role_policy_revision.get(&tab_id).copied() else {
             let err = "Role policy has not been loaded for this server yet; refresh the Roles tab before saving.".to_owned();
             self.ui_state.admin_panel.status_message = Some(err.clone());
@@ -518,6 +559,8 @@ impl ClientUiBridge {
             let req_role_id = role_id.clone();
             let req_role = updated_role.clone();
             let prev_caps = previous_capabilities.clone();
+            let save = (tab_id.clone(), role_id.clone());
+            self.role_saves.insert(save.clone());
             if !self.spawn_task(async move {
                 let result = if !req_tab_id.is_empty() {
                     app.role_change_for_tab(&req_tab_id, &change).await
@@ -537,6 +580,7 @@ impl ClientUiBridge {
                     ))
                     .await;
             }) {
+                self.role_saves.remove(&save);
                 if let Some(role) = self
                     .ui_state
                     .admin_panel
@@ -593,12 +637,11 @@ impl ClientUiBridge {
                 .map(|_| format!("Revoked ban #{parsed_id}"));
             let removed = result.is_ok();
             let _ = tx
-                .send(BridgeEvent::AsyncOutcome(
-                    BridgeAsyncOutcome::MutationNotice {
-                        title: "Moderation".to_owned(),
-                        result,
-                    },
-                ))
+                .send(BridgeEvent::AsyncOutcome(BridgeAsyncOutcome::BanRevoked {
+                    tab_id: tab_id.clone(),
+                    ban_id,
+                    result,
+                }))
                 .await;
             if removed {
                 let result = app.ban_list_for_tab(&tab_id).await;
@@ -693,17 +736,14 @@ impl ClientUiBridge {
         }
         if let Ok(parsed_id) = hook_id.parse::<i64>()
             && self.app.connected()
-            && let Some((tab_id, active_ch_id)) = self
-                .ui_state
-                .active_server()
-                .map(|s| (s.tab_id.clone(), s.active_channel_id))
+            && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
         {
             let channel_id = self
                 .webhook_channel_by_id
                 .get(&hook_id)
                 .copied()
                 .filter(|&id| id > 0)
-                .unwrap_or(active_ch_id);
+                .unwrap_or(self.webhooks_channel_id);
             if channel_id <= 0 {
                 self.push_toast(
                     "Webhooks",
