@@ -7360,6 +7360,7 @@ fn channel_menus_offer_access_only_to_those_who_may_change_it() {
 
 #[test]
 fn the_roles_tab_creates_moves_deletes_and_gives_roles() {
+    use egui::accesskit::Role;
     use noxa_ui::{RoleMemberRow, RolesAction};
     let size = (1400.0, 1400.0);
     let ctx = egui::Context::default();
@@ -7372,9 +7373,20 @@ fn the_roles_tab_creates_moves_deletes_and_gives_roles() {
             let input = raw_input_sized(size.0, size.1);
             out = Some(run_shell_frame(&ctx, &mut shell, state, input, 0.2).0);
         }
-        let button = find_ak_node_rect(&out.unwrap(), label)
-            .unwrap_or_else(|| panic!("no control \"{label}\""));
-        click_at(&ctx, &mut shell, state, button.center(), size).1
+        let out = out.unwrap();
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        // The text beside a switch has the same name.
+        let control = tree.nodes.iter().find(|(_, node)| {
+            let role = node.role();
+            node.label() == Some(label) && matches!(role, Role::Button | Role::Switch)
+        });
+        let control = control.unwrap_or_else(|| panic!("no control \"{label}\""));
+        let place = control.1.bounds().unwrap();
+        let center = Pos2::new(
+            ((place.x0 + place.x1) / 2.0) as f32,
+            ((place.y0 + place.y1) / 2.0) as f32,
+        );
+        click_at(&ctx, &mut shell, state, center, size).1
     };
     let role = |id: &str, name: &str| AdminRoleEntry {
         id: id.to_owned(),
