@@ -60,7 +60,8 @@ pub use keyprotect::Win32KeyProtector;
 pub use locale::{local_offset_minutes, system_language_code};
 pub use native_capture::{
     THUMBNAIL_JPEG_QUALITY, Win32MonitorInfo, Win32NativeCaptureBackend, bgra_to_rgba,
-    decode_png_rgba, decode_thumbnail_jpeg_rgba, encode_bgra_thumbnail_jpeg, thumbnail_output_size,
+    decode_bounded_image_rgba, decode_png_rgba, decode_thumbnail_jpeg_rgba,
+    encode_bgra_thumbnail_jpeg, thumbnail_output_size,
 };
 pub use opus_loader::{
     MAX_OPUS_DLL_BYTES, MAX_OPUS_PACKET_BYTES, OpusEncoder, OpusLibrary,

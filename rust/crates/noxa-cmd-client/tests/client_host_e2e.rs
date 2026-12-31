@@ -43,17 +43,21 @@ use noxa_cmd_client::native_window::{
     build_native_options_with_tray,
 };
 use noxa_config::Config;
+use noxa_linkpreview::{
+    HttpRequest, HttpResponse, Service as LinkPreviewService, Transport, TransportFuture,
+};
 use noxa_server::{
     AuthBackend, BackendError, ChatContentExtension, ChatKeyManager, ChatKeySealer, ChatStore,
-    ContentStoreError, Deps, ExtensionDispatcher, ScopeKeyStore, StaticRoleAuthority, TcpServer,
+    CompositeExtensionDispatcher, ContentStoreError, Deps, ExtensionDispatcher,
+    FilesAssetsExtension, ScopeKeyStore, StaticRoleAuthority, TcpServer,
 };
 use noxa_state::{Channel, Manager as StateManager};
 use noxa_store::{ChatMessage, LegacyChatRow, PinnedMessage, ScopeKey};
 use noxa_tlscert::ensure as ensure_tls_cert;
 use noxa_ui::{
     ActiveCallState, CenterViewMode, ChannelKind, ChannelTreeItem, ComposerScope, ConversationKey,
-    DialogState, E2eeBadgeState, LinkedDeviceEntry, ReplyPreview, ServerTabState, SettingsTab,
-    SpeechLocale, ThemeId, UiAction, UpdaterPhase,
+    DialogState, E2eeBadgeState, LinkedDeviceEntry, PreviewKey, PreviewProvider, PreviewState,
+    ReplyPreview, ServerTabState, SettingsTab, SpeechLocale, ThemeId, UiAction, UpdaterPhase,
 };
 use serde_json::json;
 use time::OffsetDateTime;
@@ -6502,4 +6506,430 @@ async fn wave2_admin_invites_and_server_switch_clear_stale_state() {
     assert!(bridge.ui_state().admin_panel.invite_url.is_empty());
 
     bridge.shutdown().await;
+}
+
+// =========================================================================
+// Link previews
+// =========================================================================
+
+/// Web pages for the server's preview service, and every address it asked for.
+#[derive(Default)]
+struct FakeWeb {
+    requests: Mutex<Vec<String>>,
+}
+
+impl FakeWeb {
+    fn seen(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Transport for FakeWeb {
+    fn round_trip<'a>(&'a self, req: HttpRequest) -> TransportFuture<'a> {
+        self.requests.lock().unwrap().push(req.url.to_string());
+        let (content_type, body) = if req.url.path().ends_with(".jpg") {
+            let gray = vec![120u8; 64 * 48 * 4];
+            (
+                "image/jpeg",
+                noxa_client_win32::encode_bgra_thumbnail_jpeg(&gray, 64, 48, 80).unwrap(),
+            )
+        } else if req.url.path().contains("oembed") {
+            (
+                "application/json",
+                br#"{"title":"Fake video","author_name":"Fake channel"}"#.to_vec(),
+            )
+        } else {
+            (
+                "text/html",
+                b"<html><head><title>Fake page</title></head></html>".to_vec(),
+            )
+        };
+        Box::pin(async move {
+            Ok(HttpResponse {
+                status: 200,
+                content_type: Some(content_type.to_owned()),
+                location: None,
+                body,
+                final_url: req.url,
+            })
+        })
+    }
+}
+
+/// Draws and handles frames like the window does until `done`, at most ten seconds.
+async fn frames_until(
+    host: &HeadlessWindowHost,
+    bridge: &mut ClientUiBridge,
+    what: &str,
+    done: impl Fn(&ClientUiBridge) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !done(bridge) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: {what}; login={:?} previews={:?}",
+            bridge.ui_state().login.error,
+            bridge.ui_state().active_server().map(|s| &s.link_previews),
+        );
+        host.step_frame(bridge, 0, 1.0 / 60.0, [1280.0, 800.0]);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_link_previews_only_for_channels_and_only_when_enabled() {
+    let srv_dir = temp_test_dir("previews-server");
+    let cli_dir = temp_test_dir("previews-client");
+
+    // Pre-initialize the client's Ed25519 + X25519 identity so the loopback
+    // server recognizes its identity key during live TLS 1.3 authentication.
+    let identity_manager = IdentityManager::new(&cli_dir, "default", "off", None);
+    let (client_id, _) = identity_manager
+        .active_identity()
+        .expect("create client identity");
+    let client_uid = client_id.unique_id().expect("client uid");
+    let auth = Arc::new(InMemoryAuth {
+        user: User {
+            id: 42,
+            unique_id: client_uid,
+            nickname: "PreviewUser".to_owned(),
+            display_name: "PreviewUser".to_owned(),
+            is_bot: false,
+        },
+        password: "live-loopback-password".to_owned(),
+        public_key: client_id.public_key.clone(),
+    });
+
+    let cert_path = srv_dir.join("server.crt");
+    let key_path = srv_dir.join("server.key");
+    let (tls_cert, server_fp) = ensure_tls_cert(
+        &srv_dir,
+        Some(&cert_path),
+        Some(&key_path),
+        &["127.0.0.1", "localhost"],
+    )
+    .expect("ensure tls cert");
+
+    let kek_path = srv_dir.join("chat-master.key");
+    let kek = Arc::new(load_kek_ring(&kek_path, "", true).expect("load kek ring"));
+    let scope_keys = Arc::new(InMemoryScopeKeyStore::default());
+    let chat_keys = Arc::new(ChatKeyManager::new(
+        Some(Arc::clone(&scope_keys) as Arc<dyn ScopeKeyStore>),
+        Some(Arc::clone(&kek)),
+        None,
+    ));
+    let chat_store = Arc::new(InMemoryChatStore::default());
+
+    let mut ext_val = ChatContentExtension::new();
+    ext_val.chat_keys = Some(Arc::clone(&chat_keys));
+    ext_val.chat_store = Some(Arc::clone(&chat_store) as Arc<dyn ChatStore>);
+    let web = Arc::new(FakeWeb::default());
+    let ext = Arc::new(CompositeExtensionDispatcher::new(vec![
+        Arc::new(ext_val) as Arc<dyn ExtensionDispatcher>,
+        Arc::new(FilesAssetsExtension::new().with_link_preview_service(
+            LinkPreviewService::with_transport(Arc::clone(&web) as Arc<dyn Transport>),
+        )),
+    ]));
+
+    let sm = Arc::new(StateManager::new());
+    sm.add_channel(Channel {
+        channel_id: 10,
+        name: "Lobby".to_owned(),
+        topic: "".to_owned(),
+        ..Default::default()
+    });
+    let bc = Broadcaster::new(Some(Arc::clone(&sm)), Observers::default());
+
+    let authority = Arc::new(StaticRoleAuthority::new(RolePolicy {
+        revision: 1,
+        owner_id: 42,
+        everyone_id: 1,
+        roles: vec![Role {
+            id: 1,
+            name: "@everyone".to_owned(),
+            permissions: vec![
+                Capability::CONNECT,
+                Capability::VIEW_CHANNEL,
+                Capability::SEND_MESSAGES,
+                Capability::READ_HISTORY,
+            ],
+            ..Default::default()
+        }],
+        channels: vec![ChannelPolicy {
+            channel_id: 10,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+
+    let mut srv_cfg = Config::default();
+    srv_cfg.tcp_addr = "127.0.0.1:0".to_owned();
+    srv_cfg.tls_enabled = true;
+    srv_cfg.quic_enabled = false;
+    srv_cfg.dev_mode = true;
+    srv_cfg.allow_anonymous = true;
+    srv_cfg.chat_rate_msgs = 100;
+    srv_cfg.chat_rate_window_seconds = 3;
+    srv_cfg.chat_max_length = 4096;
+
+    let server = TcpServer::new(
+        srv_cfg,
+        Deps {
+            auth: Some(auth),
+            state: Some(Arc::clone(&sm)),
+            broadcast: Some(bc),
+            scope_keys: Some(Arc::clone(&scope_keys) as Arc<dyn ScopeKeyStore>),
+            chat_kek: Some(kek),
+            chat_key_sealer: Some(Arc::clone(&chat_keys) as Arc<dyn ChatKeySealer>),
+            authority: Some(authority),
+            extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
+            ..Deps::default()
+        },
+    );
+    server.use_tls_material(tls_cert, server_fp.clone());
+
+    let srv_run = Arc::clone(&server);
+    let server_task = tokio::spawn(async move { srv_run.start().await });
+    server.wait_started().await;
+    let addr = server.local_addr().expect("bound server addr").to_string();
+
+    let ks_path = cli_dir.join("known_servers.json");
+    let known_servers = Arc::new(KnownServers::load_at(&ks_path));
+    known_servers
+        .trust(&addr, &server_fp)
+        .expect("trust server");
+
+    let host = Arc::new(HeadlessWindowHost::default());
+    let mut settings = default_settings();
+    settings.disable_quic = true;
+
+    let mut bcfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
+    bcfg.app_config = AppConfig {
+        settings,
+        settings_path: Some(cli_dir.join("settings.json")),
+        config_dir: Some(cli_dir.clone()),
+        known_servers: Some(Arc::clone(&known_servers)),
+        identity_manager: Some(identity_manager),
+        ..AppConfig::default()
+    };
+    let mut bridge = ClientUiBridge::new(bcfg);
+
+    bridge.dispatch_ui_action(UiAction::ConnectSubmit {
+        addr,
+        nickname: "PreviewUser".to_owned(),
+        display_name: "PreviewUser".to_owned(),
+        password: "live-loopback-password".to_owned(),
+        server_password: String::new(),
+        remember_password: false,
+        guest_mode: false,
+    });
+    frames_until(&host, &mut bridge, "connect", |b| {
+        b.ui_state().active_server().is_some_and(|s| s.connected)
+            && b.app()
+                .cm_load()
+                .is_some_and(|cm| cm.scope_keys().current(0).is_some())
+    })
+    .await;
+
+    const PAGE: &str = "https://page.example/article";
+    const PICTURE: &str = "https://img.example/cat.jpg";
+    let key = |provider, resource: &str| PreviewKey {
+        provider,
+        resource: resource.to_owned(),
+    };
+    let (page, picture, video) = (
+        key(PreviewProvider::Web, PAGE),
+        key(PreviewProvider::Image, PICTURE),
+        key(PreviewProvider::YouTube, "dQw4w9WgXcQ"),
+    );
+    let load = |bridge: &mut ClientUiBridge, message_id: u64, key: &PreviewKey| {
+        let tab_id = bridge.ui_state().active_server().unwrap().tab_id.clone();
+        bridge.dispatch_ui_action(UiAction::LoadLinkPreview {
+            tab_id,
+            message_id,
+            key: key.clone(),
+        });
+    };
+    let ready = |b: &ClientUiBridge, key: &PreviewKey| {
+        b.ui_state()
+            .active_server()
+            .and_then(|s| s.link_previews.entries.get(key))
+            .is_some_and(|e| matches!(e.state, PreviewState::Ready(_)))
+    };
+
+    // 1. A channel message: the video card loads by itself, page and picture on demand.
+    let text = format!("{PAGE} {PICTURE} https://youtu.be/dQw4w9WgXcQ");
+    bridge
+        .ui_state_mut()
+        .active_server_mut()
+        .unwrap()
+        .composer_scope = ComposerScope::Server;
+    bridge.dispatch_ui_action(UiAction::SendMessage {
+        channel_id: 0,
+        dm_id: None,
+        scope: ComposerScope::Server,
+        text: text.clone(),
+        reply_to_id: None,
+    });
+    frames_until(&host, &mut bridge, "video card", |b| ready(b, &video)).await;
+    assert_eq!(
+        web.seen().len(),
+        2,
+        "metadata and picture: {:?}",
+        web.seen()
+    );
+    let entry = bridge
+        .ui_state()
+        .active_server()
+        .unwrap()
+        .link_previews
+        .entries[&video]
+        .clone();
+    let PreviewState::Ready(content) = &entry.state else {
+        panic!("{entry:?}");
+    };
+    assert_eq!(
+        (content.title.as_str(), content.author.as_str()),
+        ("Fake video", "Fake channel")
+    );
+    assert!(entry.image.is_some() || entry.texture.is_some());
+
+    let message_id = bridge
+        .ui_state()
+        .active_server()
+        .and_then(|s| s.messages.iter().find(|m| m.text == text))
+        .expect("sent message")
+        .id;
+    load(&mut bridge, message_id, &page);
+    load(&mut bridge, message_id, &picture);
+    frames_until(&host, &mut bridge, "page and picture", |b| {
+        ready(b, &page) && ready(b, &picture)
+    })
+    .await;
+    assert_eq!(web.seen().len(), 4, "{:?}", web.seen());
+
+    // 2. Links that are not in the message are refused.
+    load(
+        &mut bridge,
+        message_id,
+        &key(PreviewProvider::Web, "https://other.example/"),
+    );
+    load(
+        &mut bridge,
+        message_id + 999,
+        &key(PreviewProvider::Web, PAGE),
+    );
+
+    // 3. The same kind of links in a private message: no request, not even when asked for.
+    bridge.apply_app_event(
+        "dm_message",
+        &json!({
+            "id": 103,
+            "from_unique_id": "uid-carol",
+            "from": "Carol",
+            "text": "https://secret.example/x https://youtu.be/aaaaaaaaaaa",
+            "direct": true
+        }),
+    );
+    bridge.dispatch_ui_action(UiAction::SelectDmConversation("uid-carol".to_owned()));
+    for _ in 0..20 {
+        host.step_frame(&mut bridge, 0, 1.0 / 60.0, [1280.0, 800.0]);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let dm = bridge
+        .ui_state()
+        .active_server()
+        .and_then(|s| {
+            s.messages
+                .iter()
+                .find(|m| m.text.contains("secret.example"))
+        })
+        .expect("private message on screen")
+        .id;
+    load(
+        &mut bridge,
+        dm,
+        &key(PreviewProvider::Web, "https://secret.example/x"),
+    );
+    load(
+        &mut bridge,
+        dm,
+        &key(PreviewProvider::YouTube, "aaaaaaaaaaa"),
+    );
+
+    // 4. Turned off in the settings: the cards go away and nothing is requested.
+    let mut off = bridge.app().get_settings();
+    off.link_previews = Some(false);
+    bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(off)));
+    {
+        let srv = bridge.ui_state_mut().active_server_mut().unwrap();
+        srv.center_mode = CenterViewMode::ChannelChat;
+    }
+    bridge.dispatch_ui_action(UiAction::SelectChannel(10));
+    bridge.dispatch_ui_action(UiAction::SendMessage {
+        channel_id: 0,
+        dm_id: None,
+        scope: ComposerScope::Server,
+        text: "https://youtu.be/bbbbbbbbbbb".to_owned(),
+        reply_to_id: None,
+    });
+    bridge
+        .ui_state_mut()
+        .active_server_mut()
+        .unwrap()
+        .composer_scope = ComposerScope::Server;
+    frames_until(&host, &mut bridge, "message without previews", |b| {
+        b.ui_state()
+            .active_server()
+            .is_some_and(|s| s.messages.iter().any(|m| m.text.contains("bbbbbbbbbbb")))
+    })
+    .await;
+    let hidden = bridge
+        .ui_state()
+        .active_server()
+        .and_then(|s| s.messages.iter().find(|m| m.text.contains("bbbbbbbbbbb")))
+        .unwrap()
+        .id;
+    load(
+        &mut bridge,
+        hidden,
+        &key(PreviewProvider::YouTube, "bbbbbbbbbbb"),
+    );
+    for _ in 0..200 {
+        host.step_frame(&mut bridge, 0, 1.0 / 60.0, [1280.0, 800.0]);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        bridge
+            .ui_state()
+            .active_server()
+            .unwrap()
+            .link_previews
+            .entries
+            .is_empty()
+    );
+    assert_eq!(web.seen().len(), 4, "no further request: {:?}", web.seen());
+
+    // The same card is requested as soon as the setting is on again.
+    let mut on = bridge.app().get_settings();
+    on.link_previews = Some(true);
+    bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(on)));
+    load(
+        &mut bridge,
+        hidden,
+        &key(PreviewProvider::YouTube, "bbbbbbbbbbb"),
+    );
+    frames_until(&host, &mut bridge, "preview after turning on", |_| {
+        web.seen().len() > 4
+    })
+    .await;
+
+    bridge.shutdown().await;
+    server
+        .shutdown(Duration::from_secs(5))
+        .await
+        .expect("server shutdown");
+    server_task.await.unwrap().expect("server exited cleanly");
+    let _ = std::fs::remove_dir_all(&srv_dir);
+    let _ = std::fs::remove_dir_all(&cli_dir);
 }

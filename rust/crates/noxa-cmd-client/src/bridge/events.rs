@@ -169,6 +169,11 @@ pub enum BridgeAsyncOutcome {
         previous_capabilities: Vec<(String, bool)>,
         result: Result<i64, String>,
     },
+    LinkPreviewLoaded {
+        tab_id: String,
+        key: noxa_ui::PreviewKey,
+        result: Result<super::previews::LoadedPreview, String>,
+    },
     MutationNotice {
         title: String,
         result: Result<String, String>,

@@ -3281,6 +3281,7 @@ dependencies = [
  "noxa-client-win32",
  "noxa-config",
  "noxa-e2ee",
+ "noxa-linkpreview",
  "noxa-netproto",
  "noxa-quicconn",
  "noxa-server",
@@ -4170,6 +4171,7 @@ dependencies = [
  "noxa-netproto",
  "serde",
  "serde_json",
+ "url",
  "zeroize",
 ]
 

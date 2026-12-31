@@ -121,6 +121,31 @@ pub fn decode_thumbnail_jpeg_rgba(jpeg: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, rgba.into_raw()))
 }
 
+/// Decodes an untrusted JPEG or PNG into `(width, height, rgba8_pixels)`, at most
+/// `fit_side` pixels wide and high. Pictures larger than `max_side` in either direction
+/// are refused before any pixel is decoded. Slow for large pictures: not for the UI thread.
+#[must_use]
+pub fn decode_bounded_image_rgba(
+    bytes: &[u8],
+    max_side: u32,
+    fit_side: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
+    reader.limits(limits);
+    let mut img = reader.decode().ok()?;
+    if img.width() > fit_side || img.height() > fit_side {
+        img = img.thumbnail(fit_side, fit_side);
+    }
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    (w > 0 && h > 0).then(|| (w, h, rgba.into_raw()))
+}
+
 /// Decodes an embedded PNG image into `(width, height, rgba8_pixels)` for
 /// window icon setup (`egui::IconData`) without pulling `image` into `noxa-cmd-client`.
 #[must_use]
@@ -967,6 +992,19 @@ mod win32_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_decode_refuses_large_and_broken_pictures_and_shrinks_the_rest() {
+        let jpeg = encode_bgra_thumbnail_jpeg(&vec![90u8; 200 * 100 * 4], 200, 100, 80)
+            .expect("jpeg fixture");
+        let (w, h, rgba) = decode_bounded_image_rgba(&jpeg, 200, 200).expect("fits");
+        assert_eq!((w, h, rgba.len()), (200, 100, 200 * 100 * 4));
+        let (w, h, rgba) = decode_bounded_image_rgba(&jpeg, 200, 50).expect("shrunk");
+        assert_eq!((w, h, rgba.len()), (50, 25, 50 * 25 * 4));
+        assert!(decode_bounded_image_rgba(&jpeg, 199, 50).is_none());
+        assert!(decode_bounded_image_rgba(&jpeg[..40], 200, 50).is_none());
+        assert!(decode_bounded_image_rgba(b"<svg/>", 200, 50).is_none());
+    }
 
     #[test]
     fn thumbnail_aspect_ratio_scaling_is_even_and_never_upscales() {

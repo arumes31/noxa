@@ -74,11 +74,13 @@ pub fn is_safe_http_url(raw: &str) -> bool {
     }) {
         return false;
     }
-    let rest = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
-        &raw[8..]
-    } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
-        &raw[7..]
-    } else {
+    // `get`: a byte index may lie inside a character of a hostile address.
+    let after = |scheme: &str| {
+        raw.get(..scheme.len())
+            .filter(|head| head.eq_ignore_ascii_case(scheme))
+            .and_then(|_| raw.get(scheme.len()..))
+    };
+    let Some(rest) = after("https://").or_else(|| after("http://")) else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");

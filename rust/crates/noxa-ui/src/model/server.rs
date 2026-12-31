@@ -7,6 +7,7 @@ use super::call::{ActiveCallState, StageLayout, StageSideTab, VideoTileState};
 use super::chat::{ChatMessageItem, DmConversationItem, ReplyPreview};
 use super::chat_tools::{AttachmentView, ComposerPanel, ServerEmoji, UploadItem, VoicePlayback};
 use super::draft::{ComposerDraft, ConversationKey, FailedSend, PendingAttachment};
+use super::previews::LinkPreviews;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -289,6 +290,8 @@ pub struct ServerTabState {
     pub channels: Vec<ChannelTreeItem>,
     pub members: Vec<MemberEntry>,
     pub messages: Vec<ChatMessageItem>,
+    #[serde(skip)]
+    pub link_previews: LinkPreviews,
     pub dm_conversations: Vec<DmConversationItem>,
     pub active_call: Option<ActiveCallState>,
     pub video_tiles: Vec<VideoTileState>,

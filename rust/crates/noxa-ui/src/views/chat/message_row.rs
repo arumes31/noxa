@@ -7,9 +7,9 @@ use egui::{
 
 use super::attachments::{render_arctic_file_chip, render_attachment_card, render_voice_note_card};
 use super::composer::take_submit_key;
-use super::link_preview::render_link_preview;
+use super::link_preview::{LinkContext, render_message_previews};
 use super::poll::render_poll_card;
-use super::rich_text::render_rich_message_body;
+use super::rich_text::{link_menu_items, render_rich_message_body};
 use crate::animations::AnimationClock;
 use crate::model::{
     ChatMessageItem, DeliveryReceipt, E2eeBadgeState, ServerTabState, UiAction,
@@ -241,7 +241,7 @@ pub(super) fn render_dm_bubble_row(
 
                         // Markdown / code / mentions body
                         if !render_edit_field(ui, theme, msg, actions) {
-                            render_rich_message_body(ui, theme, &safe_body, actions);
+                            render_rich_message_body(ui, theme, &safe_body, None, actions);
                         }
 
                         // Attachments (Arctic `.file-chip` or Voice Note waveform)
@@ -258,12 +258,6 @@ pub(super) fn render_dm_bubble_row(
                         if let Some(poll) = &msg.poll {
                             ui.add_space(4.0);
                             render_poll_card(ui, theme, poll, actions);
-                        }
-
-                        // Link previews
-                        if let Some(preview) = &msg.link_preview {
-                            ui.add_space(4.0);
-                            render_link_preview(ui, theme, preview, actions);
                         }
 
                         // Reactions row (wrapped cleanly above metadata so narrow bubbles never crowd)
@@ -384,6 +378,7 @@ pub(super) fn render_channel_message_row(
     msg: &ChatMessageItem,
     grouped: bool,
     allow_thread_drawer: bool,
+    mut link: LinkContext<'_>,
     actions: &mut Vec<UiAction>,
     _anim: &AnimationClock,
     open_thread_local: &mut Option<u64>,
@@ -512,7 +507,13 @@ pub(super) fn render_channel_message_row(
 
                         // Selectable body with markdown code blocks & @mention pills
                         if !render_edit_field(ui, theme, msg, actions) {
-                            render_rich_message_body(ui, theme, &safe_body, actions);
+                            render_rich_message_body(
+                                ui,
+                                theme,
+                                &safe_body,
+                                Some(&mut link),
+                                actions,
+                            );
                         }
 
                         if msg.edited {
@@ -539,11 +540,7 @@ pub(super) fn render_channel_message_row(
                             render_poll_card(ui, theme, poll, actions);
                         }
 
-                        // 2-column Link / YouTube / X preview card
-                        if let Some(preview) = &msg.link_preview {
-                            ui.add_space(4.0);
-                            render_link_preview(ui, theme, preview, actions);
-                        }
+                        render_message_previews(ui, theme, msg, &mut link, actions);
 
                         // Reactions + thread count chip (Go-style pill chips: min 34x28, r14, 11.9px)
                         if !msg.reactions.is_empty() || msg.thread_count > 0 {
@@ -647,7 +644,10 @@ pub(super) fn render_channel_message_row(
         let bar_rect = Rect::from_min_size(
             pos2(
                 (frame_resp.rect.right() - bar_w - 6.0).max(frame_resp.rect.left() + 4.0),
-                (frame_resp.rect.top() - 6.0).max(ui.clip_rect().top()),
+                // Never below the row: that would make a half scrolled-out row taller every frame.
+                (frame_resp.rect.top() - 6.0)
+                    .max(ui.clip_rect().top())
+                    .min(frame_resp.rect.bottom() - 26.0),
             ),
             vec2(bar_w, 26.0),
         );
@@ -830,6 +830,7 @@ fn render_message_context_menu(
     open_thread_local: &mut Option<u64>,
 ) {
     ui.set_min_width(164.0);
+    link_menu_items(ui, actions);
     if ui.button("Reply").clicked() {
         actions.push(UiAction::ReplyToMessage(msg.id));
         ui.close();

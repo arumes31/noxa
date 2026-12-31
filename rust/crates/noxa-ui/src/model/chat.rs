@@ -95,29 +95,6 @@ pub struct PollItem {
     pub error: Option<String>,
 }
 
-/// Provider kind for link preview cards (`midnight.css`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LinkPreviewKind {
-    #[default]
-    Generic,
-    YouTube,
-    XPost,
-    VideoPortal,
-}
-
-/// Embedded link, YouTube, or X preview card.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkPreviewCard {
-    pub kind: LinkPreviewKind,
-    pub provider_label: String,
-    pub title: String,
-    pub author: String,
-    pub description: String,
-    pub site: String,
-    pub url: String,
-    pub image_blocked: bool,
-}
-
 /// Delivery / read receipt indicator for DM messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeliveryReceipt {
@@ -159,7 +136,6 @@ pub struct ChatMessageItem {
     pub saved: bool,
     pub attachments: Vec<AttachmentItem>,
     pub poll: Option<PollItem>,
-    pub link_preview: Option<LinkPreviewCard>,
     pub receipt: Option<DeliveryReceipt>,
 }
 

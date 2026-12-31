@@ -8,6 +8,7 @@ use super::admin::AdminTab;
 use super::call::{StageLayout, StreamQuality};
 use super::chat_tools::ChatToolAction;
 use super::dialogs::ModerationDialog;
+use super::links::PreviewKey;
 use super::server::ComposerScope;
 use super::settings::SettingsTab;
 use crate::audio_catalog::SpeechLocale;
@@ -209,6 +210,12 @@ pub enum UiAction {
     OpenEmojiPicker,
     ChatTool(ChatToolAction),
     OpenLinkUrl(String),
+    /// Ask the server for a preview of a link in this channel message.
+    LoadLinkPreview {
+        tab_id: String,
+        message_id: u64,
+        key: PreviewKey,
+    },
     JumpToSearchHit {
         channel_id: i64,
         message_id: u64,
@@ -534,6 +541,16 @@ impl fmt::Debug for UiAction {
             Self::ChatTool(v) => f.debug_tuple("ChatTool").field(v).finish(),
             Self::OpenEmojiPicker => f.write_str("OpenEmojiPicker"),
             Self::OpenLinkUrl(v) => f.debug_tuple("OpenLinkUrl").field(v).finish(),
+            Self::LoadLinkPreview {
+                tab_id,
+                message_id,
+                key,
+            } => f
+                .debug_struct("LoadLinkPreview")
+                .field("tab_id", tab_id)
+                .field("message_id", message_id)
+                .field("key", key)
+                .finish(),
             Self::JumpToSearchHit {
                 channel_id,
                 message_id,

@@ -15,6 +15,7 @@ mod discussions;
 mod dm;
 mod files;
 mod header;
+mod lightbox;
 mod link_preview;
 mod message_row;
 mod poll;
