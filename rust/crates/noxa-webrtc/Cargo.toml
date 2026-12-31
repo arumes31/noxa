@@ -15,6 +15,7 @@ noxa-cc = { path = "../noxa-cc" }
 noxa-gocompat-time = { path = "../noxa-gocompat-time" }
 noxa-keyframe = { path = "../noxa-keyframe" }
 noxa-mediacc-gcc = { path = "../noxa-mediacc-gcc" }
+noxa-netproto = { path = "../noxa-netproto" }
 noxa-safecast = { path = "../noxa-safecast" }
 noxa-traffic = { path = "../noxa-traffic" }
 noxa-webrtc-nackgen = { path = "../noxa-webrtc-nackgen" }

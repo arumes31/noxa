@@ -51,7 +51,11 @@ pub const METHOD_CHANNEL_BIND_ERROR: u16 = 0x0119;
 // STUN / TURN attribute types.
 pub const ATTR_USERNAME: u16 = 0x0006;
 pub const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
+/// Newer clients put it after the SHA-1 tag (RFC 8489). This server checks the
+/// SHA-1 tag and skips this one.
+pub const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001C;
 pub const ATTR_ERROR_CODE: u16 = 0x0009;
+pub const ATTR_UNKNOWN_ATTRIBUTES: u16 = 0x000A;
 pub const ATTR_CHANNEL_NUMBER: u16 = 0x000C;
 pub const ATTR_LIFETIME: u16 = 0x000D;
 pub const ATTR_XOR_PEER_ADDRESS: u16 = 0x0012;
@@ -59,9 +63,39 @@ pub const ATTR_DATA: u16 = 0x0013;
 pub const ATTR_REALM: u16 = 0x0014;
 pub const ATTR_NONCE: u16 = 0x0015;
 pub const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016;
+pub const ATTR_REQUESTED_ADDRESS_FAMILY: u16 = 0x0017;
 pub const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019;
 pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 pub const ATTR_FINGERPRINT: u16 = 0x8028;
+
+const ATTR_EVEN_PORT: u16 = 0x0018;
+const ATTR_PASSWORD_ALGORITHM: u16 = 0x001D;
+const ATTR_USERHASH: u16 = 0x001E;
+const ATTR_RESERVATION_TOKEN: u16 = 0x0022;
+
+/// A client may not go on as if the server had understood these attributes
+/// (RFC 8489 section 6.3.1). Types from 0x8000 are optional.
+const fn is_unknown_required(kind: u16) -> bool {
+    kind < 0x8000
+        && !matches!(
+            kind,
+            ATTR_USERNAME
+                | ATTR_MESSAGE_INTEGRITY
+                | ATTR_MESSAGE_INTEGRITY_SHA256
+                | ATTR_CHANNEL_NUMBER
+                | ATTR_LIFETIME
+                | ATTR_XOR_PEER_ADDRESS
+                | ATTR_DATA
+                | ATTR_REALM
+                | ATTR_NONCE
+                | ATTR_REQUESTED_ADDRESS_FAMILY
+                | ATTR_EVEN_PORT
+                | ATTR_REQUESTED_TRANSPORT
+                | ATTR_PASSWORD_ALGORITHM
+                | ATTR_USERHASH
+                | ATTR_RESERVATION_TOKEN
+        )
+}
 
 const DEFAULT_ALLOCATION_LIFETIME_SECS: u32 = 600;
 const MAX_ALLOCATION_LIFETIME_SECS: u32 = 3600;
@@ -229,6 +263,10 @@ impl StunMessage {
                 if kind == ATTR_MESSAGE_INTEGRITY {
                     return Err(Error::invalid("duplicate STUN MESSAGE-INTEGRITY attribute"));
                 }
+                if kind == ATTR_MESSAGE_INTEGRITY_SHA256 {
+                    pos = val_start + ((len + 3) & !3);
+                    continue;
+                }
                 if kind != ATTR_FINGERPRINT {
                     return Err(Error::invalid(
                         "unexpected STUN attribute after MESSAGE-INTEGRITY",
@@ -316,8 +354,8 @@ pub fn compute_message_integrity(msg_without_mi: &[u8], key: &[u8]) -> [u8; 20] 
 
 /// Verifies RFC 5389 `MESSAGE-INTEGRITY` on raw STUN wire bytes in constant
 /// time, rejecting malformed headers, duplicate `MESSAGE-INTEGRITY`, any
-/// attribute after `MESSAGE-INTEGRITY` other than a single valid trailing
-/// `FINGERPRINT`, and invalid `FINGERPRINT` CRC-32 values.
+/// attribute after `MESSAGE-INTEGRITY` other than its SHA-256 variant and a
+/// single valid trailing `FINGERPRINT`, and invalid `FINGERPRINT` CRC-32 values.
 #[must_use]
 pub fn verify_message_integrity(raw: &[u8], key: &[u8]) -> bool {
     if raw.len() < STUN_HEADER_LEN {
@@ -352,7 +390,7 @@ pub fn verify_message_integrity(raw: &[u8], key: &[u8]) -> bool {
         if seen_fp {
             return false;
         }
-        if mi.is_some() && kind != ATTR_FINGERPRINT {
+        if mi.is_some() && kind != ATTR_FINGERPRINT && kind != ATTR_MESSAGE_INTEGRITY_SHA256 {
             return false;
         }
         if kind == ATTR_MESSAGE_INTEGRITY {
@@ -1259,6 +1297,21 @@ impl TurnCore {
                         Some(&key),
                     );
                 }
+                let relay_family = if self.generator.relays_ipv6() { 2 } else { 1 };
+                if msg
+                    .get_attr(ATTR_REQUESTED_ADDRESS_FAMILY)
+                    .is_some_and(|f| f.first() != Some(&relay_family))
+                {
+                    return build_error_response(
+                        msg.msg_type,
+                        msg.tx_id,
+                        440,
+                        "Address Family not Supported",
+                        None,
+                        None,
+                        Some(&key),
+                    );
+                }
                 let lifetime_secs = msg
                     .get_u32(ATTR_LIFETIME)
                     .unwrap_or(DEFAULT_ALLOCATION_LIFETIME_SECS)
@@ -1542,6 +1595,18 @@ impl TurnCore {
                 Some(&fresh_nonce),
                 None,
             ));
+        }
+        let unknown: Vec<u8> = msg
+            .attributes
+            .iter()
+            .filter(|a| is_unknown_required(a.kind))
+            .flat_map(|a| a.kind.to_be_bytes())
+            .collect();
+        if !unknown.is_empty() {
+            let mut reply = StunMessage::new((msg.msg_type & 0xFEFF) | 0x0110, msg.tx_id);
+            reply.push_attr(ATTR_ERROR_CODE, encode_error_code(420, "Unknown Attribute"));
+            reply.push_attr(ATTR_UNKNOWN_ATTRIBUTES, unknown);
+            return Err(reply.encode_signed(Some(&key), false).ok());
         }
         Ok((user_id, key))
     }

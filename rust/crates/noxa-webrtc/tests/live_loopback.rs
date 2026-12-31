@@ -6,20 +6,22 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use noxa_traffic::Counter;
 use noxa_webrtc::{
-    AUDIO_LEVEL_URI, CancelFlag, ChannelAudio, ConnectionState, Engine, LocalTrack,
+    AUDIO_LEVEL_URI, CancelFlag, ChannelAudio, ConnectionState, Engine, InboundRtcp, LocalTrack,
     MAX_REMOTE_ICE_CANDIDATES, MEDIA_OPUS_PAYLOAD_TYPE, MIME_TYPE_H264, MIME_TYPE_H265,
     MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaCommit, MediaDelivery, MediaEgressStream, MediaPolicy,
     MediaTicket, MediaWriteError, NetworkConfig, PeerConnectionWrapper, PeerError,
     ReceiverRecoveryError, RemoteIcePolicy, RemoteTrack, Router, RtpCodecCapability,
-    RtpCodecParameters, RtpHeader, RtpPacket, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO,
-    ScopedTrackWriter, SignalingState, TrackReader, TrackWriter, VideoBounds, VideoTrackReader,
-    Voice, extract_sdp_ufrag, now_time, offer_restarts_ice,
+    RtpCodecParameters, RtpHeader, RtpPacket, SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN,
+    SLOT_SCREEN_AUDIO, ScopedTrackWriter, SenderReport, SignalingState, StreamRouteRequest,
+    StreamTimingRequest, TIMING_TRANSPORT_URI, TrackReader, TrackWriter, VideoBounds,
+    VideoTrackReader, Voice, extract_sdp_ufrag, now_time, ntp_duration, offer_restarts_ice,
+    server_ntp,
 };
 
 struct RecordingTap {
@@ -2210,5 +2212,397 @@ fn a_returned_permission_brings_the_voice_back_without_a_rejoin() {
     for peer in &peers {
         peer.close();
     }
+    voice.close();
+}
+
+/// A server with two clients that are connected in channel 1.
+fn connected_clients() -> (Arc<Voice>, LoopbackClient, LoopbackClient) {
+    let network = NetworkConfig {
+        udp_addr: "127.0.0.1:0".to_owned(),
+        ..NetworkConfig::default()
+    };
+    let engine = Engine::new_with_network(&[], false, network).expect("server engine");
+    let voice = Voice::new(Arc::clone(&engine), Router::new());
+    voice.set_renegotiation_timings(
+        Duration::from_millis(20),
+        Duration::from_millis(50),
+        Duration::from_secs(2),
+    );
+    let clients_map = Arc::new(Mutex::new(HashMap::new()));
+    wire_renegotiation(&voice, Arc::clone(&clients_map));
+    let (alice, bob) = (LoopbackClient::new("alice"), LoopbackClient::new("bob"));
+    for client in [&alice, &bob] {
+        clients_map
+            .lock()
+            .unwrap()
+            .insert(client.id.clone(), Arc::clone(&client.pc));
+        voice.join_channel(&client.id, 1);
+        client.connect_to(&voice);
+        assert!(client.wait_connected(Duration::from_secs(10)));
+        let peer = engine.peer_connection(&client.id).expect("server peer");
+        assert!(wait_until(Duration::from_secs(5), || {
+            peer.connection_state() == ConnectionState::Connected
+        }));
+    }
+    (voice, alice, bob)
+}
+
+#[test]
+fn a_watch_without_a_picture_asks_for_one_again() {
+    let (voice, alice, bob) = connected_clients();
+    let requests = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&requests);
+    alice.pc.set_on_rtcp(Arc::new(move |rtcp| {
+        if matches!(rtcp, InboundRtcp::Pli { .. } | InboundRtcp::Fir { .. }) {
+            seen.fetch_add(1, Ordering::AcqRel);
+        }
+    }));
+    let generation = voice.publish_video("alice", SLOT_CAM, 0, true).unwrap();
+    let send = |range: std::ops::Range<u16>| {
+        for seq in range {
+            let packet = make_vp8_keyframe(seq, u32::from(seq) * 1800, 640, 360, seq);
+            let _ = alice.video_tx.write_rtp_packet(&packet);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    send(1..20);
+    std::thread::sleep(Duration::from_millis(1_100));
+    requests.store(0, Ordering::Release);
+
+    // From here on the picture stands still: no packet asks for a keyframe.
+    let session = voice.video_watch_session("bob");
+    voice
+        .watch_video("bob", "alice", SLOT_CAM, generation, 1, session, true)
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(8), || requests.load(Ordering::Acquire)
+            >= 3),
+        "asked {} times",
+        requests.load(Ordering::Acquire)
+    );
+
+    // With a picture the requests end; the next one was due within 4 s.
+    send(20..60);
+    assert!(wait_until(Duration::from_secs(5), || bob.video_count() > 5));
+    std::thread::sleep(Duration::from_millis(1_100));
+    let asked = requests.load(Ordering::Acquire);
+    std::thread::sleep(Duration::from_millis(4_500));
+    assert_eq!(requests.load(Ordering::Acquire), asked);
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
+fn voice_is_not_counted_in_the_video_estimate() {
+    let (voice, alice, bob) = connected_clients();
+    let id = bob
+        .pc
+        .local_description()
+        .and_then(|sdp| find_ext_id(&sdp, TIMING_TRANSPORT_URI))
+        .expect("transport-wide feedback is negotiated");
+    for seq in 1..50u16 {
+        let packet = make_opus_packet(seq, u32::from(seq) * 960, &[0xf8, 0xff, 0xfe], None);
+        let _ = alice.audio_tx.write_rtp_packet(&packet);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(wait_until(Duration::from_secs(5), || bob.audio_count() > 5));
+    for packet in bob.received_audio.lock().unwrap().iter() {
+        assert!(packet.header.get_extension(id).is_none());
+    }
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
+fn listeners_get_the_capture_clock_of_the_speaker() {
+    let (voice, alice, bob) = connected_clients();
+    let sources = voice.router().source_timing();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reports);
+    bob.pc.set_on_rtcp(Arc::new(move |rtcp| {
+        if let InboundRtcp::SenderReport { report, .. } = rtcp {
+            seen.lock().unwrap().push(report);
+        }
+    }));
+    let ssrc = microphone_ssrc(&alice);
+    let mut arrived = false;
+    let mut shifted = false;
+    let start = Instant::now();
+    // A speaker whose clock is one hour ahead of the server.
+    let hour = 3_600u64 << 32;
+    for seq in 1..600u16 {
+        let packet = make_opus_packet(seq, u32::from(seq) * 960, &[0xf8, 0xff, 0xfe], None);
+        let _ = alice.audio_tx.write_rtp_packet(&packet);
+        std::thread::sleep(Duration::from_millis(20));
+        if !arrived {
+            arrived = sources.mapping("alice", ssrc, now_time()).is_some();
+            continue;
+        }
+        let now = now_time();
+        let report = SenderReport {
+            ssrc,
+            ntp_time: server_ntp(now) + hour,
+            rtp_time: u32::from(seq) * 960,
+            packet_count: 0,
+            octet_count: 0,
+        };
+        sources.observe_from("alice", u64::MAX, &report, 48_000, now);
+        shifted = reports.lock().unwrap().iter().any(|report: &SenderReport| {
+            ntp_duration(report.ntp_time, server_ntp(now) + hour).abs() < 5 * SECOND
+                && report.packet_count > 0
+        });
+        if shifted {
+            break;
+        }
+    }
+    assert!(arrived, "the report of the speaker never arrived");
+    assert!(
+        shifted,
+        "no report on the speaker's clock in {:?}",
+        start.elapsed()
+    );
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
+fn a_native_share_reports_its_own_capture_clock() {
+    let (voice, alice, bob) = connected_clients();
+    let engine = Engine::new_with_network(
+        &[],
+        false,
+        NetworkConfig {
+            udp_addr: "127.0.0.1:0".to_owned(),
+            ..NetworkConfig::default()
+        },
+    )
+    .expect("native client engine");
+    let pc = engine.new_peer_connection("alice-native").unwrap();
+    let capability = |mime: &str, clock_rate, channels| RtpCodecCapability {
+        mime_type: mime.to_owned(),
+        clock_rate,
+        channels,
+        ..RtpCodecCapability::default()
+    };
+    let vp8 = capability(MIME_TYPE_VP8, 90_000, 0);
+    let opus = capability(MIME_TYPE_OPUS, 48_000, 2);
+    let screen = pc.add_track("s", "screen", true, vp8, false).unwrap();
+    let sound = pc.add_track("a", "sound", false, opus, false).unwrap();
+    let offer = pc.create_offer().unwrap();
+    let slots = HashMap::from([
+        (screen.track_id().to_owned(), SLOT_SCREEN.to_owned()),
+        (sound.track_id().to_owned(), SLOT_SCREEN_AUDIO.to_owned()),
+    ]);
+    let client = Arc::clone(&pc);
+    let answer = voice
+        .handle_native_offer(
+            "alice",
+            &offer,
+            &slots,
+            Some(Arc::new(move |cand: &str, mid: &str, idx: u16| {
+                let _ = client.add_ice_candidate(cand, Some(mid), Some(idx));
+            })),
+        )
+        .expect("native offer");
+    pc.handle_answer(&answer).unwrap();
+
+    let sources = voice.router().source_timing();
+    let ssrcs = [media_ssrc(&pc, "video"), media_ssrc(&pc, "audio")];
+    let known = |ssrc: &u32| sources.mapping("alice", *ssrc, now_time()).is_some();
+    let mut seq = 0u16;
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            seq += 1;
+            let ts = u32::from(seq);
+            let picture = make_vp8_keyframe(seq, ts * 1800, 640, 360, seq);
+            let _ = screen.write_rtp_packet(&picture);
+            let voice = make_opus_packet(seq, ts * 960, &[0xf8, 0xff, 0xfe], None);
+            let _ = sound.write_rtp_packet(&voice);
+            ssrcs.iter().all(known)
+        }),
+        "no sender report of the native share was kept"
+    );
+    voice.close_native_peer("alice");
+    assert!(!ssrcs.iter().any(known), "timing of a closed share is kept");
+    pc.close();
+    engine.close();
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+/// The SSRC of the microphone track that `client` sends.
+fn microphone_ssrc(client: &LoopbackClient) -> u32 {
+    media_ssrc(&client.pc, "audio")
+}
+
+fn media_ssrc(pc: &PeerConnectionWrapper, kind: &str) -> u32 {
+    let sdp = pc.local_description().expect("local description");
+    let audio = sdp.split("m=").find(|m| m.starts_with(kind)).unwrap();
+    let line = audio
+        .lines()
+        .find_map(|l| l.strip_prefix("a=ssrc:"))
+        .unwrap();
+    line.split(' ').next().unwrap().parse().unwrap()
+}
+
+/// Sends 20 ms of voice and a small picture at a time until `done`.
+fn talk_and_film(alice: &LoopbackClient, seq: &mut u16, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < end {
+        *seq += 1;
+        let ts = u32::from(*seq);
+        let voice = make_opus_packet(*seq, ts * 960, &[0xf8, 0xff, 0xfe], None);
+        let _ = alice.audio_tx.write_rtp_packet(&voice);
+        let picture = make_vp8_keyframe(*seq, ts * 1800, 640, 360, *seq);
+        let _ = alice.video_tx.write_rtp_packet(&picture);
+        std::thread::sleep(Duration::from_millis(20));
+        if done() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Alice's camera with bob watching, and the request to capture its timing.
+fn filmed_clients() -> (
+    Arc<Voice>,
+    LoopbackClient,
+    LoopbackClient,
+    u64,
+    StreamTimingRequest,
+    u16,
+) {
+    let (voice, alice, bob) = connected_clients();
+    let generation = voice.publish_video("alice", SLOT_CAM, 0, true).unwrap();
+    let session = voice.video_watch_session("bob");
+    voice
+        .watch_video("bob", "alice", SLOT_CAM, generation, 1, session, true)
+        .unwrap();
+    let mut seq = 0;
+    assert!(talk_and_film(&alice, &mut seq, || bob.video_count() > 10));
+    let operator = voice.router().video_operator_diagnostics();
+    let mut request = StreamTimingRequest {
+        route: StreamRouteRequest {
+            publisher_id: "alice".to_owned(),
+            slot: SLOT_CAM.to_owned(),
+            generation,
+            ssrc: operator.publications[0].layers[0].ssrc,
+            route_token: String::new(),
+        },
+        ..StreamTimingRequest::default()
+    };
+    let route = voice.router().stream_route(&request.route).expect("route");
+    assert_eq!((route.channel_id, route.rid.as_str()), (1, ""));
+    for end in [&route.local, &route.remote] {
+        assert_eq!(end.address, "127.0.0.1");
+        assert_eq!((end.protocol.as_str(), end.component), ("udp", 1));
+    }
+    request.route.route_token = "0".repeat(64);
+    assert!(voice.router().stream_route(&request.route).is_err());
+    request.route.route_token = route.route_token;
+    request.peer_id = route.peer_id;
+    request.ingress_started_at = route.ingress_started_at;
+    (voice, alice, bob, session, request, seq)
+}
+
+#[test]
+fn the_operator_sees_what_voice_and_video_really_do() {
+    let (voice, alice, bob, session, request, mut seq) = filmed_clients();
+    let router = voice.router();
+    assert!(
+        talk_and_film(&alice, &mut seq, || {
+            !router.voice_receiver_reports("bob").is_empty()
+        }),
+        "no report about the voice"
+    );
+    let paths = router.voice_media_paths("bob");
+    let reports = router.voice_receiver_reports("bob");
+    assert_eq!((paths.len(), reports.len()), (1, 1));
+    assert_eq!(paths[0].output_ssrc, reports[0].ssrc);
+    let arriving = paths[0].ingress.as_ref().unwrap();
+    assert_eq!(arriving.ssrc, microphone_ssrc(&alice));
+    assert!(arriving.packets > 10 && arriving.jitter_ms > 0.0);
+
+    let film = &router.video_operator_diagnostics().publications[0];
+    let layer = &film.layers[0];
+    assert!(layer.ingress.frames > 10 && layer.dispatch.is_some());
+    let sent_back = film.upstream_feedback.as_ref().unwrap();
+    assert!(sent_back.reports > 0 && sent_back.dispatch.unwrap().written > 0);
+    assert_eq!(film.viewers.len(), 1);
+    let viewer = &film.viewers[0];
+    assert_eq!(viewer.connection_state, "connected");
+    assert!(viewer.watching && viewer.output_active && viewer.session == session);
+    assert!(viewer.pacer.unwrap().sent_packets > 0);
+    let forwarded = viewer.forwarding.as_ref().unwrap();
+    assert_eq!(forwarded.source_ssrc, layer.ssrc);
+    assert!(forwarded.stage.frames > 10);
+
+    let generation = request.route.generation;
+    let member = router
+        .stream_diagnostics("bob", "alice", SLOT_CAM, generation, session)
+        .unwrap();
+    assert!(member.forwarding.is_some() && member.layers.len() == 1);
+    assert!(
+        router
+            .stream_diagnostics("bob", "alice", SLOT_CAM, generation, session + 1)
+            .is_err()
+    );
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
+fn a_timing_capture_records_packets_and_reports() {
+    let (voice, alice, bob, _, request, mut seq) = filmed_clients();
+    let router = voice.router();
+    assert!(router.stream_timing(&request, "read").is_err());
+    let armed = router.stream_timing(&request, "arm").unwrap();
+    assert_eq!(armed.reason, "recording");
+    assert!(router.stream_timing(&request, "arm").is_err());
+    assert!(
+        talk_and_film(&alice, &mut seq, || {
+            let now = router.stream_timing(&request, "read").unwrap();
+            now.rtp_count > 20 && now.feedback_count > 3 && now.scope_checks > 0
+        }),
+        "{:?}",
+        router.stream_timing(&request, "read")
+    );
+    router.stream_timing(&request, "stop").unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        router.stream_timing(&request, "read").unwrap().settled
+    }));
+    let done = router.stream_timing(&request, "read").unwrap();
+    assert_eq!(done.reason, "operator_stopped");
+    assert_eq!(done.end_route_matches, Some(true));
+    let packets = done.rtp.unwrap();
+    assert!(packets.iter().all(|p| p.ssrc == request.route.ssrc));
+    assert!(packets.windows(2).all(|p| p[1].at_us >= p[0].at_us));
+    let reports = done.feedback.unwrap();
+    assert!(reports.iter().all(|r| r.write_ok == Some(true)));
+    assert!(done.read_stages.unwrap().read_rtp.count > 10);
+    alice.close();
+    bob.close();
+    voice.close();
+}
+
+#[test]
+fn a_timing_capture_ends_with_its_stream() {
+    let (voice, alice, bob, _, request, _) = filmed_clients();
+    let router = voice.router();
+    router.stream_timing(&request, "arm").unwrap();
+    voice
+        .publish_video("alice", SLOT_CAM, request.route.generation, false)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1_200));
+    router.stream_timing(&request, "stop").unwrap();
+    let ended = router.stream_timing(&request, "read").unwrap();
+    assert_eq!(ended.reason, "scope_changed");
+    alice.close();
+    bob.close();
     voice.close();
 }

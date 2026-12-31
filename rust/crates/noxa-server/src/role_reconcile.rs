@@ -97,10 +97,20 @@ pub trait ReconcileMediaHooks: Send + Sync {
     }
 }
 
+/// One recording as its owner started it. The number tells it apart from a
+/// later recording of the same channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnedRecording {
+    pub(crate) channel_id: i64,
+    pub(crate) owner_user_id: i64,
+    number: u64,
+}
+
 #[derive(Debug, Default)]
 struct RecordingOwnershipInner {
-    owners: HashMap<i64, i64>,
+    owners: HashMap<i64, OwnedRecording>,
     revoked: HashSet<i64>,
+    started: u64,
 }
 
 /// Tracks recording initiating owners and revoked recordings across
@@ -109,6 +119,8 @@ struct RecordingOwnershipInner {
 #[derive(Debug, Default)]
 pub struct RecordingOwnershipTracker {
     inner: Mutex<RecordingOwnershipInner>,
+    /// Held while a recording starts or stops.
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RecordingOwnershipTracker {
@@ -117,10 +129,22 @@ impl RecordingOwnershipTracker {
         Self::default()
     }
 
+    /// Whoever starts or stops a recording holds this lock.
+    #[must_use]
+    pub fn lifecycle(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.lifecycle
+    }
+
     pub fn set_owner(&self, channel_id: i64, owner_user_id: i64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.revoked.remove(&channel_id);
-        inner.owners.insert(channel_id, owner_user_id);
+        inner.started += 1;
+        let recording = OwnedRecording {
+            channel_id,
+            owner_user_id,
+            number: inner.started,
+        };
+        inner.owners.insert(channel_id, recording);
     }
 
     #[must_use]
@@ -130,7 +154,7 @@ impl RecordingOwnershipTracker {
             .unwrap_or_else(|e| e.into_inner())
             .owners
             .get(&channel_id)
-            .copied()
+            .map(|recording| recording.owner_user_id)
     }
 
     #[must_use]
@@ -146,27 +170,35 @@ impl RecordingOwnershipTracker {
     /// and returns the affected channel IDs.
     #[must_use]
     pub fn revoke_for_owner(&self, owner_user_id: i64) -> Vec<i64> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let channels: Vec<i64> = inner
-            .owners
-            .iter()
-            .filter_map(|(&ch, &uid)| (uid == owner_user_id).then_some(ch))
-            .collect();
-        for &ch in &channels {
-            inner.revoked.insert(ch);
-        }
-        channels
+        self.revoke_recordings_of(owner_user_id)
+            .into_iter()
+            .map(|recording| recording.channel_id)
+            .collect()
     }
 
-    /// Snapshots all `(channel_id, owner_user_id)` pairs for reconciliation.
+    fn revoke_recordings_of(&self, owner_user_id: i64) -> Vec<OwnedRecording> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let recordings: Vec<OwnedRecording> = inner
+            .owners
+            .values()
+            .filter(|recording| recording.owner_user_id == owner_user_id)
+            .copied()
+            .collect();
+        for recording in &recordings {
+            inner.revoked.insert(recording.channel_id);
+        }
+        recordings
+    }
+
+    /// Snapshots all owned recordings for reconciliation.
     #[must_use]
-    pub fn snapshot(&self) -> Vec<(i64, i64)> {
+    pub(crate) fn snapshot(&self) -> Vec<OwnedRecording> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .owners
-            .iter()
-            .map(|(&ch, &uid)| (ch, uid))
+            .values()
+            .copied()
             .collect()
     }
 
@@ -176,6 +208,17 @@ impl RecordingOwnershipTracker {
             .unwrap_or_else(|e| e.into_inner())
             .revoked
             .insert(channel_id);
+    }
+
+    /// Marks `recording` as revoked. False when it is over, even if somebody
+    /// records the channel again.
+    pub(crate) fn revoke(&self, recording: OwnedRecording) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let current = inner.owners.get(&recording.channel_id) == Some(&recording);
+        if current {
+            inner.revoked.insert(recording.channel_id);
+        }
+        current
     }
 
     pub fn clear_channel(&self, channel_id: i64) {
@@ -196,60 +239,75 @@ impl RecordingOwnershipTracker {
         if owner_user_id <= 0 {
             return false;
         }
-        let mut pending = false;
-        for channel_id in self.revoke_for_owner(owner_user_id) {
-            if let Err(err) = self
-                .stop_revoked(server, hooks, channel_id, owner_user_id)
-                .await
-            {
-                pending = true;
-                tracing::warn!(channel_id, error = %err, "banned account recording cleanup pending");
-            }
-        }
-        pending
+        let recordings = self.revoke_recordings_of(owner_user_id);
+        self.stop_revoked(server, hooks, recordings).await.is_err()
     }
 
-    /// Stops the recording of a revoked owner within 10 s and forgets the
-    /// ownership, unless another owner started a new recording meanwhile.
+    /// Stops these recordings side by side, all within 10 s, and forgets their
+    /// owners. A recording that ended meanwhile is left out, so nobody else's
+    /// new recording in that channel is touched.
     async fn stop_revoked(
         &self,
         server: &TcpServer,
         hooks: Option<&Arc<dyn ReconcileMediaHooks>>,
-        channel_id: i64,
-        owner_user_id: i64,
+        recordings: Vec<OwnedRecording>,
     ) -> Result<(), String> {
-        self.mark_revoked(channel_id);
-        let hooks = hooks.cloned();
-        let recorder = server.deps.recorder.clone();
-        // Stopping waits for ffmpeg to finish its files.
-        let stop = tokio::task::spawn_blocking(move || {
-            hooks
-                .and_then(|h| h.stop_recording(channel_id))
-                .unwrap_or_else(|| match recorder {
-                    Some(rec) => rec.stop(channel_id).map_err(|e| e.to_string()),
-                    None => Err("recorder unavailable".to_string()),
-                })
-        });
-        let res = match tokio::time::timeout(Duration::from_secs(10), stop).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(err)) => Err(format!("recording stop task failed: {err}")),
-            Err(_) => Err("recording stop timed out".to_string()),
+        if recordings.is_empty() {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        for &recording in &recordings {
+            self.revoke(recording);
+        }
+        let lifecycle = Arc::clone(&self.lifecycle).lock_owned();
+        let Ok(lifecycle) = tokio::time::timeout_at(deadline, lifecycle).await else {
+            tracing::warn!("revoked recordings could not be stopped: another one is starting");
+            return Err("recording stop timed out".to_string());
         };
-        if let Err(msg) = res {
-            let lower = msg.to_ascii_lowercase();
-            if !["not recording", "not being recorded", "not found"]
-                .iter()
-                .any(|s| lower.contains(s))
-            {
-                return Err(msg);
+        // Every stop keeps the lock, also one that outlives the limit.
+        let lifecycle = Arc::new(lifecycle);
+        let stops: Vec<_> = recordings
+            .into_iter()
+            .filter(|&recording| self.revoke(recording))
+            .map(|recording| {
+                let channel_id = recording.channel_id;
+                let hooks = hooks.cloned();
+                let recorder = server.deps.recorder.clone();
+                let lifecycle = Arc::clone(&lifecycle);
+                // Stopping waits for ffmpeg to finish its files.
+                let stop = tokio::task::spawn_blocking(move || {
+                    let _lifecycle = lifecycle;
+                    hooks
+                        .and_then(|h| h.stop_recording(channel_id))
+                        .unwrap_or_else(|| match recorder {
+                            Some(rec) => rec.stop(channel_id).map_err(|e| e.to_string()),
+                            None => Err("recorder unavailable".to_string()),
+                        })
+                });
+                (channel_id, stop)
+            })
+            .collect();
+        let mut result = Ok(());
+        for (channel_id, stop) in stops {
+            let stopped = match tokio::time::timeout_at(deadline, stop).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => Err(format!("recording stop task failed: {err}")),
+                Err(_) => Err("recording stop timed out".to_string()),
+            };
+            if let Err(err) = stopped {
+                let lower = err.to_ascii_lowercase();
+                if !["not recording", "not being recorded", "not found"]
+                    .iter()
+                    .any(|s| lower.contains(s))
+                {
+                    tracing::warn!(channel_id, error = %err, "revoked recording could not be stopped");
+                    result = Err(err);
+                    continue;
+                }
             }
+            self.clear_channel(channel_id);
         }
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.owners.get(&channel_id) == Some(&owner_user_id) {
-            inner.owners.remove(&channel_id);
-            inner.revoked.remove(&channel_id);
-        }
-        Ok(())
+        result
     }
 }
 
@@ -627,26 +685,18 @@ impl RolesAdminExtension {
             }
         }
 
-        let mut stop_err = None;
-        for (channel_id, owner_id) in self.recordings.snapshot() {
-            let revoked = self.recordings.is_revoked(channel_id);
-            if !revoked
-                && after
+        let mut revoked = self.recordings.snapshot();
+        revoked.retain(|recording| {
+            let (owner_id, channel_id) = (recording.owner_user_id, recording.channel_id);
+            self.recordings.is_revoked(channel_id)
+                || !after
                     .evaluate(owner_id, channel_id, &Capability::RECORD_CHANNEL)
                     .allowed
-            {
-                continue;
-            }
-            if let Err(err) = self
-                .recordings
-                .stop_revoked(server, self.media_hooks.as_ref(), channel_id, owner_id)
-                .await
-            {
-                tracing::warn!(channel_id, error = %err, "revoked recording could not be stopped");
-                stop_err = Some(AuthzError::Unavailable(Some(err)));
-            }
-        }
-        stop_err.map_or(Ok(()), Err)
+        });
+        self.recordings
+            .stop_revoked(server, self.media_hooks.as_ref(), revoked)
+            .await
+            .map_err(|err| AuthzError::Unavailable(Some(err)))
     }
 
     /// Reconciles chat scope keys, explicit subscriptions, and pushes updated

@@ -2,7 +2,6 @@
 //! descriptor parsing, and shared time/slot constants matching `internal/webrtc`.
 
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use noxa_gocompat_time::Time;
 
@@ -39,16 +38,13 @@ pub const KEYFRAME_REQUEST_WINDOW: i64 = SECOND;
 /// Write timeout / initial backoff delay (`media_socket.go`).
 pub const MEDIA_SOCKET_WRITE_TIMEOUT: i64 = 250 * MILLISECOND;
 
-/// Returns the current wall clock as a Go-compatible [`Time`].
+/// Returns the current time for media, on the clock of the bandwidth
+/// estimator. Setting the system clock does not change it.
 pub fn now_time() -> Time {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => Time::from_unix(d.as_secs() as i64, d.subsec_nanos() as i64),
-        Err(e) => {
-            let d = e.duration();
-            Time::from_unix(-(d.as_secs() as i64), -(d.subsec_nanos() as i64))
-        }
-    }
+    noxa_mediacc_gcc::wall_now()
 }
+
+pub use noxa_mediacc_gcc::system_time;
 
 /// Converts a Go-compatible [`Time`] to Unix milliseconds without `i64`
 /// nanosecond overflow outside years 1678..2262.

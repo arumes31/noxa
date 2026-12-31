@@ -30,6 +30,9 @@ tokio = { version = "1.55.0", features = ["fs", "io-util", "macros", "net", "rt"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 
+[target.'cfg(windows)'.dependencies]
+time = { version = "0.3", features = ["local-offset"] }
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.7", features = ["fs"] }
 

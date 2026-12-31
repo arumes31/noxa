@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use noxa_gocompat_time::Time;
-use noxa_webrtc::{TrackWriter, now_time};
+use noxa_webrtc::{TrackWriter, system_time};
 
 use crate::recording_root::{
     RecordingRoot, abs_clean_path, cleanup_failed_recording_files, create_recording_paths,
@@ -1154,7 +1154,7 @@ impl Recorder {
             close_err: Mutex::new(None),
             stop_grace_period: Mutex::new(DEFAULT_STOP_GRACE_PERIOD),
             kill_wait: Mutex::new(DEFAULT_KILL_WAIT),
-            now: Mutex::new(Arc::new(now_time)),
+            now: Mutex::new(Arc::new(system_time)),
         }
     }
 

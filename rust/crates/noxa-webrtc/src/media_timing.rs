@@ -171,6 +171,28 @@ impl SourceTimingTable {
         );
     }
 
+    /// Records a Sender Report that arrived on the connection `owner`, which
+    /// takes the source over from an earlier connection.
+    pub fn observe_from(
+        &self,
+        publisher: &str,
+        owner: u64,
+        report: &SenderReport,
+        clock_rate: u32,
+        now: Time,
+    ) {
+        let bound = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(publisher.to_owned(), report.ssrc))
+            .is_some_and(|entry| entry.owner == owner);
+        if !bound {
+            self.bind(publisher, report.ssrc, owner);
+        }
+        self.observe(publisher, owner, report, clock_rate, now);
+    }
+
     /// Unbinds `(publisher, ssrc)` only if currently owned by `owner`.
     pub fn unbind(&self, publisher: &str, ssrc: u32, owner: u64) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,6 +200,12 @@ impl SourceTimingTable {
         if entries.get(&key).is_some_and(|e| e.owner == owner) {
             entries.remove(&key);
         }
+    }
+
+    /// Removes what `publisher` reported on the connection `owner`.
+    pub fn forget_connection(&self, publisher: &str, owner: u64) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(p, _), entry| p != publisher || entry.owner != owner);
     }
 
     /// Removes all entries belonging to `publisher`.

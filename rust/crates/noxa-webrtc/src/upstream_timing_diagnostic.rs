@@ -513,6 +513,10 @@ impl UpstreamTimingSession {
         self.stopped.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn target_ssrc(&self) -> u32 {
+        self.target_ssrc
+    }
+
     /// Returns a copy of this session's immutable request scope.
     pub fn scope(&self) -> StreamTimingRequest {
         self.inner

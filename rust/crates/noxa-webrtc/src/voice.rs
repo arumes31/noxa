@@ -1260,9 +1260,11 @@ impl Voice {
                     mid = %section.mid,
                     track_id = %section.track_id,
                     offer_direction = %section.offer_direction,
+                    offer_formats = ?section.offer_formats,
                     answered = section.answered,
                     answer_port = section.answer_port,
                     answer_direction = %section.answer_direction,
+                    answer_formats = ?section.answer_formats,
                     "webrtc published video rejected in answer"
                 );
             } else {
@@ -1272,8 +1274,10 @@ impl Voice {
                     mid = %section.mid,
                     track_id = %section.track_id,
                     offer_direction = %section.offer_direction,
+                    offer_formats = ?section.offer_formats,
                     answer_port = section.answer_port,
                     answer_direction = %section.answer_direction,
+                    answer_formats = ?section.answer_formats,
                     "webrtc published video negotiated"
                 );
             }

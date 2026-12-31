@@ -6,20 +6,24 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use noxa_gocompat_time::Time;
+use noxa_netproto::{
+    VideoKeyframeRequestDiagnostics, VideoStreamLayerDiagnostics, VideoStreamStageDiagnostics,
+    VoiceIngressDiagnostics, VoiceServerTrack,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::h264_forward::{H264DiscontinuityMask, H264RejectReason};
 use crate::media_egress::{
-    VideoH264RejectDiagnostics, VideoPacerDiagnostics, VideoRtxRepairDiagnostics,
-    VideoStageCounter, VideoStageSnapshot,
+    VideoH264RejectDiagnostics, VideoPacerDiagnostics, VideoStageCounter, VideoStageSnapshot,
+    VideoTerminalDropReasons,
 };
 use crate::rtp::{
     MILLISECOND, ReceptionReport, RtpPacket, SECOND, SLOT_CAM, SLOT_SCREEN, is_video_padding,
-    unix_milli,
+    now_time, unix_milli,
 };
 use crate::upstream_timing_diagnostic::{
     StreamRouteRequest, StreamTimingDiagnostics, StreamTimingRequest, UpstreamTimingSession,
@@ -60,36 +64,6 @@ pub enum KeyframeRequestOutcome {
     Deferred = 4,
 }
 
-/// Per-reason keyframe request counters (`netproto.VideoKeyframeRequestCounters`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VideoKeyframeRequestCounters {
-    pub requests: u64,
-    pub coalesced: u64,
-    pub write_succeeded: u64,
-    pub write_failed: u64,
-    #[serde(skip_serializing_if = "is_zero_u64", default)]
-    pub deferred: u64,
-}
-
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
-/// Aggregated keyframe request diagnostics (`netproto.VideoKeyframeRequestDiagnostics`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VideoKeyframeRequestDiagnostics {
-    pub consumer_start: VideoKeyframeRequestCounters,
-    pub recording_source: VideoKeyframeRequestCounters,
-    pub watch_start: VideoKeyframeRequestCounters,
-    pub quality_change: VideoKeyframeRequestCounters,
-    pub vp8_bounds: VideoKeyframeRequestCounters,
-    pub h264_assembly: VideoKeyframeRequestCounters,
-    pub h265_assembly: VideoKeyframeRequestCounters,
-    pub await_keyframe: VideoKeyframeRequestCounters,
-    pub viewer_feedback: VideoKeyframeRequestCounters,
-    pub explicit: VideoKeyframeRequestCounters,
-}
-
 /// Reports whether `rid` is one of the diagnostic simulcast layers
 /// (`video_diagnostics.go:diagnosticVideoRID`).
 pub fn diagnostic_video_rid(rid: &str) -> bool {
@@ -102,6 +76,8 @@ struct VideoIngressInner {
     stage: VideoStageCounter,
     h264_rejects: Option<VideoH264RejectDiagnostics>,
     keyframe_requests: Option<VideoKeyframeRequestDiagnostics>,
+    dispatch: Weak<VideoIngressDispatch>,
+    read_timing: Option<Arc<UpstreamTimingSession>>,
 }
 
 /// Per-source video ingress diagnostic collector (`video_diagnostics.go`,
@@ -119,6 +95,8 @@ impl VideoIngressDiagnostic {
                 stage: VideoStageCounter::default(),
                 h264_rejects: None,
                 keyframe_requests: None,
+                dispatch: Weak::new(),
+                read_timing: None,
             }),
         }
     }
@@ -186,6 +164,29 @@ impl VideoIngressDiagnostic {
         inner.started
     }
 
+    pub(crate) fn set_dispatch(&self, dispatch: &Arc<VideoIngressDispatch>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dispatch = Arc::downgrade(dispatch);
+    }
+
+    /// Connects the reads of this source to a timing capture.
+    pub(crate) fn set_read_timing(&self, session: Option<&Arc<UpstreamTimingSession>>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_timing = session.cloned();
+    }
+
+    fn read_timing(&self) -> Option<Arc<UpstreamTimingSession>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_timing
+            .clone()
+    }
+
     pub fn stage_snapshot(&self, now: Time) -> VideoStageSnapshot {
         self.inner
             .lock()
@@ -209,37 +210,82 @@ impl VideoIngressDiagnostic {
             .keyframe_requests
     }
 
-    pub fn layer_snapshot(
-        &self,
-        rid: &str,
-        dispatch: Option<&VideoIngressDispatch>,
-        now: Time,
-    ) -> VideoStreamLayerDiagnostics {
+    pub fn layer_snapshot(&self, rid: &str, now: Time) -> VideoStreamLayerDiagnostics {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         VideoStreamLayerDiagnostics {
-            dispatch: dispatch.map(|d| d.snapshot(now)),
+            dispatch: inner.dispatch.upgrade().map(|d| d.snapshot(now).into()),
             rid: rid.to_owned(),
             ssrc: inner.ssrc,
             started_at: unix_milli(inner.started),
             ingress: VideoStreamStageDiagnostics::from(inner.stage.snapshot(now)),
-            h264_rejects: inner.h264_rejects.clone(),
+            h264_rejects: inner.h264_rejects.clone().map(Into::into),
             keyframe_requests: inner.keyframe_requests,
         }
     }
 }
 
-/// Wire-compatible stage diagnostics (`netproto.VideoStreamStageDiagnostics`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VideoStreamStageDiagnostics {
-    pub packets: u64,
-    pub bytes: u64,
-    pub frames: u64,
-    pub markers: u64,
-    pub sample_ms: i64,
-    pub age_ms: i64,
-    pub stale: bool,
-    pub fps: Option<f64>,
-    pub bitrate_bps: Option<f64>,
+/// Times the reads of one video source for a capture
+/// (`upstream_read_stages.go:upstreamReadStageTracker`).
+#[derive(Default)]
+pub(crate) struct ReadStageTracker {
+    session: Option<Arc<UpstreamTimingSession>>,
+    ordinal: u64,
+    previous: Time,
+}
+
+fn read_kind(repairing: bool) -> &'static str {
+    if repairing {
+        "repair_drain"
+    } else {
+        "ordinary"
+    }
+}
+
+impl ReadStageTracker {
+    /// Returns when the read began if a capture is running.
+    pub(crate) fn begin(
+        &mut self,
+        ingress: Option<&VideoIngressDiagnostic>,
+        repairing: bool,
+    ) -> Option<Time> {
+        let Some(session) = ingress
+            .and_then(VideoIngressDiagnostic::read_timing)
+            .filter(|s| !s.is_stopped())
+        else {
+            *self = Self::default();
+            return None;
+        };
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &session))
+        {
+            *self = Self {
+                session: Some(Arc::clone(&session)),
+                ..Self::default()
+            };
+        }
+        let now = now_time();
+        self.ordinal += 1;
+        session.begin_read_stage(self.ordinal, read_kind(repairing), self.previous, now);
+        Some(now)
+    }
+
+    pub(crate) fn end(&mut self, repairing: bool, entered: Time, now: Time, result: &str) {
+        if let Some(session) = &self.session {
+            if result == "timeout" {
+                session.record_read_timeout();
+            }
+            session.end_read_stage(self.ordinal, read_kind(repairing), entered, now, result);
+            self.previous = now;
+        }
+    }
+
+    pub(crate) fn finish(&self, reason: &str, now: Time) {
+        if let Some(session) = &self.session {
+            session.finish_read_stage(self.ordinal, self.previous, reason, now);
+        }
+    }
 }
 
 impl From<VideoStageSnapshot> for VideoStreamStageDiagnostics {
@@ -258,88 +304,85 @@ impl From<VideoStageSnapshot> for VideoStreamStageDiagnostics {
     }
 }
 
-/// Per-layer video stream diagnostics (`netproto.VideoStreamLayerDiagnostics`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VideoStreamLayerDiagnostics {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dispatch: Option<VideoDispatchDiagnostics>,
-    pub rid: String,
-    pub ssrc: u32,
-    pub started_at: i64,
-    pub ingress: VideoStreamStageDiagnostics,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub h264_rejects: Option<VideoH264RejectDiagnostics>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keyframe_requests: Option<VideoKeyframeRequestDiagnostics>,
+impl From<VideoH264RejectDiagnostics> for noxa_netproto::VideoH264RejectDiagnostics {
+    fn from(d: VideoH264RejectDiagnostics) -> Self {
+        Self {
+            malformed: d.malformed,
+            capacity: d.capacity,
+            discontinuity: d.discontinuity,
+            idle: d.idle,
+            age: d.age,
+            discontinuity_masks: (d.discontinuity_masks != [0; 7]).then_some(d.discontinuity_masks),
+        }
+    }
 }
 
-/// Forwarding stage diagnostics (`netproto.VideoStreamForwardDiagnostics`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VideoStreamForwardDiagnostics {
-    pub source_ssrc: u32,
-    pub rid: String,
-    pub output_ssrc: u32,
-    pub stage: VideoStreamStageDiagnostics,
+fn count(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// Per-viewer stream diagnostics (`netproto.VideoStreamDiagnostics`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VideoStreamDiagnostics {
-    pub publisher_id: String,
-    pub slot: String,
-    #[serde(with = "string_u64")]
-    pub generation: u64,
-    #[serde(with = "string_u64")]
-    pub session: u64,
-    pub sampled_at: i64,
-    pub layers: Vec<VideoStreamLayerDiagnostics>,
-    pub forwarding: Option<VideoStreamForwardDiagnostics>,
+impl From<VideoDispatchDiagnostics> for noxa_netproto::VideoDispatchDiagnostics {
+    fn from(d: VideoDispatchDiagnostics) -> Self {
+        Self {
+            queued_packets: count(d.queued_packets),
+            queued_bytes: count(d.queued_bytes),
+            oldest_queued_ms: d.oldest_queued_ms,
+            max_wait_ms: d.max_wait_ms,
+            overflow_drops: d.overflow_drops,
+            expiry_drops: d.expiry_drops,
+            cancelled_packets: d.cancelled_packets,
+            recovery_drops: d.recovery_drops,
+            discontinuities: d.discontinuities,
+            callback_active: d.callback_active,
+            callback_age_ms: d.callback_age_ms,
+            max_callback_ms: d.max_callback_ms,
+        }
+    }
 }
 
-/// Operator viewer diagnostics (`netproto.VideoOperatorViewer`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VideoOperatorViewer {
-    pub client_id: String,
-    pub nickname: String,
-    pub client_version: String,
-    pub connection_state: String,
-    #[serde(with = "string_u64")]
-    pub session: u64,
-    #[serde(with = "string_u64")]
-    pub watch_revision: u64,
-    #[serde(with = "string_u64")]
-    pub watch_epoch: u64,
-    pub watching: bool,
-    pub output_exists: bool,
-    pub output_active: bool,
-    pub output_ssrc: u32,
-    pub forwarding: Option<VideoStreamForwardDiagnostics>,
-    pub pacer: Option<VideoPacerDiagnostics>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rtx_repairs: Option<VideoRtxRepairDiagnostics>,
+impl From<VideoTerminalDropReasons> for noxa_netproto::VideoTerminalDropReasons {
+    fn from(d: VideoTerminalDropReasons) -> Self {
+        Self {
+            unclassified: d.unclassified,
+            missing_binding: d.missing_binding,
+            invalid_ticket: d.invalid_ticket,
+            missing_ticket: d.missing_ticket,
+            inactive_stream: d.inactive_stream,
+            expired_ticket: d.expired_ticket,
+            policy_busy: d.policy_busy,
+            policy_revision: d.policy_revision,
+            scope_declined: d.scope_declined,
+            guard_declined: d.guard_declined,
+        }
+    }
 }
 
-/// Operator publication diagnostics (`netproto.VideoOperatorPublication`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VideoOperatorPublication {
-    pub publisher_id: String,
-    pub publisher_nickname: String,
-    pub publisher_version: String,
-    pub slot: String,
-    #[serde(with = "string_u64")]
-    pub generation: u64,
-    pub channel_id: i64,
-    pub layers: Vec<VideoStreamLayerDiagnostics>,
-    pub viewers: Vec<VideoOperatorViewer>,
-    pub viewers_truncated: bool,
-}
-
-/// Operator-wide video diagnostics snapshot (`netproto.VideoOperatorDiagnostics`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VideoOperatorDiagnostics {
-    pub sampled_at: i64,
-    pub publications: Vec<VideoOperatorPublication>,
-    pub truncated: bool,
+impl From<VideoPacerDiagnostics> for noxa_netproto::VideoPacerDiagnostics {
+    fn from(d: VideoPacerDiagnostics) -> Self {
+        Self {
+            target_bitrate_bps: d.target_bitrate_bps,
+            queued_packets: count(d.queued_packets),
+            queued_bytes: count(d.queued_bytes),
+            oldest_age_ms: d.oldest_age_ms,
+            dropped_queue_full: d.dropped_queue_full,
+            dropped_expired: d.dropped_expired,
+            dropped_retired: d.dropped_retired,
+            dropped_scope: d.dropped_scope,
+            terminal_drops: d
+                .terminal_drops
+                .map(|t| noxa_netproto::VideoTerminalDropDiagnostics {
+                    primary: t.primary.into(),
+                    rtx: t.rtx.into(),
+                    padding: t.padding.into(),
+                }),
+            coalesced_repairs: d.coalesced_repairs,
+            sent_packets: d.sent_packets,
+            sent_bytes: d.sent_bytes,
+            final_write_failures: d.final_write_failures,
+            feedback_reports: d.feedback_reports,
+            feedback_age_ms: d.feedback_age_ms,
+        }
+    }
 }
 
 mod string_u64 {
@@ -359,55 +402,6 @@ mod string_u64 {
         let text = String::deserialize(d)?;
         text.parse().map_err(serde::de::Error::custom)
     }
-}
-
-/// Voice ingress diagnostics snapshot (`netproto.VoiceIngressDiagnostics`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VoiceIngressDiagnostics {
-    pub publication: String,
-    pub ssrc: u32,
-    pub started_at: i64,
-    pub age_ms: i64,
-    pub stale: bool,
-    pub packets: u64,
-    pub bytes: u64,
-    pub sample_ms: f64,
-    pub packets_per_second: Option<f64>,
-    pub jitter_ms: f64,
-    pub max_gap_ms: f64,
-    pub burst_packets: u64,
-}
-
-/// Server-observed RTCP receiver report track (`netproto.VoiceServerTrack`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VoiceServerTrack {
-    pub ssrc: u32,
-    pub publisher_id: String,
-    pub slot: String,
-    pub received_at: i64,
-    pub age_ms: i64,
-    pub stale: bool,
-    pub packets_lost: i64,
-    pub fraction_lost: f64,
-    pub jitter_ms: f64,
-}
-
-/// Voice media path (`netproto.VoiceMediaPath`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VoiceMediaPath {
-    pub publisher_id: String,
-    pub slot: String,
-    pub output_ssrc: u32,
-    pub ingress: Option<VoiceIngressDiagnostics>,
-}
-
-/// Voice transport diagnostics (`netproto.VoiceTransportDiagnostics`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VoiceTransportDiagnostics {
-    pub connection_state: String,
-    pub receiver_reports: Vec<VoiceServerTrack>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub paths: Vec<VoiceMediaPath>,
 }
 
 struct AudioIngressInner {
@@ -738,17 +732,22 @@ impl StreamTimingCoordinator {
     }
 
     /// Executes `"arm"`, `"read"`, or `"stop"` actions (`streamTiming`).
-    pub fn handle_action<R>(
+    /// `prepare` may refuse a new session or add its scope guard.
+    pub fn handle_action<R, P>(
         &self,
         request: StreamTimingRequest,
         action: &str,
         now: Time,
         mut resolve_route: R,
+        prepare: P,
     ) -> Result<StreamTimingDiagnostics, StreamRouteUnavailableError>
     where
         R: FnMut(
             &StreamRouteRequest,
         ) -> Result<StreamRouteDiagnostics, StreamRouteUnavailableError>,
+        P: FnOnce(
+            UpstreamTimingSession,
+        ) -> Result<UpstreamTimingSession, StreamRouteUnavailableError>,
     {
         if request.route.route_token.is_empty()
             || request.peer_id.is_empty()
@@ -788,11 +787,11 @@ impl StreamTimingCoordinator {
         {
             return Err(StreamRouteUnavailableError);
         }
+        let session = Arc::new(prepare(UpstreamTimingSession::new(request, now, true))?);
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if active.is_some() {
             return Err(StreamRouteUnavailableError);
         }
-        let session = Arc::new(UpstreamTimingSession::new(request, now, true));
         *active = Some(Arc::clone(&session));
         Ok(session.snapshot(now))
     }

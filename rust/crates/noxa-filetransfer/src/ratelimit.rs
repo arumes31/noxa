@@ -161,9 +161,16 @@ fn local_utc_offset(unix_secs: i64) -> Option<UtcOffset> {
         return UtcOffset::from_whole_seconds(secs).ok();
     }
 
-    let bytes = std::fs::read("/etc/localtime").ok()?;
-    let secs = parse_tzif_offset(&bytes, unix_secs)?;
-    UtcOffset::from_whole_seconds(secs).ok()
+    #[cfg(windows)]
+    return OffsetDateTime::from_unix_timestamp(unix_secs)
+        .ok()
+        .and_then(|at| UtcOffset::local_offset_at(at).ok());
+    #[cfg(not(windows))]
+    {
+        let bytes = std::fs::read("/etc/localtime").ok()?;
+        let secs = parse_tzif_offset(&bytes, unix_secs)?;
+        UtcOffset::from_whole_seconds(secs).ok()
+    }
 }
 
 /// Parses an RFC 8536 TZif v1/v2/v3 file and returns the local UTC offset in
@@ -522,6 +529,31 @@ mod tests {
             .unwrap()
             .assume_utc()
             .unix_timestamp()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quiet_hours_follow_the_windows_time_zone() {
+        if std::env::var_os("TZ").is_some() {
+            return;
+        }
+        for at in [
+            utc_ts(2026, Month::January, 15, 12, 0, 0),
+            utc_ts(2026, Month::July, 15, 12, 0, 0),
+        ] {
+            let ask = format!(
+                "[int][TimeZoneInfo]::Local.GetUtcOffset([DateTimeOffset]::FromUnixTimeSeconds({at})).TotalSeconds"
+            );
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ask])
+                .output()
+                .unwrap();
+            let want: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            assert_eq!(
+                local_utc_offset(at).map(UtcOffset::whole_seconds),
+                Some(want)
+            );
+        }
     }
 
     #[test]

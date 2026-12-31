@@ -20,8 +20,8 @@ mod trendline;
 mod usage;
 mod video_probe;
 
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use adaptive_threshold::{AdaptiveThreshold, AdaptiveThresholdConfig, MAX_DELTAS};
 pub use arrival_group::{ArrivalGroup, MAX_ARRIVAL_GROUP_PACKETS};
@@ -85,8 +85,15 @@ pub(crate) fn duration_seconds(d: i64) -> f64 {
     (sec as f64) + (nsec as f64) / 1e9
 }
 
-/// Returns the current wall-clock time as [`Time`].
+/// Returns the time for measuring: the wall clock at the first call plus the
+/// time passed since then, so that setting the clock does not disturb it.
 pub fn wall_now() -> Time {
+    static START: LazyLock<(Time, Instant)> = LazyLock::new(|| (system_time(), Instant::now()));
+    START.0.add(START.1.elapsed().as_nanos() as i64)
+}
+
+/// Returns what the wall clock shows now, for times that people read.
+pub fn system_time() -> Time {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => Time::from_unix(d.as_secs() as i64, d.subsec_nanos() as i64),
         Err(e) => {

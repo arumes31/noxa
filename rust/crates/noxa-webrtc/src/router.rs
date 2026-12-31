@@ -24,8 +24,8 @@ use crate::codec::{
 };
 use crate::context_rwmutex::{CancelFlag, ContextWriteGuard, LockError};
 use crate::diagnostics::{
-    AudioIngressDiagnostic, KeyframeRequestOutcome, KeyframeRequestReason, VideoIngressDiagnostic,
-    diagnostic_video_rid,
+    AudioIngressDiagnostic, KeyframeRequestOutcome, KeyframeRequestReason, ReadStageTracker,
+    StreamTimingCoordinator, VideoIngressDiagnostic, diagnostic_video_rid,
 };
 use crate::h264_forward::H264ForwardFrame;
 use crate::h265_forward::H265ForwardFrame;
@@ -47,8 +47,8 @@ use crate::peer::{
 use crate::peer_video_repair_rtt::VideoRepairRttHandle;
 use crate::rtp::{
     KEYFRAME_REQUEST_WINDOW, MILLISECOND, MIME_TYPE_H264, MIME_TYPE_H265, MIME_TYPE_OPUS,
-    MIME_TYPE_VP8, RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket, SECOND, SLOT_CAM,
-    SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, is_video_padding, now_time,
+    MIME_TYPE_VP8, ReceptionReport, RtpCodecCapability, RtpCodecParameters, RtpHeader, RtpPacket,
+    SECOND, SLOT_CAM, SLOT_MIC, SLOT_SCREEN, SLOT_SCREEN_AUDIO, is_video_padding, now_time,
 };
 use crate::scopes::{
     EchoScope, MediaScopeMode, WhisperConfig, WhisperScopeTable, gated_media_scope, sanitize_offer,
@@ -58,7 +58,6 @@ use crate::sdp_helpers::{
     PeerError, SLOT_SEP, default_slot, is_default_slot, native_slot, slot_diff, slot_is_video,
     slot_stream_id, slot_track_id,
 };
-use crate::upstream_timing_diagnostic::UpstreamTimingSession;
 use crate::video_gop_cache::{
     GopBackfillQueue, GopCache, GopRefillTracker, gop_cacheable, inject_gop,
 };
@@ -71,6 +70,8 @@ use crate::video_watch::{
     PublisherAccess, StartupOutputState, VideoPublication, VideoWatchError, VideoWatchManager,
     VideoWatchPairs, layer_fallback, quality_to_rid, watch_slot,
 };
+
+mod operator;
 
 // ---------------------------------------------------------------------------
 // Voice Activity Detection (`router_voice_forward.go`)
@@ -258,6 +259,8 @@ struct PubSlot {
     egress_binding_id: String,
     pacer: Option<Arc<MediaPacer>>,
     audio_mu: Mutex<AudioContinuity>,
+    /// Latest report of the listener about this voice.
+    receiver_report: Mutex<Option<(ReceptionReport, Time)>>,
     video_mu: Mutex<PubSlotVideoState>,
     video_source: AtomicU32,
     video_startup_epoch: AtomicU64,
@@ -299,6 +302,7 @@ impl PubSlot {
             egress_binding_id,
             pacer,
             audio_mu: Mutex::new(AudioContinuity::new()),
+            receiver_report: Mutex::new(None),
             video_mu: Mutex::new(PubSlotVideoState {
                 continuity: VideoContinuity::new(),
                 watch_epoch: 0,
@@ -472,7 +476,7 @@ pub struct Router {
     video_limits: Arc<VideoLimitsState>,
     video_previews: VideoPreviewCache,
     source_timing: Arc<SourceTimingTable>,
-    timing_diagnostic: Mutex<Option<UpstreamTimingSession>>,
+    timing: StreamTimingCoordinator,
     keyframe_mu: Mutex<HashMap<u32, Time>>,
     keyframe_write_mu: Arc<Mutex<HashSet<u32>>>,
     voice_handlers: RwLock<VoiceHandlers>,
@@ -491,7 +495,7 @@ impl Router {
             video_limits: Arc::new(VideoLimitsState::new()),
             video_previews: VideoPreviewCache::new(),
             source_timing: Arc::new(SourceTimingTable::new()),
-            timing_diagnostic: Mutex::new(None),
+            timing: StreamTimingCoordinator::new(),
             keyframe_mu: Mutex::new(HashMap::new()),
             keyframe_write_mu: Arc::new(Mutex::new(HashSet::new())),
             voice_handlers: RwLock::new(VoiceHandlers {
@@ -1255,6 +1259,7 @@ impl Router {
 
         let router_for_rtcp = Arc::downgrade(self);
         let cid_for_rtcp = client_id.to_owned();
+        let connection = pc.inner.peer_instance_id;
         pc.set_on_rtcp(Arc::new(move |rtcp: InboundRtcp| {
             let Some(router) = router_for_rtcp.upgrade() else {
                 return;
@@ -1268,7 +1273,18 @@ impl Router {
                         router.relay_keyframe_by_ssrc(&cid_for_rtcp, ssrc);
                     }
                 }
-                InboundRtcp::ReceiverReports(_) => {}
+                InboundRtcp::SenderReport { report, clock_rate } => {
+                    router.source_timing.observe_from(
+                        &cid_for_rtcp,
+                        connection,
+                        &report,
+                        clock_rate,
+                        now_time(),
+                    );
+                }
+                InboundRtcp::ReceiverReports(reports) => {
+                    router.record_audio_reports(&cid_for_rtcp, &reports);
+                }
             }
         }));
 
@@ -1286,9 +1302,11 @@ impl Router {
     /// connection becomes ready (`video_watch_startup.go:flushWatchStartup`).
     pub fn flush_watch_startup_for(&self, subscriber_id: &str) {
         let now = now_time();
+        let peer;
         let startup_state = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             let pc = st.pub_peers.get(subscriber_id);
+            peer = pc.cloned();
             let managed_egress = pc.is_some_and(|p| p.egress().is_some());
             let peer_connected =
                 pc.is_some_and(|p| p.connection_state() == ConnectionState::Connected);
@@ -1347,6 +1365,20 @@ impl Router {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .flush_watch_startup(subscriber_id, &startup_state, now);
+        for key in &result.stuck {
+            info!(
+                subscriber = %key.subscriber,
+                publisher = %key.publisher,
+                slot = %key.slot,
+                "router: video watch has no picture after its last keyframe request"
+            );
+        }
+        if let Ok(retry) = u64::try_from(result.retry_ns)
+            && retry > 0
+            && let Some(pc) = peer
+        {
+            pc.schedule_video_startup(Duration::from_nanos(retry));
+        }
         for req in result.requests {
             self.request_keyframe_with_reason(
                 &req.publisher,
@@ -1395,9 +1427,24 @@ impl Router {
                 router.native_track_loop(&publisher, &pc_clone, remote);
             });
         }));
+
+        let router_for_rtcp = Arc::downgrade(self);
+        let publisher = publisher_id.to_owned();
+        let connection = pc.inner.peer_instance_id;
+        pc.set_on_rtcp(Arc::new(move |rtcp: InboundRtcp| {
+            if let InboundRtcp::SenderReport { report, clock_rate } = rtcp
+                && let Some(router) = router_for_rtcp.upgrade()
+            {
+                let now = now_time();
+                let sources = &router.source_timing;
+                sources.observe_from(&publisher, connection, &report, clock_rate, now);
+            }
+        }));
     }
 
     pub fn detach_native_peer(&self, publisher_id: &str, pc: &Arc<PeerConnectionWrapper>) {
+        self.source_timing
+            .forget_connection(publisher_id, pc.inner.peer_instance_id);
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let matches = st
             .native_peers
@@ -1976,6 +2023,10 @@ impl Router {
         } else {
             None
         };
+        if is_video {
+            // A watch may be waiting for this output.
+            pc.schedule_video_startup(Duration::ZERO);
+        }
         let pacer = Arc::clone(pc.pacer());
         let weak_track = Arc::downgrade(&local_track);
         let weak_egress = egress.as_ref().map(Arc::downgrade);
@@ -2845,6 +2896,9 @@ impl Router {
                 KeyframeRequestReason::ConsumerStart,
                 true,
             );
+            // That request or its keyframe can be lost, and a still picture
+            // sends nothing that would ask again.
+            self.flush_watch_startup_for(subscriber);
         }
         Ok(started)
     }
@@ -2989,99 +3043,6 @@ impl Router {
 
     pub fn source_timing(&self) -> &SourceTimingTable {
         &self.source_timing
-    }
-
-    pub fn timing_diagnostic(&self) -> &Mutex<Option<UpstreamTimingSession>> {
-        &self.timing_diagnostic
-    }
-
-    /// Snapshots active publications and viewers for operator `/debug/streams`
-    /// diagnostics as `(sampled_at_ms, truncated, publications)` where each
-    /// publication is `(publisher_id, slot, generation, channel_id, viewers_truncated, viewers)`
-    /// and each viewer is `(client_id, output_exists)`.
-    #[allow(clippy::type_complexity)]
-    pub fn video_operator_diagnostics_snapshot(
-        &self,
-        max_publications: usize,
-        max_viewers: usize,
-    ) -> (
-        i64,
-        bool,
-        Vec<(String, String, u64, i64, bool, Vec<(String, bool)>)>,
-    ) {
-        let now_ms = crate::rtp::unix_milli(now_time());
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let wm = self.watch_mgr.read().unwrap_or_else(|e| e.into_inner());
-        let mut all_pubs: Vec<(String, String, u64, i64)> = Vec::new();
-        for (client_id, &ch_id) in &st.client_chan {
-            for pub_item in wm.video_publications(client_id) {
-                if pub_item.publisher_id == *client_id {
-                    all_pubs.push((
-                        pub_item.publisher_id,
-                        pub_item.slot,
-                        pub_item.generation,
-                        ch_id,
-                    ));
-                }
-            }
-        }
-        all_pubs.sort();
-        all_pubs.dedup();
-        let truncated = all_pubs.len() > max_publications;
-        all_pubs.truncate(max_publications);
-
-        let mut publications = Vec::with_capacity(all_pubs.len());
-        for (publisher_id, slot, generation, channel_id) in all_pubs {
-            let mut viewers = Vec::new();
-            let mut viewers_truncated = false;
-            if let Some(members) = st.members.get(&channel_id) {
-                for sub_id in members {
-                    if sub_id == &publisher_id {
-                        continue;
-                    }
-                    let (watching_pairs, _) = wm.video_watch_pairs(sub_id);
-                    let watching = watching_pairs
-                        .iter()
-                        .any(|(p, s)| p == &publisher_id && s == &slot);
-                    if !watching {
-                        continue;
-                    }
-                    if viewers.len() >= max_viewers {
-                        viewers_truncated = true;
-                        break;
-                    }
-                    let output_exists = st
-                        .pub_tracks
-                        .get(sub_id)
-                        .and_then(|m| m.get(&publisher_id))
-                        .is_some_and(|pt| pt.video.contains_key(&slot));
-                    viewers.push((sub_id.clone(), output_exists));
-                }
-            }
-            publications.push((
-                publisher_id,
-                slot,
-                generation,
-                channel_id,
-                viewers_truncated,
-                viewers,
-            ));
-        }
-        (now_ms, truncated, publications)
-    }
-
-    /// Snapshots active audio output `(publisher_id, slot)` tracks for `client_id`.
-    pub fn voice_receiver_reports(&self, client_id: &str) -> Vec<(String, String)> {
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        if let Some(by_pub) = st.pub_tracks.get(client_id) {
-            for (pub_id, pt) in by_pub {
-                for slot in pt.audio.keys() {
-                    out.push((pub_id.clone(), slot.clone()));
-                }
-            }
-        }
-        out
     }
 
     /// Sets subscriber's preferred simulcast quality (`"high"`, `"mid"`, `"low"`)
@@ -3928,7 +3889,7 @@ impl Router {
         let emit_source = owned_source.clone();
         let emit_pipe = Arc::clone(&pipeline);
 
-        let dispatch = VideoIngressDispatch::new(
+        let dispatch = Arc::new(VideoIngressDispatch::new(
             Arc::new(move || dispatch_live.load(Ordering::Acquire)),
             Arc::new(
                 move |pkt: RtpPacket,
@@ -4213,8 +4174,12 @@ impl Router {
                     );
                 },
             ),
-        );
+        ));
+        if let Some(ref diag) = ingress {
+            diag.set_dispatch(&dispatch);
+        }
 
+        let mut reads = ReadStageTracker::default();
         let repair_poll = Duration::from_nanos(VIDEO_REPAIR_POLL as u64);
         let mut rtt_handle: Option<(u64, VideoRepairRttHandle)> = None;
         loop {
@@ -4225,7 +4190,9 @@ impl Router {
             if discarded > 0 {
                 dispatch.discard_recovery(discarded as usize);
             }
-            let read_res = if reorder.pending_count() > 0 {
+            let repairing = reorder.pending_count() > 0;
+            let started = reads.begin(ingress.as_deref(), repairing);
+            let read_res = if repairing {
                 track.read_rtp_timeout_with_codec(repair_poll)
             } else {
                 match track.read_rtp_with_codec() {
@@ -4234,6 +4201,14 @@ impl Router {
                 }
             };
             let now = now_time();
+            if let Some(entered) = started {
+                let result = match read_res {
+                    Ok(Some(_)) => "packet",
+                    Ok(None) => "timeout",
+                    Err(_) => "error",
+                };
+                reads.end(repairing, entered, now, result);
+            }
             match read_res {
                 Ok(Some((pkt, codec_params))) => {
                     if !live.load(Ordering::Acquire) {
@@ -4276,6 +4251,12 @@ impl Router {
             }
         }
         let end_now = now_time();
+        let reason = if live.load(Ordering::Acquire) {
+            "track_ended"
+        } else {
+            "source_replaced"
+        };
+        reads.finish(reason, end_now);
         reorder.flush_formats(end_now, true, |ordered, cap| {
             dispatch.enqueue(&ordered, &cap);
         });
