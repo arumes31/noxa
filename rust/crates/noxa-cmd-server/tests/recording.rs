@@ -465,13 +465,15 @@ async fn a_ban_while_a_recording_starts_finds_its_owner() {
     let Some(s) = Setup::new("start").await else {
         return;
     };
-    // The ban comes with the last look at the policy, after the capture began.
+    // The ban comes with the first look at the policy that finds an owner. Media
+    // threads read it too, so a running capture alone says nothing.
     let found = Arc::new(Mutex::new(None));
     let (result, recorder) = (Arc::clone(&found), Arc::clone(&s.recorder));
     let (client, media) = (Arc::clone(&s.recording_client), Arc::clone(&s.media));
     *s.on_policy_read.lock().unwrap() = Some(Box::new(move || {
         let mut result = result.lock().unwrap();
-        if result.is_none() && recorder.session_count() == 1 {
+        if result.is_none() && media.recordings().owner(1).is_some() {
+            assert_eq!(recorder.session_count(), 1);
             client.revoke_session();
             *result = Some(
                 media
