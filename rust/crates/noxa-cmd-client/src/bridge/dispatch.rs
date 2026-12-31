@@ -28,6 +28,9 @@ impl ClientUiBridge {
         name: &str,
         payload: &Value,
     ) {
+        if self.is_event_of_blocked(origin_tab_id, name, payload) {
+            return;
+        }
         match name {
             "snapshot" => self.project_snapshot(origin_tab_id, payload),
             "event" => self.project_wrapped_server_event(origin_tab_id, payload),
@@ -87,6 +90,9 @@ impl ClientUiBridge {
             return;
         };
         let data = obj.get("data").unwrap_or(&Value::Null);
+        if self.is_event_of_blocked(origin_tab_id, kind, data) {
+            return;
+        }
         match kind {
             "chat" => self.server_event_chat(origin_tab_id, data),
             "ratchet_message" => {
@@ -133,7 +139,19 @@ impl ClientUiBridge {
                 nickname,
                 result,
             } => {
-                self.outcome_connect_completed(attempt_id, reconnect_tab_id, addr, nickname, result)
+                let connected = result.error.is_empty().then(|| result.tab_id.clone());
+                self.outcome_connect_completed(
+                    attempt_id,
+                    reconnect_tab_id,
+                    addr,
+                    nickname,
+                    result,
+                );
+                if let Some(tab_id) = connected {
+                    // The choice may have changed while the server logged us in.
+                    self.sync_lobby_privacy();
+                    self.load_moderation_rights(&tab_id);
+                }
             }
             BridgeAsyncOutcome::SendMessageFailed {
                 tab_id,
@@ -438,6 +456,15 @@ impl ClientUiBridge {
                 client_id,
                 nickname,
             } => self.action_kick_member_from_server(client_id, nickname),
+            UiAction::BanMember {
+                client_id,
+                nickname,
+            } => self.action_ban_member(client_id, nickname),
+            UiAction::SubmitModeration(dialog) => self.action_submit_moderation(dialog),
+            UiAction::SetUserBlocked { unique_id, blocked } => {
+                self.action_set_user_blocked(unique_id, blocked)
+            }
+            UiAction::OpenBlockedPeople => self.action_open_blocked_people(),
             UiAction::ToggleServerMuteMember { client_id, muted } => {
                 self.action_toggle_server_mute_member(client_id, muted)
             }
@@ -469,7 +496,11 @@ impl ClientUiBridge {
             UiAction::OpenVoiceDiagnostics => self.action_open_voice_diagnostics(),
             UiAction::AcceptPrivateCall(call_id) => self.action_accept_private_call(call_id),
             UiAction::StartPrivateCall { peer_uid, video } => {
-                self.action_start_private_call(peer_uid, video)
+                if self.is_blocked(&peer_uid) {
+                    self.push_toast("Call", "Unblock this person first.", ToastTone::Warn);
+                } else {
+                    self.action_start_private_call(peer_uid, video);
+                }
             }
             UiAction::DeclinePrivateCall(call_id) => self.action_decline_private_call(call_id),
             UiAction::SetStageLayout(layout) => self.action_set_stage_layout(layout),
@@ -532,7 +563,11 @@ impl ClientUiBridge {
             // Settings
             UiAction::ApplyTheme(theme_id) => self.action_apply_theme(theme_id),
             UiAction::SaveSettings(boxed) => {
+                let was_hidden = self.app.get_settings().hide_lobby_presence;
                 self.save_settings_inner(*boxed, true);
+                if self.app.get_settings().hide_lobby_presence != was_hidden {
+                    self.sync_lobby_privacy();
+                }
             }
             UiAction::ReloadSettingsBaseline => self.action_reload_settings_baseline(),
             UiAction::RunConnectionBenchmark => self.action_run_connection_benchmark(),
@@ -592,5 +627,6 @@ impl ClientUiBridge {
                 self.ui_state.toasts.retain(|t| t.id != id);
             }
         }
+        self.apply_privacy_view();
     }
 }

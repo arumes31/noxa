@@ -570,6 +570,30 @@ impl App {
         Ok(next)
     }
 
+    /// Whether the user blocked `uid`. This is the only check the client uses
+    /// to hide somebody; an empty ID is never blocked.
+    #[must_use]
+    pub fn is_blocked(&self, uid: &str) -> bool {
+        !uid.is_empty()
+            && self
+                .settings_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .blocked_users
+                .iter()
+                .any(|b| b == uid)
+    }
+
+    /// The IDs of all blocked people, in the order they were blocked.
+    #[must_use]
+    pub fn blocked_users(&self) -> Vec<String> {
+        self.settings_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .blocked_users
+            .clone()
+    }
+
     /// Returns the configured settings file path, or an error when headless
     /// local storage is disabled.
     pub fn settings_file_path(&self) -> Result<PathBuf, String> {

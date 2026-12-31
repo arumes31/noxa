@@ -14,8 +14,10 @@ mod dispatch;
 mod events;
 mod files;
 mod helpers;
+mod moderation;
 mod notifications;
 mod polls;
+mod privacy;
 mod settings;
 mod tabs;
 mod updater;
@@ -63,13 +65,10 @@ use events::wake_repaint;
 use helpers::{redact_deep_link_target, shorten_uid};
 use settings::supported_hotkey_settings;
 
+// The names say what the user confirms; it is chance that all of them delete.
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone)]
 enum PendingConfirmAction {
-    KickFromServer {
-        tab_id: String,
-        client_id: String,
-        nickname: String,
-    },
     DeleteChannel {
         tab_id: String,
         channel_id: i64,
@@ -878,6 +877,9 @@ impl ClientUiBridge {
         }
         self.sync_admin_panel_active_tab();
         self.end_left_recording();
+        if count > 0 {
+            self.apply_privacy_view();
+        }
         count
     }
 

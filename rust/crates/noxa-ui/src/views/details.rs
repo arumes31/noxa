@@ -730,6 +730,7 @@ fn render_member_inspector(
                             ui.ctx().copy_text(uid.clone());
                             actions.push(UiAction::CopyText(uid.clone()));
                         }
+                        render_block_and_moderation(ui, theme, srv, member, actions);
                     });
 
                     ui.add_space(14.0);
@@ -842,6 +843,44 @@ fn render_member_inspector(
                     });
                 });
         });
+}
+
+fn render_block_and_moderation(
+    ui: &mut Ui,
+    theme: &Theme,
+    srv: &ServerTabState,
+    member: &MemberEntry,
+    actions: &mut Vec<UiAction>,
+) {
+    if member.is_self {
+        if button(ui, theme, "Blocked people", ButtonVariant::Secondary).clicked() {
+            actions.push(UiAction::OpenBlockedPeople);
+        }
+        return;
+    }
+    let block = if member.blocked { "Unblock" } else { "Block" };
+    if !member.unique_id.is_empty() && button(ui, theme, block, ButtonVariant::Secondary).clicked()
+    {
+        actions.push(UiAction::SetUserBlocked {
+            unique_id: member.unique_id.clone(),
+            blocked: !member.blocked,
+        });
+    }
+    if member.client_id.is_empty() {
+        return;
+    }
+    if srv.may_kick() && button(ui, theme, "Kick", ButtonVariant::Danger).clicked() {
+        actions.push(UiAction::KickMemberFromServer {
+            client_id: member.client_id.clone(),
+            nickname: member.nickname.clone(),
+        });
+    }
+    if srv.may_ban() && button(ui, theme, "Ban", ButtonVariant::Danger).clicked() {
+        actions.push(UiAction::BanMember {
+            client_id: member.client_id.clone(),
+            nickname: member.nickname.clone(),
+        });
+    }
 }
 
 fn render_role_chip(ui: &mut Ui, theme: &Theme, role_name: &str, role_color_hex: &str) {

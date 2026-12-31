@@ -39,30 +39,6 @@ impl ClientUiBridge {
             && self.app.connected()
         {
             match action {
-                PendingConfirmAction::KickFromServer {
-                    tab_id,
-                    client_id,
-                    nickname,
-                } => {
-                    let app = Arc::clone(&self.app);
-                    let tx = self.event_tx.clone();
-                    let repaint = Arc::clone(&self.repaint_ctx);
-                    let _ = self.spawn_task(async move {
-                        let result = app
-                            .kick_client_for_tab(&tab_id, &client_id, true, false, "", 0)
-                            .await
-                            .map(|_| format!("Kicked {nickname} from server"));
-                        let _ = tx
-                            .send(BridgeEvent::AsyncOutcome(
-                                BridgeAsyncOutcome::MutationNotice {
-                                    title: "Moderation".to_owned(),
-                                    result,
-                                },
-                            ))
-                            .await;
-                        wake_repaint(&repaint);
-                    });
-                }
                 PendingConfirmAction::DeleteChannel {
                     tab_id,
                     channel_id,
