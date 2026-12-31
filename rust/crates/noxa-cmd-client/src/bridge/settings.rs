@@ -1589,7 +1589,7 @@ mod tests {
                 ..Default::default()
             },
             settings_path: Some(root.join("settings.json")),
-            config_dir: Some(root),
+            config_dir: Some(root.clone()),
             identity_manager: Some(restarted_mgr),
             ..Default::default()
         };
@@ -1628,6 +1628,70 @@ mod tests {
                 .all(|i| i.protection == "dpapi"),
             "retried save after restart must protect all local identities on disk: {:?}",
             restarted.ui_state().settings_draft.identities
+        );
+        assert!(
+            !restarted.app().identity_protection_needs_apply(""),
+            "fully protected identities must no longer report protection mismatch"
+        );
+
+        // 3. Partially protected inactive identity (signing key DPAPI-protected, X25519 key
+        //    still plaintext) must still be detected and re-protected on Save.
+        let work_id = restarted
+            .ui_state()
+            .settings_draft
+            .identities
+            .iter()
+            .find(|i| !i.active)
+            .expect("inactive Work identity")
+            .id
+            .clone();
+        let work_path = root.join("identities").join(format!("{work_id}.json"));
+        let mut raw_val: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&work_path).expect("read protected Work identity"),
+        )
+        .expect("parse Work identity JSON");
+        assert!(
+            raw_val["private_key"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("dpapi:v1:")),
+            "signing key must be DPAPI-protected"
+        );
+        assert!(
+            raw_val["x25519_private"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("dpapi:v1:")),
+            "x25519_private must be DPAPI-protected before tampering"
+        );
+        // Replace x25519_private with a plaintext 32-byte key (base64) while keeping private_key protected.
+        raw_val["x25519_private"] =
+            serde_json::Value::String("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned());
+        std::fs::write(
+            &work_path,
+            serde_json::to_vec_pretty(&raw_val).expect("serialize partial identity"),
+        )
+        .expect("write partially protected identity");
+        assert!(
+            restarted.app().identity_protection_needs_apply(""),
+            "partially protected identity (plaintext x25519_private) must report mismatch"
+        );
+        let save_partial = restarted.app().get_settings();
+        restarted.dispatch_ui_action(UiAction::SaveSettings(Box::new(save_partial)));
+        assert!(
+            !restarted.ui_state().settings_draft.save_status_is_error,
+            "saving settings must heal partially protected identity"
+        );
+        let healed_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&work_path).expect("read healed Work identity"))
+                .expect("parse healed Work identity JSON");
+        assert!(
+            healed_val["x25519_private"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("dpapi:v1:")),
+            "x25519_private must be DPAPI-protected after Save: {healed_val}"
+        );
+        assert!(
+            !restarted.app().identity_protection_needs_apply(""),
+            "healed identity must no longer report protection mismatch"
         );
     }
 }

@@ -1767,9 +1767,10 @@ impl App {
     }
 
     /// Reports whether any readable local identity on disk disagrees with the
-    /// requested protection mode (`""` / `"auto"` vs `"off"`) when OS key
-    /// protection is available, so a previously failed rewrite is retried on
-    /// the next save even after an application restart.
+    /// requested protection mode (`""` / `"auto"` vs `"off"`) across both its
+    /// signing and X25519 private keys when OS key protection is available, so a
+    /// previously failed or partial rewrite is retried on the next save even
+    /// after an application restart.
     pub fn identity_protection_needs_apply(&self, mode: &str) -> bool {
         let _guard = self
             .identity_mu
@@ -1779,13 +1780,7 @@ impl App {
             return false;
         };
         let want_protected = !mode.eq_ignore_ascii_case("off");
-        if want_protected && !mgr.protector().available() {
-            return false;
-        }
-        mgr.list_identities().into_iter().any(|entry| {
-            entry.error.is_empty()
-                && entry.protection.eq_ignore_ascii_case("dpapi") != want_protected
-        })
+        mgr.protection_needs_apply(want_protected)
     }
 
     /// Seals and atomically writes an Argon2id + XSalsa20-Poly1305 encrypted

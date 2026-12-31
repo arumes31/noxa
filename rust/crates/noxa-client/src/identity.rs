@@ -1490,6 +1490,41 @@ impl IdentityManager {
         }
     }
 
+    /// Reports whether any readable stored identity disagrees with
+    /// `want_protected` across both its signing and X25519 private keys.
+    pub fn protection_needs_apply(&self, want_protected: bool) -> bool {
+        if want_protected && !self.protector.available() {
+            return false;
+        }
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = self.identities_dir();
+        for id in identity_ids(&dir) {
+            let Ok(path) = self.path_for(&id) else {
+                continue;
+            };
+            let Ok(raw) = read_identity_at(&path) else {
+                continue;
+            };
+            let Ok(head) = serde_json::from_slice::<Identity>(&raw) else {
+                continue;
+            };
+            if decode_identity(&raw, self.protector.as_ref()).is_err() {
+                continue;
+            }
+            let signing_protected = head.private_key.starts_with(DPAPI_PREFIX);
+            let x25519_protected = head.x25519_private.starts_with(DPAPI_PREFIX);
+            let mismatch = if want_protected {
+                !signing_protected || (!head.x25519_private.is_empty() && !x25519_protected)
+            } else {
+                signing_protected || x25519_protected
+            };
+            if mismatch {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Replaces the key for `id` only if its current UID matches `expected_uid`,
     /// preserving the identity's local display label (`ResetIdentity`).
     pub fn reset_identity(&self, id: &str, expected_uid: &str) -> Result<(), String> {
