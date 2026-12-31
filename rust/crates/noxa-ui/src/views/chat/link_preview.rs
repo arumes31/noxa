@@ -36,7 +36,9 @@ pub(super) struct LinkContext<'a> {
 
 impl LinkContext<'_> {
     fn load(&mut self, key: &PreviewKey, actions: &mut Vec<UiAction>) {
-        self.previews.begin_load(key);
+        if !self.previews.begin_load(key) {
+            return;
+        }
         actions.push(UiAction::LoadLinkPreview {
             tab_id: self.tab_id.to_owned(),
             message_id: self.message_id,
@@ -48,7 +50,11 @@ impl LinkContext<'_> {
         let now = Instant::now();
         if self.previews.needs_load(key, now) {
             self.load(key, actions);
-        } else if let Some(at) = self.previews.entries.get(key).and_then(|e| e.expires) {
+        } else if let Some(entry) = self.previews.entries.get(key)
+            && entry.state == PreviewState::Failed
+            && let Some(at) = entry.expires
+        {
+            // Only failures are tried again; anything else would repaint for ever.
             ui.ctx()
                 .request_repaint_after(at.saturating_duration_since(now));
         }
@@ -177,7 +183,7 @@ fn paint_card(ui: &Ui, theme: &Theme, rect: Rect, active: bool, focused: bool) {
 }
 
 /// A clickable part of a card with an accessible name.
-fn hot_area(ui: &Ui, rect: Rect, id: (&str, u64, &str), name: &str, role: Role) -> Response {
+fn hot_area(ui: &Ui, rect: Rect, id: (&str, u64, &PreviewKey), name: &str, role: Role) -> Response {
     let resp = ui
         .interact(rect, ui.scope_id().with(id), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -338,7 +344,7 @@ fn render_video(
     let open = hot_area(
         ui,
         rect,
-        ("preview-open", link.message_id, card.key.resource.as_str()),
+        ("preview-open", link.message_id, &card.key),
         &format!("Watch {title} on {name}"),
         Role::Link,
     );
@@ -452,7 +458,7 @@ fn render_post(
     let resp = hot_area(
         ui,
         rect,
-        ("preview-open", link.message_id, card.key.resource.as_str()),
+        ("preview-open", link.message_id, &card.key),
         &format!("Open post on X: {author}"),
         Role::Link,
     );

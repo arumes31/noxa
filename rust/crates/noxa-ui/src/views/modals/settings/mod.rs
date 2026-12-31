@@ -41,7 +41,7 @@ pub(crate) struct SettingsFeatureAvailability {
 
 pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatureAvailability {
     read_receipts_and_typing: true,
-    link_previews: false,
+    link_previews: true,
     auto_away: true,
     join_leave_alerts: true,
     connection_alerts: true,

@@ -91,8 +91,9 @@ impl LinkPreviews {
         })
     }
 
-    /// Marks `key` as being loaded.
-    pub fn begin_load(&mut self, key: &PreviewKey) {
+    /// Marks `key` as being loaded. `false`: too much is loading already, try again later.
+    #[must_use]
+    pub fn begin_load(&mut self, key: &PreviewKey) -> bool {
         if !self.entries.contains_key(key) && self.entries.len() >= MAX_PREVIEW_ENTRIES {
             // shortcut: evicts any finished entry, not the oldest; matters only beyond 128 links.
             let victim = self
@@ -100,9 +101,10 @@ impl LinkPreviews {
                 .iter()
                 .find(|(_, e)| e.state != PreviewState::Loading)
                 .map(|(k, _)| k.clone());
-            if let Some(victim) = victim {
-                self.entries.remove(&victim);
-            }
+            let Some(victim) = victim else {
+                return false;
+            };
+            self.entries.remove(&victim);
         }
         let entry = self.entries.entry(key.clone()).or_insert(PreviewEntry {
             state: PreviewState::Loading,
@@ -113,6 +115,7 @@ impl LinkPreviews {
         });
         entry.state = PreviewState::Loading;
         entry.expires = None;
+        true
     }
 
     /// Forgets everything that is not a current, successful preview, so that it is loaded
@@ -121,5 +124,29 @@ impl LinkPreviews {
         self.entries.retain(|_, entry| {
             matches!(entry.state, PreviewState::Ready(_)) && entry.expires.is_none_or(|at| at > now)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::PreviewProvider;
+
+    #[test]
+    fn the_limit_also_holds_while_everything_is_loading() {
+        let key = |i: usize| PreviewKey {
+            provider: PreviewProvider::Web,
+            resource: i.to_string(),
+        };
+        let mut previews = LinkPreviews::default();
+        for i in 0..MAX_PREVIEW_ENTRIES {
+            assert!(previews.begin_load(&key(i)));
+        }
+        assert!(!previews.begin_load(&key(MAX_PREVIEW_ENTRIES)));
+        assert!(previews.begin_load(&key(0)), "known entries may reload");
+        previews.entries.get_mut(&key(7)).unwrap().state = PreviewState::Failed;
+        assert!(previews.begin_load(&key(MAX_PREVIEW_ENTRIES)));
+        assert_eq!(previews.entries.len(), MAX_PREVIEW_ENTRIES);
+        assert!(!previews.entries.contains_key(&key(7)));
     }
 }

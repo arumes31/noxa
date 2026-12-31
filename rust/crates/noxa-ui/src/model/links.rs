@@ -46,16 +46,30 @@ pub fn autolink_len(text: &str) -> Option<usize> {
     let mut end = text
         .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`'))
         .unwrap_or(text.len());
+    if end > 2 * MAX_LINK_BYTES {
+        return None;
+    }
+    // How many closing brackets of each kind have no opening one.
+    let surplus = |open, close| {
+        let link = &text[..end];
+        link.matches(close)
+            .count()
+            .saturating_sub(link.matches(open).count())
+    };
+    let mut surplus = [surplus('(', ')'), surplus('[', ']'), surplus('{', '}')];
+    let mut unbalanced = |kind: usize| {
+        let cut = surplus[kind] > 0;
+        surplus[kind] = surplus[kind].saturating_sub(1);
+        cut
+    };
     while let Some(last) = text[..end].chars().next_back() {
-        let head = &text[..end];
-        let unbalanced = |open, close| head.matches(open).count() < head.matches(close).count();
         let trim = match last {
             '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '~' | '|' | '…' | '。' | '，' => {
                 true
             }
-            ')' => unbalanced('(', ')'),
-            ']' => unbalanced('[', ']'),
-            '}' => unbalanced('{', '}'),
+            ')' => unbalanced(0),
+            ']' => unbalanced(1),
+            '}' => unbalanced(2),
             _ => false,
         };
         if !trim {
@@ -81,18 +95,20 @@ pub struct MarkdownLink<'a> {
 pub fn markdown_link(text: &str) -> Option<MarkdownLink<'_>> {
     let image = text.starts_with('!');
     let rest = text.strip_prefix('!').unwrap_or(text).strip_prefix('[')?;
-    let close = rest.find("](")?;
+    let close = rest
+        .char_indices()
+        .take_while(|(_, c)| !matches!(c, '\n' | '['))
+        .find(|(i, c)| *c == ']' && rest[i + 1..].starts_with('('))?
+        .0;
     let label = &rest[..close];
-    if label.contains(['\n', '[']) {
-        return None;
-    }
     let target = &rest[close + 2..];
     // The target ends at the closing bracket that is not part of the URL itself.
     let mut depth = 0usize;
     let end = target.char_indices().find_map(|(i, c)| match c {
         '(' => {
             depth += 1;
-            None
+            // CommonMark's limit; without one, many open brackets take for ever.
+            (depth > 32).then_some(usize::MAX)
         }
         ')' if depth == 0 => Some(i),
         ')' => {
@@ -461,19 +477,28 @@ pub fn message_links(text: &str) -> Vec<MarkdownLink<'_>> {
     if !text.contains("://") {
         return links;
     }
+    // Code blocks come first and end inline code, as in the message view.
+    let mut parts = text.split("```").peekable();
+    while let Some(part) = parts.next() {
+        inline_links(part, &mut links);
+        // The part after a closed fence is code; an unclosed fence is text.
+        let code = parts.next();
+        if let (Some(rest), None) = (code, parts.peek()) {
+            inline_links(rest, &mut links);
+        }
+    }
+    links
+}
+
+fn inline_links<'a>(text: &'a str, links: &mut Vec<MarkdownLink<'a>>) {
     let mut i = 0usize;
     while i < text.len() {
         let rest = &text[i..];
-        for fence in ["```", "`"] {
-            if let Some(after) = rest.strip_prefix(fence)
-                && let Some(end) = after.find(fence)
-            {
-                i += fence.len() * 2 + end;
-                break;
-            }
-        }
-        let rest = &text[i..];
-        if let Some(link) = markdown_link(rest) {
+        if let Some(code) = rest.strip_prefix('`')
+            && let Some(end) = code.find('`').filter(|end| *end > 0)
+        {
+            i += end + 2;
+        } else if let Some(link) = markdown_link(rest) {
             i += link.len;
             links.push(link);
         } else if is_link_boundary(text, i)
@@ -490,7 +515,6 @@ pub fn message_links(text: &str) -> Vec<MarkdownLink<'_>> {
             i += rest.chars().next().map_or(1, char::len_utf8);
         }
     }
-    links
 }
 
 /// Cards and pictures below a channel message: YouTube, X, video portals, then images.
@@ -533,7 +557,11 @@ pub fn message_previews(text: &str) -> Vec<PreviewTarget> {
 #[must_use]
 pub fn message_wants_preview(text: &str, key: &PreviewKey) -> bool {
     if key.provider == PreviewProvider::Web {
-        has_hover_card(&key.resource) && message_links(text).iter().any(|l| l.url == key.resource)
+        // A picture is only loaded by a click, never as a page.
+        has_hover_card(&key.resource)
+            && message_links(text)
+                .iter()
+                .any(|l| !l.image && l.url == key.resource)
     } else {
         message_previews(text).iter().any(|card| card.key == *key)
     }
@@ -571,6 +599,9 @@ mod tests {
             "https://x.example:99999/",
             "https://x.example:12ab/",
             "https://.example/",
+            "http://@é",
+            "https:/é/",
+            "http:/",
         ] {
             assert!(!is_clickable_url(bad), "{bad}");
         }
@@ -582,6 +613,8 @@ mod tests {
             "https://example.org",
             "HTTP://example.org:8080/a?b=c#d",
             "https://[::1]/",
+            "http://é.example",
+            "http://🎉.example/x",
         ] {
             assert!(is_clickable_url(good), "{good}");
         }
@@ -608,6 +641,14 @@ mod tests {
             urls("xhttps://a.example `https://b.example` ```\nhttps://c.example\n```").is_empty()
         );
         assert_eq!(urls("`open https://a.example"), ["https://a.example"]);
+        assert!(urls("`first``https://a.example/x`").is_empty(), "two spans");
+        assert!(urls("``https://a.example/x``").is_empty());
+        assert_eq!(
+            urls("`a ```https://a.example``` ` https://b.example"),
+            ["https://b.example"]
+        );
+        assert_eq!(urls("```x``` ```https://a.example"), ["https://a.example"]);
+        assert_eq!(urls("(https://a.example/(x)))"), ["https://a.example/(x)"]);
         assert_eq!(urls("**https://a.example/b**"), ["https://a.example/b"]);
         assert_eq!(
             urls("überall https://ä.example/ü 🎉"),
@@ -764,5 +805,34 @@ mod tests {
             "http://example.org/",
             &key(Web, "http://example.org/")
         ));
+    }
+
+    #[test]
+    fn pictures_are_never_looked_up_as_pages() {
+        let page = PreviewKey {
+            provider: PreviewProvider::Web,
+            resource: "https://a.example/media?id=42".to_owned(),
+        };
+        let wants = |text: &str| message_wants_preview(text, &page);
+        assert!(!wants("![photo](https://a.example/media?id=42)"));
+        assert!(wants("[page](https://a.example/media?id=42)"));
+    }
+
+    #[test]
+    fn endless_links_are_cheap() {
+        let started = std::time::Instant::now();
+        // Below the length limit, so every bracket is looked at.
+        for bracket in [")", "]", "}"] {
+            let text = format!("https://a.example/{}", bracket.repeat(4_000));
+            for _ in 0..20 {
+                assert_eq!(message_links(&text)[0].url, "https://a.example/");
+            }
+        }
+        for open in ["[", "[a](x", "[a](", "[a", "`["] {
+            assert!(message_links(&format!("{}://", open.repeat(20_000))).is_empty());
+        }
+        let endless = format!("https://a.example/{}", ")".repeat(200_000));
+        assert!(message_links(&endless).is_empty());
+        assert!(started.elapsed().as_secs() < 2);
     }
 }

@@ -5,9 +5,9 @@ use std::sync::Arc;
 use egui::accesskit::Role::{self, Button, Link};
 use egui::{Color32, ColorImage, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
 use noxa_ui::{
-    CenterViewMode, ChannelKind, ChannelTreeItem, ChatMessageItem, DmConversationItem,
-    LinkPreviews, NoxaUiShell, PreviewContent, PreviewState, ServerTabState, Theme, UiAction,
-    UiState,
+    CenterViewMode, ChannelKind, ChannelTreeItem, ChatMessageItem, ComposerPanel,
+    DmConversationItem, LinkPreviews, NoxaUiShell, PollForm, PreviewContent, PreviewState,
+    ServerTabState, Theme, UiAction, UiState,
 };
 
 const SIZE: egui::Vec2 = vec2(1280.0, 800.0);
@@ -264,8 +264,16 @@ fn pictures_load_after_a_click_and_open_full_size() {
         repeat: false,
         modifiers: Modifiers::NONE,
     };
-    h.frame(vec![escape]);
+    // With a chat tool open as well, each Escape closes one thing.
+    h.state.active_server_mut().unwrap().composer_panel = ComposerPanel::Poll(PollForm::default());
+    h.frame(vec![]);
+    h.frame(vec![escape.clone()]);
     assert!(h.previews().lightbox.is_none());
+    let panel = |h: &Harness| h.state.active_server().unwrap().composer_panel.clone();
+    assert_ne!(panel(&h), ComposerPanel::None);
+    h.frame(vec![]);
+    h.frame(vec![escape]);
+    assert_eq!(panel(&h), ComposerPanel::None);
 }
 
 #[test]
@@ -334,4 +342,178 @@ fn a_half_scrolled_out_message_keeps_its_height() {
         h.frame(vec![]);
     }
     assert_eq!(tops(&mut h), before);
+}
+
+/// Builds hostile text from pieces the parsers care about and from characters of every
+/// UTF-8 length. The seed makes failures repeatable.
+fn hostile_text(seed: &mut u64) -> String {
+    const PIECES: [&str; 44] = [
+        "http://",
+        "https://",
+        "HTTPS://",
+        "HtTp:/",
+        "http:",
+        "noxa://",
+        "[",
+        "]",
+        "](",
+        ")",
+        "(",
+        "!",
+        "![",
+        "`",
+        "```",
+        "**",
+        "*",
+        "@",
+        "~~",
+        "|",
+        "#",
+        "\n",
+        " ",
+        "\t",
+        "\\",
+        "/",
+        "?",
+        ".",
+        ":",
+        "%",
+        "é",
+        "ä.example",
+        "漢字",
+        "🎉",
+        "👨‍👩‍👧",
+        "\u{202e}",
+        "\u{301}",
+        "\u{0}",
+        "a.example/x.png",
+        "youtu.be/dQw4w9WgXcQ",
+        "x.com/i/status/12345",
+        "vimeo.com/12345",
+        "twitch.tv/é",
+        "xn--",
+    ];
+    let mut next = || {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed as usize
+    };
+    (0..1 + next() % 14)
+        .map(|_| {
+            if next() % 6 == 0 {
+                char::from_u32(next() as u32 % 0x11_0000)
+                    .unwrap_or('\u{fffd}')
+                    .to_string()
+            } else {
+                PIECES[next() % PIECES.len()].to_owned()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn no_message_text_can_crash_the_client() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15;
+    for round in 0..16 {
+        let mut texts: Vec<String> = (0..12).map(|_| hostile_text(&mut seed)).collect();
+        texts.push("http://é.example [x](http://é) ![é](https://é/🎉)".to_owned());
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let mut h = Harness::new(&texts);
+        h.previews().enabled = true;
+        if round % 4 == 3 {
+            let server = h.state.active_server_mut().unwrap();
+            server.center_mode = CenterViewMode::DirectMessages;
+            server.active_dm_id = Some("u0".to_owned());
+            server.dm_conversations = vec![DmConversationItem {
+                id: "u0".to_owned(),
+                peer_uid: "u0".to_owned(),
+                title: hostile_text(&mut seed),
+                ..Default::default()
+            }];
+        }
+        h.frame(vec![]);
+        let links: Vec<Pos2> = {
+            let (out, _) = h.frame(vec![]);
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            let links = nodes.iter().filter(|(_, n)| n.role() == Link);
+            links
+                .filter_map(|(_, n)| n.bounds())
+                .map(|b| Pos2::new(b.x0 as f32 + 3.0, b.y0 as f32 + 3.0))
+                .collect()
+        };
+        for pos in links.into_iter().take(6) {
+            // Long enough for the tooltip; then every card shows hostile metadata.
+            h.frame(vec![Event::PointerMoved(pos)]);
+            for _ in 0..8 {
+                h.frame(vec![]);
+            }
+            for entry in h.previews().entries.values_mut() {
+                entry.state = PreviewState::Ready(PreviewContent {
+                    title: hostile_text(&mut seed),
+                    author: hostile_text(&mut seed),
+                    text: hostile_text(&mut seed),
+                    broadcast: hostile_text(&mut seed),
+                    image_blocked: round % 2 == 0,
+                    blocked_host: hostile_text(&mut seed),
+                    ..Default::default()
+                });
+            }
+            h.frame(vec![]);
+        }
+    }
+}
+
+#[test]
+fn an_idle_chat_asks_for_no_repaint() {
+    let mut h = Harness::new(&["https://www.twitch.tv/somechannel"]);
+    h.previews().enabled = true;
+    h.frame(vec![]);
+    // The blinking cursor of the message box asks for repaints by itself.
+    let focused = h.ctx.memory(|m| m.focused());
+    if let Some(id) = focused {
+        h.ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    let long_ago = std::time::Instant::now() - std::time::Duration::from_millis(1);
+    let delay = |h: &mut Harness| {
+        for _ in 0..20 {
+            h.frame(vec![]);
+        }
+        h.frame(vec![]).0.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    let entry = h.previews().entries.values_mut().next().unwrap();
+    entry.state = PreviewState::Ready(PreviewContent::default());
+    entry.expires = Some(long_ago);
+    assert_eq!(delay(&mut h), std::time::Duration::MAX);
+
+    // A failed preview wakes the chat once, when it is time to try again.
+    let entry = h.previews().entries.values_mut().next().unwrap();
+    entry.state = PreviewState::Failed;
+    entry.expires = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    let wait = delay(&mut h).as_secs();
+    assert!((50..=60).contains(&wait), "{wait}");
+}
+
+#[test]
+fn a_picture_without_extension_waits_for_the_click_also_on_hover() {
+    let mut h = Harness::new(&["![photo](https://example.org/media?id=42)"]);
+    h.previews().enabled = true;
+    let link = h.node(Link, "photo").unwrap();
+    let mut actions = h.frame(vec![Event::PointerMoved(link.center())]).1;
+    for _ in 0..10 {
+        actions.extend(h.frame(vec![]).1);
+    }
+    assert!(requested(&actions).is_empty());
+}
+
+#[test]
+fn cards_of_two_providers_with_the_same_id_open_their_own_page() {
+    let mut h = Harness::new(&["https://vimeo.com/12345 https://x.com/i/status/12345"]);
+    h.previews().enabled = true;
+    h.frame(vec![]);
+    let actions = h.click_node(Link, "Watch Vimeo video on Vimeo");
+    assert_eq!(opened(&actions), ["https://vimeo.com/12345"]);
+    let post = h.node(Link, "Open post on X: X post").unwrap();
+    let actions = h.click(post.center(), PointerButton::Primary);
+    assert_eq!(opened(&actions), ["https://x.com/i/status/12345"]);
 }

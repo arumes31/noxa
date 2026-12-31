@@ -143,6 +143,7 @@ enum Span<'a> {
         label: &'a str,
         url: &'a str,
         bold: bool,
+        image: bool,
     },
 }
 
@@ -175,6 +176,7 @@ fn parse_spans(text: &str, bold: bool) -> Vec<Span<'_>> {
                 label,
                 url: link.url,
                 bold,
+                image: link.image,
             };
             found = Some((vec![span], link.len));
         } else if matches!(bytes[i], b'h' | b'H')
@@ -186,6 +188,7 @@ fn parse_spans(text: &str, bold: bool) -> Vec<Span<'_>> {
                 label: url,
                 url,
                 bold,
+                image: false,
             };
             found = Some((vec![span], len));
         } else if !bold
@@ -276,9 +279,16 @@ fn render_inline_formatted_text(
                 Span::Text(run) | Span::Bold(run) | Span::Code(run) | Span::Mention(run) => {
                     job.append(run, 0.0, fmt(span));
                 }
-                Span::Link { label, url, bold } => {
+                Span::Link {
+                    label,
+                    url,
+                    bold,
+                    image,
+                } => {
                     show(ui, &mut job);
-                    let context = link.as_deref_mut().filter(|_| has_hover_card(url));
+                    let context = link
+                        .as_deref_mut()
+                        .filter(|_| !image && has_hover_card(url));
                     render_link(ui, theme, (label, url, bold), context, actions);
                 }
             }
@@ -412,13 +422,15 @@ mod tests {
                 Span::Link {
                     label: "https://a.example/x",
                     url: "https://a.example/x",
-                    bold: true
+                    bold: true,
+                    image: false
                 },
                 Span::Text(" or "),
                 Span::Link {
                     label: "docs",
                     url: "https://b.example",
-                    bold: false
+                    bold: false,
+                    image: false
                 },
                 Span::Text("."),
             ]

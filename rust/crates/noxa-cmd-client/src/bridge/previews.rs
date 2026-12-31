@@ -41,7 +41,8 @@ pub struct LoadedPreview {
 /// Requests of one server tab. The server answers one preview per user at a time.
 #[derive(Default)]
 pub(super) struct PreviewQueue {
-    waiting: VecDeque<PreviewKey>,
+    /// With the message that asks, which is checked again before the request leaves.
+    waiting: VecDeque<(u64, PreviewKey)>,
     running: Option<PreviewKey>,
     /// The conversation the waiting requests belong to, and whether the tab was connected.
     view: Option<(ChatScope, bool)>,
@@ -64,6 +65,25 @@ impl ClientUiBridge {
             .map(|s| &mut s.link_previews)
     }
 
+    /// Whether this message, in the open channel, may ask the server for `key`.
+    fn may_request_preview(&self, tab_id: &str, message_id: u64, key: &PreviewKey) -> bool {
+        let scope = self
+            .ui_state
+            .active_server()
+            .filter(|s| s.tab_id == tab_id)
+            .and_then(current_view_scope);
+        self.link_previews_enabled()
+            && matches!(scope, Some(ChatScope::Channel(_)))
+            && scope
+                .and_then(|scope| self.scoped_messages.get(&(tab_id.to_owned(), scope)))
+                .and_then(|messages| messages.iter().find(|m| m.id == message_id))
+                .is_some_and(|m| {
+                    !m.is_system
+                        && !self.is_blocked(&m.author_uid)
+                        && message_wants_preview(&sanitize_multiline_text(&m.text), key)
+                })
+    }
+
     pub(super) fn action_load_link_preview(
         &mut self,
         tab_id: String,
@@ -71,20 +91,7 @@ impl ClientUiBridge {
         key: PreviewKey,
     ) {
         self.sync_link_previews();
-        let scope = self
-            .ui_state
-            .servers
-            .iter()
-            .find(|s| s.tab_id == tab_id)
-            .and_then(current_view_scope);
-        let allowed = self.link_previews_enabled()
-            && matches!(scope, Some(ChatScope::Channel(_)))
-            && scope
-                .and_then(|scope| self.scoped_messages.get(&(tab_id.clone(), scope)))
-                .and_then(|messages| messages.iter().find(|m| m.id == message_id))
-                .is_some_and(|m| {
-                    !m.is_system && message_wants_preview(&sanitize_multiline_text(&m.text), &key)
-                });
+        let allowed = self.may_request_preview(&tab_id, message_id, &key);
         let Some(previews) = self.tab_previews(&tab_id) else {
             return;
         };
@@ -95,10 +102,12 @@ impl ClientUiBridge {
             }
             return;
         }
-        previews.begin_load(&key);
+        if !previews.begin_load(&key) {
+            return;
+        }
         let queue = self.preview_queues.entry(tab_id.clone()).or_default();
-        if queue.running.as_ref() != Some(&key) && !queue.waiting.contains(&key) {
-            queue.waiting.push_back(key);
+        if queue.running.as_ref() != Some(&key) && queue.waiting.iter().all(|(_, k)| *k != key) {
+            queue.waiting.push_back((message_id, key));
         }
         self.start_next_preview(&tab_id);
     }
@@ -110,10 +119,25 @@ impl ClientUiBridge {
         if queue.running.is_some() {
             return;
         }
-        let Some(key) = queue.waiting.pop_front() else {
+        let mut waiting = std::mem::take(&mut queue.waiting);
+        let next = loop {
+            let Some((message_id, key)) = waiting.pop_front() else {
+                break None;
+            };
+            if self.may_request_preview(tab_id, message_id, &key) {
+                break Some(key);
+            }
+            // Another message with this link can ask again.
+            if let Some(previews) = self.tab_previews(tab_id) {
+                previews.entries.remove(&key);
+            }
+        };
+        let queue = self.preview_queues.entry(tab_id.to_owned()).or_default();
+        queue.waiting = waiting;
+        queue.running.clone_from(&next);
+        let Some(key) = next else {
             return;
         };
-        queue.running = Some(key.clone());
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint_ctx = Arc::clone(&self.repaint_ctx);
@@ -177,11 +201,15 @@ impl ClientUiBridge {
     /// a conversation nobody looks at any more are dropped.
     pub(super) fn sync_link_previews(&mut self) {
         let enabled = self.link_previews_enabled();
+        let active = self.ui_state.active_server_idx;
         let servers = &mut self.ui_state.servers;
         self.preview_queues
             .retain(|tab, _| servers.iter().any(|s| s.tab_id == *tab));
-        for srv in servers {
-            let view = current_view_scope(srv).map(|scope| (scope, srv.connected));
+        for (idx, srv) in servers.iter_mut().enumerate() {
+            // Nobody looks at the conversation of a tab in the background.
+            let view = current_view_scope(srv)
+                .filter(|_| idx == active)
+                .map(|scope| (scope, srv.connected));
             let queue = self.preview_queues.entry(srv.tab_id.clone()).or_default();
             srv.link_previews.enabled = enabled;
             if !enabled {
@@ -371,12 +399,12 @@ mod tests {
         };
         let (page, picture) = (key(PreviewProvider::Web), key(PreviewProvider::Image));
         for attempt in 1..=3 {
-            previews.begin_load(&page);
+            assert!(previews.begin_load(&page));
             let entry = previews.entries.get_mut(&page).unwrap();
             apply_result(entry, &page, Err("busy".to_owned()));
             assert_eq!(entry.expires.is_some(), attempt < 3);
         }
-        previews.begin_load(&picture);
+        assert!(previews.begin_load(&picture));
         let empty = LoadedPreview {
             content: PreviewContent::default(),
             image: None,

@@ -101,6 +101,7 @@ impl ExtensionDispatcher for Script {
         vec![
             noxa_netproto::CAPABILITY_AUDIO_STATE,
             noxa_netproto::CAPABILITY_DEVICES,
+            noxa_netproto::CAPABILITY_LINK_PREVIEW,
             noxa_netproto::CAPABILITY_STREAM_VIDEO_QUALITY,
         ]
     }
