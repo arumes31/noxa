@@ -5419,8 +5419,10 @@ fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
     let find_control_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
         let ak = out.platform_output.accesskit_update.as_ref()?;
         for (_, node) in &ak.nodes {
-            if node.role() != Role::Label
-                && (node.label() == Some(label) || node.value() == Some(label))
+            if matches!(
+                node.role(),
+                Role::Switch | Role::CheckBox | Role::Button | Role::RadioButton
+            ) && (node.label() == Some(label) || node.value() == Some(label))
                 && let Some(b) = node.bounds()
             {
                 return Some(Rect::from_min_max(
@@ -6147,8 +6149,10 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
     let find_control_rect = |out: &egui::FullOutput, label: &str| -> Option<Rect> {
         let ak = out.platform_output.accesskit_update.as_ref()?;
         for (_, node) in &ak.nodes {
-            if node.role() != Role::Label
-                && (node.label() == Some(label) || node.value() == Some(label))
+            if matches!(
+                node.role(),
+                Role::Switch | Role::CheckBox | Role::Button | Role::RadioButton
+            ) && (node.label() == Some(label) || node.value() == Some(label))
                 && let Some(b) = node.bounds()
             {
                 return Some(Rect::from_min_max(
@@ -6164,6 +6168,7 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
     ws.settings_draft.start_with_windows = false;
     ws.settings_draft.settings.download_folder = r"D:\Downloads\noXa".to_owned();
     ws.settings_draft.dirty = false;
+    ws.settings_draft.save_status = None;
     let _ = run_shell_frame(
         &ctx,
         &mut shell,
@@ -6171,13 +6176,9 @@ fn p16_part3_hotkey_recorder_overlay_safe_zones_and_general_settings() {
         raw_input_sized(sz.0, sz.1),
         0.016,
     );
-    let (acc_out, _) = run_shell_frame(
-        &ctx,
-        &mut shell,
-        &mut ws,
-        raw_input_sized(sz.0, sz.1),
-        0.016,
-    );
+    // Scroll down slightly so "Start with Windows" (Row 6) is comfortably centered
+    // inside the 500px ScrollArea viewport across Windows, Linux, and macOS font metrics.
+    let acc_out = scroll_settings_pane(&ctx, &mut shell, &mut ws, -220.0);
     let sww_rect =
         find_control_rect(&acc_out, "Start with Windows").expect("Start with Windows toggle");
     let (_, sww_acts) = click_at(&ctx, &mut shell, &mut ws, sww_rect.center(), sz);
