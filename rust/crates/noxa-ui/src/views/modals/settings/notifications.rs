@@ -2,18 +2,33 @@
 
 use egui::Ui;
 
-use super::setting_row;
+use super::{labeled_slider, setting_row};
 use crate::audio_catalog::{SOUND_CATALOG, SoundCategory, SpeechLocale, sound_cues_in_category};
 use crate::model::UiState;
 use crate::theme::Theme;
 use crate::widgets::{dropdown, text_input_with_width, toggle_switch};
 
+/// Supported announcement language values matching `noxa-client/src/settings.rs::validate_settings`.
+const SUPPORTED_SPEECH_LANGUAGES: &[&str] = &["interface", "en", "de"];
+
+fn speech_language_label(code: &str) -> &'static str {
+    match code {
+        "en" => "English",
+        "de" => "Deutsch",
+        _ => "Same as interface",
+    }
+}
+
 /// Resets the settings owned by this page to their defaults.
 pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Settings) {
+    s.play_sounds = def.play_sounds;
     s.effects_enabled = def.effects_enabled;
     s.sound_volume = def.sound_volume;
     s.spoken_messages = def.spoken_messages;
+    s.speech_volume = def.speech_volume;
     s.speech_language = def.speech_language;
+    s.windows_notifications = def.windows_notifications;
+    s.native_notification_previews = def.native_notification_previews;
     s.dnd_enabled = def.dnd_enabled;
     s.dnd_from = def.dnd_from;
     s.dnd_to = def.dnd_to;
@@ -26,6 +41,17 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
 
+    setting_row(
+        ui,
+        theme,
+        "Sound playback (effects)",
+        "Master mute switch for desktop sound effects (spoken announcements are controlled separately below).",
+        |ui| {
+            if toggle_switch(ui, theme, &mut s.play_sounds, "Enable sound playback").changed() {
+                draft.dirty = true;
+            }
+        },
+    );
     setting_row(
         ui,
         theme,
@@ -43,9 +69,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Sound volume (%)",
         "Volume for sound cue playback.",
         |ui| {
-            if ui
-                .add(egui::Slider::new(&mut s.sound_volume, 0..=200))
-                .changed()
+            if labeled_slider(ui, &mut s.sound_volume, 0..=200, "Sound volume", Some("%")).changed()
             {
                 draft.dirty = true;
             }
@@ -72,18 +96,76 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     setting_row(
         ui,
         theme,
-        "Speech language",
-        "English or German static voice prompts.",
+        "Speech volume (%)",
+        "Volume for spoken system announcements.",
         |ui| {
+            if labeled_slider(
+                ui,
+                &mut s.speech_volume,
+                0..=200,
+                "Speech volume",
+                Some("%"),
+            )
+            .changed()
+            {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Announcement language",
+        "Follow interface language or pick English / Deutsch prompts.",
+        |ui| {
+            let mut lang = match s.speech_language.as_str() {
+                "en" => "en",
+                "de" => "de",
+                _ => "interface",
+            };
             if dropdown(
                 ui,
                 theme,
                 "set-speech-locale",
-                &mut draft.speech_locale,
-                SpeechLocale::ALL,
-                SpeechLocale::display_name,
+                &mut lang,
+                SUPPORTED_SPEECH_LANGUAGES,
+                speech_language_label,
             ) {
-                s.speech_language = draft.speech_locale.code().to_owned();
+                s.speech_language = lang.to_owned();
+                draft.speech_locale = SpeechLocale::from_code(lang);
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Use Windows notifications",
+        "Show native OS Action Center toasts when noXa is in the background.",
+        |ui| {
+            let mut enabled = s.windows_notifications.unwrap_or(true);
+            if toggle_switch(ui, theme, &mut enabled, "Use Windows notifications").changed() {
+                s.windows_notifications = Some(enabled);
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Show message previews in Windows notifications",
+        "Include sender and message text in native OS notifications.",
+        |ui| {
+            let mut previews = s.native_notification_previews.unwrap_or(true);
+            if toggle_switch(
+                ui,
+                theme,
+                &mut previews,
+                "Show message previews in Windows notifications",
+            )
+            .changed()
+            {
+                s.native_notification_previews = Some(previews);
                 draft.dirty = true;
             }
         },

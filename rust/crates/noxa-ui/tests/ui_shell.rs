@@ -3803,3 +3803,318 @@ fn p20_p15_reduced_motion_focus_stale_latency_login_errors_and_remember_guard() 
         "animation_time must be 0.0 when reduced motion is active"
     );
 }
+
+#[test]
+fn p16_settings_transactional_save_validation_apply_sliders_and_device_default() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::AppearanceThemes;
+    state.settings_draft.capture_devices = vec!["USB Studio Mic".to_owned()];
+    state.settings_draft.playback_devices = vec!["Headphones".to_owned()];
+    state.settings_draft.camera_devices = vec!["HD Webcam".to_owned()];
+
+    // 1. Appearance tab: Window opacity slider, UI font size slider (accessible names),
+    //    invalid accent blocks Save/Apply without closing or discarding edits.
+    state.settings_draft.settings.accent_color = "not-a-hex".to_owned();
+    state.settings_draft.dirty = true;
+    // Run an initial sizing pass so egui::Modal finalizes layout and AccessKit bounds.
+    let _ = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let (app_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&app_out, "Window opacity").is_some(),
+        "Window opacity slider must have an accessible name"
+    );
+    assert!(
+        find_ak_node_rect(&app_out, "UI font size").is_some(),
+        "UI font size slider must have an accessible name"
+    );
+    let save_rect =
+        find_ak_node_rect(&app_out, "Save Settings").expect("Save Settings button must exist");
+    let (_, bad_save_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        save_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert_eq!(
+        state.dialog,
+        DialogState::Settings,
+        "invalid accent must prevent closing Settings modal"
+    );
+    assert!(
+        !bad_save_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::SaveSettings(_))),
+        "invalid accent must not emit SaveSettings"
+    );
+    assert_eq!(
+        state.settings_draft.settings.accent_color, "not-a-hex",
+        "validation error must preserve the user's draft edits"
+    );
+
+    // 2. Fix accent color + set a legacy single-char layout hotkey ("ö"), then click Apply ->
+    //    emits SaveSettings carrying settings_base and keeps the Settings modal open.
+    state.settings_draft.settings.settings_base = r#"{"volume":100}"#.to_owned();
+    state.settings_draft.settings.accent_color = "#43c798".to_owned();
+    state.settings_draft.settings.hotkey_ptt = "ö".to_owned();
+    state.settings_draft.settings.ui_font = "sora".to_owned();
+    state.settings_draft.settings.window_opacity = 85;
+    let (apply_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let apply_rect = find_ak_node_rect(&apply_out, "Apply").expect("Apply button must exist");
+    let (_, apply_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        apply_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert_eq!(
+        state.dialog,
+        DialogState::Settings,
+        "Apply must keep Settings modal open"
+    );
+    let saved_payload = apply_acts
+        .iter()
+        .find_map(|a| match a {
+            UiAction::SaveSettings(s) => Some(s.as_ref()),
+            _ => None,
+        })
+        .expect("Apply must emit UiAction::SaveSettings");
+    assert_eq!(
+        saved_payload.settings_base, r#"{"volume":100}"#,
+        "SaveSettings payload must preserve transactional settings_base"
+    );
+    assert_eq!(saved_payload.hotkey_ptt, "ö");
+    assert_eq!(saved_payload.ui_font, "sora");
+    assert_eq!(saved_payload.window_opacity, 85);
+    assert_ne!(
+        state
+            .settings_draft
+            .committed_snapshot
+            .as_ref()
+            .map(|c| c.window_opacity),
+        Some(85),
+        "Apply must NOT overwrite committed_snapshot before bridge confirms persistence"
+    );
+
+    // 2a. Invalid deafen hotkey must block Apply/Save just like inline validation.
+    state.settings_draft.settings.hotkey_deafen = "NotARealKey".to_owned();
+    let (bad_hk_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let apply_rect = find_ak_node_rect(&bad_hk_out, "Apply").expect("Apply button must exist");
+    let (_, bad_hk_acts) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        apply_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert!(
+        !bad_hk_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::SaveSettings(_))),
+        "invalid deafen hotkey must block SaveSettings"
+    );
+    state.settings_draft.settings.hotkey_deafen.clear();
+
+    // 2b. Reset Defaults on Account & Identity must NOT erase the user's display_name.
+    state.settings_draft.active_tab = SettingsTab::AccountIdentity;
+    state.settings_draft.settings.display_name = "Daniel".to_owned();
+    state.settings_draft.settings.auto_away_minutes = 60;
+    let (acc_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let reset_rect =
+        find_ak_node_rect(&acc_out, "Reset Defaults").expect("Reset Defaults button must exist");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        reset_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert_eq!(
+        state.settings_draft.settings.display_name, "Daniel",
+        "Reset Defaults on Account must preserve display_name"
+    );
+    assert_eq!(
+        state.settings_draft.settings.auto_away_minutes,
+        Settings::default().auto_away_minutes,
+        "Reset Defaults on Account must reset auto_away_minutes"
+    );
+
+    // 3. Audio tab: System Default remains available even when capture_devices is non-empty,
+    //    and Output volume / VAD threshold sliders have accessible names.
+    state.settings_draft.active_tab = SettingsTab::AudioVoice;
+    state.settings_draft.settings.capture_device_id = "USB Studio Mic".to_owned();
+    let (audio_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&audio_out, "Output volume").is_some()
+            && find_ak_node_rect(&audio_out, "Voice activation threshold").is_some(),
+        "audio sliders must have accessible names"
+    );
+    // Open capture device ComboBox and verify System Default is still listed alongside USB Studio Mic.
+    let cap_rect = find_ak_node_rect(&audio_out, "USB Studio Mic")
+        .expect("capture device dropdown must show selected device");
+    let (combo_out, _) = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        cap_rect.center(),
+        (1400.0, 900.0),
+    );
+    assert!(
+        find_ak_node_rect(&combo_out, "System Default").is_some(),
+        "System Default must remain selectable even when real audio devices are populated"
+    );
+    // ArrowDown while the ComboBox popup is open must NOT steal navigation to switch Settings tabs.
+    let mut down_in_combo = raw_input_sized(1400.0, 900.0);
+    down_in_combo.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, down_in_combo, 0.016);
+    assert_eq!(
+        state.settings_draft.active_tab,
+        SettingsTab::AudioVoice,
+        "ArrowDown with open ComboBox popup must not switch Settings tab"
+    );
+
+    // 3b. Video tab preserves and displays 'custom' background scene as 'Custom image'.
+    state.settings_draft.active_tab = SettingsTab::VideoCapture;
+    state.settings_draft.settings.camera_background = "replace".to_owned();
+    state.settings_draft.settings.camera_background_scene = "custom".to_owned();
+    let (vid_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&vid_out, "Custom image").is_some(),
+        "existing custom camera scene must display as 'Custom image' instead of 'Slate'"
+    );
+
+    // 4. Bilingual German settings search (including uppercase Unicode 'GERÄTE') + match count
+    //    + keyboard rail navigation both when a rail item is focused and when focus is idle.
+    state.settings_draft.search_query = "GERÄTE".to_owned();
+    let (de_upper_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&de_upper_out, "Devices & E2EE Trust").is_some(),
+        "uppercase German query 'GERÄTE' must match Devices & E2EE Trust via Unicode lowercase"
+    );
+
+    state.settings_draft.search_query = "mikrofon".to_owned();
+    let (de_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    assert!(
+        find_ak_node_rect(&de_out, "Audio & Voice").is_some(),
+        "German synonym 'mikrofon' must match Audio & Voice"
+    );
+    assert!(
+        find_ak_node_rect(&de_out, "1 matching category").is_some(),
+        "settings search must show matching category count"
+    );
+
+    state.settings_draft.search_query.clear();
+    state.settings_draft.active_tab = SettingsTab::AccountIdentity;
+    // Focus the Account & Identity rail item directly, then verify ArrowDown and End still work
+    // even though egui_wants_keyboard_input() is true while a rail item holds focus.
+    let (rail_out, _) = run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1400.0, 900.0),
+        0.016,
+    );
+    let rail_rect = find_ak_node_rect(&rail_out, "Account & Identity")
+        .expect("Account & Identity rail tab must exist");
+    let _ = click_at(
+        &ctx,
+        &mut shell,
+        &mut state,
+        rail_rect.center(),
+        (1400.0, 900.0),
+    );
+    ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("settings-rail-tab", 0usize))));
+    let mut down_key = raw_input_sized(1400.0, 900.0);
+    down_key.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, down_key, 0.016);
+    assert_eq!(
+        state.settings_draft.active_tab,
+        SettingsTab::DevicesE2eeTrust,
+        "ArrowDown while a rail item is focused must advance to the next category"
+    );
+    let mut end_key = raw_input_sized(1400.0, 900.0);
+    end_key.events.push(egui::Event::Key {
+        key: egui::Key::End,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, end_key, 0.016);
+    assert_eq!(
+        state.settings_draft.active_tab,
+        SettingsTab::Updates,
+        "End key on settings rail must jump to last category"
+    );
+}

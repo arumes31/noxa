@@ -2,8 +2,8 @@
 
 use egui::Ui;
 
-use super::setting_row;
-use crate::model::UiState;
+use super::{labeled_slider, setting_row};
+use crate::model::{UiState, sanitize_display_text};
 use crate::theme::Theme;
 use crate::widgets::text_input_with_width;
 
@@ -16,6 +16,29 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
     s.hotkey_compact = def.hotkey_compact;
 }
 
+fn hotkey_input_with_validation(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: &str,
+    value: &mut String,
+    hint: &str,
+    label: &str,
+    dirty: &mut bool,
+) {
+    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+        if text_input_with_width(ui, theme, id, value, hint, false, label, 200.0).changed() {
+            *dirty = true;
+        }
+        if let Err(err) = noxa_client::security::hotkeyspec::validate_hotkey_spec(value) {
+            ui.label(
+                egui::RichText::new(sanitize_display_text(&err))
+                    .size(theme.typography.xs)
+                    .color(theme.colors.danger),
+            );
+        }
+    });
+}
+
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
@@ -26,31 +49,31 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Push-to-Talk key",
         "Hold to transmit while in PTT mode.",
         |ui| {
-            if text_input_with_width(
+            hotkey_input_with_validation(
                 ui,
                 theme,
                 "hk-ptt",
                 &mut s.hotkey_ptt,
                 "e.g. Ctrl+Space",
-                false,
                 "PTT hotkey",
-                200.0,
-            )
-            .changed()
-            {
-                draft.dirty = true;
-            }
+                &mut draft.dirty,
+            );
         },
     );
     setting_row(
         ui,
         theme,
         "PTT release delay (ms)",
-        "Tail hold after releasing PTT.",
+        "Tail hold after releasing PTT (0-2000 ms).",
         |ui| {
-            if ui
-                .add(egui::Slider::new(&mut s.ptt_release_delay_ms, 0..=1000))
-                .changed()
+            if labeled_slider(
+                ui,
+                &mut s.ptt_release_delay_ms,
+                0..=2000,
+                "PTT release delay",
+                Some(" ms"),
+            )
+            .changed()
             {
                 draft.dirty = true;
             }
@@ -62,20 +85,15 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Mute toggle hotkey",
         "Toggle microphone mute globally.",
         |ui| {
-            if text_input_with_width(
+            hotkey_input_with_validation(
                 ui,
                 theme,
                 "hk-mute",
                 &mut s.hotkey_mute,
                 "Unbound",
-                false,
                 "Mute hotkey",
-                200.0,
-            )
-            .changed()
-            {
-                draft.dirty = true;
-            }
+                &mut draft.dirty,
+            );
         },
     );
     setting_row(
@@ -84,42 +102,32 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Deafen toggle hotkey",
         "Toggle speaker + mic mute.",
         |ui| {
-            if text_input_with_width(
+            hotkey_input_with_validation(
                 ui,
                 theme,
                 "hk-deafen",
                 &mut s.hotkey_deafen,
                 "Unbound",
-                false,
                 "Deafen hotkey",
-                200.0,
-            )
-            .changed()
-            {
-                draft.dirty = true;
-            }
+                &mut draft.dirty,
+            );
         },
     );
     setting_row(
         ui,
         theme,
         "Compact mode hotkey",
-        "Toggle compact window mode.",
+        "Saved compact-mode shortcut (global capture activates once listen-only shortcuts land; use View → Compact Mode in-app).",
         |ui| {
-            if text_input_with_width(
+            hotkey_input_with_validation(
                 ui,
                 theme,
                 "hk-compact",
                 &mut s.hotkey_compact,
                 "Unbound",
-                false,
                 "Compact hotkey",
-                200.0,
-            )
-            .changed()
-            {
-                draft.dirty = true;
-            }
+                &mut draft.dirty,
+            );
         },
     );
 }

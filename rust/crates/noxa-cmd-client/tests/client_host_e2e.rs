@@ -2631,11 +2631,14 @@ async fn recent_servers_preserved_across_save_settings_and_role_policy_update() 
     assert_eq!(bridge.ui_state().settings_draft.settings.recents.len(), 1);
 
     // Saving an unrelated setting (even from stale_settings without recents) preserves recents!
+    // Desktop theme is always normalized to "midnight" (`normalize_settings`), so mutate a
+    // persisted user preference (`ui_font`) to verify the save committed alongside preserved recents.
     let mut edited = stale_settings;
-    edited.theme = ThemeId::ConsoleDark.as_str().to_owned();
+    edited.ui_font = "sora".to_owned();
     bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(edited)));
     let committed = bridge.app().get_settings();
-    assert_eq!(committed.theme, ThemeId::ConsoleDark.as_str());
+    assert_eq!(committed.ui_font, "sora");
+    assert_eq!(committed.theme, ThemeId::Midnight.as_str());
     assert_eq!(
         committed.recents.len(),
         1,

@@ -135,13 +135,57 @@ fn parse_hotkey_spec_with_mode(spec: &str, windows_keys: bool) -> Result<HotkeyS
     Err(format!("unsupported key {raw_key:?}"))
 }
 
+/// Legacy hand-authored DE/EN single-character bindings accepted by Go's
+/// `hotkeyspec_windows.go::platformSpecKey` alongside canonical key codes.
+const LEGACY_LAYOUT_CHARS: &str = "öäüß+-.,#;:!?\"'[]{}()=<>/\\`~^&*%$@€|";
+
 /// Validates a hotkey spec, accepting empty/whitespace-only specs as an
-/// explicit unbind (matches Go's `validateHotkeySpec`).
+/// explicit unbind and legacy single-character DE/EN layout keys (such as `"ö"`
+/// or `"Ctrl+ö"`) so existing user profiles can always be saved (`CLIENT-GAPS.md` Gap 19).
 pub fn validate_hotkey_spec(spec: &str) -> Result<(), String> {
-    if spec.trim().is_empty() {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
         return Ok(());
     }
-    parse_hotkey_spec(spec).map(|_| ())
+    match parse_hotkey_spec(trimmed) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            // Handle literal '+' as the final key before splitting on '+' (e.g. "+" or "Ctrl++").
+            let (mod_prefix, key_part) = if trimmed == "+" {
+                ("", "+")
+            } else if let Some(prefix) = trimmed.strip_suffix("++") {
+                if prefix.trim().is_empty() {
+                    return Err(err);
+                }
+                (prefix, "+")
+            } else if let Some((prefix, last)) = trimmed.rsplit_once('+') {
+                if prefix.trim().is_empty() {
+                    return Err(err);
+                }
+                (prefix, last)
+            } else {
+                ("", trimmed)
+            };
+            if !mod_prefix.is_empty() {
+                for part in mod_prefix.split('+') {
+                    if !matches!(
+                        part.trim().to_ascii_lowercase().as_str(),
+                        "ctrl" | "alt" | "shift" | "win"
+                    ) {
+                        return Err(err);
+                    }
+                }
+            }
+            let lower = key_part.trim().to_lowercase();
+            let mut chars = lower.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next())
+                && LEGACY_LAYOUT_CHARS.contains(ch)
+            {
+                return Ok(());
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Decomposes a Windows `VkKeyScanExW` result into required modifiers and
@@ -264,5 +308,28 @@ fn lookup_letter_or_digit(name: &str) -> Option<Key> {
         Some(Key::Digit(b as char))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_hotkey_spec_accepts_legacy_layout_keys_including_plus() {
+        for valid in [
+            "", "Space", "Ctrl+M", "ö", "Ctrl+ö", "Alt+ü", "ß", "+", "Ctrl++",
+        ] {
+            assert!(
+                validate_hotkey_spec(valid).is_ok(),
+                "expected hotkey spec {valid:?} to be valid"
+            );
+        }
+        for invalid in ["NotARealKey", "BadMod++", "Ctrl+", "++"] {
+            assert!(
+                validate_hotkey_spec(invalid).is_err(),
+                "expected hotkey spec {invalid:?} to be rejected"
+            );
+        }
     }
 }

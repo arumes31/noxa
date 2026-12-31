@@ -2,15 +2,27 @@
 
 use egui::{CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 
-use super::{device_dropdown, setting_row};
+use super::{device_dropdown, labeled_slider, setting_row};
 use crate::model::UiState;
 use crate::theme::Theme;
-use crate::widgets::toggle_switch;
+use crate::widgets::{dropdown, toggle_switch};
+
+/// Supported voice activation modes (`SET-014`, `OPT-025`).
+const ACTIVATION_MODES: &[&str] = &["ptt", "vad", "continuous"];
+
+fn activation_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "vad" => "Voice Activity (VAD)",
+        "continuous" => "Continuous Transmission",
+        _ => "Push-to-Talk (PTT)",
+    }
+}
 
 /// Resets the settings owned by this page to their defaults.
 pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Settings) {
     s.capture_device_id = def.capture_device_id;
     s.playback_device_id = def.playback_device_id;
+    s.activation_mode = def.activation_mode;
     s.volume = def.volume;
     s.vad_threshold = def.vad_threshold;
     s.echo_cancellation = def.echo_cancellation;
@@ -60,10 +72,34 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     setting_row(
         ui,
         theme,
+        "Activation mode",
+        "Choose how your microphone opens for voice transmission.",
+        |ui| {
+            let mut mode = match s.activation_mode.as_str() {
+                "vad" => "vad",
+                "continuous" => "continuous",
+                _ => "ptt",
+            };
+            if dropdown(
+                ui,
+                theme,
+                "set-activation-mode",
+                &mut mode,
+                ACTIVATION_MODES,
+                activation_mode_label,
+            ) {
+                s.activation_mode = mode.to_owned();
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
         "Output volume",
         "Master playback level (%).",
         |ui| {
-            if ui.add(egui::Slider::new(&mut s.volume, 0..=200)).changed() {
+            if labeled_slider(ui, &mut s.volume, 0..=200, "Output volume", Some("%")).changed() {
                 draft.dirty = true;
             }
         },
@@ -78,9 +114,14 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                 s.vad_threshold = 50.0;
             }
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                if ui
-                    .add(egui::Slider::new(&mut s.vad_threshold, 1.0..=100.0).suffix("%"))
-                    .changed()
+                if labeled_slider(
+                    ui,
+                    &mut s.vad_threshold,
+                    1.0..=100.0,
+                    "Voice activation threshold",
+                    Some("%"),
+                )
+                .changed()
                 {
                     draft.dirty = true;
                 }

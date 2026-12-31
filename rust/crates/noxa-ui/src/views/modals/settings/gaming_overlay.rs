@@ -5,10 +5,22 @@ use egui::{
     accesskit::Role, pos2, vec2,
 };
 
-use super::setting_row;
+use super::{labeled_slider, setting_row};
 use crate::model::UiState;
-use crate::theme::{Theme, rgb};
-use crate::widgets::toggle_switch;
+use crate::theme::{Theme, parse_hex_color, rgb};
+use crate::widgets::{dropdown, text_input_with_width, toggle_switch};
+
+/// Supported game HUD safe-zone presets (`OPT-100`).
+const GAME_UI_PRESETS: &[&str] = &["none", "mmo", "shooter", "moba"];
+
+fn game_ui_preset_label(preset: &str) -> &'static str {
+    match preset {
+        "mmo" => "MMO (bottom-right map & bars)",
+        "shooter" => "Shooter (bottom corners & top-left)",
+        "moba" => "MOBA (bottom-right minimap)",
+        _ => "None (generic minimap corner)",
+    }
+}
 
 /// Resets the settings owned by this page to their defaults.
 pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Settings) {
@@ -17,9 +29,13 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
     s.gaming_overlay_x = def.gaming_overlay_x;
     s.gaming_overlay_y = def.gaming_overlay_y;
     s.gaming_overlay_animate = def.gaming_overlay_animate;
+    s.gaming_overlay_self_color = def.gaming_overlay_self_color;
+    s.gaming_overlay_blue_start = def.gaming_overlay_blue_start;
+    s.gaming_overlay_blue_end = def.gaming_overlay_blue_end;
     s.gaming_overlay_scale = def.gaming_overlay_scale;
     s.gaming_overlay_opacity = def.gaming_overlay_opacity;
     s.gaming_overlay_only_speaking = def.gaming_overlay_only_speaking;
+    s.gaming_overlay_game_ui = def.gaming_overlay_game_ui;
     s.gaming_overlay_avoid_zones = def.gaming_overlay_avoid_zones;
     s.gaming_overlay_chat_peek = def.gaming_overlay_chat_peek;
     s.gaming_overlay_auto_hide = def.gaming_overlay_auto_hide;
@@ -67,9 +83,14 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Overlay scale (%)",
         "Resize the HUD roster (75-200%).",
         |ui| {
-            if ui
-                .add(egui::Slider::new(&mut s.gaming_overlay_scale, 75..=200))
-                .changed()
+            if labeled_slider(
+                ui,
+                &mut s.gaming_overlay_scale,
+                75..=200,
+                "Overlay scale",
+                Some("%"),
+            )
+            .changed()
             {
                 draft.dirty = true;
             }
@@ -81,10 +102,139 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Overlay opacity (%)",
         "Transparency of HUD cards (20-100%).",
         |ui| {
-            if ui
-                .add(egui::Slider::new(&mut s.gaming_overlay_opacity, 20..=100))
-                .changed()
+            if labeled_slider(
+                ui,
+                &mut s.gaming_overlay_opacity,
+                20..=100,
+                "Overlay opacity",
+                Some("%"),
+            )
+            .changed()
             {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Own speaker color (#RRGGBB)",
+        "Accent badge color used for your own voice row in the gaming overlay.",
+        |ui| {
+            let c = &theme.colors;
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.horizontal(|ui| {
+                    let preview_col =
+                        parse_hex_color(&s.gaming_overlay_self_color).unwrap_or(rgb(0x43c798));
+                    let (sw, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    if ui.is_rect_visible(sw) {
+                        ui.painter().rect(
+                            sw,
+                            CornerRadius::same(9),
+                            preview_col,
+                            c.border_stroke(),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    if text_input_with_width(
+                        ui,
+                        theme,
+                        "set-overlay-self-color",
+                        &mut s.gaming_overlay_self_color,
+                        "#43c798",
+                        false,
+                        "Own speaker color hex",
+                        120.0,
+                    )
+                    .changed()
+                    {
+                        draft.dirty = true;
+                    }
+                });
+                let trimmed = s.gaming_overlay_self_color.trim();
+                if !trimmed.is_empty() && !noxa_client::valid_overlay_color(trimmed) {
+                    ui.label(
+                        egui::RichText::new("Use #RRGGBB format (e.g. #43c798)")
+                            .size(theme.typography.xs)
+                            .color(c.danger),
+                    );
+                }
+            });
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Peer speaker hue range",
+        "Blue hue span assigned to other speakers (180-220 start, 200-240 end).",
+        |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Start")
+                            .size(theme.typography.xs)
+                            .color(theme.colors.text_dim),
+                    );
+                    if labeled_slider(
+                        ui,
+                        &mut s.gaming_overlay_blue_start,
+                        180..=220,
+                        "Peer blue hue start",
+                        Some("°"),
+                    )
+                    .changed()
+                    {
+                        if s.gaming_overlay_blue_end < s.gaming_overlay_blue_start + 20 {
+                            s.gaming_overlay_blue_end = (s.gaming_overlay_blue_start + 20).min(240);
+                        }
+                        draft.dirty = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("End")
+                            .size(theme.typography.xs)
+                            .color(theme.colors.text_dim),
+                    );
+                    if labeled_slider(
+                        ui,
+                        &mut s.gaming_overlay_blue_end,
+                        200..=240,
+                        "Peer blue hue end",
+                        Some("°"),
+                    )
+                    .changed()
+                    {
+                        if s.gaming_overlay_blue_start > s.gaming_overlay_blue_end - 20 {
+                            s.gaming_overlay_blue_start = (s.gaming_overlay_blue_end - 20).max(180);
+                        }
+                        draft.dirty = true;
+                    }
+                });
+            });
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Game UI safe-zone preset",
+        "Highlight common HUD corners to avoid overlapping minimaps or health bars.",
+        |ui| {
+            let mut preset = match s.gaming_overlay_game_ui.as_str() {
+                "mmo" => "mmo",
+                "shooter" => "shooter",
+                "moba" => "moba",
+                _ => "none",
+            };
+            if dropdown(
+                ui,
+                theme,
+                "set-overlay-game-ui",
+                &mut preset,
+                GAME_UI_PRESETS,
+                game_ui_preset_label,
+            ) {
+                s.gaming_overlay_game_ui = preset.to_owned();
                 draft.dirty = true;
             }
         },
@@ -261,29 +411,46 @@ fn render_gaming_overlay_preview_and_anchors(
                         },
                         rgb(0x081320),
                     );
-                    // Safe-zone indicators when Avoid HUD safe zones is enabled
+                    // Safe-zone indicators driven by the selected Game UI preset (`gaming_overlay_game_ui`)
                     if s.gaming_overlay_avoid_zones {
-                        let minimap = Rect::from_min_size(
-                            pos2(
-                                stage_r.right() - stage_w * 0.24,
-                                stage_r.bottom() - stage_h * 0.28,
-                            ),
-                            vec2(stage_w * 0.21, stage_h * 0.22),
-                        );
-                        ui.painter().rect(
-                            minimap,
-                            CornerRadius::same(4),
-                            c.danger.gamma_multiply(0.18),
-                            Stroke::new(1.0, c.danger.gamma_multiply(0.75)),
-                            StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            minimap.center(),
-                            Align2::CENTER_CENTER,
-                            "MINIMAP",
-                            theme.typography.bold_font(8.5),
-                            Color32::WHITE,
-                        );
+                        let zones: &[(&str, f32, f32, f32, f32)] =
+                            match s.gaming_overlay_game_ui.as_str() {
+                                "shooter" => &[
+                                    ("RADAR", 0.03, 0.06, 0.20, 0.22),
+                                    ("HP", 0.03, 0.76, 0.22, 0.18),
+                                    ("AMMO", 0.76, 0.76, 0.21, 0.18),
+                                ],
+                                "mmo" => &[
+                                    ("PARTY", 0.03, 0.06, 0.18, 0.30),
+                                    ("MINIMAP", 0.76, 0.06, 0.21, 0.24),
+                                    ("ACTION BAR", 0.26, 0.78, 0.48, 0.16),
+                                ],
+                                "moba" => &[
+                                    ("SKILLS", 0.28, 0.76, 0.42, 0.18),
+                                    ("MINIMAP", 0.76, 0.72, 0.21, 0.22),
+                                ],
+                                _ => &[("MINIMAP", 0.76, 0.72, 0.21, 0.22)],
+                            };
+                        for &(label, rx, ry, rw, rh) in zones {
+                            let zr = Rect::from_min_size(
+                                pos2(stage_r.left() + stage_w * rx, stage_r.top() + stage_h * ry),
+                                vec2(stage_w * rw, stage_h * rh),
+                            );
+                            ui.painter().rect(
+                                zr,
+                                CornerRadius::same(4),
+                                c.danger.gamma_multiply(0.18),
+                                Stroke::new(1.0, c.danger.gamma_multiply(0.75)),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                zr.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                theme.typography.bold_font(8.5),
+                                Color32::WHITE,
+                            );
+                        }
                     }
 
                     // Active overlay sample badge at selected anchor
@@ -308,17 +475,19 @@ fn render_gaming_overlay_preview_and_anchors(
                     let py = (stage_r.top() + stage_r.height() * ay - pill_h * ay)
                         .clamp(stage_r.top() + 8.0, stage_r.bottom() - pill_h - 8.0);
                     let pill_r = Rect::from_min_size(pos2(px, py), vec2(pill_w, pill_h));
+                    let self_accent =
+                        parse_hex_color(&s.gaming_overlay_self_color).unwrap_or(c.accent);
                     ui.painter().rect(
                         pill_r,
                         CornerRadius::same(7),
                         rgb(0x0c1724).gamma_multiply(opacity),
-                        Stroke::new(1.2, c.accent.gamma_multiply(opacity)),
+                        Stroke::new(1.2, self_accent.gamma_multiply(opacity)),
                         StrokeKind::Inside,
                     );
                     ui.painter().circle_filled(
                         pos2(pill_r.left() + 12.0, pill_r.center().y),
                         4.0,
-                        c.accent.gamma_multiply(opacity),
+                        self_accent.gamma_multiply(opacity),
                     );
                     ui.painter().text(
                         pos2(pill_r.left() + 22.0, pill_r.center().y),
