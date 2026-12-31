@@ -56,6 +56,13 @@ impl ClientUiBridge {
             "audio_state" | "audio_state_changed" => {
                 self.project_audio_state_changed(origin_tab_id, payload);
             }
+            "subscriptions" => self.event_subscriptions(origin_tab_id),
+            "subscription_refused" => {
+                self.event_subscription_refused(
+                    origin_tab_id,
+                    &super::chat::extract_message_text(payload),
+                );
+            }
             "muted" => self.event_muted(origin_tab_id, payload),
             "ptt" => self.event_ptt(origin_tab_id, payload),
             "tab_update" => self.project_tab_update(payload),
@@ -79,7 +86,7 @@ impl ClientUiBridge {
             "device_revoked" => self.event_device_revoked(origin_tab_id, payload),
             "olm_pending" => self.event_olm_pending(origin_tab_id),
             _ => {
-                // Other informational events (`tab_replay_done`, `subscriptions`,
+                // Other informational events (`tab_replay_done`,
                 // `ft_snapshot`, `offer`, `ice`, `avatar`, `debug_frame`, etc.)
                 // are intentionally ignored by the pure UI projection layer.
             }

@@ -29,6 +29,7 @@ mod privacy;
 mod reconnect;
 mod settings;
 mod speech;
+mod subscriptions;
 mod tabs;
 mod updater;
 mod voice;
@@ -300,6 +301,7 @@ pub struct ClientUiBridge {
     tab_muted_fallback: HashMap<String, (bool, bool)>,
     scoped_messages: HashMap<(String, ChatScope), Vec<ChatMessageItem>>,
     channel_history_loaded: HashSet<(String, i64)>,
+    subscriptions_asked: HashSet<(String, i64)>,
     channel_history_in_flight: HashSet<(String, i64)>,
     preview_queues: HashMap<String, previews::PreviewQueue>,
     dm_history_loaded_tabs: HashSet<String>,
@@ -718,6 +720,7 @@ impl ClientUiBridge {
             tab_muted_fallback: HashMap::new(),
             scoped_messages: HashMap::new(),
             channel_history_loaded: HashSet::new(),
+            subscriptions_asked: HashSet::new(),
             channel_history_in_flight: HashSet::new(),
             preview_queues: HashMap::new(),
             dm_history_loaded_tabs: HashSet::new(),
