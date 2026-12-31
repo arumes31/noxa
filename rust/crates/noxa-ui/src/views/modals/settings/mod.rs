@@ -316,6 +316,11 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
     },
     SettingSearchEntry {
         tab: SettingsTab::AudioVoice,
+        title: "Test your microphone",
+        keywords: "mic test loopback record listen calibrate auto-calibrate mikrofon testen mithörtest",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::AudioVoice,
         title: "Echo cancellation",
         keywords: "aec echo loudspeaker mic echounterdrückung",
     },

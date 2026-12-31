@@ -122,7 +122,7 @@ pub(super) enum Command {
 
 #[derive(Clone, Copy)]
 pub(super) enum MicCheckCommand {
-    Start(MicCheckMode),
+    Start { mode: MicCheckMode, loopback: bool },
     Loopback(bool),
     Play,
     Stop,
@@ -1581,58 +1581,112 @@ impl Actor {
         let _ = self.checks.send(Box::new(move || {
             let (capture, playback) = device_settings(&settings, Default::default());
             let mut mic = lock(&mic);
-            let phase = match command {
-                MicCheckCommand::Start(MicCheckMode::Test) => Some(MicCheckPhase::Testing),
-                MicCheckCommand::Start(MicCheckMode::Record) => Some(MicCheckPhase::Recording),
-                MicCheckCommand::Start(MicCheckMode::Calibration) => {
-                    Some(MicCheckPhase::CalibratingSilence)
-                }
-                MicCheckCommand::Play => Some(MicCheckPhase::Playing),
-                MicCheckCommand::Loopback(_) => None,
-                MicCheckCommand::Stop => Some(MicCheckPhase::Idle),
-            };
-            let result = match command {
-                MicCheckCommand::Start(mode) => {
+            match command {
+                MicCheckCommand::Start { mode, loopback } => {
                     mic.stop();
+                    let next_phase = match mode {
+                        MicCheckMode::Test => MicCheckPhase::Testing,
+                        MicCheckMode::Record => MicCheckPhase::Recording,
+                        MicCheckMode::Calibration => MicCheckPhase::CalibratingSilence,
+                    };
+                    let want_loopback = mode == MicCheckMode::Test && loopback;
                     // Before the start, whose failure may be told at once.
                     {
                         let check = &mut lock(&shared).status.ui.mic_check;
-                        (check.phase, check.error, check.loopback) =
-                            (phase.unwrap_or_default(), None, false);
+                        check.phase = next_phase;
+                        check.error = None;
+                        check.loopback = want_loopback;
+                        check.device.clear();
+                        check.quality.clear();
+                        check.level = 0.0;
+                        check.level_db = -60.0;
+                        check.seconds_left =
+                            if matches!(mode, MicCheckMode::Record | MicCheckMode::Calibration) {
+                                5
+                            } else {
+                                0
+                            };
                         if mode == MicCheckMode::Calibration {
                             check.suggested_threshold = None;
                         }
                     }
-                    start(&mut mic, mode, capture, &playback.device_id).map(|_| ())
+                    match start(&mut mic, mode, capture, &playback.device_id) {
+                        Ok(_) => {
+                            let loopback_err = if want_loopback {
+                                mic.set_loopback(true).err()
+                            } else {
+                                None
+                            };
+                            let ui = &mut lock(&shared).status.ui.mic_check;
+                            if let Some(err) = loopback_err {
+                                ui.loopback = false;
+                                ui.error = Some(err);
+                            }
+                            ui.has_recording = mic.has_recording();
+                        }
+                        Err(error) => {
+                            let ui = &mut lock(&shared).status.ui.mic_check;
+                            ui.phase = MicCheckPhase::Idle;
+                            ui.loopback = false;
+                            ui.seconds_left = 0;
+                            ui.error = Some(error);
+                            ui.has_recording = mic.has_recording();
+                        }
+                    }
                 }
-                MicCheckCommand::Loopback(on) => mic.set_loopback(on),
-                MicCheckCommand::Play => mic.play_recording(&playback.device_id),
+                MicCheckCommand::Loopback(on) => {
+                    let active_test = mic.running()
+                        && lock(&shared).status.ui.mic_check.phase == MicCheckPhase::Testing;
+                    if !active_test {
+                        return;
+                    }
+                    match mic.set_loopback(on) {
+                        Ok(()) => {
+                            let ui = &mut lock(&shared).status.ui.mic_check;
+                            ui.loopback = on;
+                            ui.error = None;
+                        }
+                        Err(error) => {
+                            let ui = &mut lock(&shared).status.ui.mic_check;
+                            ui.loopback = false;
+                            ui.error = Some(error);
+                        }
+                    }
+                }
+                MicCheckCommand::Play => {
+                    if !mic.has_recording() {
+                        let ui = &mut lock(&shared).status.ui.mic_check;
+                        ui.has_recording = false;
+                        ui.phase = MicCheckPhase::Idle;
+                        return;
+                    }
+                    match mic.play_recording(&playback.device_id) {
+                        Ok(()) => {
+                            let ui = &mut lock(&shared).status.ui.mic_check;
+                            ui.phase = MicCheckPhase::Playing;
+                            ui.error = None;
+                            ui.has_recording = mic.has_recording();
+                        }
+                        Err(error) => {
+                            let ui = &mut lock(&shared).status.ui.mic_check;
+                            ui.phase = MicCheckPhase::Idle;
+                            ui.error = Some(error);
+                            ui.has_recording = mic.has_recording();
+                        }
+                    }
+                }
                 MicCheckCommand::Stop => {
                     mic.stop_playback();
                     mic.stop();
-                    lock(&shared).status.ui.mic_check.loopback = false;
-                    Ok(())
-                }
-            };
-            let ui = &mut lock(&shared).status.ui.mic_check;
-            match result {
-                Ok(()) => {
-                    if !matches!(command, MicCheckCommand::Start(_)) {
-                        ui.error = None;
-                    }
-                    if let MicCheckCommand::Loopback(on) = command {
-                        ui.loopback = on;
-                    }
-                    if let Some(phase) = phase
-                        && !matches!(command, MicCheckCommand::Start(_))
-                    {
-                        ui.phase = phase;
-                    }
-                    ui.has_recording = mic.has_recording();
-                }
-                Err(error) => {
+                    let ui = &mut lock(&shared).status.ui.mic_check;
                     ui.phase = MicCheckPhase::Idle;
-                    ui.error = Some(error);
+                    ui.loopback = false;
+                    ui.quality.clear();
+                    ui.level = 0.0;
+                    ui.level_db = -60.0;
+                    ui.seconds_left = 0;
+                    ui.error = None;
+                    ui.has_recording = mic.has_recording();
                 }
             }
         }));
@@ -1817,12 +1871,17 @@ fn mic_check_event(ui: &mut VoiceUiState, event: MicCheckEvent) {
         }
         MicCheckEvent::OutputFailed(error) => {
             check.loopback = false;
+            if check.phase == MicCheckPhase::Playing {
+                check.phase = MicCheckPhase::Idle;
+                (check.level, check.seconds_left) = (0.0, 0);
+            }
             check.error = Some(format!("The output cannot be opened: {error}"));
         }
         MicCheckEvent::PlaybackFinished | MicCheckEvent::Stopped => {
             check.phase = MicCheckPhase::Idle;
             check.loopback = false;
-            (check.level, check.seconds_left) = (0.0, 0);
+            check.quality.clear();
+            (check.level, check.level_db, check.seconds_left) = (0.0, -60.0, 0);
         }
     }
 }
@@ -1904,7 +1963,10 @@ pub(super) mod tests {
                 ..Settings::default()
             };
             actor.mic_check(
-                MicCheckCommand::Start(MicCheckMode::Test),
+                MicCheckCommand::Start {
+                    mode: MicCheckMode::Test,
+                    loopback: false,
+                },
                 Box::new(settings),
             );
         };
@@ -1921,6 +1983,61 @@ pub(super) mod tests {
         assert!(!lock(&actor.mic).running());
         let phase = lock(&actor.shared).status.ui.mic_check.phase;
         assert_eq!(phase, MicCheckPhase::Idle);
+    }
+
+    #[tokio::test]
+    async fn mic_check_recovers_from_output_failure_empty_play_and_stale_loopback() {
+        let (mut actor, _) = actor();
+        // 1. OutputFailed during Playing returns to Idle while keeping Testing running.
+        let mut ui = VoiceUiState::default();
+        ui.mic_check.phase = MicCheckPhase::Playing;
+        ui.mic_check.quality = "Clipping".to_owned();
+        mic_check_event(
+            &mut ui,
+            MicCheckEvent::OutputFailed(noxa_client_win32::wasapi::AudioError::NotFound),
+        );
+        assert_eq!(ui.mic_check.phase, MicCheckPhase::Idle);
+        assert!(ui.mic_check.error.is_some());
+
+        ui.mic_check.phase = MicCheckPhase::Testing;
+        ui.mic_check.loopback = true;
+        mic_check_event(
+            &mut ui,
+            MicCheckEvent::OutputFailed(noxa_client_win32::wasapi::AudioError::NotFound),
+        );
+        assert_eq!(
+            ui.mic_check.phase,
+            MicCheckPhase::Testing,
+            "loopback output failure must keep mic test running"
+        );
+        assert!(!ui.mic_check.loopback);
+
+        // 2. Stopped clears stale quality and level_db.
+        mic_check_event(&mut ui, MicCheckEvent::Stopped);
+        assert_eq!(ui.mic_check.phase, MicCheckPhase::Idle);
+        assert!(ui.mic_check.quality.is_empty());
+        assert_eq!(ui.mic_check.level_db, -60.0);
+
+        // 3. Play on empty recording stays Idle; Loopback after failed Start preserves error.
+        actor.start_check = Arc::new(|_, _, _, _| Err("mic failed".to_owned()));
+        actor.mic_check(MicCheckCommand::Play, Box::default());
+        actor.mic_check(
+            MicCheckCommand::Start {
+                mode: MicCheckMode::Test,
+                loopback: true,
+            },
+            Box::default(),
+        );
+        actor.mic_check(MicCheckCommand::Loopback(true), Box::default());
+        let (done_tx, done_rx) = oneshot::channel();
+        let _ = actor.checks.send(Box::new(move || {
+            let _ = done_tx.send(());
+        }));
+        done_rx.await.expect("mic check worker barrier");
+        let check = lock(&actor.shared).status.ui.mic_check.clone();
+        assert_eq!(check.phase, MicCheckPhase::Idle);
+        assert!(!check.loopback);
+        assert_eq!(check.error.as_deref(), Some("mic failed"));
     }
 
     #[test]

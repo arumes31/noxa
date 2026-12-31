@@ -7,7 +7,7 @@ use super::{SETTINGS_FEATURES, device_dropdown, labeled_slider, setting_row_gate
 use crate::model::{UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
 use crate::voice_model::{MicCheckPhase, VoiceAction};
-use crate::widgets::{ButtonVariant, button, dropdown, toggle_switch};
+use crate::widgets::{ButtonVariant, button, button_enabled, dropdown, toggle_switch};
 
 /// Localized page copy kept in one place for future EN/DE translation tables.
 mod copy {
@@ -90,7 +90,14 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
     let check = state.voice.mic_check.clone();
     let busy = check.phase != MicCheckPhase::Idle;
     let testing_live = check.phase == MicCheckPhase::Testing;
-    let level = if busy { check.level } else { call_level };
+    let capturing = matches!(
+        check.phase,
+        MicCheckPhase::Testing
+            | MicCheckPhase::Recording
+            | MicCheckPhase::CalibratingSilence
+            | MicCheckPhase::CalibratingSpeech
+    );
+    let level = if capturing { check.level } else { call_level };
     let microphone_problem = state.voice.microphone.problem();
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
@@ -201,7 +208,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                         CornerRadius::same(4),
                         c.accent.gamma_multiply(0.55),
                     );
-                    let fill_color = if check.quality == "Clipping" {
+                    let fill_color = if capturing && check.quality == "Clipping" {
                         c.danger
                     } else {
                         c.online
@@ -223,7 +230,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                         Stroke::new(2.0, c.text),
                     );
                 }
-                if busy && !check.quality.is_empty() {
+                if capturing && !check.quality.is_empty() {
                     let reading = format!(
                         "{} · {}",
                         format_db(check.level_db),
@@ -264,32 +271,40 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                         }));
                     }
 
-                    ui.add_enabled_ui(!busy, |ui| {
-                        let rec_label = if check.has_recording {
-                            copy::RECORD_AGAIN
-                        } else {
-                            copy::RECORD_SAMPLE
-                        };
-                        if button(ui, theme, rec_label, ButtonVariant::Secondary).clicked() {
-                            actions.push(UiAction::Voice(VoiceAction::RecordMicSample));
-                        }
-                    });
+                    let rec_label = if check.has_recording {
+                        copy::RECORD_AGAIN
+                    } else {
+                        copy::RECORD_SAMPLE
+                    };
+                    if button_enabled(ui, theme, rec_label, ButtonVariant::Secondary, !busy)
+                        .clicked()
+                    {
+                        actions.push(UiAction::Voice(VoiceAction::RecordMicSample));
+                    }
 
-                    ui.add_enabled_ui(!busy && check.has_recording, |ui| {
-                        if button(ui, theme, copy::LISTEN_RECORDING, ButtonVariant::Secondary)
-                            .clicked()
-                        {
-                            actions.push(UiAction::Voice(VoiceAction::PlayMicSample));
-                        }
-                    });
+                    if button_enabled(
+                        ui,
+                        theme,
+                        copy::LISTEN_RECORDING,
+                        ButtonVariant::Secondary,
+                        !busy && check.has_recording,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::Voice(VoiceAction::PlayMicSample));
+                    }
 
-                    ui.add_enabled_ui(!busy, |ui| {
-                        if button(ui, theme, copy::AUTO_CALIBRATE, ButtonVariant::Secondary)
-                            .clicked()
-                        {
-                            actions.push(UiAction::Voice(VoiceAction::CalibrateMic));
-                        }
-                    });
+                    if button_enabled(
+                        ui,
+                        theme,
+                        copy::AUTO_CALIBRATE,
+                        ButtonVariant::Secondary,
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::Voice(VoiceAction::CalibrateMic));
+                    }
                 });
 
                 // Loopback toggle: only active while live mic test is running (`mic-check-ui.js`).

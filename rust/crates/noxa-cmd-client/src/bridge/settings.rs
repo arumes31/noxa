@@ -548,7 +548,7 @@ impl ClientUiBridge {
         let active_ptt_spec =
             noxa_client::desktop::hotkey_profile_specs(&effective, &active_profile)
                 .get("ptt")
-                .cloned()
+                .map(|s| s.trim().to_owned())
                 .unwrap_or_default();
         // If the user recorded a new draft PTT binding (e.g. `Space` over committed
         // `F8`), keeps it held, and leaves the Hotkeys tab before saving, remember
@@ -667,12 +667,21 @@ impl ClientUiBridge {
             self.recorded_ptt_guard_spec = None;
         }
         // Clear tracked suppressed PTT chords once the OS confirms release.
+        // Once `ptt_awaiting_release` has cleared (e.g. via a real `ptt_up` on a
+        // non-passive backend where `spec_chord_pressed` returns `None`), also
+        // prune non-passive `None` entries so they cannot accumulate forever.
         {
+            let awaiting = self.ptt_awaiting_release.load(Ordering::Acquire);
+            let suspended = self.ui_state.settings_draft.hotkeys_suspended;
             let mut suppressed = self
                 .suppressed_ptt_specs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            suppressed.retain(|spec| self.hotkeys.spec_chord_pressed(spec) != Some(false));
+            if !awaiting && !suspended {
+                suppressed.retain(|spec| self.hotkeys.spec_chord_pressed(spec) == Some(true));
+            } else {
+                suppressed.retain(|spec| self.hotkeys.spec_chord_pressed(spec) != Some(false));
+            }
         }
         // Disarm the post-recording PTT release guard once the OS backend
         // confirms the bound PTT chord is no longer pressed (covers the case

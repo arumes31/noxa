@@ -223,7 +223,7 @@ impl DesktopHooks for BridgeDesktopHooks {
         let normalized_profile = if profile == "default" { "" } else { profile };
         let new_ptt_spec = hotkey_profile_specs(&settings, normalized_profile)
             .get("ptt")
-            .cloned()
+            .map(|s| s.trim().to_owned())
             .unwrap_or_default();
         // Suppress the new profile's PTT chord whenever a recorded chord is
         // still physically held (even across temporary switches to a profile
