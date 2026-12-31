@@ -365,6 +365,8 @@ pub struct ClientUiBridge {
     /// What lies before the loaded messages; 1:1 messages are always complete.
     older_messages: HashMap<(String, ChatScope), OlderMessages>,
     saved: saved_messages::SavedMessages,
+    /// Pages the open thread may still load to reach its first message.
+    thread_pages: u32,
     channel_history_loaded: HashSet<(String, i64)>,
     subscriptions_asked: HashSet<(String, i64)>,
     message_rights_asked: HashMap<(String, i64), moderation::RightsQuestion>,
@@ -865,6 +867,7 @@ impl ClientUiBridge {
             scoped_messages: HashMap::new(),
             older_messages: HashMap::new(),
             saved: Default::default(),
+            thread_pages: 0,
             channel_history_loaded: HashSet::new(),
             subscriptions_asked: HashSet::new(),
             message_rights_asked: HashMap::new(),
