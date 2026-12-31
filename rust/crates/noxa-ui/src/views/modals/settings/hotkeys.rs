@@ -340,6 +340,11 @@ fn capture_egui_hotkey(ctx: &egui::Context) -> Option<CapturedHotkey> {
                         consumed_idx = Some(idx);
                         break;
                     }
+                    captured = Some(CapturedHotkey::Unavailable(
+                        "That key cannot be captured by the recorder — type a supported key name directly into the field.",
+                    ));
+                    consumed_idx = Some(idx);
+                    break;
                 }
                 _ => continue,
             }

@@ -24,10 +24,12 @@ use super::settings::{populate_settings_base, rebase_changed_settings_fields};
 use super::voice_session::{Command, MicCheckCommand, Notice, VoiceStatus, lock, reason_text};
 use super::{ClientUiBridge, PendingConfirmAction};
 
-/// What a running microphone test depends on.
-fn tested_settings(s: &Settings) -> (String, bool, bool) {
+/// What a running microphone test depends on (including `playback_device_id`
+/// for loopback and recorded-sample playback).
+fn tested_settings(s: &Settings) -> (String, String, bool, bool) {
     (
         s.capture_device_id.clone(),
+        s.playback_device_id.clone(),
         s.echo_cancellation,
         s.noise_suppression,
     )
@@ -997,47 +999,107 @@ impl ClientUiBridge {
 
     /// The microphone test runs only while its settings page can be seen, and
     /// with what is chosen there. It follows the state, so that no way of
-    /// leaving the page can keep the microphone open.
+    /// leaving the page can keep the microphone open, and invalidates stale
+    /// calibration suggestions when capture settings change.
     pub(super) fn watch_mic_check(&mut self) {
         let phase = self.ui_state.voice.mic_check.phase;
-        if phase == MicCheckPhase::Idle {
-            return;
-        }
         let draft = &self.ui_state.settings_draft;
         let visible = self.ui_state.dialog == DialogState::Settings
             && draft.active_tab == SettingsTab::AudioVoice
             && !self.host.is_hidden()
             && !self.host.is_minimized();
         let tested = Some(tested_settings(&draft.settings));
+        let capture_changed = self.tested.as_ref().is_some_and(|prev| {
+            let cur = tested.as_ref().expect("tested is always Some");
+            prev.0 != cur.0 || prev.2 != cur.2 || prev.3 != cur.3
+        });
+        if self.ui_state.voice.mic_check.suggested_threshold.is_some()
+            && (!visible || capture_changed)
+        {
+            self.ui_state.voice.mic_check.suggested_threshold = None;
+            lock(&self.voice.shared)
+                .status
+                .ui
+                .mic_check
+                .suggested_threshold = None;
+        }
+        if phase == MicCheckPhase::Idle {
+            return;
+        }
         if !visible {
             self.voice
                 .send(Command::MicCheck(MicCheckCommand::Stop, Box::default()));
-        } else if phase == MicCheckPhase::Testing && self.tested != tested {
+        } else if self.tested != tested {
             self.tested = tested;
-            self.voice.send(Command::MicCheck(
-                MicCheckCommand::Start(MicCheckMode::Test),
-                Box::new(draft.settings.clone()),
-            ));
+            let loopback = self.ui_state.voice.mic_check.loopback;
+            let settings = Box::new(draft.settings.clone());
+            match phase {
+                MicCheckPhase::Testing => {
+                    self.voice.send(Command::MicCheck(
+                        MicCheckCommand::Start {
+                            mode: MicCheckMode::Test,
+                            loopback,
+                        },
+                        settings,
+                    ));
+                }
+                MicCheckPhase::Recording => {
+                    self.voice.send(Command::MicCheck(
+                        MicCheckCommand::Start {
+                            mode: MicCheckMode::Record,
+                            loopback: false,
+                        },
+                        settings,
+                    ));
+                }
+                MicCheckPhase::CalibratingSilence | MicCheckPhase::CalibratingSpeech => {
+                    self.voice.send(Command::MicCheck(
+                        MicCheckCommand::Start {
+                            mode: MicCheckMode::Calibration,
+                            loopback: false,
+                        },
+                        settings,
+                    ));
+                }
+                MicCheckPhase::Playing => {
+                    self.voice
+                        .send(Command::MicCheck(MicCheckCommand::Stop, settings));
+                }
+                MicCheckPhase::Idle => {}
+            }
         }
     }
 
     pub(super) fn action_voice(&mut self, action: VoiceAction) {
         // Not saved yet, but what the user wants to try.
         let draft = self.ui_state.settings_draft.settings.clone();
-        self.tested = Some(tested_settings(&draft));
+        if matches!(
+            action,
+            VoiceAction::StartMicTest { .. }
+                | VoiceAction::RecordMicSample
+                | VoiceAction::CalibrateMic
+                | VoiceAction::PlayMicSample
+        ) {
+            self.tested = Some(tested_settings(&draft));
+        }
         let check = |command| Command::MicCheck(command, Box::new(draft.clone()));
         let command = match action {
             VoiceAction::Retry => Command::Retry,
             VoiceAction::SetPrioritySpeaker(active) => Command::PrioritySpeaker(active),
             VoiceAction::RefreshDevices => Command::RefreshDevices,
-            VoiceAction::StartMicTest { loopback } => {
-                self.voice
-                    .send(check(MicCheckCommand::Start(MicCheckMode::Test)));
-                check(MicCheckCommand::Loopback(loopback))
-            }
+            VoiceAction::StartMicTest { loopback } => check(MicCheckCommand::Start {
+                mode: MicCheckMode::Test,
+                loopback,
+            }),
             VoiceAction::SetMicLoopback(on) => check(MicCheckCommand::Loopback(on)),
-            VoiceAction::RecordMicSample => check(MicCheckCommand::Start(MicCheckMode::Record)),
-            VoiceAction::CalibrateMic => check(MicCheckCommand::Start(MicCheckMode::Calibration)),
+            VoiceAction::RecordMicSample => check(MicCheckCommand::Start {
+                mode: MicCheckMode::Record,
+                loopback: false,
+            }),
+            VoiceAction::CalibrateMic => check(MicCheckCommand::Start {
+                mode: MicCheckMode::Calibration,
+                loopback: false,
+            }),
             VoiceAction::PlayMicSample => check(MicCheckCommand::Play),
             VoiceAction::StopMicCheck => check(MicCheckCommand::Stop),
             VoiceAction::SetWhisper(active) => {
@@ -1614,7 +1676,13 @@ mod tests {
             let mut started = Vec::new();
             while let Ok(command) = commands.try_recv() {
                 match command {
-                    Command::MicCheck(MicCheckCommand::Start(MicCheckMode::Test), settings) => {
+                    Command::MicCheck(
+                        MicCheckCommand::Start {
+                            mode: MicCheckMode::Test,
+                            ..
+                        },
+                        settings,
+                    ) => {
                         started.push(tested_settings(&settings));
                     }
                     Command::MicCheck(..) => panic!("the test goes on"),
@@ -1648,5 +1716,126 @@ mod tests {
         let committed = draft.committed_snapshot.as_ref().unwrap();
         assert_eq!(committed.user_volumes["ben"], 40);
         assert_eq!(draft.settings.settings_base, committed.settings_base);
+    }
+
+    #[tokio::test]
+    async fn changing_playback_device_during_mic_test_restarts_and_preserves_loopback() {
+        use super::super::voice_session::VoiceManager;
+
+        let (mut bridge, _) = testing();
+        // Replace the background WASAPI task with a recording command channel
+        // so the test runs deterministically without touching host audio hardware.
+        let (voice, rx) = VoiceManager::new();
+        let mut rx = rx.expect("voice commands receiver");
+        bridge.voice = voice;
+
+        // 1. Changing `playback_device_id` while Testing with loopback=true
+        //    atomically restarts Test with the new playback device and loopback=true.
+        bridge.ui_state.voice.mic_check.phase = MicCheckPhase::Testing;
+        bridge.ui_state.voice.mic_check.loopback = true;
+        bridge.ui_state.settings_draft.settings.playback_device_id = "headphones-2".to_owned();
+        bridge.watch_mic_check();
+
+        let first = rx
+            .try_recv()
+            .expect("expected atomic Start(Test, loopback=true)");
+        match first {
+            Command::MicCheck(
+                MicCheckCommand::Start {
+                    mode: MicCheckMode::Test,
+                    loopback: true,
+                },
+                settings,
+            ) => {
+                assert_eq!(settings.playback_device_id, "headphones-2");
+            }
+            _ => panic!("expected MicCheckCommand::Start(Test, loopback=true)"),
+        }
+        assert!(rx.try_recv().is_err(), "no extra commands expected");
+
+        // 2. Changing `playback_device_id` while Testing with loopback=false
+        //    restarts Test with loopback=false.
+        bridge.ui_state.voice.mic_check.loopback = false;
+        bridge.ui_state.settings_draft.settings.playback_device_id = "speakers-3".to_owned();
+        bridge.watch_mic_check();
+        assert!(matches!(
+            rx.try_recv().expect("expected Start(Test, loopback=false)"),
+            Command::MicCheck(
+                MicCheckCommand::Start {
+                    mode: MicCheckMode::Test,
+                    loopback: false,
+                },
+                ref s
+            ) if s.playback_device_id == "speakers-3"
+        ));
+        assert!(rx.try_recv().is_err(), "no extra commands expected");
+
+        // 3. Changing capture settings while Idle invalidates a prior calibration suggestion.
+        bridge.ui_state.voice.mic_check.phase = MicCheckPhase::Idle;
+        bridge.ui_state.voice.mic_check.suggested_threshold = Some(22.0);
+        lock(&bridge.voice.shared)
+            .status
+            .ui
+            .mic_check
+            .suggested_threshold = Some(22.0);
+        bridge.ui_state.settings_draft.settings.capture_device_id = "mic-other".to_owned();
+        bridge.watch_mic_check();
+        assert!(
+            bridge
+                .ui_state
+                .voice
+                .mic_check
+                .suggested_threshold
+                .is_none(),
+            "changing microphone must invalidate stale calibration suggestion"
+        );
+        assert!(
+            lock(&bridge.voice.shared)
+                .status
+                .ui
+                .mic_check
+                .suggested_threshold
+                .is_none()
+        );
+
+        // 4. Record / Play / Calibrate / Loopback / Stop actions forward draft settings.
+        bridge.dispatch_ui_action(UiAction::Voice(VoiceAction::RecordMicSample));
+        assert!(matches!(
+            rx.try_recv().expect("expected Record"),
+            Command::MicCheck(
+                MicCheckCommand::Start {
+                    mode: MicCheckMode::Record,
+                    loopback: false,
+                },
+                ref s
+            ) if s.playback_device_id == "speakers-3"
+        ));
+        bridge.dispatch_ui_action(UiAction::Voice(VoiceAction::PlayMicSample));
+        assert!(matches!(
+            rx.try_recv().expect("expected Play"),
+            Command::MicCheck(MicCheckCommand::Play, ref s)
+                if s.playback_device_id == "speakers-3"
+        ));
+        bridge.dispatch_ui_action(UiAction::Voice(VoiceAction::CalibrateMic));
+        assert!(matches!(
+            rx.try_recv().expect("expected Calibration"),
+            Command::MicCheck(
+                MicCheckCommand::Start {
+                    mode: MicCheckMode::Calibration,
+                    loopback: false,
+                },
+                _
+            )
+        ));
+        bridge.dispatch_ui_action(UiAction::Voice(VoiceAction::SetMicLoopback(true)));
+        assert!(matches!(
+            rx.try_recv().expect("expected Loopback(true)"),
+            Command::MicCheck(MicCheckCommand::Loopback(true), _)
+        ));
+        bridge.dispatch_ui_action(UiAction::Voice(VoiceAction::StopMicCheck));
+        assert!(matches!(
+            rx.try_recv().expect("expected Stop"),
+            Command::MicCheck(MicCheckCommand::Stop, _)
+        ));
     }
 }
