@@ -221,6 +221,8 @@ crate architecture notes and remaining desktop media work.
 ## License
 
 The project code is licensed under the **MIT License**; see [LICENSE](LICENSE).
+The Rust crates in the programs keep their own licenses: `noxa-client --licenses`
+prints them, and the server image has them in `/out/THIRD_PARTY_LICENSES.txt`.
 Bundled third-party assets retain their own terms. In particular, German spoken
 announcements include CC BY 4.0 attribution; see the
 [speech asset notes](client/frontend/src/assets/speech/README.md) and bundled

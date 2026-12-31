@@ -4,6 +4,8 @@
 //! builds play all UI sounds and voice announcements without external files.
 //! On Windows targets, also compiles and links a Win32 resource object carrying
 //! `client/build/windows/icon.ico`, PerMonitorV2 DPI manifest, and version info.
+//! `NOXA_CRATE_NOTICES` names the file of `tools/notices.sh`, seen from `rust/`;
+//! builds that ship must set it.
 
 use std::env;
 use std::fs::{self, File};
@@ -220,6 +222,17 @@ fn main() {
         w.write_all(&comp).expect("write comp");
     }
     w.flush().expect("flush embedded_audio_cues.bin");
+
+    println!("cargo:rerun-if-env-changed=NOXA_CRATE_NOTICES");
+    let notices = match env::var("NOXA_CRATE_NOTICES") {
+        Ok(path) if !path.is_empty() => {
+            let path = manifest_dir.join("../..").join(path);
+            println!("cargo:rerun-if-changed={}", path.display());
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        }
+        _ => "Third-party Rust crates: only release builds list them here.\n".to_owned(),
+    };
+    fs::write(out_dir.join("crate_notices.txt"), notices).expect("write crate_notices.txt");
 
     embed_windows_resources(&manifest_dir, &out_dir);
 }

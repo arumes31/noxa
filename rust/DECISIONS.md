@@ -727,6 +727,9 @@ Consequences:
 - Binary releases must reproduce the BSD-3-Clause notices of the VP8 crates and
   the Apache-2.0 licence of the model. A client release is a single file, so all
   notices are in it: `noxa_client::notices`, printed by `noxa-client --licenses`.
+  Those of all other crates come from `tools/notices.sh` (cargo-about) in each
+  build that ships, for the server image too. Nothing generated is committed; a
+  licence missing in `tools/notices/about.toml` stops the build.
 - `vp8-decoder` has `unsafe` SSE2/NEON loop filters. `RUSTFLAGS="--cfg
   vp8_portable"` leaves them out; decoding then takes about twice as long. The
   damaged-stream tests found no memory fault, so SIMD stays on.

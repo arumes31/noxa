@@ -612,12 +612,27 @@ jobs:
         working-directory: client/internal/nativecapture/libopus
         run: sha256sum --check --strict opus.dll.sha256
 
+      # Usually there already, from the rust-gate workflow of this run.
+      - name: Cache the crate notices
+        id: notices
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target/crate-notices.txt
+          key: ${{ runner.os }}-crate-notices-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/*/Cargo.toml', 'rust/tools/notices.sh', 'rust/tools/notices/**') }}
+
+      - name: Collect the crate notices
+        if: steps.notices.outputs.cache-hit != 'true'
+        shell: bash
+        working-directory: rust
+        run: sh tools/notices.sh noxa-cmd-client target/crate-notices.txt x86_64-pc-windows-msvc
+
       - name: build client (windows/amd64)
         shell: pwsh
         working-directory: rust
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
           NOXA_REQUIRE_OPUS: "1"
+          NOXA_CRATE_NOTICES: target/crate-notices.txt
         run: cargo build --release --locked -p noxa-cmd-client --bin noxa-client
 
       - name: stage and verify release binary

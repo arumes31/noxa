@@ -6,8 +6,9 @@
 #   1. mobile       - builds the standalone PWA into /out/web/app
 #   2. rust-sysroot - target-arch musl headers/libs for cross-compilation
 #   3. builder      - compiles stripped Rust server and operator binaries
-#   4. speech*      - sherpa-onnx TTS CLI, Supertonic 3 model, private glibc
-#   5. runtime      - minimal Alpine 3.25 image running as a non-root user
+#   4. notices      - licence texts of the Rust crates in those binaries
+#   5. speech*      - sherpa-onnx TTS CLI, Supertonic 3 model, private glibc
+#   6. runtime      - minimal Alpine 3.25 image running as a non-root user
 # =============================================================================
 
 # -----------------------------------------------------------------------------
@@ -118,6 +119,20 @@ RUN --mount=type=cache,id=noxa-cargo-registry-${TARGETARCH},sharing=locked,targe
     cp "/cargo-target/${RUST_TARGET}/release/noxa-role-setup" /out/role-setup
 
 # -----------------------------------------------------------------------------
+# Notices stage: licence texts of all third-party crates. The server has every
+# crate of the operator binaries. Only manifests go in, so that its layer stays
+# cached until a dependency changes; Cargo wants a source file beside each.
+# -----------------------------------------------------------------------------
+FROM --platform=$BUILDPLATFORM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS notices
+RUN apk add --no-cache curl
+WORKDIR /src
+COPY --parents rust/Cargo.toml rust/Cargo.lock rust/crates/*/Cargo.toml rust/tools/notices.sh rust/tools/notices ./
+RUN set -eu; \
+    for crate in rust/crates/*; do mkdir "$crate/src"; touch "$crate/src/lib.rs" "$crate/src/main.rs"; done; \
+    sh rust/tools/notices.sh noxa-cmd-server /out/THIRD_PARTY_LICENSES.txt \
+      x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+# -----------------------------------------------------------------------------
 # Speech engine stage: the sherpa-onnx TTS CLI and the Supertonic 3 int8 model
 # for spoken names (noxa-speechnames), pinned in tools/voices/ST13.json.
 # -----------------------------------------------------------------------------
@@ -182,6 +197,7 @@ RUN mkdir -p /data/files /data/recordings \
 # Copy the compiled binaries from the builder stage.
 COPY --from=builder --chown=10001:10001 /out/noxa /out/noxa
 COPY --from=builder --chown=10001:10001 /out/adduser /out/role-setup /out/migrate /out/
+COPY --from=notices /out/THIRD_PARTY_LICENSES.txt /out/
 # The mobile web app; web.app_dir defaults to ./web/app relative to /.
 COPY --from=mobile --chown=10001:10001 /out/web/app /web/app
 # Spoken names engine (read-only; clips are written under /data).
