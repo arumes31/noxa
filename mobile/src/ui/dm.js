@@ -5,7 +5,7 @@
 import { app, queueMessage, secureMessagingStatus, startCall } from "../app.js";
 import { callLog, callsWith } from "../core/call-log.js";
 import { isMuted, setMuted } from "../core/conversation-prefs.js";
-import { Trust } from "../core/direct.js";
+import { Trust, joinUnreadable } from "../core/direct.js";
 import { uploadAttachment } from "../core/files.js";
 import { remove as removeQueued } from "../core/outbox.js";
 import { t } from "../i18n.js";
@@ -86,7 +86,7 @@ export function renderDM(root, peer) {
         const classes = ["msg", message.self ? "own" : "", message.pending ? "pending" : "", message.queued ? "queued" : "", message.failed ? "failed" : ""].join(" ");
         const body = message.deleted ? h("span", { class: "msg-deleted" }, t(message.expired ? "disappear.gone" : "chat.deleted"))
             : message.body === null || message.body === undefined
-                ? h("span", { class: "msg-locked" }, t(message.quarantined === "fenced_copy" ? "chat.lockedPreviousKeys" : "chat.locked"))
+                ? h("span", { class: "msg-locked" }, t((message.quarantined === "fenced_copy" ? "chat.lockedPreviousKeys" : "chat.locked") + (message.count ? "Many" : ""), { count: message.count }))
                 : richBody(message.body, { conversation: "direct", session, conn: session.conn, channelID: 0 });
         // A locked placeholder's sender is unauthenticated: never attributed.
         const from = message.unattributed ? t("chat.lockedSender") : message.self ? session.nickname : (message.fromNickname || name);
@@ -119,7 +119,7 @@ export function renderDM(root, peer) {
 
     function render() {
         const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-        const messages = dm.conversations.get(peer)?.messages || [];
+        const messages = joinUnreadable(dm.conversations.get(peer)?.messages || []);
         // Missed calls appear in the conversation at their time.
         const missed = calls.filter(r => r.direction === "in" && r.outcome === "missed").map(r => ({ at: r.startedAt / 1000, node: () => callLine(r) }));
         const items = [...messages.map(m => ({ at: m.sentAt, node: () => line(m) })), ...missed].sort((a, b) => a.at - b.at);

@@ -44,6 +44,45 @@ pub(super) fn item_preview(item: &ChatMessageItem) -> String {
     }
 }
 
+/// What a line for unreadable messages says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unreadable {
+    Own,
+    Key,
+    Group,
+    Person,
+}
+
+impl Unreadable {
+    fn text(self, count: usize) -> String {
+        let (one, many) = match self {
+            Self::Own => (
+                "A message you sent from another device could not be read here.",
+                "messages you sent from another device could not be read here.",
+            ),
+            Self::Key => (
+                "A message cannot be read yet: a security key changed or a device is not \
+                 confirmed. Compare the safety number before you trust it.",
+                "messages cannot be read yet: a security key changed or a device is not \
+                 confirmed. Compare the safety number before you trust it.",
+            ),
+            Self::Group => (
+                "A message in this group could not be read. Ask the group to send it again.",
+                "messages in this group could not be read. Ask the group to send them again.",
+            ),
+            Self::Person => (
+                "A message could not be read. Ask this person to send it again.",
+                "messages could not be read. Ask this person to send them again.",
+            ),
+        };
+        if count == 1 {
+            one.to_owned()
+        } else {
+            format!("{count} {many}")
+        }
+    }
+}
+
 impl ClientUiBridge {
     pub(super) fn event_local_ratchet_message(
         &mut self,
@@ -346,8 +385,9 @@ impl ClientUiBridge {
         }
     }
 
-    /// A line for a message that this device could not decrypt. Who sent it is
-    /// only what the server says, so the line names nobody.
+    /// A line for messages that this device could not decrypt; those in a row
+    /// share one. Who sent them is only what the server says, so the line
+    /// names nobody.
     fn project_unreadable_message(&mut self, target_idx: usize, rec: &RatchetRecord, is_new: bool) {
         let tab_id = self.ui_state.servers[target_idx].tab_id.clone();
         let lookup = (tab_id.clone(), rec.key.clone());
@@ -356,8 +396,7 @@ impl ClientUiBridge {
             if seen.remove(&rec.key)
                 && let Some((scope, id)) = self.ratchet_msg_lookup.remove(&lookup)
             {
-                let delete = RatchetRecord::default();
-                self.apply_ratchet_change_to_target(target_idx, &tab_id, &scope, id, &delete);
+                self.forget_unreadable_message(target_idx, &tab_id, &scope, id);
             }
             return;
         }
@@ -370,53 +409,75 @@ impl ClientUiBridge {
         if dm_id.is_empty() || !seen.insert(rec.key.clone()) {
             return;
         }
-        let text = match (rec.is_self, is_group, rec.reason.as_str()) {
-            (true, ..) => "A message you sent from another device could not be read here.",
-            (_, _, "identity_changed" | "account_changed" | "untrusted_device") => {
-                "A message cannot be read yet: a security key changed or a device is not \
-                 confirmed. Compare the safety number before you trust it."
-            }
-            (_, true, _) => {
-                "A message in this group could not be read. Ask the group to send it again."
-            }
-            _ => "A message could not be read. Ask this person to send it again.",
+        let kind = match (rec.is_self, is_group, rec.reason.as_str()) {
+            (true, ..) => Unreadable::Own,
+            (_, _, "identity_changed" | "account_changed" | "untrusted_device") => Unreadable::Key,
+            (_, true, _) => Unreadable::Group,
+            _ => Unreadable::Person,
         };
-        let seq = self
-            .next_local_ratchet_msg_id
-            .fetch_add(1, Ordering::Relaxed);
-        let id = LOCAL_RATCHET_MSG_ID_BASE | (seq & LOCAL_MSG_ID_SEQ_MASK);
         let sent_at_ms =
             normalize_unix_ms(rec.sent_at.round() as i64).unwrap_or_else(current_unix_ms);
-        let item = ChatMessageItem {
-            id,
-            timestamp: format_unix_ms_timestamp(sent_at_ms),
-            sent_at_ms,
-            text: text.to_owned(),
-            is_system: true,
-            ..Default::default()
-        };
-        let insert = |messages: &mut Vec<ChatMessageItem>| {
-            let before = messages.iter().rposition(|m| m.sent_at_ms <= sent_at_ms);
-            messages.insert(before.map_or(0, |at| at + 1), item.clone());
-        };
         let scope = ChatScope::Dm(dm_id.clone());
-        self.ratchet_msg_lookup.insert(lookup, (scope.clone(), id));
         let messages = self
             .scoped_messages
             .entry((tab_id.clone(), scope.clone()))
             .or_default();
-        insert(messages);
+        let before = messages.iter().rposition(|m| m.sent_at_ms <= sent_at_ms);
+        let at = before.map_or(0, |before| before + 1);
+        // The lines without a normal message between them and this one.
+        let line = |m: &ChatMessageItem| {
+            let (kind, _) = self.unreadable_lines.get(&(tab_id.clone(), m.id))?;
+            Some((m.id, *kind))
+        };
+        let earlier = messages[..at].iter().rev().map_while(line);
+        let later = messages[at..].iter().map_while(line);
+        let joined = earlier.chain(later).find(|(_, other)| *other == kind);
+        let id = joined.map_or_else(
+            || {
+                let seq = self
+                    .next_local_ratchet_msg_id
+                    .fetch_add(1, Ordering::Relaxed);
+                LOCAL_RATCHET_MSG_ID_BASE | (seq & LOCAL_MSG_ID_SEQ_MASK)
+            },
+            |(id, _)| id,
+        );
+        let (_, count) = self
+            .unreadable_lines
+            .entry((tab_id.clone(), id))
+            .or_insert((kind, 0));
+        *count += 1;
+        let text = kind.text(*count);
+        let put = |messages: &mut Vec<ChatMessageItem>| {
+            if let Some(line) = messages.iter_mut().find(|m| m.id == id) {
+                line.text.clone_from(&text);
+                if sent_at_ms > line.sent_at_ms {
+                    line.sent_at_ms = sent_at_ms;
+                    line.timestamp = format_unix_ms_timestamp(sent_at_ms);
+                }
+                return;
+            }
+            let before = messages.iter().rposition(|m| m.sent_at_ms <= sent_at_ms);
+            let item = ChatMessageItem {
+                id,
+                timestamp: format_unix_ms_timestamp(sent_at_ms),
+                sent_at_ms,
+                text: text.clone(),
+                is_system: true,
+                ..Default::default()
+            };
+            messages.insert(before.map_or(0, |before| before + 1), item);
+        };
+        put(messages);
         let preview = messages.last().map(item_preview).unwrap_or_default();
+        self.ratchet_msg_lookup.insert(lookup, (scope.clone(), id));
 
         let is_active_tab = target_idx == self.ui_state.active_server_idx;
         let blocked = self.is_blocked(if is_group { &rec.sender } else { dm_id });
         let srv = &mut self.ui_state.servers[target_idx];
         let open = current_view_scope(srv).as_ref() == Some(&scope);
         if open {
-            insert(&mut srv.messages);
+            put(&mut srv.messages);
         }
-        let alerts = is_new && !rec.is_self && !blocked;
-        let unread = u32::from(alerts && !(open && is_active_tab));
         let at = srv.dm_conversations.iter().position(|d| &d.id == dm_id);
         let at = at.unwrap_or_else(|| {
             let title = if is_group {
@@ -442,13 +503,63 @@ impl ClientUiBridge {
         });
         let dm = &mut srv.dm_conversations[at];
         dm.last_preview = preview;
-        dm.unread_count = dm.unread_count.saturating_add(unread);
-        dm.counted_unread = dm.counted_unread.saturating_add(unread);
-        srv.unread_count = srv.unread_count.saturating_add(unread);
+        // However many there are, they are one unread message of the chat.
+        let viewed = open && is_active_tab;
+        let told = if viewed {
+            joined.is_some()
+        } else {
+            dm.unreadable_counted && dm.unread_count > 0
+        };
+        let alerts = is_new && !rec.is_self && !blocked && !told;
+        if alerts && !viewed {
+            dm.unreadable_counted = true;
+            dm.unread_count = dm.unread_count.saturating_add(1);
+            dm.counted_unread = dm.counted_unread.saturating_add(1);
+            srv.unread_count = srv.unread_count.saturating_add(1);
+        }
         if alerts && !(is_group && self.is_conversation_muted(dm_id)) {
             self.note_unseen(&tab_id, scope, &rec.sender);
         }
         self.sync_unread_tray();
+    }
+
+    /// One message of the line can be read after all.
+    fn forget_unreadable_message(
+        &mut self,
+        target_idx: usize,
+        tab_id: &str,
+        scope: &ChatScope,
+        id: u64,
+    ) {
+        let key = (tab_id.to_owned(), id);
+        let Some((kind, count)) = self.unreadable_lines.get_mut(&key) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.unreadable_lines.remove(&key);
+            let delete = RatchetRecord::default();
+            self.apply_ratchet_change_to_target(target_idx, tab_id, scope, id, &delete);
+            return;
+        }
+        let text = kind.text(*count);
+        let srv = &mut self.ui_state.servers[target_idx];
+        let stored = self
+            .scoped_messages
+            .get_mut(&(tab_id.to_owned(), scope.clone()));
+        let last = stored.as_ref().and_then(|messages| messages.last());
+        let is_last = last.is_some_and(|m| m.id == id);
+        for messages in stored.into_iter().chain([&mut srv.messages]) {
+            if let Some(line) = messages.iter_mut().find(|m| m.id == id) {
+                line.text.clone_from(&text);
+            }
+        }
+        if let ChatScope::Dm(dm_id) = scope
+            && is_last
+            && let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id)
+        {
+            dm.last_preview = message_preview(&text);
+        }
     }
 
     fn apply_ratchet_change_to_target(

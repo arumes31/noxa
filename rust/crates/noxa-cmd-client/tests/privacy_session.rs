@@ -274,6 +274,8 @@ fn unreadable(client: &mut TestClient, tab: &str, change: impl FnOnce(&mut Ratch
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_message_shows_a_line_and_counts_once() {
     const LOST: &str = "A message could not be read. Ask this person to send it again.";
+    const LOST_2: &str = "2 messages could not be read. Ask this person to send them again.";
+    const LOST_3: &str = "3 messages could not be read. Ask this person to send them again.";
     let mut client = TestClient::new("unreadable");
     let (server_, tab) = client.connect(|_| {}).await;
     let open = |client: &mut TestClient, id: &str| {
@@ -289,6 +291,22 @@ async fn an_unreadable_message_shows_a_line_and_counts_once() {
     assert_eq!((dms.len(), dms[0].unread_count), (1, 1));
     assert_eq!(server(&client).unread_count, 1);
 
+    // More of them in a row are one line and one unread message.
+    for id in ["unreadable:d5", "unreadable:d6"] {
+        unreadable(&mut client, &tab, |r| {
+            r.key = id.to_owned();
+            r.sent_at = 1_610_000_000.0;
+        });
+    }
+    assert_eq!(preview(&client, EVE), LOST_3);
+    assert_eq!(server(&client).dm_conversations[0].unread_count, 1);
+    assert_eq!(server(&client).unread_count, 1);
+    unreadable(&mut client, &tab, |r| {
+        r.key = "unreadable:d6".to_owned();
+        r.status = "readable".to_owned();
+    });
+    assert_eq!(preview(&client, EVE), LOST_2);
+
     // It stands where it was sent, before the later message.
     private(&mut client, &tab, "k1", EVE, "", "later");
     unreadable(&mut client, &tab, |r| {
@@ -297,12 +315,9 @@ async fn an_unreadable_message_shows_a_line_and_counts_once() {
     });
     assert_eq!(preview(&client, EVE), "later");
     open(&mut client, EVE);
-    assert_eq!(texts(&server(&client).messages), [LOST, LOST, "later"]);
-    assert!(
-        server(&client).messages[..2]
-            .iter()
-            .all(|m| { m.is_system && m.author_uid.is_empty() && m.author_name.is_empty() })
-    );
+    assert_eq!(texts(&server(&client).messages), [LOST_3, "later"]);
+    let line = &server(&client).messages[0];
+    assert!(line.is_system && line.author_uid.is_empty() && line.author_name.is_empty());
     assert_eq!(server(&client).unread_count, 0);
 
     // One can be read after all; what never was shown cannot go.
@@ -312,7 +327,28 @@ async fn an_unreadable_message_shows_a_line_and_counts_once() {
             r.status = "readable".to_owned();
         });
     }
+    assert_eq!(texts(&server(&client).messages), [LOST_2, "later"]);
+    unreadable(&mut client, &tab, |r| {
+        r.key = "unreadable:d5".to_owned();
+        r.status = "readable".to_owned();
+    });
     assert_eq!(texts(&server(&client).messages), [LOST, "later"]);
+
+    // Behind a normal message a new line starts; another reason has its own.
+    for (id, reason) in [
+        ("d7", "lost_key"),
+        ("d8", "identity_changed"),
+        ("d9", "lost_key"),
+    ] {
+        unreadable(&mut client, &tab, |r| {
+            r.key = format!("unreadable:{id}");
+            r.reason = reason.to_owned();
+            r.sent_at = 1_900_000_000.0;
+        });
+    }
+    let shown = texts(&server(&client).messages);
+    assert_eq!((shown.len(), shown[2]), (4, LOST_2));
+    assert!(shown[3].starts_with("A message cannot be read yet"));
 
     // Own messages and those of blocked people show without an alert.
     let before = alerts(&client);

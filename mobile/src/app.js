@@ -692,7 +692,8 @@ export async function connect({ guest = null, fence } = {}) {
     app.dm = dm;
     dm.addEventListener("messages", event => {
         const { peer, message, isNew } = event.detail;
-        if (isNew && !message.self && !message.copied) noteUnread(`dm:${peer}`, true, { kind: "dm", from: peer, name: message.fromNickname, text: message.body });
+        if (isNew && message.unattributed) noteUnreadable(peer);
+        else if (isNew && !message.self && !message.copied) noteUnread(`dm:${peer}`, true, { kind: "dm", from: peer, name: message.fromNickname, text: message.body });
         emit("dm", { peer });
     });
     app.groups?.close();
@@ -993,6 +994,15 @@ function noteUnread(tag, mention, info = {}) {
     entry.count++;
     if (mention) entry.mentions++;
     app.unread.set(tag, entry);
+    unreadChanged();
+}
+
+/** However many messages of a chat cannot be read, they count as one, without a notification. */
+function noteUnreadable(peer) {
+    const tag = `dm:${peer}`, entry = app.unread.get(tag) || { count: 0, mentions: 0 };
+    if (entry.unreadable || isMuted(tag) || (setting("blockedUsers") || []).includes(peer)) return;
+    if (app.viewing === tag && document.visibilityState === "visible") return;
+    app.unread.set(tag, { count: entry.count + 1, mentions: entry.mentions + 1, unreadable: true });
     unreadChanged();
 }
 

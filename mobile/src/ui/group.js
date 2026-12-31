@@ -16,6 +16,7 @@ import { richBody, watchCustomEmoji } from "./rich-text.js";
 import { announcementBanner } from "./announcement.js";
 import { attachControls, emojiButton } from "./composer-extras.js";
 import { actionSheet, bindMessageTaps, canShare, copyText, excerpt, saveMessage, shareText } from "./chat-actions.js";
+import { joinUnreadable } from "../core/direct.js";
 import { aboutEncryption, blockedLine, encryptionBadge, secureBanner, isBlockedUser, lineCache, relativeTicker, timeNode, watchDisplaySettings, withDays } from "./message-view.js";
 import { groupEntry } from "../core/search.js";
 import { chatSearch } from "./chat-search.js";
@@ -100,7 +101,7 @@ export function renderGroup(root, id) {
             return blockedLine(message, message.created_at, () => { shown.add(message.id); line.forget(message); render(); });
         }
         const body = message.deleted ? h("span", { class: "msg-deleted" }, t("chat.deleted"))
-            : message.text === null || message.text === undefined ? h("span", { class: "msg-locked" }, t("group.locked"))
+            : message.text === null || message.text === undefined ? h("span", { class: "msg-locked" }, t(message.count ? "group.lockedMany" : "group.locked", { count: message.count }))
                 : richBody(message.text, { conversation: "group", session: app.session, conn: app.session.conn, channelID: folder });
         // A locked placeholder's sender is unauthenticated: never attributed.
         const from = message.unattributed ? t("chat.lockedSender") : memberName(message.from_unique_id);
@@ -120,7 +121,7 @@ export function renderGroup(root, id) {
 
     function render() {
         const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-        const messages = groups.messages.get(id) || [];
+        const messages = joinUnreadable(groups.messages.get(id) || []);
         const markers = seenMarkers(messages, conversation()?.members, app.session.uniqueID);
         log.replaceChildren(hasOlder ? older : h("span"), ...withDays(messages, m => m.created_at, m => line(m, markers.get(m.id))));
         if (atBottom || messages.at(-1)?.from_unique_id === app.session.uniqueID) log.scrollTop = log.scrollHeight;

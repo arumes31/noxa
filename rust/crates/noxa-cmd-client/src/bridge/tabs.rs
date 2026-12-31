@@ -67,6 +67,7 @@ impl ClientUiBridge {
             }
             self.seen_ratchet_keys.remove(tab_id);
             self.ratchet_msg_lookup.retain(|(tid, _), _| tid != tab_id);
+            self.unreadable_lines.retain(|(tid, _), _| tid != tab_id);
             self.pending_ratchet_changes
                 .retain(|(tid, _), _| tid != tab_id);
             if let Some(idx) = self
@@ -357,6 +358,8 @@ impl ClientUiBridge {
         }
         self.seen_ratchet_keys.remove(&removed.tab_id);
         self.ratchet_msg_lookup
+            .retain(|(tid, _), _| tid != &removed.tab_id);
+        self.unreadable_lines
             .retain(|(tid, _), _| tid != &removed.tab_id);
         self.pending_ratchet_changes
             .retain(|(tid, _), _| tid != &removed.tab_id);
