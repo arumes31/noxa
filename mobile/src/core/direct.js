@@ -244,6 +244,8 @@ export class DirectMessages extends EventTarget {
     // When (seconds) this tab received each message as a new delivery (see afterClear).
     #live = new Map();
     #eraseTimer = 0;
+    // peer -> the copy this tab last handed to a write that still runs.
+    #unwritten = new Map();
     #writes = new Map();
     // peer -> what this tab last read or stored of it (see mergeCopies).
     #synced = new Map();
@@ -277,7 +279,8 @@ export class DirectMessages extends EventTarget {
     async #put(store, key, value) {
         this.#assertOpen();
         // Snapshot now: close() may flush immediately before retiring us.
-        const snapshot = structuredClone(value), synced = this.#synced.get(key);
+        const snapshot = structuredClone(value), synced = this.#known(key), stored = store === Stores.dm ? syncedCopy(snapshot) : null;
+        if (stored) this.#unwritten.set(key, stored);
         await this.#enqueue(store, key, async () => {
             const expected = await this.#fence;
             if (!expected) throw new Error("identity storage unavailable");
@@ -302,7 +305,13 @@ export class DirectMessages extends EventTarget {
                 this.#emit("conversations");
             }
             tabs?.postMessage(key);
-        });
+        }).finally(() => { if (stored && this.#unwritten.get(key) === stored) this.#unwritten.delete(key); });
+    }
+
+    // What this tab read or stored of a conversation, with what its running
+    // writes add: a message removed meanwhile is not another tab's new one.
+    #known(peer) {
+        return new Map([...this.#unwritten.get(peer) || [], ...this.#synced.get(peer) || []]);
     }
 
     // Another tab stored this conversation: show what it stored. Changes this
@@ -315,7 +324,7 @@ export class DirectMessages extends EventTarget {
         let stored;
         try { stored = await this.#read(Stores.dm, peer); } finally { if (this.#saveTimers.has(peer)) this.#save(peer); }
         if (this.#closed || !stored?.peer) return;
-        const mine = this.conversations.get(peer), synced = this.#synced.get(peer);
+        const mine = this.conversations.get(peer), synced = this.#known(peer);
         this.#synced.set(peer, syncedCopy(stored));
         if (mine && (this.#saveTimers.has(peer) || this.#writes.has(JSON.stringify([Stores.dm, peer])))) {
             const base = afterClear(stored, mine, this.#live);
