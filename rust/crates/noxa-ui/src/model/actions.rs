@@ -246,6 +246,9 @@ pub enum UiAction {
     OpenThread(u64),
     TogglePinMessage(u64),
     ToggleSaveMessage(u64),
+    OpenPinnedMessages,
+    /// Takes back a pin from the list of pinned messages.
+    UnpinMessage(u64),
     OpenSavedMessages,
     /// Encryption of the visible conversation.
     OpenEncryptionDetails,
@@ -652,6 +655,8 @@ impl fmt::Debug for UiAction {
             Self::ToggleSaveMessage(v) => f.debug_tuple("ToggleSaveMessage").field(v).finish(),
             Self::OpenEncryptionDetails => f.write_str("OpenEncryptionDetails"),
             Self::VerifySafetyNumber => f.write_str("VerifySafetyNumber"),
+            Self::OpenPinnedMessages => f.write_str("OpenPinnedMessages"),
+            Self::UnpinMessage(id) => f.debug_tuple("UnpinMessage").field(id).finish(),
             Self::OpenSavedMessages => f.write_str("OpenSavedMessages"),
             Self::OpenSavedMessage(_) => f.write_str("OpenSavedMessage"),
             Self::MoveSavedMessage(_) => f.write_str("MoveSavedMessage"),

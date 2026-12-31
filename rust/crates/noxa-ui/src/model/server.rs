@@ -252,7 +252,6 @@ pub struct ServerTabState {
     pub file_sort_desc: bool,
     pub chat_search_query: String,
     pub chat_search_open: bool,
-    pub pinned_only: bool,
     pub active_thread_msg_id: Option<u64>,
     pub details_open: bool,
     pub composer_scope: ComposerScope,

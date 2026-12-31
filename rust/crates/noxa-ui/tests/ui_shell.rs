@@ -2508,7 +2508,7 @@ fn wave2_five_ts3_menus_midnight_sidebar_voice_dock_room_hero_and_member_inspect
     //    ("Channel access & roles" stays hidden until `feat/client-channel-access` lands).
     assert!(find_ak_node_rect(&out, "Open channel chat").is_some());
     assert!(find_ak_node_rect(&out, "Open channel files").is_some());
-    assert!(find_ak_node_rect(&out, "Toggle pinned messages").is_some());
+    assert!(find_ak_node_rect(&out, "Show pinned messages").is_some());
     assert!(find_ak_node_rect(&out, "Channel access & roles").is_none());
 
     // 4. Clicking a member switches Right Details into Member Inspector mode with Back button.

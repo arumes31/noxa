@@ -309,5 +309,8 @@ mod tests {
         assert!(known.contains(&5));
         bridge.load_message_rights("a", 6);
         assert!(!bridge.message_rights_asked.contains_key(&key()));
+        bridge.dispatch_ui_action(noxa_ui::UiAction::CloseServerTab(0));
+        let mut left = bridge.message_rights_asked.keys();
+        assert!(left.all(|(tab, _)| tab == "b"), "a closed tab is forgotten");
     }
 }

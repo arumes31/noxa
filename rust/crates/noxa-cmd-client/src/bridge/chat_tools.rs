@@ -19,7 +19,7 @@ use noxa_client_audio::{
     CaptureSettings, ChannelAudio, PlaybackSettings, Recording, VoiceNoteEvent, VoiceNotes,
 };
 use noxa_client_win32::{FileDialogs, FileKind};
-use noxa_netproto::{DiscussionRequest, DiscussionResult};
+use noxa_netproto::{ChatPinsResponse, DiscussionRequest, DiscussionResult};
 use noxa_ui::{
     AttachmentSource, ChatToolAction, ComposerPanel, ConfirmDialogState, ConversationKey,
     DialogState, DiscussionsPanel, EmojiPanel, PendingAttachment, RecorderPhase, ReplyPreview,
@@ -152,6 +152,12 @@ pub enum ChatOutcome {
         request: u64,
         answer: EncryptionAnswer,
     },
+    Pins {
+        tab_id: String,
+        channel_id: i64,
+        result: Result<ChatPinsResponse, String>,
+    },
+    UnpinRefused(String),
     MessageRights {
         tab_id: String,
         channel_id: i64,
@@ -599,6 +605,12 @@ impl ClientUiBridge {
                 mark,
                 result,
             } => self.outcome_mark_answered(tab_id, message_id, mark, result),
+            ChatOutcome::Pins {
+                tab_id,
+                channel_id,
+                result,
+            } => self.outcome_pins(tab_id, channel_id, result),
+            ChatOutcome::UnpinRefused(error) => self.outcome_unpin_refused(&error),
             ChatOutcome::MessageRights {
                 tab_id,
                 channel_id,

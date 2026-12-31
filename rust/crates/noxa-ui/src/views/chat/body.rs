@@ -36,6 +36,101 @@ struct ChatHeightCache {
     /// The message just jumped to, marked until this time.
     marked: Option<(u64, f64)>,
     anchor: Option<(u64, f32)>,
+    /// The last message that was there while the user watched the end.
+    seen: Option<u64>,
+    /// The message below the "New" line.
+    new_from: Option<u64>,
+    /// The frame this conversation was drawn in last.
+    frame: u64,
+    /// The user asked for the newest messages.
+    to_end: bool,
+}
+
+impl ChatHeightCache {
+    /// Notes what the user saw and returns how many messages came since then.
+    fn count_new(&mut self, messages: &[ChatMessageItem], frame: u64, focused: bool) -> usize {
+        let opened = frame > self.frame + 1;
+        self.frame = frame;
+        let after = self
+            .seen
+            .and_then(|id| messages.iter().rposition(|m| m.id == id))
+            .map_or(messages.len(), |pos| pos + 1);
+        let mut new = messages[after..]
+            .iter()
+            .filter(|m| !m.is_self && !m.is_system);
+        let first = new.next().map(|m| m.id);
+        let count = usize::from(first.is_some()) + new.count();
+        let watched = focused && !opened && self.anchor.is_none();
+        if opened || self.new_from.is_none() && !watched {
+            self.new_from = first;
+        }
+        if watched || self.seen.is_none() || count == 0 {
+            self.seen = messages.last().map(|m| m.id);
+        }
+        if messages.last().is_some_and(|m| m.is_self) {
+            self.new_from = None;
+        }
+        count
+    }
+}
+
+/// Height of the line that names a day or the first new message.
+const MARK_LINE: f32 = 26.0;
+
+/// Minutes between UTC and the time of this computer.
+/// shortcut: one offset for all days, ask the system for each message when an
+/// hour around midnight in the other half of the year matters.
+pub(crate) fn publish_utc_offset(ctx: &egui::Context, minutes: i64) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique("chat-utc-offset"), minutes));
+}
+
+/// Number of the local day since 1970; `None` for messages without a time.
+fn local_day(sent_at_ms: i64, offset_minutes: i64) -> Option<i64> {
+    (sent_at_ms > 0).then(|| (sent_at_ms.div_euclid(60_000) + offset_minutes).div_euclid(1440))
+}
+
+/// The name of a day (`dayLabel` in `dm-model.js`).
+fn day_label(day: i64, today: i64) -> String {
+    match today - day {
+        ..=0 => return "Today".to_owned(),
+        1 => return "Yesterday".to_owned(),
+        _ => {}
+    }
+    let date = |day: i64| time::OffsetDateTime::from_unix_timestamp(day * 86_400).ok();
+    let Some(this) = date(day) else {
+        return String::new();
+    };
+    let (number, month) = (this.day(), this.month());
+    if date(today).is_some_and(|today| today.year() == this.year()) {
+        format!("{}, {number} {month}", this.weekday())
+    } else {
+        format!("{number} {month} {}", this.year())
+    }
+}
+
+fn render_mark_line(ui: &mut Ui, text: &str, color: egui::Color32) {
+    let rect =
+        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), MARK_LINE));
+    // Exactly the height the rows count on, without item spacing.
+    ui.add_space(MARK_LINE);
+    let builder =
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::centered_and_justified(
+                egui::Direction::LeftToRight,
+            ));
+    let label = egui::RichText::new(text).size(12.0).color(color);
+    ui.new_child(builder).label(label);
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.0), color)
+        .size()
+        .x;
+    let gap = text_width / 2.0 + 10.0;
+    let stroke = egui::Stroke::new(1.0, color.gamma_multiply(0.4));
+    let (y, center) = (rect.center().y, rect.center().x);
+    ui.painter().hline(rect.left()..=center - gap, y, stroke);
+    ui.painter().hline(center + gap..=rect.right(), y, stroke);
 }
 
 /// Space above and below the messages.
@@ -348,15 +443,13 @@ pub(super) fn render_chat_body_and_composer(
 
     let log_height = ui.available_height().max(1.0);
 
-    // Apply inline search query ONLY while the search bar is open, and scope channel
-    // pinned/saved filters strictly to channel chat (never silently hiding DM messages).
+    // Apply inline search query ONLY while the search bar is open.
     let active_query = if srv.chat_search_open && !embedded {
         srv.chat_search_query.trim().to_ascii_lowercase()
     } else {
         String::new()
     };
-    let apply_pin_save_filters = !embedded && !bubble_mode;
-    let needs_filter = (apply_pin_save_filters && srv.pinned_only) || !active_query.is_empty();
+    let needs_filter = !active_query.is_empty();
 
     let filtered_indices: Option<Vec<usize>> = if needs_filter {
         Some(
@@ -364,16 +457,8 @@ pub(super) fn render_chat_body_and_composer(
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| {
-                    if apply_pin_save_filters && srv.pinned_only && !m.pinned {
-                        return false;
-                    }
-                    if !active_query.is_empty()
-                        && !m.text.to_ascii_lowercase().contains(&active_query)
-                        && !m.author_name.to_ascii_lowercase().contains(&active_query)
-                    {
-                        return false;
-                    }
-                    true
+                    m.text.to_ascii_lowercase().contains(&active_query)
+                        || m.author_name.to_ascii_lowercase().contains(&active_query)
                 })
                 .map(|(i, _)| i)
                 .collect(),
@@ -404,8 +489,27 @@ pub(super) fn render_chat_body_and_composer(
         cache.last_width = row_width;
     }
 
+    let frame = ui.ctx().cumulative_frame_nr();
+    let focused = ui.input(|i| i.focused);
+    let new_count = cache.count_new(&srv.messages, frame, focused);
+    let new_from = cache.new_from;
+    let offset = ui
+        .data(|d| d.get_temp::<i64>(Id::unique("chat-utc-offset")))
+        .unwrap_or(0);
+    // The day that starts at a row, and whether the new messages do.
+    let marks_at = |pos: usize| -> (Option<i64>, bool) {
+        let msg_at = |pos: usize| &srv.messages[filtered_indices.as_ref().map_or(pos, |v| v[pos])];
+        let day_at = |pos: usize| local_day(msg_at(pos).sent_at_ms, offset);
+        let day = day_at(pos).filter(|&day| pos == 0 || day_at(pos - 1).is_some_and(|d| d != day));
+        (day, new_from == Some(msg_at(pos).id))
+    };
+    let marks_height = |pos: usize| {
+        let (day, new) = marks_at(pos);
+        MARK_LINE * (u8::from(day.is_some()) + u8::from(new)) as f32
+    };
+
     let is_grouped_at = |pos: usize| -> bool {
-        if bubble_mode || pos == 0 {
+        if bubble_mode || pos == 0 || marks_height(pos) > 0.0 {
             return false;
         }
         let cur_idx = filtered_indices.as_ref().map_or(pos, |v| v[pos]);
@@ -413,10 +517,7 @@ pub(super) fn render_chat_body_and_composer(
         let cur = &srv.messages[cur_idx];
         let prev = &srv.messages[prev_idx];
         let same_window = if cur.sent_at_ms > 0 && prev.sent_at_ms > 0 {
-            let delta = (cur.sent_at_ms - prev.sent_at_ms).abs();
-            let same_day =
-                cur.sent_at_ms.div_euclid(86_400_000) == prev.sent_at_ms.div_euclid(86_400_000);
-            same_day && delta <= 300_000
+            (cur.sent_at_ms - prev.sent_at_ms).abs() <= 300_000
         } else {
             !cur.timestamp.is_empty() && cur.timestamp == prev.timestamp
         };
@@ -473,16 +574,18 @@ pub(super) fn render_chat_body_and_composer(
                 };
                 estimate_message_height(msg, row_width, theme, grouped, bubble_mode) + cards
             });
-        let next = offsets.last().copied().unwrap_or(0.0) + h;
+        let next = offsets.last().copied().unwrap_or(0.0) + h + marks_height(pos);
         offsets.push(next);
     }
     let total_height = offsets.last().copied().unwrap_or(0.0);
 
     // Rows above the first visible one appeared or were measured: stay with it.
     let id_at = |pos: usize| srv.messages[filtered_indices.as_ref().map_or(pos, |v| v[pos])].id;
+    // Lines above a message come and go; the message keeps its place.
+    let top_of = |pos: usize| offsets[pos] + marks_height(pos);
     let anchor = cache.anchor.and_then(|(id, y)| {
         let pos = (0..visible_count).find(|&pos| id_at(pos) == id)?;
-        Some((pos, offsets[pos] - y))
+        Some((pos, top_of(pos) - y))
     });
     let moved = anchor.map(|(_, by)| by).filter(|by| by.abs() > 0.5);
 
@@ -492,7 +595,9 @@ pub(super) fn render_chat_body_and_composer(
     let reveal = std::mem::take(&mut previews.reveal_player)
         .then(|| (0..visible_count).find(|&pos| playing == Some(id_at(pos))))
         .flatten();
+    let to_end = std::mem::take(&mut cache.to_end);
     let scroll_to = match (reveal, jump) {
+        _ if to_end => Some(total_height),
         (Some(pos), _) => Some(offsets[pos]),
         (None, Some(pos)) => Some(offsets[pos] - log_height / 3.0),
         (None, None) => moved.map(|by| cache.offset + by),
@@ -586,7 +691,17 @@ pub(super) fn render_chat_body_and_composer(
                             let msg_idx = filtered_indices.as_ref().map_or(pos, |v| v[pos]);
                             let msg = &srv.messages[msg_idx];
                             let grouped = is_grouped_at(pos);
-                            let est = offsets[pos + 1] - offsets[pos];
+                            let est = offsets[pos + 1] - offsets[pos] - marks_height(pos);
+                            let (day, new) = marks_at(pos);
+                            if let Some(day) = day {
+                                let now = std::time::SystemTime::UNIX_EPOCH.elapsed();
+                                let now = now.map_or(0, |t| t.as_millis() as i64);
+                                let today = local_day(now, offset).unwrap_or(day);
+                                render_mark_line(ui, &day_label(day, today), c.text_faint);
+                            }
+                            if new {
+                                render_mark_line(ui, "New messages", c.accent);
+                            }
                             let y0 = ui.cursor().min.y;
                             if bubble_mode {
                                 let is_group_dm = srv.active_dm().is_some_and(|dm| dm.is_group);
@@ -667,8 +782,26 @@ pub(super) fn render_chat_body_and_composer(
         let pos = anchor
             .filter(|_| height_changed)
             .map_or(first, |(pos, _)| pos);
-        (id_at(pos), offsets[pos])
+        (id_at(pos), top_of(pos))
     });
+    if cache.anchor.is_some() && (new_count > 0 || end - cache.offset > log_height) {
+        let text = match new_count {
+            0 => "Newest messages".to_owned(),
+            1 => "1 new message".to_owned(),
+            n => format!("{n} new messages"),
+        };
+        let place = egui::Rect::from_center_size(
+            scrolled.inner_rect.center_bottom() - egui::vec2(0.0, 26.0),
+            egui::vec2(190.0, 32.0),
+        );
+        let mut over = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(
+            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+        ));
+        if button(&mut over, theme, &text, ButtonVariant::Primary).clicked() {
+            cache.to_end = true;
+            ui.ctx().request_repaint();
+        }
+    }
     if let Some((_, until)) = marked {
         let left = std::time::Duration::from_secs_f64(until - now);
         ui.ctx().request_repaint_after(left);
@@ -712,5 +845,57 @@ pub(super) fn render_chat_body_and_composer(
                 .request_discard("new rows of the chat were measured");
         }
         ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_follow_the_local_clock() {
+        // 2026-12-30 23:30 UTC is the 31st one hour further east.
+        let late = 1_798_673_400_000;
+        let day = local_day(late, 60).unwrap();
+        assert_eq!(local_day(late, 0), Some(day - 1));
+        assert_eq!(local_day(0, 60), None);
+        assert_eq!(day_label(day, day), "Today");
+        assert_eq!(day_label(day, day + 1), "Yesterday");
+        assert_eq!(day_label(day, day + 2), "31 December 2026");
+        assert_eq!(day_label(day - 2, day), "Tuesday, 29 December");
+    }
+
+    #[test]
+    fn new_messages_count_until_the_user_sees_the_end() {
+        let message = |id: u64, is_self: bool| ChatMessageItem {
+            id,
+            is_self,
+            ..Default::default()
+        };
+        let mut cache = ChatHeightCache::default();
+        let mut log = vec![message(1, false)];
+        assert_eq!(cache.count_new(&log, 5, true), 0);
+        log.push(message(2, false));
+        cache.count_new(&log, 6, true);
+        assert_eq!(cache.new_from, None, "the user watched it arrive");
+
+        cache.anchor = Some((1, 0.0));
+        log.extend([message(3, false), message(4, false)]);
+        assert_eq!(cache.count_new(&log, 7, true), 2);
+        assert_eq!(cache.new_from, Some(3));
+        cache.anchor = None;
+        cache.count_new(&log, 8, true);
+        assert_eq!(cache.count_new(&log, 9, true), 0);
+        assert_eq!(cache.new_from, Some(3), "the line stays while reading");
+
+        // Another conversation was open for a while.
+        cache.count_new(&log, 50, true);
+        assert_eq!(cache.new_from, None);
+        log.push(message(5, false));
+        cache.count_new(&log, 90, true);
+        assert_eq!(cache.new_from, Some(5));
+        log.push(message(6, true));
+        cache.count_new(&log, 91, true);
+        assert_eq!(cache.new_from, None, "an answer ends it");
     }
 }

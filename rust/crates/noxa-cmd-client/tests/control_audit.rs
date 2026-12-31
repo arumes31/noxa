@@ -349,6 +349,8 @@ controls! {
     UiAction::OpenThread(_), UiAction::OpenThread(MESSAGE), none, Changes("ui.servers.0.active_thread_msg_id");
     UiAction::TogglePinMessage(_), UiAction::TogglePinMessage(MESSAGE), none, Sends(MSG_CHAT_PIN);
     UiAction::ToggleSaveMessage(_), UiAction::ToggleSaveMessage(MESSAGE), none, Changes("disk.saved-messages");
+    UiAction::OpenPinnedMessages, UiAction::OpenPinnedMessages, none, Sends(MSG_CHAT_PINS);
+    UiAction::UnpinMessage(_), UiAction::UnpinMessage(MESSAGE), |client| client.bridge.dispatch_ui_action(UiAction::OpenPinnedMessages), Sends(MSG_CHAT_PIN);
     UiAction::OpenSavedMessages, UiAction::OpenSavedMessages, none, Changes("ui.dialog");
     UiAction::OpenSavedMessage(_), UiAction::OpenSavedMessage(bookmark(CHANNEL)), none, Changes("ui.servers.0.active_channel_id");
     UiAction::MoveSavedMessage(_), UiAction::MoveSavedMessage(bookmark(0)), saved, Changes("disk.saved-messages");

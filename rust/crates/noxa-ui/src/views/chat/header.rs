@@ -153,15 +153,8 @@ pub(super) fn render_channel_header(
                                     actions
                                         .push(UiAction::OpenAdminPanel(AdminTab::ChannelInvites));
                                 }
-                                if ui
-                                    .button(if srv.pinned_only {
-                                        "Show all messages"
-                                    } else {
-                                        "Pinned messages"
-                                    })
-                                    .clicked()
-                                {
-                                    srv.pinned_only = !srv.pinned_only;
+                                if ui.button("Pinned messages").clicked() {
+                                    actions.push(UiAction::OpenPinnedMessages);
                                 }
                                 if ui.button("Saved messages").clicked() {
                                     actions.push(UiAction::OpenSavedMessages);
@@ -173,10 +166,9 @@ pub(super) fn render_channel_header(
                                     ui.ctx().copy_text(raw_name.clone());
                                     actions.push(UiAction::CopyText(raw_name));
                                 }
-                                if (srv.pinned_only || srv.chat_search_open)
+                                if srv.chat_search_open
                                     && ui.button("Clear message filters").clicked()
                                 {
-                                    srv.pinned_only = false;
                                     srv.chat_search_open = false;
                                     srv.chat_search_query.clear();
                                 }

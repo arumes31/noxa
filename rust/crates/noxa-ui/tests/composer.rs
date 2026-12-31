@@ -9,8 +9,8 @@ use noxa_client::e2ee::E2eeDiagnostics;
 use noxa_ui::{
     BlockedPerson, CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel,
     ComposerScope, DialogState, DmConversationItem, EmojiPanel, EncryptionDetails,
-    EncryptionDialog, MemberEntry, NoxaUiShell, OlderMessages, ReplyPreview, ServerEmoji,
-    ServerTabState, Theme, UiAction, UiState, UploadItem,
+    EncryptionDialog, MemberEntry, NoxaUiShell, OlderMessages, PinnedMessages, ReplyPreview,
+    ServerEmoji, ServerTabState, Theme, UiAction, UiState, UploadItem,
 };
 
 const TOOLS: [&str; 6] = [
@@ -731,4 +731,69 @@ fn a_thread_shows_its_replies_while_the_first_message_is_missing() {
     assert!(retry.contains(&UiAction::OpenThread(7)), "{retry:?}");
     screen.srv().older_messages = OlderMessages::None;
     screen.rect("The first message is not available any more.");
+}
+
+#[test]
+fn days_and_new_messages_are_marked_and_the_end_is_one_click_away() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    let message = |id: u64| ChatMessageItem {
+        id,
+        author_uid: format!("user-{id}"),
+        author_name: "Eve".to_owned(),
+        text: format!("Text {id}"),
+        sent_at_ms: 1_700_000_000_000 + i64::try_from(id / 30).unwrap() * 86_400_000,
+        ..Default::default()
+    };
+    let shows = |screen: &mut Screen, label: &str| {
+        let (out, _) = screen.frame(vec![]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let mut texts = nodes.iter().filter_map(|(_, n)| n.label().or(n.value()));
+        texts.any(|text| text == label)
+    };
+    let settle = |screen: &mut Screen| {
+        for _ in 0..6 {
+            screen.frame(vec![]);
+        }
+    };
+    screen.srv().messages = (0..60).map(message).collect();
+    settle(&mut screen);
+    assert!(shows(&mut screen, "Text 59"));
+    assert!(!shows(&mut screen, "Newest messages"));
+
+    screen.srv().highlighted_msg_id = Some(30);
+    settle(&mut screen);
+    assert!(shows(&mut screen, "15 November 2023"));
+    assert!(shows(&mut screen, "Newest messages"));
+    screen.srv().messages.push(message(60));
+    settle(&mut screen);
+    assert!(!shows(&mut screen, "Text 60"));
+    screen.click("1 new message");
+    settle(&mut screen);
+    assert!(shows(&mut screen, "Text 60"));
+    assert!(shows(&mut screen, "New messages"));
+    assert!(!shows(&mut screen, "1 new message"));
+}
+
+#[test]
+fn pinned_messages_can_be_opened_and_taken_back() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.click("More channel options");
+    screen.frame(vec![]);
+    let opened = screen.click("Pinned messages");
+    assert!(opened.contains(&UiAction::OpenPinnedMessages));
+    screen.state.dialog = DialogState::PinnedMessages(PinnedMessages {
+        tab_id: "tab-1".to_owned(),
+        channel_id: 2,
+        pins: Some(Ok(vec![(7, "Eve: Rules".to_owned())])),
+    });
+    let unpinned = screen.click("Unpin");
+    assert!(unpinned.contains(&UiAction::UnpinMessage(7)));
+    let target = SavedMessageReference {
+        kind: "channel".to_owned(),
+        channel_id: 2,
+        message_id: 7,
+        ..Default::default()
+    };
+    let jumped = screen.click("Go to message");
+    assert!(jumped.contains(&UiAction::OpenSavedMessage(target)));
 }

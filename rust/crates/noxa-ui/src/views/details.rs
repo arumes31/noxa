@@ -397,19 +397,21 @@ fn render_room_overview(
                             ui,
                             theme,
                             Icon::Pin,
-                            "Toggle pinned messages",
+                            "Show pinned messages",
                             btn_w,
-                            srv.pinned_only,
+                            false,
                             active_ch_id > 0,
                         )
                         .clicked()
                         {
-                            srv.pinned_only = !srv.pinned_only;
-                            if srv.center_mode != CenterViewMode::ChannelChat {
+                            if srv.center_mode != CenterViewMode::ChannelChat
+                                || srv.composer_scope != ComposerScope::Channel
+                            {
                                 srv.center_mode = CenterViewMode::ChannelChat;
                                 srv.composer_scope = ComposerScope::Channel;
                                 actions.push(UiAction::SelectChannel(active_ch_id));
                             }
+                            actions.push(UiAction::OpenPinnedMessages);
                         }
                         if can_edit_access
                             && room_action_tile(
