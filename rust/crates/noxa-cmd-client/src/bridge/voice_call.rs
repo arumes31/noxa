@@ -819,7 +819,10 @@ mod tests {
 
         // The server puts somebody else into the same call: neither the number
         // of Ben nor a late answer about him counts for that person.
-        actor.cm = Some(Arc::clone(&actor.calls.current.as_ref().unwrap().cm));
+        let app = noxa_client::app::App::new();
+        let cm = Arc::clone(&actor.calls.current.as_ref().unwrap().cm);
+        actor.tab = app.register_tab_with_cm(cm, "127.0.0.1", "me", "", true);
+        actor.app = Arc::downgrade(&app);
         let swapped = CallSession {
             id: "call".to_owned(),
             revision: 1,

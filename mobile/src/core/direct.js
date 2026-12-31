@@ -506,12 +506,12 @@ export class DirectMessages extends EventTarget {
         }
         const entry = { at: Date.now(), trust: Trust.unavailable, devices: [], fingerprint: "", verified: false, newDevices: [] };
         // Still known while the identity is unavailable, so it can be taken back.
-        entry.verified = !!(await this.#pin(uid))?.verified;
+        let pinned = await this.#pin(uid);
+        entry.verified = !!pinned?.verified;
         // block: this account's own root is not trusted; secure messaging is
         // blocked with the re-link explanation (app.js).
         if (own?.block) entry.block = own.block;
         if (signingKey) {
-            let pinned = await this.#pin(uid);
             const signingB64 = toBase64(signingKey);
             const fingerprint = keyFingerprint(`-----BEGIN PUBLIC KEY-----\n${signingB64}\n-----END PUBLIC KEY-----\n`);
             if (own?.anchored && pinned?.signingKey && pinned.signingKey !== signingB64) {
