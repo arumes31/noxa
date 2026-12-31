@@ -176,6 +176,22 @@ async fn countdown_waits_until_the_window_is_visible() {
 }
 
 #[tokio::test]
+async fn download_text_follows_the_file_that_is_really_loaded() {
+    let mut f = staged("delta", |_| {});
+    for patch in [true, false] {
+        f.send(BridgeAsyncOutcome::UpdateDownloadProgress {
+            downloaded: 1,
+            total: 2,
+            speed_bps: 0,
+            phase: UpdaterPhase::Downloading,
+            patch,
+        })
+        .await;
+        assert_eq!(f.bridge.ui_state().updater.is_patch, patch);
+    }
+}
+
+#[tokio::test]
 async fn joining_voice_stops_a_running_countdown() {
     let mut f = staged("join", |_| {});
     f.download_finished().await;

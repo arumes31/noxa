@@ -144,6 +144,11 @@ impl Activity {
         self.auto_away.remove(tab_id);
     }
 
+    /// Drops the summary of waiting messages of a person who is now blocked.
+    pub(super) fn forget_offline_of(&mut self, uid: &str) {
+        self.offline.retain(|(_, dm), _| dm != uid);
+    }
+
     pub(super) fn forget_tab(&mut self, tab_id: &str) {
         self.end_session(tab_id);
         self.reads.retain(|(t, _), _| t != tab_id);
@@ -507,8 +512,10 @@ impl ClientUiBridge {
             body.push_str(&format!(": {message}"));
         }
         let client_id = str_of(data, "from_client_id").to_owned();
+        let sender = self.resolve_member_uid(&tab_id, None, Some(&client_id));
         self.notify(Notice {
             tab_id: &tab_id,
+            sender_uid: &sender,
             event: "poke",
             title: "Poke",
             body: &body,
@@ -574,6 +581,7 @@ impl ClientUiBridge {
         let silent = !self.app.get_settings().whisper_sound;
         self.notify(Notice {
             tab_id: &tab_id,
+            sender_uid: uid,
             event: "whisper",
             title: "Whisper",
             body: &format!("{name} is whispering to you"),
@@ -857,7 +865,7 @@ impl ClientUiBridge {
         for key in due {
             if let Some(batch) = self.activity.offline.remove(&key) {
                 let body = format!("{} offline message(s) from {}", batch.count, batch.name);
-                self.notify_message(&key.0, &key.1, &batch.name, &body, "", 0);
+                self.notify_message(&key.0, &key.1, &batch.name, &body, "", &key.1);
             }
         }
     }
@@ -872,6 +880,7 @@ impl ClientUiBridge {
         message_id: u64,
         data: &Value,
         self_uid: &str,
+        sender_uid: &str,
         text: &str,
         e2ee: E2eeBadgeState,
     ) {
@@ -908,6 +917,7 @@ impl ClientUiBridge {
         let urgent = event != "channel_message";
         self.notify(Notice {
             tab_id,
+            sender_uid,
             event,
             title: name,
             body: &body,

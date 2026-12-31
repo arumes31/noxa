@@ -109,6 +109,10 @@ enum PendingConfirmAction {
     AcceptCall {
         call_id: String,
     },
+    SecureRecovery {
+        tab_id: String,
+        cancel: bool,
+    },
 }
 
 /// Optional dependency overrides for constructing a [`ClientUiBridge`].
@@ -974,7 +978,6 @@ impl ClientUiBridge {
         self.in_flight_tasks.retain(|h| !h.is_finished());
         self.poll_periodic_update_check();
         self.poll_update_startup();
-        self.poll_update_restart();
         self.poll_forwarded_launches();
         let mut count = 0usize;
         let mut bounded_drained = 0usize;
@@ -1018,6 +1021,8 @@ impl ClientUiBridge {
             count += 1;
             self.project_local_ratchet_message(Some(&ev.tab_id), *ev.record, ev.is_new);
         }
+        // After the events: one of them may be the close or call that stops it.
+        self.poll_update_restart();
         self.pump_activity();
         self.pump_cues();
         self.watch_push_to_talk();

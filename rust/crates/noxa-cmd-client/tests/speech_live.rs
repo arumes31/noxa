@@ -291,6 +291,11 @@ async fn everyday_events_are_spoken(settings: Settings, audible: bool) {
     if let Some((_, _, guest)) = heard.iter_mut().find(|h| h.0 == "waiting for the guest") {
         guest.retain(|event| *event != "channel_join");
     }
+    // The guest joins right after connecting: "connected" is said only when it
+    // plays before "channel joined" replaces it.
+    if let Some((_, _, guest)) = heard.iter_mut().find(|h| h.0 == "guest joins") {
+        guest.retain(|event| *event != "connection_connected");
+    }
     let expected = [
         ("connect", vec!["connection_connected"], vec![]),
         ("join", vec!["channel_join"], vec![]),

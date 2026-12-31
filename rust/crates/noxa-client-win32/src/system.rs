@@ -522,6 +522,12 @@ impl BalloonBackend for Win32BalloonBackend {
 // 6. Main window opacity & flash (EnumWindows + SetLayeredWindowAttributes)
 // ---------------------------------------------------------------------------
 
+/// Main window of this process, hidden ones included; null when there is none.
+#[cfg(target_os = "windows")]
+pub(crate) fn main_window() -> windows_sys::Win32::Foundation::HWND {
+    win32_impl::find_main_window(true)
+}
+
 /// Native Windows [`WindowControlBackend`] locating the process's main top-level
 /// HWND via `EnumWindows` + `GetWindowThreadProcessId` and applying real
 /// layered-window opacity (`WS_EX_LAYERED` + `SetLayeredWindowAttributes`) and

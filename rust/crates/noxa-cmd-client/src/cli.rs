@@ -118,6 +118,8 @@ pub struct ClientLaunchConfig {
     pub protocol_url: Option<ProtocolUrl>,
     /// Raw CLI arguments (excluding argv[0]) for `prepare_startup`.
     pub raw_args: Vec<String>,
+    /// A window start skipped arguments it does not understand.
+    pub arguments_ignored: bool,
 }
 
 impl Default for ClientLaunchConfig {
@@ -131,6 +133,7 @@ impl Default for ClientLaunchConfig {
             connect_addr: None,
             protocol_url: None,
             raw_args: Vec::new(),
+            arguments_ignored: false,
         }
     }
 }
@@ -192,6 +195,7 @@ pub fn parse_cli_tail<S: AsRef<str>>(args: &[S]) -> Result<CliCommand, String> {
         ..ClientLaunchConfig::default()
     };
     let mut print_diagnostics = false;
+    let mut rejected: Option<String> = None;
 
     let mut i = 0usize;
     while i < raw_args.len() {
@@ -274,23 +278,36 @@ pub fn parse_cli_tail<S: AsRef<str>>(args: &[S]) -> Result<CliCommand, String> {
                 cfg.connect_addr = Some(normalized);
             }
             _ if arg.starts_with('-') => {
-                return Err(format!("unknown flag: {arg}"));
+                rejected.get_or_insert_with(|| format!("unknown flag: {arg}"));
+            }
+            _ if arg
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("noxa://")) =>
+            {
+                match parse_protocol_url(arg) {
+                    Ok(_) if cfg.protocol_url.is_some() => {
+                        rejected.get_or_insert_with(|| {
+                            "only one noxa:// protocol URL may be provided".to_owned()
+                        });
+                    }
+                    Ok(url) => cfg.protocol_url = Some(url),
+                    Err(err) => {
+                        rejected.get_or_insert(err);
+                    }
+                }
             }
             _ => {
-                if arg
-                    .get(..7)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("noxa://"))
-                {
-                    if cfg.protocol_url.is_some() {
-                        return Err("only one noxa:// protocol URL may be provided".to_owned());
-                    }
-                    cfg.protocol_url = Some(parse_protocol_url(arg)?);
-                } else {
-                    return Err(format!("unexpected argument: {arg}"));
-                }
+                rejected.get_or_insert_with(|| format!("unexpected argument: {arg}"));
             }
         }
         i += 1;
+    }
+    if let Some(reason) = rejected {
+        if cfg.headless || print_diagnostics {
+            return Err(reason);
+        }
+        // A user who clicks a broken link still gets the window.
+        cfg.arguments_ignored = true;
     }
 
     if print_diagnostics {

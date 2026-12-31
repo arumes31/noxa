@@ -190,6 +190,7 @@ pub enum BridgeAsyncOutcome {
         total: u64,
         speed_bps: u64,
         phase: UpdaterPhase,
+        patch: bool,
     },
     UpdatePhaseChanged {
         phase: UpdaterPhase,
@@ -207,6 +208,8 @@ pub enum BridgeAsyncOutcome {
         tab_id: String,
         result: Result<Vec<DeviceInfo>, String>,
     },
+    /// What a recovery of secure messaging did, or why it did not.
+    SecureRecovery(Result<&'static str, String>),
     DeviceRevokeCompleted {
         tab_id: String,
         device_id: String,

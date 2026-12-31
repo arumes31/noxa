@@ -18,15 +18,16 @@ use noxa_client::desktop::{
 };
 use noxa_client::identity::IdentityManager;
 use noxa_client::login_passwords::LoginPasswordStore;
+use noxa_client::runtime::probe_connections;
 use noxa_client::security::external_url::external_url;
 use noxa_client::security::logrotate::DailyLogWriter;
 use noxa_client::settings::load_settings_at;
 use noxa_client::tofu::KnownServers;
 use noxa_client_updater::recovery::stop_updated_client;
 use noxa_client_updater::{
-    AppliedClientUpdate, CancelToken, Error as UpdaterError, ExclusiveRename, OsProcessLauncher,
-    ProcessLauncher, RecoveryManager, StartupConfirmation, StartupVerificationConfig,
-    UpdateReadiness, UpdaterConfig, UpdaterEngine, canonical_executable, confirm_update_readiness,
+    AppliedClientUpdate, CancelToken, Error as UpdaterError, ExclusiveRename, ProcessLauncher,
+    RecoveryManager, StartupConfirmation, StartupVerificationConfig, UpdateReadiness,
+    UpdaterConfig, UpdaterEngine, WindowHandoff, canonical_executable, confirm_update_readiness,
     decline_incoming_handover, hash_update_executable, plain_windows_path,
     restored_child_environment, try_lock_target_install,
 };
@@ -626,7 +627,7 @@ pub async fn run_update_supervisor(args: &[String], out: &mut impl Write) -> Res
         &mut handle,
         &current_exe,
         &env,
-        &OsProcessLauncher,
+        &noxa_client_win32::ForegroundLauncher,
         noxa_client_win32::default_exclusive_rename(),
         out,
     )
@@ -941,6 +942,10 @@ where
         };
 
     let log_guard = log_writer.map(attach_daily_log_writer);
+    if cfg.arguments_ignored {
+        // Not the arguments themselves: a link can carry an invitation secret.
+        warn!("ignored a start argument that is not a valid link or option");
+    }
 
     let single_instance_guard = ClaimSlot::default();
     let not_started = |log_guard| PreparedClientSession {
@@ -1019,7 +1024,9 @@ where
 
     let updater = Some(Arc::new(
         UpdaterEngine::new(UpdaterConfig::default())
-            .with_exclusive_rename(noxa_client_win32::default_exclusive_rename()),
+            .with_exclusive_rename(noxa_client_win32::default_exclusive_rename())
+            .with_launcher(Arc::new(noxa_client_win32::ForegroundLauncher))
+            .with_window_backend(Arc::new(noxa_client_win32::Win32WindowPlacement)),
     ));
 
     let audio_cues = AudioCueResolver::discover(cfg.assets_dir.as_deref());
@@ -1119,6 +1126,14 @@ where
     {
         let _ = bridge.toasts().init(exe_str, "");
     }
+    if !cfg.headless {
+        let check_connections = connection_checker(Arc::clone(bridge.app()));
+        let wake_voice = bridge.voice_waker();
+        watch_wake_up(move || {
+            check_connections();
+            wake_voice();
+        });
+    }
     let _ = host.set_opacity(settings.window_opacity);
     host.set_always_on_top(settings.always_on_top);
 
@@ -1207,6 +1222,7 @@ where
         EframeWindowHost::new(WINDOW_TITLE)
             .with_window_control(noxa_client_win32::default_window_control_backend()),
     );
+    let update_window = getenv(noxa_client_updater::UPDATE_WINDOW_ENV);
     let session = runtime.block_on(prepare_client_session(
         cfg,
         Arc::clone(&host) as Arc<dyn DesktopWindowHost>,
@@ -1237,10 +1253,18 @@ where
         });
     };
 
+    bridge.report_last_crash();
+    install_crash_hook(data_dir.clone());
+
     if pending_startup_confirmation.is_none() {
         let _guard = runtime.enter();
         bridge.trigger_startup_update_check();
     }
+
+    host.set_update_window(WindowHandoff::new(
+        update_window,
+        pending_startup_confirmation.is_some(),
+    ));
 
     let os_tray_active = bridge.has_os_tray();
     host.set_os_tray(os_tray_active);
@@ -1465,6 +1489,35 @@ impl tracing::field::Visit for DailyLogVisitor {
     }
 }
 
+/// Calls `on_wake_up` each time the computer wakes up from sleep. It runs on a
+/// system thread and must return quickly.
+fn watch_wake_up(on_wake_up: impl Fn() + Send + Sync + 'static) {
+    let watch = noxa_client_win32::PowerWatch::start(move |event| {
+        if event == noxa_client::desktop::PBT_APMRESUMEAUTOMATIC {
+            on_wake_up();
+        }
+    });
+    match watch {
+        // It is needed as long as the process runs.
+        Ok(watch) => {
+            let _ = Box::leak(Box::new(watch));
+        }
+        Err(error) if cfg!(target_os = "windows") => warn!(%error, "no wake-up watch"),
+        Err(_) => {}
+    }
+}
+
+/// After sleep the connections are often dead without anyone noticing: this
+/// checks all of them, so that a dead one reconnects within seconds.
+fn connection_checker(app: Arc<noxa_client::app::App>) -> impl Fn() + Send + Sync + 'static {
+    let runtime = tokio::runtime::Handle::current();
+    move || {
+        info!("the computer woke up, checking the connections");
+        let connections = app.all_tab_managers();
+        runtime.spawn(async move { probe_connections(&connections).await });
+    }
+}
+
 impl tracing::Subscriber for DailyLogSubscriber {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.level() <= &tracing::Level::INFO
@@ -1493,7 +1546,8 @@ impl tracing::Subscriber for DailyLogSubscriber {
         let mut line = String::with_capacity(64 + visitor.message.len() + visitor.fields.len());
         let _ = writeln!(
             line,
-            "[{}] {}: {}{}",
+            "{} [{}] {}: {}{}",
+            log_time(time::OffsetDateTime::now_utc()),
             meta.level(),
             meta.target(),
             visitor.message,
@@ -1508,6 +1562,35 @@ impl tracing::Subscriber for DailyLogSubscriber {
     fn enter(&self, _span: &tracing::span::Id) {}
 
     fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// UTC, in the form of the previous client (`log.LstdFlags|Lmicroseconds|LUTC`).
+fn log_time(now: time::OffsetDateTime) -> String {
+    format!(
+        "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{:06}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.microsecond()
+    )
+}
+
+/// Records every panic in `crash.log` for [`ClientUiBridge::report_last_crash`].
+fn install_crash_hook(dir: PathBuf) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Never through `tracing`: the panicking thread may hold the log's lock.
+        let thread = std::thread::current();
+        let _ = noxa_client::app::write_crash_log(
+            &dir,
+            thread.name().unwrap_or("unnamed"),
+            &info.to_string(),
+        );
+        previous(info);
+    }));
 }
 
 struct DailyLogGuard {
@@ -1605,10 +1688,41 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use noxa_client::runtime::{
+        ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
+    };
+    use noxa_netproto::{MSG_PING, MessageType};
+
     use super::{
         BridgeConfig, ClientUiBridge, DesktopWindowHost, HeadlessWindowHost,
         ensure_production_exclusive_rename_supported,
     };
+
+    #[tokio::test]
+    async fn waking_up_checks_every_connection() {
+        let app = noxa_client::app::App::new();
+        let mut servers = Vec::new();
+        for tab in ["a", "b"] {
+            let cm = ConnManager::new(ConnConfig {
+                heartbeat_interval: Duration::ZERO,
+                ..Default::default()
+            });
+            let (client, server) = tokio::io::duplex(1024);
+            cm.attach_stream(DialedStream {
+                stream: Box::new(client),
+                transport: TransportKind::TcpTls,
+                remote_addr: None,
+            });
+            app.register_tab_with_cm(cm, tab, "me", "", false);
+            servers.push(server);
+        }
+        super::connection_checker(app)();
+        for server in &mut servers {
+            let ping = tokio::time::timeout(Duration::from_secs(5), read_frame_async(server));
+            let ping = ping.await.expect("a ping on every connection").unwrap();
+            assert_eq!(MessageType(ping.msg_type), MSG_PING);
+        }
+    }
 
     #[test]
     fn production_exclusive_rename_fails_closed_on_non_linux() {
@@ -1619,6 +1733,41 @@ mod tests {
             err.contains("not supported on this platform"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn log_lines_start_with_a_sortable_time() {
+        let at = time::OffsetDateTime::from_unix_timestamp(1_798_702_383).unwrap()
+            + time::Duration::microseconds(42);
+        assert_eq!(super::log_time(at), "2026/12/31 07:33:03.000042");
+    }
+
+    #[test]
+    fn a_panic_is_recorded_and_reported_once() {
+        let dir = std::env::temp_dir().join(format!("noxa-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::install_crash_hook(dir.clone());
+        let joined = std::thread::Builder::new()
+            .name("noxa-crash-test".to_owned())
+            .spawn(|| panic!("broken https://chat.example.test/app?token=opaque_secret_value"))
+            .unwrap()
+            .join();
+        assert!(joined.is_err());
+
+        let mut cfg = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        cfg.app_config.config_dir = Some(dir.clone());
+        let mut bridge = ClientUiBridge::new(cfg);
+        let log = std::fs::read_to_string(dir.join("crash.log")).unwrap();
+        assert!(log.contains("panic in noxa-crash-test: "), "{log}");
+        assert!(log.contains("host.rs"), "{log}");
+        assert!(!log.contains("opaque_secret_value"), "{log}");
+        let toasts = |bridge: &ClientUiBridge| bridge.ui_state().toasts.len();
+        let before = toasts(&bridge);
+        bridge.report_last_crash();
+        assert_eq!(toasts(&bridge), before + 1);
+        bridge.report_last_crash();
+        assert_eq!(toasts(&bridge), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct SilentClient;

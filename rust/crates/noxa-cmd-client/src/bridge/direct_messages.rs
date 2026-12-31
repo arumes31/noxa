@@ -283,7 +283,7 @@ impl ClientUiBridge {
             let title = sanitize_display_text(&author_name);
             if !is_group || !self.is_conversation_muted(&dm_id) {
                 let preview = preview_line(&plain);
-                self.notify_message(&tab_id, &dm_id, &title, &preview, "", 0);
+                self.notify_message(&tab_id, &dm_id, &title, &preview, "", &rec.sender);
             }
             self.clear_typing(&tab_id, &rec.sender);
         }
@@ -433,6 +433,8 @@ impl ClientUiBridge {
         let is_self = (!self_uid.is_empty() && author_uid == self_uid)
             || (!self_cid.is_empty()
                 && obj.get("from_client_id").and_then(Value::as_str) == Some(self_cid.as_str()));
+        // The sender may have been blocked while the message was decrypted.
+        let silent = is_self || self.is_event_of_blocked(Some(tab_id), "dm_message", obj);
         let id =
             self.allocate_server_msg_id(json_u64(obj.get("id").or_else(|| obj.get("message_id"))));
         let timestamp = obj
@@ -495,7 +497,7 @@ impl ClientUiBridge {
         if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
             dm.last_preview = text.clone();
             dm.last_timestamp = timestamp;
-            if !is_self && !view_matches {
+            if !silent && !view_matches {
                 dm.unread_count = dm.unread_count.saturating_add(1);
             }
         } else {
@@ -505,7 +507,7 @@ impl ClientUiBridge {
                 title: sanitize_display_text(author_name),
                 last_preview: text.clone(),
                 last_timestamp: timestamp,
-                unread_count: u32::from(!is_self && !view_matches),
+                unread_count: u32::from(!silent && !view_matches),
                 e2ee_state,
                 ..Default::default()
             });
@@ -516,7 +518,7 @@ impl ClientUiBridge {
             .unwrap_or("");
         if is_self {
             self.track_own_dm(tab_id, client_msg_id, id);
-        } else {
+        } else if !silent {
             if !view_matches {
                 srv.unread_count = srv.unread_count.saturating_add(1);
             }
@@ -532,7 +534,7 @@ impl ClientUiBridge {
                 self.batch_offline_dm(tab_id, &dm_id, &title);
             } else {
                 let preview = preview_line(&text);
-                self.notify_message(tab_id, &dm_id, &title, &preview, &ts_label, 0);
+                self.notify_message(tab_id, &dm_id, &title, &preview, &ts_label, author_uid);
             }
         }
         self.sync_unread_tray();

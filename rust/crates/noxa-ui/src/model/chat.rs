@@ -125,7 +125,8 @@ pub struct ChatMessageItem {
     /// groups and direct messages from before the ratchet.
     #[serde(default)]
     pub read_only: bool,
-    /// Deleted or disappearing: the text must not live on in a quote.
+    /// Deleted, disappearing or of a blocked person: the text must not live on in
+    /// a quote.
     #[serde(default)]
     pub unquotable: bool,
     pub e2ee_state: E2eeBadgeState,

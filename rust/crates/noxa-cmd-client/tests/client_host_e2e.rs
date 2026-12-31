@@ -193,7 +193,7 @@ fn cli_protocol_url_and_invalid_args() {
     assert!(parse_protocol_url("noxa://example.com:0").is_err());
 
     // Non-ASCII positional arg must return Err rather than panicking on UTF-8 boundary
-    assert!(parse_cli_args(&["noxa-client", "你好你好"]).is_err());
+    assert!(parse_cli_args(&["noxa-client", "--headless", "你好你好"]).is_err());
 
     // CLI parsing accepts valid noxa:// and --connect, rejects unknown flags & garbage
     let cmd = parse_cli_args(&[
@@ -216,10 +216,26 @@ fn cli_protocol_url_and_invalid_args() {
         other => panic!("expected Run, got {other:?}"),
     }
 
-    assert!(parse_cli_args(&["noxa-client", "--unknown-flag"]).is_err());
+    assert!(parse_cli_args(&["noxa-client", "--headless", "--unknown-flag"]).is_err());
     assert!(parse_cli_args(&["noxa-client", "--data-dir"]).is_err());
     assert!(parse_cli_args(&["noxa-client", "--connect"]).is_err());
-    assert!(parse_cli_args(&["noxa-client", "random-positional-arg"]).is_err());
+    assert!(parse_cli_args(&["noxa-client", "random-positional-arg", "--headless"]).is_err());
+
+    // A window start opens anyway: the user has no console to read an error.
+    for bad in [
+        "noxa://",
+        "noxa://user:pass@example.com",
+        "你好你好",
+        "-Embedding",
+    ] {
+        match parse_cli_args(&["noxa-client", bad, "--minimized"]) {
+            Ok(CliCommand::Run(cfg)) => {
+                assert!(cfg.arguments_ignored && cfg.minimized, "{bad}");
+                assert!(cfg.protocol_url.is_none(), "{bad}");
+            }
+            other => panic!("{bad} ended the start: {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

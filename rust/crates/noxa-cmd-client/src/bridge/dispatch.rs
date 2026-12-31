@@ -253,7 +253,8 @@ impl ClientUiBridge {
                 total,
                 speed_bps,
                 phase,
-            } => self.outcome_update_download_progress(downloaded, total, speed_bps, phase),
+                patch,
+            } => self.outcome_update_download_progress(downloaded, total, speed_bps, phase, patch),
             BridgeAsyncOutcome::UpdatePhaseChanged { phase } => {
                 self.outcome_update_phase_changed(phase)
             }
@@ -285,6 +286,10 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::DevicesLoaded { tab_id, result } => {
                 self.outcome_devices_loaded(tab_id, result)
             }
+            BridgeAsyncOutcome::SecureRecovery(result) => match result {
+                Ok(done) => self.push_toast("Secure messaging", done, ToastTone::Success),
+                Err(err) => self.push_toast("Secure messaging", &err, ToastTone::Error),
+            },
             BridgeAsyncOutcome::DeviceRevokeCompleted {
                 tab_id,
                 device_id,
@@ -616,6 +621,8 @@ impl ClientUiBridge {
                 device_id,
                 fingerprint,
             } => self.action_verify_device_safety_number(device_id, fingerprint),
+            UiAction::RecoverSecureMessaging => self.ask_secure_recovery(false),
+            UiAction::CancelSecureMessagingRecovery => self.ask_secure_recovery(true),
 
             // Chat & messages
             UiAction::SetComposerScope(scope) => self.action_set_composer_scope(scope),

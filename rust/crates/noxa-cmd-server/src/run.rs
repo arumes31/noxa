@@ -60,13 +60,13 @@ use zeroize::Zeroizing;
 
 use crate::adapters::{
     ActiveRolePolicyBackend, BusEventHook, ChannelManagerLifecycleBackend, ChannelRecorderBackend,
-    ChatKeySealerAdapter, FullAuthorityChannelsAdapter, MetricsAuthFailureRecorder,
-    PgConversationMembersAdapter, RulesServiceAdapter, ServerAvatarReadHook, ServerContentHooks,
-    ServerDeviceProofHook, ServerMediaLimitsBackend, ServerPushNotifyHook,
-    ServerReconcileMediaHooks, ServerRoleFileTransferOps, ServerVoiceDiagnosticsHook,
-    WebControlAdapter, WebFileTransferAdapter, block_on_runtime, download_links_raw_handler,
-    eventbus_raw_handler, incoming_webhook_http_handler, metrics_http_handler,
-    register_diagnostic_endpoints, system_time_to_offset,
+    FullAuthorityChannelsAdapter, MetricsAuthFailureRecorder, PgConversationMembersAdapter,
+    RulesServiceAdapter, ServerAvatarReadHook, ServerContentHooks, ServerDeviceProofHook,
+    ServerMediaLimitsBackend, ServerPushNotifyHook, ServerReconcileMediaHooks,
+    ServerRoleFileTransferOps, ServerVoiceDiagnosticsHook, WebControlAdapter,
+    WebFileTransferAdapter, block_on_runtime, download_links_raw_handler, eventbus_raw_handler,
+    incoming_webhook_http_handler, metrics_http_handler, register_diagnostic_endpoints,
+    system_time_to_offset,
 };
 use crate::cli::{init_logging, reset_chat_keys};
 use crate::echo::ensure_echo_channel;
@@ -1091,11 +1091,11 @@ async fn run_with_store_inner(
             settings: Some(
                 Arc::clone(&pg_store_backend) as Arc<dyn noxa_server::ServerSettingsStore>
             ),
-            scope_keys: Some(Arc::clone(&pg_store_backend) as Arc<dyn noxa_server::ScopeKeyStore>),
-            chat_kek: Some(Arc::clone(&chat_kek)),
-            chat_key_sealer: Some(Arc::new(ChatKeySealerAdapter::new(Arc::clone(
-                &chat_key_mgr,
-            )))),
+            scope_keys: None,
+            chat_kek: None,
+            // One manager for all. With `scope_keys` and `chat_kek` the server
+            // makes its own, and the two do not see each other's rotations.
+            chat_key_sealer: Some(Arc::clone(&chat_key_mgr) as Arc<dyn noxa_server::ChatKeySealer>),
             rules: Some(Arc::clone(&rules_adapter) as Arc<dyn noxa_server::RulesBackend>),
             authority: Some(
                 Arc::clone(&role_authority) as Arc<dyn noxa_server::RoleAuthorityBackend>

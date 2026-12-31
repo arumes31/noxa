@@ -1663,7 +1663,7 @@ impl E2eeController {
                 d.active = true;
             } else {
                 d.unavailable = format!(
-                    "secure messaging needs recovery: Settings → Security → Recover secure messaging ({sticky})"
+                    "secure messaging needs recovery: Settings → Devices → Recover secure messaging ({sticky})"
                 );
             }
         } else {

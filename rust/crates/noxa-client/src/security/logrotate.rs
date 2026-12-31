@@ -126,11 +126,8 @@ impl DailyLogInner {
             if format_day(mod_dt) != self.day {
                 let (stem, ext) = split_stem_ext(&self.base_name);
                 let rotated = format!("{stem}-{}{ext}", format_day_time(mod_dt));
-                if let Err(err) = root.rename(&self.base_name, root, &rotated)
-                    && err.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(err);
-                }
+                // Another program may hold the file: keep writing to it then.
+                let _ = root.rename(&self.base_name, root, &rotated);
             }
         }
         let mut opts = OpenOptions::new();
@@ -167,11 +164,7 @@ impl DailyLogInner {
             rotated = format!("{stem}-{}-{seq}{ext}", self.day);
             seq += 1;
         }
-        if let Err(err) = root.rename(&self.base_name, root, &rotated)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            return Err(err);
-        }
+        let _ = root.rename(&self.base_name, root, &rotated);
         self.open()
     }
 

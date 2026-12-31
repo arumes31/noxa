@@ -710,7 +710,7 @@ impl ClientUiBridge {
                     self.batch_offline_dm(&tab_id, &dm_id, &title);
                 } else {
                     let preview = preview_line(&text);
-                    self.notify_message(&tab_id, &dm_id, &title, &preview, &ts_label, 0);
+                    self.notify_message(&tab_id, &dm_id, &title, &preview, &ts_label, author_uid);
                 }
             }
         } else if !is_self {
@@ -729,7 +729,7 @@ impl ClientUiBridge {
                 srv.has_mention |= mentioned && !is_active_tab;
             }
             self.notify_channel_message(
-                &tab_id, channel_id, id, &obj, &self_uid, &text, e2ee_state,
+                &tab_id, channel_id, id, &obj, &self_uid, author_uid, &text, e2ee_state,
             );
         }
         self.sync_unread_tray();
@@ -870,7 +870,7 @@ impl ClientUiBridge {
             if msg.unquotable {
                 self.push_toast(
                     "Reply",
-                    "Deleted and disappearing messages cannot be quoted.",
+                    "Deleted, disappearing and hidden messages cannot be quoted.",
                     ToastTone::Warn,
                 );
                 return;
@@ -1193,6 +1193,20 @@ impl ClientUiBridge {
         }
     }
 
+    /// The message a reply may quote. The store keeps the words of blocked
+    /// people, and they may be blocked after the reply was started.
+    pub(super) fn quotable_message(
+        &self,
+        tab_id: &str,
+        scope: ChatScope,
+        id: u64,
+    ) -> Option<&ChatMessageItem> {
+        self.scoped_messages
+            .get(&(tab_id.to_owned(), scope))?
+            .iter()
+            .find(|m| m.id == id && !m.unquotable && !self.app.is_blocked(&m.author_uid))
+    }
+
     pub(super) fn send_message_for_tab(
         &mut self,
         tab_id: String,
@@ -1264,9 +1278,7 @@ impl ClientUiBridge {
         // stale reply can never carry text of another chat along.
         let draft_reply = srv.last_submitted_draft.take().and_then(|(_, r)| r);
         let reply_preview = reply_to_id.and_then(|rid| {
-            self.scoped_messages
-                .get(&(tab_id.clone(), msg_scope))
-                .and_then(|msgs| msgs.iter().find(|m| m.id == rid && !m.unquotable))
+            self.quotable_message(&tab_id, msg_scope, rid)
                 .map(|m| ReplyPreview {
                     message_id: m.id,
                     author_name: m.author_name.clone(),
