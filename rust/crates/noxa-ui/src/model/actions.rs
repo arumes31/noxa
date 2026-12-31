@@ -203,6 +203,10 @@ pub enum UiAction {
     TogglePinMessage(u64),
     ToggleSaveMessage(u64),
     OpenSavedMessages,
+    /// Encryption of the visible conversation.
+    OpenEncryptionDetails,
+    /// The number in `DialogState::Encryption` was compared.
+    VerifySafetyNumber,
     /// Shows the message a bookmark names.
     OpenSavedMessage(SavedMessageReference),
     /// Puts a bookmark into the collection named in the reference.
@@ -535,6 +539,8 @@ impl fmt::Debug for UiAction {
             Self::OpenThread(v) => f.debug_tuple("OpenThread").field(v).finish(),
             Self::TogglePinMessage(v) => f.debug_tuple("TogglePinMessage").field(v).finish(),
             Self::ToggleSaveMessage(v) => f.debug_tuple("ToggleSaveMessage").field(v).finish(),
+            Self::OpenEncryptionDetails => f.write_str("OpenEncryptionDetails"),
+            Self::VerifySafetyNumber => f.write_str("VerifySafetyNumber"),
             Self::OpenSavedMessages => f.write_str("OpenSavedMessages"),
             Self::OpenSavedMessage(_) => f.write_str("OpenSavedMessage"),
             Self::MoveSavedMessage(_) => f.write_str("MoveSavedMessage"),

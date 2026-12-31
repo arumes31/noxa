@@ -35,20 +35,21 @@ pub(super) fn clock_time(ms: u64) -> String {
 }
 
 /// Texture of an image that only changes when `key` does.
-fn texture(
+pub(crate) fn texture(
     ctx: &egui::Context,
     key: Id,
     image: &std::sync::Arc<egui::ColorImage>,
 ) -> egui::TextureHandle {
-    type Cached = (usize, egui::TextureHandle);
-    let address = std::sync::Arc::as_ptr(image) as usize;
+    // The weak reference keeps the address from being used for another image.
+    type Cached = (std::sync::Weak<egui::ColorImage>, egui::TextureHandle);
+    let source = std::sync::Arc::downgrade(image);
     if let Some((from, handle)) = ctx.data(|d| d.get_temp::<Cached>(key))
-        && from == address
+        && from.ptr_eq(&source)
     {
         return handle;
     }
     let handle = ctx.load_texture("chat-image", image.clone(), egui::TextureOptions::LINEAR);
-    ctx.data_mut(|d| d.insert_temp::<Cached>(key, (address, handle.clone())));
+    ctx.data_mut(|d| d.insert_temp::<Cached>(key, (source, handle.clone())));
     handle
 }
 
@@ -907,6 +908,26 @@ fn attachment_buttons(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_image_never_shows_the_texture_of_the_one_before() {
+        let ctx = egui::Context::default();
+        let key = Id::unique("test-image");
+        let image = |shade| {
+            std::sync::Arc::new(egui::ColorImage::filled(
+                [4, 4],
+                egui::Color32::from_gray(shade),
+            ))
+        };
+        let mut before = None;
+        // Each image is freed first, so that the next one may get its address.
+        for shade in 0..50 {
+            let image = image(shade);
+            let id = texture(&ctx, key, &image).id();
+            assert_eq!(texture(&ctx, key, &image).id(), id);
+            assert_ne!(before.replace(id), Some(id));
+        }
+    }
 
     #[test]
     fn poll_form_accepts_only_what_the_server_accepts() {

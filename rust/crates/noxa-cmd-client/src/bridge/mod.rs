@@ -15,6 +15,7 @@ mod desktop;
 mod dialogs;
 mod direct_messages;
 mod dispatch;
+mod encryption;
 mod events;
 mod files;
 mod groups;

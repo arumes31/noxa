@@ -663,6 +663,8 @@ impl ClientUiBridge {
             UiAction::OpenThread(msg_id) => self.action_open_thread(msg_id),
             UiAction::TogglePinMessage(msg_id) => self.action_toggle_pin_message(msg_id),
             UiAction::ToggleSaveMessage(msg_id) => self.action_toggle_save_message(msg_id),
+            UiAction::OpenEncryptionDetails => self.action_open_encryption_details(),
+            UiAction::VerifySafetyNumber => self.action_verify_safety_number(),
             UiAction::OpenSavedMessages => self.action_open_saved_messages(),
             UiAction::OpenSavedMessage(to) => self.jump_to_message(to),
             UiAction::MoveSavedMessage(to) => self.action_edit_saved_message("move", to),

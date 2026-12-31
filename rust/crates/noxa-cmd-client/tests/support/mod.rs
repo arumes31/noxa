@@ -58,6 +58,8 @@ pub enum Reply {
 pub struct Script {
     pub seen: Mutex<Vec<(MessageType, Vec<u8>)>>,
     pub replies: Mutex<HashMap<MessageType, Reply>>,
+    /// Public keys of other people, by account ID.
+    pub keys: Mutex<HashMap<String, String>>,
 }
 
 impl Script {
@@ -113,6 +115,7 @@ impl ExtensionDispatcher for Script {
 }
 
 struct OneUser {
+    script: Arc<Script>,
     user: User,
     public_key: String,
 }
@@ -182,8 +185,9 @@ impl AuthBackend for OneUser {
         Ok(())
     }
 
-    async fn get_e2e_public_key(&self, _unique_id: &str) -> Result<String, BackendError> {
-        Ok(String::new())
+    async fn get_e2e_public_key(&self, unique_id: &str) -> Result<String, BackendError> {
+        let keys = self.script.keys.lock().unwrap();
+        Ok(keys.get(unique_id).cloned().unwrap_or_default())
     }
 }
 
@@ -324,6 +328,7 @@ impl TestClient {
         let script = Arc::new(Script::default());
         let mut deps = Deps {
             auth: Some(Arc::new(OneUser {
+                script: Arc::clone(&script),
                 user: self.user.clone(),
                 public_key: self.public_key.clone(),
             })),

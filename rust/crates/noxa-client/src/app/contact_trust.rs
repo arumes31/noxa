@@ -2,6 +2,8 @@
 //! compared (`E2EEDiagnosticsForTab` in `client/e2e.go`, the safety-number
 //! dialog in `chat-ui-views.js`).
 
+use serde::{Deserialize, Serialize};
+
 use crate::e2ee::E2eeDiagnostics;
 use crate::security::safety_qr::{
     SAFETY_QR_SCHEME_ACCOUNT, SAFETY_QR_SCHEME_PAIRWISE, SafetyScan, SafetyScanExpect,
@@ -11,7 +13,7 @@ use crate::security::safety_qr::{
 use super::App;
 
 /// What the user's last comparison says about a contact's current key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContactVerification {
     /// Never compared.
     Unverified,
