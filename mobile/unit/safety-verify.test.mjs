@@ -43,3 +43,17 @@ test("a contact's changed key is offered for comparison but not trusted", async 
     assert.equal((await getSealed(Stores.pins, "peer")).verified, false);
     dm.close();
 });
+
+test("a confirmation stays visible and can be taken back while the identity is unavailable", async () => {
+    const dm = new DirectMessages(session(), {}, { fence: await currentFence() });
+    await dm.ready;
+    dm.conn.request = async () => ({ unique_id: "peer", public_key: "", devices: [] });
+    await putSealed(Stores.pins, "peer", { signingKey: toBase64(generateIdentity().edPublic), verified: true, devices: [] });
+    const entry = await dm.devicesOf("peer");
+    assert.equal(entry.trust, Trust.unavailable);
+    assert.equal(entry.verified, true);
+    await dm.setVerified("peer", false);
+    assert.equal((await dm.devicesOf("peer")).verified, false);
+    assert.equal((await getSealed(Stores.pins, "peer")).verified, false);
+    dm.close();
+});

@@ -283,8 +283,8 @@ channel's Permissions policy.
 #### Safety codes (QR)
 
 Next to the safety number, the desktop's encryption details and the phone's
-**Safety number** sheet show a QR code, and **Scan their code** opens the camera
-to read the contact's code. The code holds `noxa-sn:v1:<scheme>:<shown by>:<shown to>:<digest>`
+**Safety number** sheet show a QR code. **Scan their code** on the phone opens the
+camera to read the contact's code; the desktop only shows its code. The code holds `noxa-sn:v1:<scheme>:<shown by>:<shown to>:<digest>`
 and nothing secret. A scan verifies the contact only when the code was shown by
 that contact, for you, and its SHA-256 digest equals yours; a different digest
 is reported as a mismatch and never saved, and a code for another conversation
@@ -296,7 +296,7 @@ stays available, also when the camera is unavailable or denied.
 Every app shows the same number and the same kind of code: scheme `k`, a SHA-256
 digest over both account IDs and both accounts' full signing keys. The number is
 twelve groups of five digits cut from that digest, so a desktop and a phone can
-be compared aloud or by scanning. It is shown only when that signing key signed
+be compared aloud, or by scanning with the phone. It is shown only when that signing key signed
 the encryption key in use; otherwise there is no number.
 
 Older versions show something else, so both sides need the newest one. The older

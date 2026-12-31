@@ -56,8 +56,7 @@ struct Call {
     polled: Instant,
     polling: bool,
     waiting: Vec<CallSignal>,
-    /// The number and the key of its mark.
-    safety_number: Option<(String, String)>,
+    safety_number: Option<CallNumber>,
     number_asked: Instant,
     connected: Option<Instant>,
 }
@@ -71,6 +70,13 @@ impl Call {
         let people = self.session.participants.iter();
         people.filter(|p| p.state == "accepted")
     }
+}
+
+/// The number to compare with `peer` and the key of its mark.
+pub(super) struct CallNumber {
+    peer: String,
+    number: String,
+    comparison: String,
 }
 
 #[derive(Default)]
@@ -334,7 +340,14 @@ impl Actor {
             return;
         }
         if let Some(call) = &mut self.calls.current {
+            let before = peers(call);
             call.session = session;
+            if peers(call) != before {
+                // The number belongs to one contact, not to the call.
+                call.safety_number = None;
+                call.number_asked = Instant::now();
+                self.find_safety_number();
+            }
         } else {
             if ringing {
                 self.calls.notice = Some(Notice::IncomingCall {
@@ -548,18 +561,25 @@ impl Actor {
         let [peer] = &*peers(call) else {
             return;
         };
-        let (peer, id) = (peer.clone(), call.session.id.clone());
+        let (peer, id, login) = (peer.clone(), call.session.id.clone(), self.login);
         let (cm, notes) = (Arc::clone(&call.cm), self.notes.clone());
         tokio::spawn(async move {
-            if let Some(number) = hooks.safety_number(&cm, &peer).await {
-                let _ = notes.send(Note::SafetyNumber(id, number));
+            if let Some((number, comparison)) = hooks.safety_number(&cm, &peer).await {
+                let number = CallNumber {
+                    peer,
+                    number,
+                    comparison,
+                };
+                let _ = notes.send(Note::SafetyNumber(login, id, number));
             }
         });
     }
 
-    pub(super) fn safety_number(&mut self, id: &str, number: (String, String)) {
-        if let Some(call) = &mut self.calls.current
+    pub(super) fn safety_number(&mut self, login: u64, id: &str, number: CallNumber) {
+        if login == self.login
+            && let Some(call) = &mut self.calls.current
             && call.session.id == id
+            && *peers(call) == [number.peer.clone()]
         {
             call.safety_number = Some(number);
         }
@@ -576,20 +596,17 @@ impl Actor {
         if connected && call.connected.is_none() {
             call.connected = Some(Instant::now());
         }
+        let peers = peers(call);
+        let number = call.safety_number.as_ref();
+        let number = number.filter(|n| *peers == [n.peer.clone()]);
         Some(CallView {
             id: call.session.id.clone(),
             incoming: call.me().is_some_and(|me| me.state == "ringing"),
             waiting: call.accepted().count() < 2,
             conversation: call.session.conversation_id.clone(),
-            peers: peers(call),
-            safety_number: call
-                .safety_number
-                .as_ref()
-                .map(|(number, _)| number.clone()),
-            comparison: call
-                .safety_number
-                .as_ref()
-                .map_or_else(String::new, |(_, comparison)| comparison.clone()),
+            safety_number: number.map(|n| n.number.clone()),
+            comparison: number.map_or_else(String::new, |n| n.comparison.clone()),
+            peers,
             seconds: call.connected.map_or(0, |at| at.elapsed().as_secs()),
         })
     }
@@ -623,7 +640,7 @@ mod tests {
         ConnConfig, DialedStream, TransportKind, read_frame_async, write_frame_async,
     };
     use noxa_netproto::{
-        CallResult, KeyResponse, MSG_CALL_RESULT, MSG_KEY_RESPONSE, decode, encode,
+        CallResult, KeyRequest, KeyResponse, MSG_CALL_RESULT, MSG_KEY_RESPONSE, decode, encode,
     };
 
     use super::*;
@@ -785,13 +802,42 @@ mod tests {
             }
         }
         let note = tokio::time::timeout(Duration::from_secs(5), noted.recv()).await;
-        let Ok(Some(Note::SafetyNumber(id, number))) = note else {
+        let Ok(Some(Note::SafetyNumber(login, id, number))) = note else {
             panic!("no number");
         };
-        actor.safety_number(&id, number);
+        let same = || CallNumber {
+            peer: number.peer.clone(),
+            number: number.number.clone(),
+            comparison: number.comparison.clone(),
+        };
+        actor.safety_number(login + 1, &id, same());
+        assert_eq!(actor.call_view().unwrap().safety_number, None);
+        actor.safety_number(login, &id, same());
         let view = actor.call_view().unwrap();
         assert_eq!(view.safety_number.unwrap().split(' ').count(), 12);
         assert!(!view.comparison.is_empty());
+
+        // The server puts somebody else into the same call: neither the number
+        // of Ben nor a late answer about him counts for that person.
+        actor.cm = Some(Arc::clone(&actor.calls.current.as_ref().unwrap().cm));
+        let swapped = CallSession {
+            id: "call".to_owned(),
+            revision: 1,
+            participants: vec![person("me"), person("eve")],
+            ..CallSession::default()
+        };
+        actor.apply_call(swapped);
+        let asked = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut server));
+        let asked: KeyRequest = decode(Some(&asked.await.unwrap().unwrap())).unwrap();
+        assert_eq!(asked.unique_id, "eve");
+        for late in [false, true] {
+            if late {
+                actor.safety_number(login, &id, same());
+            }
+            let view = actor.call_view().unwrap();
+            assert_eq!(view.peers, ["eve"]);
+            assert_eq!((view.safety_number, &*view.comparison), (None, ""));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

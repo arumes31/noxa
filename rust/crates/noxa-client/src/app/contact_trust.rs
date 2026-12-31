@@ -65,6 +65,9 @@ impl App {
         comparison: &str,
         number: &str,
     ) -> ContactVerification {
+        if comparison.is_empty() || number.is_empty() {
+            return ContactVerification::Unavailable;
+        }
         let marks = self.get_settings().e2ee_verified;
         match marks.get(comparison) {
             Some(mark) if mark == number => ContactVerification::Verified,
@@ -86,6 +89,9 @@ impl App {
         let now = self.e2ee_diagnostics_for_tab(tab_id, peer).await?;
         if peer.is_empty() || shown_number.is_empty() || now.safety_number != shown_number {
             return Err("the safety number changed; compare it again".to_owned());
+        }
+        if now.comparison.is_empty() {
+            return Err("this number cannot be stored for the connection".to_owned());
         }
         self.update_settings(|s| {
             s.e2ee_verified.insert(now.comparison, now.safety_number);

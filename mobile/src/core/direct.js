@@ -505,6 +505,8 @@ export class DirectMessages extends EventTarget {
             ({ signingKey, encryptionKey } = own);
         }
         const entry = { at: Date.now(), trust: Trust.unavailable, devices: [], fingerprint: "", verified: false, newDevices: [] };
+        // Still known while the identity is unavailable, so it can be taken back.
+        entry.verified = !!(await this.#pin(uid))?.verified;
         // block: this account's own root is not trusted; secure messaging is
         // blocked with the re-link explanation (app.js).
         if (own?.block) entry.block = own.block;
@@ -527,6 +529,7 @@ export class DirectMessages extends EventTarget {
                 // pin untouched. Trust stays unavailable.
             } else if ((pinned?.signingKey && pinned.signingKey !== signingB64) || unconfirmed) {
                 entry.trust = Trust.changed;
+                entry.verified = false;
                 // Not trusted: only for the number the user has to compare.
                 entry.offeredKey = signingKey;
                 if (own) entry.block = ownRootMismatch();
@@ -657,7 +660,7 @@ export class DirectMessages extends EventTarget {
         }
         await this.#put(Stores.pins, uid, { ...pinned, verified: !!verified });
         const cached = this.directory.get(uid);
-        if (cached && cached.trust === Trust.ok) cached.verified = !!verified;
+        if (cached && (cached.trust === Trust.ok || !verified)) cached.verified = !!verified;
     }
 
     /** Remembers a contact's current devices, so the new-device notice goes away. */

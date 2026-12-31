@@ -39,7 +39,7 @@ export async function showSafetyNumber(peer, name, onChange) {
     // desktop shows the same.
     const safety = trusted ? await pairSafety(me, own.signingKey, peer, contact.signingKey) : null;
     const digest = safety?.digest || "";
-    const input = h("input", { type: "checkbox", role: "switch", checked: trusted && contact.verified });
+    const input = h("input", { type: "checkbox", role: "switch", checked: contact.verified });
     // Without a number a confirmation can only be taken back.
     const lock = () => { input.disabled = !safety && !input.checked; };
     lock();
