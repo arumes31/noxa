@@ -332,9 +332,17 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_join_voice_channel(&mut self, channel_id: i64, already_toggled: bool) {
-        let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) else {
+        let Some(srv) = self.ui_state.active_server_mut() else {
             return;
         };
+        if !srv.connected {
+            // The view has already moved the mark.
+            let committed = self.committed_voice.get(&srv.tab_id);
+            srv.voice_channel_id = committed.map_or(0, |(channel, _)| *channel);
+            self.push_answer_toast("Voice channel", "Not connected.", ToastTone::Error);
+            return;
+        }
+        let tab_id = srv.tab_id.clone();
         let Some(password) = self.password_for_join(&tab_id, channel_id) else {
             return;
         };
