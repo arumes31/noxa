@@ -804,7 +804,7 @@ impl FilesAssetsExtension {
         let Some(client) = role_transfer_client(server, principal) else {
             return Err(FtError::AccessRevoked);
         };
-        let _role_guard = client.lock_role_action().await;
+        let _role_guard = client.lock_role_request().await;
         let evaluator = server
             .require_role_access(&client, scope, &cap)
             .map_err(|_| FtError::AccessRevoked)?;
@@ -900,7 +900,7 @@ impl FilesAssetsExtension {
                 .await;
         };
 
-        let _role_guard = client.lock_role_action().await;
+        let _role_guard = client.lock_role_request().await;
         let evaluator = match server.require_role_access(client, msg.channel_id, &capability) {
             Ok(e) => e,
             Err(err) => return server.send_role_error(client, origin, err).await,
@@ -1067,7 +1067,7 @@ impl FilesAssetsExtension {
                 .await;
         }
 
-        let _role_guard = client.lock_role_action().await;
+        let _role_guard = client.lock_role_request().await;
         if let Err(err) =
             server.require_role_access(client, msg.channel_id, &Capability::DOWNLOAD_FILES)
         {
@@ -1156,7 +1156,7 @@ impl FilesAssetsExtension {
                 .await;
         };
 
-        let _role_guard = client.lock_role_action().await;
+        let _role_guard = client.lock_role_request().await;
         let evaluator =
             match server.require_role_access(client, msg.channel_id, &Capability::VIEW_CHANNEL) {
                 Ok(e) => e,
@@ -1282,7 +1282,7 @@ impl FilesAssetsExtension {
                 .await;
         }
 
-        let _role_guard = client.lock_role_action().await;
+        let _role_guard = client.lock_role_request().await;
         let evaluator =
             match server.require_role_access(client, msg.channel_id, &Capability::VIEW_CHANNEL) {
                 Ok(e) => e,
@@ -1447,7 +1447,7 @@ impl FilesAssetsExtension {
                 .await;
         };
 
-        let _role_guard = client.lock_role_action().await;
+        let _role_guard = client.lock_role_request().await;
         if let Err(err) =
             server.require_role_access(client, msg.channel_id, &Capability::DOWNLOAD_FILES)
         {
@@ -1520,7 +1520,7 @@ impl FilesAssetsExtension {
                 .await;
         };
 
-        let _role_guard = client.lock_role_action().await;
+        let _role_guard = client.lock_role_request().await;
         let evaluator =
             match server.require_role_access(client, msg.channel_id, &Capability::DOWNLOAD_FILES) {
                 Ok(e) => e,

@@ -884,11 +884,11 @@ impl RolesAdminExtension {
                 _ => (sender.as_ref(), None),
             };
 
-            let Some(_first_guard) = first_client.try_read_role_action() else {
+            let Some(_first_guard) = first_client.try_read_media_fence() else {
                 return Ok(());
             };
             let _second_guard = match second_client {
-                Some(c) => match c.try_read_role_action() {
+                Some(c) => match c.try_read_media_fence() {
                     Some(g) => Some(g),
                     None => return Ok(()),
                 },

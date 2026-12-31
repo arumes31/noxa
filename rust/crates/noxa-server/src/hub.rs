@@ -326,6 +326,10 @@ pub struct Client {
     pub(crate) wmu: ContextMutex,
     writer: tokio::sync::Mutex<Option<BoxedAsyncWrite>>,
     role_action_mu: Arc<tokio::sync::RwLock<()>>,
+    /// The packet side of `role_action_mu`. Media packets try this fence only,
+    /// so requests that hold or wait for `role_action_mu` never drop voice.
+    /// Never take it without `role_action_mu`.
+    media_fence: tokio::sync::RwLock<()>,
     state: RwLock<ClientMutable>,
 }
 
@@ -386,6 +390,7 @@ impl Client {
             wmu: ContextMutex::new(),
             writer: tokio::sync::Mutex::new(writer),
             role_action_mu: Arc::new(tokio::sync::RwLock::new(())),
+            media_fence: tokio::sync::RwLock::new(()),
             state: RwLock::new(ClientMutable {
                 id,
                 username: String::new(),
@@ -1281,7 +1286,21 @@ impl Client {
         }
     }
 
-    pub async fn lock_role_action(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+    /// The exclusive member barrier including the packet fence. For every
+    /// change to an input of `guard_role_media` (channel, mute, presence, rules).
+    pub async fn lock_role_action(
+        &self,
+    ) -> (
+        tokio::sync::RwLockWriteGuard<'_, ()>,
+        tokio::sync::RwLockWriteGuard<'_, ()>,
+    ) {
+        let action = self.role_action_mu.write().await;
+        (self.media_fence.write().await, action)
+    }
+
+    /// The member barrier for requests that change nothing about live media,
+    /// such as file, key and asset requests: voice keeps flowing meanwhile.
+    pub async fn lock_role_request(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         self.role_action_mu.write().await
     }
 
@@ -1298,13 +1317,14 @@ impl Client {
         Arc::clone(&self.role_action_mu).read_owned().await
     }
 
-    /// Non-blocking shared read fence on `role_action_mu` for real-time media
-    /// packet delivery (`guard_role_media`), returning `None` while any move,
-    /// disconnect, mute, deafen, kick, or ban holds `lock_role_action()`.
+    /// Non-blocking shared packet fence for real-time media delivery
+    /// (`guard_role_media`), `None` while a move, disconnect, mute, deafen,
+    /// kick, or ban holds `lock_role_action()`.
     #[must_use]
-    pub fn try_read_role_action(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
-        self.role_action_mu.try_read().ok()
+    pub fn try_read_media_fence(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        self.media_fence.try_read().ok()
     }
+
     /// Writes `frame` to the underlying async writer with an optional timeout.
     pub async fn write_frame_with_timeout(
         &self,

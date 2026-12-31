@@ -484,6 +484,10 @@ impl TrackWriter for ChannelCapture {
             "recording requires scoped media",
         )))
     }
+
+    fn as_scoped(self: Arc<Self>) -> Option<Arc<dyn ScopedTrackWriter>> {
+        Some(self)
+    }
 }
 
 impl ScopedTrackWriter for ChannelCapture {

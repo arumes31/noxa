@@ -200,7 +200,7 @@ impl TcpServer {
                     // Re-verify VIEW_CHANNEL under role_metadata_mu -> client.role_action
                     // after the async seal operation so a revoked client cannot receive the key.
                     let _meta = self.role_metadata_mu.lock().await;
-                    let _action = client.lock_role_action().await;
+                    let _action = client.lock_role_request().await;
                     if client.session_revoked()
                         || client.is_closed()
                         || self

@@ -599,7 +599,7 @@ impl TcpServer {
         }
         if let Some(ck) = self.seal_current_scope_key(scope, &pub_key).await? {
             if self.deps.authority.is_some() {
-                let _action = client.lock_role_action().await;
+                let _action = client.lock_role_request().await;
                 if client.session_revoked() || client.is_closed() {
                     return Ok(());
                 }
@@ -885,7 +885,7 @@ impl TcpServer {
         }
         if let Ok(Some(ck)) = self.seal_current_scope_key(channel_id, &pub_key).await {
             if self.deps.authority.is_some() {
-                let _action = client.lock_role_action().await;
+                let _action = client.lock_role_request().await;
                 if self.is_stopping()
                     || client.session_revoked()
                     || client.is_closed()
@@ -988,7 +988,7 @@ impl TcpServer {
             }
         };
         let _action_guard = if self.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             if let Err(err) =
                 self.require_role_access(client, msg.channel_id, &Capability::READ_HISTORY)
             {

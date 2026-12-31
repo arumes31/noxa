@@ -1686,7 +1686,7 @@ impl TcpServer {
             }
         };
         let _action = if self.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             if let Err(err) = self.require_role_access(client, 0, &Capability::UPLOAD_AVATAR) {
                 drop(guard);
                 return self.send_role_error(client, origin, err).await;
@@ -1969,7 +1969,7 @@ impl TcpServer {
         acknowledge: bool,
     ) -> Result<(), DispatchError> {
         let _action = if self.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             if let Err(err) =
                 self.require_role_access(client, msg.channel_id, &Capability::MANAGE_CHANNELS)
             {
@@ -2139,7 +2139,7 @@ impl TcpServer {
             }
         };
         let _action = if self.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             if let Err(err) =
                 self.require_role_access(client, msg.channel_id, &Capability::VIEW_CHANNEL)
             {
@@ -2200,7 +2200,7 @@ impl TcpServer {
         operation: MessageType,
     ) -> Result<(), DispatchError> {
         let _action = if self.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             if let Err(err) = self.require_role_access(client, 0, &Capability::MANAGE_SERVER) {
                 drop(guard);
                 return self.send_role_error(client, origin, err).await;
@@ -2683,7 +2683,7 @@ impl TcpServer {
                 .await;
         }
         let _action = if self.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             if let Err(err) = self.require_role_access(client, 0, &Capability::BAN_MEMBERS) {
                 drop(guard);
                 return self.send_role_error(client, origin, err).await;
@@ -2739,7 +2739,7 @@ impl TcpServer {
             }
         };
         let _action = if self.deps.authority.is_some() {
-            let guard = client.lock_role_action().await;
+            let guard = client.lock_role_request().await;
             if let Err(err) = self.require_role_access(client, 0, &Capability::BAN_MEMBERS) {
                 drop(guard);
                 return self.send_role_error(client, origin, err).await;

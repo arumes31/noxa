@@ -1473,7 +1473,7 @@ impl ChatContentExtension {
                 )
                 .await;
         };
-        let _action = client.lock_role_action().await;
+        let _action = client.lock_role_request().await;
         if let Err(err) = server.require_role_access(client, 0, &Capability::MANAGE_CHAT_FILTERS) {
             drop(_action);
             drop(_guard);

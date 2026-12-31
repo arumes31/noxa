@@ -1448,7 +1448,7 @@ impl TcpServer {
             self.attach_chat_keys_and_motd(client, &mut resp).await;
         }
         if self.deps.authority.is_some() {
-            let _action = client.lock_role_action().await;
+            let _action = client.lock_role_request().await;
             if client.session_revoked() || client.is_closed() {
                 return Err(DispatchError::Protocol("session revoked".into()));
             }

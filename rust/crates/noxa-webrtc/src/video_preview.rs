@@ -136,6 +136,14 @@ impl VideoPreviewCache {
             slot: slot.to_owned(),
         };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .previews
+            .get(&key)
+            .is_some_and(|prev| prev.generation > generation)
+        {
+            // The next share has already stored its own.
+            return Err(VideoPreviewError::PublicationUnavailable);
+        }
         if let Some(prev) = state.previews.get(&key)
             && prev.generation == generation
             && !prev.captured.is_zero()
@@ -187,6 +195,15 @@ impl VideoPreviewCache {
         state.previews.remove(&PublicationKey {
             publisher: publisher.to_owned(),
             slot: slot.to_owned(),
+        });
+    }
+
+    /// Removes the cached preview of an ended publication, but not that of a
+    /// newer one.
+    pub fn remove_generation(&self, publisher: &str, slot: &str, generation: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.previews.retain(|key, preview| {
+            key.publisher != publisher || key.slot != slot || preview.generation > generation
         });
     }
 

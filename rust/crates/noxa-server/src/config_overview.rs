@@ -533,7 +533,7 @@ impl TcpServer {
         let touched_name: Option<String>;
         {
             let _meta = self.role_metadata_mu.lock().await;
-            let _action = client.lock_role_action().await;
+            let _action = client.lock_role_request().await;
             let cid = client.id();
             if client.is_web_transport() {
                 name = self.dedupe_nickname(&name, true, &cid);
