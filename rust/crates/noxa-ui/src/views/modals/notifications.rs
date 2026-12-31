@@ -56,8 +56,7 @@ pub(super) fn render_notifications_modal(
                 });
             });
             ui.add_space(6.0);
-            // Snooze bar (`INTERFACE-GAPS.md` #166): gated via `SETTINGS_FEATURES.notification_snooze`
-            // until `bridge/notifications.rs` enforces `notification_snooze_until` on delivery.
+            // Snooze bar (`INTERFACE-GAPS.md` #166).
             let snooze_avail = super::settings::SETTINGS_FEATURES.notification_snooze;
             let snooze_remaining = if snooze_avail {
                 remaining_snooze_minutes(state.settings_draft.settings.notification_snooze_until)

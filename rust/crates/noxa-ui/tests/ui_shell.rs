@@ -4703,9 +4703,9 @@ fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark(
         0.016,
     );
     assert!(
-        find_ak_node_rect(&notif_modal_out, "Not available yet").is_some()
+        find_ak_node_rect(&notif_modal_out, "Not available yet").is_none()
             && find_ak_node_rect(&notif_modal_out, "60 min").is_some(),
-        "Notifications modal must render Snooze bar marked Not available yet while delivery enforcement is pending"
+        "Notifications modal must offer the Snooze bar"
     );
 
     // 4. Account & Identity: Local Identities list, Switch, Restore & redaction (`INTERFACE-GAPS.md` #58)
