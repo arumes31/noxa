@@ -607,7 +607,10 @@ impl ClientUiBridge {
             UiAction::StopScreenShare => self.action_stop_screen_share(),
             UiAction::ToggleLowBandwidth => self.action_toggle_low_bandwidth(already_toggled),
             UiAction::DisconnectVoice => self.action_disconnect_voice(),
-            UiAction::OpenVoiceDiagnostics => self.action_open_voice_diagnostics(),
+            UiAction::OpenVoiceDiagnostics => {
+                self.action_open_voice_diagnostics();
+                self.refresh_settings_platform_state();
+            }
             UiAction::AcceptPrivateCall(call_id) => self.action_accept_private_call(call_id),
             UiAction::StartPrivateCall { peer_uid, video } => {
                 if self.is_blocked(&peer_uid) {
@@ -690,6 +693,11 @@ impl ClientUiBridge {
             }
             UiAction::ReloadSettingsBaseline => self.action_reload_settings_baseline(),
             UiAction::RunConnectionBenchmark => self.action_run_connection_benchmark(),
+            UiAction::SetStartWithWindows(enabled) => self.action_set_start_with_windows(enabled),
+            UiAction::PreviewGamingOverlay(settings) => {
+                self.action_preview_gaming_overlay(*settings);
+            }
+            UiAction::SetHotkeyRecording(active) => self.action_set_hotkey_recording(active),
             UiAction::ExportIdentity => self.action_export_identity(),
             UiAction::OpenIdentityBackupFolder => self.action_open_identity_backup_folder(),
             UiAction::RestoreIdentityEncrypted => self.action_restore_identity_encrypted(),
