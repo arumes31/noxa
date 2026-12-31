@@ -3,7 +3,7 @@
 //! 26px speaking plasma avatars, right-click context menus, and Go Midnight
 //! voice-status dock (`midnight.css`, `workspace.css`, `app-shell.css`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Id, Key, PopupCloseBehavior, Rect, ScrollArea,
@@ -130,8 +130,35 @@ pub fn render(
         .error
         .clone()
         .or_else(|| state.voice.microphone.problem());
+    let muted_prefix = state
+        .active_server()
+        .map(|s| format!("{}#", s.addr))
+        .unwrap_or_default();
+    let muted_channels: BTreeSet<i64> = state
+        .settings_draft
+        .settings
+        .channel_notify
+        .iter()
+        .filter(|(_, over)| over.muted)
+        .filter_map(|(key, _)| key.strip_prefix(&muted_prefix)?.parse().ok())
+        .collect();
     let Some(srv) = state.active_server_mut() else {
         return;
+    };
+
+    let shown_name = |id: i64, name: &str| {
+        if muted_channels.contains(&id) {
+            format!("{name} 🔕")
+        } else {
+            name.to_owned()
+        }
+    };
+    let muted_note = |id: i64| {
+        if muted_channels.contains(&id) {
+            ", notifications off"
+        } else {
+            ""
+        }
     };
 
     named_region(
@@ -668,8 +695,9 @@ pub fn render(
                                             Role::TreeItem,
                                             true,
                                             format!(
-                                                "Voice channel {safe_ch_name}, {} members",
-                                                members_here.len()
+                                                "Voice channel {safe_ch_name}, {} members{}",
+                                                members_here.len(),
+                                                muted_note(ch.id)
                                             ),
                                         )
                                     });
@@ -878,7 +906,7 @@ pub fn render(
                                             pos2(right_x.max(name_x + 12.0), row_rect.bottom()),
                                         );
                                         let mut job = egui::text::LayoutJob::single_section(
-                                            safe_ch_name.clone(),
+                                            shown_name(ch.id, &safe_ch_name),
                                             egui::TextFormat::simple(
                                                 theme.typography.medium_font(14.0),
                                                 name_col,
@@ -948,6 +976,12 @@ pub fn render(
                                                     enabled: true,
                                                 },
                                                 ContextMenuItem {
+                                                    id: "notify".to_owned(),
+                                                    label: "Notifications".to_owned(),
+                                                    danger: false,
+                                                    enabled: true,
+                                                },
+                                                ContextMenuItem {
                                                     id: "copy_id".to_owned(),
                                                     label: "Copy channel ID".to_owned(),
                                                     danger: false,
@@ -972,6 +1006,9 @@ pub fn render(
                                                     enabled: true,
                                                 },
                                             ];
+                                            if ch.system_kind == "home" {
+                                                items.retain(|it| it.id != "notify");
+                                            }
                                             if ch_id <= 0 || !ch.system_kind.is_empty() {
                                                 items.retain(|it| {
                                                     it.id != "delete_ch" && it.id != "edit_ch"
@@ -992,6 +1029,8 @@ pub fn render(
                                                             ),
                                                         );
                                                     }
+                                                    "notify" => deferred_actions
+                                                        .push(UiAction::OpenChannelNotify(ch_id)),
                                                     "copy_id" => deferred_actions.push(
                                                         UiAction::CopyText(ch_id.to_string()),
                                                     ),
@@ -1335,7 +1374,7 @@ pub fn render(
                                                     if !cid_menu.is_empty() {
                                                         items.push(ContextMenuItem {
                                                             id: "poke".to_owned(),
-                                                            label: "Poke user".to_owned(),
+                                                            label: "Poke…".to_owned(),
                                                             danger: false,
                                                             enabled: true,
                                                         });
@@ -1411,7 +1450,7 @@ pub fn render(
                                                             },
                                                         ),
                                                         "poke" => deferred_actions.push(
-                                                            UiAction::PokeMember {
+                                                            UiAction::OpenPoke {
                                                                 client_id: cid_menu.clone(),
                                                                 nickname: nick_menu.clone(),
                                                             },
@@ -1526,7 +1565,10 @@ pub fn render(
                                                 Role::Tab,
                                                 true,
                                                 selected,
-                                                format!("Text channel {safe_ch_name}"),
+                                                format!(
+                                                    "Text channel {safe_ch_name}{}",
+                                                    muted_note(ch.id)
+                                                ),
                                             )
                                         });
                                         if ui.is_rect_visible(rect) {
@@ -1606,7 +1648,7 @@ pub fn render(
                                                 ),
                                             );
                                             let g_n = ui.painter().layout_no_wrap(
-                                                safe_ch_name.clone(),
+                                                shown_name(ch.id, &safe_ch_name),
                                                 theme.typography.medium_font(13.5),
                                                 fg,
                                             );
@@ -1642,6 +1684,12 @@ pub fn render(
                                                 ContextMenuItem {
                                                     id: "invites".to_owned(),
                                                     label: "Channel invites…".to_owned(),
+                                                    danger: false,
+                                                    enabled: true,
+                                                },
+                                                ContextMenuItem {
+                                                    id: "notify".to_owned(),
+                                                    label: "Notifications".to_owned(),
                                                     danger: false,
                                                     enabled: true,
                                                 },
@@ -1684,6 +1732,8 @@ pub fn render(
                                                             ),
                                                         );
                                                     }
+                                                    "notify" => deferred_actions
+                                                        .push(UiAction::OpenChannelNotify(ch_id)),
                                                     "copy_id" => deferred_actions.push(
                                                         UiAction::CopyText(ch_id.to_string()),
                                                     ),

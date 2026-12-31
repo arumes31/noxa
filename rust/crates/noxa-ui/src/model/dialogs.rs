@@ -136,6 +136,98 @@ pub struct ModerationDialog {
     pub ban_seconds: i64,
 }
 
+/// Own status as the user picks it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnStatus {
+    #[default]
+    Online,
+    Away,
+    Busy,
+    Invisible,
+}
+
+impl OwnStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Away => "away",
+            Self::Busy => "busy",
+            Self::Invisible => "invisible",
+        }
+    }
+}
+
+/// When a status clears by itself.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StatusExpiry {
+    #[default]
+    Never,
+    HalfHour,
+    Hour,
+    FourHours,
+    Today,
+    Custom,
+    /// The end the present status already has.
+    Keep(i64),
+}
+
+pub const MAX_STATUS_MINUTES: i64 = 7 * 24 * 60;
+
+impl StatusExpiry {
+    /// End of the status in Unix milliseconds, 0 for never. `None` when the
+    /// custom number of minutes is not usable.
+    pub fn expires_at(self, now_ms: i64, utc_offset_minutes: i64, custom: &str) -> Option<i64> {
+        const DAY_MS: i64 = 24 * 60 * 60_000;
+        let minutes = match self {
+            Self::Never => return Some(0),
+            Self::Keep(end) => return Some(end),
+            Self::HalfHour => 30,
+            Self::Hour => 60,
+            Self::FourHours => 240,
+            Self::Today => {
+                let offset = utc_offset_minutes * 60_000;
+                let today = (now_ms + offset).div_euclid(DAY_MS);
+                return Some((today + 1) * DAY_MS - 1 - offset);
+            }
+            Self::Custom => custom.trim().parse().ok().filter(|m| *m > 0)?,
+        };
+        Some(now_ms + minutes.min(MAX_STATUS_MINUTES) * 60_000)
+    }
+}
+
+/// Contents of the "My status" dialog.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusDialog {
+    pub tab_id: String,
+    pub status: OwnStatus,
+    pub message: String,
+    pub expiry: StatusExpiry,
+    /// When the present status clears (Unix milliseconds), 0 for never.
+    pub current_end: i64,
+    pub custom_minutes: String,
+}
+
+/// Choices for one channel. Each is `""` (as everywhere) or `"off"`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelNotifyDialog {
+    pub tab_id: String,
+    pub channel_id: i64,
+    pub channel_name: String,
+    pub messages: String,
+    pub mentions: String,
+    pub joins: String,
+    pub muted: bool,
+    pub watch_threshold: i32,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PokeDialog {
+    pub tab_id: String,
+    pub client_id: String,
+    pub nickname: String,
+    pub message: String,
+}
+
 /// One row in the list of blocked people.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockedPerson {
@@ -207,6 +299,9 @@ pub enum DialogState {
         collection: Option<String>,
     },
     Encryption(EncryptionDialog),
+    Status(StatusDialog),
+    ChannelNotify(ChannelNotifyDialog),
+    Poke(PokeDialog),
     About,
     /// Contents in `UiState::channel_form`.
     ChannelForm,

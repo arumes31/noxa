@@ -24,6 +24,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::cues::NameRequest;
+use super::own_status::StatusChange;
 use super::tabs::extract_payload_tab_id;
 use super::voice_session::VoiceManager;
 
@@ -340,6 +341,7 @@ pub enum BridgeAsyncOutcome {
         messages: Vec<noxa_netproto::ConversationMessage>,
         message_id: i64,
         invitation: bool,
+        removals: u32,
     },
     DiscussionNewsLoaded {
         tab_id: String,
@@ -350,7 +352,7 @@ pub enum BridgeAsyncOutcome {
     StatusSet {
         tab_id: String,
         status: String,
-        automatic: bool,
+        change: StatusChange,
         result: Result<(), String>,
     },
     SpokenNameLoaded {

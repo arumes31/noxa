@@ -20,7 +20,9 @@ use noxa_server::{
     InMemoryRoleAuthority, RolesAdminExtension,
 };
 use noxa_state::Channel;
-use noxa_ui::{MemberEntry, ModerationDialog, ModerationKind, UiAction, find_speech_cue};
+use noxa_ui::{
+    DialogState, MemberEntry, ModerationDialog, ModerationKind, UiAction, find_speech_cue,
+};
 use support::{CHANNEL, TestClient};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -435,13 +437,19 @@ async fn rare_events_are_spoken() {
     let target = other(&guest);
     act(
         &mut guest,
-        UiAction::PokeMember {
+        UiAction::OpenPoke {
             client_id: target.client_id.clone(),
             nickname: target.nickname,
         },
     );
+    let DialogState::Poke(mut poke) = guest.bridge.ui_state().dialog.clone() else {
+        panic!("the poke dialog did not open");
+    };
+    poke.message = "coffee?".to_owned();
+    act(&mut guest, UiAction::PokeMember(poke));
     say.step("guest pokes", &mut own, &mut guest).await;
     assert_eq!(own.bridge.ui_state().incoming_pokes.len(), 1);
+    assert_eq!(own.bridge.ui_state().incoming_pokes[0].message, "coffee?");
     let from_channel = || ModerationKind::KickFromChannel {
         channel_id: CHANNEL,
     };

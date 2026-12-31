@@ -233,13 +233,12 @@ fn every_available_setting_is_read_somewhere() {
 }
 
 /// Actions the client can do but no view offers, each with its owner.
-const WITHOUT_CONTROL: [(&str, &str); 5] = [
+const WITHOUT_CONTROL: [(&str, &str); 4] = [
     (
         "ApplyTheme",
         "nobody; the settings page saves the theme instead",
     ),
     ("RefreshDevices", "nobody; opening the settings does it"),
-    ("SetStatus", "nobody"),
     ("SetWhisper", "nobody; the server refuses whispering"),
     (
         "StopScreenShare",

@@ -37,6 +37,7 @@ impl ClientUiBridge {
         if self.activity.seen_group_news.len() > MAX_REMEMBERED {
             self.activity.seen_group_news.pop_front();
         }
+        let removals = self.group_removals(&tab_id, &id);
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
@@ -71,6 +72,7 @@ impl ClientUiBridge {
                 messages,
                 message_id,
                 invitation,
+                removals,
             };
             let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
             wake_repaint(&repaint);
@@ -129,16 +131,17 @@ impl ClientUiBridge {
         self.merge_conversation_history(&tab_id, &id, messages);
         let reading = self.is_reading_dm(&tab_id, &id);
         if newest
-            && let Some(dm) = self
+            && let Some(srv) = self
                 .ui_state
                 .servers
                 .iter_mut()
                 .find(|s| s.tab_id == tab_id)
-                .and_then(|s| s.dm_conversations.iter_mut().find(|d| d.id == id))
+            && let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == id)
         {
             dm.last_preview.clone_from(&body);
             dm.last_timestamp = format_unix_ms_timestamp(current_unix_ms());
             if reading {
+                srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
                 dm.unread_count = 0;
             }
         }
@@ -147,6 +150,13 @@ impl ClientUiBridge {
             return;
         }
         self.notify_message(&tab_id, &id, &name, &body, "", &sender_uid);
+    }
+
+    /// How often the group left the list. News that were asked for before a
+    /// removal must not bring it back.
+    pub(super) fn group_removals(&self, tab_id: &str, id: &str) -> u32 {
+        let key = (tab_id.to_owned(), id.to_owned());
+        self.activity.group_removals.get(&key).copied().unwrap_or(0)
     }
 
     /// Drops the groups a complete list of the server no longer names.
@@ -163,6 +173,7 @@ impl ClientUiBridge {
         srv.dm_conversations.retain(|d| {
             let keep = !d.is_group || groups.iter().any(|g| g.id == d.id);
             if !keep {
+                srv.unread_count = srv.unread_count.saturating_sub(d.unread_count);
                 left.push(d.id.clone());
             }
             keep
@@ -185,6 +196,7 @@ impl ClientUiBridge {
             self.conversation_history_loaded.remove(&key);
             self.activity.caught_up.remove(&key);
             self.activity.group_reads.remove(&key);
+            *self.activity.group_removals.entry(key.clone()).or_default() += 1;
             self.scoped_messages.remove(&(key.0, ChatScope::Dm(key.1)));
         }
         self.sync_unread_tray();
@@ -461,6 +473,41 @@ mod tests {
         assert!(srv.messages.is_empty());
         let scope = (TAB.to_owned(), ChatScope::Dm("g".to_owned()));
         assert!(!bridge.scoped_messages.contains_key(&scope));
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_before_the_removal_does_not_bring_the_group_back() {
+        let mut bridge = bridge();
+        bridge.ui_state.servers[0].unread_count = 2;
+        news(&mut bridge, 1, "bob", 3);
+        assert_eq!(bridge.ui_state.servers[0].unread_count, 5);
+        // The same number again is nothing new.
+        bridge.merge_conversations_list(TAB, vec![group("g", 3)]);
+        assert_eq!(bridge.ui_state.servers[0].unread_count, 5);
+        let late = |removals| {
+            BridgeEvent::AsyncOutcome(BridgeAsyncOutcome::GroupNewsLoaded {
+                tab_id: TAB.to_owned(),
+                group: Box::new(group("g", 4)),
+                messages: vec![message(2, "bob")],
+                message_id: 2,
+                invitation: false,
+                removals,
+            })
+        };
+        let asked = bridge.group_removals(TAB, "g");
+        let list = || Ok(noxa_netproto::ConversationResult::default());
+        bridge.outcome_conversations_loaded(TAB.to_owned(), list());
+        // Only what other chats left unread is still counted.
+        assert_eq!(bridge.ui_state.servers[0].unread_count, 2);
+        bridge.event_tx.send(late(asked)).await.unwrap();
+        bridge.drain_events();
+        assert!(bridge.ui_state.servers[0].dm_conversations.is_empty());
+        // Invited again: news asked for since then count.
+        let asked = bridge.group_removals(TAB, "g");
+        bridge.event_tx.send(late(asked)).await.unwrap();
+        bridge.drain_events();
+        assert_eq!(bridge.ui_state.servers[0].dm_conversations.len(), 1);
         bridge.shutdown().await;
     }
 

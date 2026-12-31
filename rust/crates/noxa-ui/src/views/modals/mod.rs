@@ -5,9 +5,11 @@ mod about;
 mod admin;
 mod blocked;
 mod channel_form;
+mod channel_notify;
 mod encryption;
 mod moderation;
 mod notifications;
+mod poke;
 mod pokes;
 mod quick_switcher;
 mod safety_number;
@@ -15,22 +17,28 @@ mod saved_messages;
 mod screen_share;
 mod search;
 mod settings;
+mod status;
 mod updater;
 
 use egui::Id;
 use zeroize::Zeroize as _;
 
 use crate::animations::AnimationClock;
-use crate::model::{ChatToolAction, ConfirmDialogState, DialogState, UiAction, UiState};
+use crate::model::{
+    ChannelNotifyDialog, ChatToolAction, ConfirmDialogState, DialogState, PokeDialog, StatusDialog,
+    UiAction, UiState,
+};
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button, confirm_dialog, modal_frame};
 use about::render_about_modal;
 use admin::render_admin_modal;
 use blocked::render_blocked_people_modal;
 use channel_form::render_channel_form_modal;
+use channel_notify::render_channel_notify_modal;
 use encryption::render_encryption_modal;
 use moderation::render_moderation_modal;
 use notifications::render_notifications_modal;
+use poke::render_poke_modal;
 pub(crate) use pokes::render_pokes;
 use quick_switcher::render_quick_switcher_modal;
 use safety_number::render_safety_number_modal;
@@ -38,6 +46,7 @@ use saved_messages::render_saved_messages_modal;
 use screen_share::{ScreenShareThumbCache, render_screen_share_picker_modal};
 use search::render_unified_search_modal;
 use settings::render_settings_modal;
+use status::render_status_modal;
 use updater::render_updater_modal;
 
 /// Render whichever modal dialog is currently active in `state.dialog`.
@@ -129,6 +138,20 @@ pub fn render(
         DialogState::SavedMessages { collection } => {
             render_saved_messages_modal(ctx, theme, state, collection, actions);
         }
+        DialogState::Status(StatusDialog { tab_id, .. })
+        | DialogState::ChannelNotify(ChannelNotifyDialog { tab_id, .. })
+        | DialogState::Poke(PokeDialog { tab_id, .. })
+            if state.active_server().map(|s| &s.tab_id) != Some(&tab_id) =>
+        {
+            // It belongs to a server the user has left.
+            state.dialog = DialogState::None;
+            actions.push(UiAction::CloseDialog);
+        }
+        DialogState::Status(dialog) => render_status_modal(ctx, theme, state, dialog, actions),
+        DialogState::ChannelNotify(dialog) => {
+            render_channel_notify_modal(ctx, theme, state, dialog, actions);
+        }
+        DialogState::Poke(dialog) => render_poke_modal(ctx, theme, state, dialog, actions),
         DialogState::BlockedPeople => render_blocked_people_modal(ctx, theme, state, actions),
         DialogState::Encryption(dialog) => {
             render_encryption_modal(ctx, theme, state, &dialog, actions);

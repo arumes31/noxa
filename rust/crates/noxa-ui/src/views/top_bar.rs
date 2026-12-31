@@ -1185,6 +1185,9 @@ fn render_application_menubar(
         }
         if !auth_gate {
             menu_divider(ui, theme);
+            if menu_row(ui, theme, "Set status…", true).clicked() {
+                actions.push(UiAction::OpenStatusDialog);
+            }
             let muted = state
                 .active_server()
                 .and_then(|s| s.active_call.as_ref())

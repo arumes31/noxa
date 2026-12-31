@@ -8,12 +8,15 @@ use std::time::Duration;
 
 use noxa_authorization::Capability;
 use noxa_client::ratchet::{RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body};
-use noxa_cmd_client::bridge::{BridgeAsyncOutcome, BridgeEvent, LocalRatchetBridgeEvent};
+use noxa_cmd_client::bridge::{
+    BridgeAsyncOutcome, BridgeEvent, ClientUiBridge, LocalRatchetBridgeEvent,
+};
 use noxa_netproto::{
     ChatHistoryEntry, ChatHistoryResponse, ClientRemoved, Conversation, ConversationMember,
     ConversationResult, KickClient, MSG_CHAT_HISTORY, MSG_CHAT_HISTORY_RESPONSE,
     MSG_CLIENT_REMOVED, MSG_KICK_CLIENT, MSG_ROLE_QUERY, RoleState, decode, encode,
 };
+use noxa_state::Manager as StateManager;
 use noxa_ui::{
     ChatMessageItem, DialogState, MemberEntry, ModerationKind, ServerTabState, ToastTone, UiAction,
 };
@@ -613,4 +616,44 @@ async fn hiding_in_the_lobby_reaches_connected_servers() {
     }
     client.close().await;
     server_.stop().await;
+}
+
+/// The status of the only person on a server.
+fn status_on(state: &StateManager) -> String {
+    let clients = state.list_clients();
+    assert_eq!(clients.len(), 1);
+    clients[0].status.clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_ends_on_its_own_server_while_another_tab_is_open() {
+    let mut client = TestClient::new("status-expiry");
+    let mut states = Vec::new();
+    let mut servers = Vec::new();
+    for _ in 0..2 {
+        let connected = client
+            .connect(|deps| states.extend(deps.state.clone()))
+            .await;
+        servers.push(connected.0);
+        client.bridge.dispatch_ui_action(UiAction::SetStatus {
+            status: "busy".to_owned(),
+            message: "in a meeting".to_owned(),
+            expires_at: i64::MAX,
+        });
+        let count = servers.len();
+        let saved = move |b: &ClientUiBridge| b.app().get_settings().status_expiry.len() == count;
+        client.until("the end of the status", 10, saved).await;
+    }
+    assert_eq!(status_on(&states[0]), "busy");
+    let first = servers[0].addr.clone();
+    let end_first = |s: &mut noxa_client::Settings| {
+        let record = s.status_expiry.iter_mut().find(|r| r.server == first);
+        record.unwrap().expires_at = 1;
+    };
+    client.bridge.app().update_settings(end_first).unwrap();
+    let one_left = |b: &ClientUiBridge| b.app().get_settings().status_expiry.len() == 1;
+    client.until("the first status to end", 10, one_left).await;
+    assert_eq!(status_on(&states[0]), "");
+    assert_eq!(status_on(&states[1]), "busy");
+    client.close().await;
 }

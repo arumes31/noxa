@@ -426,7 +426,14 @@ impl ClientUiBridge {
                 messages,
                 message_id,
                 invitation,
-            } => self.outcome_group_news_loaded(tab_id, *group, messages, message_id, invitation),
+                removals,
+            } => {
+                if self.group_removals(&tab_id, &group.id) == removals {
+                    self.outcome_group_news_loaded(
+                        tab_id, *group, messages, message_id, invitation,
+                    );
+                }
+            }
             BridgeAsyncOutcome::DiscussionNewsLoaded {
                 tab_id,
                 channel_id,
@@ -436,9 +443,9 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::StatusSet {
                 tab_id,
                 status,
-                automatic,
+                change,
                 result,
-            } => self.outcome_status_set(&tab_id, &status, automatic, result),
+            } => self.outcome_status_set(&tab_id, &status, change, result),
             BridgeAsyncOutcome::SpokenNameLoaded { request, result } => {
                 self.outcome_spoken_name_loaded(request, result)
             }
@@ -557,10 +564,14 @@ impl ClientUiBridge {
             }
             UiAction::SelectMember(uid) => self.action_select_member(uid),
             UiAction::OpenMemberDm(peer_uid) => self.action_open_member_dm(peer_uid),
-            UiAction::PokeMember {
+            UiAction::OpenPoke {
                 client_id,
                 nickname,
-            } => self.action_poke_member(client_id, nickname),
+            } => self.action_open_poke(client_id, nickname),
+            UiAction::PokeMember(dialog) => self.action_poke_member(dialog),
+            UiAction::OpenStatusDialog => self.action_open_status(),
+            UiAction::OpenChannelNotify(id) => self.action_open_channel_notify(id),
+            UiAction::SaveChannelNotify(dialog) => self.action_save_channel_notify(dialog),
             UiAction::MoveMemberToMyChannel { client_id } => {
                 self.action_move_member_to_my_channel(client_id)
             }
@@ -590,7 +601,11 @@ impl ClientUiBridge {
             UiAction::CopyText(text) => self.action_copy_text(text),
             UiAction::DismissAnnouncement => self.action_dismiss_announcement(),
             UiAction::DismissPokes => self.action_dismiss_pokes(),
-            UiAction::SetStatus { status, message } => self.action_set_status(&status, message),
+            UiAction::SetStatus {
+                status,
+                message,
+                expires_at,
+            } => self.action_set_status(&status, message, expires_at),
             UiAction::ClosePoll(message_id) => {
                 let tab_id = self.active_tab_id();
                 self.request_poll(&tab_id, message_id, "close", Vec::new());
