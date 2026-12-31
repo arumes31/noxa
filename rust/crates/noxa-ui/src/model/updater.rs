@@ -111,7 +111,7 @@ pub struct UpdaterBannerState {
     pub is_patch: bool,
     pub cancelling: bool,
     pub countdown_secs: Option<f32>,
-    /// The automatic restart waits until the user leaves voice or a call.
+    /// The automatic restart waits until a private call, screen share or camera ends.
     #[serde(default)]
     pub restart_waits_for_call: bool,
     pub auto_install_secs: Option<f32>,

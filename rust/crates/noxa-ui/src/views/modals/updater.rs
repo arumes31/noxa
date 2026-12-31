@@ -538,7 +538,7 @@ pub(super) fn render_updater_modal(
                                 UpdaterPhase::ReadyToRestart => match &upd.error_message {
                                     Some(err) => sanitize_display_text(err),
                                     None if upd.restart_waits_for_call => {
-                                        "Update installed. noXa restarts after you leave the call."
+                                        "Update installed. noXa restarts when your call or sharing ends."
                                             .to_owned()
                                     }
                                     None => "Update installed. Restart noXa to finish.".to_owned(),

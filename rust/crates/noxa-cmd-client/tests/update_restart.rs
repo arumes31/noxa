@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use noxa_cmd_client::bridge::{
 };
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_cmd_client::instance::LaunchInbox;
-use noxa_ui::{DialogState, ServerTabState, UiAction, UpdaterPhase};
+use noxa_ui::{ActiveCallState, DialogState, ServerTabState, UiAction, UpdaterPhase};
 
 /// Records each start and fails it, so the updater rolls back.
 struct FailingLauncher(Arc<AtomicUsize>);
@@ -117,6 +117,20 @@ impl Fixture {
             .await;
     }
 
+    async fn found_an_update(&mut self) {
+        let seq = self.bridge.update_check_seq();
+        self.send(BridgeAsyncOutcome::UpdateCheckCompleted {
+            seq,
+            result: Ok(UpdateInfo {
+                available: true,
+                version: "v9.9.9".to_owned(),
+                ..Default::default()
+            }),
+            quiet: true,
+        })
+        .await;
+    }
+
     async fn run_for(&mut self, time: Duration) {
         let end = tokio::time::Instant::now() + time;
         while tokio::time::Instant::now() < end {
@@ -128,12 +142,99 @@ impl Fixture {
     fn starts(&self) -> usize {
         self.starts.load(Ordering::SeqCst)
     }
+
+    /// Lets the next version sign in and join the voice channel again.
+    fn session(&mut self) -> Arc<FakeSession> {
+        let session = Arc::new(FakeSession::default());
+        self.bridge
+            .set_update_session(Arc::clone(&session) as Arc<dyn UpdateSession>);
+        session
+    }
 }
 
 const PAST_COUNTDOWN: Duration = Duration::from_millis(3_600);
 
 #[tokio::test]
-async fn update_waits_until_the_user_leaves_voice() {
+async fn update_restarts_during_a_voice_channel() {
+    let mut f = staged("in-voice", |_| {});
+    let session = f.session();
+    f.bridge.ui_state_mut().servers[0].voice_channel_id = 7;
+    f.download_finished().await;
+    let updater = &f.bridge.ui_state().updater;
+    assert!(updater.countdown_secs.is_some() && !updater.restart_waits_for_call);
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 1);
+    assert_eq!(session.muted.lock().unwrap().len(), 1);
+    f.bridge.shutdown().await;
+}
+
+/// The next version brings none of them back.
+#[tokio::test]
+async fn update_waits_for_the_end_of_a_private_call_screen_share_or_camera() {
+    let calls: [fn(&mut ActiveCallState); 3] = [
+        |c| c.is_private_call = true,
+        |c| c.screen_sharing = true,
+        |c| c.camera_on = true,
+    ];
+    for (n, begin) in calls.into_iter().enumerate() {
+        let mut f = staged(&format!("call{n}"), |_| {});
+        f.session();
+        let mut call = ActiveCallState::default();
+        begin(&mut call);
+        let server = &mut f.bridge.ui_state_mut().servers[0];
+        server.voice_channel_id = 7;
+        server.active_call = Some(call);
+        f.download_finished().await;
+        assert!(f.bridge.ui_state().updater.restart_waits_for_call);
+        f.run_for(PAST_COUNTDOWN).await;
+        assert_eq!(f.starts(), 0, "call {n}");
+
+        f.bridge.ui_state_mut().servers[0].active_call = None;
+        f.run_for(PAST_COUNTDOWN).await;
+        assert_eq!(f.starts(), 1, "call {n}");
+        f.bridge.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn update_stays_out_of_a_channel_it_could_not_join_again() {
+    let mut f = staged("no-capture", |_| {});
+    f.session().refuses.store(true, Ordering::SeqCst);
+    f.bridge.ui_state_mut().servers[0].voice_channel_id = 7;
+    f.download_finished().await;
+    f.run_for(PAST_COUNTDOWN * 2).await;
+    assert_eq!(f.starts(), 0);
+    let updater = &f.bridge.ui_state().updater;
+    assert_eq!(updater.phase, UpdaterPhase::ReadyToRestart);
+    assert!(updater.restart_waits_for_call);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_countdown_before_the_installation_runs_in_a_hidden_window() {
+    let mut f = staged("hidden", |_| {});
+    let _ = (f.bridge.app()).update_settings(|s| s.updates_auto_install = true);
+    f.updater.operation().force_phase(UpdatePhase::Idle);
+    f.host.hide_to_tray();
+    for cancel in [true, false] {
+        f.bridge.ui_state_mut().updater.phase = UpdaterPhase::Idle;
+        f.found_an_update().await;
+        let ui = f.bridge.ui_state();
+        assert_eq!(ui.dialog, DialogState::Updater);
+        assert!(ui.updater.auto_install_secs.is_some());
+        if cancel {
+            f.bridge.dispatch_ui_action(UiAction::CloseDialog);
+        }
+        f.run_for(Duration::from_millis(5_300)).await;
+        // The download fails here; what counts is that it was tried.
+        let untouched = f.bridge.ui_state().updater.phase == UpdaterPhase::Available;
+        assert_eq!(untouched, cancel);
+    }
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn update_without_a_session_waits_until_the_user_leaves_voice() {
     let mut f = staged("voice", |_| {});
     f.bridge.ui_state_mut().servers[0].voice_channel_id = 7;
     f.download_finished().await;
@@ -193,13 +294,14 @@ async fn download_text_follows_the_file_that_is_really_loaded() {
 }
 
 #[tokio::test]
-async fn joining_voice_stops_a_running_countdown() {
+async fn joining_voice_does_not_stop_a_running_countdown() {
     let mut f = staged("join", |_| {});
+    f.session();
     f.download_finished().await;
     assert!(f.bridge.ui_state().updater.countdown_secs.is_some());
     f.bridge.ui_state_mut().servers[0].voice_channel_id = 7;
     f.run_for(PAST_COUNTDOWN).await;
-    assert_eq!(f.starts(), 0);
+    assert_eq!(f.starts(), 1);
     f.bridge.shutdown().await;
 }
 
@@ -253,17 +355,7 @@ async fn rolled_back_update_is_offered_but_not_installed_again_by_itself() {
 
     f.bridge.dispatch_ui_action(UiAction::CloseDialog);
     f.bridge.ui_state_mut().updater.phase = UpdaterPhase::Idle;
-    let seq = f.bridge.update_check_seq();
-    f.send(BridgeAsyncOutcome::UpdateCheckCompleted {
-        seq,
-        result: Ok(UpdateInfo {
-            available: true,
-            version: "v9.9.9".to_owned(),
-            ..Default::default()
-        }),
-        quiet: true,
-    })
-    .await;
+    f.found_an_update().await;
     assert_eq!(f.bridge.ui_state().dialog, DialogState::Updater);
     assert_eq!(f.bridge.ui_state().updater.auto_install_secs, None);
     f.bridge.shutdown().await;
@@ -331,10 +423,15 @@ async fn forwarded_launch_raises_the_window_and_fills_the_server() {
 struct FakeSession {
     muted: Mutex<Vec<UpdateReconnectEnvelope>>,
     restored: AtomicUsize,
+    /// Fails the capture.
+    refuses: AtomicBool,
 }
 
 impl SecretProtector for FakeSession {
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        if self.refuses.load(Ordering::SeqCst) {
+            return Err(Error::msg("no protection"));
+        }
         self.muted
             .lock()
             .unwrap()

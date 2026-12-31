@@ -126,6 +126,9 @@ pub struct UpdateStreamResume {
 pub struct UpdateReconnectEnvelope {
     pub version: i32,
     pub expires: i64,
+    /// Tab of the previous version. The Go client does not send it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tab_id: String,
     pub addr: String,
     pub nickname: String,
     pub display_name: String,
@@ -164,6 +167,7 @@ impl fmt::Debug for UpdateReconnectEnvelope {
         f.debug_struct("UpdateReconnectEnvelope")
             .field("version", &self.version)
             .field("expires", &self.expires)
+            .field("tab_id", &self.tab_id)
             .field("addr", &self.addr)
             .field("nickname", &self.nickname)
             .field("display_name", &self.display_name)
@@ -426,6 +430,8 @@ pub trait ReconnectBackend: Send + Sync {
     /// Captures a snapshot of the currently active connected tab (if any and not
     /// intentionally disconnected). Returns `(envelope, session_id)`.
     fn snapshot_active_connection(&self) -> Option<(UpdateReconnectEnvelope, String)>;
+    /// Applies what changed after `saved` was captured, before it is used.
+    fn refresh(&self, _saved: &mut UpdateReconnectEnvelope) {}
     /// Returns the number of currently open tabs.
     fn tab_count(&self) -> usize;
     /// Emits `update_connection_restoring` privacy state before connecting.
@@ -679,6 +685,13 @@ impl ReconnectCoordinator {
         Ok(())
     }
 
+    /// Whether a session waits for the next start.
+    #[must_use]
+    pub fn has_prepared(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.prepared_envelope.is_some()
+    }
+
     /// Consumes the prepared restart handoff tuple `(envelope, session_id, resume_token)`.
     pub fn take_prepared(&self) -> (Option<String>, Option<String>, Option<Zeroizing<String>>) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -757,7 +770,7 @@ impl ReconnectCoordinator {
             );
         };
 
-        let saved = match decode_update_reconnect(&encoded, unix_now(), protector) {
+        let mut saved = match decode_update_reconnect(&encoded, unix_now(), protector) {
             Ok(s) => s,
             Err(err) => {
                 return (
@@ -771,6 +784,7 @@ impl ReconnectCoordinator {
             }
         };
 
+        backend.refresh(&mut saved);
         let res =
             restore_connection_from_envelope(&saved, backend, incoming_handover, handover_hooks)
                 .await;

@@ -336,6 +336,62 @@ async fn all_tabs_voice_mute_and_drafts_come_back() {
     before.stop().await;
 }
 
+/// The old version stays usable while the next one starts.
+#[tokio::test]
+async fn what_changed_after_the_capture_counts() {
+    for (name, change) in [
+        ("session-late-mute", UiAction::ToggleMicMute),
+        ("session-late-leave", UiAction::DisconnectVoice),
+    ] {
+        let dir = temp_dir(name);
+        let handed: Arc<Mutex<Handed>> = Arc::default();
+        let mut client = start(&dir, &handed, None);
+        let (server, _) = client.connect(with_voice_channels).await;
+        client
+            .bridge
+            .dispatch_ui_action(UiAction::JoinVoiceChannel(CHANNEL));
+        client
+            .until("the voice channel", 10, |b| {
+                b.ui_state().active_server().unwrap().voice_channel_id == CHANNEL
+            })
+            .await;
+        let app = client.bridge.app();
+        app.update_settings(|s| s.spoken_messages = false).unwrap();
+        client
+            .bridge
+            .dispatch_ui_action(UiAction::RestartToApplyUpdate);
+        // Without `drain_events` the client never learns that the start failed.
+        for _ in 0..250 {
+            if handed.lock().unwrap().envelope.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let envelope = handed.lock().unwrap().envelope.take().expect("envelope");
+        let leaves = change == UiAction::DisconnectVoice;
+        client.bridge.dispatch_ui_action(change);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        client.bridge.shutdown().await;
+
+        let mut client = start(&dir, &Arc::default(), Some(envelope));
+        let expected = if leaves { 0 } else { CHANNEL };
+        client
+            .until(name, 30, |b| {
+                let restored = !b.app().config_dir().unwrap().join(DRAFTS).exists();
+                restored
+                    && b.ui_state().active_server().is_some_and(|s| {
+                        s.connected
+                            && s.voice_channel_id == expected
+                            && (leaves || s.active_call.as_ref().is_some_and(|c| c.mic_muted))
+                    })
+            })
+            .await;
+        client.bridge.shutdown().await;
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[tokio::test]
 async fn an_unusable_handover_shows_the_normal_sign_in_and_keeps_the_drafts() {
     let before = signed_in_twice("session-bad").await;

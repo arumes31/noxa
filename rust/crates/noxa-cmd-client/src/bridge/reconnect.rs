@@ -23,6 +23,9 @@ pub trait UpdateSession: Send + Sync {
     fn restored(&self, result: RestoreConnectionResult);
     /// Takes the mute of all tabs, right before the backend captures them.
     fn capture_audio(&self, tabs: HashMap<String, AudioPrivacyState>);
+    /// Voice channel and mute per tab of the previous version when it closed;
+    /// they count more than the capture before the start.
+    fn changed_since_capture(&self, _tabs: HashMap<String, (i64, AudioPrivacyState)>) {}
 }
 
 impl ClientUiBridge {
@@ -51,6 +54,8 @@ impl ClientUiBridge {
         else {
             return;
         };
+        self.update_views = self.read_update_views(session.protector());
+        session.changed_since_capture(self.take_last_audio_and_channels());
         let coordinator = Arc::clone(&self.reconnect_coordinator);
         self.update_session_restored = self.spawn_task(async move {
             let result = coordinator
@@ -66,11 +71,12 @@ impl ClientUiBridge {
         });
     }
 
-    /// Captures the session for the next start. An error means the restart
-    /// would sign the user out, so the caller must not go on by itself.
-    pub(super) fn capture_session_for_update(&self) -> Result<(), String> {
+    /// Captures the session for the next start and reports whether there was
+    /// one. An error means the restart would sign the user out, so the caller
+    /// must not go on by itself.
+    pub(super) fn capture_session_for_update(&self) -> Result<bool, String> {
         let (Some(updater), Some(session)) = (&self.updater, &self.update_session) else {
-            return Ok(());
+            return Ok(false);
         };
         self.save_update_views()?;
         session.capture_audio(self.audio_by_tab());
@@ -83,6 +89,7 @@ impl ClientUiBridge {
                 session.backend(),
                 session.protector(),
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok(self.reconnect_coordinator.has_prepared())
     }
 }

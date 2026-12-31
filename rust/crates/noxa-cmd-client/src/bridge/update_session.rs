@@ -46,6 +46,8 @@ use super::{ClientUiBridge, PendingConnectContext};
 const RESTORE_ATTEMPT: u64 = u64::MAX;
 const OTHER_ATTEMPT: u64 = 0;
 const VIEWS_FILE: &str = "update-drafts.bin";
+/// The next version starts within the time the updater waits for it.
+const LAST_CHANGES_TTL_MS: i64 = 120_000;
 /// Drafts are otherwise kept in memory only, so they do not wait for ever.
 const VIEWS_TTL_MS: i64 = Duration::from_secs(24 * 3600).as_millis() as i64;
 
@@ -81,6 +83,8 @@ pub struct ClientUpdateSession {
     /// Mute per tab at the time of the capture.
     audio: Arc<Mutex<HashMap<String, AudioPrivacyState>>>,
     voice: VoiceManager,
+    /// Voice channel and mute per tab when the previous version closed.
+    changed: Arc<Mutex<HashMap<String, (i64, AudioPrivacyState)>>>,
     /// Tabs to restore after the first one.
     others: Arc<Mutex<Vec<UpdateReconnectEnvelope>>>,
 }
@@ -109,6 +113,7 @@ impl ClientUpdateSession {
         Some(UpdateReconnectEnvelope {
             version: 1,
             expires: 0,
+            tab_id: tab.tab_id.clone(),
             addr: tab.addr.clone(),
             nickname: tab.nickname.clone(),
             display_name: tab.display_name.clone(),
@@ -401,6 +406,10 @@ impl UpdateSession for ClientUpdateSession {
     fn capture_audio(&self, tabs: HashMap<String, AudioPrivacyState>) {
         *lock(&self.audio) = tabs;
     }
+
+    fn changed_since_capture(&self, tabs: HashMap<String, (i64, AudioPrivacyState)>) {
+        *lock(&self.changed) = tabs;
+    }
 }
 
 impl ReconnectBackend for ClientUpdateSession {
@@ -410,6 +419,20 @@ impl ReconnectBackend for ClientUpdateSession {
         saved.others = others.iter().filter_map(|tab| self.envelope(tab)).collect();
         // The session ID is only for the live handover, which this client declines.
         Some((saved, String::new()))
+    }
+
+    fn refresh(&self, saved: &mut UpdateReconnectEnvelope) {
+        let changed = lock(&self.changed);
+        let mut others = std::mem::take(&mut saved.others);
+        for tab in others.iter_mut().chain([&mut *saved]) {
+            if let Some((channel_id, audio)) = changed.get(&tab.tab_id) {
+                tab.channel_id = *channel_id;
+                tab.muted = audio.muted || audio.deafened;
+                tab.deafened = audio.deafened;
+                tab.muted_before_deafen = audio.muted_before_deafen;
+            }
+        }
+        saved.others = others;
     }
 
     fn tab_count(&self) -> usize {
@@ -493,6 +516,10 @@ impl ReconnectBackend for ClientUpdateSession {
 pub(super) struct SavedView {
     addr: String,
     unique_id: String,
+    /// Tab in the previous version, with its voice channel and mute.
+    tab_id: String,
+    voice_channel_id: i64,
+    audio: Option<AudioPrivacyState>,
     saved_at_ms: i64,
     channel_id: i64,
     scope: ComposerScope,
@@ -612,9 +639,9 @@ impl ClientUiBridge {
             tx: self.event_tx.clone(),
             audio: Arc::default(),
             voice: self.voice.clone(),
+            changed: Arc::default(),
             others: Arc::default(),
         };
-        self.update_views = self.read_update_views(&session);
         self.set_update_session(Arc::new(session));
     }
 
@@ -654,6 +681,8 @@ impl ClientUiBridge {
     /// Writes views and drafts of all tabs for the next start.
     pub(super) fn save_update_views(&self) -> Result<(), String> {
         let mut views: Vec<SavedView> = Vec::new();
+        let audio = self.audio_by_tab();
+        let tabs = self.app.signed_in_tabs();
         for srv in &self.ui_state.servers {
             let unique_id = self.own_unique_id(&srv.tab_id);
             if unique_id.is_empty() {
@@ -663,11 +692,15 @@ impl ClientUiBridge {
                 .then(|| srv.active_dm_id.clone())
                 .flatten();
             let (channel_id, scope) = (srv.active_channel_id, srv.composer_scope);
+            let signed_in = tabs.iter().find(|tab| tab.tab_id == srv.tab_id);
             let mut srv = srv.clone();
             park_composer(&mut srv);
             views.push(SavedView {
                 addr: srv.addr.clone(),
                 unique_id,
+                tab_id: srv.tab_id.clone(),
+                voice_channel_id: signed_in.map_or(0, |tab| tab.channel_id),
+                audio: signed_in.and_then(|tab| audio.get(&tab.tab_id).copied()),
                 saved_at_ms: current_unix_ms(),
                 channel_id,
                 scope,
@@ -688,9 +721,30 @@ impl ClientUiBridge {
         let all: Vec<&SavedView> = views.iter().chain(waiting).collect();
         let result = self.write_update_views(&all);
         if all.iter().all(|view| view.drafts.is_empty()) {
-            return Ok(()); // only the selected channel would be lost
+            // Only the selected channel and the last changes would be lost.
+            if let Err(error) = result {
+                tracing::warn!(%error, "the view is not handed to the next version");
+            }
+            return Ok(());
         }
         result.map_err(|e| format!("Your unsent messages could not be kept: {e}"))
+    }
+
+    /// Taken only once: a view that keeps waiting for its sign-in must not
+    /// unmute a tab of a later start, which may have the same number.
+    pub(super) fn take_last_audio_and_channels(
+        &mut self,
+    ) -> HashMap<String, (i64, AudioPrivacyState)> {
+        let now = current_unix_ms();
+        let views = self.update_views.iter_mut();
+        views
+            .filter_map(|v| {
+                let audio = v.audio.take()?;
+                Some((v, audio))
+            })
+            .filter(|(v, _)| now - v.saved_at_ms < LAST_CHANGES_TTL_MS)
+            .map(|(v, audio)| (v.tab_id.clone(), (v.voice_channel_id, audio)))
+            .collect()
     }
 
     /// Brings the file back to what still waits for its sign-in.
@@ -719,7 +773,7 @@ impl ClientUiBridge {
         write_private_file_atomic(&path, &raw).map_err(|e| e.to_string())
     }
 
-    fn read_update_views(&self, protector: &dyn SecretProtector) -> Vec<SavedView> {
+    pub(super) fn read_update_views(&self, protector: &dyn SecretProtector) -> Vec<SavedView> {
         let Some(raw) = self
             .app
             .config_dir()

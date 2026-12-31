@@ -5,13 +5,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use noxa_client_updater::{CancelToken, UpdateInfo, UpdatePhase};
-use noxa_ui::{DialogState, ToastTone, UiAction, UpdaterPhase};
+use noxa_ui::{DialogState, ToastTone, UpdaterPhase};
 use serde_json::Value;
 
 use super::events::{BridgeAsyncOutcome, BridgeEvent};
 use super::helpers::parse_json_payload;
 use super::{BridgeRestartHooks, ClientUiBridge};
 
+/// Time to cancel an automatic installation (`quietUpdateCheck` in `updater.js`).
+const INSTALL_COUNTDOWN: Duration = Duration::from_secs(5);
 /// Time to cancel an automatic restart (`createUpdateCountdown` in `updater.js`).
 const RESTART_COUNTDOWN: Duration = Duration::from_secs(3);
 
@@ -20,14 +22,16 @@ const RESTART_COUNTDOWN: Duration = Duration::from_secs(3);
 pub(super) enum UpdateRestart {
     #[default]
     Off,
-    /// The user is in a voice channel or call, or works in another dialog.
+    /// The restart would end a call, or the user works in another dialog.
     Waiting,
     Countdown(Instant),
     /// "Client updating" is spoken until then; nothing has been started yet.
     Announcing {
         until: Instant,
-        /// Whether the user already talked when asking for the restart.
-        in_call: bool,
+        /// "Restart now" was pressed.
+        by_user: bool,
+        /// The user knew that the restart ends a call.
+        ends_call: bool,
     },
 }
 
@@ -104,6 +108,13 @@ impl ClientUiBridge {
         spawned
     }
 
+    /// The server recommends a newer version: installs it without a question,
+    /// also during a call (`createRecommendedUpdate` in `update-recommended.js`).
+    pub(super) fn trigger_recommended_update(&mut self) {
+        self.update_recommended =
+            self.quiet_update_check_in_flight || self.trigger_quiet_update_check();
+    }
+
     pub(super) fn poll_periodic_update_check(&mut self) {
         if self.updater.is_none() {
             return;
@@ -169,6 +180,10 @@ impl ClientUiBridge {
         if seq == self.update_check_seq {
             self.quiet_update_check_in_flight = false;
         }
+        let recommended = std::mem::take(&mut self.update_recommended)
+            && quiet
+            && !self.update_restored
+            && self.app.get_settings().updates_auto_install;
         if seq != self.update_check_seq
             || (quiet && self.ui_state.dialog == DialogState::Updater)
             || matches!(
@@ -203,15 +218,28 @@ impl ClientUiBridge {
                         .is_none_or(|s| s.settled)
                     && self.ui_state.update_intro.is_none()
                     && !self.ui_state.update_transition_blocking;
-                if quiet && clear_for_auto_popup {
+                if quiet && clear_for_auto_popup && !recommended {
                     self.ui_state.dialog = DialogState::Updater;
                     if self.app.get_settings().updates_auto_install && !self.update_restored {
-                        self.ui_state.updater.auto_install_secs = Some(5.0);
+                        self.ui_state.updater.auto_install_secs =
+                            Some(INSTALL_COUNTDOWN.as_secs_f32());
+                        self.auto_install_at = Some(Instant::now() + INSTALL_COUNTDOWN);
                     }
                 } else if !quiet {
                     self.ui_state.updater.auto_install_secs = None;
                 }
+                let version = info.version.clone();
                 self.last_update_info = Some(info);
+                if recommended {
+                    self.push_toast(
+                        "Updates",
+                        &format!("Updating noXa to {version}. It restarts by itself."),
+                        ToastTone::Info,
+                    );
+                    self.action_start_update_download();
+                    self.update_unattended =
+                        self.ui_state.updater.phase == UpdaterPhase::Downloading;
+                }
             }
             Ok(_) => {
                 self.last_update_info = None;
@@ -283,16 +311,19 @@ impl ClientUiBridge {
                     self.ui_state.updater.downloaded_bytes = self.ui_state.updater.total_bytes;
                 }
                 self.ui_state.updater.error_message = None;
-                let auto_install = std::mem::take(&mut self.auto_install_download_active)
+                let started_by_itself = std::mem::take(&mut self.auto_install_download_active)
+                    || self.update_unattended;
+                let auto_install = started_by_itself
                     && self.app.get_settings().updates_auto_install
                     && !self.update_restored;
+                self.update_unattended &= auto_install;
                 if auto_install || self.ui_state.dialog == DialogState::Updater {
                     self.update_restart = UpdateRestart::Waiting;
                     self.poll_update_restart();
                     if self.ui_state.updater.restart_waits_for_call {
                         self.push_toast(
                             "Update ready",
-                            "noXa restarts after you leave the call. Open the update to restart now.",
+                            "noXa restarts when your call or sharing ends. Open the update to restart now.",
                             ToastTone::Info,
                         );
                     }
@@ -306,6 +337,7 @@ impl ClientUiBridge {
             }
             Err(err) => {
                 self.auto_install_download_active = false;
+                self.update_unattended = false;
                 self.ui_state.updater.phase = UpdaterPhase::Error;
                 self.ui_state.updater.cancelling = false;
                 self.ui_state.updater.error_message = Some(err.clone());
@@ -314,32 +346,63 @@ impl ClientUiBridge {
         }
     }
 
-    fn in_voice_or_call(&self) -> bool {
-        self.ui_state.servers.iter().any(|srv| {
-            let private = srv.active_call.as_ref().is_some_and(|c| c.is_private_call);
-            (srv.connected || srv.reconnecting) && (srv.voice_channel_id > 0 || private)
-        })
+    fn in_voice_channel(&self) -> bool {
+        let mut servers = self.ui_state.servers.iter();
+        servers.any(|srv| (srv.connected || srv.reconnecting) && srv.voice_channel_id > 0)
     }
 
-    /// Drives the automatic restart: never while the user talks, and always with
-    /// a visible countdown that closing the dialog cancels.
+    /// Whether a restart ends something for good. The next version joins the
+    /// voice channel again, but no private call, screen share or camera.
+    fn restart_ends_call(&self) -> bool {
+        let rejoins = self.update_session.is_some() && !self.update_capture_failed;
+        self.ui_state.servers.iter().any(|srv| {
+            let call = srv.active_call.as_ref();
+            (srv.connected || srv.reconnecting)
+                && call.is_some_and(|c| c.is_private_call || c.screen_sharing || c.camera_on)
+        }) || (!rejoins && self.in_voice_channel())
+    }
+
+    /// Runs the countdown before an automatic installation. The dialog counts
+    /// too, but only while its window is drawn.
+    pub(super) fn poll_auto_install(&mut self) {
+        let Some(at) = self.auto_install_at else {
+            return;
+        };
+        let settings = self.app.get_settings();
+        if self.ui_state.dialog != DialogState::Updater
+            || self.ui_state.updater.phase != UpdaterPhase::Available
+            || self.ui_state.updater.auto_install_secs.is_none()
+            || !settings.updates_auto_install
+        {
+            self.ui_state.updater.auto_install_secs = None;
+            self.auto_install_at = None;
+        } else if Instant::now() >= at {
+            self.auto_install_download_active = true;
+            self.action_start_update_download();
+        }
+    }
+
+    /// Drives the automatic restart, with a countdown that closing the dialog
+    /// cancels. A version the server recommends restarts without it.
     pub(super) fn poll_update_restart(&mut self) {
         if self.update_restart == UpdateRestart::Off {
             return;
         }
-        let in_call = self.in_voice_or_call();
+        self.update_capture_failed &= self.in_voice_channel();
+        let in_call = self.restart_ends_call();
         if let UpdateRestart::Announcing {
             until,
-            in_call: accepted,
+            by_user,
+            ends_call,
         } = self.update_restart
         {
-            if in_call && !accepted {
+            if in_call && !ends_call {
                 self.take_back_restart_announcement();
                 self.update_restart = UpdateRestart::Waiting;
             } else {
                 if Instant::now() >= until {
                     self.stop_update_restart();
-                    self.start_update_restart();
+                    self.start_update_restart(by_user);
                 }
                 return;
             }
@@ -359,6 +422,9 @@ impl ClientUiBridge {
                 self.update_restart = UpdateRestart::Waiting;
                 self.ui_state.updater.countdown_secs = None;
             }
+            UpdateRestart::Waiting if self.update_unattended => {
+                self.announce_update_restart(false);
+            }
             UpdateRestart::Waiting => {
                 if matches!(
                     self.ui_state.dialog,
@@ -373,7 +439,7 @@ impl ClientUiBridge {
                 self.stop_update_restart();
             }
             UpdateRestart::Countdown(deadline) if now >= deadline => {
-                self.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+                self.announce_update_restart(false);
             }
             UpdateRestart::Countdown(deadline) => {
                 self.ui_state.updater.countdown_secs = Some((deadline - now).as_secs_f32());
@@ -413,6 +479,7 @@ impl ClientUiBridge {
 
     pub(super) fn outcome_update_apply_failed(&mut self, error: String) {
         self.cues.updating = false;
+        self.update_unattended = false;
         let still_staged = self.updater.as_ref().is_some_and(|updater| {
             if updater.phase() == UpdatePhase::Restored {
                 // The same release would fail again: offer it, but never install
@@ -485,6 +552,8 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_start_update_download(&mut self) {
+        self.auto_install_at = None;
+        self.update_unattended = false;
         let Some(updater) = self.updater.clone() else {
             self.auto_install_download_active = false;
             let err = "Auto-updater is not configured for this build.";
@@ -587,6 +656,10 @@ impl ClientUiBridge {
     }
 
     pub(super) fn action_restart_to_apply_update(&mut self) {
+        self.announce_update_restart(true);
+    }
+
+    fn announce_update_restart(&mut self, by_user: bool) {
         if matches!(self.update_restart, UpdateRestart::Announcing { .. }) {
             return;
         }
@@ -605,19 +678,33 @@ impl ClientUiBridge {
             self.push_toast("Update restart failed", err, ToastTone::Error);
             return;
         }
-        let in_call = self.in_voice_or_call();
+        let ends_call = self.restart_ends_call();
         let until = Instant::now() + self.say_updating();
-        self.update_restart = UpdateRestart::Announcing { until, in_call };
+        self.update_restart = UpdateRestart::Announcing {
+            until,
+            by_user,
+            ends_call,
+        };
         self.ui_state.updater.phase = UpdaterPhase::Installing;
         self.ui_state.updater.error_message = None;
         self.poll_update_restart();
     }
 
-    fn start_update_restart(&mut self) {
+    fn start_update_restart(&mut self, by_user: bool) {
         let Some(updater) = self.updater.clone() else {
             return;
         };
-        if let Err(err) = self.capture_session_for_update() {
+        let captured = self.capture_session_for_update();
+        if !by_user && self.in_voice_channel() && !matches!(captured, Ok(true)) {
+            // The next version could not come back to the channel.
+            tracing::warn!(?captured, "the update waits: the session cannot be kept");
+            self.update_capture_failed = true;
+            self.take_back_restart_announcement();
+            self.update_restart = UpdateRestart::Waiting;
+            self.poll_update_restart();
+            return;
+        }
+        if let Err(err) = captured {
             self.outcome_update_apply_failed(err);
             return;
         }
@@ -650,6 +737,7 @@ impl ClientUiBridge {
         self.ui_state.updater.cancelling = accepted;
         self.ui_state.updater.auto_install_secs = None;
         self.auto_install_download_active = false;
+        self.update_unattended = false;
     }
 
     pub(super) fn action_dismiss_updater(&mut self) {
@@ -666,6 +754,7 @@ impl ClientUiBridge {
 #[cfg(test)]
 mod tests {
     use noxa_client_updater::{AppliedClientUpdate, UpdaterConfig, UpdaterEngine};
+    use noxa_ui::UiAction;
 
     use super::*;
     use crate::bridge::BridgeConfig;
@@ -690,13 +779,14 @@ mod tests {
     }
 
     /// The state while "client updating" is spoken.
-    fn announcing(in_call: bool) -> ClientUiBridge {
+    fn announcing(ends_call: bool) -> ClientUiBridge {
         let mut bridge = staged();
         bridge.cues.updating = true;
         bridge.ui_state.updater.phase = UpdaterPhase::Installing;
         bridge.update_restart = UpdateRestart::Announcing {
             until: Instant::now() + Duration::from_secs(60),
-            in_call,
+            by_user: ends_call,
+            ends_call,
         };
         bridge
     }
@@ -716,12 +806,15 @@ mod tests {
     }
 
     #[test]
-    fn a_call_that_begins_during_the_announcement_is_not_cut_off() {
+    fn a_private_call_that_begins_during_the_announcement_is_not_cut_off() {
         for accepted in [false, true] {
             let mut bridge = announcing(accepted);
             bridge.ui_state.servers = vec![noxa_ui::ServerTabState {
                 connected: true,
-                voice_channel_id: 7,
+                active_call: Some(noxa_ui::ActiveCallState {
+                    is_private_call: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
             }];
             bridge.poll_update_restart();
@@ -738,6 +831,41 @@ mod tests {
                     UpdaterPhase::ReadyToRestart
                 );
             }
+        }
+    }
+
+    /// What the server recommends is installed at once, also during a call.
+    #[tokio::test]
+    async fn a_recommended_update_needs_no_question_and_no_countdown() {
+        for (auto_install, restored) in [(true, false), (false, false), (true, true)] {
+            let mut bridge = staged();
+            let _ = (bridge.app).update_settings(|s| s.updates_auto_install = auto_install);
+            bridge.update_restored = restored;
+            bridge.ui_state.servers = vec![noxa_ui::ServerTabState {
+                connected: true,
+                ..Default::default()
+            }];
+            bridge.update_recommended = true;
+            let found = UpdateInfo {
+                available: true,
+                version: "v9.9.9".to_owned(),
+                url: "https://127.0.0.1:1/noxa-client.exe".to_owned(),
+                ..Default::default()
+            };
+            bridge.outcome_update_check_completed(bridge.update_check_seq, Ok(found), true);
+            if !auto_install || restored {
+                assert_eq!(bridge.ui_state().updater.phase, UpdaterPhase::Available);
+                assert_eq!(bridge.ui_state().updater.auto_install_secs, None);
+                continue;
+            }
+            assert_eq!(bridge.ui_state().dialog, DialogState::None);
+            assert_eq!(bridge.ui_state().updater.phase, UpdaterPhase::Downloading);
+
+            // The user works in another dialog; the restart does not ask either.
+            bridge.ui_state.dialog = DialogState::Settings;
+            bridge.outcome_update_download_completed(Ok(()));
+            assert!(bridge.cues.updating, "the restart runs");
+            assert_eq!(bridge.ui_state().updater.countdown_secs, None);
         }
     }
 
@@ -760,7 +888,8 @@ mod tests {
         let mut bridge = announcing(false);
         bridge.update_restart = UpdateRestart::Announcing {
             until: Instant::now(),
-            in_call: false,
+            by_user: false,
+            ends_call: false,
         };
         bridge
             .event_sender()
