@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use noxa_broadcast::{Broadcaster, CLIENT_BUFFER_SIZE, Error, Observers, build_snapshot};
+use noxa_broadcast::{
+    Broadcaster, CLIENT_BUFFER_BYTES, CLIENT_BUFFER_SIZE, Error, Observers, build_snapshot,
+};
 use noxa_state::{Channel, Client, Manager};
 
 #[tokio::test]
@@ -67,24 +69,24 @@ async fn register_broadcast_event_tap_and_close() {
 
     // Channel-scoped broadcast reaches only channel 1.
     b.broadcast_to_channel(1, b"hello");
-    assert_eq!(rx.recv().await.unwrap(), b"hello");
+    assert_eq!(*rx.recv().await.unwrap(), *b"hello");
     assert!(rx2.try_recv().is_err());
 
     // Event envelope compacts whitespace and HTML-escapes like Go's encoding/json.
     b.broadcast_event("ping", br#"{ "tag" : "<a>&b" }"#);
     let ev = rx.recv().await.unwrap();
     assert_eq!(
-        String::from_utf8(ev).unwrap(),
+        String::from_utf8(ev.to_vec()).unwrap(),
         r#"{"type":"ping","data":{"tag":"\u003ca\u003e\u0026b"}}"#
     );
     assert_eq!(
-        String::from_utf8(rx2.recv().await.unwrap()).unwrap(),
+        String::from_utf8(rx2.recv().await.unwrap().to_vec()).unwrap(),
         r#"{"type":"ping","data":{"tag":"\u003ca\u003e\u0026b"}}"#
     );
     // Empty payload marshals as null, matching Go's json.RawMessage(nil).
     b.broadcast_event("empty", b"");
     assert_eq!(
-        String::from_utf8(rx.recv().await.unwrap()).unwrap(),
+        String::from_utf8(rx.recv().await.unwrap().to_vec()).unwrap(),
         r#"{"type":"empty","data":null}"#
     );
     let _ = rx2.recv().await.unwrap();
@@ -527,4 +529,27 @@ fn unrecoverable_drop_without_runtime_still_marks_lossy() {
 
     assert_eq!(*overflowed.lock().unwrap(), vec!["c1".to_owned()]);
     assert!(resynced.lock().unwrap().is_empty());
+}
+
+/// Recipients share one copy, and a client that reads nothing keeps at most
+/// `CLIENT_BUFFER_BYTES`, however few events that is.
+#[tokio::test]
+async fn queue_shares_payloads_and_limits_bytes() {
+    let b = Broadcaster::new(None, Observers::default());
+    let (mut one, mut two) = (b.register("one").unwrap(), b.register("two").unwrap());
+    let big = noxa_broadcast::Payload::from(vec![7u8; CLIENT_BUFFER_BYTES / 4]);
+    for _ in 0..4 {
+        b.share_with_client("one", &big).unwrap();
+        b.share_with_client("two", &big).unwrap();
+    }
+    assert_eq!(b.share_with_client("one", &big), Err(Error::ChannelFull));
+    for rx in [&mut one, &mut two] {
+        assert!(std::sync::Arc::ptr_eq(&rx.recv().await.unwrap(), &big));
+    }
+    b.share_with_client("one", &big).unwrap();
+    while one.try_recv().is_ok() {}
+    // An event above the limit still gets through on its own.
+    b.broadcast_to_client("one", &vec![1; CLIENT_BUFFER_BYTES + 1])
+        .unwrap();
+    assert_eq!(b.broadcast_to_client("one", b"x"), Err(Error::ChannelFull));
 }

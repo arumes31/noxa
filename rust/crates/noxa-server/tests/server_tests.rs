@@ -279,7 +279,9 @@ impl ChatKeySealer for FakeChatKeySealer {
         }))
     }
 
-    async fn rotate_scope_key(&self, _scope: i64) {}
+    async fn rotate_scope_key(&self, _scope: i64) -> bool {
+        true
+    }
 }
 
 struct FakeBanAdmin(Vec<BanRecord>);

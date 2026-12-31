@@ -32,7 +32,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::deps::{BackendError, ChatKeySealer, ScopeKeyStore};
 use crate::hub::{
     Client, DispatchError, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,
-    ERR_CODE_UNAVAILABLE, GLOBAL_CHAT_SCOPE, ROLE_WRITE_CEILING, TcpServer,
+    ERR_CODE_UNAVAILABLE, GLOBAL_CHAT_SCOPE, TcpServer,
 };
 
 /// Maximum retired generations cached in RAM per scope (`maxArchivalGenerations`).
@@ -458,8 +458,8 @@ impl ChatKeySealer for ChatKeyManager {
         Ok(Some(ck))
     }
 
-    async fn rotate_scope_key(&self, scope: i64) {
-        let _ = self.rotate(scope).await;
+    async fn rotate_scope_key(&self, scope: i64) -> bool {
+        self.rotate(scope).await.is_ok()
     }
 }
 
@@ -830,46 +830,59 @@ impl TcpServer {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .chat_key_rotate_min_secs;
-        if window_secs <= 0 {
-            self.do_rotate_scope_key(channel_id).await;
+        if window_secs <= 0 && self.do_rotate_scope_key(channel_id).await {
             return;
         }
-        let already_pending = {
-            let mut pending = self.rot_pending.lock().unwrap_or_else(|e| e.into_inner());
-            !pending.insert(channel_id)
-        };
-        if already_pending {
+        let first = Duration::from_secs(window_secs.max(1) as u64);
+        let (srv, pending) = (Arc::clone(self), Arc::clone(&self.rot_pending));
+        self.rotate_until_done(&pending, channel_id, first, move || {
+            let srv = Arc::clone(&srv);
+            async move { srv.do_rotate_scope_key(channel_id).await }
+        });
+    }
+
+    /// Runs `rotate` after `delay` and again until it succeeds: with a rotation
+    /// left out, whoever left the channel would keep a valid key. A second call
+    /// for a scope that still waits joins the first one.
+    pub(crate) fn rotate_until_done<F, Fut>(
+        &self,
+        pending: &Arc<Mutex<HashSet<i64>>>,
+        scope: i64,
+        mut delay: Duration,
+        rotate: F,
+    ) where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = bool> + Send,
+    {
+        fn waits(pending: &Mutex<HashSet<i64>>) -> std::sync::MutexGuard<'_, HashSet<i64>> {
+            pending.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        if !waits(pending).insert(scope) {
             return;
         }
-        let weak = Arc::downgrade(self);
-        let delay = Duration::from_secs(window_secs as u64);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                tokio::time::sleep(delay).await;
-                if let Some(srv) = weak.upgrade() {
-                    srv.rot_pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&channel_id);
-                    // Nobody would get the new key while the policy changes.
-                    if let Some(authority) = srv.deps.authority.as_ref() {
-                        let _ = authority.wait_for_policy_change().await;
-                    }
-                    srv.do_rotate_scope_key(channel_id).await;
+        let pending = Arc::clone(pending);
+        let mut stop = self.stop_tx.subscribe();
+        tokio::spawn(async move {
+            let mut retry = Duration::from_secs(1);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = stop.wait_for(|&s| s) => return,
                 }
-            });
-        }
+                // A leave during the rotation needs another one.
+                waits(&pending).remove(&scope);
+                if rotate().await || !waits(&pending).insert(scope) {
+                    return;
+                }
+                tracing::warn!(scope, "chat key rotation failed; it is repeated");
+                delay = retry;
+                retry = (retry * 2).min(Duration::from_secs(30));
+            }
+        });
     }
 
     async fn deliver_rotated_scope_key(&self, client: &Client, channel_id: i64) {
         if self.is_stopping() {
-            return;
-        }
-        if self.deps.authority.is_some()
-            && self
-                .require_role_access(client, channel_id, &Capability::VIEW_CHANNEL)
-                .is_err()
-        {
             return;
         }
         let pub_key = self
@@ -884,50 +897,62 @@ impl TcpServer {
             return;
         }
         if let Ok(Some(ck)) = self.seal_current_scope_key(channel_id, &pub_key).await {
-            if self.deps.authority.is_some() {
-                let _action = client.lock_role_request().await;
-                if self.is_stopping()
-                    || client.session_revoked()
-                    || client.is_closed()
-                    || self
-                        .require_role_access(client, channel_id, &Capability::VIEW_CHANNEL)
-                        .is_err()
-                {
-                    return;
-                }
-                let _ = self
-                    .write_metadata_reply(client, MSG_CHANNEL_KEY, &ck)
-                    .await;
-            } else {
-                let _ = tokio::time::timeout(
-                    ROLE_WRITE_CEILING,
-                    self.write_message(client, MSG_CHANNEL_KEY, &ck),
-                )
-                .await;
-            }
+            self.deliver_sealed_key(client, channel_id, &ck).await;
         }
     }
 
+    /// Queues a rotated key for `client`, who must still see the channel. Waits
+    /// for a running policy change: without the key the client cannot write.
+    pub(crate) async fn deliver_sealed_key(&self, client: &Client, scope: i64, key: &ChannelKey) {
+        // Both are held until the key has its place in the line: somebody removed
+        // from the server meanwhile must not get it.
+        let _allowed = if self.deps.authority.is_some() {
+            let Some(policy) = self.lease_when_available(client).await else {
+                return;
+            };
+            let action = client.lock_role_request().await;
+            if self.is_stopping()
+                || client.session_revoked()
+                || client.is_closed()
+                || !policy
+                    .evaluator
+                    .evaluate(client.user_id(), scope, &Capability::VIEW_CHANNEL)
+                    .allowed
+            {
+                return;
+            }
+            Some((policy, action))
+        } else {
+            None
+        };
+        let _ = self
+            .write_metadata_reply(client, MSG_CHANNEL_KEY, key)
+            .await;
+    }
+
     /// Performs one scope key rotation and fans out the sealed generation to
-    /// remaining channel members and subscribers (`doRotateScopeKey`).
-    pub async fn do_rotate_scope_key(&self, channel_id: i64) {
+    /// remaining channel members and subscribers (`doRotateScopeKey`). Returns
+    /// `false` when the key could not be rotated and it must be tried again.
+    pub async fn do_rotate_scope_key(&self, channel_id: i64) -> bool {
         if self.is_stopping() || channel_id == 0 {
-            return;
+            return true;
         }
         let Some(sm) = self.deps.state.as_ref() else {
-            return;
+            return true;
         };
         if let Some(mgr) = self.chat_keys.as_ref() {
             if let Err(err) = mgr.rotate(channel_id).await {
                 tracing::warn!(channel_id, error = %err, "chat key rotation failed");
-                return;
+                return false;
             }
         } else if let Some(sealer) = self.deps.chat_key_sealer.as_ref()
             && sealer.configured()
         {
-            sealer.rotate_scope_key(channel_id).await;
+            if !sealer.rotate_scope_key(channel_id).await {
+                return false;
+            }
         } else {
-            return;
+            return true;
         }
 
         let mut seen = HashSet::new();
@@ -939,8 +964,11 @@ impl TcpServer {
                 recipients.push(client);
             }
         }
-        for client in self.channel_subscribers(channel_id).await {
-            if seen.insert(client.id()) {
+        // Unchecked: the delivery checks each one, once the policy is there.
+        for subscriber in sm.channel_subscribers(channel_id) {
+            if seen.insert(subscriber.client_id.clone())
+                && let Some(client) = self.client_by_id(&subscriber.client_id)
+            {
                 recipients.push(client);
             }
         }
@@ -965,6 +993,7 @@ impl TcpServer {
             }
         }
         tracing::debug!(channel_id, "chat key rotated");
+        true
     }
 
     /// Handles `MsgChatKeyRequest` (`handleChatKeyRequest` in `e2e.go`).
@@ -987,18 +1016,12 @@ impl TcpServer {
                     .await;
             }
         };
-        let _action_guard = if self.deps.authority.is_some() {
-            let guard = client.lock_role_request().await;
-            if let Err(err) =
+        if self.deps.authority.is_some()
+            && let Err(err) =
                 self.require_role_access(client, msg.channel_id, &Capability::READ_HISTORY)
-            {
-                drop(guard);
-                return self.send_role_error(client, origin, err).await;
-            }
-            Some(guard)
-        } else {
-            None
-        };
+        {
+            return self.send_role_error(client, origin, err).await;
+        }
         if msg.key_ids.is_empty() || msg.key_ids.len() > MAX_KEYS_PER_RESPONSE {
             return self
                 .send_error_for(
@@ -1083,8 +1106,20 @@ impl TcpServer {
                 Err(_) => bundle.refused.push(id),
             }
         }
-        self.write_message(client, MSG_CHAT_KEY_BUNDLE, &bundle)
-            .await
+        if self.deps.authority.is_none() {
+            return self
+                .write_message(client, MSG_CHAT_KEY_BUNDLE, &bundle)
+                .await;
+        }
+        self.write_if_allowed(
+            client,
+            origin,
+            bundle.channel_id,
+            &Capability::READ_HISTORY,
+            MSG_CHAT_KEY_BUNDLE,
+            &bundle,
+        )
+        .await
     }
 
     /// Handles `MsgPreKeyPublish` (`handlePreKeyPublish` in `prekeys.go`).
@@ -1377,6 +1412,7 @@ mod tests {
     use noxa_state::{Channel, Client as StateClient, Manager as StateManager};
     use noxa_store::ScopeKey;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::duplex;
 
     #[derive(Default)]
@@ -1559,7 +1595,7 @@ mod tests {
     async fn do_rotate_scope_key_rechecks_view_channel_after_async_seal() {
         use crate::deps::RoleAuthorityBackend;
         use noxa_authorization::RoleEvaluator;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicBool;
 
         struct ToggleAuth {
             allow: AtomicBool,
@@ -1617,8 +1653,9 @@ mod tests {
                     sealed_key: "sealed".to_string(),
                 }))
             }
-            async fn rotate_scope_key(&self, _: i64) {
+            async fn rotate_scope_key(&self, _: i64) -> bool {
                 self.rotations.fetch_add(1, Ordering::SeqCst);
+                true
             }
         }
 
@@ -1675,5 +1712,184 @@ mod tests {
             res.is_err(),
             "client whose VIEW_CHANNEL was revoked during async seal must not receive MSG_CHANNEL_KEY"
         );
+    }
+
+    /// A server where the owner sits in channel 10, and the owner's end of the line.
+    fn server_with_member(
+        sealer: Option<Arc<dyn ChatKeySealer>>,
+    ) -> (Arc<TcpServer>, Arc<Client>, tokio::io::DuplexStream) {
+        let state = Arc::new(StateManager::new());
+        state.add_channel(Channel {
+            channel_id: 10,
+            ..Default::default()
+        });
+        let server = TcpServer::new(
+            Config::default(),
+            Deps {
+                state: Some(Arc::clone(&state)),
+                authority: Some(Arc::new(StaticRoleAuthority::new(RolePolicy {
+                    revision: 1,
+                    owner_id: 1,
+                    everyone_id: 1,
+                    roles: vec![Role {
+                        id: 1,
+                        name: "@everyone".to_string(),
+                        ..Default::default()
+                    }],
+                    channels: vec![ChannelPolicy {
+                        channel_id: 10,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }))),
+                chat_key_sealer: sealer,
+                ..Default::default()
+            },
+        );
+        let (ours, theirs) = duplex(16 * 1024);
+        let client = Client::new(
+            "c-1".to_string(),
+            "127.0.0.1:1001".to_string(),
+            false,
+            String::new(),
+            "tls",
+            Some(Box::new(ours)),
+        );
+        client.set_identity("u1", "User1", 1, false);
+        client.set_x25519("key");
+        server.register_client(&client);
+        state.add_client(StateClient {
+            client_id: "c-1".to_string(),
+            unique_id: "u1".to_string(),
+            user_id: 1,
+            ..Default::default()
+        });
+        state.move_client("c-1", 10).unwrap();
+        (server, client, theirs)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_sealing_does_not_rotate_again() {
+        struct SlowSealer(AtomicUsize);
+        #[async_trait]
+        impl ChatKeySealer for SlowSealer {
+            fn configured(&self) -> bool {
+                true
+            }
+            async fn seal_current_for(
+                &self,
+                scope: i64,
+                key: &str,
+            ) -> Result<Option<ChannelKey>, BackendError> {
+                if key == "stuck" {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                Ok(Some(ChannelKey {
+                    channel_id: scope,
+                    key_id: 2,
+                    sealed_key: "sealed".to_string(),
+                }))
+            }
+            async fn rotate_scope_key(&self, _: i64) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+        let sealer = Arc::new(SlowSealer(Default::default()));
+        let (server, _client, mut line) = server_with_member(Some(Arc::clone(&sealer) as _));
+        // Sorts before "c-1"; its key is never sealed.
+        let (ours, _theirs) = tokio::io::duplex(1024);
+        let stuck = Client::new(
+            "a-1".to_string(),
+            "127.0.0.1:1002".to_string(),
+            false,
+            String::new(),
+            "tls",
+            Some(Box::new(ours)),
+        );
+        stuck.set_identity("u1", "User1", 1, false);
+        stuck.set_x25519("stuck");
+        server.register_client(&stuck);
+        let state = server.deps.state.as_ref().unwrap();
+        state.add_client(StateClient {
+            client_id: "a-1".to_string(),
+            ..Default::default()
+        });
+        state.move_client("a-1", 10).unwrap();
+        crate::content_ext::ChatContentExtension::new()
+            .rotate_and_redistribute_scope_key(&server, 10)
+            .await;
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert_eq!(sealer.0.load(Ordering::SeqCst), 1);
+        let frame = read_frame_limit_async(&mut line, 64 * 1024).await.unwrap();
+        assert_eq!(frame.msg_type, MSG_CHANNEL_KEY.raw());
+    }
+
+    /// What waits for a client that does not read is limited in time, counted
+    /// from the start, and in bytes.
+    #[tokio::test(start_paused = true)]
+    async fn queued_frames_have_a_common_deadline_and_a_byte_limit() {
+        let frame = |size| noxa_netproto::Frame::new(MSG_CHANNEL_KEY.raw(), vec![0; size]);
+        let (_server, client, _line) = server_with_member(None);
+        let _busy = client.wmu.lock().await;
+        client.queue_frame(frame(10), Duration::from_millis(1500));
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        assert!(!client.is_closed());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(client.is_closed(), "waited longer than its limit");
+
+        let (_server, client, _line) = server_with_member(None);
+        let _busy = client.wmu.lock().await;
+        // The subscriptions, then the tree of a large server, twice.
+        for size in [100, 2 << 20, 100, 2 << 20] {
+            client.queue_frame(frame(size), Duration::from_secs(5));
+        }
+        assert!(!client.is_closed(), "large trees are allowed");
+        for _ in 0..3 {
+            client.queue_frame(frame(200 << 10), Duration::from_secs(5));
+        }
+        assert!(client.is_closed(), "too much waits");
+    }
+
+    /// The time to wait for the turn and the time to write are one limit.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_does_not_wait_forever_for_its_turn() {
+        let (server, client, _line) = server_with_member(None);
+        let _busy = client.wmu.lock().await;
+        let key = ChannelKey::default();
+        let write = server.write_if_allowed(
+            &client,
+            noxa_netproto::MSG_CHAT_KEY_REQUEST,
+            10,
+            &Capability::VIEW_CHANNEL,
+            MSG_CHANNEL_KEY,
+            &key,
+        );
+        let limit = Duration::from_secs(60);
+        assert!(tokio::time::timeout(limit, write).await.unwrap().is_err());
+        assert!(client.is_closed());
+    }
+
+    /// A snapshot still waiting to be written must not hide a newer one.
+    #[tokio::test]
+    async fn a_waiting_snapshot_does_not_suppress_a_later_change() {
+        let (server, client, mut line) = server_with_member(None);
+        let state = server.deps.state.clone().unwrap();
+        let changed = br#"{"type":"status_changed","data":{}}"#;
+        let snapshot = || {
+            let policy = server.deps.authority.as_ref().unwrap().evaluator().unwrap();
+            server.role_broadcast_frame(&client, changed, &policy)
+        };
+        let busy = client.wmu.lock().await;
+        server.send_snapshot(&client).await.unwrap();
+        assert!(snapshot().is_none(), "the waiting one says the same");
+        state.set_status("c-1", "away", "");
+        assert!(snapshot().is_some());
+        drop(busy);
+        read_frame_limit_async(&mut line, 64 * 1024).await.unwrap();
+        client.flush_replies().await;
+        state.set_status("c-1", "", "");
+        assert!(snapshot().is_some(), "the client would keep \"away\"");
     }
 }

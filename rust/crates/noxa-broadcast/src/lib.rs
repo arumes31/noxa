@@ -10,7 +10,7 @@ pub use snapshot::{
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
@@ -20,6 +20,34 @@ use tokio::sync::{Notify, mpsc};
 /// Per-client outbound channel capacity. When a policy change ends, all chat
 /// that waited for it arrives at once; Go's 16 entries lost some of it.
 pub const CLIENT_BUFFER_SIZE: usize = 256;
+
+/// Bytes that may wait for one client. A single larger event still goes into an
+/// empty queue.
+pub const CLIENT_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// One event, shared by the queues of all its recipients.
+pub type Payload = Arc<[u8]>;
+
+/// The receiving end of a client's queue.
+#[derive(Debug)]
+pub struct Receiver {
+    rx: mpsc::Receiver<Payload>,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl Receiver {
+    pub async fn recv(&mut self) -> Option<Payload> {
+        let payload = self.rx.recv().await?;
+        self.bytes.fetch_sub(payload.len(), Ordering::AcqRel);
+        Some(payload)
+    }
+
+    pub fn try_recv(&mut self) -> Result<Payload, mpsc::error::TryRecvError> {
+        let payload = self.rx.try_recv()?;
+        self.bytes.fetch_sub(payload.len(), Ordering::AcqRel);
+        Ok(payload)
+    }
+}
 
 /// Default grace period before a stuck full queue triggers overflow.
 pub const DEFAULT_OVERFLOW_GRACE: Duration = Duration::from_secs(2);
@@ -74,7 +102,8 @@ struct QueueState {
 }
 
 struct ClientQueue {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<Payload>,
+    bytes: Arc<AtomicUsize>,
     cancel: Arc<Notify>,
     dropped: AtomicU64,
     state: Mutex<QueueState>,
@@ -136,7 +165,7 @@ impl Broadcaster {
         *self.inner.overflow_grace.write().expect("lock") = grace;
     }
 
-    pub fn register(&self, client_id: &str) -> Result<mpsc::Receiver<Vec<u8>>, Error> {
+    pub fn register(&self, client_id: &str) -> Result<Receiver, Error> {
         let mut reg = self.inner.registry.write().expect("lock");
         if reg.closed {
             return Err(Error::Closed);
@@ -145,10 +174,12 @@ impl Broadcaster {
             return Err(Error::AlreadyRegistered);
         }
         let (tx, rx) = mpsc::channel(CLIENT_BUFFER_SIZE);
+        let bytes = Arc::new(AtomicUsize::new(0));
         reg.clients.insert(
             client_id.to_owned(),
             Arc::new(ClientQueue {
                 tx,
+                bytes: Arc::clone(&bytes),
                 cancel: Arc::new(Notify::new()),
                 dropped: AtomicU64::new(0),
                 state: Mutex::new(QueueState {
@@ -158,7 +189,7 @@ impl Broadcaster {
                 }),
             }),
         );
-        Ok(rx)
+        Ok(Receiver { rx, bytes })
     }
 
     pub fn unregister(&self, client_id: &str) {
@@ -180,6 +211,7 @@ impl Broadcaster {
             return;
         };
         let members = sm.channel_members(channel_id);
+        let payload = &Payload::from(payload);
         let depths = {
             let reg = self.inner.registry.read().expect("lock");
             if reg.closed {
@@ -200,6 +232,11 @@ impl Broadcaster {
     }
 
     pub fn broadcast_to_client(&self, client_id: &str, payload: &[u8]) -> Result<(), Error> {
+        self.share_with_client(client_id, &payload.into())
+    }
+
+    /// Like [`Self::broadcast_to_client`], without a copy for each recipient.
+    pub fn share_with_client(&self, client_id: &str, payload: &Payload) -> Result<(), Error> {
         let _send_guard = self.inner.send_mu.lock().expect("lock");
         let (sent, depth) = {
             let reg = self.inner.registry.read().expect("lock");
@@ -253,6 +290,7 @@ impl Broadcaster {
             return;
         }
         wrapped.push(b'}');
+        let wrapped = Payload::from(wrapped);
 
         let _send_guard = self.inner.send_mu.lock().expect("lock");
         let tap = self.inner.registry.read().expect("lock").tap.clone();
@@ -319,9 +357,21 @@ impl Broadcaster {
         reg: &Registry,
         queue: &Arc<ClientQueue>,
         client_id: &str,
-        payload: &[u8],
+        payload: &Payload,
     ) -> (bool, Option<usize>) {
-        match queue.tx.try_send(payload.to_vec()) {
+        // `send_mu` is held, so only the receiver changes the number meanwhile.
+        let waiting = queue.bytes.load(Ordering::Acquire);
+        if waiting > 0 && waiting + payload.len() > CLIENT_BUFFER_BYTES {
+            self.note_drop(reg, queue, client_id, payload);
+            return (false, Some(CLIENT_BUFFER_SIZE));
+        }
+        // Counted before the receiver can subtract it.
+        queue.bytes.fetch_add(payload.len(), Ordering::AcqRel);
+        let sent = queue.tx.try_send(Arc::clone(payload));
+        if sent.is_err() {
+            queue.bytes.fetch_sub(payload.len(), Ordering::AcqRel);
+        }
+        match sent {
             Ok(()) => {
                 queue.state.lock().expect("lock").sent += 1;
                 self.inner.delivered.fetch_add(1, Ordering::SeqCst);
@@ -431,7 +481,8 @@ async fn watch_overflow(
             let mut st = queue.state.lock().expect("lock");
             let progressed = st.sent != sent;
             sent = st.sent;
-            let full = queue.tx.capacity() == 0;
+            let full = queue.tx.capacity() == 0
+                || queue.bytes.load(Ordering::Acquire) >= CLIENT_BUFFER_BYTES;
             let lossy = st.lossy;
             if !full {
                 st.watching = false;

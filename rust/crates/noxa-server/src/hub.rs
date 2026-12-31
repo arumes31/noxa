@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,7 +29,7 @@ use noxa_tlscert::Certificate as TlsCertificate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::budget::{
     DEFAULT_GUEST_SESSIONS_PER_ADDRESS, MAX_PREAUTH_AUTH_REQUESTS, PreauthAdmission,
@@ -98,6 +98,10 @@ pub const METADATA_WRITE_CEILING: Duration = Duration::from_millis(1500);
 
 /// Committed reply write ceiling (5 seconds, `acknowledgements.go`).
 pub const COMMITTED_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long clients stay connected while the role policy cannot be read. They
+/// are closed between one and two times this.
+const POLICY_OUTAGE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Converts a `SystemTime` to Go's `noxa_gocompat_time::Time`.
 #[must_use]
@@ -300,12 +304,13 @@ struct ClientMutable {
     pow: PowState,
     close_cause: Option<ControlCloseReason>,
     read_close: Option<ControlCloseReason>,
+    /// Digest of the snapshot that was queued last.
     last_snapshot_digest: Option<[u8; 32]>,
-    staged_snapshot_digest: Option<[u8; 32]>,
 }
 
 /// Connected control-channel client session (`Client` in `tcp.go`).
 pub struct Client {
+    me: Weak<Client>,
     remote_addr: String,
     remote_ip: String,
     remote_addr_fn: Option<Arc<dyn Fn() -> SocketAddr + Send + Sync>>,
@@ -324,6 +329,8 @@ pub struct Client {
     gone_tx: watch::Sender<bool>,
     request_budget: SessionRequestBudget,
     pub(crate) wmu: ContextMutex,
+    replies_queued: AtomicBool,
+    queued_bytes: AtomicUsize,
     writer: tokio::sync::Mutex<Option<BoxedAsyncWrite>>,
     role_action_mu: Arc<tokio::sync::RwLock<()>>,
     /// The packet side of `role_action_mu`. Media packets try this fence only,
@@ -369,7 +376,8 @@ impl Client {
         let remote_ip = noxa_auth::host_only(&remote_addr).to_string();
         let (close_tx, _) = watch::channel(false);
         let (gone_tx, _) = watch::channel(false);
-        let client = Arc::new(Self {
+        let client = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             remote_addr,
             remote_ip,
             remote_addr_fn,
@@ -388,6 +396,8 @@ impl Client {
             gone_tx,
             request_budget: SessionRequestBudget::new(),
             wmu: ContextMutex::new(),
+            replies_queued: AtomicBool::new(false),
+            queued_bytes: AtomicUsize::new(0),
             writer: tokio::sync::Mutex::new(writer),
             role_action_mu: Arc::new(tokio::sync::RwLock::new(())),
             media_fence: tokio::sync::RwLock::new(()),
@@ -440,7 +450,6 @@ impl Client {
                 close_cause: None,
                 read_close: None,
                 last_snapshot_digest: None,
-                staged_snapshot_digest: None,
             }),
         });
         client.note_read_wait();
@@ -1381,6 +1390,65 @@ impl Client {
         }
     }
 
+    /// Fixes the frame's place in the write order now and writes it in a task of
+    /// its own, so a client that does not read holds up nobody who has the policy
+    /// lease or `role_metadata_mu`. The connection is closed when the frame is not
+    /// written `ceiling` after this call, or when too much waits already.
+    pub(crate) fn queue_frame(&self, frame: Frame, ceiling: Duration) {
+        let Some(client) = self.me.upgrade() else {
+            return;
+        };
+        // A large frame counts as a quarter only, so that the tree of a big server
+        // and what is sent along with it always fit: at most four of them wait.
+        let size = frame
+            .payload
+            .len()
+            .min(noxa_broadcast::CLIENT_BUFFER_BYTES / 4);
+        let waiting = self.queued_bytes.fetch_add(size, Ordering::AcqRel);
+        if waiting + size > noxa_broadcast::CLIENT_BUFFER_BYTES {
+            self.queued_bytes.fetch_sub(size, Ordering::AcqRel);
+            self.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
+            self.close_connection();
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + ceiling;
+        self.replies_queued.store(true, Ordering::Release);
+        let turn = self.wmu.queue();
+        tokio::spawn(async move {
+            if let Ok(_turn) = tokio::time::timeout_at(deadline, turn).await {
+                let _ = client
+                    .write_frame_with_timeout(
+                        &frame,
+                        deadline.duration_since(tokio::time::Instant::now()),
+                    )
+                    .await;
+            } else {
+                client.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
+                client.close_connection();
+            }
+            client.queued_bytes.fetch_sub(size, Ordering::AcqRel);
+        });
+    }
+
+    pub(crate) fn queue_message<T: WireEncode>(
+        &self,
+        mt: MessageType,
+        msg: &T,
+        ceiling: Duration,
+    ) -> Result<(), DispatchError> {
+        let frame = encode(mt, msg).map_err(|e| DispatchError::Protocol(e.to_string()))?;
+        self.queue_frame(frame, ceiling);
+        Ok(())
+    }
+
+    /// Waits for the queued frames. The read loop does so after each request, or
+    /// a client could pile up answers it never reads.
+    pub(crate) async fn flush_replies(&self) {
+        if self.replies_queued.swap(false, Ordering::AcqRel) {
+            self.wmu.queue().await;
+        }
+    }
+
     /// Signals connection close so the read loop, ping loop, and writer exit promptly.
     /// Drops the underlying write half immediately if it is not currently locked.
     pub fn close_connection(&self) {
@@ -1420,31 +1488,13 @@ impl Client {
         let _ = rx.wait_for(|&gone| gone).await;
     }
 
-    pub(crate) fn stage_snapshot_digest(&self, digest: [u8; 32]) -> bool {
+    /// Remembers the snapshot the client gets next; `false` when it is the one it
+    /// got last. Call it under the lock that also covers the place in the write
+    /// order. A frame that is not written ends the connection or is followed by a
+    /// full snapshot, so the digest needs no confirmation.
+    pub(crate) fn record_snapshot_digest(&self, digest: [u8; 32]) -> bool {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if st.last_snapshot_digest == Some(digest) {
-            return false;
-        }
-        st.staged_snapshot_digest = Some(digest);
-        true
-    }
-
-    pub(crate) fn stage_snapshot_digest_unconditional(&self, digest: [u8; 32]) {
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        st.staged_snapshot_digest = Some(digest);
-    }
-
-    pub(crate) fn commit_staged_snapshot(&self) {
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(d) = st.staged_snapshot_digest.take() {
-            st.last_snapshot_digest = Some(d);
-        }
-    }
-
-    pub(crate) fn record_snapshot_digest(&self, digest: [u8; 32]) {
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        st.last_snapshot_digest = Some(digest);
-        st.staged_snapshot_digest = None;
+        st.last_snapshot_digest.replace(digest) != Some(digest)
     }
 }
 
@@ -1499,7 +1549,7 @@ pub struct TcpServer {
     pub(crate) links: DeviceLinks,
     pub(crate) device_sessions: DeviceSessionIndex,
     pub(crate) chat_keys: Option<Arc<ChatKeyManager>>,
-    pub(crate) rot_pending: Mutex<HashSet<i64>>,
+    pub(crate) rot_pending: Arc<Mutex<HashSet<i64>>>,
     pub(crate) olm_budget: OlmBudgets,
     pub(crate) olm_doorbell: OlmDoorbells,
     pub(crate) media_seats: MediaSeatTracker,
@@ -1570,7 +1620,7 @@ impl TcpServer {
             links: DeviceLinks::new(),
             device_sessions: DeviceSessionIndex::new(),
             chat_keys,
-            rot_pending: Mutex::new(HashSet::new()),
+            rot_pending: Arc::new(Mutex::new(HashSet::new())),
             olm_budget: OlmBudgets::new(),
             olm_doorbell: OlmDoorbells::new(),
             media_seats: MediaSeatTracker::new(),
@@ -2036,6 +2086,32 @@ impl TcpServer {
         Ok(lease)
     }
 
+    /// Waits until the policy is there again. Closes the client and returns
+    /// `None` when that takes too long, at a random moment so that not everybody
+    /// reconnects at once. (Go skipped the event and the client missed it.)
+    pub(crate) async fn lease_when_available(&self, client: &Client) -> Option<RolePolicyLease> {
+        let mut spread = [0u8; 2];
+        let _ = getrandom::fill(&mut spread);
+        let patience = POLICY_OUTAGE_LIMIT
+            + POLICY_OUTAGE_LIMIT.mul_f64(f64::from(u16::from_le_bytes(spread)) / 65536.0);
+        let give_up = tokio::time::Instant::now() + patience;
+        loop {
+            // A waiting lease must not outlast the patience, or everybody
+            // would leave together when its own limit passes.
+            match tokio::time::timeout_at(give_up, self.lease_role_session(client)).await {
+                Ok(Ok(policy)) => return Some(policy),
+                _ if client.is_closed() || self.is_stopping() => return None,
+                Ok(Err(AuthzError::DeadlineExceeded | AuthzError::Unavailable(_))) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    self.close_overflowed_client(&client.id());
+                    return None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn require_role_access(
         &self,
         client: &Client,
@@ -2115,15 +2191,55 @@ impl TcpServer {
             .await
     }
 
+    /// Queues a small reply; safe under the policy lease and `role_metadata_mu`.
     pub async fn write_metadata_reply<T: WireEncode>(
         &self,
         client: &Client,
         mt: MessageType,
         msg: &T,
     ) -> Result<(), DispatchError> {
+        client.queue_message(mt, msg, METADATA_WRITE_CEILING)
+    }
+
+    /// Sends what the client may only see with `capability`, checked again after
+    /// the work for it: the right may have been taken away meanwhile.
+    pub(crate) async fn write_if_allowed<T: WireEncode>(
+        &self,
+        client: &Client,
+        origin: MessageType,
+        channel_id: i64,
+        capability: &Capability,
+        mt: MessageType,
+        msg: &T,
+    ) -> Result<(), DispatchError> {
         let frame = encode(mt, msg).map_err(|e| DispatchError::Protocol(e.to_string()))?;
-        self.write_frame_with_ceiling(client, &frame, METADATA_WRITE_CEILING)
-            .await
+        let turn = match self.lease_role_session(client).await {
+            Ok(policy)
+                if [capability, &Capability::VIEW_CHANNEL].iter().all(|c| {
+                    policy
+                        .evaluator
+                        .evaluate(client.user_id(), channel_id, c)
+                        .allowed
+                }) =>
+            {
+                Ok(client.wmu.queue())
+            }
+            Ok(_) => Err(AuthzError::RoleForbidden),
+            Err(err) => Err(err),
+        };
+        match turn {
+            Ok(turn) => {
+                let deadline = tokio::time::Instant::now() + ROLE_WRITE_CEILING;
+                let Ok(_turn) = tokio::time::timeout_at(deadline, turn).await else {
+                    client.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
+                    client.close_connection();
+                    return Err(DispatchError::WriteTimeout);
+                };
+                let left = deadline.duration_since(tokio::time::Instant::now());
+                client.write_frame_with_timeout(&frame, left).await
+            }
+            Err(err) => self.send_role_error(client, origin, err).await,
+        }
     }
 
     pub async fn write_committed_reply<T: WireEncode>(
@@ -2165,17 +2281,13 @@ impl TcpServer {
         code: u16,
         message: &str,
     ) -> Result<(), DispatchError> {
-        self.write_message(
-            client,
-            MSG_ERROR,
-            &WireError {
-                code,
-                message: message.to_string(),
-                origin_type: origin.raw(),
-                ..Default::default()
-            },
-        )
-        .await
+        let err = WireError {
+            code,
+            message: message.to_string(),
+            origin_type: origin.raw(),
+            ..Default::default()
+        };
+        client.queue_message(MSG_ERROR, &err, ROLE_WRITE_CEILING)
     }
 
     pub async fn send_metadata_error_for(
@@ -2396,9 +2508,8 @@ impl TcpServer {
             serde_json::to_vec(&snapshot).map_err(|e| DispatchError::Protocol(e.to_string()))?;
         let digest = snapshot_digest(&mut snapshot);
         let frame = Frame::new(MSG_SNAPSHOT.raw(), payload);
-        self.write_frame_with_ceiling(client, &frame, METADATA_WRITE_CEILING)
-            .await?;
         client.record_snapshot_digest(digest);
+        client.queue_frame(frame, METADATA_WRITE_CEILING);
         Ok(())
     }
 
@@ -2492,7 +2603,7 @@ impl TcpServer {
     pub(crate) fn spawn_broadcast_writer(
         &self,
         client: Arc<Client>,
-        mut rx: mpsc::Receiver<Vec<u8>>,
+        mut rx: noxa_broadcast::Receiver,
     ) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
@@ -2501,7 +2612,7 @@ impl TcpServer {
         let role_mode = self.deps.authority.is_some();
         handle.spawn(async move {
             let mut close_rx = client.subscribe_closed();
-            let mut next: Option<Vec<u8>> = None;
+            let mut next: Option<noxa_broadcast::Payload> = None;
             loop {
                 if *close_rx.borrow() {
                     return;
@@ -2536,7 +2647,7 @@ impl TcpServer {
                 if !role_mode {
                     // Legacy / no-authority mode: deliver every queued event in order without
                     // coalescing or discarding consecutive structural events.
-                    let frame = Frame::new(MSG_EVENT.raw(), payload);
+                    let frame = Frame::new(MSG_EVENT.raw(), payload.to_vec());
                     let deadline = Instant::now() + ROLE_WRITE_CEILING;
                     let Some(_guard) = client.wmu.lock_timeout(ROLE_WRITE_CEILING).await else {
                         client.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
@@ -2624,13 +2735,10 @@ impl TcpServer {
 
         // A policy change delays the event; without the wait it would be lost.
         // A client whose queue fills up meanwhile is closed and reconnects.
-        let policy = loop {
-            match self.lease_role_session(client).await {
-                Err(AuthzError::DeadlineExceeded) if !client.is_closed() => {}
-                policy => break policy,
-            }
+        let Some(policy) = self.lease_when_available(client).await else {
+            return false;
         };
-        let _meta = if metadata {
+        let meta = if metadata {
             Some(self.role_metadata_mu.lock().await)
         } else {
             None
@@ -2638,28 +2746,23 @@ impl TcpServer {
         if client.session_revoked() || client.is_closed() {
             return false;
         }
-        let evaluator = match policy.as_ref() {
-            Ok(policy) => &policy.evaluator,
-            // As in Go: an event that cannot be checked is not skipped silently.
-            // The client reconnects and loads what it missed.
-            Err(_) => {
-                self.close_overflowed_client(&client.id());
-                return false;
-            }
-        };
         let Some(frame) = self
-            .role_broadcast_frame_async(client, payload, evaluator)
+            .role_broadcast_frame_async(client, payload, &policy.evaluator)
             .await
         else {
             return true;
         };
+        // Whatever is decided from here on is written after this frame.
+        let turn = client.wmu.queue();
+        drop(meta);
+        drop(policy);
         let ceiling = if metadata {
             METADATA_WRITE_CEILING
         } else {
             ROLE_WRITE_CEILING
         };
         let deadline = Instant::now() + ceiling;
-        let Some(_guard) = client.wmu.lock_timeout(ceiling).await else {
+        let Ok(_guard) = tokio::time::timeout(ceiling, turn).await else {
             if metadata && snapshot_recovers(&client.id(), payload) {
                 self.request_resync(&client.id());
                 return true;
@@ -2676,17 +2779,10 @@ impl TcpServer {
             self.close_overflowed_client(&client.id());
             return false;
         }
-        if client
+        client
             .write_frame_with_timeout(&frame, remaining)
             .await
-            .is_err()
-        {
-            return false;
-        }
-        if frame.msg_type == MSG_SNAPSHOT.raw() {
-            client.commit_staged_snapshot();
-        }
-        true
+            .is_ok()
     }
 
     pub(crate) fn build_decorated_role_snapshot(
@@ -2718,7 +2814,7 @@ impl TcpServer {
         snap
     }
 
-    /// Always encodes a filtered, presence-decorated snapshot and stages its digest
+    /// Always encodes a filtered, presence-decorated snapshot and records its digest
     /// without suppressing unchanged digests (`roleSnapshotFullFrame` in Go).
     fn role_snapshot_full_frame(
         &self,
@@ -2728,7 +2824,7 @@ impl TcpServer {
         let mut snap = self.build_decorated_role_snapshot(client, evaluator);
         let digest = snapshot_digest(&mut snap);
         let payload = serde_json::to_vec(&snap).ok()?;
-        client.stage_snapshot_digest_unconditional(digest);
+        client.record_snapshot_digest(digest);
         Some(Frame::new(MSG_SNAPSHOT.raw(), payload))
     }
 
@@ -2741,10 +2837,10 @@ impl TcpServer {
     ) -> Option<Frame> {
         let mut snap = self.build_decorated_role_snapshot(client, evaluator);
         let digest = snapshot_digest(&mut snap);
-        if !client.stage_snapshot_digest(digest) {
+        let payload = serde_json::to_vec(&snap).ok()?;
+        if !client.record_snapshot_digest(digest) {
             return None;
         }
-        let payload = serde_json::to_vec(&snap).ok()?;
         Some(Frame::new(MSG_SNAPSHOT.raw(), payload))
     }
 
@@ -3132,11 +3228,7 @@ impl TcpServer {
         } else {
             Frame::new(MSG_EVENT.raw(), payload.to_vec())
         };
-        self.write_frame_with_ceiling(client, &frame, ROLE_WRITE_CEILING)
-            .await?;
-        if frame.msg_type == MSG_SNAPSHOT.raw() {
-            client.commit_staged_snapshot();
-        }
+        client.queue_frame(frame, ROLE_WRITE_CEILING);
         Ok(())
     }
 

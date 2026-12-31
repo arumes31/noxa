@@ -603,10 +603,13 @@ impl ChatKeySealer for ChatKeyManager {
         Ok(Some(ck))
     }
 
-    async fn rotate_scope_key(&self, scope: i64) {
-        if let Err(err) = self.rotate(scope).await {
-            tracing::warn!(scope, error = %err, "rotating scope chat key failed");
-        }
+    async fn rotate_scope_key(&self, scope: i64) -> bool {
+        self.rotate(scope)
+            .await
+            .inspect_err(
+                |err| tracing::warn!(scope, error = %err, "rotating scope chat key failed"),
+            )
+            .is_ok()
     }
 }
 

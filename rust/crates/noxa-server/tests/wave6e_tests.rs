@@ -4052,7 +4052,7 @@ async fn hidden_member_broadcast_routing_and_move_cleanup_with_scope_key_rotatio
         server.own_moves.last_move(&member.cid).unwrap().channel_id,
         0
     );
-    let home_ev = String::from_utf8(admin_rx.try_recv().unwrap()).unwrap();
+    let home_ev = String::from_utf8(admin_rx.try_recv().unwrap().to_vec()).unwrap();
     assert!(home_ev.contains("user_moved"));
     while admin_rx.try_recv().is_ok() {}
     while viewer_rx.try_recv().is_ok() {}
@@ -4073,7 +4073,7 @@ async fn hidden_member_broadcast_routing_and_move_cleanup_with_scope_key_rotatio
     )
     .await
     .unwrap();
-    let voice_admin_ev = String::from_utf8(admin_rx.try_recv().unwrap()).unwrap();
+    let voice_admin_ev = String::from_utf8(admin_rx.try_recv().unwrap().to_vec()).unwrap();
     assert!(voice_admin_ev.contains("member_voice_changed"));
     assert!(
         viewer_rx.try_recv().is_err(),
@@ -4094,7 +4094,7 @@ async fn hidden_member_broadcast_routing_and_move_cleanup_with_scope_key_rotatio
     .unwrap();
     let mut admin_events = Vec::new();
     while let Ok(raw) = admin_rx.try_recv() {
-        admin_events.push(String::from_utf8(raw).unwrap());
+        admin_events.push(String::from_utf8(raw.to_vec()).unwrap());
     }
     assert!(admin_events.iter().any(|e| e.contains("kicked")));
     assert!(

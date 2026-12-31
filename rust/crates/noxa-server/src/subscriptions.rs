@@ -279,7 +279,7 @@ impl TcpServer {
                     .allowed
             })
             .collect();
-        self.write_message(
+        self.write_metadata_reply(
             client,
             MSG_SUBSCRIPTION_STATE,
             &SubscriptionState { channel_ids: ids },
@@ -337,6 +337,7 @@ impl TcpServer {
         ) else {
             return;
         };
+        let guarded = noxa_broadcast::Payload::from(guarded);
         let mut recipients = BTreeSet::new();
         if channel_id == 0 {
             for sc in sm.list_clients() {
@@ -359,7 +360,7 @@ impl TcpServer {
                     Err(AuthzError::RoleForbidden)
                 )
             {
-                let _ = bc.broadcast_to_client(&client.id(), &guarded);
+                let _ = bc.share_with_client(&client.id(), &guarded);
             }
         }
     }

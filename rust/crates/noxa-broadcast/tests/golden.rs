@@ -150,8 +150,8 @@ async fn golden() {
                 let rx = receivers.get_mut(id).unwrap();
                 let mut msgs = Vec::new();
                 while let Ok(msg) = rx.try_recv() {
-                    if msg != b"filler" {
-                        msgs.push(String::from_utf8(msg).unwrap());
+                    if *msg != *b"filler" {
+                        msgs.push(String::from_utf8(msg.to_vec()).unwrap());
                     }
                 }
                 format!("drain\t{id}\t{}", msgs.join("|"))

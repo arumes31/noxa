@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::hmac;
@@ -58,6 +59,24 @@ impl ContextMutex {
             .ok()?
             .ok()?;
         Some(ContextMutexGuard { _permit: permit })
+    }
+
+    /// Takes a place in the waiting line now; the returned future waits for its
+    /// turn. Whoever asks later gets the mutex later, so locks that protect the
+    /// order of writes can be given back before the wait.
+    pub fn queue(&self) -> impl Future<Output = ContextMutexGuard> + Send + use<> {
+        // Unconstrained: a used-up task budget would skip the place in the line.
+        let mut turn = Box::pin(tokio::task::unconstrained(self.sem.clone().acquire_owned()));
+        let first = turn.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        async move {
+            let permit = match first {
+                Poll::Ready(permit) => permit,
+                Poll::Pending => turn.await,
+            };
+            ContextMutexGuard {
+                _permit: permit.expect("ContextMutex semaphore is never closed"),
+            }
+        }
     }
 
     /// Attempts to acquire the mutex immediately without waiting.

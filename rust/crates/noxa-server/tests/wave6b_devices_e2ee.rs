@@ -4399,8 +4399,9 @@ async fn coderabbit_scope_key_rechecks_authz_after_seal_and_sealer_precedence() 
                 sealed_key: "sealed".to_string(),
             }))
         }
-        async fn rotate_scope_key(&self, _scope: i64) {
+        async fn rotate_scope_key(&self, _scope: i64) -> bool {
             self.rotations.fetch_add(1, Ordering::SeqCst);
+            true
         }
     }
 
