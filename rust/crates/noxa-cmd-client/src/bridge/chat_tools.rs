@@ -113,6 +113,8 @@ pub(super) struct ChatTools {
     recording_run: u64,
     playback_run: u64,
     recording: Option<Recording>,
+    /// Tab and conversation that the running or finished recording belongs to.
+    recording_place: Option<(String, ConversationKey)>,
     /// Ratchet IDs of own direct messages, which an edit or delete names.
     pub(super) logical_ids: HashMap<(String, u64), String>,
     /// The voice message last played: tab, attachment, file.
@@ -180,7 +182,6 @@ pub enum ChatOutcome {
     },
     Recording {
         run: u64,
-        tab_id: String,
         event: VoiceNoteEvent,
     },
     Playback {
@@ -629,9 +630,7 @@ impl ClientUiBridge {
                     }
                 }
             }
-            ChatOutcome::Recording { run, tab_id, event } => {
-                self.recording_event(run, &tab_id, event);
-            }
+            ChatOutcome::Recording { run, event } => self.recording_event(run, event),
             ChatOutcome::Playback { run, tab_id, event } => {
                 self.playback_event(run, &tab_id, event);
             }
@@ -1118,8 +1117,38 @@ impl ClientUiBridge {
         }
     }
 
+    /// A recording belongs to the conversation where it was made. Leaving that
+    /// conversation, its dialog or its server ends and deletes it, so nothing
+    /// is recorded unseen or sent to another place.
+    pub(super) fn end_left_recording(&mut self) {
+        let Some(place) = &self.chat_tools.recording_place else {
+            return;
+        };
+        if self.recorder_open() && self.visible_target().as_ref() == Some(place) {
+            return;
+        }
+        let tab_id = place.0.clone();
+        self.discard_recording();
+        if let Some(srv) = self.chat_tab_mut(&tab_id)
+            && matches!(srv.composer_panel, ComposerPanel::Voice(_))
+        {
+            srv.composer_panel = ComposerPanel::None;
+        }
+        self.push_toast(
+            "Voice message discarded",
+            "You left the conversation while recording.",
+            ToastTone::Info,
+        );
+    }
+
+    fn recorder_open(&self) -> bool {
+        self.ui_state
+            .active_server()
+            .is_some_and(|s| matches!(s.composer_panel, ComposerPanel::Voice(_)))
+    }
+
     fn start_recording(&mut self) {
-        let Some((tab_id, _)) = self.visible_target() else {
+        let Some(place) = self.visible_target() else {
             return;
         };
         self.discard_recording();
@@ -1129,9 +1158,9 @@ impl ClientUiBridge {
             CaptureSettings::from_settings(&self.app.get_settings(), ChannelAudio::default());
         let report = self.reporter();
         let started = self.chat_tools.voice.record(settings, move |event| {
-            let tab_id = tab_id.clone();
-            report.try_send(ChatOutcome::Recording { run, tab_id, event });
+            report.try_send(ChatOutcome::Recording { run, event });
         });
+        self.chat_tools.recording_place = started.is_ok().then_some(place);
         if let Some(recorder) = self.recorder() {
             *recorder = match started {
                 Ok(()) => VoiceRecorder {
@@ -1147,18 +1176,9 @@ impl ClientUiBridge {
         }
     }
 
-    fn recording_event(&mut self, run: u64, tab_id: &str, event: VoiceNoteEvent) {
+    fn recording_event(&mut self, run: u64, event: VoiceNoteEvent) {
+        self.end_left_recording();
         if run != self.chat_tools.recording_run {
-            return;
-        }
-        // The dialog is gone: another conversation or server is open. The
-        // microphone must not keep running unseen.
-        let active = self
-            .ui_state
-            .active_server()
-            .is_some_and(|s| s.tab_id == tab_id);
-        if !active || self.recorder().is_none() {
-            self.discard_recording();
             return;
         }
         let mut finished = None;
@@ -1192,6 +1212,7 @@ impl ClientUiBridge {
 
     fn discard_recording(&mut self) {
         self.chat_tools.recording_run += 1;
+        self.chat_tools.recording_place = None;
         self.chat_tools.voice.discard();
         if self.chat_tools.recording.take().is_some() {
             self.chat_tools.voice.stop_playback();
@@ -1204,9 +1225,6 @@ impl ClientUiBridge {
         };
         self.stop_voice();
         let run = self.chat_tools.recording_run;
-        let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) else {
-            return;
-        };
         let playing = self
             .recorder()
             .is_some_and(|r| r.phase == RecorderPhase::Playing);
@@ -1223,8 +1241,7 @@ impl ClientUiBridge {
                 .voice
                 .play(file, 0, &output.device_id, output.volume, move |event| {
                     if !matches!(event, VoiceNoteEvent::Position { .. }) {
-                        let tab_id = tab_id.clone();
-                        report.try_send(ChatOutcome::Recording { run, tab_id, event });
+                        report.try_send(ChatOutcome::Recording { run, event });
                     }
                 });
         if let Some(recorder) = self.recorder() {
@@ -1237,13 +1254,11 @@ impl ClientUiBridge {
 
     /// The recording leaves like any other file, with progress and retry.
     fn send_recording(&mut self) {
-        let Some((tab_id, conversation)) = self.visible_target() else {
+        self.end_left_recording();
+        let Some(recording) = self.chat_tools.recording.take() else {
             return;
         };
-        if self.recorder().is_none() {
-            return;
-        }
-        let Some(recording) = self.chat_tools.recording.take() else {
+        let Some((tab_id, conversation)) = self.chat_tools.recording_place.take() else {
             return;
         };
         self.chat_tools.voice.stop_playback();
@@ -1487,6 +1502,78 @@ mod tests {
         let text = encode_peaks(&[0.0, 0.5, 1.0, 2.0]);
         assert_eq!(text, "Ag__");
         assert_eq!(decode_peaks(&text), [12, 51, 100, 100]);
+    }
+
+    fn bridge_with_recording() -> ClientUiBridge {
+        let host = Arc::new(crate::host::HeadlessWindowHost::default());
+        let mut bridge = ClientUiBridge::new(crate::bridge::BridgeConfig::with_host(host));
+        bridge.ui_state.servers = ["a", "b"]
+            .map(|id| ServerTabState {
+                tab_id: id.to_owned(),
+                active_channel_id: 1,
+                composer_panel: ComposerPanel::Voice(VoiceRecorder {
+                    phase: RecorderPhase::Ready,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .into();
+        bridge.ui_state.active_server_idx = 0;
+        let conversation = ConversationKey::Channel(1);
+        bridge.chat_tools.recording_place = Some(("a".to_owned(), conversation));
+        bridge.chat_tools.recording = Some(Recording {
+            ogg: Arc::from(*b"OggS"),
+            duration_ms: 900,
+            peaks: vec![1.0],
+        });
+        bridge
+    }
+
+    #[tokio::test]
+    async fn a_voice_message_only_goes_where_it_was_recorded() {
+        let mut bridge = bridge_with_recording();
+        bridge.action_chat_tool(ChatToolAction::SendRecording);
+        let sent = &bridge.ui_state.servers[0].uploads;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].conversation, ConversationKey::Channel(1));
+
+        // Another server, with its own recorder open.
+        let mut bridge = bridge_with_recording();
+        bridge.ui_state.active_server_idx = 1;
+        bridge.action_chat_tool(ChatToolAction::SendRecording);
+        assert!(bridge.ui_state.servers.iter().all(|s| s.uploads.is_empty()));
+
+        // Another channel of the same server.
+        let mut bridge = bridge_with_recording();
+        bridge.ui_state.servers[0].active_channel_id = 2;
+        bridge.action_chat_tool(ChatToolAction::SendRecording);
+        assert!(bridge.ui_state.servers[0].uploads.is_empty());
+    }
+
+    #[tokio::test]
+    async fn leaving_the_conversation_ends_the_recording() {
+        type Leave = fn(&mut ClientUiBridge);
+        let ways: [Leave; 4] = [
+            |b| b.ui_state.active_server_idx = 1,
+            |b| b.ui_state.servers[0].active_channel_id = 2,
+            |b| b.ui_state.servers[0].composer_panel = ComposerPanel::None,
+            |b| drop(b.ui_state.servers.remove(0)),
+        ];
+        for leave in ways {
+            let mut bridge = bridge_with_recording();
+            bridge.drain_events();
+            assert!(bridge.chat_tools.recording.is_some());
+            let run = bridge.chat_tools.recording_run;
+            leave(&mut bridge);
+            bridge.drain_events();
+            assert!(bridge.chat_tools.recording.is_none());
+            // Late events of the ended recording change nothing.
+            assert_ne!(bridge.chat_tools.recording_run, run);
+            // Back at the first server, nothing is left to send.
+            bridge.ui_state.active_server_idx = 0;
+            bridge.action_chat_tool(ChatToolAction::SendRecording);
+            assert!(bridge.ui_state.servers.iter().all(|s| s.uploads.is_empty()));
+        }
     }
 
     #[test]
