@@ -102,8 +102,16 @@ pub struct MemberEntry {
     pub voice_channel_id: i64,
     pub muted: bool,
     #[serde(default)]
+    pub self_muted: bool,
+    #[serde(default)]
     pub server_muted: bool,
     pub deafened: bool,
+    #[serde(default)]
+    pub self_deafened: bool,
+    #[serde(default)]
+    pub server_deafened: bool,
+    #[serde(default)]
+    pub voice_revision: i64,
     pub speaking: bool,
     pub streaming: bool,
     pub watching_stream: bool,

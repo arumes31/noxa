@@ -279,6 +279,10 @@ controls! {
         |c| c.bridge.dispatch_ui_action(UiAction::SetUserBlocked { unique_id: text("uid-other"), blocked: true }), Changes("disk.settings.json");
     UiAction::OpenBlockedPeople, UiAction::OpenBlockedPeople, none, Changes("ui.dialog");
     UiAction::ToggleServerMuteMember { .. }, UiAction::ToggleServerMuteMember { client_id: text(OTHER), muted: true }, none, Sends(MSG_MEMBER_VOICE_SET);
+    UiAction::ToggleServerDeafenMember { .. }, UiAction::ToggleServerDeafenMember { client_id: text(OTHER), deafened: true }, none, Sends(MSG_MEMBER_VOICE_SET);
+    UiAction::OpenServerInfo, UiAction::OpenServerInfo, none, Changes("ui.server_info.version");
+    UiAction::OpenClientInfo { .. }, UiAction::OpenClientInfo { client_id: text(OTHER), unique_id: text("uid-other"), nickname: text("Other") }, none, Changes("ui.client_info.error");
+    UiAction::SaveUserNote { .. }, UiAction::SaveUserNote { unique_id: text("uid-other"), note: text("Squad lead") }, none, Changes("disk.settings.json");
     UiAction::DeleteChannelPrompt { .. }, UiAction::DeleteChannelPrompt { channel_id: CHANNEL, channel_name: text("Lobby") }, none, Changes("ui.dialog");
     UiAction::CopyText(_), UiAction::CopyText(text("copied")), none, Changes("clipboard");
     UiAction::ToggleCompactMode, UiAction::ToggleCompactMode, none, Changes("disk.settings.json");

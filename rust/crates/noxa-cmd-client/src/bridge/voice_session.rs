@@ -319,6 +319,27 @@ impl Target {
             Self::Test(_) => None,
         }
     }
+
+    /// Received microphone tracks of every connection; a group call has one per peer.
+    fn mic_tracks(&self) -> Vec<noxa_ui::PeerAudioStats> {
+        let all = match self {
+            Self::Voice(handle) => vec![handle.stats().borrow().clone()],
+            Self::Call(handle) => handle.stats().borrow().values().cloned().collect(),
+            #[cfg(test)]
+            Self::Test(_) => Vec::new(),
+        };
+        all.iter()
+            .flat_map(|s| s.tracks.iter())
+            .filter(|t| !t.client.is_empty() && matches!(t.slot, None | Some(Slot::Mic)))
+            .map(|t| noxa_ui::PeerAudioStats {
+                client_id: t.client.clone(),
+                packets_received: t.packets_received,
+                packets_lost: t.packets_lost.max(0) as u64,
+                jitter_ms: t.jitter_ms,
+                bitrate_bps: t.bitrate,
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1667,9 +1688,12 @@ impl Actor {
                         }
                         return;
                     }
-                    // Publish `Playing` BEFORE spawning the playback worker so an
-                    // immediate `OutputFailed` event transitions back to `Idle`
-                    // without being overwritten by `Ok(())`.
+                    // Stop any prior playback worker BEFORE publishing `Playing`
+                    // so a double-click's previous worker cannot emit
+                    // `PlaybackFinished` and reset the new playback's phase to `Idle`,
+                    // while publishing `Playing` before spawning the new worker keeps
+                    // an immediate `OutputFailed` from being overwritten by `Ok(())`.
+                    mic.stop_playback();
                     {
                         let ui = &mut lock(&shared).status.ui.mic_check;
                         ui.phase = MicCheckPhase::Playing;
@@ -1738,8 +1762,11 @@ impl Actor {
                 status.key_epoch = keys.epoch;
                 ui.key_failures = keys.failed.iter().map(|f| f.principal.clone()).collect();
             }
-            if let Some(stats) = session.target.as_ref().and_then(Target::stats) {
-                ui.network = network(&stats);
+            if let Some(target) = &session.target {
+                if let Some(stats) = target.stats() {
+                    ui.network = network(&stats);
+                }
+                ui.peer_stats = target.mic_tracks();
             }
         }
         if let (Some(engine), Some(session)) = (&self.engine, &self.session) {

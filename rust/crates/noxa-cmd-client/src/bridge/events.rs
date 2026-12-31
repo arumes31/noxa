@@ -14,8 +14,9 @@ use noxa_client::runtime::EventSink;
 use noxa_client_updater::UpdateInfo;
 use noxa_netproto::{
     AuditLogResponse, BanListResponse, ChannelInviteResult, ChatHistoryResponse,
-    ConversationResult, DeviceInfo, PollState, RoleChannelResult, RoleChannelState, RoleState,
-    SpokenNameData, WebhookResult,
+    ClientInfoResponse, ConversationResult, DeviceInfo, MemberVoiceState, PollState,
+    RoleChannelResult, RoleChannelState, RoleState, ServerInfoResponse, SpokenNameData,
+    WebhookResult,
 };
 use noxa_ui::{
     ActiveCallState, ConversationKey, ReplyPreview, ScreenShareSourceItem, UpdaterPhase,
@@ -368,6 +369,30 @@ pub enum BridgeAsyncOutcome {
         tab_id: String,
         message_id: u64,
         result: Result<PollState, String>,
+    },
+    ServerInfoLoaded {
+        tab_id: String,
+        seq: u64,
+        server: Result<Box<ServerInfoResponse>, String>,
+        self_info: Option<Result<Box<ClientInfoResponse>, String>>,
+    },
+    ClientInfoLoaded {
+        tab_id: String,
+        client_id: String,
+        seq: u64,
+        result: Result<Box<ClientInfoResponse>, String>,
+    },
+    InspectedMemberInfoLoaded {
+        tab_id: String,
+        client_id: String,
+        seq: u64,
+        result: Result<Box<ClientInfoResponse>, String>,
+    },
+    MemberVoiceUpdated {
+        tab_id: String,
+        title: String,
+        success_msg: String,
+        result: Result<MemberVoiceState, String>,
     },
 }
 

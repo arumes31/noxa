@@ -128,6 +128,20 @@ pub enum UiAction {
         client_id: String,
         muted: bool,
     },
+    ToggleServerDeafenMember {
+        client_id: String,
+        deafened: bool,
+    },
+    OpenServerInfo,
+    OpenClientInfo {
+        client_id: String,
+        unique_id: String,
+        nickname: String,
+    },
+    SaveUserNote {
+        unique_id: String,
+        note: String,
+    },
     DeleteChannelPrompt {
         channel_id: i64,
         channel_name: String,
@@ -459,6 +473,30 @@ impl fmt::Debug for UiAction {
                 .debug_struct("ToggleServerMuteMember")
                 .field("client_id", client_id)
                 .field("muted", muted)
+                .finish(),
+            Self::ToggleServerDeafenMember {
+                client_id,
+                deafened,
+            } => f
+                .debug_struct("ToggleServerDeafenMember")
+                .field("client_id", client_id)
+                .field("deafened", deafened)
+                .finish(),
+            Self::OpenServerInfo => f.write_str("OpenServerInfo"),
+            Self::OpenClientInfo {
+                client_id,
+                unique_id,
+                nickname,
+            } => f
+                .debug_struct("OpenClientInfo")
+                .field("client_id", client_id)
+                .field("unique_id", unique_id)
+                .field("nickname", nickname)
+                .finish(),
+            Self::SaveUserNote { unique_id, .. } => f
+                .debug_struct("SaveUserNote")
+                .field("unique_id", unique_id)
+                .field("note", &"[REDACTED]")
                 .finish(),
             Self::DeleteChannelPrompt {
                 channel_id,

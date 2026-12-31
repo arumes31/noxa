@@ -46,12 +46,13 @@ pub use model::{
     AdminPanelState, AdminRoleEntry, AdminTab, AttachmentContent, AttachmentItem, AttachmentSource,
     AttachmentView, AuditLogEntry, BAN_DURATIONS, BanEntry, BlockedPerson, CallConnectionPhase,
     CenterViewMode, ChannelAccessState, ChannelFormKind, ChannelFormState, ChannelKind,
-    ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerDraft,
-    ComposerPanel, ComposerScope, ConfirmDialogState, ConnectSplashState, ConnectionOverlayState,
-    ConnectionQuality, ConversationKey, DeliveryReceipt, DialogState, DiscussionMode,
-    DiscussionsPanel, DmConversationItem, E2eeBadgeState, EmojiPanel, EncryptionDetails,
-    EncryptionDialog, FailedSend, FileKey, FileSortColumn, IdentityBackupFile, LinkPreviews,
-    LinkedDeviceEntry, LocalIdentityItem, LoginErrorField, LoginFormState,
+    ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ChatToolAction, ClientInfoDialogState,
+    ClientVoiceStatsView, ComposerDraft, ComposerPanel, ComposerScope, ConfirmDialogState,
+    ConnectSplashState, ConnectionHistorySample, ConnectionOverlayState, ConnectionQuality,
+    ConversationKey, DeliveryReceipt, DialogState, DiscussionMode, DiscussionsPanel,
+    DmConversationItem, E2eeBadgeState, EmojiPanel, EncryptionDetails, EncryptionDialog,
+    FailedSend, FileKey, FileSortColumn, IdentityBackupFile, LinkPreviews, LinkedDeviceEntry,
+    LocalIdentityItem, LoginErrorField, LoginFormState, MAX_CONNECTION_HISTORY_SAMPLES,
     MAX_INLINE_PICTURE_BYTES, MAX_MODERATION_REASON_BYTES, MAX_SHORT_MESSAGE_BYTES, MAX_TOASTS,
     MemberEntry, ModerationDialog, ModerationKind, ModerationRights, NativeHotkeyCapture,
     NewWebhook, NotificationEntry, OlderMessages, OwnStatus, PasswordChange, PendingAttachment,
@@ -59,13 +60,15 @@ pub use model::{
     PollItem, PollOptionItem, PresenceStatus, PreviewContent, PreviewEntry, PreviewKey,
     PreviewProvider, PreviewState, PreviewTarget, ReactionChip, RecorderPhase, ReplyPreview,
     RulesPrompt, SafetyNumberTarget, SaveState, ScreenSharePickerState, ScreenShareSourceItem,
-    SearchHit, SearchScopeTab, ServerEmoji, ServerTabState, SettingsDraft, SettingsTab,
-    StageLayout, StageSideTab, StatusDialog, StatusExpiry, StreamQuality, ToastItem, ToastTone,
-    TofuPrompt, UiAction, UiState, UnifiedSearchState, UpdateIntroState, UpdaterBannerState,
+    SearchHit, SearchScopeTab, ServerEmoji, ServerInfoDialogState, ServerOverviewView,
+    ServerTabState, ServerTrafficSummaryView, SettingsDraft, SettingsTab, StageLayout,
+    StageSideTab, StatusDialog, StatusExpiry, StreamQuality, ToastItem, ToastTone, TofuPrompt,
+    TrafficCountsView, UiAction, UiState, UnifiedSearchState, UpdateIntroState, UpdaterBannerState,
     UpdaterPhase, UploadItem, VideoPlayer, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary,
-    VoicePlayback, VoiceRecorder, WebhookEntry, format_stream_stats, is_picture_name,
-    is_safe_http_url, message_previews, message_wants_preview, record_emoji_use, safe_clamp_f32,
-    safe_unit_f32, sanitize_display_text, sanitize_multiline_text, server_initial,
+    VoicePlayback, VoiceRecorder, WebhookEntry, format_bitrate, format_bytes, format_duration,
+    format_stream_stats, format_transport, is_picture_name, is_safe_http_url, message_previews,
+    message_wants_preview, record_emoji_use, safe_clamp_f32, safe_unit_f32, sanitize_display_text,
+    sanitize_multiline_text, server_initial,
 };
 pub use shell::NoxaUiShell;
 pub use theme::{
@@ -76,8 +79,8 @@ pub use theme::{
 pub use views::chat::poll_options;
 pub use views::login::redact_error_secrets;
 pub use voice_model::{
-    AudioDeviceItem, MicCheckPhase, MicCheckState, MicrophoneState, VoiceAction, VoiceNetwork,
-    VoiceUiState,
+    AudioDeviceItem, MicCheckPhase, MicCheckState, MicrophoneState, PeerAudioStats, VoiceAction,
+    VoiceNetwork, VoiceUiState,
 };
 pub use widgets::{
     BadgeTone, ButtonVariant, ContextMenuItem, Icon, badge_pill, button, button_enabled,
