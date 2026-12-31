@@ -145,12 +145,10 @@ pub(super) fn identity_entry_to_ui(entry: IdentityEntry) -> LocalIdentityItem {
 }
 use super::voice_session::Command as VoiceCommand;
 
-/// Leaves out the shortcuts whose function does not exist here
-/// (`whisper_reply_hotkey`, `hotkey_zen`).
+/// Leaves out the shortcut whose function does not exist here.
 pub(super) fn supported_hotkey_settings(settings: &Settings) -> Settings {
     let mut filtered = settings.clone();
     filtered.whisper_reply_hotkey.clear();
-    filtered.hotkey_zen.clear();
     filtered
 }
 
@@ -164,6 +162,9 @@ fn validate_settings_before_save(next: &Settings) -> Result<(), String> {
     }
     if let Err(err) = validate_hotkey_spec(&normalized.hotkey_compact) {
         return Err(format!("compact hotkey: {err}"));
+    }
+    if let Err(err) = validate_hotkey_spec(&normalized.hotkey_zen) {
+        return Err(format!("zen hotkey: {err}"));
     }
     if !normalized.accent_color.is_empty() && !valid_overlay_color(&normalized.accent_color) {
         return Err("custom accent color must be #RRGGBB (e.g. #34d9ef)".to_owned());
@@ -327,6 +328,10 @@ impl ClientUiBridge {
                     "mute_toggle" => self.dispatch_ui_action(UiAction::ToggleMicMute),
                     "deafen_toggle" => self.dispatch_ui_action(UiAction::ToggleDeafen),
                     "compact_toggle" => self.action_toggle_compact_mode(false),
+                    // The usual keys are also "redo" in a text field.
+                    "zen_toggle" if !self.is_typing_in_window() => {
+                        self.ui_state.zen_mode = !self.ui_state.zen_mode;
+                    }
                     _ => {}
                 }
             }
@@ -347,6 +352,7 @@ impl ClientUiBridge {
                         "mute_toggle" => "Mute toggle",
                         "deafen_toggle" => "Deafen toggle",
                         "compact_toggle" => "Compact mode",
+                        "zen_toggle" => "Zen mode",
                         other => other,
                     };
                     let toast_body = format!("{label} hotkey could not be registered: {msg}");
@@ -1355,7 +1361,7 @@ mod tests {
         let filtered = supported_hotkey_settings(&s);
         assert_eq!(filtered.hotkey_ptt, "Space");
         assert_eq!(filtered.hotkey_compact, "Ctrl+Shift+C");
-        assert!(filtered.hotkey_zen.is_empty());
+        assert_eq!(filtered.hotkey_zen, "Ctrl+Shift+Z");
         assert!(filtered.whisper_reply_hotkey.is_empty());
     }
 
@@ -2303,6 +2309,31 @@ mod tests {
         );
         bridge.dispatch_ui_action(UiAction::SetHotkeyRecording(false));
         assert!(!bridge.ui_state().settings_draft.hotkeys_suspended);
+        let repaint_ctx = Arc::clone(&bridge.repaint_ctx);
+        let mut press_zen = || {
+            bridge.apply_hotkey_event(HotkeyEvent::Triggered("zen_toggle".to_owned()));
+            bridge.ui_state().zen_mode
+        };
+        assert!(press_zen());
+        assert!(!press_zen());
+        // The key belongs to a text field that has the focus, but only while
+        // the window has it too.
+        let ctx = egui::Context::default();
+        let frame = |focused| {
+            let raw = egui::RawInput {
+                focused,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ui| ui.text_edit_singleline(&mut String::new()).request_focus());
+        };
+        *repaint_ctx.lock().unwrap() = Some(ctx.clone());
+        frame(true);
+        frame(true);
+        assert!(!press_zen());
+        frame(false);
+        assert!(press_zen());
+        assert!(!press_zen());
+        *repaint_ctx.lock().unwrap() = None;
 
         // 5. SaveSettings rejects an ungranted changed download_folder via FileGrantStore.
         let mut ungranted = bridge.app().get_settings();

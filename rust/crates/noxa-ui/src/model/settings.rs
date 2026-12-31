@@ -66,7 +66,7 @@ impl SettingsTab {
                 "Camera selection, frame rate, background effects, and low-bandwidth mode."
             }
             Self::HotkeysPtt => {
-                "Global push-to-talk, mute, deafen, compact, and whisper reply bindings."
+                "Global push-to-talk, mute, deafen, compact, zen, and whisper reply bindings."
             }
             Self::AppearanceThemes => {
                 "Color theme, custom accent, typography, reduced motion, and chat layout."

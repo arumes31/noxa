@@ -533,6 +533,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_chat_behind_the_zen_mode_is_not_being_read() {
+        let mut bridge = bridge();
+        news(&mut bridge, 1, "bob", 1);
+        let srv = &mut bridge.ui_state.servers[0];
+        srv.active_dm_id = Some("g".to_owned());
+        srv.center_mode = CenterViewMode::DirectMessages;
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        *bridge.repaint_ctx.lock().unwrap() = Some(ctx);
+        assert!(bridge.is_reading_dm(TAB, "g"));
+        bridge.ui_state.zen_mode = true;
+        assert!(!bridge.is_reading_dm(TAB, "g"));
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_read_position_counts_only_once_the_server_took_it() {
         let mut bridge = bridge();
         news(&mut bridge, 7, "bob", 1);

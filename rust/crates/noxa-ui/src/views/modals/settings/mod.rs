@@ -162,6 +162,11 @@ pub(super) fn validate_draft_settings(s: &noxa_client::Settings) -> Result<(), S
     {
         return Err(format!("compact hotkey: {err}"));
     }
+    if let Err(err) =
+        noxa_client::security::hotkeyspec::validate_hotkey_spec(&normalized.hotkey_zen)
+    {
+        return Err(format!("zen hotkey: {err}"));
+    }
     if !normalized.accent_color.is_empty()
         && !noxa_client::valid_overlay_color(&normalized.accent_color)
     {
@@ -410,6 +415,11 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         tab: SettingsTab::HotkeysPtt,
         title: "Compact mode hotkey",
         keywords: "compact window hotkey shortcut kompakt",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::HotkeysPtt,
+        title: "Zen mode hotkey",
+        keywords: "zen focus quiet hotkey shortcut ruhe",
     },
     // Appearance & Themes
     SettingSearchEntry {

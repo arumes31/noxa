@@ -262,6 +262,14 @@ impl ClientUiBridge {
         ctx.as_ref().is_some_and(|c| c.input(|i| i.focused))
     }
 
+    /// Whether a text field of the window in front takes the keys.
+    pub(super) fn is_typing_in_window(&self) -> bool {
+        let ctx = self.repaint_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let typing = ctx.as_ref().is_some_and(|c| c.text_edit_focused());
+        drop(ctx);
+        typing && self.is_window_focused()
+    }
+
     fn with_speech<R>(
         &mut self,
         act: impl FnOnce(&mut SpeechQueue, &SpeechContext<'_>, &mut Vec<SpeechOutput>) -> R,

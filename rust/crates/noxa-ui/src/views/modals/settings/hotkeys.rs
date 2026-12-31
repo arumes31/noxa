@@ -15,6 +15,7 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
     s.hotkey_mute = def.hotkey_mute;
     s.hotkey_deafen = def.hotkey_deafen;
     s.hotkey_compact = def.hotkey_compact;
+    s.hotkey_zen = def.hotkey_zen;
 }
 
 enum CapturedHotkey {
@@ -574,6 +575,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
     let mute_err = draft.hotkey_errors.get("mute_toggle").cloned();
     let deafen_err = draft.hotkey_errors.get("deafen_toggle").cloned();
     let compact_err = draft.hotkey_errors.get("compact_toggle").cloned();
+    let zen_err = draft.hotkey_errors.get("zen_toggle").cloned();
     let s = &mut draft.settings;
     let recording_id = &mut draft.recording_hotkey_id;
     let awaiting_release = &mut draft.awaiting_hotkey_release;
@@ -691,6 +693,31 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
                     registration_error: compact_err.as_deref(),
                 },
                 &mut s.hotkey_compact,
+                recording_id,
+                awaiting_release,
+                capture_notice,
+                native,
+            ) {
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Zen mode hotkey",
+        "Show only the channels and the voice controls, like View → Zen mode.",
+        |ui| {
+            if hotkey_input_with_validation(
+                ui,
+                theme,
+                HotkeyRowCtx {
+                    id: "hk-zen",
+                    hint: "Unbound",
+                    label: "Zen hotkey",
+                    registration_error: zen_err.as_deref(),
+                },
+                &mut s.hotkey_zen,
                 recording_id,
                 awaiting_release,
                 capture_notice,
