@@ -3,13 +3,14 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use noxa_authorization::{Capability, Role, RolePolicy};
 use noxa_cmd_client::bridge::{BridgeAsyncOutcome, BridgeEvent};
 use noxa_netproto::{
-    ChannelInviteResult, MSG_CHANNEL_INVITE_REQUEST, MSG_CHANNEL_INVITE_RESULT, MSG_ERROR,
+    ChannelInviteResult, Frame, MSG_CHANNEL_INVITE_REQUEST, MSG_CHANNEL_INVITE_RESULT, MSG_ERROR,
     MSG_ROLE_BAN_REMOVE, MSG_ROLE_BAN_REMOVED, MSG_ROLE_CHANGE, MSG_ROLE_CHANGE_RESULT,
     MSG_WEBHOOK_REQUEST, MSG_WEBHOOK_RESULT, RoleBanRemoved, RoleChangeResult, RoleState,
     WebhookEntry, WebhookResult, encode,
@@ -204,25 +205,40 @@ async fn a_new_webhook_belongs_to_the_channel_on_screen() {
         .active_server_mut()
         .unwrap()
         .active_channel_id = CHANNEL;
+    // The list has the webhook once it was created, as on the real server.
+    let created = AtomicBool::new(false);
+    let answer = move |frame: &Frame| {
+        let request: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
+        let mut result = WebhookResult {
+            action: request["action"].as_str().unwrap().to_owned(),
+            channel_id: CHANNEL,
+            ..Default::default()
+        };
+        if result.action == "create" {
+            created.store(true, Ordering::SeqCst);
+            result.id = 3;
+            result.token = "t".repeat(43);
+        } else if created.load(Ordering::SeqCst) {
+            result.hooks = vec![WebhookEntry {
+                id: 3,
+                channel_id: CHANNEL,
+                name: "ci".to_owned(),
+                ..Default::default()
+            }];
+        }
+        encode(MSG_WEBHOOK_RESULT, &result).unwrap()
+    };
+    server
+        .script
+        .on(MSG_WEBHOOK_REQUEST, Reply::With(Box::new(answer)));
     let b = &mut client.bridge;
     b.dispatch_ui_action(UiAction::OpenAdminPanel(AdminTab::Webhooks));
-    let created = WebhookResult {
-        action: "create".to_owned(),
-        channel_id: CHANNEL,
-        id: 3,
-        token: "t".repeat(43),
-        ..Default::default()
-    };
     let script = Arc::clone(&server.script);
     client
         .until("the webhook list", 10, move |_| {
             script.count(MSG_WEBHOOK_REQUEST) == 1
         })
         .await;
-    let created = encode(MSG_WEBHOOK_RESULT, &created).unwrap();
-    server
-        .script
-        .on(MSG_WEBHOOK_REQUEST, Reply::Answer(created));
     // A click on a notification can open another channel behind the dialog.
     client
         .bridge
@@ -249,24 +265,6 @@ async fn a_new_webhook_belongs_to_the_channel_on_screen() {
     assert_eq!(request["channel_id"], CHANNEL);
 
     // The refreshed list arrives while the other channel is open.
-    let list = WebhookResult {
-        action: "list".to_owned(),
-        channel_id: CHANNEL,
-        hooks: vec![WebhookEntry {
-            id: 3,
-            channel_id: CHANNEL,
-            name: "ci".to_owned(),
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let loaded = BridgeAsyncOutcome::WebhooksLoaded {
-        tab_id: tab.clone(),
-        channel_id: CHANNEL,
-        result: Ok(list),
-    };
-    let sender = client.bridge.event_sender();
-    sender.try_send(BridgeEvent::AsyncOutcome(loaded)).unwrap();
     client
         .until("the new webhook", 10, |b| {
             let hooks = &b.ui_state().admin_panel.webhooks;
@@ -274,12 +272,7 @@ async fn a_new_webhook_belongs_to_the_channel_on_screen() {
         })
         .await;
 
-    // The answer with the token can come after the refreshed list.
-    client
-        .until("the token", 20, |b| {
-            b.ui_state().admin_panel.new_webhook.is_some()
-        })
-        .await;
+    assert!(client.bridge.ui_state().admin_panel.new_webhook.is_some());
 
     // A second one waits, so that it cannot replace this token.
     let before = server.script.count(MSG_WEBHOOK_REQUEST);
@@ -301,6 +294,7 @@ async fn a_new_webhook_belongs_to_the_channel_on_screen() {
     assert!(client.bridge.ui_state().admin_panel.new_webhook.is_none());
 
     // An answer after the dialog was closed does not bring a token back.
+    let sender = client.bridge.event_sender();
     let late = |tab_id: &str| {
         BridgeEvent::AsyncOutcome(BridgeAsyncOutcome::WebhookCreated {
             tab_id: tab_id.to_owned(),

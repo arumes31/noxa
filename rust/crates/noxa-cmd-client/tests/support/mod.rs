@@ -48,6 +48,8 @@ pub fn temp_dir(prefix: &str) -> PathBuf {
 pub enum Reply {
     Silence,
     Answer(Frame),
+    /// Answers by the content of the request.
+    With(Box<dyn Fn(&Frame) -> Frame + Send>),
 }
 
 /// Records every request that reaches the server and answers as scripted.
@@ -84,6 +86,7 @@ impl ExtensionDispatcher for Script {
             .push((msg_type, frame.payload.clone()));
         let answer = match self.replies.lock().unwrap().get(&msg_type) {
             Some(Reply::Answer(frame)) => Some(frame.clone()),
+            Some(Reply::With(answer)) => Some(answer(frame)),
             Some(Reply::Silence) => return Ok(true),
             None => None,
         };
