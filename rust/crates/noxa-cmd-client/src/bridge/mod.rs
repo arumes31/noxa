@@ -20,6 +20,8 @@ mod files;
 mod groups;
 mod helpers;
 mod invite_links;
+#[cfg(test)]
+mod live_server_tests;
 mod moderation;
 mod notifications;
 mod polls;
