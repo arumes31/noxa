@@ -97,6 +97,8 @@ fn member_hover_status(member: &MemberEntry) -> &'static str {
         "Microphone muted"
     } else if member.streaming {
         "Streaming live"
+    } else if member.priority_speaker {
+        "Priority speaker"
     } else if member.speaking {
         "Speaking"
     } else if member.voice_channel_id > 0 {
@@ -1136,6 +1138,18 @@ pub fn render(
                                                     );
                                                     right_x -= 20.0;
                                                 }
+                                                if member.priority_speaker {
+                                                    paint_icon(
+                                                        ui,
+                                                        Icon::Speaker,
+                                                        Rect::from_center_size(
+                                                            pos2(right_x - 8.0, m_rect.center().y),
+                                                            Vec2::splat(15.0),
+                                                        ),
+                                                        c.accent,
+                                                    );
+                                                    right_x -= 20.0;
+                                                }
                                                 if member.streaming {
                                                     let live_r = Rect::from_center_size(
                                                         pos2(right_x - 22.0, m_rect.center().y),
@@ -2154,6 +2168,7 @@ fn render_voice_dock(
                 ),
             };
 
+            let priority = srv.members.iter().any(|m| m.is_self && m.priority_speaker);
             let safe_nick = sanitize_display_text(&srv.nickname);
             let self_key = srv
                 .members
@@ -2508,6 +2523,16 @@ fn render_voice_dock(
                                     enabled: true,
                                 },
                                 ContextMenuItem {
+                                    id: "priority".to_owned(),
+                                    label: if priority {
+                                        "Stop being priority speaker".to_owned()
+                                    } else {
+                                        "Become priority speaker".to_owned()
+                                    },
+                                    danger: false,
+                                    enabled: priority || srv.voice_channel_id > 0,
+                                },
+                                ContextMenuItem {
                                     id: "diag".to_owned(),
                                     label: "Voice diagnostics…".to_owned(),
                                     danger: false,
@@ -2527,6 +2552,13 @@ fn render_voice_dock(
                                         call.low_bandwidth = !call.low_bandwidth;
                                     }
                                     actions.push(UiAction::ToggleLowBandwidth);
+                                }
+                                "priority" => {
+                                    actions.push(UiAction::Voice(
+                                        crate::voice_model::VoiceAction::SetPrioritySpeaker(
+                                            !priority,
+                                        ),
+                                    ));
                                 }
                                 "diag" => actions.push(UiAction::OpenVoiceDiagnostics),
                                 _ => {}

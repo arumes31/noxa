@@ -304,6 +304,37 @@ async fn three_people_call_over_relays_and_one_hangs_up() {
     assert_eq!(seen.closed, None);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_unblocks_the_other_talks_to_them_again() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let server = Arc::new(Server::default());
+    let turn = Turn::start(Vec::new()).await;
+    let two = call_of(&["ann", "bob"], 1);
+    let ann = Client::join(&server, &turn, "ann", two.clone());
+    let bob = Client::join(&server, &turn, "bob", two.clone());
+    let talk = async |what: &str| {
+        let (a, b) = (ann.got("bob", Slot::Mic), bob.got("ann", Slot::Mic));
+        until(what, 20, || {
+            ann.got("bob", Slot::Mic) > a + 20 && bob.got("ann", Slot::Mic) > b + 20
+        })
+        .await;
+    };
+    talk("both talk").await;
+    // The lower account offers by itself, the higher one usually waits.
+    for (who, other) in [(&ann, "bob"), (&bob, "ann")] {
+        let blocked = HashSet::from([other.to_owned()]);
+        who.handle.set_call(two.clone(), blocked);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let heard = who.got(other, Slot::Mic);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(who.got(other, Slot::Mic), heard);
+        who.handle.set_call(two.clone(), HashSet::new());
+        talk(&format!("{} unblocked {other}", who.name)).await;
+    }
+    assert_eq!(ann.seen.lock().unwrap().closed, None);
+    assert_eq!(bob.seen.lock().unwrap().closed, None);
+}
+
 // One thread: what is handed in between two waits is still queued.
 #[tokio::test]
 async fn a_restarted_camera_does_not_show_what_was_queued() {
