@@ -100,9 +100,13 @@ fn act(client: &mut TestClient, action: AccessAction) {
 }
 
 async fn start(prefix: &str) -> (TestClient, TestServer) {
+    start_with(prefix, &policy()).await
+}
+
+async fn start_with(prefix: &str, policy: &RolePolicy) -> (TestClient, TestServer) {
     let mut client = TestClient::new(prefix);
     let (server, _) = client.connect(|_| {}).await;
-    show(&server, &policy());
+    show(&server, policy);
     client
         .bridge
         .dispatch_ui_action(UiAction::OpenChannelAccess(CHANNEL));
@@ -118,12 +122,12 @@ fn show(server: &TestServer, policy: &RolePolicy) {
 }
 
 /// Answers a review like the server does.
-fn impact(request: &Frame) -> Frame {
+fn impact(policy: &RolePolicy, request: &Frame) -> Frame {
     let mut asked = ChannelAccessPreview::default();
     asked.wire_decode_strict(&request.payload).unwrap();
     let impact = preview_channel_access_in_scope(
         &Background,
-        &policy(),
+        policy,
         OWNER,
         asked.change,
         asked.scope_channel_id,
@@ -137,9 +141,16 @@ fn impact(request: &Frame) -> Frame {
 }
 
 async fn review(client: &mut TestClient, server: &TestServer) -> ChannelAccessPreview {
-    server
-        .script
-        .on(MSG_CHANNEL_ACCESS_PREVIEW, Reply::With(Box::new(impact)));
+    review_with(client, server, policy()).await
+}
+
+async fn review_with(
+    client: &mut TestClient,
+    server: &TestServer,
+    policy: RolePolicy,
+) -> ChannelAccessPreview {
+    let answer = Reply::With(Box::new(move |request: &Frame| impact(&policy, request)));
+    server.script.on(MSG_CHANNEL_ACCESS_PREVIEW, answer);
     act(client, AccessAction::Review);
     client
         .until("the effect", 15, |b| b.ui_state().channel_access.reviewed)
@@ -326,6 +337,197 @@ async fn following_the_parent_asks_and_leaving_it_keeps_its_rules() {
     act(&mut client, AccessAction::ToggleSync);
     assert_eq!(speak(&client), (AccessEffect::Deny, true));
     review(&mut client, &server).await;
+    client.close().await;
+    server.stop().await;
+}
+
+fn rule(
+    role_id: i64,
+    user_id: i64,
+    capability: Capability,
+    effect: OverrideEffect,
+) -> RoleOverride {
+    RoleOverride {
+        role_id,
+        user_id,
+        capability,
+        effect,
+    }
+}
+
+/// The channel has rules of its own.
+fn policy_with(rules: Vec<RoleOverride>) -> RolePolicy {
+    let mut policy = policy();
+    policy.channels[1].overrides = rules;
+    policy
+}
+
+fn effect(client: &TestClient, capability: &Capability) -> AccessEffect {
+    let rules = &view(client).rules;
+    let rule = rules.iter().find(|r| r.capability == capability.as_str());
+    rule.unwrap().effect
+}
+
+/// Answers whether the member may be managed, and that they have the right.
+fn answer_check(server: &TestServer, can_manage_member: bool) {
+    let evaluator = RoleEvaluator::new(policy()).unwrap();
+    let answer = AccessCheckResult {
+        decision: evaluator.evaluate(MEMBER, CHANNEL, &Capability::VIEW_CHANNEL),
+        can_manage_member,
+    };
+    let answer = encode(MSG_ACCESS_CHECK_RESULT, &answer).unwrap();
+    server.script.on(MSG_ACCESS_CHECK, Reply::Answer(answer));
+}
+
+fn choose_member(client: &mut TestClient, id: i64) {
+    let member = AccessSubject::Member(id);
+    act(client, AccessAction::SelectSubject(member));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resetting_a_cell_keeps_the_rules_of_what_it_needs() {
+    let policy = policy_with(vec![
+        rule(EVERYONE, 0, Capability::VIEW_CHANNEL, OverrideEffect::DENY),
+        rule(EVERYONE, 0, Capability::CONNECT, OverrideEffect::DENY),
+        rule(EVERYONE, 0, Capability::SHARE_CAMERA, OverrideEffect::ALLOW),
+    ]);
+    let (mut client, server) = start_with("access-reset-cell", &policy).await;
+    assert_eq!(view(&client).rows[1].label, "Camera");
+    let reset = AccessAction::ResetCell {
+        row: 1,
+        role_id: EVERYONE,
+    };
+    act(&mut client, reset);
+    assert!(view(&client).dirty);
+    assert_eq!(
+        effect(&client, &Capability::SHARE_CAMERA),
+        AccessEffect::Inherit
+    );
+    assert_eq!(
+        effect(&client, &Capability::VIEW_CHANNEL),
+        AccessEffect::Deny
+    );
+    assert_eq!(effect(&client, &Capability::CONNECT), AccessEffect::Deny);
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_shows_every_member_with_changed_rules() {
+    // More than the server reviews at once, and none of them was searched for.
+    let members = 1000..1101;
+    let rules = members.map(|id| rule(0, id, Capability::SPEAK, OverrideEffect::DENY));
+    let policy = policy_with(rules.collect());
+    let (mut client, server) = start_with("access-review-all", &policy).await;
+    answer_check(&server, true);
+    choose_member(&mut client, 1100);
+    client
+        .until("the right to change the member", 15, |b| {
+            b.ui_state().channel_access.rules.iter().any(|r| r.enabled)
+        })
+        .await;
+    let inherit = AccessAction::SetRule {
+        capability: Capability::SPEAK.as_str().to_owned(),
+        effect: AccessEffect::Inherit,
+    };
+    act(&mut client, inherit);
+    let asked = review_with(&mut client, &server, policy.clone()).await;
+    assert_eq!(asked.user_ids, [1100]);
+    let shown = view(&client)
+        .impact
+        .iter()
+        .find(|i| i.name == "Member #1100");
+    assert_eq!(shown.unwrap().changes, ["Speak: denied → allowed"]);
+    assert_eq!(view(&client).impact_note, None);
+
+    // Following the parent drops all 101 rules; one does not fit.
+    act(&mut client, AccessAction::ToggleSync);
+    act(&mut client, AccessAction::Answer(true));
+    let asked = review_with(&mut client, &server, policy).await;
+    assert_eq!(asked.user_ids.len(), 100);
+    let note = view(&client).impact_note.as_deref().unwrap();
+    assert!(note.contains("1 more with changed rules"), "{note}");
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_for_another_person_or_right_is_dropped() {
+    let (mut client, server) = start("access-late-check").await;
+    answer_check(&server, true);
+    let late = |client: &mut TestClient, change: fn(&mut TestClient)| {
+        let before = server.script.count(MSG_ACCESS_CHECK);
+        act(client, AccessAction::Check);
+        assert!(view(client).check_result.is_some());
+        change(client);
+        before
+    };
+    let answered = async |client: &mut TestClient, before: usize| {
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            client.bridge.drain_events();
+        }
+        assert!(server.script.count(MSG_ACCESS_CHECK) > before);
+    };
+    let before = late(&mut client, |c| choose_member(c, MEMBER));
+    answered(&mut client, before).await;
+    assert_eq!(view(&client).check_result, None);
+    let before = late(&mut client, |c| {
+        c.bridge.ui_state_mut().channel_access.check_capability =
+            Capability::SPEAK.as_str().to_owned();
+    });
+    answered(&mut client, before).await;
+    let shown = view(&client).check_result.clone();
+    assert!(!shown.unwrap_or_default().contains("llowed"));
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resetting_all_rules_asks_before_it_follows_the_parent() {
+    let own = rule(0, MEMBER, Capability::CONNECT, OverrideEffect::DENY);
+    let policy = policy_with(vec![own]);
+    let (mut client, server) = start_with("access-reset-all", &policy).await;
+    act(&mut client, AccessAction::ResetAll);
+    let shown = view(&client);
+    assert!(!shown.synced && !shown.dirty);
+    let Some(AccessQuestion::Sync(lines)) = &shown.question else {
+        panic!("{:?}", shown.question);
+    };
+    assert!(lines.contains(&"Member #7 · Connect to voice: Deny → Inherit".to_owned()));
+    act(&mut client, AccessAction::Answer(false));
+    assert!(!view(&client).synced && !view(&client).dirty);
+    act(&mut client, AccessAction::ResetAll);
+    act(&mut client, AccessAction::Answer(true));
+    assert!(view(&client).synced && view(&client).dirty);
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_of_a_member_above_the_user_cannot_be_changed() {
+    let own = rule(0, MEMBER, Capability::SPEAK, OverrideEffect::DENY);
+    let (mut client, server) = start_with("access-manageable", &policy_with(vec![own])).await;
+    let try_it = |client: &mut TestClient| {
+        let allow = AccessAction::SetRule {
+            capability: Capability::SPEAK.as_str().to_owned(),
+            effect: AccessEffect::Allow,
+        };
+        act(client, allow);
+        view(client).dirty
+    };
+    answer_check(&server, false);
+    choose_member(&mut client, MEMBER);
+    // Not before the server said so, and not after it said no.
+    assert!(!try_it(&mut client));
+    client
+        .until("the refusal", 15, |b| {
+            b.ui_state().channel_access.subject_note.is_some()
+        })
+        .await;
+    assert_eq!(effect(&client, &Capability::SPEAK), AccessEffect::Deny);
+    assert!(view(&client).rules.iter().all(|r| !r.enabled));
+    assert!(!try_it(&mut client));
     client.close().await;
     server.stop().await;
 }

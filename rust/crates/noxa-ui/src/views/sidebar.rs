@@ -1023,6 +1023,9 @@ pub fn render(
                                                     )
                                                 });
                                             }
+                                            if !ch.can_manage_access {
+                                                items.retain(|it| it.id != "access_ch");
+                                            }
                                             if let Some(act) = context_menu_items(ui, theme, &items)
                                             {
                                                 match act.as_str() {
@@ -1724,12 +1727,14 @@ pub fn render(
                                                     danger: false,
                                                     enabled: true,
                                                 });
-                                                items.push(ContextMenuItem {
-                                                    id: "access_ch".to_owned(),
-                                                    label: "Channel access…".to_owned(),
-                                                    danger: false,
-                                                    enabled: true,
-                                                });
+                                                if ch.can_manage_access {
+                                                    items.push(ContextMenuItem {
+                                                        id: "access_ch".to_owned(),
+                                                        label: "Channel access…".to_owned(),
+                                                        danger: false,
+                                                        enabled: true,
+                                                    });
+                                                }
                                                 items.push(ContextMenuItem {
                                                     id: "delete_ch".to_owned(),
                                                     label: "Delete channel…".to_owned(),

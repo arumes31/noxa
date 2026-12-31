@@ -116,6 +116,9 @@ fn single_rules(
     {
         out.push(AccessAction::SelectSubject(chosen));
     }
+    if let Some(text) = &view.subject_note {
+        note(ui, theme, text);
+    }
     ui.add_space(6.0);
     let field = search_input(
         ui,

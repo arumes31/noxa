@@ -136,6 +136,8 @@ pub struct ChannelAccessState {
     pub presets: Vec<AccessChoice<AccessPreset>>,
     pub subject: Option<AccessSubject>,
     pub subjects: Vec<AccessChoice<AccessSubject>>,
+    /// Why the rules of the subject cannot be changed.
+    pub subject_note: Option<String>,
     pub rules: Vec<AccessRule>,
     pub search: String,
     pub search_note: Option<String>,
