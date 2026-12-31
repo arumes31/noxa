@@ -11,9 +11,9 @@ use noxa_netproto::{
     ChannelKey, ChatBroadcast, ChatHistoryEntry, ChatHistoryResponse, ChatKeyBundle,
 };
 use noxa_ui::{
-    CenterViewMode, ChatMessageItem, ComposerScope, ConfirmDialogState, DialogState,
-    DmConversationItem, E2eeBadgeState, ReactionChip, ReplyPreview, ServerTabState, ToastTone,
-    sanitize_display_text,
+    CenterViewMode, ChatMessageItem, ComposerScope, ConfirmDialogState, ConversationKey,
+    DialogState, DmConversationItem, E2eeBadgeState, ReactionChip, ReplyPreview, ServerTabState,
+    ToastTone, sanitize_display_text,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 use crate::e2ee_hooks::DmDecryptOutcome;
 
 use super::channels::initials_of;
+use super::chat_tools::{ChatOutcome, message_preview};
 use super::events::{BridgeAsyncOutcome, BridgeEvent, LOCAL_RATCHET_MSG_ID_BASE, wake_repaint};
 use super::files::extract_file_attachments;
 use super::helpers::{
@@ -620,6 +621,7 @@ impl ClientUiBridge {
             reply_to,
             attachments,
             poll,
+            read_only: is_dm,
             ..Default::default()
         };
 
@@ -661,7 +663,7 @@ impl ClientUiBridge {
         if let Some(dm_id) = dm_id_opt {
             let srv = &mut self.ui_state.servers[target_idx];
             if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
-                dm.last_preview = text.clone();
+                dm.last_preview = message_preview(&text);
                 dm.last_timestamp = timestamp;
                 if !is_self && !view_matches {
                     dm.unread_count = dm.unread_count.saturating_add(1);
@@ -671,7 +673,7 @@ impl ClientUiBridge {
                     id: dm_id.clone(),
                     peer_uid: peer_uid.to_owned(),
                     title: sanitize_display_text(author_name),
-                    last_preview: text.clone(),
+                    last_preview: message_preview(&text),
                     last_timestamp: timestamp,
                     unread_count: u32::from(!is_self && !view_matches),
                     e2ee_state,
@@ -689,6 +691,7 @@ impl ClientUiBridge {
                     .find(|d| d.id == dm_id)
                     .map(|d| d.last_timestamp.clone())
                     .unwrap_or_default();
+                let text = message_preview(&text);
                 self.push_notification(&title, &text, &ts_label);
                 self.push_toast(&title, &text, ToastTone::Info);
                 self.maybe_show_native_toast(&tab_id, &dm_id, &title, &text, true);
@@ -711,6 +714,7 @@ impl ClientUiBridge {
         &mut self,
         tab_id: String,
         send_seq: u64,
+        conversation: ConversationKey,
         text: String,
         reply_to: Option<ReplyPreview>,
         error: String,
@@ -723,11 +727,10 @@ impl ClientUiBridge {
         else {
             return;
         };
-        srv.send_error = Some(error.clone());
         if self.latest_send_seq_by_tab.get(&tab_id) == Some(&send_seq) {
             srv.last_submitted_draft = None;
         }
-        srv.restore_failed_send(text, reply_to);
+        srv.restore_failed_send(&conversation, text, reply_to, error.clone());
         self.push_toast("Message not sent", &error, ToastTone::Error);
         self.play_sound_cue("server_error");
     }
@@ -821,6 +824,10 @@ impl ClientUiBridge {
             .active_server()
             .map(|s| s.tab_id.clone())
             .unwrap_or_default();
+        let to = dm_id.clone();
+        let Some(text) = self.send_files_first(channel_id, to, scope, text, reply_to_id) else {
+            return;
+        };
         self.send_message_for_tab(tab_id, channel_id, dm_id, scope, text, reply_to_id);
     }
 
@@ -836,6 +843,7 @@ impl ClientUiBridge {
         if let Some(srv) = self.ui_state.active_server_mut()
             && let Some(msg) = srv.messages.iter().find(|m| m.id == msg_id).cloned()
         {
+            srv.sync_composer();
             srv.reply_to = Some(ReplyPreview {
                 message_id: msg.id,
                 author_name: msg.author_name,
@@ -932,78 +940,148 @@ impl ClientUiBridge {
         }
     }
 
+    /// Peer and ratchet ID of an own direct message; `None` for messages whose
+    /// protocol knows no edit or delete.
+    pub(super) fn direct_message_target(
+        &self,
+        tab_id: &str,
+        msg_id: u64,
+    ) -> Option<(String, String)> {
+        let logical_id = self
+            .chat_tools
+            .logical_ids
+            .get(&(tab_id.to_owned(), msg_id))?;
+        self.scoped_messages
+            .iter()
+            .find_map(|((tab, scope), msgs)| {
+                let ChatScope::Dm(peer) = scope else {
+                    return None;
+                };
+                (tab == tab_id && msgs.iter().any(|m| m.id == msg_id))
+                    .then(|| (peer.clone(), logical_id.clone()))
+            })
+    }
+
+    /// Sends an encrypted edit or delete of an own direct message.
+    pub(super) fn change_direct_message(
+        &mut self,
+        tab_id: String,
+        msg_id: u64,
+        edit: Option<(ConversationKey, String)>,
+    ) {
+        let title = if edit.is_some() {
+            "Edit message"
+        } else {
+            "Delete message"
+        };
+        let (Some((peer, logical_id)), Some(hooks), Some(cm)) = (
+            self.direct_message_target(&tab_id, msg_id),
+            self.e2ee_hooks.clone(),
+            self.cm_for_tab(&tab_id, Some(&tab_id)),
+        ) else {
+            let text = "This message can no longer be changed.";
+            self.push_toast(title, text, ToastTone::Warn);
+            return;
+        };
+        let report = self.reporter();
+        self.spawn_task(async move {
+            let text = edit.as_ref().map(|(_, text)| text.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                let action = if text.is_some() { "edit" } else { "delete" };
+                hooks.ensure_ratchet_manager(&cm)?.change_ratchet_direct(
+                    &peer,
+                    &logical_id,
+                    action,
+                    &text.unwrap_or_default(),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            report
+                .send(ChatOutcome::Changed {
+                    tab_id,
+                    edit: edit.map(|(conversation, text)| (conversation, msg_id, text)),
+                    title,
+                    result,
+                })
+                .await;
+        });
+    }
+
     pub(super) fn action_edit_message(&mut self, message_id: u64, new_text: String) {
-        if let Some((tab_id, is_dm, ch_id)) = self.ui_state.active_server().map(|s| {
-            let is_dm = s.center_mode == CenterViewMode::DirectMessages;
-            let scope_ch = if s.composer_scope == ComposerScope::Server {
-                0
-            } else {
-                s.active_channel_id
-            };
-            (s.tab_id.clone(), is_dm, scope_ch)
-        }) {
-            if is_dm || message_id >= LOCAL_RATCHET_MSG_ID_BASE {
-                self.push_toast(
-                    "Edit message",
-                    "Editing direct or private group messages is not yet supported.",
-                    ToastTone::Info,
-                );
-            } else if let Ok(id_i64) = i64::try_from(message_id)
-                && self.app.connected()
-            {
-                let app = Arc::clone(&self.app);
-                let tx = self.event_tx.clone();
-                let repaint = Arc::clone(&self.repaint_ctx);
-                let _ = self.spawn_task(async move {
-                    let result = app
-                        .chat_edit_message_for_tab(&tab_id, ch_id, id_i64, &new_text, 0)
-                        .await
-                        .map(|_| "Message updated".to_owned());
-                    let _ = tx
-                        .send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::MutationNotice {
-                                title: "Edit message".to_owned(),
-                                result,
-                            },
-                        ))
-                        .await;
-                    wake_repaint(&repaint);
-                });
+        let Some(srv) = self.ui_state.active_server() else {
+            return;
+        };
+        let tab_id = srv.tab_id.clone();
+        let conversation = srv.visible_conversation();
+        let channel_id = match &conversation {
+            ConversationKey::Channel(id) => *id,
+            ConversationKey::Server => 0,
+            ConversationKey::Direct(_) => {
+                self.change_direct_message(tab_id, message_id, Some((conversation, new_text)));
+                return;
             }
-        }
+            ConversationKey::Nowhere => return,
+        };
+        let Ok(id) = i64::try_from(message_id) else {
+            return;
+        };
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
+        self.spawn_task(async move {
+            let result = app
+                .chat_edit_message_for_tab(&tab_id, channel_id, id, &new_text, 0)
+                .await
+                .map(|_| ());
+            report
+                .send(ChatOutcome::Changed {
+                    tab_id,
+                    edit: Some((conversation, message_id, new_text)),
+                    title: "Edit message",
+                    result,
+                })
+                .await;
+        });
     }
 
     pub(super) fn action_delete_message(&mut self, msg_id: u64) {
-        let is_dm = self
-            .ui_state
-            .active_server()
-            .is_some_and(|s| s.center_mode == CenterViewMode::DirectMessages);
-        if is_dm || msg_id >= LOCAL_RATCHET_MSG_ID_BASE {
-            self.push_toast(
-                "Delete message",
-                "Deleting direct or private group messages is not yet supported.",
-                ToastTone::Info,
-            );
-        } else if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
-            && let Ok(id_i64) = i64::try_from(msg_id)
-            && self.app.connected()
-        {
-            let cid = format!("delete-msg-{id_i64}");
-            self.pending_confirm = Some((
-                cid.clone(),
-                PendingConfirmAction::DeleteMessage {
-                    tab_id,
-                    msg_id: id_i64,
-                },
-            ));
-            self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
-                id: cid,
-                title: "Delete message".to_owned(),
-                body: "Delete this message? This cannot be undone.".to_owned(),
-                confirm_label: "Delete".to_owned(),
-                danger: true,
-            });
+        let Some(srv) = self.ui_state.active_server() else {
+            return;
+        };
+        let tab_id = srv.tab_id.clone();
+        let direct = matches!(srv.visible_conversation(), ConversationKey::Direct(_));
+        let action = if direct {
+            PendingConfirmAction::DeleteDirectMessage {
+                tab_id: tab_id.clone(),
+                msg_id,
+            }
+        } else {
+            let Ok(msg_id) = i64::try_from(msg_id) else {
+                return;
+            };
+            PendingConfirmAction::DeleteMessage {
+                tab_id: tab_id.clone(),
+                msg_id,
+            }
+        };
+        let id = format!("delete-msg-{msg_id}");
+        self.pending_confirm = Some((id.clone(), action));
+        if self.app.get_settings().skip_own_delete_confirm {
+            self.action_confirm_dialog_result(id, true);
+            return;
         }
+        let body = if direct {
+            "This removes the message on every device of both of you. This cannot be undone."
+        } else {
+            "This removes the message for everyone. This cannot be undone."
+        };
+        self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
+            id,
+            title: "Delete message?".to_owned(),
+            body: body.to_owned(),
+            confirm_label: "Delete".to_owned(),
+            danger: true,
+            dont_ask_again: Some(false),
+        });
     }
 
     pub(super) fn action_open_link_url(&mut self, raw_url: String) {
@@ -1110,9 +1188,24 @@ impl ClientUiBridge {
             );
             return;
         };
+        let conversation = {
+            let known_id = dm_id.as_deref().and_then(|id| {
+                self.ui_state.servers[target_idx]
+                    .dm_conversations
+                    .iter()
+                    .find(|d| d.id == id || (!d.peer_uid.is_empty() && d.peer_uid == id))
+                    .map(|d| d.id.clone())
+            });
+            ConversationKey::for_send(channel_id, known_id.as_deref().or(dm_id.as_deref()), scope)
+        };
         if scope == ComposerScope::Direct && !self.dm_e2ee_supported {
             let err = "E2EE direct-message encryption hooks are not configured in this headless host build.";
-            self.ui_state.servers[target_idx].send_error = Some(err.to_owned());
+            self.ui_state.servers[target_idx].restore_failed_send(
+                &conversation,
+                text,
+                None,
+                err.to_owned(),
+            );
             self.push_toast("Direct messages unavailable", err, ToastTone::Error);
             return;
         }
@@ -1121,9 +1214,8 @@ impl ClientUiBridge {
                 Ok(resolved) => resolved,
                 Err((title, err)) => {
                     let srv = &mut self.ui_state.servers[target_idx];
-                    srv.send_error = Some(err.to_owned());
                     let reply = srv.last_submitted_draft.take().and_then(|(_, r)| r);
-                    srv.restore_failed_send(text, reply);
+                    srv.restore_failed_send(&conversation, text, reply, err.to_owned());
                     self.push_toast(title, err, ToastTone::Warn);
                     return;
                 }
@@ -1173,6 +1265,7 @@ impl ClientUiBridge {
         let draft = text.clone();
         let tab_for_task = tab_id.clone();
         let reply_for_task = reply_preview.clone();
+        let conversation_for_task = conversation.clone();
         if !self.spawn_task(async move {
             let res = if is_group_conversation {
                 let reference = new_client_msg_id();
@@ -1200,6 +1293,7 @@ impl ClientUiBridge {
                             BridgeAsyncOutcome::SendMessageFailed {
                                 tab_id: tab_for_task,
                                 send_seq,
+                                conversation: conversation_for_task,
                                 text: draft,
                                 reply_to: reply_for_task,
                                 error,
@@ -1216,8 +1310,7 @@ impl ClientUiBridge {
                 .iter_mut()
                 .find(|s| s.tab_id == tab_id)
             {
-                srv.send_error = Some(err.clone());
-                srv.restore_failed_send(text, reply_preview);
+                srv.restore_failed_send(&conversation, text, reply_preview, err.clone());
             }
             self.push_toast("Message not sent", &err, ToastTone::Error);
         }
@@ -1421,6 +1514,7 @@ impl ClientUiBridge {
                 reactions,
                 attachments,
                 poll,
+                read_only: entry.deleted,
                 ..Default::default()
             });
         }

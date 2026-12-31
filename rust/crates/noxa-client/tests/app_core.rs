@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,7 +28,7 @@ use noxa_client::app::chat::{
     valid_operation_id, write_text_export,
 };
 use noxa_client::app::chat_attachments::{
-    ERR_ATTACHMENT_CONTENT_MISMATCH, ERR_CHAT_ATTACHMENT_DESTINATION_EXISTS,
+    AttachmentLocation, ERR_ATTACHMENT_CONTENT_MISMATCH, ERR_CHAT_ATTACHMENT_DESTINATION_EXISTS,
     ERR_CHAT_ATTACHMENT_PREVIEW_TOO_LARGE, MAX_CHAT_ATTACHMENT_BYTES, attachment_storage_name,
     format_file_ref, inline_chat_attachment, is_content_derived_storage_name,
     parse_attachment_meta, parse_file_ref, safe_attachment_filename, safe_display_name,
@@ -40,9 +40,9 @@ use noxa_client::app::chat_tools::{
 };
 use noxa_client::app::conversations::{conversation_attachment_location, open_conversation};
 use noxa_client::app::files::{
-    ERR_NATIVE_FILE_SELECTION, FT_CHUNK, FT_DIGEST, FT_STATUS, FileTransferError, FtDialer,
-    FtEndpoint, FtProgress, UploadRequest, ft_download_approved, init_upload_on, mutate_file_on,
-    pinned_ft_tls_config, resolve_ft_target, upload_with_resume,
+    ERR_NATIVE_FILE_SELECTION, ERR_TRANSFER_CANCELED, FT_CHUNK, FT_DIGEST, FT_STATUS,
+    FileTransferError, FtDialer, FtEndpoint, FtProgress, UploadRequest, ft_download_approved,
+    init_upload_on, mutate_file_on, pinned_ft_tls_config, resolve_ft_target, upload_with_resume,
 };
 use noxa_client::app::previews::{
     MAX_PREVIEW_THUMBNAIL_BYTES, PREVIEW_THUMBNAIL_PREFIX, sanitize_preview_thumbnail,
@@ -1136,7 +1136,6 @@ async fn chat_attachments_metadata_stages_roundtrip_and_atomic_save() {
     let dialer = QueueFtDialer::new();
     let stored_blob = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stored_for_upload = Arc::clone(&stored_blob);
-    let stored_for_download = Arc::clone(&stored_blob);
 
     // Prepare upload data-port stream.
     let (up_client, mut up_server) = tokio::io::duplex(64 * 1024);
@@ -1157,32 +1156,38 @@ async fn chat_attachments_metadata_stages_roundtrip_and_atomic_save() {
         }
     });
 
-    // Prepare download data-port stream.
-    let (dl_client, mut dl_server) = tokio::io::duplex(64 * 1024);
-    dialer.push_stream(dl_client);
-    tokio::spawn(async move {
-        let _init = read_frame_async(&mut dl_server).await.unwrap();
-        let bytes = stored_for_download.lock().unwrap().clone();
-        let sum = hex::encode(Sha256::digest(&bytes));
-        write_frame_async(&mut dl_server, &Frame::new(FT_CHUNK, bytes))
+    // Prepare the data-port streams of two downloads.
+    for _ in 0..2 {
+        let stored_for_download = Arc::clone(&stored_blob);
+        let (dl_client, mut dl_server) = tokio::io::duplex(64 * 1024);
+        dialer.push_stream(dl_client);
+        tokio::spawn(async move {
+            let _init = read_frame_async(&mut dl_server).await.unwrap();
+            let bytes = stored_for_download.lock().unwrap().clone();
+            let sum = hex::encode(Sha256::digest(&bytes));
+            write_frame_async(&mut dl_server, &Frame::new(FT_CHUNK, bytes))
+                .await
+                .unwrap();
+            write_frame_async(
+                &mut dl_server,
+                &Frame::new(
+                    FT_DIGEST,
+                    serde_json::to_vec(&json!({ "sha256": sum })).unwrap(),
+                ),
+            )
             .await
             .unwrap();
-        write_frame_async(
-            &mut dl_server,
-            &Frame::new(
-                FT_DIGEST,
-                serde_json::to_vec(&json!({ "sha256": sum })).unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
-        write_frame_async(
-            &mut dl_server,
-            &Frame::new(FT_STATUS, br#"{"ok":true}"#.to_vec()),
-        )
-        .await
-        .unwrap();
-    });
+            write_frame_async(
+                &mut dl_server,
+                &Frame::new(FT_STATUS, br#"{"ok":true}"#.to_vec()),
+            )
+            .await
+            .unwrap();
+        });
+    }
+    // A download that never gets data.
+    let (idle_client, _idle_server) = tokio::io::duplex(64);
+    dialer.push_stream(idle_client);
 
     let (cm, ctrl_srv) =
         make_connected_cm("tab-att", "127.0.0.1:12333", "", Default::default(), None);
@@ -1227,6 +1232,32 @@ async fn chat_attachments_metadata_stages_roundtrip_and_atomic_save() {
         .await
         .unwrap();
     assert_eq!(downloaded_b64, payload_b64);
+
+    let location = AttachmentLocation {
+        channel_id: 5,
+        folder: String::new(),
+    };
+    let received = AtomicI64::new(0);
+    let on_progress = |n| received.store(n, Ordering::Relaxed);
+    let fetch = app.fetch_attachment_for_tab(
+        &tab,
+        "open-1",
+        location.clone(),
+        st_name,
+        key_b64,
+        &on_progress,
+    );
+    assert_eq!(fetch.await.unwrap(), b"secret attachment contents");
+    assert!(received.load(Ordering::Relaxed) > 0);
+
+    // Canceling ends the download while it waits for the server.
+    let (canceled, result) = tokio::join!(
+        biased;
+        app.fetch_attachment_for_tab(&tab, "open-2", location, st_name, key_b64, &|_| {}),
+        async { app.cancel_transfer_for_tab(&tab, "open-2") },
+    );
+    assert_eq!(canceled.unwrap_err(), ERR_TRANSFER_CANCELED);
+    result.unwrap();
 }
 
 // =============================================================================

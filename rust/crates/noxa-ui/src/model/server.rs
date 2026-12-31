@@ -2,7 +2,10 @@
 
 use super::call::{ActiveCallState, StageLayout, StageSideTab, VideoTileState};
 use super::chat::{ChatMessageItem, DmConversationItem, ReplyPreview};
+use super::chat_tools::{AttachmentView, ComposerPanel, ServerEmoji, UploadItem, VoicePlayback};
+use super::draft::{ComposerDraft, ConversationKey, FailedSend, PendingAttachment};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Connection quality bucket matching `app-shell.css` & `ui-egui` spike.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,12 +194,55 @@ pub struct ServerTabState {
     pub saved_only: bool,
     pub active_thread_msg_id: Option<u64>,
     pub details_open: bool,
-    pub composer_text: String,
     pub composer_scope: ComposerScope,
+    /// Unsent text of the visible conversation. Drafts stay in memory only.
+    #[serde(skip)]
+    pub composer_text: String,
+    #[serde(skip)]
     pub reply_to: Option<ReplyPreview>,
-    #[serde(default)]
+    #[serde(skip)]
+    pub pending_attachments: Vec<PendingAttachment>,
+    /// Conversation that `composer_text`, `reply_to` and `pending_attachments`
+    /// belong to; `sync_composer` swaps them when the view moved on.
+    #[serde(skip)]
+    pub composer_key: Option<ConversationKey>,
+    /// Drafts of the conversations that are not visible.
+    #[serde(skip)]
+    pub drafts: HashMap<ConversationKey, ComposerDraft>,
+    /// Messages of the visible conversation that could not be sent.
+    #[serde(skip)]
+    pub failed_sends: Vec<FailedSend>,
+    #[serde(skip)]
+    pub composer_panel: ComposerPanel,
+    /// Files that leave with the message just sent.
+    #[serde(skip)]
+    pub outgoing_attachments: Vec<PendingAttachment>,
+    #[serde(skip)]
+    pub uploads: Vec<UploadItem>,
+    #[serde(skip)]
+    pub server_emoji: Vec<ServerEmoji>,
+    #[serde(skip)]
+    pub voice_playback: Option<VoicePlayback>,
+    #[serde(skip)]
+    pub attachment_view: Option<AttachmentView>,
+    /// Texts sent from each conversation, for the arrow keys.
+    #[serde(skip)]
+    pub sent_history: HashMap<ConversationKey, Vec<String>>,
+    /// Position in `sent_history` and the unsent text to return to.
+    #[serde(skip)]
+    pub sent_recall: Option<(usize, String)>,
+    /// Text to put at the caret with the next frame.
+    #[serde(skip)]
+    pub composer_insert: Option<String>,
+    /// Focus the message field with the next frame.
+    #[serde(skip)]
+    pub composer_focus: bool,
+    /// Largest channel or server message in UTF-8 bytes; 0 while unknown.
+    #[serde(skip)]
+    pub chat_max_bytes: usize,
+    #[serde(skip)]
     pub editing_msg_id: Option<u64>,
-    #[serde(default)]
+    #[serde(skip)]
     pub editing_msg_text: String,
     #[serde(default)]
     pub highlighted_msg_id: Option<u64>,
@@ -235,16 +281,5 @@ impl ServerTabState {
     pub fn active_dm(&self) -> Option<&DmConversationItem> {
         let id = self.active_dm_id.as_deref()?;
         self.dm_conversations.iter().find(|d| d.id == id)
-    }
-
-    /// Restore a failed message draft and reply target without overwriting text
-    /// the user has already started typing since the failed submission.
-    pub fn restore_failed_send(&mut self, text: String, reply_to: Option<ReplyPreview>) {
-        if self.composer_text.trim().is_empty() {
-            self.composer_text = text;
-        }
-        if self.reply_to.is_none() {
-            self.reply_to = reply_to;
-        }
     }
 }

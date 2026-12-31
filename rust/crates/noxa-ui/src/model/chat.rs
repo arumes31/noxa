@@ -32,6 +32,16 @@ pub struct ReactionChip {
     pub reacted_by_self: bool,
 }
 
+/// Decryption key of an attachment. Never shown, logged or saved.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct FileKey(pub String);
+
+impl std::fmt::Debug for FileKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FileKey(..)")
+    }
+}
+
 /// File or voice-note attachment on a message.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentItem {
@@ -44,6 +54,11 @@ pub struct AttachmentItem {
     pub download_progress: Option<f32>,
     pub is_voice_note: bool,
     pub duration_secs: Option<f32>,
+    #[serde(skip)]
+    pub key: FileKey,
+    /// Loudness of a voice message over time, 0 to 100.
+    #[serde(default)]
+    pub peaks: Vec<u8>,
 }
 
 /// One option inside an inline poll.
@@ -127,6 +142,10 @@ pub struct ChatMessageItem {
     pub edited: bool,
     pub is_self: bool,
     pub is_system: bool,
+    /// The protocol of this message knows no edit or delete, such as private
+    /// groups and direct messages from before the ratchet.
+    #[serde(default)]
+    pub read_only: bool,
     pub e2ee_state: E2eeBadgeState,
     pub reply_to: Option<ReplyPreview>,
     pub reactions: Vec<ReactionChip>,
@@ -137,6 +156,17 @@ pub struct ChatMessageItem {
     pub poll: Option<PollItem>,
     pub link_preview: Option<LinkPreviewCard>,
     pub receipt: Option<DeliveryReceipt>,
+}
+
+impl ChatMessageItem {
+    pub fn can_delete(&self) -> bool {
+        self.is_self && !self.is_system && !self.read_only
+    }
+
+    /// The text of a poll or an attachment is not all there is to the message.
+    pub fn can_edit(&self) -> bool {
+        self.can_delete() && self.poll.is_none() && self.attachments.is_empty()
+    }
 }
 
 /// Direct message or private group entry in the DM sidebar.

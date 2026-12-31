@@ -10,6 +10,7 @@
 pub mod audio_playback;
 pub mod console;
 pub mod dns;
+pub mod file_dialog;
 pub mod gaming_overlay;
 pub mod hotkeys;
 pub mod keyprotect;
@@ -48,6 +49,7 @@ pub use audio_playback::{
     Win32WaveOutPlayer, parse_and_scale_wav_pcm,
 };
 pub use dns::default_srv_lookup;
+pub use file_dialog::{FileDialogs, FileKind, SystemFileDialogs, is_dangerous_file};
 pub use gaming_overlay::Win32GamingOverlayBackend;
 pub use hotkeys::Win32HotkeyBackend;
 pub use keyprotect::Win32KeyProtector;

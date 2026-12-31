@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use super::channels::initials_of;
 use super::chat::current_view_scope;
+use super::chat_tools::message_preview;
 use super::events::{
     BridgeAsyncOutcome, BridgeEvent, LOCAL_DM_HISTORY_MSG_ID_BASE, LOCAL_MSG_ID_SEQ_MASK,
     LOCAL_RATCHET_MSG_ID_BASE, wake_repaint,
@@ -27,6 +28,15 @@ use super::helpers::{
     shorten_uid,
 };
 use super::{ChatScope, ClientUiBridge};
+
+/// Text of a message in the list of conversations.
+fn item_preview(item: &ChatMessageItem) -> String {
+    match item.attachments.first() {
+        Some(file) if item.text.is_empty() && file.is_voice_note => "Voice message".to_owned(),
+        Some(file) if item.text.is_empty() => file.file_name.clone(),
+        _ => item.text.clone(),
+    }
+}
 
 impl ClientUiBridge {
     pub(super) fn event_local_ratchet_message(
@@ -175,6 +185,8 @@ impl ClientUiBridge {
             normalize_unix_ms(rec.sent_at.round() as i64).unwrap_or_else(current_unix_ms);
         let timestamp = format_unix_ms_timestamp(sent_at_ms);
         let (clean_text, attachments) = extract_file_attachments(&plain);
+        let preview = message_preview(&plain);
+        let editable = rec.is_self && !is_group && !rec.logical_id.is_empty();
         let item = ChatMessageItem {
             id,
             author_uid: rec.sender.clone(),
@@ -186,9 +198,15 @@ impl ClientUiBridge {
             is_self: rec.is_self,
             e2ee_state: E2eeBadgeState::Encrypted,
             attachments,
+            read_only: !editable,
             ..Default::default()
         };
         let msg_scope = ChatScope::Dm(dm_id.clone());
+        if editable {
+            self.chat_tools
+                .logical_ids
+                .insert((tab_id.clone(), id), rec.logical_id.clone());
+        }
         if !rec.key.is_empty() {
             self.ratchet_msg_lookup
                 .insert((tab_id.clone(), rec.key.clone()), (msg_scope.clone(), id));
@@ -218,7 +236,7 @@ impl ClientUiBridge {
 
         let srv = &mut self.ui_state.servers[target_idx];
         if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
-            dm.last_preview = plain.clone();
+            dm.last_preview = preview.clone();
             dm.e2ee_state = E2eeBadgeState::Encrypted;
             if is_group {
                 dm.is_group = true;
@@ -246,7 +264,7 @@ impl ClientUiBridge {
                 },
                 title: sanitize_display_text(&conv_title),
                 is_group,
-                last_preview: plain.clone(),
+                last_preview: preview.clone(),
                 last_timestamp: String::new(),
                 unread_count: u32::from(is_new && !rec.is_self && !view_matches),
                 e2ee_state: E2eeBadgeState::Encrypted,
@@ -258,9 +276,9 @@ impl ClientUiBridge {
                 srv.unread_count = srv.unread_count.saturating_add(1);
             }
             let title = sanitize_display_text(&author_name);
-            self.push_notification(&title, &plain, "");
-            self.push_toast(&title, &plain, ToastTone::Info);
-            self.maybe_show_native_toast(&tab_id, &dm_id, &title, &plain, true);
+            self.push_notification(&title, &preview, "");
+            self.push_toast(&title, &preview, ToastTone::Info);
+            self.maybe_show_native_toast(&tab_id, &dm_id, &title, &preview, true);
             self.play_sound_cue("dm");
         }
         if is_new {
@@ -340,7 +358,7 @@ impl ClientUiBridge {
                     .scoped_messages
                     .get(&(tab_id.to_owned(), scope.clone()))
                     .and_then(|msgs| msgs.last())
-                    .map(|m| m.text.clone())
+                    .map(item_preview)
                     .unwrap_or_default();
                 if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id) {
                     dm.last_preview = preview;
@@ -362,7 +380,7 @@ impl ClientUiBridge {
                     .scoped_messages
                     .get(&(tab_id.to_owned(), scope.clone()))
                     .and_then(|msgs| msgs.last())
-                    .map(|m| m.text.clone())
+                    .map(item_preview)
                     .unwrap_or_default();
                 if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| &d.id == dm_id) {
                     dm.last_preview = preview;
@@ -392,6 +410,8 @@ impl ClientUiBridge {
             }
             Err(_) => (DECRYPT_FAILED_TEXT.to_owned(), E2eeBadgeState::Warning),
         };
+        let (clean_text, attachments) = extract_file_attachments(&text);
+        let text = message_preview(&text);
         let author_name = obj
             .get("from")
             .or_else(|| obj.get("author_name"))
@@ -438,9 +458,11 @@ impl ClientUiBridge {
             author_name: sanitize_display_text(author_name),
             author_initials: initials_of(author_name),
             timestamp: timestamp.clone(),
-            text: text.clone(),
+            text: clean_text,
             is_self,
             e2ee_state,
+            attachments,
+            read_only: true,
             ..Default::default()
         };
         let already_seen = self
@@ -830,7 +852,7 @@ impl ClientUiBridge {
             let last_preview = peer
                 .last
                 .as_ref()
-                .map(|l| extract_file_attachments(&l.body).0)
+                .map(|l| message_preview(&l.body))
                 .unwrap_or_default();
             let last_ts = normalize_unix_ms(peer.last_at)
                 .map(format_unix_ms_timestamp)
@@ -916,6 +938,7 @@ impl ClientUiBridge {
                         E2eeBadgeState::None
                     },
                     attachments,
+                    read_only: true,
                     ..Default::default()
                 });
             }
@@ -1025,6 +1048,7 @@ impl ClientUiBridge {
                     E2eeBadgeState::Warning
                 },
                 attachments,
+                read_only: true,
                 ..Default::default()
             });
         }

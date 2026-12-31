@@ -14,9 +14,9 @@ mod updater;
 use egui::Id;
 
 use crate::animations::AnimationClock;
-use crate::model::{DialogState, UiAction, UiState};
+use crate::model::{ChatToolAction, ConfirmDialogState, DialogState, UiAction, UiState};
 use crate::theme::Theme;
-use crate::widgets::confirm_dialog;
+use crate::widgets::{ButtonVariant, button, confirm_dialog, modal_frame};
 use about::render_about_modal;
 use admin::render_admin_modal;
 use notifications::render_notifications_modal;
@@ -39,6 +39,11 @@ pub fn render(
         ctx.data_mut(|d| {
             d.remove::<ScreenShareThumbCache>(Id::unique("screen_share_picker_thumbs"));
         });
+    }
+    if state.dialog == DialogState::None
+        && let Some(srv) = state.active_server_mut()
+    {
+        crate::views::chat::render_overlays(ctx, theme, srv, actions);
     }
     match state.dialog.clone() {
         DialogState::None => {}
@@ -68,6 +73,20 @@ pub fn render(
             &target,
             actions,
         ),
+        DialogState::Confirm(mut cfg) if cfg.dont_ask_again.is_some() => {
+            if let Some(confirmed) = delete_message_dialog(ctx, theme, &mut cfg) {
+                state.dialog = DialogState::None;
+                if confirmed && cfg.dont_ask_again == Some(true) {
+                    actions.push(UiAction::ChatTool(ChatToolAction::StopAskingToDelete));
+                }
+                actions.push(UiAction::ConfirmDialogResult {
+                    id: cfg.id,
+                    confirmed,
+                });
+            } else {
+                state.dialog = DialogState::Confirm(cfg);
+            }
+        }
         DialogState::Confirm(cfg) => {
             if let Some(confirmed) = confirm_dialog(
                 ctx,
@@ -87,4 +106,35 @@ pub fn render(
         }
         DialogState::About => render_about_modal(ctx, theme, state, actions),
     }
+}
+
+/// Like [`confirm_dialog`], with the choice not to be asked again.
+fn delete_message_dialog(
+    ctx: &egui::Context,
+    theme: &Theme,
+    cfg: &mut ConfirmDialogState,
+) -> Option<bool> {
+    let mut result = None;
+    let size = egui::vec2(440.0, 250.0);
+    let closed = modal_frame(ctx, theme, &cfg.id, &cfg.title, size, |ui| {
+        ui.label(
+            egui::RichText::new(&cfg.body)
+                .size(theme.typography.body)
+                .color(theme.colors.text_dim),
+        );
+        ui.add_space(10.0);
+        if let Some(dont_ask) = &mut cfg.dont_ask_again {
+            ui.checkbox(dont_ask, "Don't ask again for my messages");
+        }
+        ui.add_space(16.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if button(ui, theme, &cfg.confirm_label, ButtonVariant::Danger).clicked() {
+                result = Some(true);
+            }
+            if button(ui, theme, "Cancel", ButtonVariant::Secondary).clicked() {
+                result = Some(false);
+            }
+        });
+    });
+    result.or(closed.then_some(false))
 }

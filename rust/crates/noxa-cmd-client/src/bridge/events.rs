@@ -16,7 +16,9 @@ use noxa_netproto::{
     AuditLogResponse, BanListResponse, ChannelInviteResult, ChatHistoryResponse,
     ConversationResult, DeviceInfo, PollState, RoleState, WebhookResult,
 };
-use noxa_ui::{ActiveCallState, ReplyPreview, ScreenShareSourceItem, UpdaterPhase};
+use noxa_ui::{
+    ActiveCallState, ConversationKey, ReplyPreview, ScreenShareSourceItem, UpdaterPhase,
+};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -115,6 +117,8 @@ impl fmt::Debug for BridgeEvent {
 /// Async task completions routed back onto the UI thread.
 #[derive(Debug)]
 pub enum BridgeAsyncOutcome {
+    /// Composer tools and attachments.
+    Chat(super::chat_tools::ChatOutcome),
     ConnectCompleted {
         attempt_id: u64,
         reconnect_tab_id: Option<String>,
@@ -125,6 +129,8 @@ pub enum BridgeAsyncOutcome {
     SendMessageFailed {
         tab_id: String,
         send_seq: u64,
+        /// Conversation the text was written in; it returns there.
+        conversation: ConversationKey,
         text: String,
         reply_to: Option<ReplyPreview>,
         error: String,

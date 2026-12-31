@@ -56,6 +56,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
 
     let messages: Vec<ChatMessageItem> = (0..message_count)
         .map(|i| ChatMessageItem {
+            read_only: false,
             id: i as u64 + 1,
             author_uid: if i % 2 == 0 { "u-alice" } else { "u-bob" }.to_owned(),
             author_name: if i % 2 == 0 { "Alice" } else { "Bob" }.to_owned(),
@@ -100,6 +101,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
                     download_progress: None,
                     is_voice_note: false,
                     duration_secs: None,
+                    ..Default::default()
                 }]
             } else {
                 Vec::new()
@@ -707,6 +709,7 @@ fn headless_renders_workspace_10k_messages_dm_stage_and_all_modals() {
         body: "Leave the server?".to_owned(),
         confirm_label: "Disconnect".to_owned(),
         danger: true,
+        ..Default::default()
     });
     run_shell_frame(
         &ctx,
@@ -1016,7 +1019,17 @@ fn dm_send_requires_selected_conversation_and_forces_direct_scope() {
     );
 
     // Select a valid DM conversation while composer_scope is still Server -> MUST send as Direct.
+    // Text from before the selection had no recipient and must not go to this one.
     state.active_server_mut().unwrap().active_dm_id = Some("dm-bob".to_owned());
+    run_shell_frame(
+        &ctx,
+        &mut shell,
+        &mut state,
+        raw_input_sized(1280.0, 800.0),
+        0.016,
+    );
+    assert_eq!(state.active_server().unwrap().composer_text, "");
+    state.active_server_mut().unwrap().composer_text = "secret dm".to_owned();
     let (out, _) = run_shell_frame(
         &ctx,
         &mut shell,
@@ -1714,6 +1727,7 @@ fn settings_cancel_and_escape_revert_changes_and_escape_on_confirm_emits_false()
         body: "Kick user?".to_owned(),
         confirm_label: "Kick".to_owned(),
         danger: true,
+        ..Default::default()
     });
     let mut esc = raw_input_sized(1280.0, 800.0);
     esc.events.push(Event::Key {
@@ -2407,6 +2421,7 @@ fn wave3_arctic_dm_5col_files_thread_drawer_split_stage_theater_and_floating_cal
             download_progress: None,
             is_voice_note: true,
             duration_secs: Some(12.0),
+            ..Default::default()
         });
     state.servers[0].active_thread_msg_id = Some(state.servers[0].messages[0].id);
 

@@ -51,9 +51,9 @@ use noxa_state::{Channel, Manager as StateManager};
 use noxa_store::{ChatMessage, LegacyChatRow, PinnedMessage, ScopeKey};
 use noxa_tlscert::ensure as ensure_tls_cert;
 use noxa_ui::{
-    ActiveCallState, CenterViewMode, ChannelKind, ChannelTreeItem, ComposerScope, DialogState,
-    E2eeBadgeState, LinkedDeviceEntry, ReplyPreview, ServerTabState, SettingsTab, SpeechLocale,
-    ThemeId, UiAction, UpdaterPhase,
+    ActiveCallState, CenterViewMode, ChannelKind, ChannelTreeItem, ComposerScope, ConversationKey,
+    DialogState, E2eeBadgeState, LinkedDeviceEntry, ReplyPreview, ServerTabState, SettingsTab,
+    SpeechLocale, ThemeId, UiAction, UpdaterPhase,
 };
 use serde_json::json;
 use time::OffsetDateTime;
@@ -1700,6 +1700,7 @@ async fn tab_close_index_closed_tab_send_outcomes_and_overlapping_sends() {
         BridgeAsyncOutcome::SendMessageFailed {
             tab_id: "tab-a".to_owned(),
             send_seq: 1,
+            conversation: ConversationKey::Channel(0),
             text: "stale closed tab draft".to_owned(),
             reply_to: None,
             error: "disconnected".to_owned(),
@@ -1760,6 +1761,7 @@ async fn tab_close_index_closed_tab_send_outcomes_and_overlapping_sends() {
         BridgeAsyncOutcome::SendMessageFailed {
             tab_id: "tab-c".to_owned(),
             send_seq: 11,
+            conversation: ConversationKey::Channel(0),
             text: "failed text".to_owned(),
             reply_to: Some(reply.clone()),
             error: "timeout".to_owned(),
@@ -1770,6 +1772,32 @@ async fn tab_close_index_closed_tab_send_outcomes_and_overlapping_sends() {
     let srv = bridge.ui_state().active_server().unwrap();
     assert_eq!(srv.composer_text, "failed text");
     assert_eq!(srv.reply_to.as_ref().map(|r| r.message_id), Some(99));
+
+    // A private message that failed after the user moved on to a channel must not
+    // show up in that channel's composer.
+    let srv = bridge.ui_state_mut().active_server_mut().unwrap();
+    srv.composer_text.clear();
+    srv.reply_to = None;
+    srv.send_error = None;
+    tx.try_send(BridgeEvent::AsyncOutcome(
+        BridgeAsyncOutcome::SendMessageFailed {
+            tab_id: "tab-c".to_owned(),
+            send_seq: 12,
+            conversation: ConversationKey::Direct("uid-alice".to_owned()),
+            text: "private words".to_owned(),
+            reply_to: None,
+            error: "timeout".to_owned(),
+        },
+    ))
+    .expect("enqueue");
+    bridge.drain_events();
+    let srv = bridge.ui_state_mut().active_server_mut().unwrap();
+    assert_eq!(srv.composer_text, "");
+    assert_eq!(srv.send_error, None);
+    srv.active_dm_id = Some("uid-alice".to_owned());
+    srv.center_mode = CenterViewMode::DirectMessages;
+    srv.sync_composer();
+    assert_eq!(srv.composer_text, "private words");
 
     bridge.shutdown().await;
 }

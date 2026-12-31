@@ -268,6 +268,7 @@ impl ClientUiBridge {
             return None;
         }
         let removed = self.ui_state.servers.remove(idx);
+        self.close_chat_tools(&removed.tab_id);
         let detached_mgr = self
             .e2ee_hooks
             .as_ref()

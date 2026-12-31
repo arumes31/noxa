@@ -6,13 +6,14 @@ use egui::{
 };
 
 use super::attachments::{render_arctic_file_chip, render_attachment_card, render_voice_note_card};
+use super::composer::take_submit_key;
 use super::link_preview::render_link_preview;
 use super::poll::render_poll_card;
 use super::rich_text::render_rich_message_body;
 use crate::animations::AnimationClock;
 use crate::model::{
-    ChatMessageItem, DeliveryReceipt, E2eeBadgeState, UiAction, sanitize_display_text,
-    sanitize_multiline_text,
+    ChatMessageItem, DeliveryReceipt, E2eeBadgeState, ServerTabState, UiAction,
+    sanitize_display_text, sanitize_multiline_text,
 };
 use crate::theme::{Theme, avatar_color_for_key, parse_hex_color};
 use crate::widgets::{
@@ -41,6 +42,115 @@ struct MessageRowHoverState {
     any_action_focused: bool,
 }
 
+/// The message being edited in its row. The log keeps it in the tab state, so it
+/// follows its conversation; the rows only see this copy.
+#[derive(Clone, PartialEq)]
+struct Editing {
+    id: u64,
+    text: String,
+    focused: bool,
+}
+
+fn editing_id() -> Id {
+    Id::unique("chat-editing-message")
+}
+
+fn editing(ui: &Ui) -> Option<Editing> {
+    ui.data(|d| d.get_temp::<Editing>(editing_id()))
+}
+
+fn set_editing(ui: &Ui, editing: Option<Editing>) {
+    ui.data_mut(|d| match editing {
+        Some(editing) => {
+            d.insert_temp(editing_id(), editing);
+        }
+        None => d.remove::<Editing>(editing_id()),
+    });
+}
+
+/// Hands the edit in progress to the rows; returns its message.
+pub(super) fn publish_editing(ui: &Ui, srv: &ServerTabState) -> Option<u64> {
+    let before = editing(ui);
+    let now = srv.editing_msg_id.map(|id| Editing {
+        id,
+        text: srv.editing_msg_text.clone(),
+        focused: before.is_some_and(|b| b.id == id && b.focused),
+    });
+    set_editing(ui, now);
+    srv.editing_msg_id
+}
+
+pub(super) fn take_editing(ui: &Ui, srv: &mut ServerTabState) {
+    let editing = editing(ui);
+    srv.editing_msg_id = editing.as_ref().map(|e| e.id);
+    srv.editing_msg_text = editing.map(|e| e.text).unwrap_or_default();
+}
+
+fn start_editing(ui: &Ui, msg: &ChatMessageItem) {
+    let editing = Editing {
+        id: msg.id,
+        text: msg.text.clone(),
+        focused: false,
+    };
+    set_editing(ui, Some(editing));
+    ui.ctx().request_repaint();
+}
+
+/// The text field of a message being edited: Enter saves, Escape or leaving the
+/// field keeps the old text. Returns `false` for all other messages.
+fn render_edit_field(
+    ui: &mut Ui,
+    theme: &Theme,
+    msg: &ChatMessageItem,
+    actions: &mut Vec<UiAction>,
+) -> bool {
+    let Some(mut edit) = editing(ui).filter(|e| e.id == msg.id) else {
+        return false;
+    };
+    let id = Id::unique(("edit-message", msg.id));
+    let has_focus = ui.memory(|m| m.has_focus(id));
+    let save = has_focus && take_submit_key(ui, id);
+    let cancel = has_focus && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let resp = ui.add(
+        egui::TextEdit::multiline(&mut edit.text)
+            .id(id)
+            .desired_rows(1)
+            .desired_width(ui.available_width().min(560.0))
+            .font(theme.typography.body_font(theme.typography.body)),
+    );
+    resp.widget_info(|| {
+        let mut info = WidgetInfo::text_edit(true, &edit.text, &edit.text, "");
+        info.label = Some("Edit message".to_owned());
+        info
+    });
+    ui.label(
+        egui::RichText::new("Enter to save, Escape to cancel")
+            .size(10.5)
+            .color(theme.colors.text_faint),
+    );
+    if save {
+        let text = edit.text.trim();
+        if !text.is_empty() && text != msg.text {
+            actions.push(UiAction::EditMessage {
+                message_id: msg.id,
+                new_text: text.to_owned(),
+            });
+        }
+    }
+    if save || cancel || edit.focused && !resp.has_focus() {
+        set_editing(ui, None);
+    } else {
+        if edit.focused {
+            edit.focused = resp.has_focus();
+        } else {
+            resp.request_focus();
+            edit.focused = resp.has_focus();
+        }
+        set_editing(ui, Some(edit));
+    }
+    true
+}
+
 /// Arctic DM left/right chat bubble (`arctic-dm.css .msg.rich` / `.msg.rich.own`).
 pub(super) fn render_dm_bubble_row(
     ui: &mut Ui,
@@ -67,6 +177,14 @@ pub(super) fn render_dm_bubble_row(
     let safe_author = sanitize_display_text(&msg.author_name);
     let safe_ts = sanitize_display_text(&msg.timestamp);
     let bubble_max_w = (row_width * 0.74).clamp(160.0, 620.0);
+    let state_id = Id::unique(("dm-row-hover-state", msg.id));
+    let before = ui.data(|d| {
+        d.get_temp::<MessageRowHoverState>(state_id)
+            .unwrap_or_default()
+    });
+    let show_controls =
+        before.any_action_focused || before.rect.is_some_and(|r| ui.rect_contains_pointer(r));
+    let mut control_focused = false;
 
     let row_builder = egui::UiBuilder::new()
         .id_salt(("dm-msg", msg.id))
@@ -122,7 +240,9 @@ pub(super) fn render_dm_bubble_row(
                         }
 
                         // Markdown / code / mentions body
-                        render_rich_message_body(ui, theme, &safe_body, actions);
+                        if !render_edit_field(ui, theme, msg, actions) {
+                            render_rich_message_body(ui, theme, &safe_body, actions);
+                        }
 
                         // Attachments (Arctic `.file-chip` or Voice Note waveform)
                         for att in &msg.attachments {
@@ -200,6 +320,34 @@ pub(super) fn render_dm_bubble_row(
                                     .font(theme.typography.mono_font(10.5))
                                     .color(c.text_faint),
                             );
+                            for (shown, icon, label) in [
+                                (msg.can_delete(), Icon::Trash, "Delete message"),
+                                (msg.can_edit(), Icon::Edit, "Edit message"),
+                                (true, Icon::Reply, "Reply to message"),
+                            ] {
+                                if !shown {
+                                    continue;
+                                }
+                                let resp = icon_button_sized_visible(
+                                    ui,
+                                    theme,
+                                    icon,
+                                    label,
+                                    vec2(18.0, 16.0),
+                                    false,
+                                    icon == Icon::Trash,
+                                    show_controls,
+                                );
+                                control_focused |= resp.has_focus();
+                                if !resp.clicked() {
+                                    continue;
+                                }
+                                match icon {
+                                    Icon::Trash => actions.push(UiAction::DeleteMessage(msg.id)),
+                                    Icon::Edit => start_editing(ui, msg),
+                                    _ => actions.push(UiAction::ReplyToMessage(msg.id)),
+                                }
+                            }
                             if msg.edited {
                                 ui.label(
                                     egui::RichText::new("(edited)")
@@ -212,6 +360,11 @@ pub(super) fn render_dm_bubble_row(
                 })
                 .response;
 
+            let state = MessageRowHoverState {
+                rect: Some(frame_resp.rect),
+                any_action_focused: control_focused,
+            };
+            ui.data_mut(|d| d.insert_temp(state_id, state));
             // Right-click context menu on DM bubbles (no Open Thread in DM view)
             frame_resp.container_context_menu(|ui| {
                 let mut ignored_thread = None;
@@ -358,7 +511,9 @@ pub(super) fn render_channel_message_row(
                         }
 
                         // Selectable body with markdown code blocks & @mention pills
-                        render_rich_message_body(ui, theme, &safe_body, actions);
+                        if !render_edit_field(ui, theme, msg, actions) {
+                            render_rich_message_body(ui, theme, &safe_body, actions);
+                        }
 
                         if msg.edited {
                             ui.label(
@@ -484,7 +639,10 @@ pub(super) fn render_channel_message_row(
 
         // Floating overlay hover action bar (`midnight.css .msg-actions`, top-right of row, zero layout shift).
         // Buttons stay mounted for keyboard focus traversal; only visuals are gated on `show_toolbar`.
-        let btn_count = 5 + usize::from(allow_thread_drawer) + usize::from(msg.is_self);
+        let btn_count = 5
+            + usize::from(allow_thread_drawer)
+            + usize::from(msg.can_edit())
+            + usize::from(msg.can_delete());
         let bar_w = (btn_count as f32) * 26.0 + 8.0;
         let bar_rect = Rect::from_min_size(
             pos2(
@@ -611,7 +769,24 @@ pub(super) fn render_channel_message_row(
                         actions.push(UiAction::ToggleSaveMessage(msg.id));
                     }
 
-                    if msg.is_self {
+                    if msg.can_edit() {
+                        let edit_r = icon_button_sized_visible(
+                            ui,
+                            theme,
+                            Icon::Edit,
+                            "Edit message",
+                            vec2(24.0, 22.0),
+                            false,
+                            false,
+                            show_toolbar,
+                        );
+                        any_action_focused |= edit_r.has_focus();
+                        if edit_r.clicked() {
+                            start_editing(ui, msg);
+                        }
+                    }
+
+                    if msg.can_delete() {
                         let del_r = icon_button_sized_visible(
                             ui,
                             theme,
@@ -691,7 +866,11 @@ fn render_message_context_menu(
         actions.push(UiAction::ToggleSaveMessage(msg.id));
         ui.close();
     }
-    if msg.is_self {
+    if msg.can_edit() && ui.button("Edit Message").clicked() {
+        start_editing(ui, msg);
+        ui.close();
+    }
+    if msg.can_delete() {
         ui.separator();
         if ui.button("Delete Message").clicked() {
             actions.push(UiAction::DeleteMessage(msg.id));

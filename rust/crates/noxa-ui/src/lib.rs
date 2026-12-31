@@ -40,19 +40,22 @@ pub use audio_catalog::{
     sound_cues_in_category, speech_catalog,
 };
 pub use model::{
-    ActiveCallState, AdminPanelState, AdminRoleEntry, AdminTab, AttachmentItem, AuditLogEntry,
-    BanEntry, CallConnectionPhase, CenterViewMode, ChannelKind, ChannelTreeItem, ChatMessageItem,
+    ActiveCallState, AdminPanelState, AdminRoleEntry, AdminTab, AttachmentContent, AttachmentItem,
+    AttachmentSource, AttachmentView, AuditLogEntry, BanEntry, CallConnectionPhase, CenterViewMode,
+    ChannelKind, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerDraft, ComposerPanel,
     ComposerScope, ConfirmDialogState, ConnectSplashState, ConnectionOverlayState,
-    ConnectionQuality, DeliveryReceipt, DialogState, DmConversationItem, E2eeBadgeState,
+    ConnectionQuality, ConversationKey, DeliveryReceipt, DialogState, DiscussionMode,
+    DiscussionsPanel, DmConversationItem, E2eeBadgeState, EmojiPanel, FailedSend, FileKey,
     FileSortColumn, LinkPreviewCard, LinkPreviewKind, LinkedDeviceEntry, LoginErrorField,
-    LoginFormState, MAX_TOASTS, MemberEntry, NotificationEntry, PollItem, PollOptionItem,
-    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SafetyNumberTarget,
-    ScreenSharePickerState, ScreenShareSourceItem, SearchHit, SearchScopeTab, ServerTabState,
-    SettingsDraft, SettingsTab, StageLayout, StageSideTab, StreamQuality, ToastItem, ToastTone,
-    TofuPrompt, UiAction, UiState, UnifiedSearchState, UpdateIntroState, UpdaterBannerState,
-    UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry,
-    format_stream_stats, is_safe_http_url, safe_clamp_f32, safe_unit_f32, sanitize_display_text,
-    sanitize_multiline_text, server_initial,
+    LoginFormState, MAX_TOASTS, MemberEntry, NotificationEntry, PendingAttachment, PollDuration,
+    PollForm, PollItem, PollOptionItem, PresenceStatus, ReactionChip, RecorderPhase, ReplyPreview,
+    RulesPrompt, SafetyNumberTarget, SaveState, ScreenSharePickerState, ScreenShareSourceItem,
+    SearchHit, SearchScopeTab, ServerEmoji, ServerTabState, SettingsDraft, SettingsTab,
+    StageLayout, StageSideTab, StreamQuality, ToastItem, ToastTone, TofuPrompt, UiAction, UiState,
+    UnifiedSearchState, UpdateIntroState, UpdaterBannerState, UpdaterPhase, UploadItem,
+    VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, VoicePlayback, VoiceRecorder,
+    WebhookEntry, format_stream_stats, is_safe_http_url, record_emoji_use, safe_clamp_f32,
+    safe_unit_f32, sanitize_display_text, sanitize_multiline_text, server_initial,
 };
 pub use shell::NoxaUiShell;
 pub use theme::{
@@ -60,6 +63,7 @@ pub use theme::{
     avatar_color_for_key, blend, build_font_definitions, install_fonts, os_prefers_reduced_motion,
     parse_hex_color, rgb, set_os_reduced_motion_provider,
 };
+pub use views::chat::poll_options;
 pub use widgets::{
     BadgeTone, ButtonVariant, ContextMenuItem, Icon, badge_pill, button, button_enabled,
     confirm_dialog, context_menu_items, dropdown, hold_button_enabled, icon_button,

@@ -2,11 +2,15 @@
 
 use std::sync::Arc;
 
-use noxa_netproto::{PollRequest, PollState, decode_poll};
-use noxa_ui::{PollItem, PollOptionItem, sanitize_display_text};
+use noxa_netproto::{PollDefinition, PollRequest, PollState, decode_poll};
+use noxa_ui::{
+    ComposerPanel, ConversationKey, PollForm, PollItem, PollOptionItem, poll_options,
+    sanitize_display_text,
+};
 use serde_json::Value;
 
 use super::ClientUiBridge;
+use super::chat_tools::ChatOutcome;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::{current_unix_ms, json_u64};
 
@@ -80,6 +84,51 @@ fn apply_state(poll: &mut PollItem, state: &PollState) {
 }
 
 impl ClientUiBridge {
+    pub(super) fn open_poll_form(&mut self) {
+        if let Some(srv) = self.ui_state.active_server_mut() {
+            srv.composer_panel = ComposerPanel::Poll(PollForm::default());
+        }
+    }
+
+    pub(super) fn create_poll(&mut self) {
+        let Some(srv) = self.ui_state.active_server_mut() else {
+            return;
+        };
+        let (scope, target) = match srv.visible_conversation() {
+            ConversationKey::Channel(id) if id > 0 => ("channel", id.to_string()),
+            ConversationKey::Server => ("global", String::new()),
+            _ => return,
+        };
+        let tab_id = srv.tab_id.clone();
+        let ComposerPanel::Poll(form) = &mut srv.composer_panel else {
+            return;
+        };
+        let options = match poll_options(form) {
+            Ok(options) => options,
+            Err(error) => {
+                form.error = Some(error.to_owned());
+                return;
+            }
+        };
+        form.busy = true;
+        form.error = None;
+        let poll = PollDefinition {
+            question: form.question.trim().to_owned(),
+            options,
+            multiple: form.multiple,
+            closes_at: current_unix_ms() / 1000 + form.duration.seconds(),
+        };
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
+        self.spawn_task(async move {
+            let result = app
+                .create_poll_for_tab(&tab_id, scope, &target, &poll)
+                .await;
+            report
+                .send(ChatOutcome::PollCreated { tab_id, result })
+                .await;
+        });
+    }
+
     pub(super) fn server_event_poll_changed(&mut self, origin_tab_id: Option<&str>, data: &Value) {
         let id = json_u64(data.get("message_id"));
         if let Some(tab_id) = self.target_tab_id(origin_tab_id) {

@@ -6,6 +6,7 @@ use noxa_authorization::ChannelChangeKind;
 use noxa_netproto::RoleChannelChange;
 use noxa_ui::DialogState;
 
+use super::chat_tools::ChatOutcome;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::{ClientUiBridge, PendingConfirmAction};
 
@@ -110,24 +111,24 @@ impl ClientUiBridge {
                     });
                 }
                 PendingConfirmAction::DeleteMessage { tab_id, msg_id } => {
-                    let app = Arc::clone(&self.app);
-                    let tx = self.event_tx.clone();
-                    let repaint = Arc::clone(&self.repaint_ctx);
-                    let _ = self.spawn_task(async move {
+                    let (app, report) = (Arc::clone(&self.app), self.reporter());
+                    self.spawn_task(async move {
                         let result = app
                             .chat_delete_message_for_tab(&tab_id, msg_id)
                             .await
-                            .map(|_| "Message deleted".to_owned());
-                        let _ = tx
-                            .send(BridgeEvent::AsyncOutcome(
-                                BridgeAsyncOutcome::MutationNotice {
-                                    title: "Delete message".to_owned(),
-                                    result,
-                                },
-                            ))
+                            .map(|_| ());
+                        report
+                            .send(ChatOutcome::Changed {
+                                tab_id,
+                                edit: None,
+                                title: "Delete message",
+                                result,
+                            })
                             .await;
-                        wake_repaint(&repaint);
                     });
+                }
+                PendingConfirmAction::DeleteDirectMessage { tab_id, msg_id } => {
+                    self.change_direct_message(tab_id, msg_id, None);
                 }
             }
         }

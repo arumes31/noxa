@@ -5,12 +5,17 @@ use std::hash::{Hash, Hasher};
 
 use egui::{Id, ScrollArea, Ui, accesskit::Role};
 
-use super::composer::render_composer;
+use super::attachments::publish_playback;
+use super::composer::{render_composer, submit_draft, submit_message};
 use super::dm::render_arctic_typing_bubble;
-use super::message_row::{render_channel_message_row, render_dm_bubble_row};
+use super::message_row::{
+    publish_editing, render_channel_message_row, render_dm_bubble_row, take_editing,
+};
+use super::tools::{render_file_strip, take_dropped_files};
 use crate::animations::AnimationClock;
 use crate::model::{
-    CenterViewMode, ChatMessageItem, ComposerScope, ServerTabState, UiAction, sanitize_display_text,
+    CenterViewMode, ChatMessageItem, ComposerScope, ConversationKey, ServerTabState, UiAction,
+    sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button};
@@ -22,11 +27,17 @@ struct ChatHeightCache {
     heights: HashMap<u64, (u64, f32)>,
 }
 
-fn message_layout_fingerprint(msg: &ChatMessageItem, grouped: bool, bubble_mode: bool) -> u64 {
+fn message_layout_fingerprint(
+    msg: &ChatMessageItem,
+    grouped: bool,
+    bubble_mode: bool,
+    editing: bool,
+) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     msg.is_system.hash(&mut h);
     grouped.hash(&mut h);
     bubble_mode.hash(&mut h);
+    editing.hash(&mut h);
     msg.text.len().hash(&mut h);
     msg.edited.hash(&mut h);
     msg.pinned.hash(&mut h);
@@ -99,6 +110,62 @@ fn estimate_message_height(
     h + gap
 }
 
+/// Why the current draft was not sent, and older failed messages with their own Retry.
+fn render_send_errors(
+    ui: &mut Ui,
+    theme: &Theme,
+    srv: &mut ServerTabState,
+    actions: &mut Vec<UiAction>,
+) {
+    let error_label = |ui: &mut Ui, text: String| {
+        ui.label(
+            egui::RichText::new(text)
+                .size(theme.typography.sm)
+                .color(theme.colors.danger),
+        );
+    };
+    let row = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 4));
+    let mut resend = None;
+    let mut remove = None;
+    for (i, failed) in srv.failed_sends.iter().enumerate() {
+        ui.push_id(("failed-send", i), |ui| {
+            row.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if button(ui, theme, "Retry", ButtonVariant::Secondary).clicked() {
+                        resend = Some(i);
+                    }
+                    if button(ui, theme, "Discard", ButtonVariant::Ghost).clicked() {
+                        remove = Some(i);
+                    }
+                    let excerpt: String = failed.text.chars().take(60).collect();
+                    error_label(
+                        ui,
+                        sanitize_display_text(&format!("Not sent: “{excerpt}” ({})", failed.error)),
+                    );
+                });
+            });
+        });
+    }
+    if let Some(i) = resend {
+        let failed = srv.failed_sends.remove(i);
+        submit_message(srv, actions, failed.text, failed.reply_to);
+    } else if let Some(i) = remove {
+        srv.failed_sends.remove(i);
+    }
+    if let Some(err) = srv.send_error.clone() {
+        row.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let has_draft =
+                    !srv.composer_text.trim().is_empty() || !srv.pending_attachments.is_empty();
+                if has_draft && button(ui, theme, "Retry", ButtonVariant::Secondary).clicked() {
+                    submit_draft(srv, actions);
+                }
+                error_label(ui, sanitize_display_text(&err));
+            });
+        });
+    }
+}
+
 /// Shared virtualized message list + typing indicator + send-error banner + composer.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_chat_body_and_composer(
@@ -112,6 +179,11 @@ pub(super) fn render_chat_body_and_composer(
     allow_thread_drawer: bool,
 ) {
     let c = &theme.colors;
+    srv.sync_composer();
+    publish_playback(ui, srv.voice_playback.as_ref());
+    if srv.composer_key != Some(ConversationKey::Nowhere) {
+        take_dropped_files(ui, theme, actions);
+    }
 
     // Reserve composer at the bottom via stable Panel::bottom ID so toggling Reply
     // or send errors never drops TextEdit focus, cursor, or undo state.
@@ -119,13 +191,15 @@ pub(super) fn render_chat_body_and_composer(
         && srv
             .active_dm()
             .is_some_and(|dm| !dm.typing_peers.is_empty());
-    let composer_default_h = 76.0
+    let composer_default_h = 84.0
         + if srv.reply_to.is_some() { 34.0 } else { 0.0 }
-        + if srv.send_error.is_some() { 32.0 } else { 0.0 }
+        + 32.0 * (usize::from(srv.send_error.is_some()) + srv.failed_sends.len()) as f32
         + if typing_active { 30.0 } else { 0.0 };
     let composer_panel_id = Id::unique(("noxa-chat-composer-panel", embedded));
     egui::Panel::bottom(composer_panel_id)
         .default_size(composer_default_h)
+        .show_separator_line(false)
+        .resizable(false)
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
             // 3-dot Arctic DM typing indicator (`arctic-dm.css #chat-typing`)
@@ -136,31 +210,8 @@ pub(super) fn render_chat_body_and_composer(
                 render_arctic_typing_bubble(ui, theme, &dm.typing_peers);
             }
 
-            // Send-error banner with non-destructive Restore Draft
-            if let Some(err) = srv.send_error.clone() {
-                let safe_err = sanitize_display_text(&err);
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(16, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&safe_err)
-                                    .size(theme.typography.sm)
-                                    .color(c.danger),
-                            );
-                            if srv.last_submitted_draft.is_some()
-                                && button(ui, theme, "Restore Draft", ButtonVariant::Secondary)
-                                    .clicked()
-                                && let Some((draft_text, draft_reply)) =
-                                    srv.last_submitted_draft.take()
-                            {
-                                srv.restore_failed_send(draft_text, draft_reply);
-                                srv.send_error = None;
-                            }
-                        });
-                    });
-            }
-
+            render_send_errors(ui, theme, srv, actions);
+            render_file_strip(ui, theme, srv, actions, if embedded { 10 } else { 18 });
             render_composer(ui, theme, srv, actions, embedded);
         });
 
@@ -252,13 +303,14 @@ pub(super) fn render_chat_body_and_composer(
             && same_window
     };
 
+    let editing = publish_editing(ui, srv);
     let mut offsets = Vec::with_capacity(visible_count + 1);
     offsets.push(0.0_f32);
     for pos in 0..visible_count {
         let msg_idx = filtered_indices.as_ref().map_or(pos, |v| v[pos]);
         let msg = &srv.messages[msg_idx];
         let grouped = is_grouped_at(pos);
-        let fp = message_layout_fingerprint(msg, grouped, bubble_mode);
+        let fp = message_layout_fingerprint(msg, grouped, bubble_mode, editing == Some(msg.id));
         let h = cache
             .heights
             .get(&msg.id)
@@ -373,7 +425,7 @@ pub(super) fn render_chat_body_and_composer(
                                 ui.add_space(if grouped { 2.0 } else { theme.spacing.row_gap });
                             }
                             let measured = (ui.cursor().min.y - y0).max(18.0);
-                            let fp = message_layout_fingerprint(msg, grouped, bubble_mode);
+                            let fp = message_layout_fingerprint(msg, grouped, bubble_mode, editing == Some(msg.id));
                             let prev = cache.heights.insert(msg.id, (fp, measured));
                             if prev.map(|(_, h)| (h - measured).abs()).unwrap_or(10.0) > 0.5 {
                                 height_changed = true;
@@ -389,6 +441,7 @@ pub(super) fn render_chat_body_and_composer(
             });
     });
 
+    take_editing(ui, srv);
     if let Some(tid) = open_thread_local {
         srv.active_thread_msg_id = Some(tid);
         actions.push(UiAction::OpenThread(tid));

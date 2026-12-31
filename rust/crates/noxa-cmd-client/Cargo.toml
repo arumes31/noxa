@@ -17,9 +17,11 @@ cap-std = "4"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "accesskit"] }
 egui = { version = "0.38.1", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 noxa-auth = { path = "../noxa-auth" }
 noxa-authorization = { path = "../noxa-authorization" }
 noxa-client = { path = "../noxa-client" }
+noxa-client-audio = { path = "../noxa-client-audio" }
 noxa-client-updater = { path = "../noxa-client-updater" }
 noxa-client-win32 = { path = "../noxa-client-win32" }
 noxa-e2ee = { path = "../noxa-e2ee" }

@@ -5,6 +5,7 @@ mod account;
 mod admin;
 mod channels;
 mod chat;
+mod chat_tools;
 mod connection;
 mod desktop;
 mod dialogs;
@@ -78,6 +79,10 @@ enum PendingConfirmAction {
         tab_id: String,
         msg_id: i64,
     },
+    DeleteDirectMessage {
+        tab_id: String,
+        msg_id: u64,
+    },
 }
 
 /// Optional dependency overrides for constructing a [`ClientUiBridge`].
@@ -104,6 +109,7 @@ pub struct BridgeConfig {
     pub login_password_store: Option<LoginPasswordStore>,
     pub native_capture_backend: Option<Arc<dyn NativeCaptureBackend>>,
     pub e2ee_hooks: Option<Arc<HostE2eeHooks>>,
+    pub file_dialogs: Option<Arc<dyn noxa_client_win32::FileDialogs>>,
 }
 
 impl BridgeConfig {
@@ -132,6 +138,7 @@ impl BridgeConfig {
             login_password_store: None,
             native_capture_backend: None,
             e2ee_hooks: None,
+            file_dialogs: None,
         }
     }
 
@@ -283,6 +290,7 @@ pub struct ClientUiBridge {
     active_capture_lease: Option<(String, String)>,
     clipboard_last_copied: Option<String>,
     in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
+    chat_tools: chat_tools::ChatTools,
 }
 
 impl Drop for ClientUiBridge {
@@ -625,6 +633,7 @@ impl ClientUiBridge {
             active_capture_lease: None,
             clipboard_last_copied: None,
             in_flight_tasks: Vec::new(),
+            chat_tools: chat_tools::ChatTools::new(cfg.file_dialogs),
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();
