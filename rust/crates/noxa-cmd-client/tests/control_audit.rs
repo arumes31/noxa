@@ -317,8 +317,9 @@ controls! {
     UiAction::OpenStage, UiAction::OpenStage, none, Changes("ui.servers.0.center_mode");
     UiAction::ToggleStageFullscreen, UiAction::ToggleStageFullscreen, none, Changes("ui.servers.0.stage_fullscreen");
     UiAction::FocusVideoTile(_), UiAction::FocusVideoTile(text("tile")), none, Changes("ui.servers.0.video_tiles.0.focused");
-    UiAction::SetVideoTileQuality { .. }, UiAction::SetVideoTileQuality { tile_id: text("tile"), quality: StreamQuality::Low480p30 }, none, Sends(MSG_VIDEO_QUALITY);
-    UiAction::SelectStageAudioSource(_), UiAction::SelectStageAudioSource(text("tile")), none, Fake { owner: VIDEO, shows: &["ui.servers.0.video_tiles"] };
+    UiAction::SetVideoTileQuality { .. }, UiAction::SetVideoTileQuality { tile_id: text("tile"), quality: StreamQuality::Low480p30 }, none, Elsewhere("noxa-client tests the request; nothing tests the way from the button to it");
+    UiAction::WatchStream { .. }, UiAction::WatchStream { tile_id: text("tile"), watch: true }, none, Elsewhere(WITH_DATABASE);
+    UiAction::SelectStageAudioSource(_), UiAction::SelectStageAudioSource(text("tile")), none, Elsewhere("bridge/voice.rs: one_shared_sound_is_in_front");
     UiAction::VerifyCallSafetyNumber, UiAction::VerifyCallSafetyNumber, none, Elsewhere(WITH_DATABASE);
     UiAction::VerifyDeviceSafetyNumber { .. }, UiAction::VerifyDeviceSafetyNumber { device_id: text("device"), fingerprint: text("short…key") }, none, Elsewhere("device_confirm.rs");
     UiAction::OpenEncryptionDetails, UiAction::OpenEncryptionDetails, none, Elsewhere("encryption_dialog.rs");
