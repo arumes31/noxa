@@ -377,11 +377,12 @@ fn issued(id: &Id) -> u64 {
 }
 
 /// Holds controls that arrive before the engine runs in their scope, the
-/// newest per publisher device: the server may deliver a key for the next
-/// channel before we hear that we were moved there.
+/// newest per scope and publisher device: the server may deliver a key for the
+/// next channel before we hear that we were moved there.
 #[derive(Default)]
 pub struct KeyInbox {
-    pending: BTreeMap<(String, String, String), (Instant, MediaKeyEvent)>,
+    /// By sender, device, client and scope.
+    pending: BTreeMap<(String, String, String, String), (Instant, MediaKeyEvent)>,
 }
 
 impl KeyInbox {
@@ -409,6 +410,7 @@ impl KeyInbox {
             event.sender.clone(),
             event.sender_device.clone(),
             control.client,
+            event.scope.id.clone(),
         );
         match self.pending.get(&key) {
             Some((_, old)) if old.epoch >= event.epoch => return Err("stale"),
@@ -674,8 +676,9 @@ pub struct KeyEngine {
     error: String,
     ignored: BTreeMap<&'static str, u64>,
 
-    /// Tries to get a lost key, per client, and when the next one may run.
-    asks: BTreeMap<String, u32>,
+    /// Tries to get a lost key, per client: how many, and the last one.
+    asks: BTreeMap<String, (u32, Instant)>,
+    /// When the next try may run.
     ask_at: Instant,
 }
 
@@ -1451,15 +1454,15 @@ impl KeyEngine {
         result
     }
 
-    /// Members whose key got lost: they send, but not under a key we have.
+    /// Members whose key got lost: they send, but nothing we can open.
     fn lost(&self) -> Vec<String> {
-        let clients = self.crypto.missing_for(KEY_LOST);
+        let clients = self.crypto.unreadable_for(KEY_LOST);
         let sends_keys = |client: &&str| {
             let mut each = recipients_of_each(&self.roster, &self.own, &self.scope);
             each.any(|r| r.client_id == *client && !self.revoked.contains(&r.id()))
         };
         clients
-            .filter(|c| self.asks.get(*c).is_none_or(|n| *n < MAX_ASKS))
+            .filter(|c| self.asks.get(*c).is_none_or(|(n, _)| *n < MAX_ASKS))
             .filter(sends_keys)
             .map(str::to_owned)
             .collect()
@@ -1474,17 +1477,25 @@ impl KeyEngine {
         if self.ask_at > now || self.is_invisible() {
             return;
         }
+        // Forged frames, or a key alone, give no new tries: only a frame that
+        // opened does, and only after a while.
+        let crypto = &self.crypto;
+        self.asks.retain(|client, (_, last)| {
+            !crypto.opened(client) || now.saturating_duration_since(*last) < RENEW
+        });
         let lost = self.lost();
-        let Some(tries) = lost.iter().map(|c| self.asks.get(c).unwrap_or(&0)).max() else {
+        let tries = |c: &String| self.asks.get(c).map_or(0, |(n, _)| *n);
+        let Some(tries) = lost.iter().map(tries).max() else {
             return;
         };
-        self.ask_at = now + ASK_AGAIN * 2u32.pow(*tries);
+        self.ask_at = now + ASK_AGAIN * 2u32.pow(tries);
         let Ok(session) = new_session() else { return };
         tracing::debug!("asking again for the keys of {} members", lost.len());
         self.session = session;
-        self.crypto.forget_missing();
+        self.crypto.watch_again();
         for client in lost {
-            *self.asks.entry(client).or_default() += 1;
+            let ask = self.asks.entry(client).or_insert((0, now));
+            *ask = (ask.0 + 1, now);
         }
         self.schedule(Reason::Renewal, DEBOUNCE, now);
     }
@@ -1568,7 +1579,6 @@ impl KeyEngine {
             return self.ignore("install");
         }
         state.installed = epoch;
-        self.asks.remove(&client);
         if previous != 0 {
             // Installing already retired what is older than MAX_EPOCHS keys.
             let mut theirs = self.grace.iter().filter(|g| g.1 == client);

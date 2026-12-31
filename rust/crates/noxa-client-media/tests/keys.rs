@@ -807,6 +807,20 @@ fn the_inbox_gives_a_key_only_to_its_own_channel() {
     assert_eq!(inbox.receive(early, &six, clock), Ok(()));
     assert!(inbox.drain(&CHANNEL, clock).is_empty());
     assert_eq!(inbox.drain(&six, clock).len(), 1);
+
+    // The publisher goes ahead of us, and we may still stop in between.
+    let mut epoch = 10;
+    let mut early = |channel: i64| {
+        epoch += 1;
+        body["scope"]["id"] = json!(channel.to_string());
+        body["epoch"] = json!(epoch);
+        let scope = MediaScope::Channel(channel);
+        inbox.receive(event(&body, "u", "d"), &scope, clock)
+    };
+    assert_eq!([early(5), early(6), early(5)], [Ok(()); 3]);
+    let epochs = |keys: Vec<MediaKeyEvent>| keys.iter().map(|e| e.epoch).collect::<Vec<_>>();
+    assert_eq!(epochs(inbox.drain(&CHANNEL, clock)), [13]);
+    assert_eq!(epochs(inbox.drain(&six, clock)), [12]);
 }
 
 #[test]
@@ -833,6 +847,62 @@ fn a_key_that_got_lost_after_its_delivery_is_sent_again() {
         w.advance(100);
     }
     assert!(back && w.heard(1, 2) && w.heard(2, 1));
+}
+
+/// Its new keys take the places of its old ones.
+#[test]
+fn the_lost_key_of_a_publisher_that_started_over_is_sent_again() {
+    for quiet in [0, 13 * 60_000] {
+        let mut w = World::new(&format!("over-{quiet}"));
+        w.join(2);
+        w.join(1);
+        w.advance(1_000);
+        assert!(w.heard(1, 2));
+        w.route = Box::new(|from, to| match (from, to) {
+            (1, 2) => Route::Lost,
+            _ => Route::After(20),
+        });
+        w.advance(quiet);
+        w.roster.retain(|&n| n != 1);
+        w.join(1);
+        w.advance(1_000);
+        w.route = Box::new(|_, _| Route::After(20));
+        // Only this direction: what 1 misses would make it send new keys too.
+        // It answers the second try: the first is the first it hears of 2.
+        let mut back = false;
+        for _ in 0..250 {
+            back = w.heard(1, 2);
+            w.advance(100);
+        }
+        assert!(back, "after {quiet} ms");
+    }
+}
+
+/// The server can replace every frame, and the publisher answers every try.
+#[test]
+fn forged_frames_cannot_ask_for_keys_forever() {
+    for real_every in [None, Some(80)] {
+        let mut w = World::new(&format!("forged-{real_every:?}"));
+        w.join(1);
+        w.join(2);
+        w.advance(20_000);
+        let sent = w.sends.len();
+        for n in 1..=12_000 {
+            let mut frame = w.encrypt(1).unwrap();
+            if real_every.is_none_or(|every| n % every != 0) {
+                frame[2] ^= 1;
+            }
+            w.opens(1, 2, &frame);
+            w.advance(100);
+        }
+        let sends = w.sends[sent..].iter().filter(|s| s.1 == 2);
+        let epochs: HashSet<u64> = sends.map(|s| s.3).collect();
+        // Twenty minutes: at most five renewals, and four tries at all or
+        // four in five minutes.
+        let limit = if real_every.is_some() { 5 + 16 } else { 5 + 4 };
+        assert!(epochs.len() <= limit, "{real_every:?}: {}", epochs.len());
+        assert!(w.heard(1, 2));
+    }
 }
 
 #[test]
