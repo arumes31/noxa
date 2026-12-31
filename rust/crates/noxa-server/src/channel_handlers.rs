@@ -733,19 +733,19 @@ impl ChatContentExtension {
             cfg.chat_key_rotate_min_secs
         };
         if window_secs <= 0
-            && do_rotate_and_redistribute(server, self.chat_keys.as_deref(), scope).await
+            && do_rotate_and_redistribute(server, self.chat_keys.as_ref(), scope).await
         {
             return;
         }
         let Some(srv) = server.upgrade_self() else {
-            do_rotate_and_redistribute(server, self.chat_keys.as_deref(), scope).await;
+            do_rotate_and_redistribute(server, self.chat_keys.as_ref(), scope).await;
             return;
         };
         let first = Duration::from_secs(window_secs.max(1) as u64);
         let chat_keys = self.chat_keys.clone();
         server.rotate_until_done(&self.rot_pending, scope, first, move || {
             let (srv, chat_keys) = (Arc::clone(&srv), chat_keys.clone());
-            async move { do_rotate_and_redistribute(&srv, chat_keys.as_deref(), scope).await }
+            async move { do_rotate_and_redistribute(&srv, chat_keys.as_ref(), scope).await }
         });
     }
 
@@ -1153,37 +1153,40 @@ impl ChatContentExtension {
 /// policy change. Returns `false` when the rotation must be tried again.
 async fn do_rotate_and_redistribute(
     server: &TcpServer,
-    chat_keys: Option<&ChatKeyManager>,
+    chat_keys: Option<&Arc<ChatKeyManager>>,
     scope: i64,
 ) -> bool {
-    let Some(deliveries) = rotate_and_seal(server, chat_keys, scope).await else {
+    let Some((generation, recipients)) = rotate(server, chat_keys, scope).await else {
         return false;
     };
     let Some(srv) = server.upgrade_self() else {
-        for (client, key) in deliveries {
-            server.deliver_sealed_key(&client, scope, &key).await;
+        for (client, pub_key) in recipients {
+            seal_and_deliver(server, chat_keys, &client, scope, generation, &pub_key).await;
         }
         return true;
     };
     let mut fanout = tokio::task::JoinSet::new();
-    for (client, key) in deliveries {
-        let srv = Arc::clone(&srv);
-        fanout.spawn(async move { srv.deliver_sealed_key(&client, scope, &key).await });
+    for (client, pub_key) in recipients {
+        let (srv, keys) = (Arc::clone(&srv), chat_keys.cloned());
+        fanout.spawn(async move {
+            seal_and_deliver(&srv, keys.as_ref(), &client, scope, generation, &pub_key).await;
+        });
     }
     while fanout.join_next().await.is_some() {}
     true
 }
 
 const ROTATE_LIMIT: Duration = Duration::from_secs(10);
+const SEAL_LIMIT: Duration = Duration::from_secs(30);
 
-/// Rotates the key and seals it for everybody in the channel. `None` when the
-/// rotation failed. Only the rotation has a time limit: once the key is new, slow
-/// sealing must not lead to yet another one.
-async fn rotate_and_seal(
+/// Rotates the key and lists who gets it, with their public keys. `None` when the
+/// rotation failed. Once the key is new, slow sealing must not lead to yet
+/// another one, so it has a limit of its own.
+async fn rotate(
     server: &TcpServer,
-    chat_keys: Option<&ChatKeyManager>,
+    chat_keys: Option<&Arc<ChatKeyManager>>,
     scope: i64,
-) -> Option<Vec<(Arc<Client>, noxa_netproto::ChannelKey)>> {
+) -> Option<(Option<u32>, Vec<(Arc<Client>, String)>)> {
     let new_gen = if let Some(keys) = chat_keys.filter(|k| k.configured()) {
         match tokio::time::timeout(ROTATE_LIMIT, keys.rotate(scope)).await {
             Ok(Ok((generation, _))) => Some(generation),
@@ -1205,11 +1208,11 @@ async fn rotate_and_seal(
         }
         None
     } else {
-        return Some(Vec::new());
+        return Some((None, Vec::new()));
     };
 
     let Some(sm) = server.deps.state.as_ref() else {
-        return Some(Vec::new());
+        return Some((new_gen, Vec::new()));
     };
     let mut recipient_ids = std::collections::BTreeSet::new();
     for m in sm.channel_members(scope) {
@@ -1219,7 +1222,7 @@ async fn rotate_and_seal(
         recipient_ids.insert(s.client_id);
     }
 
-    let mut deliveries = Vec::new();
+    let mut recipients = Vec::new();
     for cid in recipient_ids {
         let Some(c) = server.client_by_id(&cid) else {
             continue;
@@ -1232,32 +1235,41 @@ async fn rotate_and_seal(
             .map(|sc| sc.e2e_public_key)
             .filter(|k| !k.is_empty())
             .unwrap_or_else(|| c.x25519());
-        if pub_key.is_empty() {
-            continue;
+        if !pub_key.is_empty() {
+            recipients.push((c, pub_key));
         }
-        let ck = if let (Some(keys), Some(generation)) = (chat_keys, new_gen) {
-            match keys.seal_for(scope, generation, &pub_key).await {
-                Ok(ck) => ck,
-                Err(err) => {
-                    tracing::warn!(
-                        client_id = %cid,
-                        scope,
-                        error = %err,
-                        "sealing rotated scope key failed"
-                    );
-                    continue;
-                }
-            }
-        } else if let Some(sealer) = server.deps.chat_key_sealer.as_ref() {
-            match sealer.seal_current_for(scope, &pub_key).await {
-                Ok(Some(ck)) => ck,
-                _ => continue,
-            }
-        } else {
-            continue;
-        };
-        deliveries.push((c, ck));
     }
+    Some((new_gen, recipients))
+}
 
-    Some(deliveries)
+async fn seal_and_deliver(
+    server: &TcpServer,
+    chat_keys: Option<&Arc<ChatKeyManager>>,
+    client: &Client,
+    scope: i64,
+    generation: Option<u32>,
+    pub_key: &str,
+) {
+    let sealing = async {
+        if let (Some(keys), Some(generation)) = (chat_keys, generation) {
+            keys.seal_for(scope, generation, pub_key)
+                .await
+                .map(Some)
+                .map_err(|e| e.to_string())
+        } else if let Some(sealer) = server.deps.chat_key_sealer.as_ref() {
+            sealer
+                .seal_current_for(scope, pub_key)
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(None)
+        }
+    };
+    let error = match tokio::time::timeout(SEAL_LIMIT, sealing).await {
+        Ok(Ok(Some(key))) => return server.deliver_sealed_key(client, scope, &key).await,
+        Ok(Ok(None)) => return,
+        Ok(Err(err)) => err,
+        Err(_) => "timed out".to_string(),
+    };
+    tracing::warn!(client_id = %client.id(), scope, %error, "sealing rotated scope key failed");
 }

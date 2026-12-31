@@ -904,11 +904,13 @@ impl TcpServer {
     /// Queues a rotated key for `client`, who must still see the channel. Waits
     /// for a running policy change: without the key the client cannot write.
     pub(crate) async fn deliver_sealed_key(&self, client: &Client, scope: i64, key: &ChannelKey) {
-        let _policy = if self.deps.authority.is_some() {
+        // Both are held until the key has its place in the line: somebody removed
+        // from the server meanwhile must not get it.
+        let _allowed = if self.deps.authority.is_some() {
             let Some(policy) = self.lease_when_available(client).await else {
                 return;
             };
-            let _action = client.lock_role_request().await;
+            let action = client.lock_role_request().await;
             if self.is_stopping()
                 || client.session_revoked()
                 || client.is_closed()
@@ -919,7 +921,7 @@ impl TcpServer {
             {
                 return;
             }
-            Some(policy)
+            Some((policy, action))
         } else {
             None
         };
@@ -1777,8 +1779,11 @@ mod tests {
             async fn seal_current_for(
                 &self,
                 scope: i64,
-                _: &str,
+                key: &str,
             ) -> Result<Option<ChannelKey>, BackendError> {
+                if key == "stuck" {
+                    std::future::pending::<()>().await;
+                }
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 Ok(Some(ChannelKey {
                     channel_id: scope,
@@ -1793,6 +1798,25 @@ mod tests {
         }
         let sealer = Arc::new(SlowSealer(Default::default()));
         let (server, _client, mut line) = server_with_member(Some(Arc::clone(&sealer) as _));
+        // Sorts before "c-1"; its key is never sealed.
+        let (ours, _theirs) = tokio::io::duplex(1024);
+        let stuck = Client::new(
+            "a-1".to_string(),
+            "127.0.0.1:1002".to_string(),
+            false,
+            String::new(),
+            "tls",
+            Some(Box::new(ours)),
+        );
+        stuck.set_identity("u1", "User1", 1, false);
+        stuck.set_x25519("stuck");
+        server.register_client(&stuck);
+        let state = server.deps.state.as_ref().unwrap();
+        state.add_client(StateClient {
+            client_id: "a-1".to_string(),
+            ..Default::default()
+        });
+        state.move_client("a-1", 10).unwrap();
         crate::content_ext::ChatContentExtension::new()
             .rotate_and_redistribute_scope_key(&server, 10)
             .await;
@@ -1817,10 +1841,34 @@ mod tests {
 
         let (_server, client, _line) = server_with_member(None);
         let _busy = client.wmu.lock().await;
-        client.queue_frame(frame(2 << 20), Duration::from_secs(5));
-        assert!(!client.is_closed(), "one large frame is allowed");
-        client.queue_frame(frame(10), Duration::from_secs(5));
+        // The subscriptions, then the tree of a large server, twice.
+        for size in [100, 2 << 20, 100, 2 << 20] {
+            client.queue_frame(frame(size), Duration::from_secs(5));
+        }
+        assert!(!client.is_closed(), "large trees are allowed");
+        for _ in 0..3 {
+            client.queue_frame(frame(200 << 10), Duration::from_secs(5));
+        }
         assert!(client.is_closed(), "too much waits");
+    }
+
+    /// The time to wait for the turn and the time to write are one limit.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_does_not_wait_forever_for_its_turn() {
+        let (server, client, _line) = server_with_member(None);
+        let _busy = client.wmu.lock().await;
+        let key = ChannelKey::default();
+        let write = server.write_if_allowed(
+            &client,
+            noxa_netproto::MSG_CHAT_KEY_REQUEST,
+            10,
+            &Capability::VIEW_CHANNEL,
+            MSG_CHANNEL_KEY,
+            &key,
+        );
+        let limit = Duration::from_secs(60);
+        assert!(tokio::time::timeout(limit, write).await.unwrap().is_err());
+        assert!(client.is_closed());
     }
 
     /// A snapshot still waiting to be written must not hide a newer one.

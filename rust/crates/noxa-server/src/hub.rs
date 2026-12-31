@@ -1398,10 +1398,14 @@ impl Client {
         let Some(client) = self.me.upgrade() else {
             return;
         };
-        let size = frame.payload.len();
+        // A large frame counts as a quarter only, so that the tree of a big server
+        // and what is sent along with it always fit: at most four of them wait.
+        let size = frame
+            .payload
+            .len()
+            .min(noxa_broadcast::CLIENT_BUFFER_BYTES / 4);
         let waiting = self.queued_bytes.fetch_add(size, Ordering::AcqRel);
-        // One frame alone may be larger, or a big snapshot could never be sent.
-        if waiting > 0 && waiting + size > noxa_broadcast::CLIENT_BUFFER_BYTES {
+        if waiting + size > noxa_broadcast::CLIENT_BUFFER_BYTES {
             self.queued_bytes.fetch_sub(size, Ordering::AcqRel);
             self.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
             self.close_connection();
@@ -2225,10 +2229,14 @@ impl TcpServer {
         };
         match turn {
             Ok(turn) => {
-                let _turn = turn.await;
-                client
-                    .write_frame_with_timeout(&frame, ROLE_WRITE_CEILING)
-                    .await
+                let deadline = tokio::time::Instant::now() + ROLE_WRITE_CEILING;
+                let Ok(_turn) = tokio::time::timeout_at(deadline, turn).await else {
+                    client.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
+                    client.close_connection();
+                    return Err(DispatchError::WriteTimeout);
+                };
+                let left = deadline.duration_since(tokio::time::Instant::now());
+                client.write_frame_with_timeout(&frame, left).await
             }
             Err(err) => self.send_role_error(client, origin, err).await,
         }
