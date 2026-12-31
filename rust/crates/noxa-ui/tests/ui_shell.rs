@@ -5253,6 +5253,16 @@ fn status_dialog_offers_only_what_is_allowed_and_sends_text_and_end() {
     assert_eq!(set, Some(expected));
     assert_eq!(state.dialog, DialogState::None);
 
+    // The server counts bytes: 199 and a letter of two bytes are too long.
+    let long = format!("{}ü", "a".repeat(199));
+    state.dialog = DialogState::Status(StatusDialog {
+        message: long,
+        expiry: StatusExpiry::Never,
+        ..dialog.clone()
+    });
+    let set = sent(click_label(&ctx, &mut shell, &mut state, "Set"));
+    assert_eq!(set.map(|(_, text, _)| text), Some("a".repeat(199)));
+
     // The end the status already has stays when only the text changes.
     state.dialog = DialogState::Status(StatusDialog {
         expiry: StatusExpiry::Keep(7_000),
@@ -5316,6 +5326,18 @@ fn poke_dialog_takes_a_message_and_enter_sends_it() {
         input.events = events;
         run_shell_frame(&ctx, &mut shell, state, input, 0.5).1
     };
+    // The server counts bytes, here two for each letter.
+    state.dialog = DialogState::Poke(PokeDialog {
+        message: "ü".repeat(101),
+        ..poke.clone()
+    });
+    let _ = frame(&mut state, vec![]);
+    let short = PokeDialog {
+        message: "ü".repeat(100),
+        ..poke.clone()
+    };
+    assert_eq!(state.dialog, DialogState::Poke(short));
+    state.dialog = DialogState::Poke(poke.clone());
     // The field has the focus without a click.
     let _ = frame(&mut state, vec![]);
     let _ = frame(&mut state, vec![egui::Event::Text("coffee?".to_owned())]);

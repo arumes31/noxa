@@ -141,8 +141,7 @@ impl ClientUiBridge {
             dm.last_preview.clone_from(&body);
             dm.last_timestamp = format_unix_ms_timestamp(current_unix_ms());
             if reading {
-                srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
-                dm.unread_count = 0;
+                srv.unread_count = srv.unread_count.saturating_sub(dm.take_unread());
             }
         }
         self.sync_unread_tray();
@@ -173,7 +172,7 @@ impl ClientUiBridge {
         srv.dm_conversations.retain(|d| {
             let keep = !d.is_group || groups.iter().any(|g| g.id == d.id);
             if !keep {
-                srv.unread_count = srv.unread_count.saturating_sub(d.unread_count);
+                srv.unread_count = srv.unread_count.saturating_sub(d.counted_unread);
                 left.push(d.id.clone());
             }
             keep
@@ -473,6 +472,28 @@ mod tests {
         assert!(srv.messages.is_empty());
         let scope = (TAB.to_owned(), ChatScope::Dm("g".to_owned()));
         assert!(!bridge.scoped_messages.contains_key(&scope));
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_group_takes_only_its_own_part_out_of_the_count_of_the_server() {
+        let mut bridge = bridge();
+        let total = |b: &ClientUiBridge| b.ui_state.servers[0].unread_count;
+        news(&mut bridge, 1, "bob", 3);
+        bridge.ui_state.servers[0].clear_unread();
+        // Two messages of other chats, then one more of the group.
+        bridge.ui_state.servers[0].unread_count = 2;
+        news(&mut bridge, 2, "bob", 4);
+        assert_eq!(total(&bridge), 3);
+        // Read on another device.
+        bridge.merge_conversations_list(TAB, vec![group("g", 0)]);
+        assert_eq!(total(&bridge), 2);
+        news(&mut bridge, 3, "bob", 1);
+        assert_eq!(total(&bridge), 3);
+        bridge.ui_state.servers[0].clear_unread();
+        bridge.ui_state.servers[0].unread_count = 2;
+        bridge.drop_left_groups(TAB, &[]);
+        assert_eq!(total(&bridge), 2);
         bridge.shutdown().await;
     }
 

@@ -258,6 +258,7 @@ impl ClientUiBridge {
             }
             if is_new && !rec.is_self && !view_matches {
                 dm.unread_count = dm.unread_count.saturating_add(1);
+                dm.counted_unread = dm.counted_unread.saturating_add(1);
             }
         } else {
             let conv_title = if is_group
@@ -281,6 +282,7 @@ impl ClientUiBridge {
                 last_preview: preview.clone(),
                 last_timestamp: String::new(),
                 unread_count: u32::from(is_new && !rec.is_self && !view_matches),
+                counted_unread: u32::from(is_new && !rec.is_self && !view_matches),
                 e2ee_state: E2eeBadgeState::Encrypted,
                 ..Default::default()
             });
@@ -694,8 +696,7 @@ impl ClientUiBridge {
             }
             srv.active_dm_id = Some(dm_id.clone());
             if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
-                srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
-                dm.unread_count = 0;
+                srv.unread_count = srv.unread_count.saturating_sub(dm.take_unread());
                 is_group = dm.is_group;
             }
         }
@@ -1045,7 +1046,7 @@ impl ClientUiBridge {
                 srv.dm_conversations.retain(|d| {
                     let keep = d.id != conv.id;
                     if !keep {
-                        srv.unread_count = srv.unread_count.saturating_sub(d.unread_count);
+                        srv.unread_count = srv.unread_count.saturating_sub(d.counted_unread);
                     }
                     keep
                 });
@@ -1058,18 +1059,23 @@ impl ClientUiBridge {
             };
             let member_count = u32::try_from(conv.members.len()).unwrap_or(u32::MAX);
             let unread = u32::try_from(conv.unread_count.max(0)).unwrap_or(0);
-            // Whoever opens or leaves the group takes its count out of the server's.
+            // Whoever opens or leaves the group takes its part out of the server's
+            // count, so only what was added there may be remembered.
             let before = srv.dm_conversations.iter().find(|d| d.id == conv.id);
-            let before = before.map_or(0, |d| d.unread_count);
+            let (before, counted) = before.map_or((0, 0), |d| (d.unread_count, d.counted_unread));
+            let counted_unread = counted
+                .saturating_add(unread.saturating_sub(before))
+                .min(unread);
             srv.unread_count = srv
                 .unread_count
-                .saturating_add(unread)
-                .saturating_sub(before);
+                .saturating_add(counted_unread)
+                .saturating_sub(counted);
             if let Some(existing) = srv.dm_conversations.iter_mut().find(|d| d.id == conv.id) {
                 existing.title = title;
                 existing.is_group = true;
                 existing.member_count = member_count;
                 existing.unread_count = unread;
+                existing.counted_unread = counted_unread;
                 existing.e2ee_state = E2eeBadgeState::Encrypted;
             } else {
                 srv.dm_conversations.push(DmConversationItem {
@@ -1079,6 +1085,7 @@ impl ClientUiBridge {
                     is_group: true,
                     member_count,
                     unread_count: unread,
+                    counted_unread,
                     e2ee_state: E2eeBadgeState::Encrypted,
                     ..Default::default()
                 });

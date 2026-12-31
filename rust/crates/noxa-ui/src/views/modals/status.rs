@@ -4,11 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::vec2;
 
-use crate::model::{DialogState, OwnStatus, StatusDialog, StatusExpiry, UiAction, UiState};
+use crate::model::{
+    DialogState, MAX_SHORT_MESSAGE_BYTES, OwnStatus, StatusDialog, StatusExpiry, UiAction, UiState,
+};
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button, button_enabled, dropdown, modal_frame, text_input};
-
-const MAX_MESSAGE_CHARS: usize = 200;
 
 pub(super) fn render_status_modal(
     ctx: &egui::Context,
@@ -59,9 +59,8 @@ pub(super) fn render_status_modal(
             false,
             "Status message",
         );
-        if let Some((end, _)) = dialog.message.char_indices().nth(MAX_MESSAGE_CHARS) {
-            dialog.message.truncate(end);
-        }
+        let end = dialog.message.floor_char_boundary(MAX_SHORT_MESSAGE_BYTES);
+        dialog.message.truncate(end);
         let mut expires_at = Some(0);
         if dialog.status != OwnStatus::Online {
             ui.add_space(8.0);

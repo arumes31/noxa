@@ -2,11 +2,11 @@
 
 use egui::{Id, Key, vec2};
 
-use crate::model::{DialogState, PokeDialog, UiAction, UiState, sanitize_display_text};
+use crate::model::{
+    DialogState, MAX_SHORT_MESSAGE_BYTES, PokeDialog, UiAction, UiState, sanitize_display_text,
+};
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button, modal_frame, text_input};
-
-const MAX_MESSAGE_CHARS: usize = 200;
 
 pub(super) fn render_poke_modal(
     ctx: &egui::Context,
@@ -30,9 +30,8 @@ pub(super) fn render_poke_modal(
             false,
             "Message",
         );
-        if let Some((end, _)) = dialog.message.char_indices().nth(MAX_MESSAGE_CHARS) {
-            dialog.message.truncate(end);
-        }
+        let end = dialog.message.floor_char_boundary(MAX_SHORT_MESSAGE_BYTES);
+        dialog.message.truncate(end);
         // The field is ready to type as soon as the dialog opens.
         let opened = Id::unique("poke-dialog-for");
         if ui.data(|d| d.get_temp::<String>(opened)).as_ref() != Some(&dialog.client_id) {

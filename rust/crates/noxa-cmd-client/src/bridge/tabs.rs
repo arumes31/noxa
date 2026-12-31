@@ -52,8 +52,7 @@ impl ClientUiBridge {
                 self.ui_state.show_login = false;
             }
             if let Some(srv) = self.ui_state.servers.get_mut(idx) {
-                srv.unread_count = 0;
-                srv.has_mention = false;
+                srv.clear_unread();
             }
             self.sync_unread_tray();
             self.sync_voice_controllers();
@@ -179,7 +178,12 @@ impl ClientUiBridge {
             srv.addr = t.addr;
             srv.nickname = t.nickname;
             srv.connected = t.connected;
-            srv.unread_count = u32::try_from(t.unread).unwrap_or(u32::MAX);
+            // The core counts chat messages only, not those of groups.
+            let groups = srv.dm_conversations.iter().filter(|d| d.is_group);
+            let groups = groups.fold(0, |n: u32, d| n.saturating_add(d.counted_unread));
+            srv.unread_count = u32::try_from(t.unread)
+                .unwrap_or(u32::MAX)
+                .saturating_add(groups);
             srv.has_mention = t.mentions > 0;
             next_servers.push(srv);
         }
@@ -197,8 +201,7 @@ impl ClientUiBridge {
         if let Some(srv) = self.ui_state.servers.get_mut(idx) {
             let tab_id = srv.tab_id.clone();
             let active_ch = srv.active_channel_id;
-            srv.unread_count = 0;
-            srv.has_mention = false;
+            srv.clear_unread();
             self.ui_state.active_server_idx = idx;
             self.ui_state.settings_draft.linked_devices.clear();
             self.clear_admin_panel_tab_data();

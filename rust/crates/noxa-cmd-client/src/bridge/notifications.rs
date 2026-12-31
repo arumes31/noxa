@@ -142,8 +142,7 @@ impl ClientUiBridge {
             ToastTarget::Tab | ToastTarget::Call(_) => {}
             ToastTarget::Direct(id) => {
                 if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == *id) {
-                    srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
-                    dm.unread_count = 0;
+                    srv.unread_count = srv.unread_count.saturating_sub(dm.take_unread());
                     group = dm.is_group.then(|| id.clone());
                 }
             }
