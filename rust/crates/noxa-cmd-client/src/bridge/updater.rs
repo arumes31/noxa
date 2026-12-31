@@ -753,4 +753,28 @@ mod tests {
         bridge.event_app_closing();
         assert_eq!(bridge.update_restart, UpdateRestart::Off);
     }
+
+    #[test]
+    fn a_waiting_close_event_comes_before_the_restart() {
+        let mut bridge = announcing(false);
+        bridge.update_restart = UpdateRestart::Announcing {
+            until: Instant::now(),
+            in_call: false,
+        };
+        bridge
+            .event_sender()
+            .try_send(BridgeEvent::AppEvent {
+                origin_tab_id: None,
+                name: "app_closing".to_owned(),
+                payload: serde_json::Value::Null,
+            })
+            .unwrap();
+        bridge.drain_events();
+        assert_eq!(bridge.update_restart, UpdateRestart::Off);
+        // A restart that had begun would have failed here, without a runtime.
+        assert_eq!(
+            bridge.ui_state().updater.phase,
+            UpdaterPhase::ReadyToRestart
+        );
+    }
 }
