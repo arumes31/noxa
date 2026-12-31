@@ -906,6 +906,32 @@ fn forged_frames_cannot_ask_for_keys_forever() {
 }
 
 #[test]
+fn a_try_for_one_member_does_not_take_those_of_another() {
+    let mut w = World::new("both");
+    (1..=3).for_each(|n| w.join(n));
+    w.advance(20_000);
+    let forge = |w: &mut World, from: usize, seconds: u64| {
+        let sent = w.sends.len();
+        for _ in 0..seconds * 10 {
+            let mut frame = w.encrypt(from).unwrap();
+            frame[2] ^= 1;
+            w.opens(from, 2, &frame);
+            w.advance(100);
+        }
+        let sends = w.sends[sent..].iter().filter(|s| s.1 == 2);
+        sends.map(|s| s.3).collect::<HashSet<u64>>().len()
+    };
+    // 1 uses up its tries, is heard again and says no more.
+    assert!(forge(&mut w, 1, 200) >= 4);
+    assert_eq!(forge(&mut w, 1, 60), 0);
+    assert!(w.heard(1, 2));
+    assert!(forge(&mut w, 3, 20) >= 1);
+    // The regular renewal is over when the key of 1 is lost again.
+    w.advance(330_000);
+    assert!(forge(&mut w, 1, 20) >= 1);
+}
+
+#[test]
 fn asking_for_a_lost_key_has_an_end() {
     let mut w = World::new("mute");
     w.join(1);

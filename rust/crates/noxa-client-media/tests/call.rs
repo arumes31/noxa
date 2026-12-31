@@ -3,7 +3,7 @@
 mod common;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use common::{Turn, delivered, until, vp8};
@@ -72,6 +72,7 @@ impl CallLink for Link {
         reply: bool,
         kind: &'static str,
         payload: String,
+        _: Weak<()>,
     ) -> Result<(), String> {
         assert!(!reply);
         // Only relay addresses may reach a call partner.
