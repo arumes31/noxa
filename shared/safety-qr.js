@@ -5,14 +5,11 @@
 //
 //   noxa-sn:v1:<scheme>:<shown by>:<shown to>:<64 hex digest>
 //
-// Schemes: "o" is the pairwise number of desktops up to 0.7 (SHA-256 over both
-// X25519 identity keys). It does not cover who signed those keys, so no
-// current app accepts it;
-// "f" pairs the short account fingerprints the mobile app shows; "k" pairs
-// both accounts' full signing keys. Every app shows "k" and so reads every
-// other current app's code (an app without "k" rejects it as unknown). "o" and "f" are what apps before "k" show; the
-// mobile app still reads "f". A code is only ever compared with
-// a digest of its own scheme.
+// Every app shows and accepts "k": a digest over both accounts' full signing
+// keys. "o" (desktop, both X25519 identity keys) and "f" (mobile app, short
+// account fingerprints) are what apps before "k" show. They are only
+// recognised, to ask for an update: "o" does not cover who signed the keys and
+// "f" covers 64 bits of each.
 
 export const SAFETY_QR_PREFIX = "noxa-sn:v1";
 export const SafetyScheme = Object.freeze({ pairwise: "o", fingerprint: "f", account: "k" });
@@ -72,23 +69,6 @@ export function checkSafetyScan(text, { scheme, me, peer, digest }) {
 export function safetyNumber(digest) {
     if (!DIGEST.test(digest || "")) throw new TypeError("invalid safety digest");
     return digest.slice(0, 48).match(/.{4}/g).map(pair => String(parseInt(pair, 16)).padStart(5, "0")).join(" ");
-}
-
-function normalizedFingerprint(value) {
-    return String(value || "").replace(/[^0-9a-f]/gi, "").toLowerCase();
-}
-
-/**
- * Digest for the fingerprint scheme: both accounts with the fingerprint this
- * device shows for them, in a fixed order, so both sides compute the same
- * value when they see the same keys.
- */
-export async function fingerprintPairDigest(a, b, subtle = globalThis.crypto?.subtle) {
-    const entries = [a, b].map(({ uniqueID, fingerprint }) => `${uniqueID}=${normalizedFingerprint(fingerprint)}`).sort();
-    if (entries.some(entry => entry.endsWith("="))) throw new TypeError("fingerprint unavailable");
-    const data = new TextEncoder().encode(`noxa-safety-fp:v1|${entries.join("|")}`);
-    const hash = new Uint8Array(await subtle.digest("SHA-256", data));
-    return Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 /**

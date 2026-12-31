@@ -208,7 +208,7 @@ export function renderDM(root, peer) {
                 const safety = await pairSafety(session.uniqueID, own.signingKey, peer, contact.offeredKey);
                 setNotice(own.block ? t(`dm.error.${own.block.code}`) : t("dm.identityChanged", { name }), safety && h("button", { class: "btn", onclick: async () => {
                     // The sheet shows the number of exactly the key that is pinned on confirm.
-                    if (await confirmIdentityChange(name, safety.number)) { await dm.trustNewIdentity(peer, contact.fingerprint); checkTrust(); }
+                    if (await confirmIdentityChange(name, safety.number)) { await dm.trustNewIdentity(peer, contact.offeredKey); checkTrust(); }
                 } }, t("dm.trust")));
             } else if (!contact.devices.length) {
                 setNotice(t("dm.unavailable", { name }));

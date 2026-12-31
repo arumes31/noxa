@@ -137,7 +137,8 @@ pub(super) enum Note {
     /// A call this user started here; the number is the login.
     CallStarted(u64, Arc<ConnManager>, Result<CallSession, String>),
     CallState(u64, String, Result<CallSession, String>),
-    SafetyNumber(String, String),
+    /// Call, then the number and the key of its mark.
+    SafetyNumber(String, (String, String)),
     Position(Option<(Listener, PositionUpdate)>),
 }
 

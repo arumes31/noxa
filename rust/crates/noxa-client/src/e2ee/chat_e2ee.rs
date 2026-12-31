@@ -172,6 +172,10 @@ pub struct E2eeDiagnostics {
     pub safety_account_digest: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub own_unique_id: String,
+    /// Key of the mark in `Settings::e2ee_verified`. The number depends on the
+    /// own account and key too, so a mark counts only for those, on that server.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comparison: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub peer_key_available: bool,
     pub cached_peers: usize,

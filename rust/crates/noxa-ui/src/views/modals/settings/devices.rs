@@ -2,6 +2,8 @@
 
 use egui::{CornerRadius, Ui};
 
+use noxa_client::app::ContactVerification;
+
 use super::{SETTINGS_FEATURES, setting_row, setting_row_gated};
 use crate::model::{DialogState, SafetyNumberTarget, UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
@@ -182,7 +184,11 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         state.dialog = DialogState::SafetyNumber {
             peer_name,
             fingerprint,
-            verified,
+            verification: if verified {
+                ContactVerification::Verified
+            } else {
+                ContactVerification::Unverified
+            },
             target: SafetyNumberTarget::Device {
                 device_id,
                 return_to_settings: true,

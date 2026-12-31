@@ -264,11 +264,11 @@ publication against the identity used by that authenticated session. Channel key
 continue to use the raw X25519 handshake key for server-readable channel chat.
 
 The desktop stores the first verified signing fingerprint per local identity,
-server destination and contact. This is trust on first use: verify fingerprints
+server destination and contact. This is trust on first use: compare safety numbers
 through another trusted channel when establishing an important contact. A later
 signing-identity change blocks the contact, including after restarting the client.
-Sending or calling offers an explicit dialog showing both fingerprints; Cancel
-keeps the block. Rotating an encryption key under the same signing identity does
+The phone offers an explicit dialog with the new safety number; Cancel keeps the
+block. Rotating an encryption key under the same signing identity does
 not reset trust. A damaged or unwritable trust store fails closed. Retired identities
 cannot silently replace a confirmed identity through delayed message delivery.
 
@@ -293,17 +293,18 @@ available, otherwise the bundled jsQR); the camera opens only from the button,
 without audio, and stops when the scanner closes. Comparing the numbers aloud
 stays available, also when the camera is unavailable or denied.
 
-Every app shows the same kind of code: scheme `k`, a SHA-256 digest over both
-accounts' full signing keys. A desktop and a phone can therefore scan each
-other. Apps before this change show their own scheme, and each app still reads
-its own old one: the desktop reads `o` (the pairwise safety number over both
-X25519 identity keys) and the phone reads `f` (both short account
-fingerprints). An old code from the other app is reported as coming from an
-older app. An app from before this change cannot read a `k` code at all and
-reports it as not being a safety code until it is updated. A code is only ever
-compared with a digest of its own scheme. The
-displayed values still differ: the desktop shows the safety number and the
-phone the two fingerprints, so comparing aloud only works between contacts
-using the same app. A verification saved earlier stays as it is.
+Every app shows the same number and the same kind of code: scheme `k`, a SHA-256
+digest over both account IDs and both accounts' full signing keys. The number is
+twelve groups of five digits cut from that digest, so a desktop and a phone can
+be compared aloud or by scanning. It is shown only when that signing key signed
+the encryption key in use; otherwise there is no number.
+
+Older versions show something else, so both sides need the newest one. The older
+desktop number and its code `o` covered only the X25519 encryption keys, not who
+signed them; the older phone code `f` covered 64 bits of each signing key. Neither
+is accepted any more: scanning one asks for an update. On the desktop, contacts
+compared with the old number count as not compared and the dialog asks to compare
+again; pinned keys stay. On the phone an earlier verification stays, because it
+is bound to the full pinned signing key.
 Bundled libraries: jsQR 1.4.0 (Apache-2.0) and, on the phone, qrcode-generator
 1.4.4 (MIT); their notices ship in `frontend-licenses.txt`.

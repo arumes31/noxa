@@ -23,6 +23,8 @@ use super::voice_session::{
 };
 
 const POLL: Duration = Duration::from_secs(2);
+/// The key of the contact may be missing for a while.
+const NUMBER_RETRY: Duration = Duration::from_secs(10);
 /// Signals that came before our media was ready.
 const MAX_WAITING: usize = 64;
 const MAX_VERSIONS: usize = 256;
@@ -42,6 +44,8 @@ pub(super) struct CallView {
     pub peers: Vec<String>,
     /// To compare with the contact, in calls between two.
     pub safety_number: Option<String>,
+    /// Where its mark is stored (`E2eeDiagnostics::comparison`).
+    pub comparison: String,
     pub seconds: u64,
 }
 
@@ -52,7 +56,9 @@ struct Call {
     polled: Instant,
     polling: bool,
     waiting: Vec<CallSignal>,
-    safety_number: Option<String>,
+    /// The number and the key of its mark.
+    safety_number: Option<(String, String)>,
+    number_asked: Instant,
     connected: Option<Instant>,
 }
 
@@ -273,6 +279,13 @@ impl Actor {
             let id = call.session.id.clone();
             self.fetch_call(&id);
         }
+        if let Some(call) = &mut self.calls.current
+            && call.safety_number.is_none()
+            && now.duration_since(call.number_asked) >= NUMBER_RETRY
+        {
+            call.number_asked = now;
+            self.find_safety_number();
+        }
     }
 
     fn apply_call(&mut self, session: CallSession) {
@@ -338,6 +351,7 @@ impl Actor {
                 polling: false,
                 waiting: Vec::new(),
                 safety_number: None,
+                number_asked: Instant::now(),
                 connected: None,
             });
             self.find_safety_number();
@@ -543,7 +557,7 @@ impl Actor {
         });
     }
 
-    pub(super) fn safety_number(&mut self, id: &str, number: String) {
+    pub(super) fn safety_number(&mut self, id: &str, number: (String, String)) {
         if let Some(call) = &mut self.calls.current
             && call.session.id == id
         {
@@ -568,7 +582,14 @@ impl Actor {
             waiting: call.accepted().count() < 2,
             conversation: call.session.conversation_id.clone(),
             peers: peers(call),
-            safety_number: call.safety_number.clone(),
+            safety_number: call
+                .safety_number
+                .as_ref()
+                .map(|(number, _)| number.clone()),
+            comparison: call
+                .safety_number
+                .as_ref()
+                .map_or_else(String::new, |(_, comparison)| comparison.clone()),
             seconds: call.connected.map_or(0, |at| at.elapsed().as_secs()),
         })
     }
@@ -596,12 +617,17 @@ fn refusal(error: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use noxa_client::e2ee::signed_e2e_key_record;
+    use noxa_client::identity::Identity;
     use noxa_client::runtime::{
         ConnConfig, DialedStream, TransportKind, read_frame_async, write_frame_async,
     };
-    use noxa_netproto::{CallResult, MSG_CALL_RESULT, decode, encode};
+    use noxa_netproto::{
+        CallResult, KeyResponse, MSG_CALL_RESULT, MSG_KEY_RESPONSE, decode, encode,
+    };
 
     use super::*;
+    use crate::e2ee_hooks::HostE2eeHooks;
 
     #[test]
     fn a_call_stopped_here_never_gets_consent_again() {
@@ -626,6 +652,7 @@ mod tests {
             polling: false,
             waiting: Vec::new(),
             safety_number: None,
+            number_asked: Instant::now(),
             connected: None,
         });
         actor.fail("no sound".to_owned());
@@ -693,6 +720,79 @@ mod tests {
         let other = read_frame_async(&mut new_server);
         let other = tokio::time::timeout(Duration::from_millis(100), other).await;
         assert!(other.is_err(), "the server of the other tab was asked");
+    }
+
+    #[tokio::test]
+    async fn a_missing_safety_number_is_asked_for_again() {
+        let ben = Identity::generate("ben").unwrap();
+        let cm = ConnManager::new(ConnConfig {
+            heartbeat_interval: Duration::ZERO,
+            identity: Some(Identity::generate("me").unwrap()),
+            ..ConnConfig::default()
+        });
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        cm.attach_stream(DialedStream {
+            stream: Box::new(client),
+            transport: TransportKind::TcpTls,
+            remote_addr: None,
+        });
+        cm.configure_session_for_test("127.0.0.1", "c", "me", "d", "", Default::default());
+        let person = |uid: &str| CallParticipant {
+            unique_id: uid.to_owned(),
+            state: "accepted".to_owned(),
+            ..CallParticipant::default()
+        };
+        let (mut actor, _) = super::super::voice_session::tests::actor();
+        let dir = std::env::temp_dir().join(format!("noxa-number-{}", std::process::id()));
+        let fence = noxa_client::identity_local_data::DeletionFence::new();
+        actor.hooks = Some(HostE2eeHooks::new(&dir, Arc::new(fence)));
+        let (notes, mut noted) = tokio::sync::mpsc::unbounded_channel();
+        actor.notes = notes;
+        let start = Instant::now();
+        actor.calls.current = Some(Call {
+            session: CallSession {
+                id: "call".to_owned(),
+                participants: vec![person("me"), person("ben")],
+                ..CallSession::default()
+            },
+            cm,
+            uid: "me".to_owned(),
+            polled: start,
+            polling: true,
+            waiting: Vec::new(),
+            safety_number: None,
+            number_asked: start,
+            connected: None,
+        });
+        // The first question is answered without a key, the second with one.
+        actor.find_safety_number();
+        for key in ["", &signed_e2e_key_record(&ben, "ben").unwrap()] {
+            let asked = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut server));
+            asked.await.expect("asked for the key").unwrap();
+            let answer = KeyResponse {
+                unique_id: "ben".to_owned(),
+                public_key: key.to_owned(),
+                ..KeyResponse::default()
+            };
+            let answer = encode(MSG_KEY_RESPONSE, &answer).unwrap();
+            write_frame_async(&mut server, &answer).await.unwrap();
+            if key.is_empty() {
+                actor.poll_call(start + POLL);
+                let early = read_frame_async(&mut server);
+                let early = tokio::time::timeout(Duration::from_millis(100), early).await;
+                assert!(early.is_err(), "asked again at once");
+                actor.poll_call(start + NUMBER_RETRY);
+            }
+        }
+        let note = tokio::time::timeout(Duration::from_secs(5), noted.recv()).await;
+        let Ok(Some(Note::SafetyNumber(id, number))) = note else {
+            panic!("no number");
+        };
+        actor.safety_number(&id, number);
+        let view = actor.call_view().unwrap();
+        assert_eq!(view.safety_number.unwrap().split(' ').count(), 12);
+        assert!(!view.comparison.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

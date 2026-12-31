@@ -520,7 +520,7 @@ export class DirectMessages extends EventTarget {
                 await this.#put(Stores.pins, uid, pinned).catch(() => {});
             }
             // After an explicit confirmation only the confirmed identity may be pinned.
-            const unconfirmed = !pinned?.signingKey && pinned?.confirmed && pinned.confirmed !== fingerprint;
+            const unconfirmed = !pinned?.signingKey && pinned?.confirmed && pinned.confirmed !== signingB64;
             if (!own && pinned?.signingKey && pinned.signingKey !== signingB64 && keyCertifiesUID(fromBase64(pinned.signingKey), uid)) {
                 // The pinned key derives this uid (key-login account), so any
                 // other key is a substitution: refused without a prompt, the
@@ -643,18 +643,17 @@ export class DirectMessages extends EventTarget {
         return null;
     }
 
-    /** Marks a contact's identity as verified (compared in person) or not. */
     /**
-     * Marks a contact (un)verified. With fingerprint, verification applies
-     * only while the pinned identity still has that fingerprint, so a scan of
-     * an earlier identity cannot verify its replacement.
+     * Marks a contact as verified (compared in person) or not. Verifying
+     * needs the signing key that was compared and applies only while exactly
+     * that key is pinned, so a scan of an earlier identity cannot verify its
+     * replacement.
      */
-    async setVerified(uid, verified, { fingerprint } = {}) {
+    async setVerified(uid, verified, { signingKey } = {}) {
         const pinned = await this.#pin(uid);
         if (!pinned?.signingKey) throw new Error("no identity to verify");
-        if (verified && fingerprint !== undefined &&
-            keyFingerprint(`-----BEGIN PUBLIC KEY-----\n${pinned.signingKey}\n-----END PUBLIC KEY-----\n`) !== fingerprint) {
-            throw new Error("the contact's identity changed since the scan");
+        if (verified && !(signingKey instanceof Uint8Array && toBase64(signingKey) === pinned.signingKey)) {
+            throw new Error("the contact's identity changed since it was compared");
         }
         await this.#put(Stores.pins, uid, { ...pinned, verified: !!verified });
         const cached = this.directory.get(uid);
@@ -671,17 +670,17 @@ export class DirectMessages extends EventTarget {
     }
 
     /** Accepts a contact's new identity after the user compared it. */
-    async trustNewIdentity(uid, fingerprint) {
+    async trustNewIdentity(uid, signingKey) {
         // Pin exactly the identity the user compared and confirmed, never
         // whatever the server returns on the refresh below.
-        if (typeof fingerprint !== "string" || !fingerprint) throw new Error("the confirmed fingerprint is required");
+        if (!(signingKey instanceof Uint8Array) || signingKey.length !== 32) throw new Error("the confirmed key is required");
         const prior = await this.#pin(uid);
         if (uid !== this.ownUID && prior?.signingKey && keyCertifiesUID(fromBase64(prior.signingKey), uid)) throw new Error("this contact's key is bound to its account and cannot be replaced");
         // The explicit confirmation is stored durably with the (now unpinned)
         // contact: the ratchet consumer applies the reset on its next trust
         // check even if no session is live now or the immediate reset fails.
         // A fresh token per confirmation: clearing is compare-and-clear.
-        await this.#put(Stores.pins, uid, { ratchetReset: crypto.randomUUID(), confirmed: fingerprint });
+        await this.#put(Stores.pins, uid, { ratchetReset: crypto.randomUUID(), confirmed: toBase64(signingKey) });
         this.directory.delete(uid);
         const entry = await this.devicesOf(uid, { refresh: true });
         // A live consumer drops the old pins now; the intent itself is cleared

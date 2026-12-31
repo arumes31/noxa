@@ -429,13 +429,27 @@ impl HostE2eeHooks {
         self.fetch_peer_key_on(cm, cm.current_epoch(), uid).await
     }
 
-    /// The number to compare with `uid`; `None` without a trusted key.
-    pub async fn safety_number(&self, cm: &ConnManager, uid: &str) -> Option<String> {
+    /// The number to compare with `uid` and the key of its mark; `None` without
+    /// a trusted key.
+    pub async fn safety_number(&self, cm: &ConnManager, uid: &str) -> Option<(String, String)> {
         let key = self.fetch_and_verify_peer_key(cm, uid).await.ok()??;
         let record = self.caches_for(cm).pub_keys.record_for(uid, key);
         let own_uid = cm.session_snapshot().unique_id;
         let identity = cm.identity().ok()?;
-        contact_safety_number(&identity, &own_uid, uid, &key, &record).map(|(number, _)| number)
+        let (number, _) = contact_safety_number(&identity, &own_uid, uid, &key, &record)?;
+        Some((number, self.comparison(cm, uid).ok()?))
+    }
+
+    /// [`E2eeDiagnostics::comparison`]: like a pin, one per own key, server and
+    /// contact, and one per own account.
+    fn comparison(&self, cm: &ConnManager, uid: &str) -> Result<String, String> {
+        let snap = cm.session_snapshot();
+        let pin = self
+            .trust
+            .peer_pin_path(&cm.identity()?, &snap.addr, uid)?
+            .path;
+        let pin = pin.file_stem().unwrap_or_default().to_string_lossy();
+        Ok(format!("v2 {} {pin}", snap.unique_id))
     }
 
     /// Asks only the server of the connection `conn`: the next one must not
@@ -679,6 +693,7 @@ impl HostE2eeHooks {
                 &key,
                 &record,
             );
+            d.comparison = self.comparison(cm, peer)?;
         }
         Ok(d)
     }
@@ -1907,6 +1922,7 @@ mod tests {
             noxa_e2ee::sign_key_record(names[i], &key, &private[..]).unwrap()
         };
         let listed = Arc::new(Mutex::new([record(0, &ids[0]), record(1, &ids[1])]));
+        let second = Identity::generate("ada").unwrap();
         let side = |i: usize, run: &str| {
             let dir = base.join(format!("{}{run}", names[i]));
             let settings = base.join(format!("{}.json", names[i]));
@@ -1920,11 +1936,17 @@ mod tests {
             });
             let cm = ConnManager::new(ConnConfig {
                 heartbeat_interval: Duration::ZERO,
-                identity: Some(ids[i].clone()),
+                identity: Some(match run {
+                    "-second" => second.clone(),
+                    _ => ids[i].clone(),
+                }),
                 ..ConnConfig::default()
             });
             let caps = noxa_client::runtime::ConnCapabilities::default();
-            let addr = "127.0.0.1:9987";
+            let addr = match run {
+                "-elsewhere" => "127.0.0.2:9987",
+                _ => "127.0.0.1:9987",
+            };
             cm.configure_session_for_test(addr, "cid-1", names[i], "desktop", "legacy", caps);
             let (near, mut far) = tokio::io::duplex(64 * 1024);
             cm.attach_stream(DialedStream {
@@ -2009,8 +2031,31 @@ mod tests {
             ContactVerification::Verified
         );
 
+        // The same contact on another server or with another own identity is
+        // compared on its own, and neither mark replaces the other.
+        for run in ["-elsewhere", "-second"] {
+            let (other, tab, cm) = side(0, run);
+            let now = other.e2ee_diagnostics_for_tab(&tab, "ben").await.unwrap();
+            assert_eq!(
+                other.contact_verification(&now),
+                ContactVerification::Unverified
+            );
+            other
+                .verify_contact_for_tab(&tab, "ben", &now.safety_number)
+                .await
+                .unwrap();
+            for number in [&now, &shown] {
+                assert_eq!(
+                    other.contact_verification(number),
+                    ContactVerification::Verified
+                );
+            }
+            cm.close_now();
+        }
+
         // Neither the bare number of older versions nor their code counts.
         let old = |s: &mut noxa_client::settings::Settings| {
+            s.e2ee_verified.clear();
             s.e2ee_verified.insert("ben".to_owned(), number.clone());
         };
         ada.update_settings(old).unwrap();

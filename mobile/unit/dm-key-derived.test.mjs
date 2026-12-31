@@ -31,7 +31,7 @@ async function lookups(uid, first) {
 test("a key-derived contact refuses a substituted key without a change prompt", async () => {
     const { dm, entry } = await lookups(fixture.unique_id, fixture.key_record);
     assert.equal(entry.trust, "unavailable");
-    await assert.rejects(dm.trustNewIdentity(fixture.unique_id, entry.fingerprint || "x"), /cannot be replaced/);
+    await assert.rejects(dm.trustNewIdentity(fixture.unique_id, generateIdentity().edPublic), /cannot be replaced/);
 });
 
 test("a password-account contact keeps the confirmable change", async () => {

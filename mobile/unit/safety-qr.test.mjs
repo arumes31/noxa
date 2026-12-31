@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import decode from "jsqr";
-import { SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, accountPairDigest, fingerprintPairDigest, safetyNumber } from "../../shared/safety-qr.js";
+import { SafetyScan, SafetyScheme, buildSafetyPayload, checkSafetyScan, accountPairDigest, safetyNumber } from "../../shared/safety-qr.js";
 import { qrModules } from "../src/ui/qr-image.js";
 import { fileURLToPath } from "node:url";
 import { MOBILE_PACKAGES, frontendNotices } from "../../tools/frontend-notices.mjs";
@@ -23,11 +23,14 @@ function decodeModules(modules, scale = 4, quiet = 4) {
 }
 
 test("a rendered safety code decodes back to its payload", async () => {
-    const digest = await fingerprintPairDigest({ uniqueID: "YWxpY2U=", fingerprint: "1234 abcd 5678 ef90" }, { uniqueID: "Ym9i", fingerprint: "0000 1111 2222 3333" });
-    const payload = buildSafetyPayload({ scheme: SafetyScheme.fingerprint, me: "Ym9i", peer: "YWxpY2U=", digest });
+    const digest = await accountPairDigest({ uniqueID: "YWxpY2U=", signingKey: new Uint8Array(32).fill(1) }, { uniqueID: "Ym9i", signingKey: new Uint8Array(32).fill(2) });
+    const payload = buildSafetyPayload({ scheme: SafetyScheme.account, me: "Ym9i", peer: "YWxpY2U=", digest });
     const scanned = decodeModules(qrModules(payload));
     assert.equal(scanned, payload);
-    assert.equal(checkSafetyScan(scanned, { scheme: SafetyScheme.fingerprint, me: "YWxpY2U=", peer: "Ym9i", digest }), SafetyScan.match);
+    assert.equal(checkSafetyScan(scanned, { scheme: SafetyScheme.account, me: "YWxpY2U=", peer: "Ym9i", digest }), SafetyScan.match);
+    // The code of older phones covers 64 bits of each key: never a match.
+    const older = buildSafetyPayload({ scheme: SafetyScheme.fingerprint, me: "Ym9i", peer: "YWxpY2U=", digest });
+    assert.equal(checkSafetyScan(older, { scheme: SafetyScheme.account, me: "YWxpY2U=", peer: "Ym9i", digest }), SafetyScan.otherScheme);
 });
 
 test("the safety number is the desktop's and covers the signing keys", async () => {

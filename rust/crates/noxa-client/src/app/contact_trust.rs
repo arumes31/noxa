@@ -12,9 +12,10 @@ use crate::security::safety_qr::{
 use super::App;
 
 /// What the user's last comparison says about a contact's current key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContactVerification {
     /// Never compared.
+    #[default]
     Unverified,
     /// The compared number is the current one.
     Verified,
@@ -25,15 +26,6 @@ pub enum ContactVerification {
     /// Compared by an older version, whose number covered only the encryption
     /// keys. It says nothing about who signed them, so it does not count.
     Outdated,
-}
-
-const MARK_PREFIX: &str = "v2 ";
-
-/// What `Settings::e2ee_verified` holds for a contact who was compared with
-/// `number`. Older versions stored the bare number.
-#[must_use]
-pub fn compared_mark(number: &str) -> String {
-    format!("{MARK_PREFIX}{number}")
 }
 
 impl App {
@@ -57,17 +49,29 @@ impl App {
         if !diagnostics.peer_key_available || diagnostics.safety_number.is_empty() {
             return ContactVerification::Unavailable;
         }
-        self.verification_of(&diagnostics.peer_unique_id, &diagnostics.safety_number)
+        self.verification_of(
+            &diagnostics.peer_unique_id,
+            &diagnostics.comparison,
+            &diagnostics.safety_number,
+        )
     }
 
-    /// Whether the user compared `number` with `peer`.
+    /// Whether the user compared `number` with `peer`. `comparison` is the
+    /// place of the mark, see [`E2eeDiagnostics::comparison`].
     #[must_use]
-    pub fn verification_of(&self, peer: &str, number: &str) -> ContactVerification {
-        match self.get_settings().e2ee_verified.get(peer) {
+    pub fn verification_of(
+        &self,
+        peer: &str,
+        comparison: &str,
+        number: &str,
+    ) -> ContactVerification {
+        let marks = self.get_settings().e2ee_verified;
+        match marks.get(comparison) {
+            Some(mark) if mark == number => ContactVerification::Verified,
+            Some(_) => ContactVerification::Changed,
+            // Older versions stored their number under the bare contact.
+            None if marks.contains_key(peer) => ContactVerification::Outdated,
             None => ContactVerification::Unverified,
-            Some(mark) if *mark == compared_mark(number) => ContactVerification::Verified,
-            Some(mark) if mark.starts_with(MARK_PREFIX) => ContactVerification::Changed,
-            Some(_) => ContactVerification::Outdated,
         }
     }
 
@@ -84,8 +88,7 @@ impl App {
             return Err("the safety number changed; compare it again".to_owned());
         }
         self.update_settings(|s| {
-            s.e2ee_verified
-                .insert(peer.to_owned(), compared_mark(&now.safety_number));
+            s.e2ee_verified.insert(now.comparison, now.safety_number);
         })
         .map(|_| ())
     }
