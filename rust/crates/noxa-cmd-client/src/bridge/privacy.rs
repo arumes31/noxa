@@ -155,20 +155,21 @@ impl ClientUiBridge {
                 if !dm.is_group && (dm.peer_uid == uid || dm.id == uid) {
                     srv.unread_count = srv.unread_count.saturating_sub(dm.unread_count);
                     dm.unread_count = 0;
-                    closed.push(dm.id.clone());
+                    closed.push((srv.tab_id.clone(), ChatScope::Dm(dm.id.clone())));
                 }
             }
         }
-        // A group's native pop-up may show their words too.
-        for ((_, scope), messages) in &self.scoped_messages {
-            if let ChatScope::Dm(id) = scope
-                && messages.iter().any(|m| m.author_uid == uid)
-            {
-                closed.push(id.clone());
+        // The Windows notification of a group or channel may show their words too.
+        for ((tab_id, scope), messages) in &self.scoped_messages {
+            if messages.iter().any(|m| m.author_uid == uid) {
+                closed.push((tab_id.clone(), scope.clone()));
             }
         }
-        for id in closed {
-            self.toasts.clear(&id);
+        for (tab_id, scope) in closed {
+            match scope {
+                ChatScope::Dm(id) => self.clear_direct_toast(&tab_id, &id),
+                ChatScope::Channel(id) => self.clear_channel_toast(&tab_id, id),
+            }
         }
         self.forget_notifications_of(uid);
         self.sync_unread_tray();
@@ -181,20 +182,9 @@ impl ClientUiBridge {
             .into_iter()
             .filter(|p| self.resolve_member_uid(&p.tab_id, None, Some(&p.client_id)) != uid)
             .collect();
-        let ui = &mut self.ui_state;
-        // Entries keep `unread` after the list was opened; the newest ones count.
-        let unread = ui
-            .notifications
-            .iter()
-            .take(ui.unread_notifications as usize)
-            .filter(|n| n.sender_uid == uid)
-            .count();
-        ui.unread_notifications = ui.unread_notifications.saturating_sub(unread as u32);
-        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut ui.notifications)
-            .into_iter()
-            .partition(|n| n.sender_uid == uid);
-        ui.notifications = kept;
-        ui.toasts.retain(|t| {
+        self.forget_unseen(|_, _, author| author == uid);
+        let removed = self.take_notifications(|n| n.sender_uid == uid);
+        self.ui_state.toasts.retain(|t| {
             !removed
                 .iter()
                 .any(|n| n.title == t.title && n.body == sanitize_display_text(&t.body))

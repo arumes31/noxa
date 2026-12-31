@@ -901,6 +901,9 @@ impl ClientUiBridge {
         text: &str,
         e2ee: E2eeBadgeState,
     ) {
+        if !self.is_channel_muted(tab_id, channel_id) {
+            self.note_unseen(tab_id, ChatScope::Channel(channel_id), sender_uid);
+        }
         let settings = self.app.get_settings();
         let level = settings.chat_notification_level.as_str();
         let all = level.is_empty() || level == "all";

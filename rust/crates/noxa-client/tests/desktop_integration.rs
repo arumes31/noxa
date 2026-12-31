@@ -796,6 +796,7 @@ fn notifications_balloon_wintoast_xml_escaping_and_activation_routing() {
         title: "Alice <script>\"&'\x01".to_string(),
         body: "Hello\nWorld <img/>".to_string(),
         replyable: true,
+        call: false,
         reply_label: "Send & Reply".to_string(),
         read_label: "Done".to_string(),
         placeholder: "Type \"here\"".to_string(),

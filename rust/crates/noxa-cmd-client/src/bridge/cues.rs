@@ -15,7 +15,6 @@ use noxa_client_win32::{local_offset_minutes, parse_and_scale_wav_pcm, system_la
 use noxa_netproto::SpokenNameData;
 use noxa_ui::{NotificationEntry, PokeEntry, ToastTone, find_sound_cue, sanitize_display_text};
 
-use super::ClientUiBridge;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::{current_unix_ms, format_unix_ms_timestamp};
 use super::presence::{Presence, PresenceClient, PresenceNews};
@@ -23,6 +22,7 @@ use super::speech::{
     Announcement, DEFAULT_DELAY_MS, NameClip, SpeechContext, SpeechOutput, SpeechQueue, SpokenName,
     presence_speech_key, speech_locale, spoken_action,
 };
+use super::{ChatScope, ClientUiBridge};
 
 /// Tag of the spoken-name clip for [`crate::audio_cues::AudioPlaybackBackend`].
 const NAME_TAG: &str = "spoken_name";
@@ -65,6 +65,13 @@ pub struct NameRequest {
     attempt: u32,
 }
 
+#[derive(Default)]
+pub(super) struct Unseen {
+    /// In the open conversation; others count their unread messages themselves.
+    pub(super) open: u32,
+    pub(super) mentions: i32,
+}
+
 pub(super) struct Cues {
     started: Instant,
     queue: SpeechQueue,
@@ -87,6 +94,12 @@ pub(super) struct Cues {
     pub(super) updating: bool,
     /// "Disconnected" is still to be said.
     pub(super) farewell: bool,
+    pub(super) was_focused: bool,
+    /// What came while the window was in the background, by tab,
+    /// conversation and author.
+    pub(super) unseen: HashMap<(String, ChatScope, String), Unseen>,
+    /// Tab and ID of the ringing call that Windows shows.
+    pub(super) call_toast: Option<(String, String)>,
 }
 
 impl Cues {
@@ -111,6 +124,9 @@ impl Cues {
             closing: false,
             updating: false,
             farewell: false,
+            was_focused: false,
+            unseen: HashMap::new(),
+            call_toast: None,
         }
     }
 
@@ -162,6 +178,8 @@ pub(super) struct Notice<'a> {
     /// Conversation a click on the native notification opens.
     pub conversation: &'a str,
     pub replyable: bool,
+    /// ID of the private call that rings, to answer it from the notification.
+    pub call: &'a str,
     pub poke: Option<PokeEntry>,
 }
 
@@ -527,13 +545,7 @@ impl ClientUiBridge {
             self.host.flash();
         }
         if row.native && !self.is_window_focused() {
-            self.maybe_show_native_toast(
-                notice.tab_id,
-                notice.conversation,
-                notice.title,
-                notice.body,
-                notice.replyable,
-            );
+            self.maybe_show_native_toast(&notice);
         }
     }
 
@@ -625,18 +637,29 @@ impl ClientUiBridge {
 
     /// A deleted message disappears from the notification history as well.
     pub(super) fn forget_notification(&mut self, tab_id: &str, message_id: u64) {
-        let list = &mut self.ui_state.notifications;
-        let before = list.len();
-        let mut unread = 0;
-        list.retain(|n| {
-            let gone = message_id > 0 && n.tab_id == tab_id && n.message_id == message_id;
-            unread += u32::from(gone && n.unread);
-            !gone
-        });
-        if list.len() != before {
-            self.ui_state.unread_notifications =
-                self.ui_state.unread_notifications.saturating_sub(unread);
+        if message_id > 0 {
+            self.take_notifications(|n| n.tab_id == tab_id && n.message_id == message_id);
         }
+    }
+
+    pub(super) fn take_notifications(
+        &mut self,
+        gone: impl Fn(&NotificationEntry) -> bool,
+    ) -> Vec<NotificationEntry> {
+        let ui = &mut self.ui_state;
+        // Entries keep `unread` after the list was opened; the newest ones count.
+        let unread = ui
+            .notifications
+            .iter()
+            .take(ui.unread_notifications as usize)
+            .filter(|n| gone(n))
+            .count();
+        ui.unread_notifications = ui.unread_notifications.saturating_sub(unread as u32);
+        let (removed, kept) = std::mem::take(&mut ui.notifications)
+            .into_iter()
+            .partition(|n| gone(n));
+        ui.notifications = kept;
+        removed
     }
 
     pub(super) fn notify_message(
@@ -648,6 +671,7 @@ impl ClientUiBridge {
         timestamp: &str,
         sender_uid: &str,
     ) {
+        self.note_unseen(tab_id, ChatScope::Dm(conversation.to_owned()), sender_uid);
         self.notify(Notice {
             tab_id,
             event: "dm",

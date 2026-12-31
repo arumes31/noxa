@@ -145,7 +145,11 @@ pub(super) enum Note {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Notice {
     Toast(&'static str, String, ToastTone),
-    IncomingCall { caller: String, name: String },
+    IncomingCall {
+        id: String,
+        caller: String,
+        name: String,
+    },
     DeviceReplaced(AudioFlow),
 }
 
@@ -1712,6 +1716,9 @@ impl Actor {
         status.ui.mic_check.clone_from(&old.ui.mic_check);
         let changed = *old != status;
         *old = status;
+        // With the status that shows the call, or its notification would find
+        // nothing that rings.
+        shared.notices.extend(self.calls.notice.take());
         let tell = changed || !shared.notices.is_empty();
         drop(shared);
         if tell {

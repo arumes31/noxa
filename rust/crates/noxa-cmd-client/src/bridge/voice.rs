@@ -1154,7 +1154,7 @@ impl ClientUiBridge {
             (shared.status.clone(), std::mem::take(&mut shared.notices))
         };
         for notice in notices {
-            self.show_voice_notice(notice);
+            self.show_voice_notice(&status.tab, notice);
         }
         self.show_private_call(&status);
         self.show_channel_call();
@@ -1311,18 +1311,18 @@ impl ClientUiBridge {
         }
     }
 
-    fn show_voice_notice(&mut self, notice: Notice) {
+    fn show_voice_notice(&mut self, tab_id: &str, notice: Notice) {
         match notice {
             Notice::Toast(title, text, tone) => self.push_toast(title, &text, tone),
-            Notice::IncomingCall { caller, name } => {
+            Notice::IncomingCall { id, caller, name } => {
                 let text = format!("Incoming private call from {name}");
-                let tab = self.ui_state.active_server().map(|s| s.tab_id.clone());
                 self.notify(super::cues::Notice {
-                    tab_id: &tab.unwrap_or_default(),
+                    tab_id,
                     event: "poke",
                     title: "Private call",
                     body: &text,
                     conversation: &caller,
+                    call: &id,
                     tone: ToastTone::Info,
                     ..Default::default()
                 });

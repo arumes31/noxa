@@ -1129,6 +1129,7 @@ impl ClientUiBridge {
             }
         }
         self.refresh_active_server_messages();
+        self.clear_channel_toast(&selected_tab, channel_id);
         self.sync_unread_tray();
         if !selected_tab.is_empty() && channel_id > 0 && self.app.connected() {
             // The user asks again, also for a channel that was refused before.

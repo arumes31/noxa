@@ -292,6 +292,7 @@ impl ClientUiBridge {
             let title = sanitize_display_text(&author_name);
             if !is_group || !self.is_conversation_muted(&dm_id) {
                 let preview = preview_line(&plain);
+                self.note_unseen(&tab_id, ChatScope::Dm(dm_id.clone()), &rec.sender);
                 self.notify(Notice {
                     tab_id: &tab_id,
                     event: "dm",
@@ -699,7 +700,7 @@ impl ClientUiBridge {
             }
         }
         self.refresh_active_server_messages();
-        self.toasts.clear(&dm_id);
+        self.clear_direct_toast(&selected_tab, &dm_id);
         self.sync_unread_tray();
         if !selected_tab.is_empty() && is_group && self.app.connected() {
             self.ensure_conversation_history_loaded(&selected_tab, &dm_id);
