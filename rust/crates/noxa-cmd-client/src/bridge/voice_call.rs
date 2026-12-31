@@ -21,7 +21,7 @@ use noxa_ui::ToastTone;
 use serde_json::Value;
 
 use super::voice_session::{
-    Actor, Note, Notice, Place, Session, Target, connection_name, lock, message, reason_text,
+    Actor, Note, Notice, Place, Session, Target, connection_name, message, reason_text,
 };
 
 const POLL: Duration = Duration::from_secs(2);
@@ -75,6 +75,8 @@ pub(super) struct Calls {
     starting: bool,
     versions: HashMap<String, i64>,
     consent: HashSet<String>,
+    /// Goes out with the next status.
+    pub(super) notice: Option<Notice>,
 }
 
 impl Calls {
@@ -324,11 +326,11 @@ impl Actor {
             call.session = session;
         } else {
             if ringing {
-                let notice = Notice::IncomingCall {
+                self.calls.notice = Some(Notice::IncomingCall {
+                    id: session.id.clone(),
                     name: self.name(&session.caller),
                     caller: session.caller.clone(),
-                };
-                lock(&self.shared).notices.push(notice);
+                });
             }
             self.calls.current = Some(Call {
                 session,

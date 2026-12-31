@@ -316,7 +316,7 @@ pub struct ClientUiBridge {
     ratchet_msg_lookup: HashMap<(String, String), (ChatScope, u64)>,
     pending_ratchet_changes: HashMap<(String, String), Vec<RatchetRecord>>,
     client_id_to_uid: HashMap<String, HashMap<String, String>>,
-    toast_origins: HashMap<String, (String, String)>,
+    toast_origins: HashMap<String, notifications::ToastOrigin>,
     toast_origin_order: VecDeque<String>,
     closed_tab_ids: HashSet<String>,
     closed_tab_order: VecDeque<String>,
@@ -1024,6 +1024,8 @@ impl ClientUiBridge {
         self.pump_cues();
         self.watch_push_to_talk();
         self.poll_voice();
+        // After the voice: it says whether a call still rings.
+        self.pump_focus();
         self.watch_mic_check();
         self.sync_admin_panel_active_tab();
         count += self.drain_audio_ends();

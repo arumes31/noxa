@@ -25,6 +25,9 @@ pub mod power;
 pub mod process_watch;
 pub mod rename;
 pub mod system;
+#[cfg(target_os = "windows")]
+mod taskbar;
+pub mod toast;
 pub mod tray;
 pub mod wasapi;
 pub mod window_place;
@@ -76,9 +79,9 @@ pub use rename::{Win32ExclusiveRename, recovery_windows_extended_path};
 pub use system::{
     Win32BalloonBackend, Win32CpuTimeBackend, Win32DesktopIntegrationBackend,
     Win32DisplayCapturePowerBackend, Win32PriorityBoostBackend, Win32TaskbarBackend,
-    Win32ToastBackend, Win32WindowControlBackend, encode_utf16_bounded_nul,
-    extract_toast_xml_texts,
+    Win32WindowControlBackend, encode_utf16_bounded_nul, extract_toast_xml_texts,
 };
+pub use toast::Win32ToastBackend;
 pub use tray::{Win32TrayBackend, Win32TrayCallbacks};
 pub use window_place::{ForegroundLauncher, Win32WindowPlacement};
 

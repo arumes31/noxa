@@ -1129,6 +1129,7 @@ impl ClientUiBridge {
             }
         }
         self.refresh_active_server_messages();
+        self.clear_channel_toast(&selected_tab, channel_id);
         self.sync_unread_tray();
         if !selected_tab.is_empty() && channel_id > 0 && self.app.connected() {
             self.ensure_channel_history_loaded(&selected_tab, channel_id);

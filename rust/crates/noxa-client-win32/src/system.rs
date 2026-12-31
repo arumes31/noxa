@@ -5,8 +5,7 @@
 //! - [`Win32CpuTimeBackend`] (`GetSystemTimes`)
 //! - [`Win32BalloonBackend`] (`Shell_NotifyIconW` `NIF_INFO` silent balloon)
 //! - [`Win32WindowControlBackend`] (`EnumWindows` + `WS_EX_LAYERED` opacity + `FlashWindow`)
-//! - [`Win32TaskbarBackend`] (`WM_SETICON` small/big window icons)
-//! - [`Win32ToastBackend`] (honest `Unsupported` until WinRT/COM; bridge falls back to balloon)
+//! - [`Win32TaskbarBackend`] (`WM_SETICON` small/big window icons and the state badge)
 
 #[cfg(target_os = "windows")]
 use std::collections::HashSet;
@@ -16,9 +15,8 @@ use std::sync::OnceLock;
 
 use noxa_client::desktop::{
     BalloonBackend, CpuTimeBackend, DesktopIntegrationBackend, DisplayCapturePowerBackend,
-    PriorityBoostBackend, SilentBalloonData, SystemTimes, TaskbarBackend, ToastActivationCallback,
-    ToastBackend, TrayIconKey, WinToast, WinToastAppData, WinToastError, WindowControlBackend,
-    plan_wintoast_registration,
+    PriorityBoostBackend, SilentBalloonData, SystemTimes, TaskbarBackend, TrayIconKey,
+    WindowControlBackend,
 };
 
 // ---------------------------------------------------------------------------
@@ -528,6 +526,23 @@ pub(crate) fn main_window() -> windows_sys::Win32::Foundation::HWND {
     win32_impl::find_main_window(true)
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn icon_from_png(
+    png: &[u8],
+    size: usize,
+) -> Result<windows_sys::Win32::UI::WindowsAndMessaging::HICON, String> {
+    win32_impl::create_icon(png, size)
+}
+
+/// Sets a string under `HKEY_CURRENT_USER`, only when it differs.
+#[cfg(target_os = "windows")]
+pub(crate) fn write_user_string(key: &str, name: &str, value: &str) -> Result<(), String> {
+    if win32_impl::reg_query_string(key, name).as_deref() == Some(value) {
+        return Ok(());
+    }
+    win32_impl::reg_set_string(key, name, value)
+}
+
 /// Native Windows [`WindowControlBackend`] locating the process's main top-level
 /// HWND via `EnumWindows` + `GetWindowThreadProcessId` and applying real
 /// layered-window opacity (`WS_EX_LAYERED` + `SetLayeredWindowAttributes`) and
@@ -593,7 +608,12 @@ impl TaskbarBackend for Win32TaskbarBackend {
         #[cfg(target_os = "windows")]
         {
             let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            win32_impl::set_taskbar_window_icon(&mut guard, key)
+            win32_impl::set_taskbar_window_icon(&mut guard, key)?;
+            let hwnd = main_window();
+            if hwnd.is_null() {
+                return Ok(());
+            }
+            crate::taskbar::publish(hwnd as usize, key.state)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -603,60 +623,6 @@ impl TaskbarBackend for Win32TaskbarBackend {
     }
 
     fn shutdown_taskbar_overlay(&self) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 8. Windows Toast backend (honest WinToastError::Unsupported until WinRT/COM)
-// ---------------------------------------------------------------------------
-
-/// Native Windows [`ToastBackend`].
-///
-/// shortcut: WinRT `ToastNotificationManager` XML delivery and the COM
-/// `INotificationActivationCallback` server are not yet wired, so `register`
-/// validates registration metadata and returns [`WinToastError::Unsupported`].
-/// `bridge.rs` falls back cleanly to [`Win32BalloonBackend`] without writing
-/// dead `CLSID\LocalServer32` registry entries; upgrade when WinRT/COM toast
-/// activation is added.
-pub struct Win32ToastBackend {
-    callback: Mutex<Option<ToastActivationCallback>>,
-}
-
-impl Default for Win32ToastBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Win32ToastBackend {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            callback: Mutex::new(None),
-        }
-    }
-}
-
-impl ToastBackend for Win32ToastBackend {
-    fn set_callback(&self, cb: Option<ToastActivationCallback>) {
-        *self.callback.lock().unwrap_or_else(|e| e.into_inner()) = cb;
-    }
-
-    fn register(&self, data: &WinToastAppData) -> Result<(), WinToastError> {
-        let _plan = plan_wintoast_registration(data)?;
-        Err(WinToastError::Unsupported)
-    }
-
-    fn show(&self, _app_id: &str, _toast: &WinToast) -> Result<(), WinToastError> {
-        Err(WinToastError::Unsupported)
-    }
-
-    fn remove(&self, _app_id: &str, _group: &str, _tag: &str) -> Result<(), WinToastError> {
-        Ok(())
-    }
-
-    fn clear(&self, _app_id: &str) -> Result<(), WinToastError> {
         Ok(())
     }
 }
@@ -672,7 +638,7 @@ mod win32_impl {
     use std::mem;
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -879,7 +845,8 @@ mod win32_impl {
         display_req: bool,
         system_req: bool,
         closed: bool,
-        tracker: PowerTransitionTracker,
+        tracker: Arc<PowerTransitionTracker>,
+        watch: Option<crate::power::PowerWatch>,
         tx: Option<mpsc::Sender<PowerCmd>>,
         thread: Option<JoinHandle<()>>,
     }
@@ -892,7 +859,8 @@ mod win32_impl {
                 display_req: false,
                 system_req: false,
                 closed: false,
-                tracker: PowerTransitionTracker::new(),
+                tracker: Arc::default(),
+                watch: None,
                 tx: None,
                 thread: None,
             }
@@ -995,13 +963,16 @@ mod win32_impl {
             Ok(())
         }
 
-        pub(super) fn snapshot(&self) -> Result<(u64, bool), String> {
+        pub(super) fn snapshot(&mut self) -> Result<(u64, bool), String> {
             if self.closed {
                 return Err("display capture power backend is closed".to_owned());
             }
-            // shortcut: WM_POWERBROADCAST suspend/resume listener is not yet
-            // wired into `self.tracker`; wire it when real WGC/DXGI display
-            // capture sessions subscribe to power-transition leases.
+            if self.watch.is_none() {
+                let tracker = Arc::clone(&self.tracker);
+                self.watch = Some(crate::power::PowerWatch::start(move |kind| {
+                    tracker.record_event(kind);
+                })?);
+            }
             Ok(self.tracker.snapshot())
         }
 
@@ -1010,6 +981,7 @@ mod win32_impl {
                 return Ok(());
             }
             self.closed = true;
+            self.watch = None;
             self.active_handle = None;
             self.display_req = false;
             self.system_req = false;
@@ -1333,7 +1305,7 @@ mod win32_impl {
     }
 
     #[allow(unsafe_code)]
-    fn create_icon(png_bytes: &[u8], dim: usize) -> Result<HICON, String> {
+    pub(super) fn create_icon(png_bytes: &[u8], dim: usize) -> Result<HICON, String> {
         let owned = png_bytes.to_vec();
         // SAFETY: `owned` is a contiguous PNG resource buffer alive across the call.
         let handle = unsafe {

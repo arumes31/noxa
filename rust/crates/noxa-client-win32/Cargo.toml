@@ -26,11 +26,13 @@ sha2 = "0.11.3"
 [target.'cfg(windows)'.dependencies]
 # COM and WinRT interfaces, which windows-sys does not have (ADR-017, ADR-018).
 windows = { version = "0.62.2", features = [
+    "Data_Xml_Dom",
     "Foundation",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "UI_Notifications",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -52,6 +54,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Notifications",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
