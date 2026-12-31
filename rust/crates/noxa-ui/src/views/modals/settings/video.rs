@@ -2,7 +2,9 @@
 
 use egui::{CornerRadius, Ui};
 
-use super::{SETTINGS_FEATURES, device_dropdown, labeled_slider, setting_row_gated};
+use super::{
+    SETTINGS_FEATURES, SYSTEM_DEFAULT, device_dropdown, labeled_slider, setting_row_gated,
+};
 use crate::model::UiState;
 use crate::theme::Theme;
 use crate::widgets::{BadgeTone, badge_pill, dropdown, toggle_switch};
@@ -86,7 +88,8 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         id: name.clone(),
         name: name.clone(),
     };
-    let cameras: Vec<_> = draft.camera_devices.iter().map(named).collect();
+    let listed = draft.camera_devices.iter();
+    let cameras: Vec<_> = listed.filter(|n| *n != SYSTEM_DEFAULT).map(named).collect();
     setting_row_gated(
         ui,
         theme,

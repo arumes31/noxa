@@ -76,6 +76,12 @@ pub type AudioStarter = Arc<
         + Sync,
 >;
 
+type CheckStarter = Arc<
+    dyn Fn(&mut MicCheck, MicCheckMode, CaptureSettings, &str) -> Result<bool, String>
+        + Send
+        + Sync,
+>;
+
 pub(super) enum Command {
     /// An event of the app, with the tab it belongs to.
     App {
@@ -514,6 +520,9 @@ pub(super) struct Actor {
     push_to_talk: bool,
     engine: Option<Arc<AudioEngine>>,
     mic: Arc<Mutex<MicCheck>>,
+    start_check: CheckStarter,
+    /// Microphone checks, one after the other: a stop always comes last.
+    checks: mpsc::UnboundedSender<Box<dyn FnOnce() + Send>>,
     heard: HashMap<String, Instant>,
     ticked: Instant,
     positioned: Instant,
@@ -555,6 +564,13 @@ impl Actor {
             mic_check_event(&mut lock(&seen.0).status.ui, event);
             wake_repaint(&seen.1);
         });
+        let (checks, mut queued) = mpsc::unbounded_channel::<Box<dyn FnOnce() + Send>>();
+        tokio::spawn(async move {
+            while let Some(job) = queued.recv().await {
+                // Starting and stopping waits for the audio threads.
+                let _ = tokio::task::spawn_blocking(job).await;
+            }
+        });
         let now = Instant::now();
         Self {
             app,
@@ -586,6 +602,8 @@ impl Actor {
             push_to_talk: false,
             engine: None,
             mic: Arc::new(Mutex::new(mic)),
+            start_check: Arc::new(MicCheck::start),
+            checks,
             heard: HashMap::new(),
             ticked: now,
             positioned: now,
@@ -617,12 +635,14 @@ impl Actor {
         self.end_session();
         let mic = Arc::clone(&self.mic);
         let engine = self.engine.take();
+        let (ended, end) = oneshot::channel();
         // Dropping waits for the audio threads.
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = self.checks.send(Box::new(move || {
             lock(&mic).stop();
             drop(engine);
-        })
-        .await;
+            let _ = ended.send(());
+        }));
+        let _ = end.await;
         if let Some(done) = done {
             let _ = done.send(());
         }
@@ -1543,8 +1563,8 @@ impl Actor {
 
     fn mic_check(&self, command: MicCheckCommand, settings: Box<Settings>) {
         let (mic, shared) = (Arc::clone(&self.mic), Arc::clone(&self.shared));
-        // Starting and stopping waits for the audio threads.
-        tokio::task::spawn_blocking(move || {
+        let start = Arc::clone(&self.start_check);
+        let _ = self.checks.send(Box::new(move || {
             let (capture, playback) = device_settings(&settings, Default::default());
             let mut mic = lock(&mic);
             let phase = match command {
@@ -1560,7 +1580,12 @@ impl Actor {
             let result = match command {
                 MicCheckCommand::Start(mode) => {
                     mic.stop();
-                    mic.start(mode, capture, &playback.device_id).map(|_| ())
+                    // Before the start, whose failure may be told at once.
+                    {
+                        let check = &mut lock(&shared).status.ui.mic_check;
+                        (check.phase, check.error) = (phase.unwrap_or_default(), None);
+                    }
+                    start(&mut mic, mode, capture, &playback.device_id).map(|_| ())
                 }
                 MicCheckCommand::Loopback(on) => mic.set_loopback(on),
                 MicCheckCommand::Play => mic.play_recording(&playback.device_id),
@@ -1573,11 +1598,15 @@ impl Actor {
             let ui = &mut lock(&shared).status.ui.mic_check;
             match result {
                 Ok(()) => {
-                    ui.error = None;
+                    if !matches!(command, MicCheckCommand::Start(_)) {
+                        ui.error = None;
+                    }
                     if let MicCheckCommand::Loopback(on) = command {
                         ui.loopback = on;
                     }
-                    if let Some(phase) = phase {
+                    if let Some(phase) = phase
+                        && !matches!(command, MicCheckCommand::Start(_))
+                    {
                         ui.phase = phase;
                     }
                     ui.has_recording = mic.has_recording();
@@ -1587,7 +1616,7 @@ impl Actor {
                     ui.error = Some(error);
                 }
             }
-        });
+        }));
     }
 
     /// Publishes the current state to the UI.
@@ -1834,6 +1863,41 @@ pub(super) mod tests {
         assert_eq!(second_heard.try_recv().unwrap().data.as_ref(), [3]);
         assert!(second_heard.try_recv().is_err());
         assert!(first_heard.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_microphone_test_stays_stopped() {
+        let (mut actor, _) = actor();
+        let devices = PretendDevices::new(500.0);
+        devices.open_slowly(Duration::from_millis(150));
+        devices.set_microphones(&["microphone", "{0.0.1}.{headset}"]);
+        let pretend = devices.clone();
+        actor.start_check = Arc::new(move |mic, mode, capture, output| {
+            pretend.start_check(mic, mode, capture, output)
+        });
+        let start = |microphone: &str| {
+            let settings = Settings {
+                capture_device_id: microphone.to_owned(),
+                ..Settings::default()
+            };
+            actor.mic_check(
+                MicCheckCommand::Start(MicCheckMode::Test),
+                Box::new(settings),
+            );
+        };
+        // Changed quickly: the last choice is the one that is tested.
+        start("");
+        start("{0.0.1}.{headset}");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(lock(&actor.mic).running());
+        assert_eq!(devices.opened().last().unwrap(), "{0.0.1}.{headset}");
+        // Changed and stopped at once, also by leaving the page.
+        start("");
+        actor.mic_check(MicCheckCommand::Stop, Box::default());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!lock(&actor.mic).running());
+        let phase = lock(&actor.shared).status.ui.mic_check.phase;
+        assert_eq!(phase, MicCheckPhase::Idle);
     }
 
     #[test]

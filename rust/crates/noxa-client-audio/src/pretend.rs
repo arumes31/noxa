@@ -3,13 +3,17 @@
 //! the real engine; Opus too where the library exists (Windows).
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use noxa_client_win32::OpusLibrary;
 
 use crate::devices::fake::{FakeDevices, World};
 use crate::engine::{Encode, lock, opus_encoder};
 use crate::mixer::{Decode, Mixer};
-use crate::{AudioEngine, AudioEvent, CaptureSettings, EncodedPacket, PlaybackSettings};
+use crate::{
+    AudioEngine, AudioEvent, CaptureSettings, EncodedPacket, MicCheck, MicCheckMode,
+    PlaybackSettings,
+};
 
 /// The plain codec keeps every sixth sample.
 const STEP: usize = 6;
@@ -36,6 +40,27 @@ impl PretendDevices {
     /// Whether the privacy settings block opening a microphone.
     pub fn deny_microphones(&self, denied: bool) {
         lock(&self.0.0).denied = denied;
+    }
+
+    /// How long it takes to open a device.
+    pub fn open_slowly(&self, time: Duration) {
+        lock(&self.0.0).slow = time;
+    }
+
+    /// Every microphone opened so far.
+    pub fn opened(&self) -> Vec<String> {
+        lock(&self.0.0).opened.clone()
+    }
+
+    /// [`MicCheck::start`] on these devices.
+    pub fn start_check(
+        &self,
+        check: &mut MicCheck,
+        mode: MicCheckMode,
+        settings: CaptureSettings,
+        output_device: &str,
+    ) -> Result<bool, String> {
+        check.start_on(self.0.clone(), mode, settings, output_device)
     }
 
     /// The last two seconds that were played, at 48 kHz.

@@ -84,6 +84,8 @@ pub(crate) mod fake {
         pub(crate) speakers: Vec<&'static str>,
         /// Every microphone ever opened, in order.
         pub(crate) opened: Vec<String>,
+        /// How long opening a device takes.
+        pub(crate) slow: Duration,
         /// Privacy settings block every microphone.
         pub(crate) denied: bool,
         /// The next read or write fails although the device is still there.
@@ -103,6 +105,7 @@ pub(crate) mod fake {
                 microphones: Vec::new(),
                 speakers: Vec::new(),
                 opened: Vec::new(),
+                slow: Duration::ZERO,
                 denied: false,
                 glitch: false,
                 playing: String::new(),
@@ -135,6 +138,8 @@ pub(crate) mod fake {
 
     impl FakeDevices {
         fn open(&self, flow: AudioFlow, id: &str, channels: u16) -> Result<FakeStream, AudioError> {
+            let slow = lock(&self.0).slow;
+            std::thread::sleep(slow);
             let mut world = lock(&self.0);
             if flow == AudioFlow::Capture && world.denied {
                 return Err(AudioError::Denied);

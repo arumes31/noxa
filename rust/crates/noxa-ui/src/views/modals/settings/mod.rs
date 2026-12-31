@@ -73,9 +73,16 @@ fn saved_device(saved: &str, devices: &[AudioDeviceItem]) -> Option<usize> {
     by_id.or_else(|| devices.iter().position(|d| d.name == saved))
 }
 
+fn is_default(saved: &str) -> bool {
+    ["", "default", SYSTEM_DEFAULT].contains(&saved)
+}
+
 fn saved_device_label(saved: &str, devices: &[AudioDeviceItem]) -> String {
-    if saved.is_empty() || saved == SYSTEM_DEFAULT {
+    if is_default(saved) {
         return SYSTEM_DEFAULT.to_owned();
+    }
+    if saved == "communications" {
+        return "Windows communication device".to_owned();
     }
     match saved_device(saved, devices) {
         Some(i) => device_labels(devices).swap_remove(i),
@@ -98,7 +105,7 @@ fn device_dropdown(
         .selected_text(saved_device_label(selected, devices))
         .width(210.0)
         .show_ui(ui, |ui| {
-            let default = selected.is_empty() || selected == SYSTEM_DEFAULT;
+            let default = is_default(selected);
             if ui.selectable_label(default, SYSTEM_DEFAULT).clicked() {
                 chosen = Some(String::new());
             }
@@ -109,11 +116,11 @@ fn device_dropdown(
                 }
             }
         });
-    let changed = chosen.is_some();
-    if let Some(id) = chosen {
-        *selected = id;
-    }
-    changed
+    let Some(id) = chosen.filter(|id| id != selected) else {
+        return false;
+    };
+    *selected = id;
+    true
 }
 
 /// Render a slider with an explicit AccessKit accessible label so screen readers
@@ -1282,6 +1289,8 @@ mod tests {
         for (saved, label) in [
             ("", "System Default"),
             ("System Default", "System Default"),
+            ("default", "System Default"),
+            ("communications", "Windows communication device"),
             ("{a}.{1}", "Headset"),
             ("{a}.{2}", "Headset (2)"),
             // Saved by an earlier version.
