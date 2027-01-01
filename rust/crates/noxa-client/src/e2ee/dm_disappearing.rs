@@ -159,6 +159,18 @@ struct DisappearInner {
     pending: Option<HashMap<String, String>>,
 }
 
+impl DisappearInner {
+    /// Whether messages can be due, and whether archives wait for redaction.
+    fn due(&self, now_unix: i64, now_inst: Instant, retry: Duration) -> (bool, bool) {
+        let due = self.next == 0 || (self.next > 0 && self.next <= now_unix);
+        let redact = self.redact
+            && self
+                .redact_at
+                .is_none_or(|at| now_inst.saturating_duration_since(at) >= retry);
+        (due, redact)
+    }
+}
+
 /// Tracks disappearing-message sweep scheduling and pending archive redactions
 /// (`dmDisappearState`).
 pub struct DmDisappearState {
@@ -207,6 +219,19 @@ impl DmDisappearState {
         if st.next <= 0 || at < st.next {
             st.next = at;
         }
+    }
+
+    /// Looks through all logs again at the next sweep, those of another identity.
+    pub fn rescan(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        st.next = 0;
+        st.pending = None;
+    }
+
+    /// Whether [`Self::sweep`] has something to do.
+    pub fn is_due(&self, now_unix: i64, now_inst: Instant) -> bool {
+        let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        st.due(now_unix, now_inst, self.redact_retry) != (false, false)
     }
 
     /// Bumps the late-edit reopening counter and invalidates cached pending
@@ -271,12 +296,14 @@ impl DmDisappearState {
     }
 
     /// Starts expiry timers on received disappearing messages from `peer` that
-    /// are now displayed (`startDisappearingWith`).
+    /// are now displayed (`startDisappearingWith`): those with a
+    /// [`ratchet_semantic_key`] in `seen`.
     pub fn start_disappearing_with(
         &self,
         dm_mu: &Mutex<()>,
         store: &DmHistoryStore,
         peer: &str,
+        seen: &BTreeSet<String>,
         now_unix: i64,
     ) -> Result<Vec<DmExpiry>, String> {
         if peer.is_empty() {
@@ -287,6 +314,9 @@ impl DmDisappearState {
         let mut out = Vec::new();
         for e in &mut log.messages {
             if e.is_self || e.ttl <= 0 || e.expires_at != 0 || e.deleted || e.expired {
+                continue;
+            }
+            if !seen.contains(&ratchet_semantic_key(&e.from_unique_id, &e.client_msg_id)) {
                 continue;
             }
             e.expires_at = now_unix.saturating_add(e.ttl);
@@ -340,6 +370,13 @@ impl DmDisappearState {
                 if e.expires_at <= 0 {
                     continue;
                 }
+                // Its time was taken from a clock that was ahead.
+                // One that is behind would take it away too early.
+                let latest = now_unix.saturating_add(e.ttl);
+                if e.ttl > 0 && e.sent_at <= now_unix && e.expires_at > latest {
+                    e.expires_at = latest;
+                    changed = true;
+                }
                 if e.expires_at > now_unix {
                     if next == 0 || e.expires_at < next {
                         next = e.expires_at;
@@ -372,7 +409,9 @@ impl DmDisappearState {
                     if peer_need_redact {
                         need_redact = true;
                     }
-                    expired.entry(peer_key).or_default().extend(peer_expired);
+                    if !peer_expired.is_empty() {
+                        expired.insert(peer_key, peer_expired);
+                    }
                 }
             }
         }
@@ -546,18 +585,13 @@ impl DmDisappearState {
     {
         let (due, mut redact, mut pending_redact) = {
             let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let seen = st.next;
-            let due = seen == 0 || (seen > 0 && seen <= now_unix);
+            let (due, redact) = st.due(now_unix, now_inst, self.redact_retry);
             if due {
                 // Reset `next` before scanning so any `note_disappearing(at)`
                 // arriving mid-sweep (even for `at > seen`) is captured and
                 // merged with the scan result below.
                 st.next = -1;
             }
-            let redact = st.redact
-                && st
-                    .redact_at
-                    .is_none_or(|at| now_inst.saturating_duration_since(at) >= self.redact_retry);
             (due, redact, st.redact)
         };
         if !due && !redact {
