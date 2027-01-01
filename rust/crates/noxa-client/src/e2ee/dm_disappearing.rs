@@ -121,6 +121,18 @@ struct DisappearInner {
     pending: Option<HashMap<String, String>>,
 }
 
+impl DisappearInner {
+    /// Whether messages can be due, and whether archives wait for redaction.
+    fn due(&self, now_unix: i64, now_inst: Instant, retry: Duration) -> (bool, bool) {
+        let due = self.next == 0 || (self.next > 0 && self.next <= now_unix);
+        let redact = self.redact
+            && self
+                .redact_at
+                .is_none_or(|at| now_inst.saturating_duration_since(at) >= retry);
+        (due, redact)
+    }
+}
+
 /// Tracks disappearing-message sweep scheduling and pending archive redactions
 /// (`dmDisappearState`).
 pub struct DmDisappearState {
@@ -169,6 +181,19 @@ impl DmDisappearState {
         if st.next <= 0 || at < st.next {
             st.next = at;
         }
+    }
+
+    /// Looks through all logs again at the next sweep, those of another identity.
+    pub fn rescan(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        st.next = 0;
+        st.pending = None;
+    }
+
+    /// Whether [`Self::sweep`] has something to do.
+    pub fn is_due(&self, now_unix: i64, now_inst: Instant) -> bool {
+        let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        st.due(now_unix, now_inst, self.redact_retry) != (false, false)
     }
 
     /// Bumps the late-edit reopening counter and invalidates cached pending
@@ -508,18 +533,13 @@ impl DmDisappearState {
     {
         let (due, mut redact, mut pending_redact) = {
             let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let seen = st.next;
-            let due = seen == 0 || (seen > 0 && seen <= now_unix);
+            let (due, redact) = st.due(now_unix, now_inst, self.redact_retry);
             if due {
                 // Reset `next` before scanning so any `note_disappearing(at)`
                 // arriving mid-sweep (even for `at > seen`) is captured and
                 // merged with the scan result below.
                 st.next = -1;
             }
-            let redact = st.redact
-                && st
-                    .redact_at
-                    .is_none_or(|at| now_inst.saturating_duration_since(at) >= self.redact_retry);
             (due, redact, st.redact)
         };
         if !due && !redact {
