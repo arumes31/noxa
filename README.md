@@ -77,8 +77,8 @@ determine the available voice, camera and notification tools.
 </picture>
 
 
-- **Talk:** voice channels with push-to-talk or voice activation, per-person volume, priority speaker, whisper, a raise-hand queue, positional audio.
-- **Share:** camera and screen sharing with selectable resolution and application or system audio, a Studio that mixes several sources, private calls outside channels.
+- **Talk:** voice channels with push-to-talk or voice activation, separate voice and share volume controls when you right-click a channel member, priority speaker, whisper, a raise-hand queue, positional audio.
+- **Share:** Preview a screen, window or area before sharing it. Adjust quality while live and set the volume for each stream you watch. Camera, application or system audio, Studio mixing and private calls are also available.
 - **Chat:** direct messages, private groups, channel chat and forums with replies, reactions, polls, pins, voice messages, markdown, file sharing with resumable uploads, search.
 - **Run a community:** named roles, per-channel access rules with an access checker, moderation tools, word and domain filters, an anti-raid shield, audit log, invites.
 - **Automate:** incoming webhooks, the ServerQuery text protocol, gRPC, an event WebSocket.

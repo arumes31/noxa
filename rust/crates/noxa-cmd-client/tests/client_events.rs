@@ -591,6 +591,42 @@ async fn member_events_update_the_roster() {
 }
 
 #[tokio::test]
+async fn a_new_device_of_a_contact_is_shown_until_dismissed() {
+    let mut bridge = bridge_with(|_| {});
+    let device = noxa_client::e2ee::DmTrustedDevice {
+        device_id: "phone".to_owned(),
+        kind: "web".to_owned(),
+        x25519: [1; 32],
+        signing: [2; 32],
+        first: false,
+    };
+    let devices = vec![device];
+    bridge.apply_app_event_for_tab(
+        Some(TAB),
+        "contact_new_devices",
+        &json!({"unique_id": "bob", "devices": devices}),
+    );
+    assert_eq!(tab(&bridge).contact_new_devices.get("bob"), Some(&devices));
+    bridge.dispatch_ui_action(UiAction::DismissNewDevices("carol".to_owned()));
+    assert_eq!(tab(&bridge).contact_new_devices.len(), 1);
+    // The UI tab has no manager yet, so acknowledgement fails.
+    bridge.dispatch_ui_action(UiAction::DismissNewDevices("bob".to_owned()));
+    assert_eq!(tab(&bridge).contact_new_devices.get("bob"), Some(&devices));
+
+    use noxa_client::runtime::{ConnConfig, ConnManager};
+    let cm = ConnManager::new(ConnConfig {
+        tab_id: TAB.to_owned(),
+        ..Default::default()
+    });
+    bridge
+        .app()
+        .register_tab_with_cm(cm, "tab-a.example:1", "me", "", true);
+    bridge.dispatch_ui_action(UiAction::DismissNewDevices("bob".to_owned()));
+    assert!(tab(&bridge).contact_new_devices.is_empty());
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
 async fn dismissed_announcement_stays_away_until_its_text_changes() {
     let mut bridge = bridge_with(|_| {});
     event(&mut bridge, "announcement", json!({"text": "Maintenance"}));

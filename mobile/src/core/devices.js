@@ -11,6 +11,7 @@
 import { deviceNumber } from "../../../shared/safety-qr.js";
 import { deviceKeyClaimTranscript, fromBase64, keyClaimRef, publicKeyPEM, sealDM, sign, toBase64, utf8 } from "./crypto.js";
 import { HISTORY_ENVELOPE_RESERVE, encodeHistoryChunk } from "./history-envelope.js";
+import { ProtocolError } from "./connection.js";
 import { Msg } from "./frame.js";
 import { ed25519FromPEM, revocationTranscript } from "./dm-trust.js";
 import { verifySignature } from "./olm-keys.js";
@@ -65,12 +66,14 @@ export function checkedDevices(own, listed) {
  * is signed when they are no longer the shown ones. Never this device itself:
  * that would lock it out for good. The account's computers share the account's
  * key, so one of them can only be signed out at the server, not cut off here.
+ * A shown device that the server hides (dm.hiddenDevices) already carries its
+ * verified keys.
  */
 export async function revokeDevice(session, shown, dm = null) {
     const deviceID = shown.device_id, request = { action: "revoke", device_id: deviceID };
     const own = await dm?.devicesOf(session.uniqueID, { refresh: true }).catch(() => null);
     const { devices } = await listDevices(session.conn);
-    const listed = devices.find(d => d.device_id === deviceID), verified = withVerifiedKeys(own, shown);
+    const listed = devices.find(d => d.device_id === deviceID), verified = shown.hidden ? shown : withVerifiedKeys(own, shown);
     const target = verified || listed;
     if (!target) throw new Error("device not found");
     if (isThisDevice(session, target)) throw Object.assign(new Error("this is this device itself"), { code: "own_device" });
@@ -86,24 +89,34 @@ export async function revokeDevice(session, shown, dm = null) {
         request.revoked_at = signedAt;
     }
     const shared = !!own?.signingKey && signingKeyOf(target) === toBase64(own.signingKey);
-    // A server that hides the verified key refuses: then at least this device
-    // stops sending to it.
-    const hides = !!verified && (!listed || (!!listed.ed25519_public_key && keysOf(listed) !== keysOf(verified)));
+    // A server that hides the verified key refuses: this device stops sending
+    // to it first, whatever the answer is.
+    const hides = !shared && !!verified && (!listed || (!!listed.ed25519_public_key && keysOf(listed) !== keysOf(verified)));
+    const record = async () => { if (verified && !shared) await dm.recordRevocation(deviceID, ed25519FromPEM(verified.ed25519_public_key)); };
+    if (hides) await record();
     let result, refused;
     try { result = await deviceRequest(session.conn, request); } catch (error) { refused = error; }
     if (shared) {
         const kept = await dm.devicesOf(session.uniqueID, { refresh: true }).then(now => now.devices.some(d => d.deviceID === deviceID), () => true);
         if (refused || kept) throw Object.assign(refused || new Error("the server still lists it"), { code: "revoke_shared" });
-        return result;
     }
-    if (refused && !hides) throw refused;
-    if (verified) await dm.recordRevocation(deviceID, ed25519FromPEM(verified.ed25519_public_key));
-    if (refused) throw Object.assign(refused, { code: "revoke_refused" });
+    if (refused) throw hides ? Object.assign(refused, { code: "revoke_refused" }) : refused;
+    if (!hides) await record();
     return result;
 }
 
 function deviceRequest(conn, request, timeout = 10000) {
     return conn.request(Msg.DeviceRequest, request, Msg.DeviceResult, { accept: r => r.action === request.action, timeout });
+}
+
+/**
+ * What was told when (told, by key and reason) with the hidden devices that are
+ * new or were last told a week ago; null when there is nothing to tell.
+ */
+export function newWarnings(told, devices, now) {
+    const recent = Object.fromEntries(Object.entries(told).filter(([, at]) => now >= at && now - at < 7 * 86400));
+    const fresh = devices.map(d => `${d.ed25519_public_key} ${d.reason}`).filter(key => !(key in recent));
+    return fresh.length ? { ...recent, ...Object.fromEntries(fresh.map(key => [key, now])) } : null;
 }
 
 export async function listDevices(conn) {
@@ -215,8 +228,9 @@ export const numberLines = number => number.replace(/((?:\d+ ){3}\d+) /g, "$1\n"
  * Confirms another device of the account for direct messages. number is what
  * the user compared with the one that device shows: exactly the key behind it
  * is signed. The encryption key must carry that device's own key claim.
+ * remember stores the device, so that the server cannot hide it.
  */
-export async function endorseDevice(session, target, number) {
+export async function endorseDevice(session, target, number, remember = async () => {}) {
     if (!session.deviceID) throw new Error("this device is not registered yet");
     if (!target || target.current || target.device_id === session.deviceID || target.first_device || target.revoked_at) throw new Error("this device can no longer be confirmed");
     if (!target.ed25519_public_key || !target.x25519_public_key) throw new Error("the server does not share this device's keys");
@@ -233,7 +247,15 @@ export async function endorseDevice(session, target, number) {
     const signature = sign(approvalTranscript(session.uniqueID, session.deviceID, target.ed25519_public_key, target.x25519_public_key), session.identity.edSecret);
     let binary = "";
     for (const byte of signature) binary += String.fromCharCode(byte);
-    const result = await deviceRequest(session.conn, { action: "endorse", device_id: target.device_id, signature: btoa(binary) });
+    let result, failed;
+    try { result = await deviceRequest(session.conn, { action: "endorse", device_id: target.device_id, signature: btoa(binary) }); } catch (error) { failed = error; }
+    // Only a plain refusal says that the signature is not in use. Without an
+    // answer the server may have taken it and hide the device.
+    if (!(failed instanceof ProtocolError)) {
+        // What cannot be stored now stays in memory and is stored with the next lookup.
+        await remember({ deviceID: target.device_id, kind: target.kind, signingKey: ed25519FromPEM(target.ed25519_public_key), x25519: fromBase64(target.x25519_public_key) }).catch(() => {});
+    }
+    if (failed) throw failed;
     return result.device;
 }
 

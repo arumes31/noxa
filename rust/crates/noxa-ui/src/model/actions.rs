@@ -4,6 +4,8 @@ use std::fmt;
 
 use noxa_client::Settings;
 use noxa_client::app::SavedMessageReference;
+use noxa_client::desktop::{AudioMode, Region};
+use noxa_client_video::quality::SharePreset;
 
 use super::admin::AdminTab;
 use super::call::{StageLayout, StreamQuality};
@@ -119,6 +121,7 @@ pub enum UiAction {
     },
     /// The user confirmed the kick or ban dialog.
     SubmitModeration(ModerationDialog),
+    AddContact(String),
     SetUserBlocked {
         unique_id: String,
         blocked: bool,
@@ -150,6 +153,8 @@ pub enum UiAction {
     ToggleCompactMode,
     ToggleDnd,
     DismissAnnouncement,
+    /// Takes the new devices of the contact with this unique ID as known.
+    DismissNewDevices(String),
     DismissPokes,
     /// `status` is `online`, `away`, `busy` or `invisible`.
     SetStatus {
@@ -168,11 +173,17 @@ pub enum UiAction {
     SetPttActive(bool),
     ToggleCamera,
     ToggleScreenShare,
+    /// Opens the picker for the running share.
+    ChangeScreenShare,
     RefreshScreenShareSources,
     StartScreenShare {
         source_id: String,
-        include_audio: bool,
-        quality: String,
+        audio: AudioMode,
+        quality: SharePreset,
+        /// Bits per second; 0 is automatic.
+        ceiling: i64,
+        /// The part of a screen, in fractions of it.
+        region: Option<Region>,
     },
     StopScreenShare,
     ToggleLowBandwidth,
@@ -481,6 +492,7 @@ impl fmt::Debug for UiAction {
             Self::SubmitModeration(dialog) => {
                 f.debug_tuple("SubmitModeration").field(dialog).finish()
             }
+            Self::AddContact(_) => f.write_str("AddContact"),
             Self::SetUserBlocked { unique_id, blocked } => f
                 .debug_struct("SetUserBlocked")
                 .field("unique_id", unique_id)
@@ -528,6 +540,7 @@ impl fmt::Debug for UiAction {
             Self::ToggleCompactMode => f.write_str("ToggleCompactMode"),
             Self::ToggleDnd => f.write_str("ToggleDnd"),
             Self::DismissAnnouncement => f.write_str("DismissAnnouncement"),
+            Self::DismissNewDevices(uid) => f.debug_tuple("DismissNewDevices").field(uid).finish(),
             Self::DismissPokes => f.write_str("DismissPokes"),
             Self::SetStatus {
                 status,
@@ -547,16 +560,21 @@ impl fmt::Debug for UiAction {
             Self::SetPttActive(v) => f.debug_tuple("SetPttActive").field(v).finish(),
             Self::ToggleCamera => f.write_str("ToggleCamera"),
             Self::ToggleScreenShare => f.write_str("ToggleScreenShare"),
+            Self::ChangeScreenShare => f.write_str("ChangeScreenShare"),
             Self::RefreshScreenShareSources => f.write_str("RefreshScreenShareSources"),
             Self::StartScreenShare {
                 source_id,
-                include_audio,
+                audio,
                 quality,
+                ceiling,
+                region,
             } => f
                 .debug_struct("StartScreenShare")
                 .field("source_id", source_id)
-                .field("include_audio", include_audio)
+                .field("audio", audio)
                 .field("quality", quality)
+                .field("ceiling", ceiling)
+                .field("region", region)
                 .finish(),
             Self::StopScreenShare => f.write_str("StopScreenShare"),
             Self::ToggleLowBandwidth => f.write_str("ToggleLowBandwidth"),

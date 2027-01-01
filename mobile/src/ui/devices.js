@@ -3,7 +3,8 @@
 // messages to it, back up this device's keys and the server bookmark list.
 import { app } from "../app.js";
 import { backupFileName, exportBackup } from "../core/backup.js";
-import { checkedDevices, copyHistory, endorseDevice, isThisDevice, listDevices, needsConfirmation, numberLines, numberOf, ownDeviceListed, renameDevice } from "../core/devices.js";
+import "./account-strings.js";
+import { checkedDevices, copyHistory, endorseDevice, isThisDevice, listDevices, needsConfirmation, newWarnings, numberLines, numberOf, ownDeviceListed, renameDevice, revokeDevice } from "../core/devices.js";
 import { addServer, appURL, fetchServerInfo, listServers, normalizeServer, removeServer } from "../core/servers.js";
 import { get as setting, set as setSettings } from "../core/settings.js";
 import { t } from "../i18n.js";
@@ -64,7 +65,8 @@ export function ownNumberBlock(session) {
 
 /** Confirms a device for direct messages, then offers the history copy. */
 export async function confirmFlow(session, device) {
-    if (!await app.dm?.canSend().catch(() => false)) {
+    const dm = app.dm;
+    if (!await dm?.canSend().catch(() => false)) {
         toast(t("acct.notTrustedHere"), "warn");
         return false;
     }
@@ -75,15 +77,15 @@ export async function confirmFlow(session, device) {
     }
     const ok = await sheet(t("acct.confirmTitle", { name: device.name }), t("acct.confirmBody", { number: numberLines(number) }), [
         { label: t("acct.confirm"), value: true, primary: true }, { label: t("acct.cancel"), value: false }]);
-    if (!ok) return false;
+    if (!ok || dm !== app.dm) return false;
     try {
-        await endorseDevice(session, device, number);
+        await endorseDevice(session, device, number, known => dm.rememberDevices([known]));
     } catch (error) {
         toast(t("common.error", { error: error.message }), "warn");
         return false;
     }
     // The device directory now lists the confirmed device.
-    app.dm?.directory.delete(session.uniqueID);
+    dm.directory.delete(session.uniqueID);
     toast(t("acct.confirmed", { name: device.name }));
     await historyFlow(session, device);
     return true;
@@ -125,6 +127,35 @@ export function deviceRow(session, device, { canVouch, refresh, revokeButton, nu
         h("div", { class: "acct-row-actions" }, actions));
 }
 
+/** Tells the user after signing in when a device is missing from the server's list, newly or still after a week. */
+export async function warnHidden(session) {
+    const { devices } = await listDevices(session.conn);
+    const toldDevices = newWarnings(setting("toldDevices"), await app.dm.hiddenDevices(devices), Math.floor(Date.now() / 1000));
+    if (!toldDevices) return;
+    toast(t("acct.hidden.new"), "warn");
+    setSettings({ toldDevices });
+}
+
+/** A device of this account that the server does not list as it should (dm.hiddenDevices). */
+async function hiddenRow(session, device, refresh, dm) {
+    const number = await numberOf(session, device);
+    return h("li", { class: "acct-device" },
+        h("div", { class: "row" },
+            h("span", { class: "row-main" },
+                h("span", { class: "row-title" }, t("acct.hidden")),
+                h("p", { class: "error", role: "alert" }, t(`acct.hidden.${device.reason}`)))),
+        h("div", { class: "acct-row-actions" },
+            h("button", { class: "btn", type: "button", onclick: () => sheet(t("acct.compare"), t("acct.compareBody", { number: numberLines(number) }), [{ label: t("acct.close"), value: true }]) }, t("acct.compare")),
+            h("button", { class: "btn btn-danger", type: "button", onclick: async () => {
+                if (!await sheet(t("settings.revoke"), t("acct.hidden"), [{ label: t("settings.revoke"), value: true, danger: true }, { label: t("acct.cancel"), value: false }])) return;
+                if (session !== app.session || dm !== app.dm) return;
+                await revokeDevice(session, device, dm).catch(error => error.code === "revoke_refused"
+                    ? sheet(t("settings.revoke"), t("acct.revokeRefused", { error: error.message }), [{ label: t("acct.close"), value: true, primary: true }])
+                    : toast(error.message, "warn"));
+                refresh();
+            } }, t("settings.revoke"))));
+}
+
 /** Downloads a passphrase-protected backup of this device's keys. */
 export async function backupFlow() {
     const values = await formSheet({
@@ -153,8 +184,9 @@ export async function backupFlow() {
 
 /** The devices list with rename, confirm, history copy and the given revoke buttons. */
 export async function renderDeviceList(session, list, { revokeButton, refresh }) {
+    const dm = app.dm;
     const { devices: listed, passkeys } = await listDevices(session.conn);
-    const own = await app.dm?.devicesOf(session.uniqueID, { refresh: true }).catch(() => null);
+    const own = await dm?.devicesOf(session.uniqueID, { refresh: true }).catch(() => null);
     const checked = !!own?.devices.some(d => d.deviceID === session.deviceID);
     const devices = checked ? checkedDevices(own, listed) : listed;
     const numbers = await Promise.all(devices.map(device => numberOf(session, device)));
@@ -162,7 +194,16 @@ export async function renderDeviceList(session, list, { revokeButton, refresh })
     // A phone linked by typed code cannot check signatures: say why it offers less.
     const reason = !checked && !ownWrong && session.uniqueID && app.dm ? [h("li", { class: "acct-device" }, h("p", { class: "hint" }, t("acct.notTrustedHere")))] : [];
     const warning = ownWrong ? [h("li", { class: "acct-device" }, h("p", { class: "error", role: "alert" }, t("acct.ownKeyWrong")))] : [];
-    list.replaceChildren(...warning, ...reason, ...devices.map((device, i) => deviceRow(session, device, { canVouch: checked && !ownWrong, refresh, revokeButton: revokeButton(device), number: numbers[i] })));
+    let hidden;
+    try {
+        const warnings = await dm?.hiddenDevices(listed) || [];
+        hidden = await Promise.all(warnings
+            .filter(d => d.reason !== "directory" || !devices.some(row => row.otherKey && row.device_id === d.device_id))
+            .map(device => hiddenRow(session, device, refresh, dm)));
+    } catch {
+        hidden = [h("li", { class: "acct-device" }, h("p", { class: "error", role: "alert" }, t("acct.hiddenUnknown")))];
+    }
+    list.replaceChildren(...warning, ...reason, ...hidden, ...devices.map((device, i) => deviceRow(session, device, { canVouch: checked && !ownWrong, refresh, revokeButton: revokeButton(device), number: numbers[i] })));
     return { devices, passkeys };
 }
 
