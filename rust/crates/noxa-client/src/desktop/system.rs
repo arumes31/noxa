@@ -678,6 +678,12 @@ impl DisplayCapturePower {
         Self::with_hooks(backend, Arc::new(Instant::now), None)
     }
 
+    /// While a lease is held this process also runs with a higher priority.
+    pub fn with_boost(backend: Arc<dyn DisplayCapturePowerBackend>, boost: CaptureBoost) -> Self {
+        let boost = Arc::new(move |on| boost.set("capture", on));
+        Self::with_hooks(backend, Arc::new(Instant::now), Some(boost))
+    }
+
     pub fn with_hooks(
         backend: Arc<dyn DisplayCapturePowerBackend>,
         now: ClockFn,

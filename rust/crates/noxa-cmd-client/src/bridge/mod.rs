@@ -56,11 +56,11 @@ use std::sync::{Arc, Mutex};
 use noxa_authorization::Role;
 use noxa_client::app::{App, AppConfig};
 use noxa_client::desktop::{
-    BalloonNotifier, CaptureBoost, CpuSampler, DesktopIntegrationBackend, DisplayCapturePower,
-    GamingOverlayController, HotkeyEvent, HotkeyManager, NativeCaptureBackend, NativeToastManager,
-    NoopDesktopIntegrationBackend, NoopTaskbarBackend, TaskbarBackend, TrayBackend, TrayController,
-    UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend, UnsupportedHotkeyBackend,
-    UnsupportedNativeCaptureBackend, UnsupportedToastBackend,
+    AwakeCaptureBackend, BalloonNotifier, CpuSampler, DesktopIntegrationBackend,
+    DisplayCapturePower, GamingOverlayController, HotkeyEvent, HotkeyManager, NativeCaptureBackend,
+    NativeToastManager, NoopDesktopIntegrationBackend, NoopTaskbarBackend, TaskbarBackend,
+    TrayBackend, TrayController, UnsupportedDisplayCapturePower, UnsupportedGamingOverlayBackend,
+    UnsupportedHotkeyBackend, UnsupportedNativeCaptureBackend, UnsupportedToastBackend,
 };
 use noxa_client::login_passwords::LoginPasswordStore;
 use noxa_client::ratchet::RatchetRecord;
@@ -158,7 +158,6 @@ pub struct BridgeConfig {
     pub taskbar_backend: Option<Arc<dyn TaskbarBackend>>,
     pub os_tray_factory: Option<OsTrayBackendFactory>,
     pub desktop_integration: Option<Arc<dyn DesktopIntegrationBackend>>,
-    pub priority_boost: Option<Arc<CaptureBoost>>,
     pub cpu_sampler: Option<Arc<CpuSampler>>,
     pub balloon_notifier: Option<Arc<BalloonNotifier>>,
     pub login_password_store: Option<LoginPasswordStore>,
@@ -195,7 +194,6 @@ impl BridgeConfig {
             taskbar_backend: None,
             os_tray_factory: None,
             desktop_integration: None,
-            priority_boost: None,
             cpu_sampler: None,
             balloon_notifier: None,
             login_password_store: None,
@@ -304,7 +302,6 @@ pub struct ClientUiBridge {
     gaming_overlay: Arc<GamingOverlayController>,
     display_power: Arc<DisplayCapturePower>,
     desktop_integration: Arc<dyn DesktopIntegrationBackend>,
-    priority_boost: Arc<CaptureBoost>,
     cpu_sampler: Arc<CpuSampler>,
     balloon_notifier: Arc<BalloonNotifier>,
     login_password_store: Option<LoginPasswordStore>,
@@ -431,7 +428,6 @@ pub struct ClientUiBridge {
     /// Server of the login form and the "remember" value last derived for it.
     remember_hint: (String, bool),
     identity_protection_apply_pending: bool,
-    active_capture_lease: Option<(String, String)>,
     clipboard_last_copied: Option<String>,
     in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
     chat_tools: chat_tools::ChatTools,
@@ -486,10 +482,6 @@ impl Drop for ClientUiBridge {
         }
         for (_, handle) in self.reconnect_tasks_by_tab.drain() {
             handle.abort();
-        }
-        if let Some((_, lease)) = self.active_capture_lease.take() {
-            let _ = self.display_power.release(&lease);
-            self.priority_boost.set("capture", false);
         }
         self.pending_connect = None;
         self.pending_reconnect_tofu = None;
@@ -666,10 +658,6 @@ impl ClientUiBridge {
             .desktop_integration
             .take()
             .unwrap_or_else(|| Arc::new(NoopDesktopIntegrationBackend));
-        let priority_boost = cfg
-            .priority_boost
-            .take()
-            .unwrap_or_else(|| Arc::new(CaptureBoost::noop()));
         let cpu_sampler = cfg
             .cpu_sampler
             .take()
@@ -683,6 +671,10 @@ impl ClientUiBridge {
             .native_capture_backend
             .take()
             .unwrap_or_else(|| Arc::new(UnsupportedNativeCaptureBackend));
+        let native_capture = Arc::new(AwakeCaptureBackend::new(
+            native_capture,
+            Arc::clone(&display_power),
+        ));
 
         let initial_settings = cfg.app_config.settings.clone();
         let settings_snapshot = Arc::new(Mutex::new(initial_settings.clone()));
@@ -817,7 +809,6 @@ impl ClientUiBridge {
             gaming_overlay,
             display_power,
             desktop_integration,
-            priority_boost,
             cpu_sampler,
             balloon_notifier,
             login_password_store,
@@ -926,7 +917,6 @@ impl ClientUiBridge {
             pending_connect: None,
             remember_hint: (String::new(), false),
             identity_protection_apply_pending: false,
-            active_capture_lease: None,
             clipboard_last_copied: None,
             in_flight_tasks: Vec::new(),
             chat_tools: chat_tools::ChatTools::new(cfg.file_dialogs),
@@ -1032,11 +1022,6 @@ impl ClientUiBridge {
     #[must_use]
     pub fn desktop_integration(&self) -> &Arc<dyn DesktopIntegrationBackend> {
         &self.desktop_integration
-    }
-
-    #[must_use]
-    pub fn priority_boost(&self) -> &Arc<CaptureBoost> {
-        &self.priority_boost
     }
 
     #[must_use]
@@ -1257,10 +1242,6 @@ impl ClientUiBridge {
         self.voice.stop().await;
         for handle in self.in_flight_tasks.drain(..) {
             handle.abort();
-        }
-        if let Some((_, lease)) = self.active_capture_lease.take() {
-            let _ = self.display_power.release(&lease);
-            self.priority_boost.set("capture", false);
         }
         self.pending_connect = None;
         self.pending_reconnect_tofu = None;
