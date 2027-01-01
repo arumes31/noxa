@@ -327,6 +327,111 @@ fn render_emoji_picker(
     !outside || just_opened
 }
 
+/// What the server accepts as the name of an emoji.
+fn valid_shortcode(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// Renames and deletes the emoji of the server (`openEmojiManager`).
+fn manage_emoji(
+    ui: &mut Ui,
+    theme: &Theme,
+    srv: &ServerTabState,
+    panel: &mut EmojiPanel,
+    actions: &mut Vec<UiAction>,
+) {
+    if button(ui, theme, "Back to all emoji", ButtonVariant::Ghost).clicked() {
+        panel.managing = false;
+        panel.renaming = None;
+        panel.deleting = None;
+        panel.error = None;
+    }
+    if let Some(error) = &panel.error {
+        error_line(ui, theme, error);
+    }
+    if srv.server_emoji.is_empty() {
+        ui.label(egui::RichText::new("No server emoji").color(theme.colors.text_faint));
+    }
+    let idle = !panel.busy;
+    for emoji in &srv.server_emoji {
+        let name = &emoji.name;
+        let shown = format!(":{}:", sanitize_display_text(name));
+        if panel.deleting.as_ref() == Some(name) {
+            ui.label(format!(
+                "Delete {shown} for everyone? This cannot be undone."
+            ));
+            ui.horizontal(|ui| {
+                if button_enabled(ui, theme, "Delete", ButtonVariant::Danger, idle).clicked() {
+                    panel.busy = true;
+                    tool(actions, ChatToolAction::DeleteServerEmoji(name.clone()));
+                }
+                if button(ui, theme, "Keep", ButtonVariant::Secondary).clicked() {
+                    panel.deleting = None;
+                }
+            });
+            continue;
+        }
+        if let Some((_, new_name)) = panel.renaming.as_mut().filter(|(old, _)| old == name) {
+            ui.label(format!(
+                "New name of {shown} (sent messages keep the old one)"
+            ));
+            let mut keep = false;
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 160.0).max(80.0);
+                crate::widgets::text_input_with_width(
+                    ui,
+                    theme,
+                    "emoji-new-name",
+                    new_name,
+                    "New name",
+                    false,
+                    "New emoji name (a-z, digits, _ and -)",
+                    width,
+                );
+                let new = new_name.trim();
+                let valid = idle && new != name && valid_shortcode(new);
+                if button_enabled(ui, theme, "Rename", ButtonVariant::Primary, valid).clicked() {
+                    panel.busy = true;
+                    let (name, new_name) = (name.clone(), new.to_owned());
+                    tool(
+                        actions,
+                        ChatToolAction::RenameServerEmoji { name, new_name },
+                    );
+                }
+                keep = button(ui, theme, "Cancel", ButtonVariant::Secondary).clicked();
+            });
+            if keep {
+                panel.renaming = None;
+            }
+            continue;
+        }
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+            if let Some(image) = &emoji.image {
+                let id = Id::unique(("server-emoji", &format!(":{name}:")));
+                egui::Image::new(&texture(ui.ctx(), id, image)).paint_at(ui, rect);
+            }
+            ui.label(&shown);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let size = vec2(26.0, 26.0);
+                let label = format!("Delete {shown}");
+                if icon_button_sized(ui, theme, Icon::Trash, &label, size, false, true).clicked() {
+                    panel.deleting = Some(name.clone());
+                    panel.renaming = None;
+                }
+                let label = format!("Rename {shown}");
+                if icon_button_sized(ui, theme, Icon::Edit, &label, size, false, false).clicked() {
+                    panel.renaming = Some((name.clone(), name.clone()));
+                    panel.deleting = None;
+                }
+            });
+        });
+    }
+}
+
 fn emoji_sections(
     ui: &mut Ui,
     theme: &Theme,
@@ -335,6 +440,10 @@ fn emoji_sections(
     actions: &mut Vec<UiAction>,
     enter: bool,
 ) -> Option<String> {
+    if panel.managing {
+        manage_emoji(ui, theme, srv, panel, actions);
+        return None;
+    }
     let heading = |ui: &mut Ui, text: &str| {
         ui.add_space(6.0);
         ui.label(
@@ -400,6 +509,11 @@ fn emoji_sections(
     heading(ui, "Server emoji");
     let custom: Vec<String> = names().map(|n| format!(":{n}:")).collect();
     grid(ui, "server", &custom);
+    if !custom.is_empty() && button(ui, theme, "Rename or delete…", ButtonVariant::Ghost).clicked()
+    {
+        panel.managing = true;
+        panel.error = None;
+    }
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 90.0).max(80.0);
         crate::widgets::text_input_with_width(
@@ -409,15 +523,11 @@ fn emoji_sections(
             &mut panel.upload_name,
             "New shortcode",
             false,
-            "Emoji shortcode (letters, digits, _ and -)",
+            "Emoji shortcode (a-z, digits, _ and -)",
             width,
         );
         let name = panel.upload_name.trim();
-        let valid = !name.is_empty()
-            && name.len() <= 32
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let valid = valid_shortcode(name);
         if button_enabled(ui, theme, "Upload…", ButtonVariant::Secondary, valid).clicked() {
             tool(actions, ChatToolAction::UploadServerEmoji(name.to_owned()));
         }

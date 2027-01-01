@@ -9,20 +9,20 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_client::KeyProtector;
 use noxa_client::app::chat_tools::{ChatOutboxEntry, OUTBOX_STAY_QUEUED};
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
-    DmDeviceCache, DmTrustStore, DmTrustedDevice, E2eeDiagnostics, ERR_DM_DEVICES_UNVERIFIED,
-    ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, MediaKeyEvent,
-    OwnDeviceRevocations, OwnRevocationsStore, PEER_CONFIRMATION_TIMEOUT, PinTarget, PubKeyCache,
-    RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore, UnreadableStore,
-    UnreadableUpdate, apply_device_revocations, build_dm_copies, contact_safety_number,
-    media_key_event_from_control, open_device_copy_with, open_dm, pinned_safety_number, seal_dm,
-    sync_own_revocations_on_start, verify_dm_devices, without_own_revoked_devices,
-    without_pinned_revocations, without_revoked_approvers,
+    DmDeviceCache, DmHistoryHost, DmHistoryStore, DmTrustStore, DmTrustedDevice, E2eeDiagnostics,
+    ERR_DM_DEVICES_UNVERIFIED, ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay,
+    MediaKeyEvent, OwnDeviceRevocations, OwnRevocationsStore, PEER_CONFIRMATION_TIMEOUT, PinTarget,
+    PubKeyCache, RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore,
+    UnreadableStore, UnreadableUpdate, apply_device_revocations, build_dm_copies,
+    contact_safety_number, direct_message_ttl, media_key_event_from_control, open_device_copy_with,
+    open_dm, pinned_safety_number, seal_dm, sync_own_revocations_on_start, verify_dm_devices,
+    without_own_revoked_devices, without_pinned_revocations, without_revoked_approvers,
 };
 use noxa_client::identity::Identity;
 use noxa_client::identity_local_data::DeletionFence;
@@ -496,6 +496,18 @@ impl HostE2eeHooks {
             waited = true;
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// The local log of the private messages of `cm`'s identity.
+    fn dm_log_store(&self, cm: &ConnManager) -> Result<DmHistoryStore, String> {
+        let app = self
+            .app
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .ok_or("the app is closing")?;
+        let dir = app.dm_history_dir()?;
+        DmHistoryStore::for_identity(dir, &cm.identity()?, Arc::clone(&self.fence))
     }
 
     /// Fetches and strictly verifies `uid`'s signed E2EE key record against the
@@ -1585,11 +1597,24 @@ impl RatchetAppHook for HostRatchetHook {
             let peer = target.to_owned();
             let body = text.to_owned();
             let sender = Arc::clone(&mgr);
+            let log = self.hooks.dm_log_store(cm);
             let res = tokio::task::spawn_blocking(move || {
-                sender.send_ratchet_direct(pinned_epoch, &op_id, &peer, &body, ttl)
+                let ttl = if ttl == 0 {
+                    timer_for_send(&sender, pinned_epoch, log, &peer, &op_id)?
+                } else {
+                    ttl
+                };
+                Ok::<_, String>(sender.send_ratchet_direct(pinned_epoch, &op_id, &peer, &body, ttl))
             })
             .await
-            .map_err(|e| (format!("ratchet send task panicked: {e}"), false))?;
+            .map_err(|e| (format!("ratchet send task panicked: {e}"), false))?
+            .map_err(|err| {
+                if pinned_epoch.is_some() && mgr.ratchet_consumer_on(pinned_epoch).is_err() {
+                    (OUTBOX_STAY_QUEUED.to_owned(), false)
+                } else {
+                    (err, false)
+                }
+            })?;
             drop(turn);
             match res {
                 Ok(_) => Ok(()),
@@ -1936,6 +1961,37 @@ impl RatchetSessionHost for ConnRatchetHost {
         self.cm
             .emit("local_ratchet_status", Value::String(event_json.to_owned()));
     }
+}
+
+/// The time to live of the message `op_id` to `peer` (`direct_message_ttl`).
+/// shortcut: reads the whole archive for each message, until the local log
+/// gets the timer of every record as it arrives.
+fn timer_for_send(
+    mgr: &RatchetSessionManager,
+    pinned_epoch: Option<u64>,
+    log: Result<DmHistoryStore, String>,
+    peer: &str,
+    op_id: &str,
+) -> Result<i64, String> {
+    let records = mgr
+        .ratchet_send_consumer(pinned_epoch)
+        .and_then(|consumer| consumer.history())
+        .map_err(|err| ratchet_failure(&err))?;
+    let log = log.and_then(|log| log.load(peer)).map_err(|err| {
+        format!(
+            "the time after which messages in this chat disappear could not be read ({err}). Nothing was sent"
+        )
+    })?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| err.to_string())?;
+    Ok(direct_message_ttl(
+        &log,
+        peer,
+        op_id,
+        &records,
+        now.as_secs_f64(),
+    ))
 }
 
 /// The identity, server and account of `cm`.

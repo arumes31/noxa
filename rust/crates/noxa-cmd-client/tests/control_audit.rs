@@ -369,6 +369,8 @@ controls! {
     UiAction::ChatTool(ChatToolAction::EmojiUsed(_)), tool(ChatToolAction::EmojiUsed(text("🦊"))), none, Changes("disk.settings.json");
     UiAction::ChatTool(ChatToolAction::ToggleEmojiFavorite(_)), tool(ChatToolAction::ToggleEmojiFavorite(text("🦊"))), none, Changes("disk.settings.json");
     UiAction::ChatTool(ChatToolAction::UploadServerEmoji(_)), tool(ChatToolAction::UploadServerEmoji(text("fox"))), none, Changes("dialogs");
+    UiAction::ChatTool(ChatToolAction::RenameServerEmoji { .. }), tool(ChatToolAction::RenameServerEmoji { name: text("fox"), new_name: text("wolf") }), none, Sends(MSG_EMOJI_RENAME);
+    UiAction::ChatTool(ChatToolAction::DeleteServerEmoji(_)), tool(ChatToolAction::DeleteServerEmoji(text("fox"))), none, Sends(MSG_EMOJI_DELETE);
     UiAction::ChatTool(ChatToolAction::CreatePoll), tool(ChatToolAction::CreatePoll), |c| {
         channel(c);
         tab(c).composer_panel = ComposerPanel::Poll(PollForm { question: text("?"), options: text("a\nb"), ..Default::default() });

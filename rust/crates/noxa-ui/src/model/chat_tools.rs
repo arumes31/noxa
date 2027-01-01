@@ -23,6 +23,12 @@ pub enum ChatToolAction {
     EmojiUsed(String),
     ToggleEmojiFavorite(String),
     UploadServerEmoji(String),
+    /// For everyone; sent messages keep the old name.
+    RenameServerEmoji {
+        name: String,
+        new_name: String,
+    },
+    DeleteServerEmoji(String),
     CreatePoll,
     StartRecording,
     StopRecording,
@@ -74,6 +80,8 @@ impl fmt::Debug for ChatToolAction {
             Self::EmojiUsed(_) => "EmojiUsed",
             Self::ToggleEmojiFavorite(_) => "ToggleEmojiFavorite",
             Self::UploadServerEmoji(_) => "UploadServerEmoji",
+            Self::RenameServerEmoji { .. } => "RenameServerEmoji",
+            Self::DeleteServerEmoji(_) => "DeleteServerEmoji",
             Self::CreatePoll => "CreatePoll",
             Self::StartRecording => "StartRecording",
             Self::StopRecording => "StopRecording",
@@ -174,6 +182,14 @@ pub struct EmojiPanel {
     pub query: String,
     /// Shortcode for the next upload.
     pub upload_name: String,
+    /// Shows the list to rename and delete server emoji.
+    pub managing: bool,
+    /// The emoji that gets a new name, and that name.
+    pub renaming: Option<(String, String)>,
+    /// The emoji the user is asked about before it is deleted.
+    pub deleting: Option<String>,
+    /// A change waits for its answer.
+    pub busy: bool,
     pub error: Option<String>,
     pub recents: Vec<String>,
     pub favorites: Vec<String>,

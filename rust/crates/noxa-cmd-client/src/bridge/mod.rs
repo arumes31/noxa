@@ -1112,6 +1112,18 @@ impl ClientUiBridge {
     /// Renders one UI frame via `NoxaUiShell::render_ui` and returns all emitted
     /// `UiAction`s.
     pub fn render_ui(&mut self, ui: &mut egui::Ui, dt_secs: f32) -> Vec<UiAction> {
+        let used = |e: &egui::Event| {
+            !matches!(
+                e,
+                egui::Event::PointerMoved(_)
+                    | egui::Event::MouseMoved(_)
+                    | egui::Event::PointerGone
+                    | egui::Event::WindowFocused(_)
+            )
+        };
+        if ui.input(|i| i.events.iter().any(used)) {
+            self.update_waits_for_used_dialog();
+        }
         let auto_install_armed = self.ui_state.dialog == DialogState::Updater
             && self.ui_state.updater.phase == UpdaterPhase::Available
             && self

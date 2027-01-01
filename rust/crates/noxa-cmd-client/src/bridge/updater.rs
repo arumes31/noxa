@@ -14,7 +14,8 @@ use super::{BridgeRestartHooks, ClientUiBridge};
 
 /// Time to cancel an automatic installation (`quietUpdateCheck` in `updater.js`).
 const INSTALL_COUNTDOWN: Duration = Duration::from_secs(5);
-/// How long another open dialog holds an update back; it may be forgotten.
+/// How long another open dialog holds an update back after its last use; it
+/// may be forgotten.
 const OTHER_DIALOG_WAIT: Duration = Duration::from_secs(60);
 /// Time to cancel an automatic restart (`createUpdateCountdown` in `updater.js`).
 const RESTART_COUNTDOWN: Duration = Duration::from_secs(3);
@@ -370,6 +371,16 @@ impl ClientUiBridge {
             && ui.connect_splash.as_ref().is_none_or(|s| s.settled)
             && ui.update_intro.is_none()
             && !ui.update_transition_blocking
+    }
+
+    /// Nobody loses what they are just changing in another dialog.
+    pub(super) fn update_waits_for_used_dialog(&mut self) {
+        let until = Instant::now() + OTHER_DIALOG_WAIT;
+        let waits = [
+            &mut self.auto_install_waits_until,
+            &mut self.restart_dialog_deadline,
+        ];
+        waits.into_iter().flatten().for_each(|w| *w = until);
     }
 
     /// Runs the countdown before an automatic installation. The dialog counts
@@ -926,6 +937,18 @@ mod tests {
         bridge.outcome_update_download_completed(Ok(()));
         assert_eq!(bridge.ui_state().dialog, DialogState::Settings);
         assert_eq!(bridge.update_restart, UpdateRestart::Waiting);
+        bridge.restart_dialog_deadline = Some(Instant::now());
+        let typed = egui::RawInput {
+            events: vec![egui::Event::Text("a".to_owned())],
+            ..Default::default()
+        };
+        let draw = |ui: &mut egui::Ui| {
+            bridge.render_ui(ui, 0.02);
+        };
+        let mut out = egui::Context::default().run_ui(typed, draw);
+        out.textures_delta.clear();
+        bridge.poll_update_restart();
+        assert_eq!(bridge.ui_state().dialog, DialogState::Settings, "in use");
         bridge.restart_dialog_deadline = Some(Instant::now());
         bridge.poll_update_restart();
         assert_eq!(bridge.ui_state().dialog, DialogState::Updater);

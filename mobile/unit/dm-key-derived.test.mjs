@@ -7,8 +7,8 @@ import { installFakeIndexedDB } from "./fake-idb.mjs";
 installFakeIndexedDB();
 const { Stores, openDB, run } = await import("../src/core/db.js");
 const { DirectMessages } = await import("../src/core/direct.js");
-const { generateIdentity } = await import("../src/core/crypto.js");
-const { keyCertifiesUID, signKeyRecord, ed25519FromPEM } = await import("../src/core/dm-trust.js"); // gitleaks:allow (import name, not a secret)
+const { generateIdentity, publicKeyPEM, toBase64 } = await import("../src/core/crypto.js");
+const { keyCertifiesUID, parseKeyRecord, signKeyRecord, ed25519FromPEM } = await import("../src/core/dm-trust.js"); // gitleaks:allow (import name, not a secret)
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/interop.json", import.meta.url)));
 
 const session = uid => Object.assign(new EventTarget(), { conn: { open: true, send() {} }, identity: generateIdentity(), uniqueID: uid, deviceID: uid + "-dev", nickname: uid });
@@ -61,7 +61,8 @@ test("a saved key that cannot be read is never replaced", async () => {
     // Damaged for good: only the key that the user compared may take its place.
     await run(db, Stores.pins, "readwrite", s => s.put(damaged, uid));
     assert.equal((await dm.trustNewIdentity(uid, owner.edPublic)).trust, "changed", "the server names another key");
-    assert.equal((await dm.trustNewIdentity(uid, other.edPublic)).trust, "ok");
+    const confirmed = await dm.trustNewIdentity(uid, other.edPublic);
+    assert.deepEqual([confirmed.trust, confirmed.restored], ["ok", true], "its devices have to be checked again");
 
     // A store that does not answer says nothing about the record.
     const get = crypto.subtle.decrypt;
@@ -72,5 +73,50 @@ test("a saved key that cannot be read is never replaced", async () => {
     } finally {
         crypto.subtle.decrypt = get;
     }
+    db.close();
+});
+
+test("a damaged pin is restored only by the key that the ID is derived from", async () => {
+    const uid = fixture.unique_id, other = generateIdentity(), phone = generateIdentity();
+    const session1 = session("me-restore"), db = await openDB();
+    let record = fixture.key_record, devices = [];
+    session1.conn.request = async () => ({ unique_id: uid, public_key: record, devices });
+    const open = () => new DirectMessages(session1);
+    const damage = async () => {
+        const stored = await run(db, Stores.pins, "readonly", s => s.get(uid));
+        const damaged = { ...stored, sealed: stored.sealed.map(b => b ^ 1) };
+        await run(db, Stores.pins, "readwrite", s => s.put(damaged, uid));
+        return damaged;
+    };
+    assert.equal((await open().devicesOf(uid)).trust, "ok");
+    const damaged = await damage();
+
+    // Another key for an ID that was proven to be derived: no question, no way to accept it.
+    record = signKeyRecord(uid, other.xPublic, other.edSecret);
+    const refused = await open().devicesOf(uid);
+    assert.deepEqual([refused.trust, refused.damaged, refused.offeredKey], ["unavailable", undefined, undefined]);
+    await assert.rejects(open().trustNewIdentity(uid, other.edPublic), /cannot be replaced/);
+    assert.equal(await run(db, Stores.pins, "readonly", s => s.get(uid)), damaged, "nothing was written over it");
+
+    // The right key comes back without a question, but its devices count as new.
+    record = fixture.key_record;
+    const first = ed25519FromPEM(fixture.public_key_pem);
+    devices = [{ device_id: "desk", kind: "desktop", first_device: true, ed25519_public_key: fixture.public_key_pem, x25519_public_key: toBase64(parseKeyRecord(record, uid).encryptionKey) },
+        { device_id: "stranger", kind: "web", ed25519_public_key: publicKeyPEM(phone.edPublic), x25519_public_key: toBase64(phone.xPublic) }];
+    const dm = open(), restored = await dm.devicesOf(uid);
+    assert.deepEqual([restored.trust, restored.restored, restored.verified], ["ok", true, false]);
+    assert.deepEqual(restored.signingKey, first);
+    assert.deepEqual(restored.newDevices.map(d => d.deviceID), ["desk"]);
+    assert.deepEqual((await open().devicesOf(uid)).newDevices.map(d => d.deviceID), ["desk"], "also after a restart");
+    await dm.acknowledgeDevices(uid);
+    const known = await open().devicesOf(uid);
+    assert.deepEqual([known.restored, known.newDevices], [false, []]);
+
+    // No contact can reach the note that the ID was proven.
+    const note = `proven\0${uid}`, before = await run(db, Stores.pins, "readonly", s => s.get(note));
+    assert.ok(before);
+    await assert.rejects(dm.devicesOf(note), /invalid contact ID/);
+    await assert.rejects(dm.trustNewIdentity(note, other.edPublic), /invalid contact ID/);
+    assert.equal(await run(db, Stores.pins, "readonly", s => s.get(note)), before);
     db.close();
 });
