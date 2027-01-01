@@ -16,6 +16,7 @@ use tokio_postgres::Transaction;
 
 use crate::conversation::lock_conversation;
 use crate::error::Error;
+use crate::olm_delivery::{delivery_id, next_delivery_place};
 use crate::olm_directory::lock_olm_device;
 use crate::olm_expiry::expire_olm_attempts_tx;
 use crate::olm_pending::{OLM_PENDING_DEVICE_CONTROL_COPIES, pending_limit};
@@ -1178,8 +1179,9 @@ impl Store {
 
             let mut delivered = Vec::with_capacity(copies.len());
             let mut own = 0;
+            let place = next_delivery_place(&tx).await?;
             for c in &copies {
-                let delivery_id = new_uuid_v4()?;
+                let delivery_id = delivery_id(place)?;
                 let data = encode_copy(c)?;
                 let sess_row = tx
                     .query_opt(

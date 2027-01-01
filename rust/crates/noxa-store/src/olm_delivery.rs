@@ -7,11 +7,44 @@ use std::future::Future;
 use noxa_admission::{Copy as AdmissionCopy, Error as AdmissionError, Manifest, digest};
 use noxa_gocompat_json::{self as go_json, Decode as _};
 use noxa_olmdir::Bundle;
+use time::OffsetDateTime;
+use tokio_postgres::Transaction;
 
 use crate::conversation::lock_conversation;
 use crate::error::Error;
 use crate::olm_admission::{OlmSource, encode_copy, source_lock};
-use crate::store::Store;
+use crate::store::{Store, new_uuid_v4};
+
+/// The place in the queue of a message that is being accepted. Pending
+/// deliveries are handed out by ID, and a device can only open messages of one
+/// sender that arrive nearly in order. The sender's device is locked until the
+/// commit, so its next message sees this one and gets a higher place, also
+/// after a restart or when the clock went back.
+pub(crate) async fn next_delivery_place(tx: &Transaction<'_>) -> Result<u64, Error> {
+    let newest: Option<String> = tx
+        .query_one("SELECT max(id) FROM olm_deliveries", &[])
+        .await
+        .map_err(|e| Error::database("loading newest olm delivery", e))?
+        .get(0);
+    let now = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1000;
+    Ok(place_after(
+        newest.as_deref(),
+        u64::try_from(now).unwrap_or(0),
+    ))
+}
+
+fn place_after(newest: Option<&str>, now: u64) -> u64 {
+    let newest = newest
+        .and_then(|id| id.strip_prefix('z')?.get(..16))
+        .and_then(|place| u64::from_str_radix(place, 16).ok());
+    newest.map_or(now, |place| now.max(place.saturating_add(1)))
+}
+
+/// Older deliveries have a random UUID as ID. The "z" sorts after all of them,
+/// so what waited before an update comes first.
+pub(crate) fn delivery_id(place: u64) -> Result<String, Error> {
+    Ok(format!("z{place:016x}-{}", new_uuid_v4()?))
+}
 
 /// One pending Olm delivery handed to a recipient device.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -477,5 +510,25 @@ impl Store {
             .await
             .map_err(|e| Error::database("committing olm key closure", e))?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_only_grow() {
+        assert_eq!(place_after(None, 5), 5);
+        assert_eq!(
+            place_after(Some("ffffffff-ffff-4fff-bfff-ffffffffffff"), 5),
+            5
+        );
+        let id = delivery_id(7).unwrap();
+        assert_eq!(place_after(Some(&id), 9), 9);
+        assert_eq!(place_after(Some(&id), 7), 8);
+        assert_eq!(place_after(Some(&id), 3), 8, "the clock went back");
+        assert!(id < delivery_id(8).unwrap());
+        assert!(delivery_id(15).unwrap() < delivery_id(16).unwrap());
     }
 }
