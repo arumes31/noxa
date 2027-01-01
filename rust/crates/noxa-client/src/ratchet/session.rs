@@ -681,6 +681,13 @@ impl RatchetSessionManager {
         ratchet_binding_for(fp, ov)
     }
 
+    /// Whether the session of this connection is being started right now.
+    #[must_use]
+    pub fn is_starting(&self, conn_id: u64) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.ratchet_starting_conn == Some(conn_id)
+    }
+
     /// Single-flight per-connection session start (`startRatchetRecorded`).
     pub fn start_ratchet_recorded(&self, conn_id: u64) -> Result<(), String> {
         {
