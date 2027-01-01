@@ -244,7 +244,7 @@ impl ClientUiBridge {
         picker.sources = found.items;
         picker.scan_gen = picker.scan_gen.wrapping_add(1);
         let chosen = picker.selected_source_id.as_deref();
-        if !chosen.is_some_and(|id| picker.sources.iter().any(|s| s.id == id)) {
+        if chosen.is_none_or(|id| !picker.sources.iter().any(|s| s.id == id)) {
             let settings = lock(&self.settings_snapshot);
             let last = settings.last_shared_source.as_ref();
             picker.selected_source_id = preselect(&picker.sources, last, chosen);
