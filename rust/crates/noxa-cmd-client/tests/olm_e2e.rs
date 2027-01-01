@@ -238,6 +238,69 @@ async fn private_messages_reach_the_other_side_through_the_real_server() {
     assert!(!clients[2].texts().contains(&"to a changed key"));
 }
 
+/// Ben deletes the history while the server is not connected. At the next
+/// connection its archive must not bring the messages back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_history_deleted_without_the_server_stays_deleted() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let mut clients = vec![world.client("ada", "Ada"), world.client("ben", "Ben")];
+    for i in 0..2 {
+        login(&world.server, &mut clients, i).await;
+        secure(&world.server, &mut clients, i).await;
+    }
+    let (ada, ben) = (world.ada.0.clone(), world.ben.0.clone());
+    clients[0].open(&ben);
+    clients[1].open(&ada);
+    exchange(&world.server, &mut clients, 0, &ben, "old from Ada").await;
+    exchange(&world.server, &mut clients, 1, &ada, "old from Ben").await;
+
+    let gone = clients.pop().unwrap();
+    let folder = world.dir.join("ben").join("dmhistory");
+    let identity = gone.cm().identity().unwrap();
+    let fence = Arc::clone(gone.bridge.app().deletion_fence());
+    gone.hooks.close_all();
+    drop(gone);
+    let log = DmHistoryStore::for_identity(folder, &identity, fence).unwrap();
+    let bodies = || -> Vec<String> {
+        let log = log.load(&ada).unwrap();
+        log.messages.into_iter().map(|m| m.body).collect()
+    };
+    assert_eq!(bodies(), ["old from Ada", "old from Ben"]);
+    log.clear_locked(&Mutex::new(()), &ada).unwrap();
+    // The clock was an hour ahead. Ben's own later messages are kept anyway.
+    let mut wrong = log.load(&ada).unwrap();
+    wrong.cleared_at += 3600.0;
+    log.save(wrong).unwrap();
+
+    clients.push(world.client("ben", "Ben"));
+    login(&world.server, &mut clients, 1).await;
+    secure(&world.server, &mut clients, 1).await;
+    clients[1].open(&ada);
+    exchange(&world.server, &mut clients, 0, &ben, "new from Ada").await;
+    exchange(&world.server, &mut clients, 1, &ada, "new from Ben").await;
+    assert_eq!(clients[1].texts(), ["new from Ada", "new from Ben"]);
+    assert_eq!(bodies(), ["new from Ada", "new from Ben"]);
+
+    // The text also leaves the archive.
+    let consumer = started(&world.server, &mut clients, 1).await;
+    let end = Instant::now() + LONG;
+    loop {
+        let reader = Arc::clone(&consumer);
+        let records = tokio::task::spawn_blocking(move || reader.history().unwrap());
+        let records = records.await.unwrap();
+        let text = |r: &noxa_client::ratchet::RatchetRecord| {
+            String::from_utf8_lossy(&r.body).contains("old from")
+        };
+        if !records.iter().any(text) {
+            break;
+        }
+        assert!(Instant::now() < end, "the archive keeps the deleted text");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The time to live of the message `text` in the archive of `client`.
 async fn ttl_of(server: &Server, clients: &mut [Client], i: usize, text: &str) -> i64 {
     let consumer = started(server, clients, i).await;

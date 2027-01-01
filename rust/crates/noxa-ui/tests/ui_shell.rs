@@ -5640,6 +5640,40 @@ fn a_wrong_key_for_this_device_is_a_warning_and_stops_every_comparison() {
 }
 
 #[test]
+fn a_device_is_renamed_in_its_row() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::DevicesE2eeTrust;
+    state.settings_draft.linked_devices = vec![LinkedDeviceEntry {
+        device_id: "phone".to_owned(),
+        label: "Phone ••••••".to_owned(),
+        ..Default::default()
+    }];
+    let renamed = |acts: &[UiAction]| {
+        acts.iter().any(
+            |a| matches!(a, UiAction::RenameDevice { device_id, name } if device_id == "phone" && name == "Tablet"),
+        )
+    };
+    // Unchanged, the hidden digits must not become the name.
+    click_label(&ctx, &mut shell, &mut state, "Rename");
+    let acts = click_label(&ctx, &mut shell, &mut state, "Save name");
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, UiAction::RenameDevice { .. }))
+    );
+    assert!(state.settings_draft.device_rename.is_none());
+
+    click_label(&ctx, &mut shell, &mut state, "Rename");
+    state.settings_draft.device_rename = Some(("phone".to_owned(), "Tablet".to_owned()));
+    let acts = click_label(&ctx, &mut shell, &mut state, "Save name");
+    assert!(renamed(&acts));
+}
+
+#[test]
 fn a_device_listed_with_another_key_can_be_compared_but_never_confirmed() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();

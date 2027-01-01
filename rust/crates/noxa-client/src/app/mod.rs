@@ -50,9 +50,10 @@ use crate::e2ee::{
     DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, E2eeDiagnostics,
     ERR_DEVICES_UNSUPPORTED, ERR_LINK_RESULT_UNKNOWN, build_cancel_device_link_request,
     build_confirm_device_request, build_create_link_request, build_decide_device_link_request,
-    build_device_link_view, build_list_devices_request, build_signed_revoke_request,
-    device_key_number, hidden_key_revoke_error, listed_keys, mark_trusted_devices,
-    mark_unconfirmed_devices, own_device_listed, process_device_event, shared_key_revoke_error,
+    build_device_link_view, build_list_devices_request, build_rename_device_request,
+    build_signed_revoke_request, device_key_number, hidden_key_revoke_error, listed_keys,
+    mark_trusted_devices, mark_unconfirmed_devices, own_device_listed, process_device_event,
+    shared_key_revoke_error,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
@@ -1114,6 +1115,25 @@ impl App {
             // Kept in memory and written with the next lookup.
             tracing::warn!(error = %err, "devices: recording a signed device failed");
         }
+    }
+
+    /// Renames one of the account's devices (`RenameDeviceForTab`) and returns
+    /// the name the server keeps.
+    pub async fn rename_device_for_tab(
+        &self,
+        tab_id: &str,
+        device_id: &str,
+        name: &str,
+    ) -> Result<String, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        let req = build_rename_device_request(device_id, name)?;
+        self.device_request(&cm, &req)
+            .await
+            .map_err(|e| e.to_string())?
+            .device
+            .filter(|d| d.device_id == req.device_id)
+            .map(|d| d.name)
+            .ok_or_else(|| "invalid device response".to_owned())
     }
 
     async fn device_request(

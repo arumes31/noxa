@@ -1298,12 +1298,7 @@ impl HostE2eeHooks {
             if erased || r.purpose == DM_ACTION_DELETE {
                 continue;
             }
-            let target = if r.purpose == "edit" {
-                r.reference.as_str()
-            } else {
-                r.logical_id.as_str()
-            };
-            targets.insert(ratchet_semantic_key(&r.sender, target));
+            targets.insert(dm_record_key(&r));
         }
         if !targets.is_empty()
             && let Err(err) = consumer.redact(&targets)
@@ -1843,6 +1838,47 @@ struct ConnRatchetHost {
 }
 
 impl ConnRatchetHost {
+    /// Writes `records` into the local log. What a deleted history keeps out
+    /// loses its text in the archive, also if this server was not connected
+    /// when the history was deleted.
+    fn log_direct_messages(
+        &self,
+        server: &str,
+        records: &[RatchetRecord],
+        replay: bool,
+    ) -> BTreeSet<String> {
+        let app = self
+            .hooks
+            .app
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        let (Some(app), Ok(identity)) = (app, self.cm.identity()) else {
+            return BTreeSet::new();
+        };
+        let dropped = app.project_ratchet_records(&identity, server, records, replay);
+        if !dropped.is_empty() {
+            let (hooks, cm) = (Arc::clone(&self.hooks), Arc::clone(&self.cm));
+            let keys = dropped.clone();
+            // Records can come from inside an operation of the archive.
+            let erase = move || {
+                let Some(consumer) = hooks.active_ratchet_consumer(&cm) else {
+                    return;
+                };
+                if let Err(err) = consumer.redact(&keys) {
+                    warn!(error = %err, "ratchet: the archive of a deleted chat stays");
+                }
+            };
+            let erasing = std::thread::Builder::new()
+                .name("ratchet-erase".to_owned())
+                .spawn(erase);
+            if let Err(err) = erasing {
+                warn!(error = %err, "ratchet: the archive of a deleted chat stays");
+            }
+        }
+        dropped
+    }
+
     /// Sends one Olm request on exactly the login `conn_id` belongs to.
     fn olm_request(
         &self,
@@ -1980,13 +2016,17 @@ impl RatchetSessionHost for ConnRatchetHost {
         );
     }
 
-    fn on_project(&self, records: &[RatchetRecord], is_new: bool) {
+    fn on_project(&self, server: &str, records: &[RatchetRecord], is_new: bool, replay: bool) {
+        let dropped = self.log_direct_messages(server, records, replay);
         if is_new {
             // Live new records also flow through `on_emit_event` after the
             // session-current check; only project durable history replay here.
             return;
         }
         for rec in records {
+            if rec.scope == "direct" && dropped.contains(&dm_record_key(rec)) {
+                continue;
+            }
             self.hooks
                 .emit_local_ratchet_record(&self.cm, rec.clone(), false);
         }
@@ -2023,6 +2063,13 @@ impl RatchetSessionHost for ConnRatchetHost {
         self.cm
             .emit("local_ratchet_status", Value::String(event_json.to_owned()));
     }
+}
+
+/// The message that `r` is or changes.
+fn dm_record_key(r: &RatchetRecord) -> String {
+    let changes = r.purpose == "edit" || r.purpose == DM_ACTION_DELETE;
+    let message = if changes { &r.reference } else { &r.logical_id };
+    ratchet_semantic_key(&r.sender, message)
 }
 
 /// The time to live of the message `op_id` to `peer` (`direct_message_ttl`).

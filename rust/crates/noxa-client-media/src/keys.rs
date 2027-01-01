@@ -1538,6 +1538,15 @@ impl KeyEngine {
         let Some(tries) = lost.iter().map(tries).max() else {
             return;
         };
+        // A renewal makes the whole room reply. Give slow initial deliveries
+        // one extra interval, without spending a retry or waiting indefinitely.
+        if !self.jobs.is_empty() && self.asks.is_empty() {
+            for client in lost {
+                self.asks.insert(client, (0, now));
+            }
+            self.ask_at = now + KEY_LOST;
+            return;
+        }
         self.ask_at = now + ASK_AGAIN * 2u32.pow(tries);
         let Ok(session) = new_session() else { return };
         tracing::debug!("asking again for the keys of {} members", lost.len());
