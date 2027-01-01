@@ -116,6 +116,13 @@ enum PendingConfirmAction {
         tab_id: String,
         msg_id: u64,
     },
+    /// The owner was captured before the question, so another tab or identity
+    /// never loses its history.
+    DeleteDmHistory {
+        owner: noxa_client::e2ee::DmHistoryContext,
+        peer: String,
+        name: String,
+    },
     OpenInvite(invite_links::Invite),
     /// Leaves the voice channel for a private call.
     StartCall {

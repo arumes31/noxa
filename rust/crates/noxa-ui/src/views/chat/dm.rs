@@ -1,8 +1,8 @@
 //! 2-column Arctic DM view: conversation list, thread header and typing indicator.
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui,
-    Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, PopupCloseBehavior, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 
 use super::body::render_chat_body_and_composer;
@@ -364,7 +364,7 @@ fn render_dm_thread_header(
                         c.bg,
                     );
 
-                    let title_budget = (ui.available_width() - 265.0).clamp(80.0, 260.0);
+                    let title_budget = (ui.available_width() - 299.0).clamp(80.0, 260.0);
                     ui.allocate_ui(vec2(title_budget, 34.0), |ui| {
                         ui.vertical(|ui| {
                             ui.add(
@@ -420,6 +420,36 @@ fn render_dm_thread_header(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Groups keep their history on the server.
+                    if let Some(dm) = active_dm.as_ref().filter(|dm| !dm.is_group) {
+                        let more = icon_button_sized(
+                            ui,
+                            theme,
+                            Icon::More,
+                            "More conversation options",
+                            vec2(30.0, 30.0),
+                            false,
+                            false,
+                        );
+                        egui::Popup::menu(&more)
+                            .close_behavior(PopupCloseBehavior::CloseOnClick)
+                            .gap(4.0)
+                            .width(225.0)
+                            .frame(
+                                egui::Frame::NONE
+                                    .fill(c.bg_panel)
+                                    .stroke(c.border_stroke())
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(egui::Margin::same(6)),
+                            )
+                            .show(|ui| {
+                                ui.set_min_width(210.0);
+                                if ui.button("Delete history…").clicked() {
+                                    actions.push(UiAction::ClearDmHistory(dm.id.clone()));
+                                }
+                            });
+                    }
+
                     if icon_button_sized(
                         ui,
                         theme,

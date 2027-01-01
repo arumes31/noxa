@@ -590,6 +590,7 @@ impl ClientUiBridge {
             UiAction::ChannelAccess(action) => self.action_channel_access(action),
             UiAction::OpenDirectMessages => self.action_open_direct_messages(),
             UiAction::SelectDmConversation(dm_id) => self.action_select_dm_conversation(dm_id),
+            UiAction::ClearDmHistory(dm_id) => self.action_clear_dm_history(&dm_id),
             UiAction::StartNewDm => self.action_start_new_dm(),
             UiAction::ToggleDetailsPanel => self.action_toggle_details_panel(already_toggled),
             UiAction::CollapseAllChannels(collapsed) => {
