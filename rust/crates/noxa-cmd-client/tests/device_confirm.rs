@@ -11,6 +11,10 @@ use base64::engine::general_purpose::STANDARD;
 use noxa_auth::{generate_identity_key_pair, sign_challenge, verify_challenge};
 use noxa_client::e2ee::{DmEntry, device_key_number, open_history_chunk};
 use noxa_client::identity::{Identity, IdentityManager};
+use noxa_client::ratchet::{
+    RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body, ratchet_chat_body_with,
+    ratchet_semantic_key,
+};
 use noxa_client::runtime::{
     ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
     write_frame_async,
@@ -225,6 +229,24 @@ async fn copy_history(bridge: &mut ClientUiBridge) -> String {
     let all = &bridge.ui_state().toasts;
     let told = all.iter().rfind(|t| t.title == "Copy history").unwrap();
     told.body.clone()
+}
+
+/// A private message with Bob as the archive of a secure session keeps it.
+fn archived(sender: &str, own: bool, id: &str, body: Vec<u8>) -> RatchetRecord {
+    RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        scope: "direct".to_owned(),
+        purpose: "chat".to_owned(),
+        peer: "bob".to_owned(),
+        sender: sender.to_owned(),
+        logical_id: id.to_owned(),
+        key: ratchet_semantic_key(sender, id),
+        is_self: own,
+        status: if own { "accepted" } else { "" }.to_owned(),
+        sent_at: 1_700_000_000.0,
+        body,
+        ..Default::default()
+    }
 }
 
 #[tokio::test]
@@ -442,14 +464,40 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
 
     let signed = phone.lock().unwrap().clone();
 
+    // Most messages are only in the archive of the secure session. What was
+    // deleted or has a timer is not copied.
+    let mut deletion = archived("bob", false, "change", Vec::new());
+    deletion.purpose = "delete".to_owned();
+    deletion.reference = "deleted".to_owned();
+    let archive = [
+        archived(&principal, true, "own", ratchet_chat_body("own words")),
+        archived("bob", false, "his", ratchet_chat_body("words of Bob")),
+        archived("bob", false, "deleted", ratchet_chat_body("deleted words")),
+        deletion,
+        archived(
+            "bob",
+            false,
+            "timed",
+            ratchet_chat_body_with("timed words", 1_700_000_000.0, 3600, None),
+        ),
+    ];
+    let identity = cm.identity().unwrap();
+    app.project_ratchet_records(&identity, "server", &archive, false);
+
     // Now it gets the messages, readable with its own key only.
     let told = copy_history(&mut bridge).await;
-    assert!(told.starts_with("Copied 1 messages"), "{told}");
+    assert!(told.starts_with("Copied 3 messages"), "{told}");
     let part = phone.lock().unwrap().history[0].history.clone().unwrap();
     assert_eq!((part.seq, part.total), (0, 1));
     let sender: [u8; 32] = STANDARD.decode(&own_x).unwrap().try_into().unwrap();
     let opened = open_history_chunk(&part.data, &sender, &signed.private).unwrap();
-    assert!(opened.windows(12).any(|w| w == b"secret words"));
+    let opened = String::from_utf8_lossy(&opened);
+    for copied in ["secret words", "own words", "words of Bob"] {
+        assert!(opened.contains(copied), "{copied}");
+    }
+    for kept in ["deleted words", "timed words"] {
+        assert!(!opened.contains(kept), "{kept}");
+    }
     let other = new_phone(&principal).private;
     assert!(open_history_chunk(&part.data, &sender, &other).is_err());
     // A refused part is an error, not a smaller copy.
