@@ -609,6 +609,18 @@ async fn a_new_device_of_a_contact_is_shown_until_dismissed() {
     assert_eq!(tab(&bridge).contact_new_devices.get("bob"), Some(&devices));
     bridge.dispatch_ui_action(UiAction::DismissNewDevices("carol".to_owned()));
     assert_eq!(tab(&bridge).contact_new_devices.len(), 1);
+    // The UI tab has no manager yet, so acknowledgement fails.
+    bridge.dispatch_ui_action(UiAction::DismissNewDevices("bob".to_owned()));
+    assert_eq!(tab(&bridge).contact_new_devices.get("bob"), Some(&devices));
+
+    use noxa_client::runtime::{ConnConfig, ConnManager};
+    let cm = ConnManager::new(ConnConfig {
+        tab_id: TAB.to_owned(),
+        ..Default::default()
+    });
+    bridge
+        .app()
+        .register_tab_with_cm(cm, "tab-a.example:1", "me", "", true);
     bridge.dispatch_ui_action(UiAction::DismissNewDevices("bob".to_owned()));
     assert!(tab(&bridge).contact_new_devices.is_empty());
     bridge.shutdown().await;

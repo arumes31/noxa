@@ -43,13 +43,24 @@ fn key_request(principal: &str, device: &str) -> MediaKeyRequest {
 }
 
 fn send_key(ratchet: &RatchetSessionManager, request: &MediaKeyRequest) {
-    let (result, sent) = send_media_key_with(
-        request,
-        &MediaKeyFailureLimiter::new(),
-        Instant::now(),
-        |_| Ok(()),
-        |intent| ratchet.send_ratchet_control(intent),
-    );
+    // Match the media engine's first retry on temporary unavailability.
+    // Reuse the logical ID so an uncertain response cannot duplicate delivery.
+    let send = || {
+        send_media_key_with(
+            request,
+            &MediaKeyFailureLimiter::new(),
+            Instant::now(),
+            |_| Ok(()),
+            |intent| ratchet.send_ratchet_control(intent),
+        )
+    };
+    let (result, sent) = match send() {
+        (result, Err(_)) if result.code == "unavailable" => {
+            std::thread::sleep(Duration::from_secs(10));
+            send()
+        }
+        outcome => outcome,
+    };
     sent.unwrap_or_else(|err| panic!("media key: {err} {result:?}"));
 }
 
