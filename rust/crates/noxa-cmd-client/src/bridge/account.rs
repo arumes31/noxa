@@ -449,6 +449,15 @@ impl ClientUiBridge {
                 return;
             }
         };
+        if self.device_views.0 == tab_id
+            && let Some(view) = self
+                .device_views
+                .1
+                .iter_mut()
+                .find(|v| v.info.device_id == device_id)
+        {
+            view.info.name.clone_from(&name);
+        }
         if self.active_tab_id() == tab_id {
             let draft = &mut self.ui_state.settings_draft;
             let mut rows = draft.linked_devices.iter_mut();
