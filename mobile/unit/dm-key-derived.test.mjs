@@ -49,12 +49,28 @@ test("a saved key that cannot be read is never replaced", async () => {
     const damaged = { ...stored, sealed: stored.sealed.map(b => b ^ 1) };
     await run(db, Stores.pins, "readwrite", s => s.put(damaged, uid));
     dm.directory.clear();
-    await assert.rejects(dm.devicesOf(uid), { code: "pin_unreadable" });
-    await assert.rejects(dm.trustNewIdentity(uid, other.edPublic), { code: "pin_unreadable" });
+    const blocked = await dm.devicesOf(uid);
+    assert.deepEqual([blocked.trust, blocked.damaged, blocked.devices], ["changed", true, []]);
     await assert.rejects(dm.setVerified(uid, true, { signingKey: other.edPublic }), { code: "pin_unreadable" });
     assert.equal(await run(db, Stores.pins, "readonly", s => s.get(uid)), damaged, "nothing was written over it");
     // Readable again, it still tells the key of the server from the saved one.
     await run(db, Stores.pins, "readwrite", s => s.put(stored, uid));
-    assert.equal((await dm.devicesOf(uid, { refresh: true })).trust, "changed");
+    const changed = await dm.devicesOf(uid, { refresh: true });
+    assert.deepEqual([changed.trust, changed.damaged], ["changed", undefined]);
+
+    // Damaged for good: only the key that the user compared may take its place.
+    await run(db, Stores.pins, "readwrite", s => s.put(damaged, uid));
+    assert.equal((await dm.trustNewIdentity(uid, owner.edPublic)).trust, "changed", "the server names another key");
+    assert.equal((await dm.trustNewIdentity(uid, other.edPublic)).trust, "ok");
+
+    // A store that does not answer says nothing about the record.
+    const get = crypto.subtle.decrypt;
+    crypto.subtle.decrypt = async () => { throw new Error("busy"); };
+    try {
+        await assert.rejects(dm.devicesOf(uid, { refresh: true }), { code: "pin_unreadable" });
+        await assert.rejects(dm.trustNewIdentity(uid, other.edPublic), { code: "pin_unreadable" });
+    } finally {
+        crypto.subtle.decrypt = get;
+    }
     db.close();
 });
