@@ -464,6 +464,7 @@ pub struct ClientUiBridge {
     /// The stream shown large, as told to it last.
     stage_focus: Option<voice_video::Key>,
     share_scan: share_picker::PickerScan,
+    shared_options: noxa_ui::ScreenSharePickerState,
     /// The channel this user asked to join, in which tab and when.
     join_intent: Option<(String, i64, std::time::Instant)>,
     /// The safety number of the running call while a dialog shows it.
@@ -962,6 +963,7 @@ impl ClientUiBridge {
             stage_gains: HashMap::new(),
             stage_focus: None,
             share_scan: share_picker::PickerScan::default(),
+            shared_options: Default::default(),
             join_intent: None,
             comparing_call: None,
             ptt_pointer: false,

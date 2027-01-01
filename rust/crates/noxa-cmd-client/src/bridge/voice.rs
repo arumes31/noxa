@@ -771,6 +771,9 @@ impl ClientUiBridge {
         };
         self.remember_shared_source(source_id);
         self.forget_share_sources();
+        // Keep only the submitted settings, after dropping thumbnails and preview.
+        self.shared_options
+            .clone_from(&self.ui_state.screen_share_picker);
         self.share_video(Slot::Screen, Some(Arc::new(screen)));
     }
 
@@ -1816,7 +1819,7 @@ pub(super) fn stream_of(tile_id: &str) -> Option<Key> {
 /// The one large picture of the focus layout, as the stage picks it.
 fn large_stream(srv: &ServerTabState) -> Option<Key> {
     let tiles = &srv.video_tiles;
-    if srv.stage_layout != StageLayout::Focus || tiles.len() < 2 {
+    if srv.stage_layout != StageLayout::Focus {
         return None;
     }
     let focused = tiles.iter().find(|t| t.focused).or(tiles.first());
@@ -2323,5 +2326,26 @@ mod tests {
         assert_eq!(large_stream(&srv), None);
         srv.stage_layout = StageLayout::Focus;
         assert_eq!(large_stream(&srv), Some(("b".to_owned(), Slot::Screen)));
+        srv.video_tiles.truncate(1);
+        srv.video_tiles[0].id = "a|cam".to_owned();
+        assert_eq!(large_stream(&srv), Some(("a".to_owned(), Slot::Cam)));
+    }
+
+    #[test]
+    fn changing_a_share_discards_cancelled_edits() {
+        let (mut bridge, _host) = testing();
+        bridge.shared_options.selected_source_id = Some("monitor:0".into());
+        bridge.shared_options.ceiling = 500_000;
+        bridge.open_share_picker(true);
+        let draft = &mut bridge.ui_state.screen_share_picker;
+        let generation = draft.scan_gen;
+        draft.selected_source_id = Some("monitor:1".into());
+        draft.ceiling = 0;
+        bridge.dispatch_ui_action(UiAction::CloseDialog);
+        bridge.open_share_picker(true);
+        let picker = &bridge.ui_state.screen_share_picker;
+        assert_eq!(picker.selected_source_id.as_deref(), Some("monitor:0"));
+        assert_eq!(picker.ceiling, 500_000);
+        assert!(picker.scan_gen > generation);
     }
 }
