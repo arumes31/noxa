@@ -10,7 +10,7 @@ use noxa_client_video::quality::SharePreset;
 use super::admin::AdminTab;
 use super::call::{StageLayout, StreamQuality};
 use super::chat_tools::ChatToolAction;
-use super::dialogs::{ChannelNotifyDialog, ModerationDialog, PokeDialog};
+use super::dialogs::{BookmarkChange, ChannelNotifyDialog, ModerationDialog, PokeDialog};
 use super::links::PreviewKey;
 use super::server::ComposerScope;
 use super::settings::SettingsTab;

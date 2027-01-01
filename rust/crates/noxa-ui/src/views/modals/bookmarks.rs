@@ -31,7 +31,9 @@ pub(super) fn render_bookmarks_modal(
         |ui| {
             let bookmarks = &state.login.bookmarks;
             if bookmarks.is_empty() {
-                ui.label(hint("No bookmarks yet. The star next to a recent server saves it."));
+                ui.label(hint(
+                    "No bookmarks yet. The star next to a recent server saves it.",
+                ));
                 return;
             }
             let has_folders = bookmarks.iter().any(|b| !b.folder.is_empty());
@@ -57,12 +59,38 @@ pub(super) fn render_bookmarks_modal(
                                 let bookmark = Box::new(bookmark.clone());
                                 actions.push(UiAction::ChangeBookmark(bookmark, change));
                             };
-                            if let Some(open) = edit.as_mut().filter(|e| e.bookmark.is_entry(bookmark)) {
-                                text_input(ui, theme, "name", &mut open.name, "Name", false, "Bookmark name");
-                                text_input(ui, theme, "folder", &mut open.folder, "Folder, for example Work", false, "Bookmark folder");
+                            if let Some(open) =
+                                edit.as_mut().filter(|e| e.bookmark.is_entry(bookmark))
+                            {
+                                text_input(
+                                    ui,
+                                    theme,
+                                    "name",
+                                    &mut open.name,
+                                    "Name",
+                                    false,
+                                    "Bookmark name",
+                                );
+                                text_input(
+                                    ui,
+                                    theme,
+                                    "folder",
+                                    &mut open.folder,
+                                    "Folder, for example Work",
+                                    false,
+                                    "Bookmark folder",
+                                );
                                 let cancelled = ui.horizontal(|ui| {
                                     let named = !open.name.trim().is_empty();
-                                    if button_enabled(ui, theme, "Save", ButtonVariant::Primary, named).clicked() {
+                                    if button_enabled(
+                                        ui,
+                                        theme,
+                                        "Save",
+                                        ButtonVariant::Primary,
+                                        named,
+                                    )
+                                    .clicked()
+                                    {
                                         change(BookmarkChange::Edit {
                                             name: open.name.clone(),
                                             folder: open.folder.clone(),
@@ -82,7 +110,8 @@ pub(super) fn render_bookmarks_modal(
                                     ("Down", !last, BookmarkChange::Down),
                                 ] {
                                     let variant = ButtonVariant::Secondary;
-                                    if button_enabled(ui, theme, label, variant, enabled).clicked() {
+                                    if button_enabled(ui, theme, label, variant, enabled).clicked()
+                                    {
                                         change(to);
                                     }
                                 }

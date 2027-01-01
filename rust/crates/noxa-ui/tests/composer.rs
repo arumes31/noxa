@@ -119,7 +119,9 @@ impl Screen {
             .nodes
             .iter()
             .filter(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
-            .find_map(|(_, n)| n.bounds())
+            // AccessKit node order need not match visual row order.
+            .filter_map(|(_, n)| n.bounds())
+            .min_by(|a, b| a.y0.total_cmp(&b.y0))
             .unwrap_or_else(|| panic!("no control \"{label}\""));
         // AccessKit reports physical pixels.
         let point = |x: f64, y: f64| Pos2::new(x as f32 / self.scale, y as f32 / self.scale);
@@ -557,7 +559,10 @@ fn bookmarks_are_arranged_and_renamed_in_their_dialog() {
     assert!(down.contains(&changed("home", BookmarkChange::Down)));
     assert!(screen.click("Up").is_empty());
     let deleted = screen.click("Delete");
-    assert!(deleted.contains(&changed("home", BookmarkChange::Remove)));
+    assert!(
+        deleted.contains(&changed("home", BookmarkChange::Remove)),
+        "{deleted:?}"
+    );
 
     screen.click("Edit");
     let DialogState::Bookmarks { edit: Some(edit) } = &mut screen.state.dialog else {
