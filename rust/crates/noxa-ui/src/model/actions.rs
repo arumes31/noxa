@@ -4,6 +4,8 @@ use std::fmt;
 
 use noxa_client::Settings;
 use noxa_client::app::SavedMessageReference;
+use noxa_client::desktop::AudioMode;
+use noxa_client_video::quality::SharePreset;
 
 use super::admin::AdminTab;
 use super::call::{StageLayout, StreamQuality};
@@ -171,8 +173,10 @@ pub enum UiAction {
     RefreshScreenShareSources,
     StartScreenShare {
         source_id: String,
-        include_audio: bool,
-        quality: String,
+        audio: AudioMode,
+        quality: SharePreset,
+        /// Bits per second; 0 is automatic.
+        ceiling: i64,
     },
     StopScreenShare,
     ToggleLowBandwidth,
@@ -541,13 +545,15 @@ impl fmt::Debug for UiAction {
             Self::RefreshScreenShareSources => f.write_str("RefreshScreenShareSources"),
             Self::StartScreenShare {
                 source_id,
-                include_audio,
+                audio,
                 quality,
+                ceiling,
             } => f
                 .debug_struct("StartScreenShare")
                 .field("source_id", source_id)
-                .field("include_audio", include_audio)
+                .field("audio", audio)
                 .field("quality", quality)
+                .field("ceiling", ceiling)
                 .finish(),
             Self::StopScreenShare => f.write_str("StopScreenShare"),
             Self::ToggleLowBandwidth => f.write_str("ToggleLowBandwidth"),

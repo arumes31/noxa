@@ -5,14 +5,117 @@ use egui::{
     WidgetInfo, pos2, vec2,
 };
 
-use crate::model::{DialogState, UiAction, UiState, sanitize_display_text};
+use noxa_client::desktop::AudioMode;
+use noxa_client_video::quality::{SHARE_BITRATES, SharePreset};
+
+use crate::model::{DialogState, ScreenSharePickerState, UiAction, UiState, sanitize_display_text};
 use crate::theme::{Theme, blend};
-use crate::widgets::{ButtonVariant, Icon, button, button_enabled, modal_frame, paint_icon};
+use crate::widgets::{
+    ButtonVariant, Icon, button, button_enabled, dropdown, modal_frame, paint_icon,
+};
 
 #[derive(Clone, Default)]
 pub(super) struct ScreenShareThumbCache {
     scan_gen: u64,
     textures: std::collections::HashMap<String, egui::TextureHandle>,
+}
+
+fn preset_label(preset: SharePreset) -> &'static str {
+    match preset {
+        SharePreset::Balanced => "720p · 30 FPS",
+        SharePreset::Text => "1080p · 15 FPS (text)",
+        SharePreset::Motion => "720p · 60 FPS",
+        SharePreset::Hd => "1080p · 30 FPS",
+        SharePreset::HdMotion => "1080p · 60 FPS",
+        SharePreset::Qhd => "1440p · 30 FPS",
+        SharePreset::Uhd => "4K · 30 FPS",
+        SharePreset::Original => "Original size",
+        SharePreset::Custom { .. } => "Custom",
+    }
+}
+
+fn bitrate_label(ceiling: i64) -> &'static str {
+    match ceiling {
+        2_000_000 => "At most 2 Mbit/s",
+        4_000_000 => "At most 4 Mbit/s",
+        6_000_000 => "At most 6 Mbit/s",
+        8_000_000 => "At most 8 Mbit/s",
+        _ => "Auto bitrate",
+    }
+}
+
+fn audio_label(audio: AudioMode) -> &'static str {
+    match audio {
+        AudioMode::None => "No sound",
+        AudioMode::Application => "Sound of this window",
+        AudioMode::System => "System sound without noXa",
+    }
+}
+
+/// The quality and the sound of the share.
+fn render_share_options(ui: &mut Ui, theme: &Theme, picker: &mut ScreenSharePickerState) {
+    let heading = |ui: &mut Ui, text: &str| {
+        ui.label(
+            egui::RichText::new(text)
+                .size(theme.typography.xs)
+                .color(theme.colors.text_dim),
+        );
+    };
+    ui.horizontal(|ui| {
+        heading(ui, "Quality");
+        let custom = match picker.quality {
+            custom @ SharePreset::Custom { .. } => custom,
+            _ => SharePreset::Custom {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+            },
+        };
+        let presets = [
+            SharePreset::Balanced,
+            SharePreset::Text,
+            SharePreset::Motion,
+            SharePreset::Hd,
+            SharePreset::HdMotion,
+            SharePreset::Qhd,
+            SharePreset::Uhd,
+            SharePreset::Original,
+            custom,
+        ];
+        let quality = &mut picker.quality;
+        let id = "screen_share_quality_combo";
+        dropdown(ui, theme, id, quality, &presets, preset_label);
+        let id = "screen_share_bitrate_combo";
+        let ceiling = &mut picker.ceiling;
+        dropdown(ui, theme, id, ceiling, &SHARE_BITRATES, bitrate_label);
+    });
+    ui.horizontal(|ui| match &mut picker.quality {
+        SharePreset::Custom { width, height, fps } => {
+            for (value, unit) in [(width, " px wide"), (height, " px high")] {
+                ui.add(egui::DragValue::new(value).range(160..=8192).suffix(unit));
+            }
+            for rate in [15, 30, 60] {
+                ui.selectable_value(fps, rate, format!("{rate} FPS"));
+            }
+        }
+        SharePreset::Qhd | SharePreset::Uhd | SharePreset::Original => {
+            heading(ui, "Sent with at most 1080p.");
+        }
+        _ => {}
+    });
+    ui.horizontal(|ui| {
+        heading(ui, "Sound");
+        let chosen = picker.selected_source_id.as_ref();
+        let chosen = picker.sources.iter().find(|s| Some(&s.id) == chosen);
+        let window = chosen.is_some_and(|s| !s.is_display);
+        if !window && picker.audio == AudioMode::Application {
+            picker.audio = AudioMode::System;
+        }
+        let modes = [AudioMode::None, AudioMode::System, AudioMode::Application];
+        let modes = &modes[..if window { 3 } else { 2 }];
+        let id = "screen_share_audio_combo";
+        dropdown(ui, theme, id, &mut picker.audio, modes, audio_label);
+    });
 }
 
 pub(super) fn render_screen_share_picker_modal(
@@ -21,7 +124,7 @@ pub(super) fn render_screen_share_picker_modal(
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let mut start_req: Option<(String, bool, String)> = None;
+    let mut start = None;
     let mut refresh_clicked = false;
     let mut cancel_clicked = false;
 
@@ -67,7 +170,7 @@ pub(super) fn render_screen_share_picker_modal(
                 ui.add_space(6.0);
             }
 
-            let scroll_h = (ui.available_height() - 96.0).max(160.0);
+            let scroll_h = (ui.available_height() - 166.0).max(160.0);
             ScrollArea::vertical()
                 .id_salt("screen_share_sources_scroll")
                 .max_height(scroll_h)
@@ -101,7 +204,7 @@ pub(super) fn render_screen_share_picker_modal(
                     let render_group = |ui: &mut Ui,
                                         heading: &str,
                                         want_display: bool,
-                                        picker: &mut crate::model::ScreenSharePickerState| {
+                                        picker: &mut ScreenSharePickerState| {
                         let matching: Vec<usize> = picker
                             .sources
                             .iter()
@@ -333,51 +436,14 @@ pub(super) fn render_screen_share_picker_modal(
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(8.0);
+            render_share_options(ui, theme, &mut state.screen_share_picker);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Quality")
-                        .size(theme.typography.xs)
-                        .color(theme.colors.text_dim),
-                );
-                let quality_choices = ["auto", "1080p60", "1080p30", "720p30"];
-                let quality_label = |q: &str| match q {
-                    "1080p60" => "1080p · 60 FPS",
-                    "1080p30" => "1080p · 30 FPS",
-                    "720p30" => "720p · 30 FPS",
-                    _ => "Auto",
-                };
-                egui::ComboBox::from_id_salt("screen_share_quality_combo")
-                    .selected_text(quality_label(&state.screen_share_picker.quality))
-                    .width(136.0)
-                    .show_ui(ui, |ui| {
-                        for q in quality_choices {
-                            if ui
-                                .selectable_label(
-                                    state.screen_share_picker.quality == q,
-                                    quality_label(q),
-                                )
-                                .clicked()
-                            {
-                                state.screen_share_picker.quality = q.to_owned();
-                            }
-                        }
-                    });
-                ui.add_space(10.0);
-                ui.checkbox(
-                    &mut state.screen_share_picker.include_audio,
-                    "Share system audio",
-                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let can_start = state.screen_share_picker.selected_source_id.is_some();
                     if button_enabled(ui, theme, "Share", ButtonVariant::Primary, can_start)
                         .clicked()
-                        && let Some(src_id) = state.screen_share_picker.selected_source_id.clone()
                     {
-                        start_req = Some((
-                            src_id,
-                            state.screen_share_picker.include_audio,
-                            state.screen_share_picker.quality.clone(),
-                        ));
+                        start = state.screen_share_picker.selected_source_id.clone();
                     }
                     if button(ui, theme, "Cancel", ButtonVariant::Ghost).clicked() {
                         cancel_clicked = true;
@@ -390,12 +456,14 @@ pub(super) fn render_screen_share_picker_modal(
     if refresh_clicked {
         actions.push(UiAction::RefreshScreenShareSources);
     }
-    if let Some((source_id, include_audio, quality)) = start_req {
+    if let Some(source_id) = start {
         state.dialog = DialogState::None;
+        let picker = &state.screen_share_picker;
         actions.push(UiAction::StartScreenShare {
             source_id,
-            include_audio,
-            quality,
+            audio: picker.audio,
+            quality: picker.quality,
+            ceiling: picker.ceiling,
         });
     } else if closed || cancel_clicked {
         state.dialog = DialogState::None;
