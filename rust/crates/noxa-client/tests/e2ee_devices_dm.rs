@@ -1205,7 +1205,8 @@ fn device_linking_sas_approval_binding_and_confirmation() {
     let keys = DeviceLinkKeys {
         secret: secret.clone(),
         code: "K7QM4XPA".to_owned(),
-        ..Default::default()
+        claimed_ed25519: String::new(),
+        claimed_x25519: String::new(),
     };
     links.set_only_link("link-2".to_owned(), keys);
     let claim = |ed: &str, private: &str| {
