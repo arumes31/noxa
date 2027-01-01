@@ -6,12 +6,12 @@
 //! transfers/grants/resume/pinned-TLS/chunked-assets, admin/roles/moderation/
 //! invites/shield, social/polls/webhooks, and link/video/x/youtube previews.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -60,12 +60,15 @@ use noxa_client::app::{
     clamp_log_line, escape_log_record, export_logs_from_dir,
 };
 use noxa_client::e2ee::{
-    DECRYPT_FAILED_TEXT, DmEntry, MISSING_KEY_TEXT, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT,
-    open_scope, seal_channel_key_anonymous, seal_dm, seal_scope,
+    DECRYPT_FAILED_TEXT, DmEntry, DmHistoryStore, MISSING_KEY_TEXT, REFUSED_KEY_TEXT,
+    REFUSED_PLAIN_TEXT, open_scope, seal_channel_key_anonymous, seal_dm, seal_scope,
 };
 use noxa_client::identity::{Identity, IdentityManager, load_identity_at_strict};
 use noxa_client::identity_local_data::{local_server_owner, tombstone_identity_local_data};
 use noxa_client::keyprotect::NoopKeyProtector;
+use noxa_client::ratchet::{
+    RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body, ratchet_semantic_key,
+};
 use noxa_client::runtime::{
     AsyncStream, BoxFuture, ConnCapabilities, ConnConfig, ConnManager, DialedStream, EventSink,
     TransportKind, read_frame_async, write_frame_async,
@@ -4968,4 +4971,197 @@ async fn the_voice_test_is_left_out_after_a_reconnect() {
     assert!(!report.samples_ms.is_empty());
     assert!(voice.unwrap_err().contains("connection changed"));
     assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
+
+/// A private message with Bob as the archive keeps it.
+fn archived(id: &str, own: bool, at: f64, text: &str) -> RatchetRecord {
+    let sender = if own { "me" } else { "bob" };
+    RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        scope: "direct".to_owned(),
+        purpose: "chat".to_owned(),
+        peer: "bob".to_owned(),
+        sender: sender.to_owned(),
+        logical_id: id.to_owned(),
+        key: ratchet_semantic_key(sender, id),
+        is_self: own,
+        status: if own { "accepted" } else { "" }.to_owned(),
+        sent_at: at,
+        body: ratchet_chat_body(text),
+        ..Default::default()
+    }
+}
+
+fn archived_change(id: &str, purpose: &str, of: &str, at: f64, text: &str) -> RatchetRecord {
+    RatchetRecord {
+        purpose: purpose.to_owned(),
+        reference: of.to_owned(),
+        ..archived(id, false, at, text)
+    }
+}
+
+#[test]
+fn private_messages_are_written_to_the_local_log_once() {
+    let dir = TempDir::new("dm-log");
+    let app = App::with_config(AppConfig {
+        config_dir: Some(dir.path().to_path_buf()),
+        settings_path: Some(dir.path().join("settings.json")),
+        ..Default::default()
+    });
+    let me = Identity::generate("me").unwrap();
+    let folder = dir.path().join("dmhistory");
+    std::fs::create_dir_all(&folder).unwrap();
+    let store =
+        DmHistoryStore::for_identity(&folder, &me, Arc::clone(app.deletion_fence())).unwrap();
+    let bodies = || -> Vec<String> {
+        let log = store.load("bob").unwrap();
+        log.messages.into_iter().map(|m| m.body).collect()
+    };
+    let write = |records: &[RatchetRecord], is_new: bool| {
+        app.project_ratchet_records(&me, "server", records, !is_new)
+    };
+
+    // A long log of the older app, one of whose messages is also in the archive.
+    let mut old = store.load("bob").unwrap();
+    for i in 0..600 {
+        old.messages.push(DmEntry {
+            seq: i + 1,
+            from_unique_id: "bob".to_owned(),
+            body: format!("old {i}"),
+            sent_at: 1000 + i,
+            client_msg_id: format!("old-{i}"),
+            protocol: RATCHET_PROTOCOL.to_owned(),
+            status: "received".to_owned(),
+            ..Default::default()
+        });
+    }
+    store.save(old).unwrap();
+    assert!(write(&[archived("old-5", false, 1005.0, "old 5")], false).is_empty());
+    assert_eq!(bodies().len(), 600, "nothing of the older app is lost");
+
+    // What arrives, an edit before its message, a deletion and a repetition.
+    let archive = [
+        archived("a", false, 2000.0, "from Bob"),
+        archived("b", true, 2001.0, "from me"),
+        archived_change("e", "edit", "c", 2002.0, "edited"),
+        archived("c", false, 2003.0, "first text"),
+        archived("d", false, 2004.0, "regretted"),
+        archived_change("x", "delete", "d", 2005.0, ""),
+    ];
+    for record in &archive {
+        assert!(write(std::slice::from_ref(record), true).is_empty());
+    }
+    let expected = ["from Bob", "from me", "edited", ""];
+    assert_eq!(bodies()[600..], expected);
+    for _ in 0..2 {
+        assert!(write(&archive, false).is_empty());
+        assert_eq!(bodies()[600..], expected);
+    }
+    let log = store.load("bob").unwrap();
+    assert!(log.messages[602].edited && log.messages[603].deleted);
+
+    // It is sealed, and only the identity it belongs to can read it.
+    let raw = std::fs::read(store.path("bob")).unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("from Bob"));
+    let other = Identity::generate("other").unwrap();
+    let others =
+        DmHistoryStore::for_identity(&folder, &other, Arc::clone(app.deletion_fence())).unwrap();
+    assert!(others.load("bob").unwrap().messages.is_empty());
+
+    // Groups, controls and other protocols do not belong into it.
+    let mut group = archived("g", false, 2010.0, "group");
+    group.scope = "group".to_owned();
+    let mut control = archived("k", false, 2010.0, "control");
+    control.purpose = "control".to_owned();
+    let mut foreign = archived("f", false, 2010.0, "foreign");
+    foreign.protocol = "other".to_owned();
+    write(&[group, control, foreign], true);
+    assert_eq!(bodies().len(), 604);
+
+    // A deleted history stays away when a server repeats it later, and says
+    // what still has text there. What is new comes in.
+    store.clear_locked(&Mutex::new(()), "bob").unwrap();
+    let dropped = write(&archive, false);
+    for (sender, id) in [("bob", "a"), ("me", "b"), ("bob", "c"), ("bob", "d")] {
+        assert!(dropped.contains(&ratchet_semantic_key(sender, id)), "{id}");
+    }
+    assert!(bodies().is_empty());
+    assert!(write(&[archived("late", false, 2020.0, "late")], true).is_empty());
+    assert_eq!(bodies(), ["late"]);
+
+    // Once more, with the clock a day ahead. What is sent after that counts as
+    // new. A message that was being sent when the history was deleted does not.
+    let mut log = store.load("bob").unwrap();
+    log.messages[0].status = "pending".to_owned();
+    store.save(log).unwrap();
+    store.clear_locked(&Mutex::new(()), "bob").unwrap();
+    let mut log = store.load("bob").unwrap();
+    let deleted_at = log.cleared_at;
+    log.cleared_at += 86_400.0;
+    store.save(log).unwrap();
+    let mut mine = archived("mine", true, deleted_at + 10.0, "mine");
+    mine.stored_at = deleted_at + 10.0;
+    for is_new in [true, false] {
+        assert!(write(std::slice::from_ref(&mine), is_new).is_empty());
+        assert_eq!(bodies(), ["mine"]);
+    }
+    let late = archived("late", false, 2020.0, "late");
+    let late_key = BTreeSet::from([ratchet_semantic_key("bob", "late")]);
+    assert_eq!(write(&[late], true), late_key);
+
+    // Bob's message waited at the server from before the deletion and was not
+    // written into the log: the disk was full, or the app crashed. An edit of it
+    // has an earlier time. The next start makes up for it and erases nothing.
+    store.clear_locked(&Mutex::new(()), "bob").unwrap();
+    let deleted_at = store.load("bob").unwrap().cleared_at;
+    let mut waited = archived("waited", false, 3000.0, "waited");
+    waited.stored_at = deleted_at + 0.5;
+    let edit = archived_change("w", "edit", "waited", 2999.0, "waited, edited");
+    let mut before = archived("before", false, 3000.0, "before");
+    before.stored_at = deleted_at - 0.5;
+    let replay = [edit, before, waited];
+    let before = BTreeSet::from([ratchet_semantic_key("bob", "before")]);
+    for _ in 0..2 {
+        assert_eq!(write(&replay, false), before);
+        assert_eq!(bodies(), ["waited"]);
+    }
+
+    // A damaged log is left alone.
+    std::fs::write(store.path("bob"), b"damaged").unwrap();
+    write(&archive, true);
+    assert_eq!(std::fs::read(store.path("bob")).unwrap(), b"damaged");
+}
+
+#[test]
+fn a_long_archive_keeps_the_newest_messages() {
+    let dir = TempDir::new("dm-long");
+    let app = App::with_config(AppConfig {
+        config_dir: Some(dir.path().to_path_buf()),
+        settings_path: Some(dir.path().join("settings.json")),
+        ..Default::default()
+    });
+    let me = Identity::generate("me").unwrap();
+    let store = DmHistoryStore::for_identity(
+        dir.path().join("dmhistory"),
+        &me,
+        Arc::clone(app.deletion_fence()),
+    )
+    .unwrap();
+    let write = |records: &[RatchetRecord], replay: bool| {
+        let began = Instant::now();
+        app.project_ratchet_records(&me, "server", records, replay);
+        eprintln!("{} records: {:?}", records.len(), began.elapsed());
+    };
+    // The newest one arrives before the start reads the archive.
+    write(&[archived("newest", false, 90_000.0, "newest")], false);
+    let archive: Vec<_> = (0..50_000)
+        .map(|i| archived(&format!("m{i}"), false, 1000.0 + f64::from(i), "text"))
+        .collect();
+    write(&archive, true);
+    let first = store.load("bob").unwrap();
+    assert_eq!(first.messages.len(), 5000);
+    assert_eq!(first.messages[0].client_msg_id, "newest");
+    assert_eq!(first.messages[1].client_msg_id, "m45001");
+    write(&archive, true);
+    assert_eq!(store.load("bob").unwrap(), first);
 }

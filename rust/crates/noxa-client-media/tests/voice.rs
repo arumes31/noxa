@@ -107,6 +107,7 @@ impl Server {
 struct Lossy {
     addr: String,
     lost: Arc<AtomicU64>,
+    repaired: Arc<AtomicBool>,
 }
 
 impl Lossy {
@@ -117,12 +118,14 @@ impl Lossy {
         let addr = near.local_addr().unwrap().to_string();
         let lost = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&lost);
+        let repaired = Arc::new(AtomicBool::new(false));
+        let clean = Arc::clone(&repaired);
         tokio::spawn(async move {
             let (mut up, mut down, mut video) = (vec![0; 4096], vec![0; 4096], 0u64);
             let mut client = None;
             // Big SRTP packets; everything small is audio or control.
             let mut passes = |packet: &[u8]| {
-                if packet.len() < 600 || packet[0] >> 6 != 2 {
+                if clean.load(Ordering::Relaxed) || packet.len() < 600 || packet[0] >> 6 != 2 {
                     return true;
                 }
                 video += 1;
@@ -149,7 +152,11 @@ impl Lossy {
                 }
             }
         });
-        Self { addr, lost }
+        Self {
+            addr,
+            lost,
+            repaired,
+        }
     }
 
     /// Our own candidates stay hidden, so the server answers on this path.
@@ -815,8 +822,9 @@ async fn lost_video_packets_are_sent_again_in_both_directions() {
             let frames = seen.frames.iter().filter(|f| f.slot == Slot::Cam);
             frames.map(|f| f.rtp_timestamp / 3000).collect()
         };
-        // The server's reports reach the bandwidth estimate. It stays where it
-        // starts while the video needs less.
+        // At 4% loss GCC can hold its rate indefinitely. Restore the path
+        // after measuring repairs, then offer more than the starting bitrate.
+        path.repaired.store(true, Ordering::Relaxed);
         bytes.store(12_000, Ordering::Relaxed);
         until("the estimate", 30, || {
             one.handle.stats().borrow().available_outgoing_bitrate != 2_500_000
