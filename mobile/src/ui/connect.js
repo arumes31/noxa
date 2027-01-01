@@ -169,6 +169,10 @@ export async function runLink(root, link, { onSignedIn, fence }) {
             fail(expired());
             return;
         }
+        // From this device's own key, not from anything the server answered: a
+        // server that claims the link itself cannot make the desktop show it.
+        const number = await numberOf({ identity }, { current: true });
+        if (!number) throw new Error(t("link.noNumber"));
         root.replaceChildren(h("main", { class: "connect" }, brand(),
             h("div", { class: "card" },
                 h("p", { class: "row-title", style: "margin:0" }, t("acct.ownNumber")),

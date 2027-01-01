@@ -5,7 +5,7 @@ mod common;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use common::{Turn, delivered, until, vp8};
 use noxa_client::e2ee::MediaKeyRequest;
@@ -39,7 +39,9 @@ impl Server {
 struct Link {
     server: Arc<Server>,
     name: String,
-    ice: Vec<IceServer>,
+    /// The relay lease.
+    generation: AtomicU64,
+    ice: Mutex<Vec<IceServer>>,
 }
 
 impl MediaLink for Link {
@@ -54,12 +56,12 @@ impl MediaLink for Link {
         true
     }
     async fn ice_servers(&self) -> Vec<IceServer> {
-        self.ice.clone()
+        self.ice.lock().unwrap().clone()
     }
     async fn relay_generation(&self) -> Result<u64, String> {
-        Ok(0)
+        Ok(self.generation.load(Ordering::Relaxed))
     }
-    async fn send_key(&self, request: MediaKeyRequest) -> Result<(), String> {
+    async fn send_key(&self, request: MediaKeyRequest, _: Weak<()>) -> Result<(), String> {
         let to = self.server.client(&request.principal);
         let event = delivered(&request, &self.name, &format!("device-{}", self.name));
         to.ok_or("device_unavailable")?.media_key(event);
@@ -140,6 +142,7 @@ struct Seen {
 
 struct Client {
     name: &'static str,
+    link: Arc<Link>,
     handle: CallHandle,
     seen: Arc<Mutex<Seen>>,
 }
@@ -174,11 +177,12 @@ fn collect(mut outputs: CallOutputs) -> Arc<Mutex<Seen>> {
 
 impl Client {
     fn join(server: &Arc<Server>, turn: &Turn, name: &'static str, call: CallSession) -> Self {
-        let link = Link {
+        let link = Arc::new(Link {
             server: Arc::clone(server),
             name: name.to_owned(),
-            ice: turn.servers(name, name == "bob"),
-        };
+            generation: AtomicU64::new(1),
+            ice: Mutex::new(turn.servers(name, name == "bob")),
+        });
         let config = CallConfig {
             call,
             uid: name.to_owned(),
@@ -186,7 +190,7 @@ impl Client {
             blocked: HashSet::new(),
             publish: vec![(Slot::Mic, Codec::Opus)],
         };
-        let (handle, outputs) = call::start(Arc::new(link), config);
+        let (handle, outputs) = call::start(Arc::clone(&link), config);
         let mut clients = server.clients.lock().unwrap();
         clients.insert(name.to_owned(), handle.clone());
         let talking = handle.clone();
@@ -208,9 +212,24 @@ impl Client {
         });
         Self {
             name,
+            link,
             handle,
             seen: collect(outputs),
         }
+    }
+
+    /// The relay lease is replaced, and the old one ends soon after.
+    async fn new_relay(&self, turn: &Turn) {
+        let old = self.link.ice.lock().unwrap()[0].username.clone();
+        turn.manager.set_grant_refresh_at_for_test(&old, 0);
+        let new = turn.servers(self.name, self.name == "bob");
+        assert_ne!(new[0].username, old);
+        *self.link.ice.lock().unwrap() = new;
+        self.link.generation.fetch_add(1, Ordering::Relaxed);
+        self.handle.relay_changed();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let past = SystemTime::now() - Duration::from_secs(1);
+        turn.manager.set_grant_expires_for_test(&old, past);
     }
 
     fn got(&self, from: &str, slot: Slot) -> usize {
@@ -327,19 +346,68 @@ async fn whoever_unblocks_the_other_talks_to_them_again() {
         .await;
     };
     talk("both talk").await;
+    keep_relay(&turn);
+    ann.handle.publish(Slot::Cam, Codec::Vp8);
+    let camera = |of: &Client, from: &str| {
+        let seen = of.seen.lock().unwrap();
+        seen.media.get(from).is_some_and(|m| m.0)
+    };
     // The lower account offers by itself, the higher one usually waits.
     for (who, other) in [(&ann, "bob"), (&bob, "ann")] {
         let blocked = HashSet::from([other.to_owned()]);
         who.handle.set_call(two.clone(), blocked);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let heard = who.got(other, Slot::Mic);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(who.got(other, Slot::Mic), heard);
+        let silent = if who.name == "ann" { &bob } else { &ann };
+        let heard = || (who.got(other, Slot::Mic), silent.got(who.name, Slot::Mic));
+        let before = heard();
+        // Longer than it takes to notice a lost connection: it is still there,
+        // so the call does not end for the other side.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(heard(), before);
+        let link = silent.seen.lock().unwrap().states[who.name];
+        assert_eq!(link, LinkState::Connected);
+        assert!(!camera(silent, who.name), "a blocked person sees no camera");
         who.handle.set_call(two.clone(), HashSet::new());
         talk(&format!("{} unblocked {other}", who.name)).await;
+        until("the camera is back", 5, || camera(&bob, "ann")).await;
     }
     assert_eq!(ann.seen.lock().unwrap().closed, None);
     assert_eq!(bob.seen.lock().unwrap().closed, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_relay_during_a_block_does_not_end_the_call() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let server = Arc::new(Server::default());
+    let turn = Turn::start(Vec::new()).await;
+    let two = call_of(&["ann", "bob"], 1);
+    let ann = Client::join(&server, &turn, "ann", two.clone());
+    let bob = Client::join(&server, &turn, "bob", two.clone());
+    until("both talk", 20, || {
+        ann.got("bob", Slot::Mic) > 20 && bob.got("ann", Slot::Mic) > 20
+    })
+    .await;
+    keep_relay(&turn);
+    let blocked = HashSet::from(["ann".to_owned()]);
+    bob.handle.set_call(two.clone(), blocked);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let heard = || (ann.got("bob", Slot::Mic), bob.got("ann", Slot::Mic));
+    let before = heard();
+    // Once the blocked side moves, once the other.
+    ann.new_relay(&turn).await;
+    bob.new_relay(&turn).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(heard(), before);
+    for (who, other) in [(&ann, "bob"), (&bob, "ann")] {
+        let seen = who.seen.lock().unwrap();
+        assert_eq!(seen.states[other], LinkState::Connected);
+        assert_eq!(seen.closed, None);
+    }
+    bob.handle.set_call(two, HashSet::new());
+    until("both talk again", 20, || {
+        ann.got("bob", Slot::Mic) > before.0 + 20 && bob.got("ann", Slot::Mic) > before.1 + 20
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -364,6 +432,18 @@ async fn an_offer_that_was_blocked_is_made_again_after_unblocking() {
     assert_eq!(bob.seen.lock().unwrap().closed, None);
 }
 
+/// As the server does; without it the relay stops after 15 seconds.
+fn keep_relay(turn: &Turn) {
+    let relay = Arc::downgrade(&turn.manager);
+    tokio::spawn(async move {
+        while let Some(relay) = relay.upgrade() {
+            relay.authorize("ann", true);
+            relay.authorize("bob", true);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+}
+
 /// Ann's offer is on its way when Bob unblocks Ann and offers too.
 async fn crossing_offers(turn: &Turn, answer: u64) -> [Client; 2] {
     let server = Arc::new(Server {
@@ -377,15 +457,7 @@ async fn crossing_offers(turn: &Turn, answer: u64) -> [Client; 2] {
     let ann = Client::join(&server, turn, "ann", two.clone());
     tokio::time::sleep(Duration::from_millis(700)).await;
     bob.handle.set_call(two, HashSet::new());
-    // As the server does; without it the relay stops after 15 seconds.
-    let relay = Arc::downgrade(&turn.manager);
-    tokio::spawn(async move {
-        while let Some(relay) = relay.upgrade() {
-            relay.authorize("ann", true);
-            relay.authorize("bob", true);
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    });
+    keep_relay(turn);
     [ann, bob]
 }
 

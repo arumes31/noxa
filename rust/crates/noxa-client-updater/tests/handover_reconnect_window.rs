@@ -332,6 +332,7 @@ fn sample_envelope() -> UpdateReconnectEnvelope {
     UpdateReconnectEnvelope {
         version: 1,
         expires: unix_now() + 300,
+        tab_id: "tab-1".into(),
         addr: "127.0.0.1:9443".into(),
         nickname: "account".into(),
         display_name: "Daniel".into(),

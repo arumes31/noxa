@@ -95,9 +95,9 @@ impl ClientUiBridge {
         }
         self.tray.set_connected(true);
         let settings = self.app.get_settings();
-        if (was_reconnecting && settings.updates_check_on_reconnect)
-            || (server_recommends_update && settings.updates_auto_install && !self.update_restored)
-        {
+        if server_recommends_update && settings.updates_auto_install && !self.update_restored {
+            self.trigger_recommended_update();
+        } else if was_reconnecting && settings.updates_check_on_reconnect {
             let _ = self.trigger_quiet_update_check();
         }
     }
@@ -606,11 +606,12 @@ impl ClientUiBridge {
                 }
             }
             let update_settings = self.app.get_settings();
-            if (was_reconnecting && update_settings.updates_check_on_reconnect)
-                || (server_recommends_update
-                    && update_settings.updates_auto_install
-                    && !self.update_restored)
+            if server_recommends_update
+                && update_settings.updates_auto_install
+                && !self.update_restored
             {
+                self.trigger_recommended_update();
+            } else if was_reconnecting && update_settings.updates_check_on_reconnect {
                 let _ = self.trigger_quiet_update_check();
             }
             if !result.tab_id.is_empty() {

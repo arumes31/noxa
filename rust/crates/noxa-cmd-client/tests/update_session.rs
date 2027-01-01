@@ -18,14 +18,14 @@ use noxa_client_updater::{
     UPDATE_READY_ADDRESS_ENV, UPDATE_READY_NONCE_ENV, UPDATE_RECONNECT_ENV, UpdatePhase,
     UpdateReadiness, UpdaterConfig, UpdaterEngine, hash_update_executable,
 };
-use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
+use noxa_cmd_client::bridge::{BridgeAsyncOutcome, BridgeConfig, BridgeEvent, ClientUiBridge};
 use noxa_netproto::{Frame, MSG_AUDIO_STATE_SET, MSG_EVENT, MSG_JOIN_CHANNEL, MessageType};
 use noxa_server::{
     ChatContentExtension, Client, Deps, DispatchError, ExtensionDispatcher, TcpServer,
     handle_audio_state_set,
 };
 use noxa_ui::model::{AttachmentSource, PendingAttachment};
-use noxa_ui::{ComposerScope, ServerTabState, UiAction};
+use noxa_ui::{ComposerScope, ServerTabState, UiAction, UpdaterPhase};
 use support::{CHANNEL, TestClient, TestServer, temp_dir};
 
 const DRAFTS: &str = "update-drafts.bin";
@@ -194,6 +194,13 @@ struct Before {
 
 /// A client that is signed in to two servers restarts into an update.
 async fn signed_in_twice(name: &str) -> Before {
+    signed_in_twice_until(name, |bridge| {
+        bridge.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+    })
+    .await
+}
+
+async fn signed_in_twice_until(name: &str, restart: impl FnOnce(&mut ClientUiBridge)) -> Before {
     let dir = temp_dir(name);
     let handed = Arc::default();
     let mut client = start(&dir, &handed, None);
@@ -234,11 +241,9 @@ async fn signed_in_twice(name: &str) -> Before {
     });
     let addr_b = srv.addr.clone();
 
+    restart(&mut client.bridge);
     client
-        .bridge
-        .dispatch_ui_action(UiAction::RestartToApplyUpdate);
-    client
-        .until("the refused restart", 10, |b| {
+        .until("the refused restart", 20, |b| {
             b.ui_state().updater.error_message.is_some()
         })
         .await;
@@ -271,7 +276,26 @@ fn contains(raw: &[u8], text: &str) -> bool {
 
 #[tokio::test]
 async fn all_tabs_voice_mute_and_drafts_come_back() {
-    let before = signed_in_twice("session-all").await;
+    everything_comes_back(signed_in_twice("session-all").await).await;
+}
+
+/// The user started the update and closed its window; the countdown restarts.
+#[tokio::test]
+async fn all_tabs_come_back_after_an_update_by_hand() {
+    let before = signed_in_twice_until("session-by-hand", |bridge| {
+        let app = bridge.app();
+        app.update_settings(|s| s.updates_auto_install = false)
+            .unwrap();
+        bridge.ui_state_mut().updater.phase = UpdaterPhase::Downloading;
+        let done = BridgeAsyncOutcome::UpdateDownloadCompleted { result: Ok(()) };
+        let sender = bridge.event_sender();
+        sender.try_send(BridgeEvent::AsyncOutcome(done)).unwrap();
+    })
+    .await;
+    everything_comes_back(before).await;
+}
+
+async fn everything_comes_back(before: Before) {
     let envelope = before.handed.envelope.clone().expect("envelope");
     let drafts = before.handed.drafts.clone().expect("drafts");
     let raw = STANDARD.decode(&envelope).unwrap();
@@ -334,6 +358,62 @@ async fn all_tabs_voice_mute_and_drafts_come_back() {
     assert!(a.members.iter().any(|m| m.is_self && m.muted));
     client.bridge.shutdown().await;
     before.stop().await;
+}
+
+/// The old version stays usable while the next one starts.
+#[tokio::test]
+async fn what_changed_after_the_capture_counts() {
+    for (name, change) in [
+        ("session-late-mute", UiAction::ToggleMicMute),
+        ("session-late-leave", UiAction::DisconnectVoice),
+    ] {
+        let dir = temp_dir(name);
+        let handed: Arc<Mutex<Handed>> = Arc::default();
+        let mut client = start(&dir, &handed, None);
+        let (server, _) = client.connect(with_voice_channels).await;
+        client
+            .bridge
+            .dispatch_ui_action(UiAction::JoinVoiceChannel(CHANNEL));
+        client
+            .until("the voice channel", 10, |b| {
+                b.ui_state().active_server().unwrap().voice_channel_id == CHANNEL
+            })
+            .await;
+        let app = client.bridge.app();
+        app.update_settings(|s| s.spoken_messages = false).unwrap();
+        client
+            .bridge
+            .dispatch_ui_action(UiAction::RestartToApplyUpdate);
+        // Without `drain_events` the client never learns that the start failed.
+        for _ in 0..250 {
+            if handed.lock().unwrap().envelope.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let envelope = handed.lock().unwrap().envelope.take().expect("envelope");
+        let leaves = change == UiAction::DisconnectVoice;
+        client.bridge.dispatch_ui_action(change);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        client.bridge.shutdown().await;
+
+        let mut client = start(&dir, &Arc::default(), Some(envelope));
+        let expected = if leaves { 0 } else { CHANNEL };
+        client
+            .until(name, 30, |b| {
+                let restored = !b.app().config_dir().unwrap().join(DRAFTS).exists();
+                restored
+                    && b.ui_state().active_server().is_some_and(|s| {
+                        s.connected
+                            && s.voice_channel_id == expected
+                            && (leaves || s.active_call.as_ref().is_some_and(|c| c.mic_muted))
+                    })
+            })
+            .await;
+        client.bridge.shutdown().await;
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::test]
@@ -574,13 +654,15 @@ async fn the_real_program_signs_in_again() {
         .expect("ready");
     // The file goes when the last tab has its drafts back.
     let end = tokio::time::Instant::now() + Duration::from_secs(40);
-    while before.dir.join(DRAFTS).exists() {
+    // A server counts a request a moment after the client got its answer.
+    while before.dir.join(DRAFTS).exists()
+        || seen(&before.a.0) <= earlier.0
+        || seen(&before.b.0) <= earlier.1
+    {
         assert!(updated.0.try_wait().unwrap().is_none(), "the client ended");
         assert!(tokio::time::Instant::now() < end, "not signed in again");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(seen(&before.a.0) > earlier.0);
-    assert!(seen(&before.b.0) > earlier.1);
     drop(updated);
     before.stop().await;
 }

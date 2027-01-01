@@ -18,7 +18,7 @@
 //! take sends from [`KeyEngine::poll_send`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -76,6 +76,9 @@ const KEY_LOST: Duration = ms(5_000);
 /// The wait after asking for a lost key; it doubles with every try.
 const ASK_AGAIN: Duration = ms(10_000);
 const MAX_ASKS: u32 = 4;
+/// A retry finishes the attempt before it only while the server still takes
+/// that one: 120 s less the 30 s at which the client gives it up.
+const SAME_ATTEMPT: Duration = ms(80_000);
 const RETRY_REKEY_MAX: Duration = ms(2_000);
 
 /// The monotonic and the wall clock at one moment.
@@ -462,6 +465,8 @@ impl Reason {
 pub struct KeySend {
     pub id: u64,
     pub request: MediaKeyRequest,
+    /// Ends when the engine gave this delivery up or replaced its key.
+    pub wanted: Weak<()>,
 }
 
 /// One of my epochs and who got it.
@@ -476,6 +481,8 @@ struct Material {
     inherited: BTreeSet<Id>,
     ok: BTreeSet<Id>,
     failed: BTreeMap<Id, String>,
+    /// Deliveries that may be unfinished on the server, by their logical ID.
+    begun: BTreeMap<Id, (String, Instant)>,
 }
 
 impl Material {
@@ -501,6 +508,7 @@ struct InFlight {
     epoch: u64,
     recipient: Recipient,
     deadline: Instant,
+    wanted: Option<Arc<()>>,
 }
 
 struct Removal {
@@ -947,6 +955,7 @@ impl KeyEngine {
     fn discard(&mut self, epoch: u64, previous: u64) {
         self.crypto.retire_one_send(&self.own.client_id, epoch);
         self.material.remove(&epoch);
+        self.drop_outdated_sends();
         if self.epoch == epoch {
             self.failed.clear();
             self.retry = None;
@@ -1078,6 +1087,7 @@ impl KeyEngine {
                 inherited,
                 ok: BTreeSet::new(),
                 failed: BTreeMap::new(),
+                begun: BTreeMap::new(),
             },
         );
         self.activation = Some(Activation {
@@ -1169,6 +1179,7 @@ impl KeyEngine {
         self.error.clear();
         self.schedule_retry(a.epoch, now);
         self.material = self.material.split_off(&a.epoch);
+        self.drop_outdated_sends();
         self.removals.retain(|r| r.seq > a.created);
         self.again |= !self.removals.is_empty();
         if a.previous != 0 {
@@ -1219,6 +1230,15 @@ impl KeyEngine {
         self.pump(clock);
     }
 
+    /// What still waits for its turn is not sent any more.
+    fn drop_outdated_sends(&mut self) {
+        for f in self.in_flight.values_mut() {
+            if !self.material.contains_key(&f.epoch) {
+                f.wanted = None;
+            }
+        }
+    }
+
     /// Fills the send slots and closes finished jobs.
     fn pump(&mut self, clock: Clock) {
         let now = clock.mono;
@@ -1240,13 +1260,25 @@ impl KeyEngine {
                 if !self.is_recipient(&r.id()) {
                     continue;
                 }
-                let logical_id = match uuid_v4() {
-                    Ok(id) => id,
-                    Err(e) => {
-                        self.record(epoch, &r, Err(e), now);
-                        continue;
-                    }
+                let begun = self.material.get(&epoch).and_then(|m| m.begun.get(&r.id()));
+                let logical_id = match begun
+                    .filter(|(_, at)| now.saturating_duration_since(*at) < SAME_ATTEMPT)
+                {
+                    Some((id, _)) => id.clone(),
+                    None => match uuid_v4() {
+                        Ok(id) => {
+                            if let Some(m) = self.material.get_mut(&epoch) {
+                                m.begun.insert(r.id(), (id.clone(), now));
+                            }
+                            id
+                        }
+                        Err(e) => {
+                            self.record(epoch, &r, Err(e), now);
+                            continue;
+                        }
+                    },
                 };
+                let wanted = Arc::new(());
                 self.next_id += 1;
                 let job = &mut self.jobs[at];
                 job.in_flight += 1;
@@ -1262,6 +1294,7 @@ impl KeyEngine {
                         expires_at: job.expires_at,
                         data: job.data.to_vec(),
                     },
+                    wanted: Arc::downgrade(&wanted),
                 });
                 self.in_flight.insert(
                     self.next_id,
@@ -1270,6 +1303,7 @@ impl KeyEngine {
                         epoch,
                         recipient: r,
                         deadline: now + SEND_TIMEOUT,
+                        wanted: Some(wanted),
                     },
                 );
             }
@@ -1334,6 +1368,13 @@ impl KeyEngine {
                 }
                 Err(reason) => {
                     m.failed.insert(id.clone(), reason.clone());
+                    // After any other answer the attempt is over, or there is none.
+                    if !matches!(
+                        reason.as_str(),
+                        "unavailable" | "timeout" | "limit" | "rate-limit" | "uncertain"
+                    ) {
+                        m.begun.remove(&id);
+                    }
                 }
             }
         }

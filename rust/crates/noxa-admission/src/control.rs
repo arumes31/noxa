@@ -36,8 +36,9 @@ pub const MAX_CONTROL_ENVELOPE_BYTES: usize = 12 << 10;
 /// senders' controls to that device.
 pub const MAX_PENDING_CONTROLS: usize = 64;
 
-/// A control copy still pending this many seconds after its manifest
-/// deadline is cleared by server maintenance.
+/// A control copy that opened a device-pair session and is still pending this
+/// many seconds after its manifest deadline is cleared by server maintenance.
+/// Other controls are cleared as soon as no receiver can use them any more.
 pub const CONTROL_PENDING_TTL: i64 = 86400;
 
 /// Keeps epochs safe for JavaScript (both clients accept the same range).

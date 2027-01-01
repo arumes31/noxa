@@ -890,6 +890,7 @@ struct MemOlm {
     bundles: Mutex<HashMap<(String, String), OlmBundle>>,
     delivered_on_finalize: Mutex<Vec<OlmDeliveredDevice>>,
     next_error: Mutex<Option<BackendError>>,
+    control_sweeps: AtomicUsize,
 }
 
 #[async_trait]
@@ -960,6 +961,11 @@ impl OlmDirectoryStore for MemOlm {
 
 #[async_trait]
 impl OlmAdmissionStore for MemOlm {
+    async fn expire_pending_olm_controls(&self) -> Result<i64, BackendError> {
+        self.control_sweeps.fetch_add(1, Ordering::SeqCst);
+        Ok(0)
+    }
+
     async fn olm_snapshot(
         &self,
         _source: &OlmSource,
@@ -5010,4 +5016,22 @@ async fn coderabbit_resume_reinstate_rejects_entries_revoked_while_checked_out()
         resume.claim(&tok3, &binding3).is_none(),
         "revoked account entry must not be reinstated"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn useless_voice_keys_are_cleared_every_minute() {
+    let olm = Arc::new(MemOlm::default());
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            olm_admission: Some(olm.clone()),
+            ..Default::default()
+        },
+    );
+    let maintained = Arc::clone(&server);
+    let task = tokio::spawn(async move { maintained.maintain_device_expiry().await });
+    tokio::time::sleep(Duration::from_secs(185)).await;
+    assert_eq!(olm.control_sweeps.load(Ordering::SeqCst), 3);
+    let _ = server.close().await;
+    task.await.unwrap();
 }

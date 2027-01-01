@@ -322,6 +322,18 @@ pub struct ClientUiBridge {
     quiet_update_check_in_flight: bool,
     update_check_seq: u64,
     auto_install_download_active: bool,
+    /// When the countdown before an automatic installation ends.
+    auto_install_at: Option<std::time::Instant>,
+    /// An automatic installation waits for another dialog until then.
+    auto_install_waits_until: Option<std::time::Instant>,
+    /// A restart waits for another dialog until then.
+    restart_dialog_deadline: Option<std::time::Instant>,
+    /// The running check follows a recommendation of the server.
+    update_recommended: bool,
+    /// The loading or staged update restarts without a countdown.
+    update_unattended: bool,
+    /// The session could not be captured for a restart in a voice channel.
+    update_capture_failed: bool,
     periodic_update_hours: Option<i32>,
     next_periodic_update_check: Option<std::time::Instant>,
     settings_snapshot: Arc<Mutex<Settings>>,
@@ -823,6 +835,12 @@ impl ClientUiBridge {
             quiet_update_check_in_flight: false,
             update_check_seq: 0,
             auto_install_download_active: false,
+            auto_install_at: None,
+            auto_install_waits_until: None,
+            restart_dialog_deadline: None,
+            update_recommended: false,
+            update_unattended: false,
+            update_capture_failed: false,
             periodic_update_hours: None,
             next_periodic_update_check: None,
             settings_snapshot,
@@ -1169,6 +1187,7 @@ impl ClientUiBridge {
         }
         self.poll_waiting_sign_in();
         // After the events: one of them may be the close or call that stops it.
+        self.poll_auto_install();
         self.poll_update_restart();
         self.pump_activity();
         self.pump_cues();
@@ -1219,6 +1238,12 @@ impl ClientUiBridge {
     /// Cleanly shuts down the underlying `App`, desktop controllers, and in-flight
     /// worker tasks.
     pub async fn shutdown(&mut self) {
+        // The next version already runs with what was captured before its start.
+        if self.cues.updating
+            && let Err(error) = self.save_update_views()
+        {
+            tracing::warn!(%error, "the last changes are not handed to the next version");
+        }
         if let Some(hooks) = &self.e2ee_hooks {
             hooks.trust_store().confirmations().shut_down();
         }
