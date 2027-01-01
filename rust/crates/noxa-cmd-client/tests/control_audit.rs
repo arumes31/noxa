@@ -305,7 +305,7 @@ controls! {
     UiAction::RefreshScreenShareSources, UiAction::RefreshScreenShareSources, |c| ui(c).screen_share_picker.sources = vec![ScreenShareSourceItem {
         id: text("old"), ..Default::default()
     }], Changes("ui.screen_share_picker.sources");
-    UiAction::StartScreenShare { .. }, UiAction::StartScreenShare { source_id: text("monitor:0"), audio: Default::default(), quality: Default::default(), ceiling: 0 }, none, Elsewhere(WITH_DATABASE);
+    UiAction::StartScreenShare { .. }, UiAction::StartScreenShare { source_id: text("monitor:0"), audio: Default::default(), quality: Default::default(), ceiling: 0, region: None }, none, Elsewhere(WITH_DATABASE);
     UiAction::StopScreenShare, UiAction::StopScreenShare, none, Elsewhere(WITH_DATABASE);
     UiAction::ToggleLowBandwidth, UiAction::ToggleLowBandwidth, none, Sends(MSG_VIDEO_QUALITY);
     UiAction::DisconnectVoice, UiAction::DisconnectVoice, none, Sends(MSG_JOIN_CHANNEL);

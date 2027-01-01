@@ -4,7 +4,7 @@ use std::fmt;
 
 use noxa_client::Settings;
 use noxa_client::app::SavedMessageReference;
-use noxa_client::desktop::AudioMode;
+use noxa_client::desktop::{AudioMode, Region};
 use noxa_client_video::quality::SharePreset;
 
 use super::admin::AdminTab;
@@ -177,6 +177,8 @@ pub enum UiAction {
         quality: SharePreset,
         /// Bits per second; 0 is automatic.
         ceiling: i64,
+        /// The part of a screen, in fractions of it.
+        region: Option<Region>,
     },
     StopScreenShare,
     ToggleLowBandwidth,
@@ -546,12 +548,14 @@ impl fmt::Debug for UiAction {
                 audio,
                 quality,
                 ceiling,
+                region,
             } => f
                 .debug_struct("StartScreenShare")
                 .field("source_id", source_id)
                 .field("audio", audio)
                 .field("quality", quality)
                 .field("ceiling", ceiling)
+                .field("region", region)
                 .finish(),
             Self::StopScreenShare => f.write_str("StopScreenShare"),
             Self::ToggleLowBandwidth => f.write_str("ToggleLowBandwidth"),

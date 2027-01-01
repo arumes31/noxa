@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use noxa_client::app::ContactVerification;
-use noxa_client::desktop::AudioMode;
+use noxa_client::desktop::{AudioMode, Region};
 use noxa_client_video::RgbaFrame;
 use noxa_client_video::quality::SharePreset;
 use serde::{Deserialize, Serialize};
@@ -231,11 +231,28 @@ pub struct ScreenShareSourceItem {
     pub app_name: String,
     pub is_display: bool,
     pub primary: bool,
+    /// It covers its screen, as a running game does.
+    pub game: bool,
     pub width: u32,
     pub height: u32,
     /// Optional decoded RGBA8 thumbnail `(width, height, pixels)` for preview cards.
     #[serde(skip)]
     pub thumbnail_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// A large picture of the chosen source.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SharePreview {
+    pub source_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for SharePreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}x{}", self.source_id, self.width, self.height)
+    }
 }
 
 /// State for the Screen Share source picker modal (`DialogState::ScreenSharePicker`).
@@ -244,7 +261,14 @@ pub struct ScreenSharePickerState {
     pub loading: bool,
     pub sources: Vec<ScreenShareSourceItem>,
     pub selected_source_id: Option<String>,
+    /// The sound with a whole screen.
     pub audio: AudioMode,
+    /// The sound with a window; its own one until the user says otherwise.
+    pub window_audio: Option<AudioMode>,
+    /// The part of the screen to share.
+    pub region: Option<Region>,
+    #[serde(skip)]
+    pub preview: Option<SharePreview>,
     #[serde(skip)]
     pub quality: SharePreset,
     /// Bits per second; 0 is automatic.
@@ -254,4 +278,23 @@ pub struct ScreenSharePickerState {
     /// so cached GPU thumbnail textures are invalidated cleanly.
     #[serde(skip)]
     pub scan_gen: u64,
+}
+
+impl ScreenSharePickerState {
+    #[must_use]
+    pub fn chosen(&self) -> Option<&ScreenShareSourceItem> {
+        let id = self.selected_source_id.as_ref()?;
+        self.sources.iter().find(|s| s.id == *id)
+    }
+
+    /// The sound that goes with the chosen source.
+    #[must_use]
+    pub fn sound(&self) -> AudioMode {
+        match self.chosen() {
+            Some(s) if !s.is_display => self.window_audio.unwrap_or(AudioMode::Application),
+            // A whole screen has no window whose sound could be taken.
+            _ if self.audio == AudioMode::Application => AudioMode::None,
+            _ => self.audio,
+        }
+    }
 }

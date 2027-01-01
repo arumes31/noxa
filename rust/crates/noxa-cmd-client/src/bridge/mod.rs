@@ -38,6 +38,7 @@ mod reconnect;
 mod roles;
 mod saved_messages;
 mod settings;
+mod share_picker;
 mod speech;
 mod subscriptions;
 mod tabs;
@@ -442,6 +443,7 @@ pub struct ClientUiBridge {
     shown_call: Option<String>,
     /// How loud the shared sounds are, as told to the voice session last.
     stage_gains: HashMap<String, f32>,
+    share_scan: share_picker::PickerScan,
     /// The channel this user asked to join, in which tab and when.
     join_intent: Option<(String, i64, std::time::Instant)>,
     /// The safety number of the running call while a dialog shows it.
@@ -925,6 +927,7 @@ impl ClientUiBridge {
             tested: None,
             shown_call: None,
             stage_gains: HashMap::new(),
+            share_scan: share_picker::PickerScan::default(),
             join_intent: None,
             comparing_call: None,
             ptt_pointer: false,
@@ -1185,6 +1188,7 @@ impl ClientUiBridge {
         self.pump_cues();
         self.watch_push_to_talk();
         self.poll_voice();
+        self.poll_share_picker();
         // After the voice: it says whether a call still rings.
         self.pump_focus();
         self.watch_mic_check();

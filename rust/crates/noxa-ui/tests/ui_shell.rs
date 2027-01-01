@@ -7868,11 +7868,16 @@ fn the_screen_picker_asks_for_what_was_chosen() {
     let mut shell = NoxaUiShell::default();
     let mut state = sample_workspace_state(2);
     state.dialog = DialogState::ScreenSharePicker;
+    let call = state.servers[0].active_call.as_mut().unwrap();
+    call.screen_sharing = false;
     let picker = &mut state.screen_share_picker;
     picker.sources = vec![noxa_ui::ScreenShareSourceItem {
         id: "monitor:0".to_owned(),
         title: "Screen 1".to_owned(),
         is_display: true,
+        width: 1920,
+        height: 1080,
+        thumbnail_rgba: Some((16, 9, vec![255; 16 * 9 * 4])),
         ..Default::default()
     }];
     picker.selected_source_id = Some("monitor:0".to_owned());
@@ -7882,14 +7887,20 @@ fn the_screen_picker_asks_for_what_was_chosen() {
     picker.ceiling = 4_000_000;
     let raw = raw_input_sized(size.0, size.1);
     run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let at = find_ak_node_rect(&out, "Select an area").expect("the area");
+    click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let region = state.screen_share_picker.region.clone();
+    assert!(region.is_some());
     let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
     let at = find_ak_node_rect(&out, "Share").expect("the button");
     let (_, actions) = click_at(&ctx, &mut shell, &mut state, at.center(), size);
     let wanted = UiAction::StartScreenShare {
         source_id: "monitor:0".to_owned(),
-        audio: AudioMode::System,
+        audio: AudioMode::None,
         quality: SharePreset::Qhd,
         ceiling: 4_000_000,
+        region,
     };
     assert!(actions.contains(&wanted), "{actions:?}");
     assert_eq!(state.dialog, DialogState::None);

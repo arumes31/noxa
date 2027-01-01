@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use noxa_client::desktop::{
     AudioMode, AudioPacket, Camera, CaptureConfig, CaptureError, MonitorTarget, NativeAudioSession,
-    NativeCaptureBackend, NativeCaptureSession, Source, audio_plan,
+    NativeCaptureBackend, NativeCaptureSession, Region, Source, audio_plan,
 };
 use noxa_client::settings::Settings;
 use noxa_client_media::quality::Level;
@@ -20,6 +20,7 @@ use noxa_client_video::{
 };
 use noxa_netproto::MediaLimits;
 
+use super::share_picker;
 use super::voice_session::lock;
 
 /// Takes the encoded pictures of a source.
@@ -123,24 +124,25 @@ pub(super) struct OwnScreen {
 
 impl OwnScreen {
     /// `id` is one of the picker. `None`: there is no such window or screen
-    /// (any more), or the quality is out of range.
+    /// (any more), or the quality is out of range. `region` is the part of a
+    /// screen to show.
     pub(super) fn new(
         capture: Arc<dyn NativeCaptureBackend>,
         id: &str,
         preset: SharePreset,
         ceiling: i64,
         audio: AudioMode,
+        region: Option<Region>,
     ) -> Option<Self> {
         share_target(preset, ceiling, MediaLimits::default())?;
-        let (mut source, mut exe, mut monitor) = (Source::default(), None, None);
-        if let Some(handle) = id.strip_prefix("window:") {
-            source.window = handle.parse().ok().filter(|handle| *handle != 0)?;
+        let (mut source, mut exe, mut monitor) = (share_picker::source(id)?, None, None);
+        if source.window != 0 {
             let mut windows = capture.windows().into_iter();
             exe = Some(windows.find(|w| w.handle == source.window)?.exe);
         } else {
-            source.monitor = id.strip_prefix("monitor:")?.parse().ok()?;
             let mut monitors = capture.monitors().into_iter();
             monitor = Some(monitors.find(|m| m.index == source.monitor)?);
+            source.region = region;
         }
         Some(Self {
             capture,
@@ -310,8 +312,9 @@ mod tests {
             _: Box<dyn Fn(noxa_client::desktop::CapturedFrame) + Send + Sync>,
         ) -> Result<Box<dyn NativeCaptureSession>, CaptureError> {
             Err(CaptureError::Backend(format!(
-                "{} {} {}x{} {}",
+                "{} {} {} {}x{} {}",
                 config.source.window,
+                config.source.region.map_or(0.0, |r| r.width),
                 config.source.monitor,
                 config.max_width,
                 config.max_height,
@@ -341,7 +344,7 @@ mod tests {
 
     fn screen(computer: &Arc<Computer>, id: &str, audio: AudioMode) -> Option<OwnScreen> {
         let capture = Arc::clone(computer) as Arc<dyn NativeCaptureBackend>;
-        OwnScreen::new(capture, id, SharePreset::Hd, 0, audio)
+        OwnScreen::new(capture, id, SharePreset::Hd, 0, audio, None)
     }
 
     fn opened(screen: &OwnScreen) -> CaptureError {
@@ -361,8 +364,17 @@ mod tests {
         assert!(screen(&computer, "monitor:1", AudioMode::None).is_none());
         assert!(screen(&computer, "camera:0", AudioMode::None).is_none());
         let share = screen(&computer, "window:7", AudioMode::None).unwrap();
-        let asked = CaptureError::Backend("7 0 1920x1080 true".to_owned());
+        let asked = CaptureError::Backend("7 0 0 1920x1080 true".to_owned());
         assert_eq!(opened(&share), asked);
+        let part = Region {
+            width: 0.5,
+            ..Region::default()
+        };
+        let capture = Arc::clone(&computer) as Arc<dyn NativeCaptureBackend>;
+        let (preset, audio) = (SharePreset::Hd, AudioMode::None);
+        let share_part = OwnScreen::new(capture, "monitor:0", preset, 0, audio, Some(part));
+        let asked = CaptureError::Backend("0 0.5 0 1920x1080 true".to_owned());
+        assert_eq!(opened(&share_part.unwrap()), asked);
         // Windows gives the number of a closed window to another one.
         lock(&computer.windows)[0].exe = "mail.exe".to_owned();
         assert_eq!(opened(&share), CaptureError::SourceClosed);

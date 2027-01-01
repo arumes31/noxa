@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use noxa_client::app::ContactVerification;
-use noxa_client::desktop::{AudioMode, GamingOverlaySnapshot, GamingOverlaySpeaker, Source};
+use noxa_client::desktop::{AudioMode, GamingOverlaySnapshot, GamingOverlaySpeaker, Region};
 use noxa_client::runtime::set_video_quality;
 use noxa_client::settings::Settings;
 use noxa_client_audio::{ActivationMode, AudioFlow, MicCheckMode};
@@ -14,9 +14,9 @@ use noxa_client_media::{MediaReason, Slot};
 use noxa_client_video::quality::SharePreset;
 use noxa_ui::{
     ActiveCallState, AudioDeviceItem, CallConnectionPhase, CenterViewMode, ComposerScope,
-    ConfirmDialogState, DialogState, MicCheckPhase, SafetyNumberTarget, ScreenShareSourceItem,
-    SettingsTab, SpeechLocale, StageLayout, StreamQuality, StreamWatch, ToastTone, UiAction,
-    VideoTileKind, VideoTileState, VoiceAction, VoiceDiagnosticsSummary,
+    ConfirmDialogState, DialogState, MicCheckPhase, SafetyNumberTarget, SettingsTab, SpeechLocale,
+    StageLayout, StreamQuality, StreamWatch, ToastTone, UiAction, VideoTileKind, VideoTileState,
+    VoiceAction, VoiceDiagnosticsSummary,
 };
 use serde_json::Value;
 
@@ -322,34 +322,6 @@ impl ClientUiBridge {
             &error,
             ToastTone::Error,
         );
-    }
-
-    pub(super) fn outcome_screen_share_sources_loaded(
-        &mut self,
-        scan_gen: u64,
-        sources: Vec<ScreenShareSourceItem>,
-        error: Option<String>,
-    ) {
-        let picker = &mut self.ui_state.screen_share_picker;
-        if picker.scan_gen != scan_gen {
-            return;
-        }
-        picker.loading = false;
-        picker.error = error;
-        picker.sources = sources;
-        picker.scan_gen = picker.scan_gen.wrapping_add(1);
-        if picker
-            .selected_source_id
-            .as_ref()
-            .is_none_or(|sel| !picker.sources.iter().any(|s| &s.id == sel))
-        {
-            picker.selected_source_id = picker
-                .sources
-                .iter()
-                .find(|s| s.is_display && s.primary)
-                .or_else(|| picker.sources.first())
-                .map(|s| s.id.clone());
-        }
     }
 
     pub(super) fn action_join_voice_channel(&mut self, channel_id: i64, already_toggled: bool) {
@@ -746,18 +718,8 @@ impl ClientUiBridge {
         if call.is_some_and(|c| c.screen_sharing) {
             self.ask_to_stop(Slot::Screen);
         } else {
-            self.ui_state.dialog = DialogState::ScreenSharePicker;
-            self.action_refresh_screen_share_sources();
+            self.open_share_picker(false);
         }
-    }
-
-    pub(super) fn action_refresh_screen_share_sources(&mut self) {
-        self.ui_state.screen_share_picker.loading = true;
-        self.ui_state.screen_share_picker.error = None;
-        self.ui_state.screen_share_picker.sources.clear();
-        self.ui_state.screen_share_picker.scan_gen =
-            self.ui_state.screen_share_picker.scan_gen.wrapping_add(1);
-        self.spawn_screen_share_source_scan();
     }
 
     pub(super) fn action_start_screen_share(
@@ -766,6 +728,7 @@ impl ClientUiBridge {
         audio: AudioMode,
         quality: SharePreset,
         ceiling: i64,
+        region: Option<Region>,
     ) {
         if !self.native_capture.supported() {
             self.push_toast(
@@ -776,7 +739,8 @@ impl ClientUiBridge {
             return;
         }
         let capture = Arc::clone(&self.native_capture);
-        let Some(screen) = OwnScreen::new(capture, source_id, quality, ceiling, audio) else {
+        let Some(screen) = OwnScreen::new(capture, source_id, quality, ceiling, audio, region)
+        else {
             self.push_toast(
                 "Screen sharing",
                 "This window or screen is gone. Choose another one.",
@@ -784,6 +748,8 @@ impl ClientUiBridge {
             );
             return;
         };
+        self.remember_shared_source(source_id);
+        self.forget_share_sources();
         self.share_video(Slot::Screen, Some(Arc::new(screen)));
     }
 
@@ -1681,105 +1647,6 @@ impl ClientUiBridge {
         self.voice_seq_by_tab.insert(tab_id.to_owned(), seq);
         self.committed_voice
             .insert(tab_id.to_owned(), (voice_channel_id, active_call));
-    }
-
-    fn spawn_screen_share_source_scan(&mut self) {
-        let scan_gen = self.ui_state.screen_share_picker.scan_gen;
-        let capture = Arc::clone(&self.native_capture);
-        let tx = self.event_tx.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        let _ = self.spawn_task(async move {
-            let (sources, error) = tokio::task::spawn_blocking(move || {
-                if !capture.supported() {
-                    return (
-                        Vec::new(),
-                        Some("Screen capture is not supported on this platform.".to_owned()),
-                    );
-                }
-                let monitors = capture.monitors();
-                let windows = capture.windows();
-                let mut req_sources = Vec::with_capacity(monitors.len() + windows.len());
-                for m in &monitors {
-                    req_sources.push(Source {
-                        monitor: m.index,
-                        ..Default::default()
-                    });
-                }
-                for w in &windows {
-                    req_sources.push(Source {
-                        window: w.handle,
-                        ..Default::default()
-                    });
-                }
-                let thumbs =
-                    capture.thumbnails(&req_sources, 320, 180, std::time::Duration::from_secs(2));
-                let mut items = Vec::with_capacity(monitors.len() + windows.len());
-                for m in monitors {
-                    let key = Source {
-                        monitor: m.index,
-                        ..Default::default()
-                    };
-                    let rgba = thumbs
-                        .get(&key)
-                        .and_then(|jpg| noxa_client_win32::decode_thumbnail_jpeg_rgba(jpg));
-                    items.push(ScreenShareSourceItem {
-                        id: format!("monitor:{}", m.index),
-                        title: if m.primary {
-                            format!("Display {} (Primary)", m.index + 1)
-                        } else {
-                            format!("Display {}", m.index + 1)
-                        },
-                        app_name: String::new(),
-                        is_display: true,
-                        primary: m.primary,
-                        width: u32::try_from(m.width.max(0)).unwrap_or(0),
-                        height: u32::try_from(m.height.max(0)).unwrap_or(0),
-                        thumbnail_rgba: rgba,
-                    });
-                }
-                for w in windows {
-                    let key = Source {
-                        window: w.handle,
-                        ..Default::default()
-                    };
-                    let rgba = thumbs
-                        .get(&key)
-                        .and_then(|jpg| noxa_client_win32::decode_thumbnail_jpeg_rgba(jpg));
-                    items.push(ScreenShareSourceItem {
-                        id: format!("window:{}", w.handle),
-                        title: if w.title.is_empty() {
-                            w.exe.clone()
-                        } else {
-                            w.title
-                        },
-                        app_name: w.exe,
-                        is_display: false,
-                        primary: false,
-                        width: 0,
-                        height: 0,
-                        thumbnail_rgba: rgba,
-                    });
-                }
-                (items, None)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                (
-                    Vec::new(),
-                    Some(format!("Failed to list capture sources: {e}")),
-                )
-            });
-            let _ = tx
-                .send(BridgeEvent::AsyncOutcome(
-                    BridgeAsyncOutcome::ScreenShareSourcesLoaded {
-                        scan_gen,
-                        sources,
-                        error,
-                    },
-                ))
-                .await;
-            wake_repaint(&repaint);
-        });
     }
 
     pub(super) fn sync_voice_controllers(&self) {

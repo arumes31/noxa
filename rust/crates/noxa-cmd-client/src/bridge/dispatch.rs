@@ -349,11 +349,9 @@ impl ClientUiBridge {
             } => {
                 self.outcome_conversation_history_loaded(tab_id, conversation_id, before_id, result)
             }
-            BridgeAsyncOutcome::ScreenShareSourcesLoaded {
-                scan_gen,
-                sources,
-                error,
-            } => self.outcome_screen_share_sources_loaded(scan_gen, sources, error),
+            BridgeAsyncOutcome::ScreenShareSourcesLoaded { scan_gen, found } => {
+                self.outcome_screen_share_sources_loaded(scan_gen, *found)
+            }
             BridgeAsyncOutcome::ReconnectTimerFired { tab_id, attempt } => {
                 self.outcome_reconnect_timer_fired(tab_id, attempt)
             }
@@ -673,7 +671,8 @@ impl ClientUiBridge {
                 audio,
                 quality,
                 ceiling,
-            } => self.action_start_screen_share(&source_id, audio, quality, ceiling),
+                region,
+            } => self.action_start_screen_share(&source_id, audio, quality, ceiling, region),
             UiAction::StopScreenShare => self.share_video(Slot::Screen, None),
             UiAction::ToggleLowBandwidth => self.action_toggle_low_bandwidth(),
             UiAction::DisconnectVoice => self.action_disconnect_voice(),
