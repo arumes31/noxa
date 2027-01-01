@@ -7438,6 +7438,16 @@ fn server_info_client_info_and_server_deafen_ui() {
         has_painted_text(&ci_out, "Hidden (requires remote address permission)"),
         "empty IP must show permission notice"
     );
+    for (loading, error) in [(true, None), (false, Some("no answer".to_owned()))] {
+        (ws.client_info.loading, ws.client_info.error) = (loading, error);
+        let out = settle_frame(&ctx, &mut shell, &mut ws);
+        assert!(!has_painted_text(
+            &out,
+            "Hidden (requires remote address permission)"
+        ));
+    }
+    (ws.client_info.loading, ws.client_info.error) = (false, None);
+    let ci_out = settle_frame(&ctx, &mut shell, &mut ws);
     assert!(has_painted_text(&ci_out, "0.5 %"));
     assert!(has_painted_text(&ci_out, "35 ms avg (target 30 ms)"));
     let save_note_rect = find_button_rect(&ci_out, "Save").expect("Save local note button");

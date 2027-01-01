@@ -85,8 +85,12 @@ pub struct VoiceNetwork {
     pub jitter_ms: f32,
     pub loss_in_pct: f32,
     pub loss_out_pct: f32,
-    pub kbps_in: u32,
-    pub kbps_out: u32,
+    /// Our microphone only; `None` until it was measured.
+    #[serde(default)]
+    pub mic_loss_out_pct: Option<f32>,
+    /// `None` until they were measured.
+    pub kbps_in: Option<u32>,
+    pub kbps_out: Option<u32>,
     /// "host", "srflx", "prflx" or "relay"; empty without a path.
     pub path: String,
     pub relayed: bool,

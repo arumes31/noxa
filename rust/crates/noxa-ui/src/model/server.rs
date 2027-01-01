@@ -237,6 +237,9 @@ pub struct ServerTabState {
     pub voice_channel_id: i64,
     pub active_dm_id: Option<String>,
     pub selected_member_uid: Option<String>,
+    /// Which session of that account; one that left gives way to another.
+    #[serde(default)]
+    pub selected_member_client: String,
     pub channel_filter: String,
     #[serde(default)]
     pub tree_tools_open: bool,
@@ -343,6 +346,15 @@ pub struct ServerTabState {
 }
 
 impl ServerTabState {
+    pub fn selected_member(&self) -> Option<&MemberEntry> {
+        let uid = self.selected_member_uid.as_deref()?;
+        let mut sessions = self.members.iter().filter(|m| m.unique_id == uid);
+        let first = sessions.clone().next();
+        sessions
+            .find(|m| m.client_id == self.selected_member_client)
+            .or(first)
+    }
+
     /// The tab came into view: its badge starts again from zero.
     pub fn clear_unread(&mut self) {
         self.unread_count = 0;

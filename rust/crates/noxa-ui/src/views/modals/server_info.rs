@@ -401,8 +401,8 @@ fn render_your_connection(
             );
             let (rate_in, rate_out) = if in_voice {
                 (
-                    format_bitrate(Some(u64::from(voice_net.kbps_in) * 1000)),
-                    format_bitrate(Some(u64::from(voice_net.kbps_out) * 1000)),
+                    format_bitrate(voice_net.kbps_in.map(|k| u64::from(k) * 1000)),
+                    format_bitrate(voice_net.kbps_out.map(|k| u64::from(k) * 1000)),
                 )
             } else {
                 (copy::DASH.to_owned(), copy::DASH.to_owned())

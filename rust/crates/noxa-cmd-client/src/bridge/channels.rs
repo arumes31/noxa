@@ -1025,6 +1025,8 @@ impl ClientUiBridge {
             m.nickname = nickname;
             m.voice_channel_id = channel_id;
             m.presence = PresenceStatus::Online;
+            // Older servers count from zero again when a session resumes.
+            m.voice_revision = 0;
         } else {
             let initials = initials_of(&nickname);
             srv.members.push(MemberEntry {

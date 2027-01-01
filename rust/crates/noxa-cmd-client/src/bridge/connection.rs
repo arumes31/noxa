@@ -245,6 +245,10 @@ impl ClientUiBridge {
             srv.latency_ms = None;
             srv.active_call = None;
             srv.voice_channel_id = 0;
+            // The next session may be with a server that counts from zero.
+            for member in &mut srv.members {
+                member.voice_revision = 0;
+            }
             // `disconnected` follows `tab_disconnected`; the attempt counter and
             // countdown already on screen must survive it.
             if !auto_reconnect && !srv.reconnecting {

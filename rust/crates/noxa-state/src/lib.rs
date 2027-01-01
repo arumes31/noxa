@@ -821,6 +821,14 @@ impl Manager {
         }
     }
 
+    /// Carries the revision of a parked session over to the one that resumes it:
+    /// others ignore a mute or deafen with a lower one than they saw.
+    pub fn raise_voice_revision(&self, client_id: &str, by: i64) {
+        if let Some(c) = self.inner.write().expect("lock").clients.get_mut(client_id) {
+            c.voice_revision += by;
+        }
+    }
+
     pub fn set_server_voice_state(
         &self,
         client_id: &str,
