@@ -132,11 +132,12 @@ export async function reviewCertificateChange(status) {
 
 /**
  * Asks to trust a contact's changed identity, showing the safety number with
- * the key a confirmation pins (dm.trustNewIdentity). Resolves true to trust.
+ * the key a confirmation pins (dm.trustNewIdentity). With a damaged saved key
+ * nobody knows whether it changed. Resolves true to trust.
  */
-export async function confirmIdentityChange(name, number) {
+export async function confirmIdentityChange(name, number, damaged) {
     const body = [t("dm.trustBody", { name }), h("br"), h("span", { class: "mono trust-number" }, t("dm.trustNumber", { number }))];
-    return (await sheet(t("dm.trustTitle"), body, [{ label: t("dm.trust"), value: true, primary: true }, { label: t("link.cancel"), value: false }])) === true;
+    return (await sheet(t(damaged ? "dm.useKeyTitle" : "dm.trustTitle", { name }), body, [{ label: t(damaged ? "dm.useKey" : "dm.trust"), value: true, primary: true }, { label: t("link.cancel"), value: false }])) === true;
 }
 
 /** A blocked sender's message, folded; Show calls onShow. */

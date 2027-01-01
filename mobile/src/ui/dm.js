@@ -190,7 +190,7 @@ export function renderDM(root, peer) {
             return;
         }
         deviceNotice.replaceChildren(h("div", { class: "device-notice", role: "status" },
-            h("span", {}, t("dm.newDevice", { name })),
+            h("span", {}, t(contact.restored ? "dm.pinRestored" : "dm.newDevice", { name, count: contact.devices.length })),
             h("button", { class: "btn btn-small", type: "button", onclick: async () => {
                 await dm.acknowledgeDevices(peer).catch(() => {});
                 deviceNotice.replaceChildren();
@@ -208,8 +208,8 @@ export function renderDM(root, peer) {
                 const safety = await pairSafety(session.uniqueID, own.signingKey, peer, contact.offeredKey);
                 setNotice(own.block ? t(`dm.error.${own.block.code}`) : t(contact.damaged ? "dm.pinDamaged" : "dm.identityChanged", { name }), safety && h("button", { class: "btn", onclick: async () => {
                     // The sheet shows the number of exactly the key that is pinned on confirm.
-                    if (await confirmIdentityChange(name, safety.number)) { await dm.trustNewIdentity(peer, contact.offeredKey); checkTrust(); }
-                } }, t("dm.trust")));
+                    if (await confirmIdentityChange(name, safety.number, contact.damaged)) { await dm.trustNewIdentity(peer, contact.offeredKey); checkTrust(); }
+                } }, t(contact.damaged ? "dm.useKey" : "dm.trust")));
             } else if (!contact.devices.length) {
                 setNotice(t("dm.unavailable", { name }));
             } else if (own.block) {
