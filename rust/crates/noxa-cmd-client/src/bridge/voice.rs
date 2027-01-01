@@ -15,8 +15,9 @@ use noxa_client_video::quality::SharePreset;
 use noxa_ui::{
     ActiveCallState, AudioDeviceItem, CallConnectionPhase, CenterViewMode, ComposerScope,
     ConfirmDialogState, DialogState, MemberEntry, MicCheckPhase, OwnShareStatus,
-    SafetyNumberTarget, SettingsTab, SpeechLocale, StageLayout, StreamQuality, StreamWatch,
-    ToastTone, UiAction, VideoTileKind, VideoTileState, VoiceAction, VoiceDiagnosticsSummary,
+    SafetyNumberTarget, ServerTabState, SettingsTab, SpeechLocale, StageLayout, StreamQuality,
+    StreamWatch, ToastTone, UiAction, VideoTileKind, VideoTileState, VoiceAction,
+    VoiceDiagnosticsSummary,
 };
 use serde_json::Value;
 
@@ -967,12 +968,6 @@ impl ClientUiBridge {
         {
             tile.quality = quality;
         }
-        let quality = match quality {
-            StreamQuality::Auto => "default",
-            StreamQuality::High1080p60 => "high",
-            StreamQuality::Medium720p60 => "mid",
-            StreamQuality::Low480p30 | StreamQuality::LowBandwidth => "low",
-        };
         if let Some(key) = stream_of(&tile_id) {
             self.voice.send(Command::StreamQuality(key, quality));
         }
@@ -1432,7 +1427,7 @@ impl ClientUiBridge {
     fn show_videos(&mut self, status: &VoiceStatus) {
         let window = !self.host.is_hidden() && !self.host.is_minimized();
         let active = self.ui_state.active_server().map(|s| s.tab_id.clone());
-        let mut gains = HashMap::new();
+        let (mut gains, mut focus) = (HashMap::new(), None);
         let settings = lock(&self.settings_snapshot);
         for srv in &mut self.ui_state.servers {
             let here = srv.tab_id == status.tab;
@@ -1499,6 +1494,7 @@ impl ClientUiBridge {
                     retry: video.retry,
                     viewers: video.viewers.clone(),
                     qualities: video.qualities,
+                    quality: video.quality,
                     muted: settings.muted_share_users.contains(&video.user),
                     volume: (video.kind == VideoTileKind::ScreenShare && !video.user.is_empty())
                         .then(|| {
@@ -1518,12 +1514,17 @@ impl ClientUiBridge {
             }
             if here {
                 gains = stage_gains(&srv.video_tiles);
+                focus = large_stream(srv);
             }
         }
         drop(settings);
         if gains != self.stage_gains {
             self.stage_gains.clone_from(&gains);
             self.voice.send(Command::StageGains(gains));
+        }
+        if focus != self.stage_focus {
+            self.stage_focus.clone_from(&focus);
+            self.voice.send(Command::StreamFocus(focus));
         }
     }
 
@@ -1791,6 +1792,16 @@ pub(super) fn stream_of(tile_id: &str) -> Option<Key> {
     Some((client.to_owned(), Slot::parse(slot)?))
 }
 
+/// The one large picture of the focus layout, as the stage picks it.
+fn large_stream(srv: &ServerTabState) -> Option<Key> {
+    let tiles = &srv.video_tiles;
+    if srv.stage_layout != StageLayout::Focus || tiles.len() < 2 {
+        return None;
+    }
+    let focused = tiles.iter().find(|t| t.focused).or(tiles.first());
+    stream_of(&focused?.id)
+}
+
 /// With several streams only one shared sound plays fully: the chosen one, or
 /// that of the tile in the focus.
 fn stage_gains(tiles: &[VideoTileState]) -> HashMap<String, f32> {
@@ -1809,7 +1820,6 @@ fn stage_gains(tiles: &[VideoTileState]) -> HashMap<String, f32> {
 
 #[cfg(test)]
 mod tests {
-    use noxa_ui::{MemberEntry, ServerTabState};
     use serde_json::json;
 
     use super::*;
@@ -2149,6 +2159,7 @@ mod tests {
             fps: 0.0,
             bitrate: 0,
             qualities: false,
+            quality: StreamQuality::Auto,
             screen: None,
         }
     }
@@ -2260,5 +2271,14 @@ mod tests {
         tiles[0].audio_source = true;
         assert_eq!(stage_gains(&tiles), ducked("b"));
         assert!(stage_gains(&tiles[2..]).is_empty());
+
+        let mut srv = ServerTabState {
+            video_tiles: tiles,
+            ..ServerTabState::default()
+        };
+        srv.stage_layout = StageLayout::Grid;
+        assert_eq!(large_stream(&srv), None);
+        srv.stage_layout = StageLayout::Focus;
+        assert_eq!(large_stream(&srv), Some(("b".to_owned(), Slot::Screen)));
     }
 }

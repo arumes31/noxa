@@ -39,8 +39,8 @@ use noxa_netproto::{
     PositionUpdate, VideoStreamResult, VoiceIceTransport, VoiceTelemetry, WebRTCOffer, decode,
 };
 use noxa_ui::{
-    AudioDeviceItem, CallConnectionPhase, MicCheckPhase, MicrophoneState, ToastTone, VoiceNetwork,
-    VoiceUiState,
+    AudioDeviceItem, CallConnectionPhase, MicCheckPhase, MicrophoneState, StreamQuality, ToastTone,
+    VoiceNetwork, VoiceUiState,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -125,7 +125,9 @@ pub(super) enum Command {
     EndCall(String),
     /// Starts, repeats or stops watching a camera or screen.
     Watch(Key, bool),
-    StreamQuality(Key, &'static str),
+    StreamQuality(Key, StreamQuality),
+    /// The stream that is shown large.
+    StreamFocus(Option<Key>),
     /// How loud the shared sound of each client is, 1 if absent.
     StageGains(HashMap<String, f32>),
     /// The user's own camera or screen; without one it ends.
@@ -834,7 +836,11 @@ impl Actor {
                 }
             }
             Command::Watch(key, active) => self.watch_stream(&key, active),
-            Command::StreamQuality(key, quality) => self.stream_quality(&key, quality),
+            Command::StreamQuality(key, quality) => self.stream_quality(key, quality),
+            Command::StreamFocus(key) => {
+                self.videos.focus = key;
+                self.sync_qualities();
+            }
             Command::StageGains(gains) => {
                 self.videos.gains = gains;
                 self.sync_sources();

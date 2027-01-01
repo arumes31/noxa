@@ -443,6 +443,8 @@ pub struct ClientUiBridge {
     shown_call: Option<String>,
     /// How loud the shared sounds are, as told to the voice session last.
     stage_gains: HashMap<String, f32>,
+    /// The stream shown large, as told to it last.
+    stage_focus: Option<voice_video::Key>,
     share_scan: share_picker::PickerScan,
     /// The channel this user asked to join, in which tab and when.
     join_intent: Option<(String, i64, std::time::Instant)>,
@@ -927,6 +929,7 @@ impl ClientUiBridge {
             tested: None,
             shown_call: None,
             stage_gains: HashMap::new(),
+            stage_focus: None,
             share_scan: share_picker::PickerScan::default(),
             join_intent: None,
             comparing_call: None,
