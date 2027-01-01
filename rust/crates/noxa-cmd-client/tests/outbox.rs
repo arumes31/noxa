@@ -281,15 +281,21 @@ async fn a_new_message_lines_up_behind_a_waiting_one() {
     let app = Arc::clone(client.bridge.app());
     app.update_settings(|s| s.chat_undo_seconds = 30).unwrap();
     send(&mut client, "one");
-    let one = waiting(&mut client, OutboxState::Held).await;
+    send(&mut client, "next");
+    client
+        .until("two submissions", 20, |b| srv(b).outbox.len() == 2)
+        .await;
+    let queued = &srv(&client.bridge).outbox;
+    assert_eq!((&*queued[0].text, &*queued[1].text), ("one", "next"));
+    let one = queued[0].id.clone();
     app.update_settings(|s| s.chat_undo_seconds = 0).unwrap();
     send(&mut client, "two");
     client
-        .until("both in the outbox", 20, |b| srv(b).outbox.len() == 2)
+        .until("all in the outbox", 20, |b| srv(b).outbox.len() == 3)
         .await;
     assert_eq!(server.script.count(MSG_CHAT_SEND), 0);
     let outbox = &srv(&client.bridge).outbox;
-    assert_eq!((&outbox[0].id, &*outbox[1].text), (&one, "two"));
+    assert_eq!((&outbox[0].id, &*outbox[2].text), (&one, "two"));
     client.close().await;
     server.stop().await;
 }

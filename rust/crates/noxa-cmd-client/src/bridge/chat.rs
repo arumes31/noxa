@@ -1571,7 +1571,13 @@ impl ClientUiBridge {
         let tab_for_task = tab_id.clone();
         let reply_for_task = reply_preview.clone();
         let conversation_for_task = conversation.clone();
+        // Reserve the staging order on the UI thread, before Tokio can reorder tasks.
+        let (done, next) = tokio::sync::oneshot::channel();
+        let previous = self.outbox.previous_stage.replace(next);
         if !self.spawn_task(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
             // Only text waits behind earlier messages. Attachments are already uploaded.
             let staged = delivery != Delivery::Now
                 && !is_group_conversation
@@ -1588,6 +1594,7 @@ impl ClientUiBridge {
                     ..Default::default()
                 };
                 let staged = app.chat_outbox_for_tab(&tab_for_task, request).await;
+                drop(done);
                 let result = match staged {
                     Ok(outbox) => {
                         // At once, as the time to undo is short.
@@ -1607,10 +1614,12 @@ impl ClientUiBridge {
                 wake.notify_one();
                 result
             } else if is_group_conversation {
+                drop(done);
                 app.send_conversation_for_tab(&tab_for_task, &target, &body, &operation_id)
                     .await
                     .map(|_| ())
             } else {
+                drop(done);
                 app.send_chat_operation_for_tab(
                     &tab_for_task,
                     wire_scope,

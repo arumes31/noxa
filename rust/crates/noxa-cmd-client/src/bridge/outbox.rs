@@ -31,6 +31,7 @@ pub(super) enum Delivery {
 #[derive(Default)]
 pub(super) struct Outbox {
     running: bool,
+    pub(super) previous_stage: Option<tokio::sync::oneshot::Receiver<()>>,
     /// Sends without waiting for the next round.
     wake: Arc<Notify>,
 }
@@ -56,6 +57,7 @@ pub struct Answer {
 struct Shown {
     /// Skip repeated empty updates only while the same tab stays open.
     empty_tab: Option<String>,
+    scan_failed: bool,
     /// Its file, and what waits under earlier certificates of the server.
     left: Option<(PathBuf, Vec<ChatOutboxEntry>)>,
 }
@@ -115,9 +117,27 @@ async fn show(app: &App, report: &Reporter, shown: &mut Shown, asked: bool) {
         .tab_cm_by_id(&tab.id)
         .and_then(|cm| app.outbox_store(&cm).ok().map(|store| (cm, store.path)));
     let listed = if let Some((cm, path)) = bound {
-        if asked || shown.left.as_ref().is_none_or(|(of, _)| *of != path) {
-            let left = app.chat_outbox_left_behind(&cm).unwrap_or_default();
-            shown.left = Some((path, left));
+        if shown.left.as_ref().is_some_and(|(of, _)| *of != path) {
+            shown.left = None;
+        }
+        if asked || shown.left.is_none() || shown.scan_failed {
+            match app.chat_outbox_left_behind(&cm) {
+                Ok(left) => {
+                    shown.left = Some((path, left));
+                    shown.scan_failed = false;
+                }
+                Err(error) => {
+                    if !shown.scan_failed {
+                        report
+                            .send(ChatOutcome::OutboxNotice {
+                                tab_id: tab.id.clone(),
+                                notice: OutboxNotice::NotSaved(error),
+                            })
+                            .await;
+                    }
+                    shown.scan_failed = true;
+                }
+            }
         }
         let request = ChatOutboxRequest {
             action: "list".to_owned(),
@@ -289,11 +309,19 @@ impl ClientUiBridge {
             _ => None,
         }
         .zip(u64::try_from(item.reply_to_id).ok().filter(|id| *id > 0))
-        .and_then(|(channel, id)| self.quotable_message(tab_id, ChatScope::Channel(channel), id))
-        .map(|m| ReplyPreview {
-            message_id: m.id,
-            author_name: m.author_name.clone(),
-            excerpt: m.text.chars().take(120).collect(),
+        .map(|(channel, id)| {
+            match self.quotable_message(tab_id, ChatScope::Channel(channel), id) {
+                Some(m) => ReplyPreview {
+                    message_id: m.id,
+                    author_name: m.author_name.clone(),
+                    excerpt: m.text.chars().take(120).collect(),
+                },
+                None => ReplyPreview {
+                    message_id: id,
+                    author_name: "Message".to_owned(),
+                    excerpt: format!("Reply to #{id}"),
+                },
+            }
         });
         // Sent again unchanged it keeps its number, as it may have arrived.
         let seq = self

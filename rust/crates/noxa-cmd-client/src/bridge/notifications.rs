@@ -125,7 +125,7 @@ impl ClientUiBridge {
             }
         };
         if activation.action == "reply" {
-            let (text, now) = (activation.reply, super::outbox::Delivery::Now);
+            let (text, now) = (activation.reply, super::outbox::Delivery::AfterUndoTime);
             self.send_message_for_tab(tab_id, channel_id, dm_id, scope, text, None, now);
         }
     }
