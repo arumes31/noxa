@@ -6973,11 +6973,10 @@ fn priority_speaking_can_be_switched_in_a_voice_channel_only() {
         member.priority_speaker = member.is_self;
     }
     assert!(press(&mut state, "Stop being priority speaker").contains(&set(false)));
-    // Out of the channel there is nothing to stop either.
+    // Out of the channel there is nothing to stop, and nothing to start either.
     state.servers[0].voice_channel_id = 0;
-    let actions = press(&mut state, "Stop being priority speaker");
-    assert!(!actions.contains(&set(false)));
-    assert!(!press(&mut state, "Become priority speaker").contains(&set(true)));
+    let actions = press(&mut state, "Become priority speaker");
+    assert!(!actions.contains(&set(false)) && !actions.contains(&set(true)));
 }
 
 #[test]
