@@ -498,6 +498,8 @@ export class DirectMessages extends EventTarget {
     /** What this device keeps about uid. Unreadable is an error, never "no pin":
      * the next key of the server would replace it without a question. */
     async #pin(uid) {
+        // The other records of this store have names with a NUL (provenKey).
+        if (uid.includes("\0")) throw new Error("invalid contact ID");
         try {
             return await this.#read(Stores.pins, uid);
         } catch (error) {

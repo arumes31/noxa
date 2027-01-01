@@ -111,5 +111,12 @@ test("a damaged pin is restored only by the key that the ID is derived from", as
     await dm.acknowledgeDevices(uid);
     const known = await open().devicesOf(uid);
     assert.deepEqual([known.restored, known.newDevices], [false, []]);
+
+    // No contact can reach the note that the ID was proven.
+    const note = `proven\0${uid}`, before = await run(db, Stores.pins, "readonly", s => s.get(note));
+    assert.ok(before);
+    await assert.rejects(dm.devicesOf(note), /invalid contact ID/);
+    await assert.rejects(dm.trustNewIdentity(note, other.edPublic), /invalid contact ID/);
+    assert.equal(await run(db, Stores.pins, "readonly", s => s.get(note)), before);
     db.close();
 });
