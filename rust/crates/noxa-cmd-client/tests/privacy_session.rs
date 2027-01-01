@@ -863,6 +863,7 @@ fn answer_question(client: &mut TestClient, confirmed: bool) {
         panic!("no question");
     };
     assert!(dialog.danger && dialog.body.contains("the stored history with"));
+    assert!(dialog.body.contains("Only this computer is cleared."));
     let id = dialog.id;
     client
         .bridge

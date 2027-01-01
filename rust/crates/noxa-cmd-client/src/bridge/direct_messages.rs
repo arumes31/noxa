@@ -983,7 +983,9 @@ impl ClientUiBridge {
             title: "Delete stored conversation?".to_owned(),
             body: format!(
                 "This permanently deletes the stored history with {name}. This cannot be undone: \
-                 these messages are end-to-end encrypted and the server has no copy."
+                 these messages are end-to-end encrypted and the server has no copy.\n\n\
+                 Only this computer is cleared. Your other devices and {name} keep their copies. \
+                 A message that still waits to be sent stays and is sent later."
             ),
             confirm_label: "Delete history".to_owned(),
             danger: true,
