@@ -5760,8 +5760,37 @@ fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
             let _ = run_shell_frame(ctx, shell, ws, esc, 0.016);
         };
 
+    let menu = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    let add = find_ak_node_rect(&menu, "Add contact").unwrap();
+    let (_, contacts) = click_at(&ctx, &mut shell, &mut ws, add.center(), sz);
+    assert!(contacts.contains(&UiAction::AddContact(other_uid.clone())));
+
     // 1. Unknown/default rights: Block, Kick from channel, Kick from server, and Ban are shown.
     let menu_out = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    let dm = find_ak_node_rect(&menu_out, "Send private message").unwrap();
+    let info = find_ak_node_rect(&menu_out, "Client info").unwrap();
+    let voice = find_ak_node_rect(&menu_out, "Mute voice").unwrap();
+    let share = find_ak_node_rect(&menu_out, "Reset share volume").unwrap();
+    assert!(
+        dm.bottom() <= info.top() && info.bottom() < voice.top() && voice.bottom() < share.top()
+    );
+    assert!(share.right() <= dm.right());
+    let (_, audio) = click_at(&ctx, &mut shell, &mut ws, voice.center(), sz);
+    assert!(
+        audio.contains(&UiAction::Voice(noxa_ui::VoiceAction::SetUserMuted {
+            unique_id: other_uid.clone(),
+            muted: true,
+        })),
+        "{audio:?}"
+    );
+    let (_, reset) = click_at(&ctx, &mut shell, &mut ws, share.center(), sz);
+    assert!(
+        reset.contains(&UiAction::Voice(noxa_ui::VoiceAction::SetShareVolume {
+            unique_id: other_uid.clone(),
+            percent: 100,
+        })),
+        "{reset:?}"
+    );
     let block_rect = find_ak_node_rect(&menu_out, "Block").expect("Block item in member menu");
     assert!(find_ak_node_rect(&menu_out, "Kick from channel").is_some());
     assert!(find_ak_node_rect(&menu_out, "Kick from server").is_some());
@@ -5788,6 +5817,8 @@ fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
 
     let menu_out = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
     let ban_rect = find_ak_node_rect(&menu_out, "Ban").expect("Ban item in member menu");
+    let last = find_ak_node_rect(&menu_out, "Copy unique ID").unwrap();
+    assert!(last.bottom() <= sz.1, "last menu row {last:?}");
     let (_, ban_acts) = click_at(&ctx, &mut shell, &mut ws, ban_rect.center(), sz);
     assert!(
         ban_acts.contains(&UiAction::BanMember {
@@ -5872,6 +5903,8 @@ fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
     //    Block, Unblock, Kick from channel, Kick from server, or Ban.
     ws.servers[0].moderation_rights = None;
     let self_menu = right_click_member(&ctx, &mut shell, &mut ws, &self_row_label);
+    assert!(find_ak_node_rect(&self_menu, "Mute voice").is_none());
+    assert!(find_ak_node_rect(&self_menu, "Start call").is_none());
     assert!(
         find_ak_node_rect(&self_menu, "Member info").is_some()
             && find_ak_node_rect(&self_menu, "Copy user ID").is_some(),

@@ -65,9 +65,364 @@ fn text_ch_row_id(tab_id: &str, ch_id: i64) -> Id {
     Id::unique(("sidebar-text-ch", tab_id, ch_id))
 }
 
+/// Returns true when the sidebar should open the member inspector.
+fn member_menu(
+    ui: &mut Ui,
+    theme: &Theme,
+    settings: &noxa_client::Settings,
+    srv: &ServerTabState,
+    member: &MemberEntry,
+    deferred_actions: &mut Vec<UiAction>,
+) -> bool {
+    let c = &theme.colors;
+
+    ui.spacing_mut().item_spacing.y = 1.0;
+    let mut chosen = None;
+    let mut row = |ui: &mut Ui, id: &'static str, text: &str| {
+        let primary = id == "dm";
+        let danger = matches!(id, "ban" | "kick_srv" | "kick_ch");
+        let label = egui::RichText::new(text).size(13.0).color(if danger {
+            c.danger
+        } else if primary {
+            c.text
+        } else {
+            c.text_dim
+        });
+        let label = if primary { label.strong() } else { label };
+        if ui
+            .add(
+                egui::Button::new(label)
+                    .min_size(vec2(0.0, 28.0))
+                    .corner_radius(5),
+            )
+            .clicked()
+        {
+            chosen = Some(id);
+        }
+    };
+    if !member.is_self && !member.unique_id.is_empty() {
+        row(ui, "dm", "Send private message");
+    }
+    if !member.client_id.is_empty() {
+        row(ui, "client_info", "Client info");
+    }
+    if !member.is_self {
+        if !member.unique_id.is_empty() {
+            if srv.can_manage_access {
+                row(ui, "roles", "Assign roles…");
+            }
+            if !member.blocked && srv.active_call.is_none() {
+                row(ui, "call", "Start call");
+            }
+            ui.separator();
+            member_audio(ui, theme, settings, &member.unique_id, deferred_actions);
+            ui.separator();
+        }
+        if !member.client_id.is_empty() {
+            row(ui, "poke", "Poke…");
+        }
+        if !member.unique_id.is_empty() {
+            if settings
+                .contacts
+                .iter()
+                .any(|contact| contact.unique_id == member.unique_id)
+            {
+                ui.add_enabled(
+                    false,
+                    egui::Button::new("✓ Add contact").min_size(vec2(0.0, 28.0)),
+                );
+            } else {
+                row(ui, "contact", "Add contact");
+            }
+            row(
+                ui,
+                "block",
+                if member.blocked { "Unblock" } else { "Block" },
+            );
+        }
+        if !member.client_id.is_empty() {
+            if member.voice_channel_id > 0 {
+                row(ui, "kick_ch", "Kick from channel");
+            }
+            if srv.may_kick() {
+                row(ui, "kick_srv", "Kick from server");
+            }
+            if srv.may_ban() {
+                row(ui, "ban", "Ban");
+            }
+            if srv.voice_channel_id > 0 {
+                row(ui, "move_here", "Move to my channel");
+            }
+            row(
+                ui,
+                "srv_mute",
+                if member.server_muted {
+                    "Server unmute"
+                } else {
+                    "Server mute"
+                },
+            );
+            row(
+                ui,
+                "srv_deafen",
+                if member.server_deafened {
+                    "Server undeafen"
+                } else {
+                    "Server deafen"
+                },
+            );
+        }
+        ui.separator();
+    }
+    row(ui, "info", "Member info");
+    if !member.unique_id.is_empty() {
+        row(
+            ui,
+            "copy_uid",
+            if member.is_self {
+                "Copy user ID"
+            } else {
+                "Copy unique ID"
+            },
+        );
+    }
+    if let Some(act) = chosen {
+        match act {
+            "call" => deferred_actions.push(UiAction::StartPrivateCall {
+                peer_uid: member.unique_id.clone(),
+                video: false,
+            }),
+            "info" => {
+                ui.close();
+                return true;
+            }
+            "client_info" => deferred_actions.push(UiAction::OpenClientInfo {
+                client_id: member.client_id.clone(),
+                unique_id: member.unique_id.clone(),
+                nickname: sanitize_display_text(&member.nickname),
+            }),
+            "dm" => deferred_actions.push(UiAction::OpenMemberDm(member.unique_id.clone())),
+            "contact" => deferred_actions.push(UiAction::AddContact(member.unique_id.clone())),
+            "roles" => deferred_actions.push(UiAction::Roles(
+                crate::model::RolesAction::ShowMember(member.unique_id.clone()),
+            )),
+            "block" => deferred_actions.push(UiAction::SetUserBlocked {
+                unique_id: member.unique_id.clone(),
+                blocked: !member.blocked,
+            }),
+            "poke" => deferred_actions.push(UiAction::OpenPoke {
+                client_id: member.client_id.clone(),
+                nickname: sanitize_display_text(&member.nickname),
+            }),
+            "move_here" => deferred_actions.push(UiAction::MoveMemberToMyChannel {
+                client_id: member.client_id.clone(),
+            }),
+            "srv_mute" => deferred_actions.push(UiAction::ToggleServerMuteMember {
+                client_id: member.client_id.clone(),
+                muted: !member.server_muted,
+            }),
+            "srv_deafen" => deferred_actions.push(UiAction::ToggleServerDeafenMember {
+                client_id: member.client_id.clone(),
+                deafened: !member.server_deafened,
+            }),
+            "kick_ch" => deferred_actions.push(UiAction::KickMemberFromChannel {
+                client_id: member.client_id.clone(),
+            }),
+            "kick_srv" => deferred_actions.push(UiAction::KickMemberFromServer {
+                client_id: member.client_id.clone(),
+                nickname: sanitize_display_text(&member.nickname),
+            }),
+            "ban" => deferred_actions.push(UiAction::BanMember {
+                client_id: member.client_id.clone(),
+                nickname: sanitize_display_text(&member.nickname),
+            }),
+            "copy_uid" => deferred_actions.push(UiAction::CopyText(member.unique_id.clone())),
+            _ => {}
+        }
+        ui.close();
+    }
+    false
+}
+
+fn member_audio(
+    ui: &mut Ui,
+    theme: &Theme,
+    settings: &noxa_client::Settings,
+    uid: &str,
+    actions: &mut Vec<UiAction>,
+) {
+    use crate::voice_model::VoiceAction;
+    let c = &theme.colors;
+    egui::Frame::NONE
+        .fill(c.bg_raised)
+        .stroke(c.border_stroke())
+        .corner_radius(6)
+        .inner_margin(8)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            ui.label(egui::RichText::new("Personal audio").size(13.0).strong());
+            for share in [false, true] {
+                let (name, volumes, mutes) = if share {
+                    ui.separator();
+                    (
+                        "Share",
+                        &settings.user_share_volumes,
+                        &settings.muted_share_users,
+                    )
+                } else {
+                    ("Voice", &settings.user_volumes, &settings.muted_users)
+                };
+                let muted = mutes.iter().any(|id| id == uid);
+                let id = ui.make_persistent_id((uid, name));
+                let mut percent = ui
+                    .data(|d| d.get_temp::<i32>(id))
+                    .or_else(|| volumes.get(uid).copied())
+                    .unwrap_or(100);
+                let number = ui
+                    .horizontal(|ui| {
+                        ui.add_sized(
+                            [100.0, 20.0],
+                            egui::Label::new(egui::RichText::new(name).size(13.0)),
+                        );
+                        let number = ui
+                            .add(
+                                egui::DragValue::new(&mut percent)
+                                    .range(0..=200)
+                                    .suffix("%"),
+                            )
+                            .accessible_name(format!("{name} volume percentage"));
+                        let db = if percent == 0 {
+                            "−∞ dB".to_owned()
+                        } else {
+                            format!("{:+.1} dB", 20.0 * (percent as f32 / 100.0).log10())
+                        };
+                        ui.label(egui::RichText::new(db).size(12.0).color(if percent > 100 {
+                            c.accent
+                        } else {
+                            c.text_dim
+                        }));
+                        number
+                    })
+                    .inner;
+                ui.horizontal(|ui| {
+                    let icon = if muted {
+                        Icon::SpeakerOff
+                    } else {
+                        Icon::Speaker
+                    };
+                    let tip = format!(
+                        "{} {}",
+                        if muted { "Unmute" } else { "Mute" },
+                        name.to_lowercase()
+                    );
+                    if icon_button_sized(ui, theme, icon, &tip, vec2(24.0, 24.0), false, muted)
+                        .clicked()
+                    {
+                        let unique_id = uid.to_owned();
+                        actions.push(UiAction::Voice(if share {
+                            VoiceAction::SetShareMuted {
+                                unique_id,
+                                muted: !muted,
+                            }
+                        } else {
+                            VoiceAction::SetUserMuted {
+                                unique_id,
+                                muted: !muted,
+                            }
+                        }));
+                    }
+                    ui.spacing_mut().slider_width = ui.available_width() - 28.0;
+                    let slider = ui.add(
+                        egui::Slider::new(&mut percent, 0..=200)
+                            .show_value(false)
+                            .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.3 }),
+                    );
+                    slider.widget_info(|| {
+                        WidgetInfo::slider(true, f64::from(percent), format!("{name} volume"))
+                    });
+                    if ui.is_rect_visible(slider.rect) {
+                        let r = slider.rect;
+                        let painter = ui.painter();
+                        painter.rect_filled(r, 0, c.bg_raised);
+                        let step = r.width() / 20.0;
+                        for n in 0..20 {
+                            let rect = Rect::from_min_size(
+                                pos2(r.left() + n as f32 * step, r.center().y - 4.0),
+                                vec2(step - 1.0, 8.0),
+                            );
+                            painter.rect_filled(
+                                rect,
+                                2,
+                                if n * 10 < percent && !muted {
+                                    c.accent
+                                } else {
+                                    c.border
+                                },
+                            );
+                        }
+                        let x = egui::lerp(
+                            r.x_range().shrink(r.height() * 0.12),
+                            percent as f32 / 200.0,
+                        );
+                        painter.rect_filled(
+                            Rect::from_center_size(pos2(x, r.center().y), vec2(5.0, 16.0)),
+                            2,
+                            if slider.has_focus() { c.accent } else { c.text },
+                        );
+                    }
+                    let reset = icon_button_sized(
+                        ui,
+                        theme,
+                        Icon::Refresh,
+                        &format!("Reset {} volume", name.to_lowercase()),
+                        vec2(24.0, 24.0),
+                        false,
+                        false,
+                    )
+                    .clicked();
+                    if reset {
+                        percent = 100;
+                    }
+                    if slider.dragged() || number.dragged() {
+                        ui.data_mut(|d| d.insert_temp(id, percent));
+                    } else if reset
+                        || slider.changed()
+                        || slider.drag_stopped()
+                        || number.changed()
+                        || number.drag_stopped()
+                    {
+                        ui.data_mut(|d| d.remove_temp::<i32>(id));
+                        let unique_id = uid.to_owned();
+                        actions.push(UiAction::Voice(if share {
+                            VoiceAction::SetShareVolume { unique_id, percent }
+                        } else {
+                            VoiceAction::SetUserVolume { unique_id, percent }
+                        }));
+                    }
+                });
+                let (r, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
+                for (x, label) in [
+                    (r.left() + 31.0, "0%"),
+                    (r.center().x, "100%"),
+                    (r.right() - 31.0, "200%"),
+                ] {
+                    ui.painter().text(
+                        pos2(x, r.center().y),
+                        Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(10.0),
+                        c.text_dim,
+                    );
+                }
+            }
+        });
+}
+
 fn show_row_context_menu(
     resp: &egui::Response,
     open_by_kbd: bool,
+    member_theme: Option<&Theme>,
     add_contents: impl FnOnce(&mut Ui),
 ) {
     // Keep pointer-opened menus anchored to their opening pointer position even if the
@@ -87,6 +442,17 @@ fn show_row_context_menu(
         });
     if keep_ptr_anchor {
         popup = popup.at_pointer_fixed();
+    }
+    if let Some(theme) = member_theme {
+        popup = popup
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .frame(
+                egui::Frame::popup(&resp.ctx.global_style())
+                    .fill(theme.colors.bg_panel)
+                    .stroke(theme.colors.border_stroke())
+                    .inner_margin(5)
+                    .corner_radius(8),
+            );
     }
     popup.show(add_contents);
 }
@@ -145,7 +511,8 @@ pub fn render(
         .filter(|(_, over)| over.muted)
         .filter_map(|(key, _)| key.strip_prefix(&muted_prefix)?.parse().ok())
         .collect();
-    let Some(srv) = state.active_server_mut() else {
+    let settings = &state.settings_draft.settings;
+    let Some(srv) = state.servers.get_mut(state.active_server_idx) else {
         return;
     };
 
@@ -953,7 +1320,7 @@ pub fn render(
                                             });
                                         let ch_id = ch.id;
                                         let ch_name_menu = safe_ch_name.clone();
-                                        show_row_context_menu(&r, open_ctx_kbd, |ui| {
+                                        show_row_context_menu(&r, open_ctx_kbd, None, |ui| {
                                             let mut items = vec![
                                                 ContextMenuItem {
                                                     id: if is_mine {
@@ -1359,197 +1726,32 @@ pub fn render(
                                                 m_resp
                                             };
 
-                                            // Member right-click context menu
-                                            let uid_menu = member.unique_id.clone();
-                                            let cid_menu = member.client_id.clone();
-                                            let nick_menu = safe_nick.clone();
-                                            let is_self_menu = member.is_self;
-                                            let is_server_muted_menu = member.server_muted;
-                                            let is_server_deafened_menu = member.server_deafened;
-                                            let is_blocked_menu = member.blocked;
-                                            let member_voice_channel_id = member.voice_channel_id;
-                                            let can_kick_srv = srv.may_kick();
-                                            let can_ban = srv.may_ban();
-                                            show_row_context_menu(&m_resp, open_m_ctx_kbd, |ui| {
-                                                let mut items = vec![ContextMenuItem {
-                                                    id: "info".to_owned(),
-                                                    label: "Member info".to_owned(),
-                                                    danger: false,
-                                                    enabled: true,
-                                                }];
-                                                if !cid_menu.is_empty() {
-                                                    items.push(ContextMenuItem {
-                                                        id: "client_info".to_owned(),
-                                                        label: "Connection info…".to_owned(),
-                                                        danger: false,
-                                                        enabled: true,
-                                                    });
-                                                }
-                                                if !is_self_menu {
-                                                    items.push(ContextMenuItem {
-                                                        id: "dm".to_owned(),
-                                                        label: "Send direct message".to_owned(),
-                                                        danger: false,
-                                                        enabled: true,
-                                                    });
-                                                    if !uid_menu.is_empty() {
-                                                        items.push(ContextMenuItem {
-                                                            id: "block".to_owned(),
-                                                            label: if is_blocked_menu {
-                                                                "Unblock".to_owned()
-                                                            } else {
-                                                                "Block".to_owned()
-                                                            },
-                                                            danger: false,
-                                                            enabled: true,
-                                                        });
-                                                    }
-                                                    if !cid_menu.is_empty() {
-                                                        items.push(ContextMenuItem {
-                                                            id: "poke".to_owned(),
-                                                            label: "Poke…".to_owned(),
-                                                            danger: false,
-                                                            enabled: true,
-                                                        });
-                                                        if srv.voice_channel_id > 0 {
-                                                            items.push(ContextMenuItem {
-                                                                id: "move_here".to_owned(),
-                                                                label: "Move to my channel"
-                                                                    .to_owned(),
-                                                                danger: false,
-                                                                enabled: true,
-                                                            });
-                                                        }
-                                                        items.push(ContextMenuItem {
-                                                            id: "srv_mute".to_owned(),
-                                                            label: if is_server_muted_menu {
-                                                                "Server unmute".to_owned()
-                                                            } else {
-                                                                "Server mute".to_owned()
-                                                            },
-                                                            danger: false,
-                                                            enabled: true,
-                                                        });
-                                                        items.push(ContextMenuItem {
-                                                            id: "srv_deafen".to_owned(),
-                                                            label: if is_server_deafened_menu {
-                                                                "Server undeafen".to_owned()
-                                                            } else {
-                                                                "Server deafen".to_owned()
-                                                            },
-                                                            danger: false,
-                                                            enabled: true,
-                                                        });
-                                                        if member_voice_channel_id > 0 {
-                                                            items.push(ContextMenuItem {
-                                                                id: "kick_ch".to_owned(),
-                                                                label: "Kick from channel"
-                                                                    .to_owned(),
-                                                                danger: true,
-                                                                enabled: true,
-                                                            });
-                                                        }
-                                                        if can_kick_srv {
-                                                            items.push(ContextMenuItem {
-                                                                id: "kick_srv".to_owned(),
-                                                                label: "Kick from server"
-                                                                    .to_owned(),
-                                                                danger: true,
-                                                                enabled: true,
-                                                            });
-                                                        }
-                                                        if can_ban {
-                                                            items.push(ContextMenuItem {
-                                                                id: "ban".to_owned(),
-                                                                label: "Ban".to_owned(),
-                                                                danger: true,
-                                                                enabled: true,
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                                items.push(ContextMenuItem {
-                                                    id: "copy_uid".to_owned(),
-                                                    label: "Copy user ID".to_owned(),
-                                                    danger: false,
-                                                    enabled: true,
-                                                });
-                                                if let Some(act) =
-                                                    context_menu_items(ui, theme, &items)
-                                                {
-                                                    match act.as_str() {
-                                                        "info" => {
+                                            show_row_context_menu(
+                                                &m_resp,
+                                                open_m_ctx_kbd,
+                                                Some(theme),
+                                                |ui| {
+                                                    ui.set_width(268.0);
+                                                    ui.set_max_height(
+                                                        ui.ctx().content_rect().height() - 24.0,
+                                                    );
+                                                    ScrollArea::vertical().show(ui, |ui| {
+                                                        if member_menu(
+                                                            ui,
+                                                            theme,
+                                                            settings,
+                                                            srv,
+                                                            member,
+                                                            &mut deferred_actions,
+                                                        ) {
                                                             inspect_member = Some((
-                                                                uid_menu.clone(),
-                                                                cid_menu.clone(),
+                                                                member.unique_id.clone(),
+                                                                member.client_id.clone(),
                                                             ));
                                                         }
-                                                        "client_info" => deferred_actions.push(
-                                                            UiAction::OpenClientInfo {
-                                                                client_id: cid_menu.clone(),
-                                                                unique_id: uid_menu.clone(),
-                                                                nickname: nick_menu.clone(),
-                                                            },
-                                                        ),
-                                                        "dm" => deferred_actions.push(
-                                                            UiAction::OpenMemberDm(
-                                                                uid_menu.clone(),
-                                                            ),
-                                                        ),
-                                                        "block" => deferred_actions.push(
-                                                            UiAction::SetUserBlocked {
-                                                                unique_id: uid_menu.clone(),
-                                                                blocked: !is_blocked_menu,
-                                                            },
-                                                        ),
-                                                        "poke" => deferred_actions.push(
-                                                            UiAction::OpenPoke {
-                                                                client_id: cid_menu.clone(),
-                                                                nickname: nick_menu.clone(),
-                                                            },
-                                                        ),
-                                                        "move_here" => deferred_actions.push(
-                                                            UiAction::MoveMemberToMyChannel {
-                                                                client_id: cid_menu.clone(),
-                                                            },
-                                                        ),
-                                                        "srv_mute" => deferred_actions.push(
-                                                            UiAction::ToggleServerMuteMember {
-                                                                client_id: cid_menu.clone(),
-                                                                muted: !is_server_muted_menu,
-                                                            },
-                                                        ),
-                                                        "srv_deafen" => deferred_actions.push(
-                                                            UiAction::ToggleServerDeafenMember {
-                                                                client_id: cid_menu.clone(),
-                                                                deafened: !is_server_deafened_menu,
-                                                            },
-                                                        ),
-                                                        "kick_ch" => deferred_actions.push(
-                                                            UiAction::KickMemberFromChannel {
-                                                                client_id: cid_menu.clone(),
-                                                            },
-                                                        ),
-                                                        "kick_srv" => deferred_actions.push(
-                                                            UiAction::KickMemberFromServer {
-                                                                client_id: cid_menu.clone(),
-                                                                nickname: nick_menu.clone(),
-                                                            },
-                                                        ),
-                                                        "ban" => deferred_actions.push(
-                                                            UiAction::BanMember {
-                                                                client_id: cid_menu.clone(),
-                                                                nickname: nick_menu.clone(),
-                                                            },
-                                                        ),
-                                                        "copy_uid" => deferred_actions.push(
-                                                            UiAction::CopyText(uid_menu.clone()),
-                                                        ),
-                                                        _ => {}
-                                                    }
-                                                    ui.close();
-                                                }
-                                            });
+                                                    });
+                                                },
+                                            );
                                         }
                                         // 1px `#20313e` guide line along member block
                                         if mem_block_bottom > mem_block_top {
@@ -1732,7 +1934,7 @@ pub fn render(
                                         let ch_id = ch.id;
                                         let ch_name_menu = safe_ch_name.clone();
                                         let can_delete = ch_id > 0 && ch.system_kind.is_empty();
-                                        show_row_context_menu(&resp, open_t_ctx_kbd, |ui| {
+                                        show_row_context_menu(&resp, open_t_ctx_kbd, None, |ui| {
                                             let mut items = vec![
                                                 ContextMenuItem {
                                                     id: "open_chat".to_owned(),

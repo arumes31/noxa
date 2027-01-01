@@ -121,6 +121,7 @@ pub enum UiAction {
     },
     /// The user confirmed the kick or ban dialog.
     SubmitModeration(ModerationDialog),
+    AddContact(String),
     SetUserBlocked {
         unique_id: String,
         blocked: bool,
@@ -480,6 +481,7 @@ impl fmt::Debug for UiAction {
             Self::SubmitModeration(dialog) => {
                 f.debug_tuple("SubmitModeration").field(dialog).finish()
             }
+            Self::AddContact(_) => f.write_str("AddContact"),
             Self::SetUserBlocked { unique_id, blocked } => f
                 .debug_struct("SetUserBlocked")
                 .field("unique_id", unique_id)
