@@ -434,9 +434,7 @@ impl Actor {
         let Some(signal) = message::<CallSignal>(MSG_CALL_REQUEST, data) else {
             return;
         };
-        if self.blocked(&signal.from) {
-            return;
-        }
+        let blocked = self.blocked(&signal.from);
         let handle = match self.session.as_ref().and_then(|s| s.target.clone()) {
             Some(Target::Call(handle)) => Some(handle),
             _ => None,
@@ -448,7 +446,9 @@ impl Actor {
             return;
         }
         match handle {
+            // It hears somebody blocked only about the connection that stays.
             Some(handle) => handle.signal(signal),
+            None if blocked => {}
             None if call.waiting.len() < MAX_WAITING => call.waiting.push(signal),
             None => {}
         }
