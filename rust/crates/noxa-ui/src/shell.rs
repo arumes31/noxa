@@ -121,6 +121,7 @@ impl NoxaUiShell {
         self.clock.set_reduce_motion(effective_reduce_motion);
         crate::widgets::set_context_reduce_motion(&ctx, effective_reduce_motion);
         self.clock.advance(dt_secs);
+        views::stage::begin_frame(&ctx, state);
         state.tick_toasts(dt_secs);
         if state.tick_overlays(dt_secs, self.clock.reduce_motion()) {
             actions.push(UiAction::DismissUpdateIntro);

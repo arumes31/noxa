@@ -24,6 +24,7 @@ noxa-client = { path = "../noxa-client" }
 noxa-client-audio = { path = "../noxa-client-audio" }
 noxa-client-media = { path = "../noxa-client-media" }
 noxa-client-updater = { path = "../noxa-client-updater" }
+noxa-client-video = { path = "../noxa-client-video" }
 noxa-client-win32 = { path = "../noxa-client-win32" }
 noxa-e2ee = { path = "../noxa-e2ee" }
 noxa-netproto = { path = "../noxa-netproto" }

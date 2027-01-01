@@ -105,7 +105,7 @@ impl Nv12Frame {
 }
 
 /// A picture for the UI: tightly packed RGBA8, opaque.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RgbaFrame {
     /// Counts the pictures of one source; a new value means new pixels.
     pub seq: u64,
@@ -117,6 +117,13 @@ pub struct RgbaFrame {
     pub video_height: u32,
     pub rtp_timestamp: u32,
     pub rgba: Vec<u8>,
+}
+
+/// Without the pixels.
+impl fmt::Debug for RgbaFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RgbaFrame({}, {}x{})", self.seq, self.width, self.height)
+    }
 }
 
 /// One encoded video frame, in clear text: the media engine encrypts it before
