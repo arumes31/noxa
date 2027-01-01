@@ -420,6 +420,7 @@ controls! {
     UiAction::SetHotkeyRecording(_), UiAction::SetHotkeyRecording(true), none, Elsewhere(DESKTOP_TEST);
     UiAction::ExportIdentity, UiAction::ExportIdentity, |c| ui(c).settings_draft.export_passphrase = text("a long passphrase"), Changes("disk.identity-backup.noxaid");
     UiAction::CopyHistoryToDevice { .. }, UiAction::CopyHistoryToDevice { device_id: text("device"), days: -1 }, none, Elsewhere("device_confirm.rs");
+    UiAction::RenameDevice { .. }, UiAction::RenameDevice { device_id: text("device"), name: text("Desk") }, none, Sends(MSG_DEVICE_REQUEST);
     UiAction::RevokeDevice(_), UiAction::RevokeDevice(text("device")), none, Sends(MSG_DEVICE_REQUEST);
     UiAction::DeviceLink(DeviceLinkAction::Open), UiAction::DeviceLink(DeviceLinkAction::Open), none, Sends(MSG_DEVICE_REQUEST);
     UiAction::DeviceLink(DeviceLinkAction::NewCode), UiAction::DeviceLink(DeviceLinkAction::NewCode), device_link, Sends(MSG_DEVICE_REQUEST);

@@ -235,6 +235,12 @@ pub enum BridgeAsyncOutcome {
         name: String,
         result: Result<usize, String>,
     },
+    /// The name that the server keeps for the device, or why it keeps the old one.
+    DeviceRenamed {
+        tab_id: String,
+        device_id: String,
+        result: Result<String, String>,
+    },
     DeviceRevokeCompleted {
         tab_id: String,
         device_id: String,
