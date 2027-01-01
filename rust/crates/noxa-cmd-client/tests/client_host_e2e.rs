@@ -1799,6 +1799,7 @@ async fn tab_close_index_closed_tab_send_outcomes_and_overlapping_sends() {
             text: "stale closed tab draft".to_owned(),
             reply_to: None,
             error: "disconnected".to_owned(),
+            in_outbox: false,
         },
     ))
     .expect("enqueue");
@@ -1860,6 +1861,7 @@ async fn tab_close_index_closed_tab_send_outcomes_and_overlapping_sends() {
             text: "failed text".to_owned(),
             reply_to: Some(reply.clone()),
             error: "timeout".to_owned(),
+            in_outbox: false,
         },
     ))
     .expect("enqueue");
@@ -1882,6 +1884,7 @@ async fn tab_close_index_closed_tab_send_outcomes_and_overlapping_sends() {
             text: "private words".to_owned(),
             reply_to: None,
             error: "timeout".to_owned(),
+            in_outbox: false,
         },
     ))
     .expect("enqueue");
