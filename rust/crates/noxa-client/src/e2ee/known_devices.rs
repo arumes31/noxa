@@ -135,7 +135,12 @@ impl KnownDevicesStore {
             return Ok(None);
         }
         let mut known = stored.unwrap_or_default();
-        merge(&mut known, pending.map_or(&[], Vec::as_slice));
+        if let Some(pending) = pending {
+            merge(&mut known, pending);
+            drop(unsaved);
+            // Retry only staged records. New devices still need acknowledgement.
+            self.remember(trust, identity, addr, uid, &[])?;
+        }
         Ok(Some(known))
     }
 }

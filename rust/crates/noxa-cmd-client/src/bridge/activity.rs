@@ -1172,13 +1172,15 @@ impl ClientUiBridge {
         let Some(srv) = self.ui_state.active_server_mut() else {
             return;
         };
-        let Some(devices) = srv.contact_new_devices.remove(uid) else {
+        let Some(devices) = srv.contact_new_devices.get(uid) else {
             return;
         };
         let tab_id = srv.tab_id.clone();
         let app = Arc::clone(&self.app);
-        if let Err(err) = app.acknowledge_contact_devices_for_tab(&tab_id, uid, &devices) {
+        if let Err(err) = app.acknowledge_contact_devices_for_tab(&tab_id, uid, devices) {
             self.push_toast("New device", &err, ToastTone::Error);
+        } else {
+            srv.contact_new_devices.remove(uid);
         }
     }
 

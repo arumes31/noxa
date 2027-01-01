@@ -736,9 +736,7 @@ export class DirectMessages extends EventTarget {
             && !shown.some(l => l.signing || l.x25519 ? l.signing === d.signing && l.x25519 === d.x25519 : l.device_id === d.device_id))
             .map(d => ({ device_id: d.device_id, kind: d.kind, ed25519_public_key: publicKeyPEM(fromBase64(d.signing)), x25519_public_key: d.x25519, hidden: true,
                 reason: own?.devices.some(t => toBase64(t.signingKey) === d.signing && t.x25519B64 === d.x25519) ? "directory"
-                    : shown.some(l => l.device_id === d.device_id) ? "rekeyed" : own ? "gone" : "unclear" }))
-            // The row of the listed device says this itself (checkedDevices).
-            .filter(d => d.reason !== "directory" || !shown.some(l => l.signing && l.device_id === d.device_id));
+                    : shown.some(l => l.device_id === d.device_id) ? "rekeyed" : own?.trust === Trust.ok ? "gone" : "unclear" }));
     }
 
     /** Records that this account revoked one of its devices (raw signing key): nothing is sealed to it any more. */

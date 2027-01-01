@@ -62,8 +62,8 @@ test("a device that comes back with another key is shown", async () => {
     await dm.devicesOf(dm.ownUID);
     const other = generateIdentity();
     const list = server.list.map(d => d.device_id === "tablet" ? { ...d, ed25519_public_key: publicKeyPEM(other.edPublic), x25519_public_key: toBase64(other.xPublic) } : d);
-    // While the directory still has the old key, the listed row itself warns.
-    assert.deepEqual(await reasons(dm, list), []);
+    // Only the UI can tell whether it rendered the warning in a checked row.
+    assert.deepEqual(await reasons(dm, list), ["tablet:directory"]);
     assert.equal(checkedDevices(await dm.devicesOf(dm.ownUID), list).find(d => d.device_id === "tablet").otherKey, true);
     drop("directory", "tablet");
     assert.deepEqual(await reasons(dm, list), ["tablet:rekeyed"]);
@@ -130,6 +130,9 @@ test("without the directory a missing device counts neither as gone nor as surel
     drop("list", "tablet");
     session.conn.request = async (type, request) => { if (!request.action) throw new Error("request timed out"); return ask(type, request); };
     assert.deepEqual(await reasons(open(), server.list), ["tablet:unclear"]);
+    const offline = open();
+    offline.devicesOf = async () => ({ devices: [], trust: "unavailable" });
+    assert.deepEqual(await reasons(offline, server.list), ["tablet:unclear"]);
 });
 
 test("a warning is told when it is new and again after a week", () => {

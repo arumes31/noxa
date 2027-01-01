@@ -3555,10 +3555,9 @@ fn the_record_of_confirmed_devices_survives_failed_writes_and_is_never_replaced(
     assert!(failed.is_err());
     assert_eq!(std::fs::read(&file).unwrap(), b"broken");
 
-    // What was not written is still known, and is written with the next one.
+    // What was not written is still known, and the next read retries it.
     std::fs::write(&file, good).unwrap();
     assert_eq!(ids(&store), ["phone", "tablet"]);
-    store.remember(&trust, &me, addr, "me", &[]).unwrap();
     assert_eq!(ids(&KnownDevicesStore::default()), ["phone", "tablet"]);
     let _ = std::fs::remove_dir_all(&dir);
 }

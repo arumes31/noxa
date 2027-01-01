@@ -65,7 +65,8 @@ export function ownNumberBlock(session) {
 
 /** Confirms a device for direct messages, then offers the history copy. */
 export async function confirmFlow(session, device) {
-    if (!await app.dm?.canSend().catch(() => false)) {
+    const dm = app.dm;
+    if (!await dm?.canSend().catch(() => false)) {
         toast(t("acct.notTrustedHere"), "warn");
         return false;
     }
@@ -76,15 +77,15 @@ export async function confirmFlow(session, device) {
     }
     const ok = await sheet(t("acct.confirmTitle", { name: device.name }), t("acct.confirmBody", { number: numberLines(number) }), [
         { label: t("acct.confirm"), value: true, primary: true }, { label: t("acct.cancel"), value: false }]);
-    if (!ok) return false;
+    if (!ok || dm !== app.dm) return false;
     try {
-        await endorseDevice(session, device, number, known => app.dm.rememberDevices([known]));
+        await endorseDevice(session, device, number, known => dm.rememberDevices([known]));
     } catch (error) {
         toast(t("common.error", { error: error.message }), "warn");
         return false;
     }
     // The device directory now lists the confirmed device.
-    app.dm?.directory.delete(session.uniqueID);
+    dm.directory.delete(session.uniqueID);
     toast(t("acct.confirmed", { name: device.name }));
     await historyFlow(session, device);
     return true;
@@ -193,7 +194,10 @@ export async function renderDeviceList(session, list, { revokeButton, refresh })
     const warning = ownWrong ? [h("li", { class: "acct-device" }, h("p", { class: "error", role: "alert" }, t("acct.ownKeyWrong")))] : [];
     let hidden;
     try {
-        hidden = await Promise.all((await app.dm?.hiddenDevices(listed) || []).map(device => hiddenRow(session, device, refresh)));
+        const warnings = await app.dm?.hiddenDevices(listed) || [];
+        hidden = await Promise.all(warnings
+            .filter(d => d.reason !== "directory" || !devices.some(row => row.otherKey && row.device_id === d.device_id))
+            .map(device => hiddenRow(session, device, refresh)));
     } catch {
         hidden = [h("li", { class: "acct-device" }, h("p", { class: "error", role: "alert" }, t("acct.hiddenUnknown")))];
     }

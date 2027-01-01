@@ -384,7 +384,9 @@ impl ClientUiBridge {
                         ..
                     }
             );
-            if let Some(why) = why.filter(|_| undecided) {
+            if matches!(self.ui_state.device_link.step, DeviceLinkStep::Unknown) {
+                self.push_toast(TITLE, DEVICE_LINK_UNKNOWN, ToastTone::Warn);
+            } else if let Some(why) = why.filter(|_| undecided) {
                 self.push_toast(TITLE, why, ToastTone::Warn);
             }
             self.end_device_link();
