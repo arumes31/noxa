@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use noxa_authorization::Capability;
 use noxa_client::ratchet::{
-    RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body, ratchet_semantic_key,
+    RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body, ratchet_chat_body_with,
+    ratchet_semantic_key,
 };
 use noxa_cmd_client::bridge::{
     BridgeAsyncOutcome, BridgeEvent, ClientUiBridge, LocalRatchetBridgeEvent,
@@ -313,6 +314,95 @@ async fn a_message_in_the_log_and_in_the_archive_is_shown_once() {
     erased.body = br#"{"expired":true}"#.to_vec();
     replay(&mut client, &tab, &erased, false);
     assert_eq!(texts(&server(&client).messages), shown);
+    client.close().await;
+    server_.stop().await;
+}
+
+/// Messages that are due leave the screen, the last line of the chat list and
+/// what is being edited. A received one waits until somebody looks at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disappearing_message_leaves_the_screen() {
+    const GONE: &str = "This message disappeared";
+    let mut client = TestClient::new("disappearing");
+    let app = Arc::clone(client.bridge.app());
+    let me = app.active_identity().unwrap();
+    let my_id = me.unique_id().unwrap();
+    let (server_, tab) = client.connect(|_| {}).await;
+    let record = |id: &str, own: bool, sent_at: f64, ttl: i64| {
+        let sender = if own { my_id.as_str() } else { EVE };
+        RatchetRecord {
+            protocol: RATCHET_PROTOCOL.to_owned(),
+            key: ratchet_semantic_key(sender, id),
+            logical_id: id.to_owned(),
+            scope: "direct".to_owned(),
+            peer: EVE.to_owned(),
+            sender: sender.to_owned(),
+            is_self: own,
+            status: if own { "accepted" } else { "" }.to_owned(),
+            purpose: "chat".to_owned(),
+            body: ratchet_chat_body_with(id, sent_at, ttl, None),
+            sent_at,
+            ..Default::default()
+        }
+    };
+    let receive = |client: &mut TestClient, record: RatchetRecord| {
+        app.project_ratchet_records(&me, "server", std::slice::from_ref(&record), true);
+        let event = LocalRatchetBridgeEvent {
+            tab_id: tab.clone(),
+            record: Box::new(record),
+            is_new: true,
+        };
+        client.bridge.local_ratchet_sender().send(event).unwrap();
+        client.bridge.drain_events();
+    };
+    receive(&mut client, record("stays", true, 1_500_000_000.0, 0));
+    receive(&mut client, record("theirs", false, 1_600_000_000.0, 2));
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::SelectDmConversation(EVE.to_owned()));
+    // Sent long ago, for example while this computer was off.
+    let old = record("mine", true, 1_700_000_000.0, 30);
+    receive(&mut client, old.clone());
+    let edited = server(&client).messages.last().unwrap().id;
+    let srv = client.bridge.ui_state_mut().active_server_mut().unwrap();
+    srv.editing_msg_id = Some(edited);
+    srv.editing_msg_text = "mine, better".to_owned();
+
+    client
+        .until("the own message is gone", 30, |b| {
+            let srv = b.ui_state().active_server();
+            srv.is_some_and(|s| s.messages.iter().any(|m| m.text == GONE))
+        })
+        .await;
+    assert_eq!(texts(&server(&client).messages), ["stays", "theirs", GONE]);
+    assert_eq!(preview(&client, EVE), GONE);
+    let srv = server(&client);
+    assert!(srv.editing_msg_id.is_none() && srv.editing_msg_text.is_empty());
+    assert!(srv.messages[2].read_only && srv.messages[2].unquotable);
+
+    // The archive repeats it, or an edit comes late: no text comes back.
+    receive(&mut client, old);
+    let mut edit = record("edit", true, 1_700_000_001.0, 0);
+    edit.purpose = "edit".to_owned();
+    edit.reference = "mine".to_owned();
+    receive(&mut client, edit);
+    assert_eq!(texts(&server(&client).messages), ["stays", "theirs", GONE]);
+
+    // The window gets the focus: now the received message was seen.
+    let window = egui::Context::default();
+    let focused = egui::RawInput {
+        focused: true,
+        ..Default::default()
+    };
+    window.run_ui(focused, |_| {}).textures_delta.clear();
+    client.bridge.attach_repaint_context(window);
+    client
+        .until("the received message is gone", 30, |b| {
+            let srv = b.ui_state().active_server();
+            srv.is_some_and(|s| s.messages[1].text == GONE)
+        })
+        .await;
+    assert_eq!(texts(&server(&client).messages), ["stays", GONE, GONE]);
     client.close().await;
     server_.stop().await;
 }
