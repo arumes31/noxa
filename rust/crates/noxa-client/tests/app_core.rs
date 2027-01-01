@@ -4551,10 +4551,12 @@ fn private_messages_are_written_to_the_local_log_once() {
     let edit = archived_change("w", "edit", "waited", 2999.0, "waited, edited");
     let mut before = archived("before", false, 3000.0, "before");
     before.stored_at = deleted_at - 0.5;
-    let dropped = write(&[edit, before, waited], false);
+    let replay = [edit, before, waited];
     let before = BTreeSet::from([ratchet_semantic_key("bob", "before")]);
-    assert_eq!(dropped, before);
-    assert_eq!(bodies(), ["waited"]);
+    for _ in 0..2 {
+        assert_eq!(write(&replay, false), before);
+        assert_eq!(bodies(), ["waited"]);
+    }
 
     // A damaged log is left alone.
     std::fs::write(store.path("bob"), b"damaged").unwrap();
