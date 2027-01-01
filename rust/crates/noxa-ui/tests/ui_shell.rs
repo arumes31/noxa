@@ -5712,8 +5712,22 @@ fn a_device_listed_with_another_key_can_be_compared_but_never_confirmed() {
     let out = frame(&mut shell, &mut state);
     let warning = "Warning: the server lists another key for this device than the one your account confirmed. Compare its number first. If it is the same, the device is fine and the server is wrong. Revoke the device only if its number differs.";
     assert!(find_ak_node_rect(&out, warning).is_some());
-    let compare = find_ak_node_rect(&out, "Compare number").expect("Compare number");
-    let _ = click_at(&ctx, &mut shell, &mut state, compare.center(), size);
+    // The list can be below the visible part of the page: no click by position.
+    let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    let (compare, _) = nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Compare number"))
+        .expect("Compare number");
+    let mut press = raw_input_sized(size.0, size.1);
+    press.events.push(Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *compare,
+            data: None,
+        },
+    ));
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, press, 0.016);
     let out = frame(&mut shell, &mut state);
     assert!(find_ak_node_rect(&out, "ABCD-1234").is_some());
     assert!(find_ak_node_rect(&out, "Mark Verified").is_none());
