@@ -20,29 +20,30 @@ use noxa_auth::{
 };
 use noxa_client::e2ee::{
     CALL_MEDIA_SCOPE_TYPE, CallMediaStateCache, ContactIdentityChange, DECRYPT_FAILED_TEXT,
-    DM_MODE_DOWNGRADED, DeviceRevokedEvent, DeviceView, DmChange, DmDeviceCache, DmDisappearState,
-    DmEntry, DmHistoryContextGuard, DmHistoryHost, DmHistoryStore, DmLog, DmPendingChanges,
-    DmTrustStore, DmTrustedDevice, E2eeController, E2eeTransport, E2eeTransportError,
-    ERR_CALL_MEDIA_SCOPE, ERR_CALL_MEDIA_TARGET, ERR_DEVICE_UNCONFIRMED, ERR_DEVICES_UNSUPPORTED,
-    ERR_DM_CHANGE_NOT_DELIVERED, ERR_DM_CHANGE_NOT_OWN, ERR_DM_HISTORY_CONTEXT_CHANGED,
-    ERR_DM_IDENTITY_CHANGED, ERR_DM_IDENTITY_SUBSTITUTED, ERR_MEDIA_KEY_SCOPE,
-    ERR_MEDIA_KEY_TARGET, FetchClaim, HistoryChunkEnv, LegacyDmReplay, MAX_ASYNC_DECRYPTS,
-    MEDIA_KEY_CONTROL_KIND, MISSING_KEY_TEXT, MediaControlScope, MediaKeyDiag,
+    DM_MODE_DOWNGRADED, DeviceLinkKeys, DeviceLinkState, DeviceRevokedEvent, DeviceView, DmChange,
+    DmDeviceCache, DmDisappearState, DmEntry, DmHistoryContextGuard, DmHistoryHost, DmHistoryStore,
+    DmLog, DmPendingChanges, DmTrustStore, DmTrustedDevice, E2eeController, E2eeTransport,
+    E2eeTransportError, ERR_CALL_MEDIA_SCOPE, ERR_CALL_MEDIA_TARGET, ERR_DEVICE_UNCONFIRMED,
+    ERR_DEVICES_UNSUPPORTED, ERR_DM_CHANGE_NOT_DELIVERED, ERR_DM_CHANGE_NOT_OWN,
+    ERR_DM_HISTORY_CONTEXT_CHANGED, ERR_DM_IDENTITY_CHANGED, ERR_DM_IDENTITY_SUBSTITUTED,
+    ERR_MEDIA_KEY_SCOPE, ERR_MEDIA_KEY_TARGET, FetchClaim, HistoryChunkEnv, LegacyDmReplay,
+    MAX_ASYNC_DECRYPTS, MEDIA_KEY_CONTROL_KIND, MISSING_KEY_TEXT, MediaControlScope, MediaKeyDiag,
     MediaKeyFailureLimiter, MediaKeyRequest, MediaRosterEntry, OlmTrustExpectation,
     OwnDeviceRevocations, OwnRevocationsStore, PUB_KEY_CACHE_CAPACITY, PUB_KEY_CACHE_TTL,
     PeerConfirmationRegistry, PeerKeyLookup, PubKeyCache, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT,
     RequestFailure, RevocationNoticeTracker, ScopeDecryptWork, ScopeKeyStore, SignedRevocationPin,
     SignedRevocationsStore, apply_device_revocations, apply_dm_change_entry,
-    apply_ratchet_disappearing_entry, build_confirm_device_request, build_dm_copies,
-    build_history_chunks, build_secure_webrtc_offer, build_signed_revoke_request,
-    call_media_target_allowed, check_call_media_key_target, check_media_key_target, connected_host,
-    contact_safety_number, device_key_number, device_label, dm_enc_state, dm_export_messages,
+    apply_ratchet_disappearing_entry, build_confirm_device_request,
+    build_decide_device_link_request, build_dm_copies, build_history_chunks,
+    build_secure_webrtc_offer, build_signed_revoke_request, call_media_target_allowed,
+    check_call_media_key_target, check_media_key_target, connected_host, contact_safety_number,
+    device_key_number, device_label, dm_enc_state, dm_export_messages,
     dm_history_apply_change_with, dm_history_key, encrypt_failure, generate_keypair,
     history_messages_since, is_canonical_uuid, is_offered_disappear_option, listed_keys,
     mark_trusted_devices, mark_unconfirmed_devices, media_e2ee_status, media_e2ee_supported,
     media_key_event_from_control, media_key_status_line, normalize_dm_encryption,
     open_device_copy_with, open_dm, open_file, open_file_limited, open_history_chunk, open_scope,
-    own_device_listed, own_direct_message_protocol, parse_device_x25519,
+    own_device_listed, own_direct_message_protocol, parse_device_x25519, process_device_event,
     process_received_dm_change, ratchet_body_disappearing, ratchet_chat_body_with, read_dm_pin,
     record_dm_change, reopen_redaction_for_late_edit, same_host, seal_channel_key_anonymous,
     seal_dm, seal_file, seal_scope, sealed_attachment_size_for_plaintext, secretbox_seal,
@@ -65,10 +66,10 @@ use noxa_netproto::{
     MSG_KEY_RESPONSE, MSG_SERVER_RULES, MessageType, ServerRules, WireDecode as _, WireEncode as _,
     decode_history_chunk, device_approval_transcript, device_key_claim_ref,
     device_key_claim_transcript, device_link_binding_transcript, device_revocation_transcript,
-    encode as encode_frame, history_chunk_transcript, key_fingerprint, link_claim_transcript,
-    link_sas,
+    encode as encode_frame, history_chunk_transcript, key_fingerprint,
 };
 use noxa_olmdir::{Bundle, Key as DirKey, PROTOCOL as OLM_PROTOCOL, VERSION as OLM_VERSION};
+use sha2::{Digest as _, Sha256};
 
 fn temp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1060,7 +1061,7 @@ fn device_linking_sas_approval_binding_and_confirmation() {
     );
     assert_eq!(
         params.get("a").map(String::as_str),
-        Some(key_fingerprint(&me.public_key).as_str())
+        Some(hex::encode(Sha256::digest(me.public_key.trim())).as_str())
     );
 
     assert!(same_host("Chat.Example.", "chat.example"));
@@ -1105,7 +1106,7 @@ fn device_linking_sas_approval_binding_and_confirmation() {
     );
     assert!(ctrl.handle_device_event(&bad_claim_ev).is_none());
 
-    // Valid QR and code claims produce matching SAS & fingerprint.
+    // Valid QR and code claims produce the number the new device shows.
     let qr_ev = wire_frame(
         MSG_DEVICE_EVENT,
         &DeviceEvent {
@@ -1119,9 +1120,10 @@ fn device_linking_sas_approval_binding_and_confirmation() {
         },
     );
     let processed_qr = ctrl.handle_device_event(&qr_ev).expect("qr claim accepted");
-    let tr = link_claim_transcript("link-1", &phone_ed, &phone_x);
-    assert_eq!(processed_qr.view.sas, link_sas(&secret, &tr));
-    assert_eq!(processed_qr.view.fingerprint, key_fingerprint(&phone_ed));
+    let number = device_key_number(&phone_ed);
+    assert_eq!(number.split(' ').count(), 12);
+    assert_eq!(processed_qr.view.number, number);
+    assert!(!processed_qr.view.second_claim);
 
     let code_claim = sign_challenge(
         &phone_priv,
@@ -1144,7 +1146,7 @@ fn device_linking_sas_approval_binding_and_confirmation() {
     let processed_code = ctrl
         .handle_device_event(&code_ev)
         .expect("code claim accepted");
-    assert_eq!(processed_code.view.sas, link_sas(b"K7QM4XPA", &tr));
+    assert_eq!(processed_code.view.number, number);
 
     // Newline smuggling / bad keys rejected.
     assert!(valid_claimed_device_keys(&phone_ed, &phone_x));
@@ -1157,10 +1159,19 @@ fn device_linking_sas_approval_binding_and_confirmation() {
         &phone_x
     ));
 
+    // Only the key whose number was compared is signed; two digits are no number.
+    for other in ["", "72", &device_key_number(&me.public_key)] {
+        assert!(
+            ctrl.decide_device_link("link-1", true, &phone_ed, &phone_x, other, None)
+                .is_err()
+        );
+    }
+    assert!(captured_decide.lock().unwrap().is_none());
+
     // Approve signs both approval and TLS server binding.
     let binding = format!("tls-sha256:{}", "ab".repeat(32));
     let res = ctrl
-        .decide_device_link("link-1", true, &phone_ed, &phone_x, Some(&binding))
+        .decide_device_link("link-1", true, &phone_ed, &phone_x, &number, Some(&binding))
         .unwrap();
     assert_eq!(res.state, LINK_STATE_APPROVED);
     let sent_decide = captured_decide.lock().unwrap().clone().unwrap();
@@ -1183,9 +1194,54 @@ fn device_linking_sas_approval_binding_and_confirmation() {
     );
     // Cannot decide the same link twice.
     assert!(
-        ctrl.decide_device_link("link-1", true, &phone_ed, &phone_x, None)
+        ctrl.decide_device_link("link-1", true, &phone_ed, &phone_x, &number, None)
             .is_err()
     );
+
+    // A server that knows the link's secret claims it as well, with its own key.
+    // The link is given up and neither key can be approved any more.
+    let (relay_ed, relay_priv) = generate_identity_key_pair().unwrap();
+    let links = DeviceLinkState::new();
+    let keys = DeviceLinkKeys {
+        secret: secret.clone(),
+        code: "K7QM4XPA".to_owned(),
+        claimed_ed25519: String::new(),
+        claimed_x25519: String::new(),
+    };
+    links.set_only_link("link-2".to_owned(), keys);
+    let claim = |ed: &str, private: &str| {
+        let transcript = device_key_claim_transcript("link:link-2", ed, &phone_x);
+        let event = DeviceEvent {
+            event: DEVICE_EVENT_LINK_CLAIMED.to_owned(),
+            link_id: "link-2".to_owned(),
+            ed25519_public_key: ed.to_owned(),
+            x25519_public_key: phone_x.clone(),
+            key_claim: sign_challenge(private, &transcript).unwrap().to_vec(),
+            ..Default::default()
+        };
+        process_device_event(event, &links)
+    };
+    let first = claim(&phone_ed, &phone_priv).unwrap().view;
+    assert_eq!((first.number, first.second_claim), (number.clone(), false));
+    let second = claim(&relay_ed, &relay_priv).unwrap().view;
+    assert_eq!((second.number, second.second_claim), (String::new(), true));
+    assert!(claim(&phone_ed, &phone_priv).is_none());
+    for ed in [&phone_ed, &relay_ed] {
+        let shown = device_key_number(ed);
+        let decided = build_decide_device_link_request(
+            &links,
+            &own_uid,
+            "dev-desktop",
+            "link-2",
+            true,
+            ed,
+            &phone_x,
+            &shown,
+            &me,
+            None,
+        );
+        assert!(decided.is_err());
+    }
 
     // Confirm device requires valid key_claim + matching keys.
     let confirm_claim = sign_challenge(

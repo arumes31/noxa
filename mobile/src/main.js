@@ -363,7 +363,10 @@ async function boot() {
         history.replaceState(null, "", "/app/");
     }
     const link = location.pathname === "/link" ? parseLinkFragment(location.hash) : null;
-    if (link) {
+    if (link?.outdated) {
+        history.replaceState(null, "", "/app/");
+        await sheet(t("link.outdatedTitle"), t("link.outdated"), [{ label: t("common.close"), value: null, primary: true }]);
+    } else if (link) {
         // The secret must not linger in history or be re-claimed on reload.
         history.replaceState(null, "", "/app/");
         // Nothing is claimed until the user confirms, naming the stored

@@ -208,6 +208,9 @@ export async function numberOf(session, device) {
     return key ? deviceNumber(key).catch(() => "") : "";
 }
 
+/** A device number in three lines of four groups, so that it is easy to compare. */
+export const numberLines = number => number.replace(/((?:\d+ ){3}\d+) /g, "$1\n");
+
 /**
  * Confirms another device of the account for direct messages. number is what
  * the user compared with the one that device shows: exactly the key behind it

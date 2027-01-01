@@ -27,7 +27,7 @@ export const LinkState={approved:'approved',claimed:'claimed',denied:'denied'};
 const gate=async kind=>{if(globalThis.mode===kind){globalThis.entered=true;await globalThis.blocked;}};
 export async function signIn(){await gate('guest');await gate('signin');if(globalThis.revoked)throw new Error('signed out, link it again');return {device_id:'phone',unique_id:'alice',nickname:'Alice'};}
 export async function linkWithPasskey(){await gate('passkey');return {state:'approved'};}
-export async function claimLink(){return {state:'claimed',sas:'42',linkID:'link',approverFingerprint:'desktop'};}
+export async function claimLink(){return {state:'claimed',linkID:'link',approverFingerprint:'desktop'};}
 export async function waitForDecision(){await gate('link');return 'approved';}
 export const passkeysSupported=()=>true;
 export async function scanPairingQR(){await gate('scan');return {code:'12345678'};}
@@ -59,6 +59,7 @@ export const takeShutdownJitterMs=()=>0,noteShutdownJitter=()=>{},clearShutdownJ
 // noxa-olm-v1 consumer imports of app.js (this fixture server advertises no capability, so none opens).
 export const Msg={},signBundle=()=>({}),signReset=()=>({}),connectionTransport=()=>({}),verifyLinkBinding=()=>'',announcedBinding=()=>'',linkBindingFromStatus=()=>null,signKeyRecord=()=>'';
 export class RatchetConsumer {}
+export const numberOf=async()=>'1 2 3 4',numberLines=text=>text;
 `;
 
 function dependencies(source, file) {

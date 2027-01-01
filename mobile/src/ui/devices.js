@@ -3,7 +3,7 @@
 // messages to it, back up this device's keys and the server bookmark list.
 import { app } from "../app.js";
 import { backupFileName, exportBackup } from "../core/backup.js";
-import { checkedDevices, copyHistory, endorseDevice, isThisDevice, listDevices, needsConfirmation, numberOf, ownDeviceListed, renameDevice } from "../core/devices.js";
+import { checkedDevices, copyHistory, endorseDevice, isThisDevice, listDevices, needsConfirmation, numberLines, numberOf, ownDeviceListed, renameDevice } from "../core/devices.js";
 import { addServer, appURL, fetchServerInfo, listServers, normalizeServer, removeServer } from "../core/servers.js";
 import { get as setting, set as setSettings } from "../core/settings.js";
 import { t } from "../i18n.js";
@@ -49,9 +49,6 @@ export async function historyFlow(session, device) {
         return false;
     }
 }
-
-/** A device number in three lines of four groups, so that it is easy to compare. */
-const numberLines = number => number.replace(/((?:\d+ ){3}\d+) /g, "$1\n");
 
 /**
  * "Number of this device": what the user compares on the device in hand. It
