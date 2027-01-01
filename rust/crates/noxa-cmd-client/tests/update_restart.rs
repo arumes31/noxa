@@ -654,6 +654,21 @@ async fn session_is_restored_once_after_the_previous_version_closed() {
     assert!(f.bridge.ui_state().update_transition_blocking);
     assert_eq!(session.restored.load(Ordering::SeqCst), 0);
 
+    // Nothing else draws the next frame, and in a call every moment counts.
+    let ctx = egui::Context::default();
+    f.bridge.attach_repaint_context(ctx.clone());
+    let mut frame = |with_bridge: bool| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            if with_bridge {
+                f.bridge.drain_events();
+            }
+        });
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    while frame(false) < Duration::from_secs(1) {}
+    assert!(frame(true) <= Duration::from_millis(50));
+
     f.updater.transition().set_startup_pending(false);
     f.run_for(Duration::from_millis(200)).await;
     assert!(!f.bridge.ui_state().update_transition_blocking);
