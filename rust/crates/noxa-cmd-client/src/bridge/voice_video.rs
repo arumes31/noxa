@@ -332,6 +332,14 @@ impl Videos {
         streams.map(view).collect()
     }
 
+    fn choose_quality(&mut self, key: Key, quality: StreamQuality) {
+        // Selecting the same tier explicitly retries a failed request.
+        if let Some(stream) = self.streams.get_mut(&key) {
+            stream.asked = "";
+        }
+        self.choices.insert(key, quality);
+    }
+
     /// What the server has to be asked for, each with whether the user chose it.
     fn new_qualities(&mut self, low_bandwidth: bool) -> Vec<(Key, &'static str, bool)> {
         let mut new = Vec::new();
@@ -652,7 +660,7 @@ impl Actor {
 
     /// The user's own choice for one stream.
     pub(super) fn stream_quality(&mut self, key: Key, quality: StreamQuality) {
-        self.videos.choices.insert(key, quality);
+        self.videos.choose_quality(key, quality);
         self.sync_qualities();
     }
 
@@ -994,7 +1002,12 @@ pub(super) mod tests {
             asked(videos.new_qualities(false)),
             [(Slot::Cam, "high", false)]
         );
-        videos.choices.insert(screen, StreamQuality::Medium720p60);
+        videos.choose_quality(screen.clone(), StreamQuality::Medium720p60);
+        assert_eq!(
+            asked(videos.new_qualities(false)),
+            [(Slot::Screen, "mid", true)]
+        );
+        videos.choose_quality(screen, StreamQuality::Medium720p60);
         assert_eq!(
             asked(videos.new_qualities(false)),
             [(Slot::Screen, "mid", true)]

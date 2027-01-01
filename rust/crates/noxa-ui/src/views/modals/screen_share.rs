@@ -89,8 +89,8 @@ fn region_between(a: (f64, f64), b: (f64, f64)) -> Region {
 
 /// Shifts and resizes a region; it stays on the screen.
 fn move_region(region: &Region, by: (f64, f64), grow: (f64, f64)) -> Region {
-    let width = (region.width + grow.0).clamp(0.05, 1.0);
-    let height = (region.height + grow.1).clamp(0.05, 1.0);
+    let width = (region.width + grow.0).clamp(0.0, 1.0);
+    let height = (region.height + grow.1).clamp(0.0, 1.0);
     Region {
         x: (region.x + by.0).clamp(0.0, 1.0 - width),
         y: (region.y + by.1).clamp(0.0, 1.0 - height),
@@ -745,7 +745,13 @@ mod tests {
         assert_eq!((moved.x, moved.y), (0.5, 0.0));
         assert_eq!((moved.width, moved.height), (0.5, 0.25));
         let grown = move_region(&drawn, (0.0, 0.0), (2.0, -2.0));
-        assert_eq!((grown.x, grown.width, grown.height), (0.0, 1.0, 0.05));
+        assert_eq!((grown.x, grown.width, grown.height), (0.0, 1.0, 0.0));
+        let narrow = region_between((0.0, 0.0), (0.04, 0.1));
+        assert!(large_enough(&narrow, (1920, 1080)));
+        assert_eq!(
+            move_region(&narrow, (0.3, 0.1), (0.0, 0.0)).width,
+            narrow.width
+        );
         assert!(large_enough(&DEFAULT_REGION, (1920, 1080)));
         assert!(!large_enough(&DEFAULT_REGION, (100, 1080)));
         assert!(!large_enough(&DEFAULT_REGION, (0, 0)));

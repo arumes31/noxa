@@ -433,8 +433,13 @@ fn render_own_share(ui: &mut Ui, theme: &Theme, srv: &ServerTabState, actions: &
         .fill(c.bg_raised)
         .inner_margin(egui::Margin::symmetric(16, 6))
         .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                let width = (ui.available_width() - 340.0).max(160.0);
+            ui.horizontal_wrapped(|ui| {
+                let available = ui.available_width();
+                let width = if available < 500.0 {
+                    available
+                } else {
+                    available - 340.0
+                };
                 ui.allocate_ui(vec2(width, 36.0), |ui| {
                     ui.vertical(|ui| {
                         line(ui, &format!("You are sharing: {}", share.source), c.text);

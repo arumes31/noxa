@@ -126,7 +126,10 @@ fn preselect(
 ) -> Option<String> {
     let window = match gone {
         Some(id) => id.starts_with("window:"),
-        None => last.is_some_and(|l| l.window),
+        None => last.map_or_else(
+            || items.iter().any(|i| !i.is_display && i.game),
+            |l| l.window,
+        ),
     };
     let of_kind = |window: bool| {
         let mut all = items.iter().filter(move |i| i.is_display != window);
@@ -159,7 +162,11 @@ impl ClientUiBridge {
     /// quality chosen.
     pub(super) fn open_share_picker(&mut self, change: bool) {
         let picker = &mut self.ui_state.screen_share_picker;
-        if !change {
+        if change {
+            let generation = picker.scan_gen;
+            picker.clone_from(&self.shared_options);
+            picker.scan_gen = generation;
+        } else {
             picker.selected_source_id = None;
             picker.region = None;
             picker.audio = Default::default();
@@ -350,6 +357,8 @@ mod tests {
         window.exe = "gone.exe".to_owned();
         assert_eq!(choose(&all, Some(&window), None), "window:5");
         all[3].game = true;
+        assert_eq!(choose(&all, None, None), "window:6");
+        assert_eq!(choose(&all, Some(&screen), None), "monitor:1");
         assert_eq!(choose(&all, Some(&window), None), "window:6");
         // A closed window is replaced by a window, if there is one.
         assert_eq!(choose(&all, None, Some("window:1")), "window:6");

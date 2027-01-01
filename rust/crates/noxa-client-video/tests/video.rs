@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use noxa_client::Settings;
-use noxa_client::desktop::{Camera, CaptureError, NativeCaptureSession, PixelRect};
+use noxa_client::desktop::{Camera, CaptureError, NativeCaptureSession, PixelRect, Region};
 use noxa_client_video::convert::bgra_to_nv12;
 use noxa_client_video::vp8::Vp8Backend;
 use noxa_client_video::*;
@@ -20,6 +20,7 @@ struct Scene {
     grey: AtomicI32,
     width: AtomicI32,
     closed: AtomicBool,
+    crop: Mutex<PixelRect>,
 }
 
 struct Fake {
@@ -46,6 +47,7 @@ impl PictureSource for Fake {
         out: (i32, i32),
         matrix: YuvMatrix,
     ) -> Result<Nv12Frame, CaptureError> {
+        *self.scene.crop.lock().unwrap() = crop;
         assert!(crop.w > 0 && crop.h > 0);
         let grey = self.scene.grey.load(Ordering::Relaxed) as u8;
         let (w, h) = (out.0 as usize, out.1 as usize);
@@ -56,6 +58,10 @@ impl PictureSource for Fake {
 type Frames = Arc<Mutex<Vec<EncodedFrame>>>;
 
 fn share(scene: &Arc<Scene>, fps: i32) -> (EncodeSession, Frames) {
+    share_region(scene, fps, None)
+}
+
+fn share_region(scene: &Arc<Scene>, fps: i32, region: Option<Region>) -> (EncodeSession, Frames) {
     let frames = Frames::default();
     let sink = Arc::clone(&frames);
     let source = Fake {
@@ -66,6 +72,7 @@ fn share(scene: &Arc<Scene>, fps: i32) -> (EncodeSession, Frames) {
         codec: Some(VideoCodec::Vp8),
         fps,
         bitrate: 500_000,
+        region,
         ..PipelineConfig::default()
     };
     let session = EncodeSession::start(
@@ -102,6 +109,28 @@ fn receiver() -> (VideoReceiver, Arc<AtomicU64>) {
     });
     let receiver = VideoReceiver::start(Arc::new(Vp8Backend), ask, Box::new(|| {})).unwrap();
     (receiver, requests)
+}
+
+#[test]
+fn a_partial_display_renders_only_the_selected_area() {
+    let scene = scene(320);
+    let area = Region {
+        x: 0.25,
+        y: 0.25,
+        width: 0.5,
+        height: 0.6,
+    };
+    let (_session, frames) = share_region(&scene, 30, Some(area));
+    wait("cropped frame", || !frames.lock().unwrap().is_empty());
+    assert_eq!(
+        *scene.crop.lock().unwrap(),
+        PixelRect {
+            x: 80,
+            y: 30,
+            w: 160,
+            h: 72
+        }
+    );
 }
 
 #[test]
