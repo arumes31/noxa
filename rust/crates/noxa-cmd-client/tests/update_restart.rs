@@ -143,6 +143,15 @@ impl Fixture {
         self.starts.load(Ordering::SeqCst)
     }
 
+    /// "Update now" in the update window. Nothing is downloaded: the test
+    /// reports the end itself.
+    fn start_by_hand(&mut self) {
+        let ui = self.bridge.ui_state_mut();
+        ui.dialog = DialogState::Updater;
+        ui.updater.visible = true;
+        ui.updater.phase = UpdaterPhase::Downloading;
+    }
+
     /// Lets the next version sign in and join the voice channel again.
     fn session(&mut self) -> Arc<FakeSession> {
         let session = Arc::new(FakeSession::default());
@@ -150,6 +159,131 @@ impl Fixture {
             .set_update_session(Arc::clone(&session) as Arc<dyn UpdateSession>);
         session
     }
+}
+
+/// Every text that is on the screen, and whether the next frame comes by itself.
+fn draw(f: &mut Fixture, ctx: &egui::Context) -> (String, bool) {
+    fn collect(shape: &egui::Shape, found: &mut String) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, found)),
+            egui::Shape::Text(text) => {
+                found.push_str(&text.galley.job.text);
+                found.push('\n');
+            }
+            _ => {}
+        }
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    f.bridge.drain_events();
+    let mut out = ctx.run_ui(raw, |ui| {
+        let _ = f.bridge.render_ui(ui, 0.02);
+    });
+    out.textures_delta.clear();
+    let mut found = String::new();
+    for shape in &out.shapes {
+        collect(&shape.shape, &mut found);
+    }
+    (found, ctx.has_requested_repaint())
+}
+
+/// The user started the update; what the window says until the restart.
+#[tokio::test]
+async fn an_update_by_hand_counts_down_on_the_screen() {
+    for (n, (auto_install, in_voice, window_open)) in [
+        (false, false, true),
+        (false, true, true),
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut f = staged(&format!("by-hand{n}"), |_| {});
+        let _ = (f.bridge.app()).update_settings(|s| s.updates_auto_install = auto_install);
+        f.session();
+        f.bridge.ui_state_mut().servers[0].voice_channel_id = if in_voice { 7 } else { 0 };
+        f.start_by_hand();
+        if !window_open {
+            f.bridge.dispatch_ui_action(UiAction::CloseDialog);
+        }
+        f.send(BridgeAsyncOutcome::UpdateDownloadCompleted { result: Ok(()) })
+            .await;
+        let ctx = egui::Context::default();
+        let mut seen = Vec::new();
+        let end = tokio::time::Instant::now() + PAST_COUNTDOWN;
+        while f.starts() == 0 && tokio::time::Instant::now() < end {
+            let (text, again) = draw(&mut f, &ctx);
+            let line = text.lines().find(|l| l.starts_with("Restarting auto"));
+            if let Some(line) = line {
+                assert!(again, "the number has to move without the mouse");
+                if seen.last().is_none_or(|last| last != line) {
+                    seen.push(line.to_owned());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            seen,
+            [3, 2, 1].map(|s| format!("Restarting automatically in {s}s…")),
+            "case {n}"
+        );
+        assert_eq!(f.starts(), 1, "case {n}");
+        f.bridge.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn an_update_by_hand_waits_for_another_dialog_and_stays_cancelled() {
+    let mut f = staged("by-hand-dialog", |_| {});
+    f.session();
+    f.start_by_hand();
+    f.bridge.ui_state_mut().dialog = DialogState::Settings;
+    f.send(BridgeAsyncOutcome::UpdateDownloadCompleted { result: Ok(()) })
+        .await;
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 0);
+    assert_eq!(f.bridge.ui_state().dialog, DialogState::Settings);
+
+    f.bridge.ui_state_mut().dialog = DialogState::None;
+    f.bridge.drain_events();
+    assert_eq!(f.bridge.ui_state().dialog, DialogState::Updater);
+    assert!(f.bridge.ui_state().updater.countdown_secs.is_some());
+
+    f.bridge.dispatch_ui_action(UiAction::CloseDialog);
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 0, "a countdown the user closed stays away");
+    assert_eq!(f.bridge.ui_state().dialog, DialogState::None);
+    f.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_update_by_hand_says_why_it_waits_during_a_private_call() {
+    let mut f = staged("by-hand-call", |_| {});
+    f.session();
+    f.start_by_hand();
+    f.bridge.ui_state_mut().servers[0].active_call = Some(ActiveCallState {
+        is_private_call: true,
+        ..Default::default()
+    });
+    f.send(BridgeAsyncOutcome::UpdateDownloadCompleted { result: Ok(()) })
+        .await;
+    let ctx = egui::Context::default();
+    draw(&mut f, &ctx); // A new window is measured first and seen after that.
+    let (text, _) = draw(&mut f, &ctx);
+    assert!(
+        text.contains("noXa restarts when your call or sharing ends."),
+        "{text}"
+    );
+    f.run_for(PAST_COUNTDOWN).await;
+    assert_eq!(f.starts(), 0);
+    f.bridge.shutdown().await;
 }
 
 const PAST_COUNTDOWN: Duration = Duration::from_millis(3_600);

@@ -323,6 +323,10 @@ pub struct ClientUiBridge {
     auto_install_download_active: bool,
     /// When the countdown before an automatic installation ends.
     auto_install_at: Option<std::time::Instant>,
+    /// An automatic installation waits for another dialog until then.
+    auto_install_waits_until: Option<std::time::Instant>,
+    /// A restart waits for another dialog until then.
+    restart_dialog_deadline: Option<std::time::Instant>,
     /// The running check follows a recommendation of the server.
     update_recommended: bool,
     /// The loading or staged update restarts without a countdown.
@@ -827,6 +831,8 @@ impl ClientUiBridge {
             update_check_seq: 0,
             auto_install_download_active: false,
             auto_install_at: None,
+            auto_install_waits_until: None,
+            restart_dialog_deadline: None,
             update_recommended: false,
             update_unattended: false,
             update_capture_failed: false,

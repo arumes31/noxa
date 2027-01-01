@@ -14,6 +14,8 @@ use super::{BridgeRestartHooks, ClientUiBridge};
 
 /// Time to cancel an automatic installation (`quietUpdateCheck` in `updater.js`).
 const INSTALL_COUNTDOWN: Duration = Duration::from_secs(5);
+/// How long another open dialog holds an update back; it may be forgotten.
+const OTHER_DIALOG_WAIT: Duration = Duration::from_secs(60);
 /// Time to cancel an automatic restart (`createUpdateCountdown` in `updater.js`).
 const RESTART_COUNTDOWN: Duration = Duration::from_secs(3);
 
@@ -208,23 +210,16 @@ impl ClientUiBridge {
                 self.ui_state.updater.is_patch = !info.patch_url.is_empty();
                 self.ui_state.updater.total_bytes = u64::try_from(info.size.max(0)).unwrap_or(0);
                 self.ui_state.updater.error_message = None;
-                let clear_for_auto_popup = self.ui_state.dialog == DialogState::None
-                    && self.ui_state.login.tofu_prompt.is_none()
-                    && self.ui_state.login.rules_prompt.is_none()
-                    && self
-                        .ui_state
-                        .connect_splash
-                        .as_ref()
-                        .is_none_or(|s| s.settled)
-                    && self.ui_state.update_intro.is_none()
-                    && !self.ui_state.update_transition_blocking;
-                if quiet && clear_for_auto_popup && !recommended {
+                let install = self.app.get_settings().updates_auto_install && !self.update_restored;
+                if quiet && !recommended && install {
+                    self.auto_install_waits_until = Some(Instant::now() + OTHER_DIALOG_WAIT);
+                    self.poll_auto_install();
+                } else if quiet
+                    && !recommended
+                    && self.ui_state.dialog == DialogState::None
+                    && self.updater_may_open()
+                {
                     self.ui_state.dialog = DialogState::Updater;
-                    if self.app.get_settings().updates_auto_install && !self.update_restored {
-                        self.ui_state.updater.auto_install_secs =
-                            Some(INSTALL_COUNTDOWN.as_secs_f32());
-                        self.auto_install_at = Some(Instant::now() + INSTALL_COUNTDOWN);
-                    }
                 } else if !quiet {
                     self.ui_state.updater.auto_install_secs = None;
                 }
@@ -317,7 +312,12 @@ impl ClientUiBridge {
                     && self.app.get_settings().updates_auto_install
                     && !self.update_restored;
                 self.update_unattended &= auto_install;
-                if auto_install || self.ui_state.dialog == DialogState::Updater {
+                // An update the user started counts down too, also when they
+                // closed its window meanwhile (`finishDownload` in `updater.js`).
+                if auto_install
+                    || !started_by_itself
+                    || self.ui_state.dialog == DialogState::Updater
+                {
                     self.update_restart = UpdateRestart::Waiting;
                     self.poll_update_restart();
                     if self.ui_state.updater.restart_waits_for_call {
@@ -362,9 +362,35 @@ impl ClientUiBridge {
         }) || (!rejoins && self.in_voice_channel())
     }
 
+    /// Whether no question or transition is in the way of the update window.
+    fn updater_may_open(&self) -> bool {
+        let ui = &self.ui_state;
+        ui.login.tofu_prompt.is_none()
+            && ui.login.rules_prompt.is_none()
+            && ui.connect_splash.as_ref().is_none_or(|s| s.settled)
+            && ui.update_intro.is_none()
+            && !ui.update_transition_blocking
+    }
+
     /// Runs the countdown before an automatic installation. The dialog counts
     /// too, but only while its window is drawn.
     pub(super) fn poll_auto_install(&mut self) {
+        if let Some(until) = self.auto_install_waits_until {
+            let dialog = &self.ui_state.dialog;
+            if self.ui_state.updater.phase != UpdaterPhase::Available
+                || *dialog == DialogState::Updater
+                || !self.app.get_settings().updates_auto_install
+            {
+                self.auto_install_waits_until = None;
+            } else if (*dialog == DialogState::None || Instant::now() >= until)
+                && self.updater_may_open()
+            {
+                self.auto_install_waits_until = None;
+                self.ui_state.dialog = DialogState::Updater;
+                self.ui_state.updater.auto_install_secs = Some(INSTALL_COUNTDOWN.as_secs_f32());
+                self.auto_install_at = Some(Instant::now() + INSTALL_COUNTDOWN);
+            }
+        }
         let Some(at) = self.auto_install_at else {
             return;
         };
@@ -426,10 +452,16 @@ impl ClientUiBridge {
                 self.announce_update_restart(false);
             }
             UpdateRestart::Waiting => {
-                if matches!(
-                    self.ui_state.dialog,
-                    DialogState::None | DialogState::Updater
-                ) {
+                let until = *self
+                    .restart_dialog_deadline
+                    .get_or_insert(now + OTHER_DIALOG_WAIT);
+                if now >= until
+                    || matches!(
+                        self.ui_state.dialog,
+                        DialogState::None | DialogState::Updater
+                    )
+                {
+                    self.restart_dialog_deadline = None;
                     self.ui_state.dialog = DialogState::Updater;
                     self.update_restart = UpdateRestart::Countdown(now + RESTART_COUNTDOWN);
                     self.ui_state.updater.countdown_secs = Some(RESTART_COUNTDOWN.as_secs_f32());
@@ -450,6 +482,7 @@ impl ClientUiBridge {
 
     fn stop_update_restart(&mut self) {
         self.update_restart = UpdateRestart::Off;
+        self.restart_dialog_deadline = None;
         self.ui_state.updater.countdown_secs = None;
         self.ui_state.updater.restart_waits_for_call = false;
     }
@@ -867,6 +900,36 @@ mod tests {
             assert!(bridge.cues.updating, "the restart runs");
             assert_eq!(bridge.ui_state().updater.countdown_secs, None);
         }
+    }
+
+    /// Settings left open must not keep the old version running for days.
+    #[test]
+    fn a_forgotten_dialog_holds_an_update_back_for_a_minute_only() {
+        let mut bridge = staged();
+        let _ = (bridge.app).update_settings(|s| s.updates_auto_install = true);
+        bridge.ui_state.dialog = DialogState::Settings;
+        let found = UpdateInfo {
+            available: true,
+            version: "v9.9.9".to_owned(),
+            ..Default::default()
+        };
+        bridge.outcome_update_check_completed(bridge.update_check_seq, Ok(found), true);
+        assert_eq!(bridge.ui_state().dialog, DialogState::Settings);
+        bridge.auto_install_waits_until = Some(Instant::now());
+        bridge.poll_auto_install();
+        assert_eq!(bridge.ui_state().dialog, DialogState::Updater);
+        assert!(bridge.ui_state().updater.auto_install_secs.is_some());
+
+        bridge.ui_state.dialog = DialogState::Settings;
+        bridge.poll_auto_install();
+        bridge.auto_install_download_active = true;
+        bridge.outcome_update_download_completed(Ok(()));
+        assert_eq!(bridge.ui_state().dialog, DialogState::Settings);
+        assert_eq!(bridge.update_restart, UpdateRestart::Waiting);
+        bridge.restart_dialog_deadline = Some(Instant::now());
+        bridge.poll_update_restart();
+        assert_eq!(bridge.ui_state().dialog, DialogState::Updater);
+        assert!(bridge.ui_state().updater.countdown_secs.is_some());
     }
 
     #[test]

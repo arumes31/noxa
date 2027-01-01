@@ -18,14 +18,14 @@ use noxa_client_updater::{
     UPDATE_READY_ADDRESS_ENV, UPDATE_READY_NONCE_ENV, UPDATE_RECONNECT_ENV, UpdatePhase,
     UpdateReadiness, UpdaterConfig, UpdaterEngine, hash_update_executable,
 };
-use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
+use noxa_cmd_client::bridge::{BridgeAsyncOutcome, BridgeConfig, BridgeEvent, ClientUiBridge};
 use noxa_netproto::{Frame, MSG_AUDIO_STATE_SET, MSG_EVENT, MSG_JOIN_CHANNEL, MessageType};
 use noxa_server::{
     ChatContentExtension, Client, Deps, DispatchError, ExtensionDispatcher, TcpServer,
     handle_audio_state_set,
 };
 use noxa_ui::model::{AttachmentSource, PendingAttachment};
-use noxa_ui::{ComposerScope, ServerTabState, UiAction};
+use noxa_ui::{ComposerScope, ServerTabState, UiAction, UpdaterPhase};
 use support::{CHANNEL, TestClient, TestServer, temp_dir};
 
 const DRAFTS: &str = "update-drafts.bin";
@@ -194,6 +194,13 @@ struct Before {
 
 /// A client that is signed in to two servers restarts into an update.
 async fn signed_in_twice(name: &str) -> Before {
+    signed_in_twice_until(name, |bridge| {
+        bridge.dispatch_ui_action(UiAction::RestartToApplyUpdate);
+    })
+    .await
+}
+
+async fn signed_in_twice_until(name: &str, restart: impl FnOnce(&mut ClientUiBridge)) -> Before {
     let dir = temp_dir(name);
     let handed = Arc::default();
     let mut client = start(&dir, &handed, None);
@@ -234,11 +241,9 @@ async fn signed_in_twice(name: &str) -> Before {
     });
     let addr_b = srv.addr.clone();
 
+    restart(&mut client.bridge);
     client
-        .bridge
-        .dispatch_ui_action(UiAction::RestartToApplyUpdate);
-    client
-        .until("the refused restart", 10, |b| {
+        .until("the refused restart", 20, |b| {
             b.ui_state().updater.error_message.is_some()
         })
         .await;
@@ -271,7 +276,26 @@ fn contains(raw: &[u8], text: &str) -> bool {
 
 #[tokio::test]
 async fn all_tabs_voice_mute_and_drafts_come_back() {
-    let before = signed_in_twice("session-all").await;
+    everything_comes_back(signed_in_twice("session-all").await).await;
+}
+
+/// The user started the update and closed its window; the countdown restarts.
+#[tokio::test]
+async fn all_tabs_come_back_after_an_update_by_hand() {
+    let before = signed_in_twice_until("session-by-hand", |bridge| {
+        let app = bridge.app();
+        app.update_settings(|s| s.updates_auto_install = false)
+            .unwrap();
+        bridge.ui_state_mut().updater.phase = UpdaterPhase::Downloading;
+        let done = BridgeAsyncOutcome::UpdateDownloadCompleted { result: Ok(()) };
+        let sender = bridge.event_sender();
+        sender.try_send(BridgeEvent::AsyncOutcome(done)).unwrap();
+    })
+    .await;
+    everything_comes_back(before).await;
+}
+
+async fn everything_comes_back(before: Before) {
     let envelope = before.handed.envelope.clone().expect("envelope");
     let drafts = before.handed.drafts.clone().expect("drafts");
     let raw = STANDARD.decode(&envelope).unwrap();
