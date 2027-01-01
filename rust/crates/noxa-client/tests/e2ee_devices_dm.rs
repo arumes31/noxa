@@ -3,7 +3,7 @@
 //! and Direct Messaging (binding, changes, context, devices, disappearing,
 //! history copy, identity trust).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -2249,8 +2249,13 @@ fn dm_context_changes_disappearing_and_history_copy() {
     store.save(dlog).unwrap();
 
     let disappear = DmDisappearState::new();
+    let shown = &store.load("carol").unwrap().messages[0];
+    let seen = BTreeSet::from([noxa_client::ratchet::ratchet_semantic_key(
+        &shown.from_unique_id,
+        &shown.client_msg_id,
+    )]);
     let started = disappear
-        .start_disappearing_with(guard.dm_mutex(), &store, "carol", 2000)
+        .start_disappearing_with(guard.dm_mutex(), &store, "carol", &seen, 2000)
         .unwrap();
     assert_eq!(started.len(), 1);
     assert_eq!(started[0].expires_at, 2030);

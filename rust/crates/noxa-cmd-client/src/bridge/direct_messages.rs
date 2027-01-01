@@ -20,6 +20,7 @@ use super::channels::initials_of;
 use super::chat::current_view_scope;
 use super::chat_tools::message_preview;
 use super::cues::Notice;
+use super::disappearing::GONE;
 use super::events::{
     BridgeAsyncOutcome, BridgeEvent, LOCAL_DM_HISTORY_MSG_ID_BASE, LOCAL_MSG_ID_SEQ_MASK,
     LOCAL_RATCHET_MSG_ID_BASE, wake_repaint,
@@ -142,6 +143,15 @@ impl ClientUiBridge {
         };
         let tab_id = self.ui_state.servers[target_idx].tab_id.clone();
 
+        let changes = if rec.purpose == "chat" {
+            &rec.logical_id
+        } else {
+            &rec.reference
+        };
+        let message = ratchet_semantic_key(&rec.sender, changes);
+        if rec.purpose != "delete" && self.disappearing.is_gone(&message) {
+            return;
+        }
         if rec.purpose == "edit" || rec.purpose == "delete" {
             // Skip unaccepted (`pending`/`rejected`/`aborted`) outbound self
             // mutations before marking `rec.key` seen, matching
@@ -276,6 +286,9 @@ impl ClientUiBridge {
             self.saved
                 .client_ids
                 .insert((tab_id.clone(), id), rec.logical_id.clone());
+        }
+        if ttl > 0 && !rec.is_self && !is_group {
+            self.disappearing.note_unseen(&tab_id, &dm_id);
         }
         if editable {
             self.chat_tools
@@ -606,6 +619,13 @@ impl ClientUiBridge {
             }
         }
         if rec.purpose == "edit" {
+            // An edit may have waited in the queue while its target expired.
+            if self
+                .disappearing
+                .is_gone(&ratchet_semantic_key(&rec.sender, &rec.reference))
+            {
+                return;
+            }
             let new_text = ratchet_body_text(&rec.body);
             if new_text.trim().is_empty() {
                 return;
@@ -1163,7 +1183,14 @@ impl ClientUiBridge {
             let last_preview = peer
                 .last
                 .as_ref()
-                .map(|l| message_preview(&l.body))
+                .map(|l| {
+                    let key = ratchet_semantic_key(&l.from_unique_id, &l.client_msg_id);
+                    if l.expired || self.disappearing.is_gone(&key) {
+                        GONE.to_owned()
+                    } else {
+                        message_preview(&l.body)
+                    }
+                })
                 .unwrap_or_default();
             let last_ts = normalize_unix_ms(peer.last_at)
                 .map(format_unix_ms_timestamp)
@@ -1211,14 +1238,23 @@ impl ClientUiBridge {
                         continue;
                     }
                 }
+                // It can have disappeared since the log was read.
+                let gone = entry.expired || self.disappearing.is_gone(&semantic);
+                if gone && secure {
+                    self.disappearing.note_gone(semantic.clone());
+                } else if !gone && !entry.is_self && entry.ttl > 0 && entry.expires_at == 0 {
+                    self.disappearing.note_unseen(tab_id, &dm_id);
+                }
                 let sent_at_ms = normalize_unix_ms(entry.sent_at).unwrap_or(0);
                 let timestamp = if sent_at_ms > 0 {
                     format_unix_ms_timestamp(sent_at_ms)
                 } else {
                     String::new()
                 };
-                let unquotable = entry.deleted || entry.redacted || entry.expired || entry.ttl > 0;
-                let raw_body = if entry.deleted || entry.redacted {
+                let unquotable = gone || entry.deleted || entry.redacted || entry.ttl > 0;
+                let raw_body = if gone {
+                    GONE.to_owned()
+                } else if entry.deleted || entry.redacted {
                     "[Message deleted]".to_owned()
                 } else {
                     entry.body
@@ -1264,7 +1300,7 @@ impl ClientUiBridge {
                             .or_insert_with(|| (ChatScope::Dm(dm_id.clone()), msg_id));
                     }
                     logged.push((msg_id, names));
-                    if entry.is_self {
+                    if entry.is_self && !gone {
                         self.chat_tools
                             .logical_ids
                             .insert((tab_id.to_owned(), msg_id), entry.client_msg_id.clone());
@@ -1283,7 +1319,7 @@ impl ClientUiBridge {
                     timestamp,
                     sent_at_ms,
                     text: clean_text,
-                    edited: entry.edited || entry.edited_at > 0,
+                    edited: !gone && (entry.edited || entry.edited_at > 0),
                     is_self: entry.is_self,
                     e2ee_state: if entry.enc_verified {
                         E2eeBadgeState::Encrypted
@@ -1291,7 +1327,7 @@ impl ClientUiBridge {
                         E2eeBadgeState::None
                     },
                     attachments,
-                    read_only: !(secure && entry.is_self),
+                    read_only: gone || !(secure && entry.is_self),
                     unquotable,
                     ..Default::default()
                 });
