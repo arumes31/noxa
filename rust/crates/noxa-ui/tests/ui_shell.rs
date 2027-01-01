@@ -5270,6 +5270,19 @@ fn the_outbox_offers_to_undo_to_retry_and_to_queue() {
     let actions = click_label(&ctx, &mut shell, &mut state, "Remove message");
     assert!(actions.contains(&cancel("lost", false)));
 
+    // Under an earlier certificate it can only be read, copied and removed.
+    let here = state.active_server().unwrap().visible_conversation();
+    state.active_server_mut().unwrap().outbox =
+        vec![item("old", OutboxState::OldCertificate, 0, here)];
+    let actions = click_label(&ctx, &mut shell, &mut state, "Copy");
+    assert!(actions.contains(&UiAction::CopyText("hello".to_owned())));
+    let frame = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, frame, 0.5);
+    assert!(find_ak_node_rect(&out, "Remove message").is_some());
+    for missing in ["Send now", "Retry", "Edit"] {
+        assert!(find_ak_node_rect(&out, missing).is_none(), "{missing}");
+    }
+
     // The offer to queue a text appears only while the server is away.
     state.dialog = DialogState::None;
     let srv = state.active_server_mut().unwrap();

@@ -17,7 +17,7 @@ mod secure_recovery;
 pub mod social_polls;
 pub mod tabs;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -372,6 +372,9 @@ pub struct ControlBenchmarkReport {
 #[derive(Default)]
 pub(crate) struct OutboxRuntimeState {
     pub(crate) sending: HashSet<String>,
+    /// When which channel was subscribed to for a waiting message, and on
+    /// which connection.
+    pub(crate) asked: HashMap<(String, i64), (u64, Instant)>,
 }
 
 enum CloseTimerCancel {

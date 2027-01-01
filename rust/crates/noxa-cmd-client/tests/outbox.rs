@@ -3,15 +3,20 @@
 
 mod support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use noxa_client::app::RatchetAppHook;
+use noxa_client::runtime::{BoxFuture, ConnManager};
 use noxa_cmd_client::bridge::ClientUiBridge;
 use noxa_netproto::*;
 use noxa_ui::{ChatToolAction, ComposerScope, DialogState, OutboxState, ServerTabState, UiAction};
 use support::{CHANNEL, Reply, TestClient, TestServer};
 
 async fn start(prefix: &str) -> (TestClient, TestServer, String) {
-    let mut client = TestClient::new(prefix);
+    start_with(TestClient::new(prefix)).await
+}
+
+async fn start_with(mut client: TestClient) -> (TestClient, TestServer, String) {
     let (server, tab) = client.connect(|_| {}).await;
     let cm = client.bridge.app().tab_cm_by_id(&tab).unwrap();
     cm.scope_keys().put(CHANNEL, 1, [7; 32]);
@@ -142,4 +147,97 @@ async fn a_message_is_queued_offline_only_when_the_user_says_so() {
     assert_eq!(srv(&client.bridge).composer_text, "");
     assert_eq!(server.script.count(MSG_CHAT_SEND), 0);
     client.close().await;
+}
+
+/// Secure messages whose first answer gets lost.
+#[derive(Default)]
+struct LostAnswer(Mutex<Vec<String>>);
+
+impl RatchetAppHook for LostAnswer {
+    fn is_configured(&self, _: &ConnManager) -> bool {
+        true
+    }
+
+    fn is_ready<'a>(&'a self, _: &'a ConnManager) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+
+    fn send_direct<'a>(
+        &'a self,
+        _: &'a ConnManager,
+        _: Option<u64>,
+        operation_id: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: i64,
+    ) -> BoxFuture<'a, Result<(), (String, bool)>> {
+        Box::pin(async move {
+            let mut sent = self.0.lock().unwrap();
+            sent.push(operation_id.to_owned());
+            if sent.len() == 1 {
+                return Err(("no answer".to_owned(), true));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unconfirmed_private_message_has_one_retry_and_no_copy_in_the_composer() {
+    let hook = Arc::new(LostAnswer::default());
+    let ratchet = Arc::clone(&hook) as Arc<dyn RatchetAppHook>;
+    let client = TestClient::with("outbox-unsure", |cfg| {
+        cfg.app_config.settings.reconnect_on_loss = false;
+        cfg.app_config.ratchet_hook = Some(ratchet);
+    });
+    let (mut client, server, _) = start_with(client).await;
+    client.bridge.dispatch_ui_action(UiAction::SendMessage {
+        channel_id: 0,
+        dm_id: Some("bob".to_owned()),
+        scope: ComposerScope::Direct,
+        text: "once".to_owned(),
+        reply_to_id: None,
+    });
+    let id = waiting(&mut client, OutboxState::Uncertain).await;
+    client
+        .until("the notification", 20, |b| {
+            let mut toasts = b.ui_state().toasts.iter();
+            toasts.any(|t| t.title == "Message not confirmed")
+        })
+        .await;
+    let tab = srv(&client.bridge);
+    assert_eq!(tab.composer_text, "");
+    assert!(tab.failed_sends.is_empty());
+    assert!(
+        tab.drafts
+            .values()
+            .all(|d| d.text.is_empty() && d.failed_sends.is_empty())
+    );
+
+    tool(&mut client, ChatToolAction::SendOutbox(id.clone()));
+    client
+        .until("the message to leave", 20, |b| srv(b).outbox.is_empty())
+        .await;
+    assert_eq!(*hook.0.lock().unwrap(), [id.clone(), id]);
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_message_lines_up_behind_a_waiting_one() {
+    let (mut client, server, _) = start("outbox-order").await;
+    let app = Arc::clone(client.bridge.app());
+    app.update_settings(|s| s.chat_undo_seconds = 30).unwrap();
+    send(&mut client, "one");
+    let one = waiting(&mut client, OutboxState::Held).await;
+    app.update_settings(|s| s.chat_undo_seconds = 0).unwrap();
+    send(&mut client, "two");
+    client
+        .until("both in the outbox", 20, |b| srv(b).outbox.len() == 2)
+        .await;
+    assert_eq!(server.script.count(MSG_CHAT_SEND), 0);
+    let outbox = &srv(&client.bridge).outbox;
+    assert_eq!((&outbox[0].id, &*outbox[1].text), (&one, "two"));
+    client.close().await;
+    server.stop().await;
 }

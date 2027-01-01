@@ -1,16 +1,19 @@
 //! Messages that wait: queued while the server is away, or held for the undo
 //! time. The client core keeps and sends them; this shows them and asks it.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use noxa_client::app::App;
-use noxa_client::app::chat_tools::{ChatOutboxEntry, ChatOutboxRequest};
+use noxa_client::app::chat_tools::{ChatOutboxEntry, ChatOutboxRequest, OutboxNotice};
 use noxa_ui::{
     ComposerScope, ConfirmDialogState, ConversationKey, DialogState, OutboxItem, OutboxState,
     ReplyPreview, ServerTabState, ToastTone,
 };
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 
 use super::chat_tools::{ChatOutcome, Reporter};
 use super::{ChatScope, ClientUiBridge, PendingConfirmAction, SentText};
@@ -48,33 +51,74 @@ pub struct Answer {
     result: Result<Vec<ChatOutboxEntry>, String>,
 }
 
-/// Sends what is due on every server, once a second, and shows the outbox of
-/// the open one.
+/// What the outbox of the open tab was last shown with.
+#[derive(Default)]
+struct Shown {
+    /// The tab, if anything was in it.
+    tab: Option<String>,
+    /// Its file, and what waits under earlier certificates of the server.
+    left: Option<(PathBuf, Vec<ChatOutboxEntry>)>,
+}
+
+/// Sends what is due once a second, each server on its own, and shows the
+/// outbox of the open one.
 async fn run(app: Arc<App>, wake: Arc<Notify>, report: Reporter) {
-    let mut shown = None;
-    let mut asked = false;
+    let mut shown = Shown::default();
+    let mut sending = JoinSet::new();
+    let mut busy = HashSet::new();
+    // Servers whose outbox could not be written; told once.
+    let mut not_saved = HashSet::new();
+    let (mut round, mut asked) = (true, false);
     loop {
+        if round {
+            for tab in app.list_tabs() {
+                if let Some(cm) = app.tab_cm_by_id(&tab.id)
+                    && busy.insert(tab.id.clone())
+                {
+                    let app = Arc::clone(&app);
+                    sending.spawn(async move { (tab.id, app.pump_chat_outbox_for_cm(&cm).await) });
+                }
+            }
+        }
         show(&app, &report, &mut shown, asked).await;
-        app.pump_chat_outbox().await;
-        show(&app, &report, &mut shown, asked).await;
-        asked = tokio::select! {
-            () = wake.notified() => true,
-            () = tokio::time::sleep(Duration::from_secs(1)) => false,
+        (round, asked) = tokio::select! {
+            () = wake.notified() => (true, true),
+            () = tokio::time::sleep(Duration::from_secs(1)) => (true, false),
+            Some(done) = sending.join_next() => {
+                if let Ok((tab_id, notice)) = done {
+                    busy.remove(&tab_id);
+                    let told = if matches!(notice, Some(OutboxNotice::NotSaved(_))) {
+                        !not_saved.insert(tab_id.clone())
+                    } else {
+                        not_saved.remove(&tab_id);
+                        false
+                    };
+                    if let Some(notice) = notice.filter(|_| !told) {
+                        report.send(ChatOutcome::OutboxNotice { tab_id, notice }).await;
+                    }
+                } else {
+                    busy.clear();
+                }
+                (false, false)
+            }
         };
     }
 }
 
-/// `shown` is the tab that was last shown with something in its outbox; `asked`:
-/// the user changed it since.
-async fn show(app: &App, report: &Reporter, shown: &mut Option<String>, asked: bool) {
+/// `asked`: the user changed the outbox since.
+async fn show(app: &App, report: &Reporter, shown: &mut Shown, asked: bool) {
     let Some(tab) = app.list_tabs().into_iter().find(|tab| tab.active) else {
         return;
     };
     // Without a login there is no outbox of this account and server.
     let bound = app
         .tab_cm_by_id(&tab.id)
-        .is_some_and(|cm| app.outbox_store(&cm).is_ok());
-    let listed = if bound {
+        .and_then(|cm| app.outbox_store(&cm).ok().map(|store| (cm, store.path)));
+    let listed = if let Some((cm, path)) = bound {
+        if asked || shown.left.as_ref().is_none_or(|(of, _)| *of != path) {
+            let left = app.chat_outbox_left_behind(&cm).unwrap_or_default();
+            shown.left = Some((path, left));
+        }
         let request = ChatOutboxRequest {
             action: "list".to_owned(),
             ..Default::default()
@@ -82,15 +126,26 @@ async fn show(app: &App, report: &Reporter, shown: &mut Option<String>, asked: b
         let listed = app.chat_outbox_for_tab(&tab.id, request).await;
         listed.map(|result| result.entries)
     } else {
+        shown.left = None;
         Ok(Vec::new())
     };
-    let empty = listed.as_ref().is_ok_and(Vec::is_empty);
-    if empty && !asked && shown.as_ref() != Some(&tab.id) {
+    let left = shown
+        .left
+        .as_ref()
+        .map_or(Vec::new(), |(_, left)| left.clone());
+    let empty = left.is_empty() && listed.as_ref().is_ok_and(Vec::is_empty);
+    if empty && !asked && shown.tab.as_ref() != Some(&tab.id) {
         return;
     }
-    *shown = (!empty).then(|| tab.id.clone());
-    let tab_id = tab.id;
-    report.send(ChatOutcome::Outbox { tab_id, listed }).await;
+    shown.tab = (!empty).then(|| tab.id.clone());
+    let (tab_id, left) = (tab.id, Some(left));
+    report
+        .send(ChatOutcome::Outbox {
+            tab_id,
+            listed,
+            left,
+        })
+        .await;
 }
 
 impl ClientUiBridge {
@@ -193,7 +248,7 @@ impl ClientUiBridge {
         } = answer;
         match (result, cancel) {
             (Ok(entries), _) => {
-                self.outcome_outbox(&tab_id, Ok(entries));
+                self.outcome_outbox(&tab_id, Ok(entries), None);
                 if let Some(item) = edit {
                     self.back_to_composer(&tab_id, item);
                 }
@@ -271,21 +326,49 @@ impl ClientUiBridge {
         &mut self,
         tab_id: &str,
         listed: Result<Vec<ChatOutboxEntry>, String>,
+        left: Option<Vec<ChatOutboxEntry>>,
     ) {
         let Some(srv) = self.chat_tab_mut(tab_id) else {
             return;
         };
+        let is_left = |item: &OutboxItem| item.state == OutboxState::OldCertificate;
+        let mut known: Vec<_> = srv.outbox.iter().filter(|i| is_left(i)).cloned().collect();
+        let mut news = 0;
+        if let Some(left) = left {
+            if known.is_empty() {
+                news = left.len();
+            }
+            known = left.into_iter().map(|e| item(srv, e)).collect();
+        }
         match listed {
             Ok(entries) => {
-                let items = entries.into_iter().map(|e| item(srv, e)).collect();
-                srv.outbox = items;
+                let waiting = entries.into_iter().map(|e| item(srv, e));
+                known.extend(waiting);
                 srv.outbox_error = None;
             }
-            Err(error) => {
-                srv.outbox.clear();
-                srv.outbox_error = Some(error);
-            }
+            Err(error) => srv.outbox_error = Some(error),
         }
+        srv.outbox = known;
+        if news > 0 {
+            let body = format!(
+                "{news} waiting from before the certificate of {} changed. They are not sent. \
+                 Open the outbox to copy or remove them.",
+                srv.label
+            );
+            self.push_toast("Messages in the outbox", &body, ToastTone::Warn);
+        }
+    }
+
+    pub(super) fn outcome_outbox_notice(&mut self, tab_id: &str, notice: OutboxNotice) {
+        let server = self.chat_tab_mut(tab_id).map(|srv| srv.label.clone());
+        let (title, reason) = match notice {
+            OutboxNotice::Refused(reason) | OutboxNotice::NotSaved(reason) => {
+                ("Message not sent", reason)
+            }
+            OutboxNotice::Unsure(reason) => ("Message not confirmed", reason),
+        };
+        let body = format!("{}: {reason}", server.unwrap_or_default());
+        self.push_toast(title, &body, ToastTone::Error);
     }
 }
 
@@ -311,8 +394,10 @@ fn item(srv: &ServerTabState, entry: ChatOutboxEntry) -> OutboxItem {
         }
     };
     let state = match entry.state.as_str() {
+        _ if entry.left_behind => OutboxState::OldCertificate,
         "sending" => OutboxState::Sending,
-        "queued" | "held" if !entry.waits() => OutboxState::Old,
+        "refused" => OutboxState::Refused,
+        "queued" | "held" if !entry.waits() => OutboxState::Kept,
         "queued" => OutboxState::Queued,
         "held" => OutboxState::Held,
         _ => OutboxState::Uncertain,

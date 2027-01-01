@@ -12,13 +12,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use noxa_netproto::{
-    ChatHistoryEntry, DiscussionRequest, DiscussionResult, MAX_DISPLAY_NAME_LENGTH,
-    MSG_DISCUSSION_REQUEST, MSG_DISCUSSION_RESULT, decode, normalize_display_name,
+    ChannelSubscribe, ChatHistoryEntry, DiscussionRequest, DiscussionResult,
+    MAX_DISPLAY_NAME_LENGTH, MSG_CHANNEL_SUBSCRIBE, MSG_DISCUSSION_REQUEST, MSG_DISCUSSION_RESULT,
+    decode, normalize_display_name,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use crate::e2ee::{
@@ -37,7 +36,8 @@ use crate::runtime::ConnManager;
 use crate::security::srv::canonical_server_destination;
 
 use super::chat::{
-    CHAT_SEARCH_PAGE, chat_history_with, install_page_keys, open_chat_entry, valid_operation_id,
+    CHAT_SEARCH_PAGE, chat_history_with, install_page_keys, open_chat_entry, subscriptions_from_cm,
+    valid_operation_id,
 };
 use super::{App, OutboxRuntimeState};
 
@@ -56,6 +56,12 @@ pub const OUTBOX_MAX_BYTES: usize = 1024 * 1024;
 /// Sentinel returned by outbox pump when a ratchet session is not yet attached
 /// and nothing was committed (`outboxStayQueued`).
 pub const OUTBOX_STAY_QUEUED: &str = "\0stay-queued";
+
+/// How long after its undo time a message still leaves by itself.
+const OUTBOX_HELD_LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// How long a channel may take to hand out its key after the subscription.
+const OUTBOX_KEY_WAIT: Duration = Duration::from_secs(15);
 
 /// Maximum plaintext size for a chat tab layout (64 KiB) (`chatTabLayoutMaxBytes`).
 pub const CHAT_TAB_LAYOUT_MAX_BYTES: usize = 64 * 1024;
@@ -100,6 +106,12 @@ pub struct ChatOutboxEntry {
     /// and wait until the user sends them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub released: bool,
+    /// The server the file belongs to, as the file name is only a hash.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server: String,
+    /// Written for an earlier certificate of this server; it is never sent.
+    #[serde(skip)]
+    pub left_behind: bool,
 }
 
 impl ChatOutboxEntry {
@@ -108,6 +120,76 @@ impl ChatOutboxEntry {
     pub fn waits(&self) -> bool {
         self.released && matches!(self.state.as_str(), "held" | "queued")
     }
+
+    fn goes_to(&self, scope: &str, target: &str) -> bool {
+        self.scope == scope && self.target == target
+    }
+}
+
+/// What the user must hear about a message that was due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxNotice {
+    /// It was not sent.
+    Refused(String),
+    /// Nobody knows whether it arrived.
+    Unsure(String),
+    /// It cannot be sent as the outbox cannot be written; it is tried again.
+    NotSaved(String),
+}
+
+/// Why an entry did not leave.
+enum OutboxFailure {
+    StayQueued,
+    Refused(String),
+    Unsure(String),
+}
+
+/// The key of the outbox file `owner` of the identity with this private key.
+fn outbox_key(private: &[u8; 32], owner: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"noxa/chat-outbox/v1|");
+    h.update(private);
+    h.update(owner);
+    h.finalize().into()
+}
+
+/// The files in the outbox folder with the owner in their names.
+fn outbox_files(dir: &Path) -> Result<Vec<([u8; 32], PathBuf)>, String> {
+    let files = match std::fs::read_dir(dir) {
+        Ok(files) => files,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let mut found = Vec::new();
+    for file in files {
+        let path = file.map_err(|e| e.to_string())?.path();
+        let mut owner = [0u8; 32];
+        let name = path.file_name().and_then(|n| n.to_str());
+        if let Some(name) = name.and_then(|n| n.get(..64))
+            && hex::decode_to_slice(name, &mut owner).is_ok()
+        {
+            found.push((owner, path));
+        }
+    }
+    Ok(found)
+}
+
+/// Every outbox file of an identity, backups included: those of `owners`, and
+/// those its key opens.
+pub(crate) fn outbox_files_of(
+    dir: &Path,
+    private: &[u8; 32],
+    owners: &[[u8; 32]],
+) -> Result<Vec<PathBuf>, String> {
+    let mut files = outbox_files(dir)?;
+    files.retain(|(owner, path)| {
+        owners.contains(owner)
+            || read_bounded_in_dir(path, OUTBOX_MAX_BYTES).is_ok_and(|raw| {
+                raw.and_then(|raw| String::from_utf8(raw).ok())
+                    .is_some_and(|raw| open_scope(&raw, &outbox_key(private, owner)).is_ok())
+            })
+    });
+    Ok(files.into_iter().map(|(_, path)| path).collect())
 }
 
 impl std::fmt::Debug for ChatOutboxEntry {
@@ -184,6 +266,7 @@ pub struct ChatOutboxStore {
     pub path: PathBuf,
     key: Zeroizing<[u8; 32]>,
     identity_key: String,
+    server: String,
 }
 
 impl ChatOutboxStore {
@@ -224,7 +307,11 @@ impl ChatOutboxStore {
         if fence.is_deleted(&self.identity_key) {
             return Err(ERR_IDENTITY_DELETED.to_owned());
         }
-        let raw = serde_json::to_string(entries).map_err(|e| e.to_string())?;
+        let mut entries = entries.to_vec();
+        for entry in &mut entries {
+            entry.server.clone_from(&self.server);
+        }
+        let raw = serde_json::to_string(&entries).map_err(|e| e.to_string())?;
         let sealed = seal_scope(&raw, &self.key)?;
         if sealed.len() > OUTBOX_MAX_BYTES {
             return Err("outbox storage limit reached".to_owned());
@@ -775,18 +862,128 @@ impl App {
             return Err("server identity unavailable".to_owned());
         }
         let owner = local_server_owner(pub_key, &canonical, &binding.fingerprint);
-        let mut h = Sha256::new();
-        h.update(b"noxa/chat-outbox/v1|");
-        h.update(*priv_key);
-        h.update(owner);
-        let key: [u8; 32] = h.finalize().into();
+        let key = outbox_key(&priv_key, &owner);
         Ok(ChatOutboxStore {
             path: parent
                 .join("outbox")
                 .join(format!("{}.sealed", hex::encode(owner))),
             key: Zeroizing::new(key),
             identity_key: identity.public_key.clone(),
+            server: canonical,
         })
+    }
+
+    /// Outboxes of this identity for the same server under another certificate.
+    fn outboxes_left_behind(
+        &self,
+        cm: &ConnManager,
+        current: &ChatOutboxStore,
+    ) -> Result<Vec<(ChatOutboxStore, Vec<ChatOutboxEntry>)>, String> {
+        let (_, private) = cm.identity()?.x25519()?;
+        let private = Zeroizing::new(private);
+        let dir = current.path.parent().unwrap_or(Path::new(""));
+        let mut left = Vec::new();
+        for (owner, path) in outbox_files(dir)? {
+            if path == current.path || path.extension().is_none_or(|e| e != "sealed") {
+                continue;
+            }
+            let store = ChatOutboxStore {
+                path,
+                key: Zeroizing::new(outbox_key(&private, &owner)),
+                ..current.clone()
+            };
+            if let Ok(mut entries) = store.load(&HashSet::new())
+                && entries.iter().any(|e| e.server == current.server)
+            {
+                for entry in &mut entries {
+                    entry.left_behind = true;
+                }
+                left.push((store, entries));
+            }
+        }
+        Ok(left)
+    }
+
+    /// Messages that wait under an earlier certificate of this server. They can
+    /// be read and removed, but not sent.
+    pub fn chat_outbox_left_behind(
+        &self,
+        cm: &ConnManager,
+    ) -> Result<Vec<ChatOutboxEntry>, String> {
+        let left = self.outboxes_left_behind(cm, &self.outbox_store(cm)?)?;
+        Ok(left.into_iter().flat_map(|(_, entries)| entries).collect())
+    }
+
+    /// Whether messages for this conversation still wait, so that a new one has
+    /// to line up behind them.
+    #[must_use]
+    pub fn outbox_waits_for(&self, tab_id: &str, scope: &str, target: &str) -> bool {
+        let cm = self.require_tab_cm(tab_id);
+        let Ok(store) = cm.and_then(|cm| self.outbox_store(&cm)) else {
+            return false;
+        };
+        let st = self
+            .outbox_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        store.load(&st.sending).is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.goes_to(scope, target) && (e.waits() || e.state == "sending"))
+        })
+    }
+
+    /// Follows the channels of waiting messages, as the server takes no message
+    /// for a channel that is not followed and hands out its key only then.
+    /// Returns those with an answer still to come or refused (`true`).
+    async fn follow_outbox_channels(
+        &self,
+        cm: &ConnManager,
+        store: &ChatOutboxStore,
+        entries: &[ChatOutboxEntry],
+    ) -> HashMap<i64, bool> {
+        let epoch = cm.current_epoch();
+        let held = subscriptions_from_cm(cm);
+        let path = store.path.to_string_lossy();
+        let mut open = HashMap::new();
+        let mut ask = Vec::new();
+        {
+            let mut st = self
+                .outbox_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for id in entries
+                .iter()
+                .filter(|e| e.waits() && e.scope == "channel")
+                .filter_map(|e| e.target.parse::<i64>().ok())
+            {
+                let has_key = cm.scope_keys().current(id).is_some();
+                if (has_key && held.contains(&id)) || open.contains_key(&id) {
+                    continue;
+                }
+                let key = (path.clone().into_owned(), id);
+                match st.asked.get(&key) {
+                    Some((on, _)) if *on == epoch && has_key => {}
+                    Some((on, at)) if *on == epoch => {
+                        open.insert(id, at.elapsed() >= OUTBOX_KEY_WAIT);
+                    }
+                    _ => {
+                        st.asked.insert(key, (epoch, Instant::now()));
+                        open.insert(id, false);
+                        ask.push(id);
+                    }
+                }
+            }
+        }
+        if !ask.is_empty() {
+            let ask = ChannelSubscribe {
+                channel_ids: ask,
+                subscribe: true,
+            };
+            // Without the connection the next one asks again.
+            let _ = cm.write_on(epoch, MSG_CHANNEL_SUBSCRIBE, &ask).await;
+        }
+        open
     }
 
     /// Lists, stages, cancels, retries, sends, or resets the outbox for `tab_id`
@@ -821,7 +1018,7 @@ impl App {
             }
         }
 
-        let st = self
+        let mut st = self
             .outbox_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -882,7 +1079,17 @@ impl App {
                 let seconds = self.get_settings().chat_undo_seconds.clamp(0, 30);
                 let now = now_unix_millis();
                 let state = if connected { "held" } else { "queued" };
-                let due_at = now.saturating_add(i64::from(seconds).saturating_mul(1000));
+                // Not before an earlier message to the same place.
+                let due_at = entries
+                    .iter()
+                    .filter(|e| {
+                        e.waits() && e.id != id && e.goes_to(&request.scope, &request.target)
+                    })
+                    .map(|e| e.due_at)
+                    .fold(
+                        now.saturating_add(i64::from(seconds).saturating_mul(1000)),
+                        i64::max,
+                    );
                 // An attempt with this number did not get an answer: it stays one message.
                 if let Some(idx) = index {
                     let entry = &mut entries[idx];
@@ -919,10 +1126,24 @@ impl App {
                     attempted: false,
                     ttl,
                     released: true,
+                    ..Default::default()
                 });
             }
             "cancel" | "retry" | "send" => {
                 let Some(idx) = index else {
+                    if request.action == "cancel" {
+                        for (left, mut old) in self.outboxes_left_behind(&cm, &store)? {
+                            let count = old.len();
+                            old.retain(|e| e.id != request.id);
+                            if old.len() < count {
+                                left.save(&old, &self.deletion_fence)?;
+                                return Ok(ChatOutboxResult {
+                                    available: true,
+                                    entries,
+                                });
+                            }
+                        }
+                    }
                     return Err("outbox entry no longer exists".to_owned());
                 };
                 let key = format!("{path_prefix}{}", request.id);
@@ -945,55 +1166,40 @@ impl App {
                     entries[idx].due_at = now_unix_millis();
                     entries[idx].error.clear();
                     entries[idx].released = true;
+                    // The user may write in the channel again by now.
+                    let path = store.path.to_string_lossy();
+                    st.asked.retain(|(of, _), _| *of != path);
                 }
             }
             _ => return Err("invalid outbox action".to_owned()),
         }
         store.save(&entries, &self.deletion_fence)?;
         drop(st);
+        if cm.session_snapshot().connected {
+            self.follow_outbox_channels(&cm, &store, &entries).await;
+        }
         Ok(ChatOutboxResult {
             available: true,
             entries,
         })
     }
 
-    /// Visits every registered tab concurrently (up to 4 workers) and pumps one
-    /// due outbox entry per connected server (`PumpChatOutbox`).
-    pub async fn pump_chat_outbox(self: &Arc<Self>) {
-        let managers = self.all_tab_managers();
-        let slots = Arc::new(Semaphore::new(4));
-        let mut set = JoinSet::new();
-        for cm in managers {
-            let app = Arc::clone(self);
-            let slots = Arc::clone(&slots);
-            set.spawn(async move {
-                let Ok(_permit) = slots.acquire().await else {
-                    return;
-                };
-                app.pump_chat_outbox_for_cm(&cm).await;
-            });
-        }
-        while set.join_next().await.is_some() {}
-    }
-
-    /// Pumps one due entry from `cm`'s outbox (`pumpChatOutbox`).
-    pub async fn pump_chat_outbox_for_cm(&self, cm: &Arc<ConnManager>) {
+    /// Sends the next due entry of `cm`'s outbox (`pumpChatOutbox`).
+    pub async fn pump_chat_outbox_for_cm(&self, cm: &Arc<ConnManager>) -> Option<OutboxNotice> {
         let snap = cm.session_snapshot();
-        if !snap.connected || snap.client_id.is_empty() {
-            return;
+        if !snap.connected || snap.client_id.is_empty() || cm.rules_pending() {
+            return None;
         }
-        let Ok(store) = self.outbox_store(cm) else {
-            return;
-        };
+        let store = self.outbox_store(cm).ok()?;
         let waiting = {
             let st = self
                 .outbox_mu
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            store.load(&st.sending)
+            store.load(&st.sending).ok()?
         };
-        if !waiting.is_ok_and(|entries| entries.iter().any(ChatOutboxEntry::waits)) {
-            return;
+        if !waiting.iter().any(ChatOutboxEntry::waits) {
+            return None;
         }
         let ratchet_on = self.is_ratchet_configured(cm);
         let ratchet_ready = !ratchet_on || self.is_ratchet_ready(cm).await;
@@ -1003,72 +1209,79 @@ impl App {
         } else {
             String::new()
         };
+        let channels = self.follow_outbox_channels(cm, &store, &waiting).await;
 
         let claim = {
             let mut st = self
                 .outbox_mu
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let Ok(mut entries) = store.load(&st.sending) else {
-                return;
-            };
-            // After a reconnect the key of a channel arrives later than the login.
-            let no_key = |e: &ChatOutboxEntry| {
-                let scope = match e.scope.as_str() {
-                    "direct" => return false,
-                    "global" => Some(0),
-                    _ => e.target.parse().ok(),
-                };
-                scope.is_some_and(|id| cm.scope_keys().current(id).is_none())
-            };
+            let mut entries = store.load(&st.sending).ok()?;
+            let prefix = format!("{}|", store.path.to_string_lossy());
+            if entries
+                .iter()
+                .any(|e| st.sending.contains(&format!("{prefix}{}", e.id)))
+            {
+                return None;
+            }
+            let now = now_unix_millis();
+            let limit = OUTBOX_HELD_LIMIT.as_millis() as i64;
             let mut changed = false;
-            for e in entries.iter_mut().filter(|e| e.waits()) {
-                let reason = if no_key(e) {
-                    "Waiting for the key of this chat. Open the chat to get it."
+            let mut given_up = None;
+            let mut chosen = None;
+            for (i, e) in entries.iter_mut().enumerate().filter(|(_, e)| e.waits()) {
+                let channel = e.target.parse::<i64>().ok();
+                let channel = channel.filter(|_| e.scope == "channel");
+                let channel = channel.and_then(|id| channels.get(&id));
+                let gives_up = if e.state == "held" && now.saturating_sub(e.due_at) > limit {
+                    e.released = false;
+                    Some("It was held back for hours. Send it if it is still right.")
+                } else if e.scope == "direct" && self.is_blocked(&e.target) {
+                    e.state = "refused".to_owned();
+                    Some("You have blocked this person.")
+                } else if channel == Some(&true) {
+                    e.state = "refused".to_owned();
+                    Some("This channel no longer exists, or you may not write in it.")
+                } else {
+                    None
+                };
+                let reason = if let Some(reason) = gives_up {
+                    given_up = Some(OutboxNotice::Refused(reason.to_owned()));
+                    reason
+                } else if channel == Some(&false)
+                    || (e.scope == "global" && cm.scope_keys().current(0).is_none())
+                {
+                    "Waiting for the key of this chat."
                 } else if ratchet_waiting && e.scope == "direct" {
                     blocked_reason.as_str()
                 } else {
-                    ""
+                    if e.due_at <= now && chosen.is_none() {
+                        chosen = Some(i);
+                    }
+                    continue;
                 };
-                if !reason.is_empty() && e.error != reason {
+                if gives_up.is_some() || (!reason.is_empty() && e.error != reason) {
                     e.error = reason.to_owned();
                     changed = true;
                 }
             }
-            if changed {
-                let _ = store.save(&entries, &self.deletion_fence);
+            if changed && let Err(err) = store.save(&entries, &self.deletion_fence) {
+                return Some(OutboxNotice::NotSaved(err));
             }
-            let prefix = format!("{}|", store.path.to_string_lossy());
-            let now = now_unix_millis();
-            let mut chosen: Option<usize> = None;
-            for (i, entry) in entries.iter().enumerate() {
-                if st.sending.contains(&format!("{prefix}{}", entry.id)) {
-                    return;
-                }
-                if (ratchet_waiting && entry.scope == "direct") || no_key(entry) {
-                    continue;
-                }
-                if entry.waits() && entry.due_at <= now {
-                    chosen = Some(i);
-                    break;
-                }
+            if given_up.is_some() {
+                return given_up;
             }
-            let Some(idx) = chosen else {
-                return;
-            };
+            let idx = chosen?;
             let entry = entries[idx].clone();
-            let prev_state = entry.state.clone();
             let key = format!("{prefix}{}", entry.id);
             entries[idx].state = "sending".to_owned();
             entries[idx].error.clear();
-            if entry.scope == "direct" && ratchet_on {
-                entries[idx].attempted = true;
-            }
-            if store.save(&entries, &self.deletion_fence).is_err() {
-                return;
+            entries[idx].attempted = true;
+            if let Err(err) = store.save(&entries, &self.deletion_fence) {
+                return Some(OutboxNotice::NotSaved(err));
             }
             st.sending.insert(key.clone());
-            (entry, prev_state, key)
+            (entry, key)
         };
 
         struct SendingGuard<'a> {
@@ -1087,13 +1300,18 @@ impl App {
             }
         }
 
-        let (entry, prev_state, key) = claim;
+        let (entry, key) = claim;
         let mut guard = SendingGuard {
             outbox_mu: &self.outbox_mu,
             key: Some(key.clone()),
         };
-        let failure = self.send_outbox_entry(cm, &store, &entry).await;
+        let failure = match self.send_outbox_entry(cm, &store, &entry).await {
+            // An earlier attempt without an answer may still have arrived.
+            Err(OutboxFailure::Refused(msg)) if entry.attempted => Err(OutboxFailure::Unsure(msg)),
+            result => result,
+        };
 
+        let mut notice = None;
         let mut st = self
             .outbox_mu
             .lock()
@@ -1105,20 +1323,30 @@ impl App {
                 Ok(()) => {
                     entries.remove(pos);
                 }
-                Err(ref msg) if msg == OUTBOX_STAY_QUEUED => {
-                    entries[pos].state = prev_state;
+                Err(OutboxFailure::StayQueued) => {
+                    entries[pos].state.clone_from(&entry.state);
                     entries[pos].error.clear();
                     entries[pos].attempted = entry.attempted;
                 }
-                Err(msg) => {
+                Err(OutboxFailure::Refused(msg)) => {
+                    entries[pos].state = "refused".to_owned();
+                    entries[pos].error.clone_from(&msg);
+                    entries[pos].attempted = false;
+                    notice = Some(OutboxNotice::Refused(msg));
+                }
+                Err(OutboxFailure::Unsure(msg)) => {
                     entries[pos].state = "uncertain".to_owned();
-                    entries[pos].error = msg;
+                    entries[pos].error.clone_from(&msg);
+                    notice = Some(OutboxNotice::Unsure(msg));
                 }
             }
-            let _ = store.save(&entries, &self.deletion_fence);
+            if let Err(err) = store.save(&entries, &self.deletion_fence) {
+                notice = Some(OutboxNotice::NotSaved(err));
+            }
         }
         st.sending.remove(&key);
         guard.key = None;
+        notice
     }
 
     async fn send_outbox_entry(
@@ -1126,43 +1354,35 @@ impl App {
         cm: &Arc<ConnManager>,
         store: &ChatOutboxStore,
         entry: &ChatOutboxEntry,
-    ) -> Result<(), String> {
-        let snap = cm.session_snapshot();
-        if !snap.connected {
-            return Err("connection or identity changed; check history before retrying".to_owned());
+    ) -> Result<(), OutboxFailure> {
+        let epoch = cm.session_snapshot().epoch;
+        // Nothing left before this, so the message waits for the next connection.
+        let still_same = || {
+            cm.session_snapshot().connected
+                && cm.is_epoch_active(epoch)
+                && self.outbox_store(cm).is_ok_and(|now| {
+                    now.path == store.path && now.identity_key == store.identity_key
+                })
+        };
+        if !still_same() {
+            return Err(OutboxFailure::StayQueued);
         }
-        let captured_epoch = snap.epoch;
-        let captured_id = cm.identity().ok().map(|i| i.public_key.clone());
-
         if entry.scope == "direct" && self.is_ratchet_configured(cm) {
-            let current_store = self.outbox_store(cm).ok();
-            let still_same = cm.is_epoch_active(captured_epoch)
-                && current_store.is_some_and(|s| s.path == store.path)
-                && cm.identity().ok().map(|i| i.public_key.clone()) == captured_id;
-            if !still_same {
-                return Err(
-                    "connection or identity changed; check history before retrying".to_owned(),
-                );
-            }
-            return match self
-                .send_ratchet_direct(
-                    cm,
-                    Some(captured_epoch),
-                    &entry.id,
-                    &entry.target,
-                    &entry.text,
-                    entry.ttl,
-                )
+            let (id, to) = (&entry.id, &entry.target);
+            return self
+                .send_ratchet_direct(cm, Some(epoch), id, to, &entry.text, entry.ttl)
                 .await
-            {
-                Ok(()) => Ok(()),
-                Err((msg, _)) => Err(msg),
-            };
+                .map_err(|(msg, uncertain)| match msg {
+                    msg if msg == OUTBOX_STAY_QUEUED => OutboxFailure::StayQueued,
+                    msg if uncertain => OutboxFailure::Unsure(msg),
+                    msg => OutboxFailure::Refused(msg),
+                });
         }
 
         let mut msg = self
             .encrypt_chat_for_send(cm, &entry.scope, &entry.target, &entry.text)
-            .await?;
+            .await
+            .map_err(OutboxFailure::Refused)?;
         if entry.scope != "direct" {
             msg.reply_to_id = entry.reply_to_id;
         }
@@ -1170,15 +1390,18 @@ impl App {
         if valid_operation_id(&entry.id) {
             msg.client_msg_id.clone_from(&entry.id);
         }
-        let current_store = self.outbox_store(cm).ok();
-        let still_same = cm.is_epoch_active(captured_epoch)
-            && current_store.is_some_and(|s| s.path == store.path)
-            && cm.identity().ok().map(|i| i.public_key.clone()) == captured_id;
-        if !still_same {
-            return Err("connection or identity changed; check history before retrying".to_owned());
+        if !still_same() {
+            return Err(OutboxFailure::StayQueued);
         }
-        self.send_chat_with_key_retry_on(cm, captured_epoch, msg, &entry.text)
+        self.send_chat_with_key_retry_on(cm, epoch, msg, &entry.text)
             .await
+            .map_err(|(msg, refused)| {
+                if refused {
+                    OutboxFailure::Refused(format!("Refused: {msg}"))
+                } else {
+                    OutboxFailure::Unsure(msg)
+                }
+            })
     }
 
     /// Persists a tracked composer send in `"sending"` state and registers it in
@@ -1239,7 +1462,7 @@ impl App {
                 error: String::new(),
                 attempted: true,
                 ttl,
-                released: false,
+                ..Default::default()
             });
             None
         };
@@ -1325,7 +1548,7 @@ impl App {
             error: reason.to_owned(),
             attempted: true,
             ttl,
-            released: false,
+            ..Default::default()
         });
         store.save(&entries, &self.deletion_fence)
     }

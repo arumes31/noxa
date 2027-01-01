@@ -109,8 +109,12 @@ pub enum OutboxState {
     Sending,
     /// Sent without an answer; only the user sends it again.
     Uncertain,
-    /// Left by an earlier version; only the user sends it.
-    Old,
+    /// Certain not to have been sent; only the user sends it again.
+    Refused,
+    /// Left by an earlier version or held back for hours; only the user sends it.
+    Kept,
+    /// For an earlier certificate of the server; it cannot be sent.
+    OldCertificate,
 }
 
 /// A message in the outbox of a server.

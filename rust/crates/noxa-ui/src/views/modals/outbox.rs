@@ -70,8 +70,12 @@ pub(super) fn render_outbox_modal(
                             OutboxState::Uncertain => {
                                 "Not confirmed \u{2014} check the chat before you retry"
                             }
-                            OutboxState::Old => {
-                                "From an earlier version \u{2014} not sent until you send it"
+                            OutboxState::Refused => "Not sent",
+                            OutboxState::Kept => {
+                                "Kept from earlier \u{2014} not sent until you send it"
+                            }
+                            OutboxState::OldCertificate => {
+                                "The server has a new certificate \u{2014} not sent"
                             }
                         };
                         line(ui, status, theme.colors.text_dim);
@@ -82,6 +86,12 @@ pub(super) fn render_outbox_modal(
                             return;
                         }
                         ui.horizontal(|ui| {
+                            if item.state == OutboxState::OldCertificate
+                                && button(ui, theme, "Copy", ButtonVariant::Secondary).clicked()
+                            {
+                                ui.ctx().copy_text(item.text.clone());
+                                actions.push(UiAction::CopyText(item.text.clone()));
+                            }
                             let send = if item.state == OutboxState::Uncertain {
                                 "Retry"
                             } else {
@@ -89,10 +99,14 @@ pub(super) fn render_outbox_modal(
                             };
                             let id = || item.id.clone();
                             let mut tool = |action| actions.push(UiAction::ChatTool(action));
-                            if button(ui, theme, send, ButtonVariant::Secondary).clicked() {
+                            let sendable = item.state != OutboxState::OldCertificate;
+                            if sendable
+                                && button(ui, theme, send, ButtonVariant::Secondary).clicked()
+                            {
                                 tool(ChatToolAction::SendOutbox(id()));
                             }
-                            if item.conversation == here
+                            if sendable
+                                && item.conversation == here
                                 && button(ui, theme, "Edit", ButtonVariant::Ghost).clicked()
                             {
                                 tool(ChatToolAction::CancelOutbox {

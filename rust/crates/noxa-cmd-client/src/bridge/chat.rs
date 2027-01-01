@@ -821,6 +821,7 @@ impl ClientUiBridge {
         self.sync_unread_tray();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn outcome_send_message_failed(
         &mut self,
         tab_id: String,
@@ -829,6 +830,7 @@ impl ClientUiBridge {
         text: String,
         reply_to: Option<ReplyPreview>,
         error: String,
+        in_outbox: bool,
     ) {
         if let Some(sent) = self.sent_texts.get_mut(&send_seq) {
             if sent.arrived {
@@ -848,6 +850,13 @@ impl ClientUiBridge {
         };
         if self.latest_send_seq_by_tab.get(&tab_id) == Some(&send_seq) {
             srv.last_submitted_draft = None;
+        }
+        // Its "Retry" is there; a second one would send the text twice.
+        if in_outbox {
+            self.sent_texts.remove(&send_seq);
+            let body = format!("{error} The message is in the outbox.");
+            self.push_answer_toast("Message not confirmed", &body, ToastTone::Error);
+            return;
         }
         srv.restore_failed_send(&conversation, text, reply_to, error.clone());
         self.push_answer_toast("Message not sent", &error, ToastTone::Error);
@@ -1527,16 +1536,14 @@ impl ClientUiBridge {
             ),
         };
         let operation_id = self.sent_text(send_seq, &tab_id, &conversation, &body, reply_i64);
-        // The outbox takes no messages to groups.
-        let staged = !is_group_conversation
-            && match delivery {
-                Delivery::Now => false,
-                Delivery::AfterUndoTime => {
-                    self.ui_state.servers[target_idx].connected
-                        && self.app.get_settings().chat_undo_seconds > 0
-                }
-                Delivery::WhenOnline => true,
-            };
+        let to_outbox = match delivery {
+            Delivery::Now => false,
+            Delivery::AfterUndoTime => {
+                self.ui_state.servers[target_idx].connected
+                    && self.app.get_settings().chat_undo_seconds > 0
+            }
+            Delivery::WhenOnline => true,
+        };
         let (wake, report) = (self.outbox.wake(), self.reporter());
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
@@ -1545,10 +1552,14 @@ impl ClientUiBridge {
         let reply_for_task = reply_preview.clone();
         let conversation_for_task = conversation.clone();
         if !self.spawn_task(async move {
+            // The outbox takes no messages to groups. A new message does not
+            // overtake those that wait for the same place.
+            let staged = !is_group_conversation
+                && (to_outbox || app.outbox_waits_for(&tab_for_task, wire_scope, &target));
             let res = if staged {
                 let request = ChatOutboxRequest {
                     action: "stage".to_owned(),
-                    id: operation_id,
+                    id: operation_id.clone(),
                     scope: wire_scope.to_owned(),
                     target,
                     text: body,
@@ -1561,7 +1572,14 @@ impl ClientUiBridge {
                     Ok(outbox) => {
                         // At once, as the time to undo is short.
                         let (tab_id, listed) = (tab_for_task.clone(), Ok(outbox.entries));
-                        report.send(ChatOutcome::Outbox { tab_id, listed }).await;
+                        let left = None;
+                        report
+                            .send(ChatOutcome::Outbox {
+                                tab_id,
+                                listed,
+                                left,
+                            })
+                            .await;
                         Ok(())
                     }
                     Err(error) => Err(error),
@@ -1595,11 +1613,20 @@ impl ClientUiBridge {
                         .await;
                 }
                 Err(error) => {
+                    let request = ChatOutboxRequest {
+                        action: "list".to_owned(),
+                        ..Default::default()
+                    };
+                    let kept = app.chat_outbox_for_tab(&tab_for_task, request).await;
+                    let in_outbox =
+                        kept.is_ok_and(|kept| kept.entries.iter().any(|e| e.id == operation_id));
+                    wake.notify_one();
                     let _ = tx
                         .send(BridgeEvent::AsyncOutcome(
                             BridgeAsyncOutcome::SendMessageFailed {
                                 tab_id: tab_for_task,
                                 send_seq,
+                                in_outbox,
                                 conversation: conversation_for_task,
                                 text: draft,
                                 reply_to: reply_for_task,
@@ -1924,7 +1951,8 @@ mod tests {
         // Only the answer to the request got lost.
         let text = "Hello".to_owned();
         let error = "timeout".to_owned();
-        bridge.outcome_send_message_failed("a".to_owned(), 1, chat.clone(), text, None, error);
+        let tab = "a".to_owned();
+        bridge.outcome_send_message_failed(tab, 1, chat.clone(), text, None, error, false);
         let toasts = &bridge.ui_state.toasts;
         assert!(
             toasts.iter().all(|t| t.title != "Message not sent"),

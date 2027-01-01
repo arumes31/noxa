@@ -13,7 +13,7 @@ use noxa_client::app::App;
 use noxa_client::app::chat_attachments::{
     AttachmentMeta, MAX_CHAT_ATTACHMENT_BYTES, format_file_ref, split_file_ref,
 };
-use noxa_client::app::chat_tools::ChatOutboxEntry;
+use noxa_client::app::chat_tools::{ChatOutboxEntry, OutboxNotice};
 use noxa_client::ratchet::new_client_msg_id;
 use noxa_client_audio::{
     CaptureSettings, ChannelAudio, PlaybackSettings, Recording, VoiceNoteEvent, VoiceNotes,
@@ -255,6 +255,12 @@ pub enum ChatOutcome {
     Outbox {
         tab_id: String,
         listed: Result<Vec<ChatOutboxEntry>, String>,
+        /// Those for earlier certificates of the server, if they were read.
+        left: Option<Vec<ChatOutboxEntry>>,
+    },
+    OutboxNotice {
+        tab_id: String,
+        notice: OutboxNotice,
     },
     OutboxAnswer(Box<super::outbox::Answer>),
 }
@@ -787,7 +793,14 @@ impl ClientUiBridge {
             } => self.attachment_opened(tab_id, id, content, bytes),
             ChatOutcome::SavePath { tab_id, id, path } => self.save_to(&tab_id, &id, path),
             ChatOutcome::Saved { tab_id, id, result } => self.saved(&tab_id, &id, result),
-            ChatOutcome::Outbox { tab_id, listed } => self.outcome_outbox(&tab_id, listed),
+            ChatOutcome::Outbox {
+                tab_id,
+                listed,
+                left,
+            } => self.outcome_outbox(&tab_id, listed, left),
+            ChatOutcome::OutboxNotice { tab_id, notice } => {
+                self.outcome_outbox_notice(&tab_id, notice);
+            }
             ChatOutcome::OutboxAnswer(answer) => self.outcome_outbox_answer(*answer),
             ChatOutcome::OpenedFile(result) => {
                 if let Err(error) = result {

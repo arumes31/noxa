@@ -126,8 +126,8 @@ pub struct HostE2eeHooks {
     on_media_key: Mutex<Option<MediaKeyHandler>>,
     /// Pins a question about a changed key is running for.
     key_questions: Mutex<HashSet<PathBuf>>,
-    /// Keeps messages in order that wait for a secure session.
-    waiting_sends: tokio::sync::Mutex<()>,
+    /// Keeps the messages of each tab in order that wait for a secure session.
+    waiting_sends: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     me: Weak<Self>,
 }
 
@@ -152,6 +152,9 @@ impl RatchetTrustResetStore for PinResets {
             .map_err(RatchetError::uncoded)
     }
 }
+
+/// The turn of a message that waited for its secure session.
+type SendTurn = tokio::sync::OwnedMutexGuard<()>;
 
 impl HostE2eeHooks {
     /// Creates a real E2EE/Ratchet hook coordinator storing TOFU contact pins,
@@ -179,7 +182,7 @@ impl HostE2eeHooks {
         Arc::new_cyclic(|me| Self {
             me: Weak::clone(me),
             key_questions: Mutex::new(HashSet::new()),
-            waiting_sends: tokio::sync::Mutex::new(()),
+            waiting_sends: Mutex::new(HashMap::new()),
             config_dir: dir,
             trust,
             own_revocations: Arc::new(OwnRevocationsStore::new()),
@@ -451,14 +454,25 @@ impl HostE2eeHooks {
 
     /// The manager for a new message. Right after signing in the secure session
     /// is not there yet; nothing was sent then, so the message waits for it
-    /// (`outboxStayQueued`), but only on this connection.
+    /// (`outboxStayQueued`), but only on this connection. Who had to wait holds
+    /// the turn until the message is handed over, so that none overtakes it.
     async fn manager_for_send(
         self: &Arc<Self>,
         cm: &ConnManager,
-    ) -> Result<Arc<RatchetSessionManager>, String> {
+    ) -> Result<(Arc<RatchetSessionManager>, Option<SendTurn>), String> {
         let epoch = cm.current_epoch();
         let deadline = Instant::now() + SEND_READY_WAIT;
-        let mut turn = None;
+        let line = {
+            let mut lines = self
+                .waiting_sends
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(lines.entry(Self::tab_key(cm)).or_default())
+        };
+        let (turn, mut waited) = match Arc::clone(&line).try_lock_owned() {
+            Ok(turn) => (turn, false),
+            Err(_) => (line.lock_owned().await, true),
+        };
         loop {
             let made = self.ensure_manager_for_ref_async(cm).await;
             let waits = match &made {
@@ -469,20 +483,14 @@ impl HostE2eeHooks {
                 }
                 Err(err) => err == ERR_RATCHET_UNAVAILABLE,
             };
-            if !waits && turn.is_none() {
-                return made;
-            }
-            if !cm.is_epoch_active(epoch) {
+            if waited && !cm.is_epoch_active(epoch) {
                 return Err(ERR_RATCHET_UNAVAILABLE.to_owned());
             }
             if !waits || Instant::now() >= deadline {
-                return made;
+                return made.map(|mgr| (mgr, waited.then_some(turn)));
             }
-            if turn.is_none() {
-                turn = Some(self.waiting_sends.lock().await);
-            } else {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            waited = true;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -1139,6 +1147,10 @@ impl HostE2eeHooks {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
+        self.waiting_sends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
         removed_mgr
     }
 
@@ -1556,7 +1568,7 @@ impl RatchetAppHook for HostRatchetHook {
         ttl: i64,
     ) -> BoxFuture<'a, Result<(), (String, bool)>> {
         Box::pin(async move {
-            let mgr = self.hooks.manager_for_send(cm).await.map_err(|err| {
+            let (mgr, turn) = self.hooks.manager_for_send(cm).await.map_err(|err| {
                 let waits = pinned_epoch.is_some() && err == ERR_RATCHET_UNAVAILABLE;
                 let reason = if waits {
                     OUTBOX_STAY_QUEUED.to_owned()
@@ -1574,6 +1586,7 @@ impl RatchetAppHook for HostRatchetHook {
             })
             .await
             .map_err(|e| (format!("ratchet send task panicked: {e}"), false))?;
+            drop(turn);
             match res {
                 Ok(_) => Ok(()),
                 Err(err) => {
@@ -1600,7 +1613,7 @@ impl RatchetAppHook for HostRatchetHook {
         text: &'a str,
     ) -> BoxFuture<'a, Result<ConversationSendResult, String>> {
         Box::pin(async move {
-            let mgr = self.hooks.manager_for_send(cm).await?;
+            let (mgr, _turn) = self.hooks.manager_for_send(cm).await?;
             let gid = group_id.to_owned();
             let rref = reference.to_owned();
             let body = text.to_owned();
@@ -2131,8 +2144,17 @@ mod tests {
         tokio::pin!(send);
         assert!(tokio::time::timeout(moment, &mut send).await.is_err());
         session("desktop", true);
-        let mgr = tokio::time::timeout(limit, send).await.unwrap().unwrap();
+        let (mgr, turn) = tokio::time::timeout(limit, send).await.unwrap().unwrap();
         assert!(mgr.ratchet_consumer_on(None).is_ok());
+        // The next message does not overtake the one that waited.
+        assert!(turn.is_some());
+        {
+            let next = hooks.manager_for_send(&cm);
+            tokio::pin!(next);
+            assert!(tokio::time::timeout(moment, &mut next).await.is_err());
+            drop(turn);
+            assert!(tokio::time::timeout(limit, next).await.unwrap().is_ok());
+        }
         mgr.close();
 
         // Waiting does not help with a server that has no secure messages.
