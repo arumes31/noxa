@@ -601,10 +601,10 @@ async fn a_new_device_of_a_contact_is_shown_until_dismissed() {
         first: false,
     };
     let devices = vec![device];
-    event(
-        &mut bridge,
+    bridge.apply_app_event_for_tab(
+        Some(TAB),
         "contact_new_devices",
-        json!({"unique_id": "bob", "devices": devices}),
+        &json!({"unique_id": "bob", "devices": devices}),
     );
     assert_eq!(tab(&bridge).contact_new_devices.get("bob"), Some(&devices));
     bridge.dispatch_ui_action(UiAction::DismissNewDevices("carol".to_owned()));
