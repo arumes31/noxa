@@ -478,8 +478,6 @@ pub struct ClientUiBridge {
     info_poll: info::InfoPollState,
     /// The link of the open "PWA / Mobile login" window.
     device_link: Option<device_link::OpenDeviceLink>,
-    /// The device warnings the user was told about, by number.
-    told_device_warnings: Vec<(String, noxa_client::e2ee::DeviceWarning)>,
     /// Signing key of the device this user approved last.
     approved_device_key: String,
 }
@@ -951,7 +949,6 @@ impl ClientUiBridge {
             hotkey_capture: None,
             info_poll: info::InfoPollState::default(),
             device_link: None,
-            told_device_warnings: Vec::new(),
             approved_device_key: String::new(),
         };
         let initial_addr = bridge.ui_state.login.addr.clone();

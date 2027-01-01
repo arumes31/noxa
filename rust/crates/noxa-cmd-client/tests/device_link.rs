@@ -19,16 +19,18 @@ use noxa_client::runtime::{
     read_frame_async, write_frame_async,
 };
 use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
+use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_netproto::{
     DEVICE_ACTION_LINK_CANCEL, DEVICE_ACTION_LINK_CREATE, DEVICE_ACTION_LINK_DECIDE,
-    DEVICE_EVENT_LINK_CLAIMED, DEVICE_EVENT_LINKED, DeviceEvent, DeviceInfo, DeviceRequest,
-    DeviceResult, Error, Frame, LINK_STATE_APPROVED, LINK_STATE_DENIED, MSG_DEVICE_EVENT,
-    MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ERROR, MessageType, decode,
+    DEVICE_ACTION_LIST, DEVICE_EVENT_LINK_CLAIMED, DEVICE_EVENT_LINKED, DeviceEvent, DeviceInfo,
+    DeviceRequest, DeviceResult, Error, Frame, LINK_STATE_APPROVED, LINK_STATE_DENIED,
+    MSG_DEVICE_EVENT, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ERROR, MessageType, decode,
     device_approval_transcript, device_key_claim_transcript, encode,
 };
 use noxa_ui::{
-    DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep, DialogState, ServerTabState, UiAction,
+    DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep, DialogState, ServerTabState, SettingsTab,
+    UiAction,
 };
 use serde_json::Value;
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
@@ -59,6 +61,8 @@ struct Script {
     slow: bool,
     /// Answers a decision with something else.
     unclear: bool,
+    /// What the list of devices shows.
+    listed: Vec<DeviceInfo>,
     /// The phone as the server lists it once it is approved.
     linked: DeviceInfo,
 }
@@ -159,6 +163,9 @@ async fn serve(mut io: ReadHalf<DuplexStream>, out: Writer, script: Arc<Mutex<Sc
             send(&out, &made).await;
             continue;
         }
+        if req.action == DEVICE_ACTION_LIST {
+            res.devices.clone_from(&script.lock().unwrap().listed);
+        }
         if req.action == DEVICE_ACTION_LINK_DECIDE {
             res.state = if req.approve {
                 let info = script.lock().unwrap().linked.clone();
@@ -200,9 +207,11 @@ impl Desk {
         std::fs::create_dir_all(&dir).unwrap();
         let ids = IdentityManager::new(&dir, "default", "off", None);
         let (me, _) = ids.active_identity().unwrap();
+        let hooks = HostE2eeHooks::new(&dir, ids.deletion_fence());
         let mut cfg = BridgeConfig::with_host(
             Arc::new(HeadlessWindowHost::default()) as Arc<dyn DesktopWindowHost>
-        );
+        )
+        .with_e2ee_hooks(hooks);
         cfg.app_config.config_dir = Some(dir.clone());
         cfg.app_config.identity_manager = Some(ids);
         let mut bridge = ClientUiBridge::new(cfg);
@@ -328,6 +337,16 @@ impl Desk {
             self.bridge.drain_events();
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// The rows of the device page when the server lists `devices`.
+    async fn rows_with(&mut self, devices: &[DeviceInfo]) -> Vec<String> {
+        self.script.lock().unwrap().listed = devices.to_vec();
+        let page = UiAction::OpenSettings(SettingsTab::DevicesE2eeTrust);
+        self.bridge.dispatch_ui_action(page);
+        self.settle().await;
+        let rows = &self.bridge.ui_state().settings_draft.linked_devices;
+        rows.iter().map(|d| d.device_id.clone()).collect()
     }
 
     fn end(self) {
@@ -524,12 +543,18 @@ async fn an_approval_without_a_clear_answer_does_not_count_as_failed() {
     // The user did approve this device.
     let toasts = &desk.bridge.ui_state().toasts;
     assert!(toasts.iter().all(|t| t.title != "New device"));
-
     desk.settle().await;
 
+    // The list tells later that the approval worked, and from then on the
+    // server cannot hide this phone. Other keys under its ID prove nothing.
+    assert_eq!(desk.rows_with(&[Phone::new().info()]).await, ["phone"]);
+    assert!(desk.rows_with(&[]).await.is_empty());
+    assert_eq!(desk.rows_with(&[phone.info()]).await, ["phone"]);
+    let hidden = format!("hidden:{}", device_key_number(&phone.ed25519));
+    assert_eq!(desk.rows_with(&[]).await, [hidden]);
+
     // A denial that gets lost approves nobody, so it stays a plain error.
-    desk.act(DeviceLinkAction::NewCode);
-    desk.offer().await;
+    desk.open().await;
     desk.claimed_by(&phone, "link-2").await;
     desk.act(DeviceLinkAction::Deny);
     desk.until("the error", |d| {

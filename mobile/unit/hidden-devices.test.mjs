@@ -11,7 +11,7 @@ const { DirectMessages } = await import("../src/core/direct.js");
 const { deviceKeyClaimTranscript, generateIdentity, keyClaimRef, keyFingerprint, publicKeyPEM, sign, toBase64 } = await import("../src/core/crypto.js");
 const { approvalTranscript, revocationTranscript, signKeyRecord } = await import("../src/core/dm-trust.js");
 const { linkBindingTranscript } = await import("../src/core/link-binding.js");
-const { checkedDevices, endorseDevice, numberOf, revokeDevice } = await import("../src/core/devices.js");
+const { checkedDevices, endorseDevice, newWarnings, numberOf, revokeDevice } = await import("../src/core/devices.js");
 
 const BINDING = "tls-sha256:" + "ab".repeat(32);
 let n = 0;
@@ -124,12 +124,23 @@ test("a confirmed device is stored unless the server plainly refuses", async () 
     assert.deepEqual(await reasons(open(), without), ["laptop:gone"], "the server may have taken the signature and hide the device");
 });
 
-test("without the directory a missing device does not count as gone", async () => {
+test("without the directory a missing device counts neither as gone nor as surely reached", async () => {
     const { uid, server, session, open, drop } = account(), ask = session.conn.request;
     await open().devicesOf(uid);
     drop("list", "tablet");
     session.conn.request = async (type, request) => { if (!request.action) throw new Error("request timed out"); return ask(type, request); };
-    assert.deepEqual(await reasons(open(), server.list), ["tablet:directory"]);
+    assert.deepEqual(await reasons(open(), server.list), ["tablet:unclear"]);
+});
+
+test("a warning is told when it is new and again after a week", () => {
+    const week = 7 * 86400, phone = { ed25519_public_key: "A", reason: "gone" }, rekeyed = { ...phone, reason: "rekeyed" };
+    const first = newWarnings({}, [phone], 1000);
+    assert.deepEqual(first, { "A gone": 1000 });
+    assert.equal(newWarnings(first, [phone], 999 + week), null);
+    assert.deepEqual(newWarnings(first, [phone, rekeyed], 2000), { "A gone": 1000, "A rekeyed": 2000 });
+    assert.deepEqual(newWarnings(first, [phone], 1000 + week), { "A gone": 1000 + week });
+    assert.deepEqual(newWarnings(first, [phone], 500), { "A gone": 500 }, "the clock was wrong before");
+    assert.equal(newWarnings(first, [], 2000), null);
 });
 
 test("a record that cannot be read is reported and never replaced", async () => {

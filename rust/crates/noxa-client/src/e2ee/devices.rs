@@ -90,6 +90,8 @@ pub enum DeviceWarning {
     OtherKey,
     /// The list leaves it out, but messages are still sealed to it.
     Hidden,
+    /// The list leaves it out, and the signed directory could not be loaded.
+    HiddenUnclear,
     /// It was confirmed once; its ID is now listed with another key.
     HiddenRekeyed,
     /// It was confirmed once; no list shows it and no signed removal exists.

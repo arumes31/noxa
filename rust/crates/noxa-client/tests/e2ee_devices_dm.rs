@@ -3437,7 +3437,7 @@ fn a_confirmed_device_never_vanishes_silently() {
     assert_eq!(reason(&rekeyed, &[]), Some(DeviceWarning::HiddenRekeyed));
     assert_eq!(reason(&rekeyed, &known), None);
     // Without the directory nobody can say that it gets no messages any more.
-    assert_eq!(warning(&[], None), Some(DeviceWarning::Hidden));
+    assert_eq!(warning(&[], None), Some(DeviceWarning::HiddenUnclear));
     assert_eq!(warning(&rekeyed, None), Some(DeviceWarning::HiddenRekeyed));
     // A server that shares no keys.
     let bare = DeviceInfo {

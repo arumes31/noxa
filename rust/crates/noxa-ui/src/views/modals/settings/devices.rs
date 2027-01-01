@@ -25,6 +25,11 @@ fn warning_text(warning: DeviceWarning) -> &'static str {
             "This device was confirmed for your account and still receives your private messages, \
              but the server does not list it. Revoke it if you do not know it."
         }
+        DeviceWarning::HiddenUnclear => {
+            "This device was confirmed for your account, but the server does not list it. The \
+             signed device directory could not be loaded, so this device may still receive your \
+             private messages. Open this page again later. Revoke the device if you do not know it."
+        }
         DeviceWarning::HiddenRekeyed => {
             "This device was confirmed for your account. The server now lists it with another key. \
              Revoke it if you did not set it up again."

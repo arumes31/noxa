@@ -682,8 +682,8 @@ export class DirectMessages extends EventTarget {
      * device list (listed) does not show with the same keys, though this account
      * never recorded their revocation, as listed devices with their verified
      * keys, hidden: true and a reason. The reason is "directory" while messages are still sealed to it,
-     * "rekeyed" when its ID is listed with another key, otherwise "gone".
-     * Without the directory nobody can say "gone".
+     * "rekeyed" when its ID is listed with another key, otherwise "gone", or
+     * "unclear" when the directory could not be loaded.
      * Rejects when the stored record cannot be read.
      */
     async hiddenDevices(listed) {
@@ -701,7 +701,7 @@ export class DirectMessages extends EventTarget {
             && !shown.some(l => l.signing || l.x25519 ? l.signing === d.signing && l.x25519 === d.x25519 : l.device_id === d.device_id))
             .map(d => ({ device_id: d.device_id, kind: d.kind, ed25519_public_key: publicKeyPEM(fromBase64(d.signing)), x25519_public_key: d.x25519, hidden: true,
                 reason: own?.devices.some(t => toBase64(t.signingKey) === d.signing && t.x25519B64 === d.x25519) ? "directory"
-                    : shown.some(l => l.device_id === d.device_id) ? "rekeyed" : own ? "gone" : "directory" }))
+                    : shown.some(l => l.device_id === d.device_id) ? "rekeyed" : own ? "gone" : "unclear" }))
             // The row of the listed device says this itself (checkedDevices).
             .filter(d => d.reason !== "directory" || !shown.some(l => l.signing && l.device_id === d.device_id));
     }

@@ -15,6 +15,7 @@ use noxa_client::runtime::{
     ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
     write_frame_async,
 };
+use noxa_client::settings::Settings;
 use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
@@ -577,6 +578,22 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     assert!(same.len() == 1 && same[0].warning == Some(DeviceWarning::HiddenGone));
     assert_eq!(toasts(&bridge, "Linked devices"), 1);
     assert_eq!(toasts(&bridge, "Check your devices"), 2);
+
+    // Nor after a restart, which keeps only the settings, until a week is over.
+    let days_later = |bridge: &ClientUiBridge, days: i64| {
+        let change = |s: &mut Settings| {
+            let times = s.told_device_warnings.values_mut();
+            times.for_each(|at| *at -= days * 86_400);
+        };
+        bridge.app().update_settings(change).unwrap();
+    };
+    days_later(&bridge, 6);
+    reload(&mut bridge).await;
+    assert_eq!(toasts(&bridge, "Check your devices"), 2);
+    days_later(&bridge, 1);
+    reload(&mut bridge).await;
+    reload(&mut bridge).await;
+    assert_eq!(toasts(&bridge, "Check your devices"), 3);
 
     // Its revocation is signed over the keys it was confirmed with.
     bridge.dispatch_ui_action(UiAction::RevokeDevice(hidden.clone()));

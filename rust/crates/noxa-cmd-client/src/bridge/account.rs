@@ -10,7 +10,11 @@ use noxa_ui::{ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone};
 use zeroize::Zeroizing;
 
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
+use super::helpers::current_unix_ms;
 use super::{ClientUiBridge, PendingConfirmAction};
+
+/// After how many seconds a warning about a device is told once more.
+const TELL_DEVICES_AGAIN: i64 = 7 * 24 * 60 * 60;
 
 impl ClientUiBridge {
     /// Exports an Argon2id + XSalsa20-Poly1305 encrypted backup of the active
@@ -61,21 +65,31 @@ impl ClientUiBridge {
         });
     }
 
-    /// One message for each warning that is new since the program started.
-    fn tell_new_device_warnings(&mut self, result: &Result<DeviceList, String>) {
+    /// One message for the warnings that are new or were last told a week ago.
+    fn tell_new_device_warnings(&mut self, tab_id: &str, result: &Result<DeviceList, String>) {
         let views = result.iter().flat_map(|list| &list.devices);
-        let mut new = false;
-        for view in views {
-            let Some(warning) = view.warning else {
-                continue;
-            };
-            let told = (view.number.clone(), warning);
-            if !self.told_device_warnings.contains(&told) {
-                self.told_device_warnings.push(told);
-                new = true;
-            }
-        }
-        if new {
+        let addr = self
+            .app
+            .tab_cm_by_id(tab_id)
+            .map(|cm| cm.session_snapshot().addr)
+            .unwrap_or_default();
+        let now = current_unix_ms() / 1000;
+        let told = self.app.get_settings().told_device_warnings;
+        let new: Vec<String> = views
+            .filter_map(|v| Some(format!("{addr} {} {:?}", v.number, v.warning?)))
+            // A time in the future comes from a clock that was wrong.
+            .filter(|key| {
+                told.get(key)
+                    .is_none_or(|at| !(0..TELL_DEVICES_AGAIN).contains(&(now - at)))
+            })
+            .collect();
+        if !new.is_empty() {
+            self.change_settings(|s| {
+                let recent = |at: &i64| (0..TELL_DEVICES_AGAIN).contains(&(now - at));
+                s.told_device_warnings.retain(|_, at| recent(at));
+                let keys = new.iter().map(|key| (key.clone(), now));
+                s.told_device_warnings.extend(keys);
+            });
             self.push_toast(
                 "Check your devices",
                 "The server does not list a confirmed device of your account as it should. See the \
@@ -106,7 +120,7 @@ impl ClientUiBridge {
         tab_id: String,
         result: Result<DeviceList, String>,
     ) {
-        self.tell_new_device_warnings(&result);
+        self.tell_new_device_warnings(&tab_id, &result);
         let is_active = self
             .ui_state
             .active_server()

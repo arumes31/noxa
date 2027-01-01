@@ -517,6 +517,9 @@ pub struct App {
     pub(crate) dm_pending: Mutex<DmPendingChanges>,
     pub(crate) outbox_mu: Mutex<OutboxRuntimeState>,
     pub(crate) chat_tab_layout_mu: Mutex<()>,
+    /// Account, server and keys of phones this desktop approved without hearing
+    /// whether the server took it.
+    unanswered_approvals: Mutex<Vec<(String, String, DeviceInfo)>>,
     pub(crate) saved_messages_mu: Mutex<()>,
 
     quitting: AtomicBool,
@@ -576,6 +579,7 @@ impl App {
             dm_pending: Mutex::new(DmPendingChanges::default()),
             outbox_mu: Mutex::new(OutboxRuntimeState::default()),
             chat_tab_layout_mu: Mutex::new(()),
+            unanswered_approvals: Mutex::default(),
             saved_messages_mu: Mutex::new(()),
             quitting: AtomicBool::new(false),
             close_mu: Mutex::new(CloseState::default()),
@@ -958,6 +962,7 @@ impl App {
         let infos = self.device_list(&cm).await?;
         // After the request: the first one registers this device and gives it its ID.
         let snap = cm.session_snapshot();
+        self.record_answered_approvals(&cm, &infos);
         // Before the views take the signed keys over the listed ones.
         let own_key_differs =
             !own_device_listed(&infos, &snap.device_id, own_key, &identity.x25519_public()?);
@@ -1065,6 +1070,30 @@ impl App {
         }
         res.device
             .ok_or_else(|| "invalid device response".to_owned())
+    }
+
+    /// Records the phones whose approval had no answer, once the server lists
+    /// one with the approved keys.
+    fn record_answered_approvals(&self, cm: &ConnManager, listed: &[DeviceInfo]) {
+        let snap = cm.session_snapshot();
+        let mut waiting = self
+            .unanswered_approvals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        waiting.retain(|(uid, addr, approved)| {
+            if *uid != snap.unique_id || *addr != snap.addr {
+                return true;
+            }
+            let found = listed.iter().find(|d| {
+                d.revoked_at == 0
+                    && !d.device_id.is_empty()
+                    && listed_keys(d).is_some_and(|keys| Some(keys) == listed_keys(approved))
+            });
+            if let Some(device) = found {
+                self.remember_signed_device(cm, uid, device);
+            }
+            found.is_none()
+        });
     }
 
     /// Keeps a device this account just signed, so that the server cannot hide it.
@@ -1186,7 +1215,7 @@ impl App {
         if approve {
             self.forget_dm_devices(&cm, &snap.unique_id, &snap.unique_id);
         }
-        res.map_err(|e| match e {
+        let res = res.map_err(|e| match e {
             // The approval went out: only an answer can say that it did not work.
             ConnError::Timeout(_)
             | ConnError::Closed
@@ -1199,7 +1228,19 @@ impl App {
                 ERR_LINK_RESULT_UNKNOWN.to_owned()
             }
             e => e.to_string(),
-        })
+        });
+        if res.as_ref().is_err_and(|e| e == ERR_LINK_RESULT_UNKNOWN) {
+            let approved = DeviceInfo {
+                ed25519_public: claim.ed25519_public_key.clone(),
+                x25519_public: claim.x25519_public_key.clone(),
+                ..DeviceInfo::default()
+            };
+            self.unanswered_approvals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((snap.unique_id, snap.addr, approved));
+        }
+        res
     }
 
     /// Checks a device event of `tab_id` against `links` (`handleDeviceEvent`).

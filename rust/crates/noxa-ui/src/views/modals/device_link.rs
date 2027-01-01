@@ -16,6 +16,8 @@ use crate::widgets::{ButtonVariant, button, button_enabled, modal_frame};
 const APPROVE_DELAY: f64 = 1.0;
 const INTRO: &str = "Scan this code with your phone's camera. Or open the address on your phone \
     and type the hidden code.";
+const NOT_SHARED: &str =
+    "Do not do this while you share your screen: who sees the code can use it.";
 const COMPARE: &str = "Look at that device: it shows \"Number of this device\". Compare all twelve \
     groups with the number below. Approve only if all are the same and the device is in front of \
     you.";
@@ -191,6 +193,7 @@ fn waiting(
             .color(c.text_dim)
     };
     ui.label(hint(INTRO));
+    ui.label(hint(NOT_SHARED));
     if let Some((link, server)) = &offer.other_host {
         let (link, server) = (sanitize_display_text(link), sanitize_display_text(server));
         ui.add_space(6.0);

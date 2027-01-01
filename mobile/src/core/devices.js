@@ -109,6 +109,16 @@ function deviceRequest(conn, request, timeout = 10000) {
     return conn.request(Msg.DeviceRequest, request, Msg.DeviceResult, { accept: r => r.action === request.action, timeout });
 }
 
+/**
+ * What was told when (told, by key and reason) with the hidden devices that are
+ * new or were last told a week ago; null when there is nothing to tell.
+ */
+export function newWarnings(told, devices, now) {
+    const recent = Object.fromEntries(Object.entries(told).filter(([, at]) => now >= at && now - at < 7 * 86400));
+    const fresh = devices.map(d => `${d.ed25519_public_key} ${d.reason}`).filter(key => !(key in recent));
+    return fresh.length ? { ...recent, ...Object.fromEntries(fresh.map(key => [key, now])) } : null;
+}
+
 export async function listDevices(conn) {
     const result = await deviceRequest(conn, { action: "list" });
     return { devices: (result.devices || []).map(cleanDevice), passkeys: (result.passkeys || []).map(key => ({ ...key, name: shownName(key.name) })) };

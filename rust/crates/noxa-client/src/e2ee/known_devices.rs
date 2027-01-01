@@ -182,7 +182,8 @@ pub fn hidden_devices(
             let warning = match (same_id, sealed_to) {
                 // The row of the listed device says this itself.
                 (Some(d), Some(true)) if !d.ed25519_public.is_empty() => return None,
-                (_, Some(true)) | (None, None) => DeviceWarning::Hidden,
+                (_, Some(true)) => DeviceWarning::Hidden,
+                (None, None) => DeviceWarning::HiddenUnclear,
                 (Some(_), _) => DeviceWarning::HiddenRekeyed,
                 (None, Some(false)) => DeviceWarning::HiddenGone,
             };

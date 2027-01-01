@@ -7814,6 +7814,8 @@ fn a_new_device_is_approved_by_its_number_and_never_by_enter() {
         find_ak_node_rect(&out, label)
     };
     assert!(shown(&mut state, &mut shell, "Expires in 90 s").is_some());
+    let not_shared = "Do not do this while you share your screen: who sees the code can use it.";
+    assert!(shown(&mut state, &mut shell, not_shared).is_some());
     assert!(shown(&mut state, &mut shell, "ABCD-EFGH").is_none());
     assert!(click_label(&ctx, &mut shell, &mut state, "Show code").is_empty());
     assert!(shown(&mut state, &mut shell, "ABCD-EFGH").is_some());
