@@ -123,6 +123,21 @@ export function receiveDisposition(code, committedElsewhere) {
     return "quarantine";
 }
 const validDeliveryID = id => typeof id === "string" && id.length > 0 && new TextEncoder().encode(id).length <= 512 && !/[\p{Cc}\p{Cf}]/u.test(id);
+// How often everything that waits is asked for, see poll().
+const FULL_ROUND_MS = 600_000;
+/**
+ * Where a later round may start once every delivery up to id is settled, or ""
+ * for an ID that says nothing about the order: older servers use random ones.
+ * IDs are "z", the time in microseconds as 16 hex digits, "-" and a UUID.
+ * Messages that are accepted at the same time can become visible in another
+ * order, so the last minute is asked for again.
+ */
+export function roundStart(id) {
+    const place = /^z([0-9a-f]{16})-/.exec(id)?.[1];
+    if (!place) return "";
+    const start = BigInt(`0x${place}`) - 60_000_000n;
+    return `z${(start > 0n ? start : 0n).toString(16).padStart(16, "0")}`;
+}
 /** Collision-free UI/semantic key for one sender's logical message ID. */
 export const semanticKey = (sender, logicalID) => JSON.stringify([RATCHET_PROTOCOL, sender, logicalID]);
 
@@ -156,6 +171,8 @@ export class RatchetConsumer {
         this.projectors = [];
         this.controls = [];
         this.quarantined = new Map();
+        this.roundStart = "";     // nothing that waits before this is new; "" asks for everything
+        this.fullRoundAt = -Infinity;
         this.sessions = null;      // JSON(context) -> session ref id
         this.retired = new Set();  // attempt IDs retired during this session
         this.unretirable = new Set(); // obligations the core could not retire (not re-asked this session)
@@ -1038,8 +1055,24 @@ export class RatchetConsumer {
         return { found, blocked };
     }
 
-    drain() { return this.ready().then(() => this.#serial(() => this.#drain())); }
-    async #drain() {
+    drain() { return this.#round(async a => { this.roundStart = ""; return await this.#fetch(a); }); }
+    /**
+     * Like drain(), but mostly asks only for what is new: copies that cannot be
+     * read wait on the server for weeks. rung says that the server announced
+     * something. If nothing new is found then, or after ten minutes, everything
+     * is asked for, so that no order of the IDs can hide a message.
+     */
+    poll(rung = false) {
+        return this.#round(async a => {
+            if (performance.now() - this.fullRoundAt >= FULL_ROUND_MS) this.roundStart = "";
+            const partial = this.roundStart !== "", result = await this.#fetch(a);
+            if (!rung || !partial || result.found) return result;
+            this.roundStart = "";
+            return await this.#fetch(a);
+        });
+    }
+    #round(fetch) { return this.ready().then(() => this.#serial(() => this.#drain(fetch))); }
+    async #drain(fetch) {
         const a = await this.#authority();
         // Resolve recent committed attempts first: uncertainty never reseals.
         // Session-retired attempts never take a window slot.
@@ -1053,7 +1086,20 @@ export class RatchetConsumer {
                 if (!e.committed) console.warn(`ratchet: attempt ${id} not resolved: ${e.code || e.message}`);
             }
         }
-        let after = "", full = false;
+        const { full } = await fetch(a);
+        // An unreadable control is never shown as a chat placeholder.
+        return { quarantined: [...this.quarantined.values()].filter(q => !q.control), full };
+    }
+    /**
+     * One round from roundStart, which moves on but never past a delivery that
+     * must be tried again. found: anything new was settled.
+     */
+    async #fetch(a) {
+        const started = this.roundStart;
+        // Until this round ends well, the next one asks for everything.
+        this.roundStart = "";
+        let after = started, next = started, full = false, found = false, allSettled = true;
+        const settled = id => { if (allSettled) next = roundStart(id) || next; };
         for (let pages = 0; pages < 4096; pages++) {
             const page = await this.#handoff(a, { action: "deliveries", after });
             // A successful page always carries a deliveries array (possibly
@@ -1065,10 +1111,12 @@ export class RatchetConsumer {
                 const d = deliveries[i];
                 // A missing/invalid server ID still gets a stable local key, so
                 // it is quarantined once instead of aborting the whole drain.
+                // That key depends on where the round started.
+                if (started && !validDeliveryID(d?.id)) { allSettled = false; continue; }
                 const qid = validDeliveryID(d?.id) ? d.id : `malformed:${after}:${i}`;
                 // Quarantined copies are retried once per consumer (session) or
                 // after resetTrust, not on every poll.
-                if (this.quarantined.has(qid)) continue;
+                if (this.quarantined.has(qid)) { settled(qid); continue; }
                 try {
                     await this.#receive(d, a);
                     this.quarantined.delete(qid);
@@ -1085,7 +1133,7 @@ export class RatchetConsumer {
                     }
                     const disposition = receiveDisposition(e.code, committedElsewhere);
                     if (disposition === "full") full = true;
-                    if (disposition !== "quarantine") continue;
+                    if (disposition !== "quarantine") { allSettled = false; continue; }
                     // Unreadable ciphertext stays pending on the server and is
                     // NEVER passed to legacy decoders or acknowledged.
                     const m = d?.manifest && typeof d.manifest === "object" ? d.manifest : {}, own = m.sender === this.namespace.principal;
@@ -1093,10 +1141,15 @@ export class RatchetConsumer {
                     this.quarantined.set(qid, { id: qid, sender: text(m.sender), code: e.code, scope: text(m.scope), ...(m.purpose === "control" ? { control: true } : {}),
                         peer: m.scope === "direct" ? text(own ? m.peer : m.sender) : "", conversation: m.scope === "group" ? text(m.conversation) : "", seenAt: Date.now() / 1000 });
                 }
+                found = true;
+                settled(qid);
             }
-            // Continue across filtered empty pages; a fresh drain restarts at "".
-            // An unreadable control is never shown as a chat placeholder.
-            if (!page.has_more) return { quarantined: [...this.quarantined.values()].filter(q => !q.control), full };
+            // Continue across filtered empty pages.
+            if (!page.has_more) {
+                if (!started) this.fullRoundAt = performance.now();
+                this.roundStart = next;
+                return { full, found };
+            }
             if (!page.after || page.after === after) throw fail("invalid");
             after = page.after;
         }
@@ -1141,6 +1194,8 @@ export class RatchetConsumer {
             await this.store.setTrust(s, ref[1], { principal, device: parsed[1], noxa: null }, false);
             this.#check();
         }
+        // They are tried again, wherever they stand in the queue.
+        this.roundStart = "";
         for (const [id, q] of this.quarantined) if (q.sender === principal) this.quarantined.delete(id);
     }
 

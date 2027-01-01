@@ -9,8 +9,8 @@ use noxa_client::e2ee::E2eeDiagnostics;
 use noxa_ui::{
     BlockedPerson, CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel,
     ComposerScope, DialogState, DmConversationItem, EmojiPanel, EncryptionDetails,
-    EncryptionDialog, MemberEntry, NoxaUiShell, OlderMessages, ServerEmoji, ServerTabState, Theme,
-    UiAction, UiState, UploadItem,
+    EncryptionDialog, MemberEntry, NoxaUiShell, OlderMessages, ReplyPreview, ServerEmoji,
+    ServerTabState, Theme, UiAction, UiState, UploadItem,
 };
 
 const TOOLS: [&str; 6] = [
@@ -710,4 +710,25 @@ fn a_server_emoji_is_deleted_only_after_a_question() {
         new_name: "wolf".to_owned(),
     };
     assert_eq!(tools(screen.click("Rename")), [rename]);
+}
+
+#[test]
+fn a_thread_shows_its_replies_while_the_first_message_is_missing() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    let mut reply = messages(100..101).remove(0);
+    reply.author_name = "Replier".to_owned();
+    reply.reply_to = Some(ReplyPreview {
+        message_id: 7,
+        ..Default::default()
+    });
+    screen.srv().messages = vec![reply];
+    screen.srv().active_thread_msg_id = Some(7);
+    screen.srv().older_messages = OlderMessages::Loading;
+    screen.rect("Loading the first message…");
+    screen.rect("1 reply");
+    screen.srv().older_messages = OlderMessages::Failed;
+    let retry = screen.click("Try again");
+    assert!(retry.contains(&UiAction::OpenThread(7)), "{retry:?}");
+    screen.srv().older_messages = OlderMessages::None;
+    screen.rect("The first message is not available any more.");
 }

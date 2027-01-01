@@ -1,6 +1,9 @@
 //! Voice/video call, stage tiles, stream quality and the screen-share picker.
 
+use std::sync::Arc;
+
 use noxa_client::app::ContactVerification;
+use noxa_client_video::RgbaFrame;
 use serde::{Deserialize, Serialize};
 
 /// Format live stream telemetry (`1080p60 · 6.2 Mbps`) matching `shell-model.js`.
@@ -141,6 +144,27 @@ pub enum VideoTileKind {
     ScreenShare,
 }
 
+/// Whether this user sees a camera or screen that somebody shows.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamWatch {
+    /// It can be watched, but the user has not asked for it.
+    Offered,
+    Starting,
+    #[default]
+    Watching,
+    /// In a private call: always shown.
+    Direct,
+    /// It ended while it was watched.
+    Ended,
+}
+
+impl StreamWatch {
+    #[must_use]
+    pub const fn on(self) -> bool {
+        matches!(self, Self::Watching | Self::Direct)
+    }
+}
+
 /// One active video or screen-share tile on the stage.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoTileState {
@@ -156,6 +180,20 @@ pub struct VideoTileState {
     pub focused: bool,
     pub muted: bool,
     pub quality: StreamQuality,
+    pub watch: StreamWatch,
+    /// What to say about the picture, or instead of it.
+    pub notice: String,
+    /// The user can ask for the stream once more.
+    pub retry: bool,
+    /// The client IDs of those who watch it.
+    pub viewers: Vec<String>,
+    /// The server has smaller versions to choose from.
+    pub qualities: bool,
+    #[serde(skip)]
+    pub picture: Option<Arc<RgbaFrame>>,
+    /// Its size on the screen in pixels; `None` while nobody can see it.
+    #[serde(skip)]
+    pub shown: Option<[u32; 2]>,
 }
 
 impl VideoTileState {

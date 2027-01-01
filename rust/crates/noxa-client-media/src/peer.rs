@@ -801,6 +801,18 @@ impl Peer {
             .map(|r| (r.ssrc, r.packets))
     }
 
+    /// A frame could not be handed out: what follows needs a keyframe.
+    pub(crate) fn frame_dropped(&mut self, frame: &ReceivedFrame) {
+        for receive in self.receiving.values_mut() {
+            if receive.slot.is_video()
+                && receive.slot == frame.slot
+                && receive.client == frame.client
+            {
+                receive.need_key = true;
+            }
+        }
+    }
+
     pub(crate) fn request_keyframe(&mut self, client: &str, slot: Slot, now: Instant) {
         let track = self
             .receiving

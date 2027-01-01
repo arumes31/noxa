@@ -63,9 +63,9 @@ pub use model::{
     SafetyNumberTarget, SaveState, ScreenSharePickerState, ScreenShareSourceItem, SearchHit,
     SearchScopeTab, ServerEmoji, ServerInfoDialogState, ServerOverviewView, ServerTabState,
     ServerTrafficSummaryView, SettingsDraft, SettingsTab, StageLayout, StageSideTab, StatusDialog,
-    StatusExpiry, StreamQuality, ToastItem, ToastTone, TofuPrompt, TrafficCountsView, UiAction,
-    UiState, UnifiedSearchState, UpdateIntroState, UpdaterBannerState, UpdaterPhase, UploadItem,
-    VideoPlayer, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, VoicePlayback,
+    StatusExpiry, StreamQuality, StreamWatch, ToastItem, ToastTone, TofuPrompt, TrafficCountsView,
+    UiAction, UiState, UnifiedSearchState, UpdateIntroState, UpdaterBannerState, UpdaterPhase,
+    UploadItem, VideoPlayer, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, VoicePlayback,
     VoiceRecorder, WebhookEntry, format_bitrate, format_bytes, format_duration,
     format_stream_stats, format_transport, is_picture_name, is_safe_http_url, message_previews,
     message_wants_preview, record_emoji_use, safe_clamp_f32, safe_unit_f32, sanitize_display_text,
@@ -77,7 +77,7 @@ pub use theme::{
     avatar_color_for_key, blend, build_font_definitions, install_fonts, os_prefers_reduced_motion,
     parse_hex_color, rgb, set_os_reduced_motion_provider,
 };
-pub use views::chat::poll_options;
+pub use views::chat::{poll_options, thread_root};
 pub use views::login::redact_error_secrets;
 pub use voice_model::{
     AudioDeviceItem, MicCheckPhase, MicCheckState, MicrophoneState, PeerAudioStats, VoiceAction,

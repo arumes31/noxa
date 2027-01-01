@@ -127,7 +127,7 @@ impl Calls {
 }
 
 impl Actor {
-    fn blocked(&self, uid: &str) -> bool {
+    pub(super) fn blocked(&self, uid: &str) -> bool {
         self.settings.blocked_users.iter().any(|b| b == uid)
     }
 
@@ -386,6 +386,7 @@ impl Actor {
                 self.session.as_ref().and_then(|s| s.target.as_ref())
             {
                 handle.set_call(call.session.clone(), blocked);
+                self.call_tracks();
             }
             return;
         }
@@ -457,16 +458,30 @@ impl Actor {
     pub(super) fn call_event(&mut self, event: CallEvent) {
         match event {
             CallEvent::State { uid, state } => {
+                if state == noxa_client_media::LinkState::Connecting {
+                    // A new connection: it tells anew what is shared.
+                    self.videos.shares.remove(&uid);
+                }
                 if let Some(session) = &mut self.session {
                     session.links.insert(uid, state);
                 }
+                self.shares_connected(state);
                 self.call_tracks();
             }
             CallEvent::Keys(keys) => self.set_keys(keys),
-            // Camera and screen of calls are for the video wiring.
-            CallEvent::PeerMedia { .. }
-            | CallEvent::KeyframeNeeded(_)
-            | CallEvent::TargetBitrate { .. } => {}
+            CallEvent::PeerMedia {
+                uid,
+                camera,
+                screen,
+            } => {
+                self.videos.shares.insert(uid, (camera, screen));
+                self.call_tracks();
+            }
+            CallEvent::KeyframeNeeded(slot) => self.keyframe_needed(slot),
+            CallEvent::TargetBitrate {
+                slot,
+                bits_per_second,
+            } => self.target_bitrate(slot, bits_per_second),
             CallEvent::Closed(end) => match end {
                 CallEnd::Left => self.end_call(true),
                 CallEnd::NoRelay => self.call_failed(
@@ -486,15 +501,27 @@ impl Actor {
         }
     }
 
-    /// Everybody in the call may send voice and screen sound.
-    fn call_tracks(&mut self) {
+    /// The clients and accounts of the others in the call.
+    pub(super) fn call_people(&self) -> Vec<(String, String)> {
         let Some(call) = &self.calls.current else {
-            return;
+            return Vec::new();
         };
         let others = call.accepted().filter(|p| p.unique_id != call.uid);
-        let tracks = others
-            .flat_map(|p| [Slot::Mic, Slot::ScreenAudio].map(|slot| (p.client_id.clone(), slot)));
-        let tracks = tracks.collect();
+        others
+            .map(|p| (p.client_id.clone(), p.unique_id.clone()))
+            .collect()
+    }
+
+    /// Everybody in the call may send voice, pictures and screen sound.
+    fn call_tracks(&mut self) {
+        self.sync_call_videos();
+        let people = self.call_people();
+        let tracks = people
+            .iter()
+            .flat_map(|(client, _)| {
+                [Slot::Mic, Slot::ScreenAudio].map(|slot| (client.clone(), slot))
+            })
+            .collect();
         self.set_tracks(tracks);
     }
 

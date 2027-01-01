@@ -721,7 +721,11 @@ impl<L: VoiceLink> Voice<L> {
                 PeerEvent::State(state) => self.transport_changed(state, now),
                 PeerEvent::Candidate(candidate) => self.local_candidates.push(candidate),
                 PeerEvent::Frame(frame) => {
-                    let _ = self.played.try_send(frame);
+                    if let Err(full) = self.played.try_send(frame)
+                        && let Some(peer) = &mut self.peer
+                    {
+                        peer.frame_dropped(&full.into_inner());
+                    }
                 }
                 PeerEvent::KeyframeNeeded(slot) => self.emit(VoiceEvent::KeyframeNeeded(slot)),
                 PeerEvent::TargetBitrate => self.report_bitrate(),

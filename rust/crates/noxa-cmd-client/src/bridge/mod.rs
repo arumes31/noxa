@@ -46,6 +46,8 @@ mod voice;
 mod voice_call;
 mod voice_roster;
 mod voice_session;
+mod voice_share;
+mod voice_video;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -66,6 +68,7 @@ use noxa_client::runtime::EventSink;
 use noxa_client::settings::Settings;
 use noxa_client::tofu::KnownServers;
 use noxa_client_updater::{ReconnectCoordinator, RestartHooks, UpdateInfo, UpdaterEngine};
+use noxa_client_video::CodecBackend;
 use noxa_ui::{
     ActiveCallState, ChatMessageItem, ConversationKey, DialogState, NoxaUiShell, OlderMessages,
     SettingsDraft, Theme, ToastTone, UiAction, UiState, UpdaterPhase, sanitize_display_text,
@@ -93,6 +96,7 @@ use settings::supported_hotkey_settings;
 use updater::UpdateRestart;
 pub use voice_session::AudioStarter;
 use voice_session::{Command as VoiceCommand, VoiceManager, VoiceSetup};
+pub use voice_share::{VideoSink, VideoSource};
 
 // The names say what the user confirms; it is chance that all of them delete.
 #[allow(clippy::enum_variant_names)]
@@ -163,6 +167,8 @@ pub struct BridgeConfig {
     pub file_dialogs: Option<Arc<dyn noxa_client_win32::FileDialogs>>,
     /// Opens the microphone and speakers; the Windows devices by default.
     pub audio_starter: Option<AudioStarter>,
+    /// Encodes and decodes video.
+    pub video_codecs: Arc<dyn CodecBackend>,
     /// Voice only through TURN relays.
     pub voice_relay_only: bool,
 }
@@ -197,6 +203,7 @@ impl BridgeConfig {
             e2ee_hooks: None,
             file_dialogs: None,
             audio_starter: None,
+            video_codecs: noxa_client_win32::default_codec_backend(),
             voice_relay_only: false,
         }
     }
@@ -365,6 +372,8 @@ pub struct ClientUiBridge {
     /// What lies before the loaded messages; 1:1 messages are always complete.
     older_messages: HashMap<(String, ChatScope), OlderMessages>,
     saved: saved_messages::SavedMessages,
+    /// Pages the open thread may still load to reach its first message.
+    thread_pages: u32,
     channel_history_loaded: HashSet<(String, i64)>,
     subscriptions_asked: HashSet<(String, i64)>,
     message_rights_asked: HashMap<(String, i64), moderation::RightsQuestion>,
@@ -432,6 +441,8 @@ pub struct ClientUiBridge {
     tested: Option<(String, String, bool, bool)>,
     /// The tab whose `active_call` shows a live private call.
     shown_call: Option<String>,
+    /// How loud the shared sounds are, as told to the voice session last.
+    stage_gains: HashMap<String, f32>,
     /// The channel this user asked to join, in which tab and when.
     join_intent: Option<(String, i64, std::time::Instant)>,
     /// The safety number of the running call while a dialog shows it.
@@ -725,6 +736,7 @@ impl ClientUiBridge {
                 hooks: e2ee_hooks.clone(),
                 settings: initial_settings.clone(),
                 audio: cfg.audio_starter.take(),
+                codecs: Arc::clone(&cfg.video_codecs),
                 relay_only: cfg.voice_relay_only,
                 repaint: Arc::clone(&repaint_ctx),
             },
@@ -865,6 +877,7 @@ impl ClientUiBridge {
             scoped_messages: HashMap::new(),
             older_messages: HashMap::new(),
             saved: Default::default(),
+            thread_pages: 0,
             channel_history_loaded: HashSet::new(),
             subscriptions_asked: HashSet::new(),
             message_rights_asked: HashMap::new(),
@@ -920,6 +933,7 @@ impl ClientUiBridge {
             voice,
             tested: None,
             shown_call: None,
+            stage_gains: HashMap::new(),
             join_intent: None,
             comparing_call: None,
             ptt_pointer: false,

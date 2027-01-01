@@ -1,5 +1,6 @@
 //! Voice channels, private calls, stage, camera, and screen share.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -9,12 +10,12 @@ use noxa_client::desktop::{GamingOverlaySnapshot, GamingOverlaySpeaker, Source};
 use noxa_client::runtime::{set_screen_share, set_video_quality};
 use noxa_client::settings::Settings;
 use noxa_client_audio::{ActivationMode, AudioFlow, MicCheckMode};
-use noxa_client_media::MediaReason;
+use noxa_client_media::{MediaReason, Slot};
 use noxa_ui::{
     ActiveCallState, CallConnectionPhase, CenterViewMode, ComposerScope, ConfirmDialogState,
     DialogState, MicCheckPhase, SafetyNumberTarget, ScreenShareSourceItem, SettingsTab,
-    SpeechLocale, StageLayout, StreamQuality, ToastTone, UiAction, VoiceAction,
-    VoiceDiagnosticsSummary,
+    SpeechLocale, StageLayout, StreamQuality, StreamWatch, ToastTone, UiAction, VideoTileKind,
+    VideoTileState, VoiceAction, VoiceDiagnosticsSummary,
 };
 use serde_json::Value;
 
@@ -23,6 +24,8 @@ use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::parse_json_payload;
 use super::settings::{populate_settings_base, rebase_changed_settings_fields};
 use super::voice_session::{Command, MicCheckCommand, Notice, VoiceStatus, lock, reason_text};
+use super::voice_share::VideoSource;
+use super::voice_video::{Key, VideoView};
 use super::{ClientUiBridge, PendingConfirmAction};
 
 /// What a running microphone test depends on (including `playback_device_id`
@@ -754,6 +757,7 @@ impl ClientUiBridge {
             if let Some(me) = srv.members.iter_mut().find(|m| m.is_self) {
                 me.voice_channel_id = 0;
                 me.speaking = false;
+                me.priority_speaker = false;
             }
             Some(tid)
         } else {
@@ -906,22 +910,25 @@ impl ClientUiBridge {
         tile_id: String,
         quality: StreamQuality,
     ) {
-        let mut tab_id = String::new();
-        if let Some(srv) = self.ui_state.active_server_mut() {
-            tab_id = srv.tab_id.clone();
-            if let Some(tile) = srv.video_tiles.iter_mut().find(|t| t.id == tile_id) {
-                tile.quality = quality;
-            }
+        if let Some(srv) = self.ui_state.active_server_mut()
+            && let Some(tile) = srv.video_tiles.iter_mut().find(|t| t.id == tile_id)
+        {
+            tile.quality = quality;
         }
-        if let Some(cm) = self.tab_or_active_cm(&tab_id) {
-            let q = match quality {
-                StreamQuality::Auto | StreamQuality::High1080p60 => "high",
-                StreamQuality::Medium720p60 => "mid",
-                StreamQuality::Low480p30 | StreamQuality::LowBandwidth => "low",
-            };
-            let _ = self.spawn_task(async move {
-                let _ = set_video_quality(&cm, q).await;
-            });
+        let quality = match quality {
+            StreamQuality::Auto => "default",
+            StreamQuality::High1080p60 => "high",
+            StreamQuality::Medium720p60 => "mid",
+            StreamQuality::Low480p30 | StreamQuality::LowBandwidth => "low",
+        };
+        if let Some(key) = stream_of(&tile_id) {
+            self.voice.send(Command::StreamQuality(key, quality));
+        }
+    }
+
+    pub(super) fn action_watch_stream(&mut self, tile_id: &str, watch: bool) {
+        if let Some(key) = stream_of(tile_id) {
+            self.voice.send(Command::Watch(key, watch));
         }
     }
 
@@ -1340,9 +1347,83 @@ impl ClientUiBridge {
                 };
             }
         }
+        self.show_videos(&status);
         self.ui_state.voice = status.ui;
         if changed {
             self.sync_voice_controllers();
+        }
+    }
+
+    /// Starts to send a camera or screen to the channel or call; `None` ends it.
+    pub fn share_video(&self, slot: Slot, source: Option<VideoSource>) {
+        self.voice.send(Command::ShareVideo(slot, source));
+    }
+
+    /// The cameras and screens of the others, and which of them are looked at.
+    fn show_videos(&mut self, status: &VoiceStatus) {
+        let window = !self.host.is_hidden() && !self.host.is_minimized();
+        let active = self.ui_state.active_server().map(|s| s.tab_id.clone());
+        let mut gains = HashMap::new();
+        for srv in &mut self.ui_state.servers {
+            let here = srv.tab_id == status.tab;
+            if !here && srv.video_tiles.is_empty() {
+                continue;
+            }
+            let videos = if here { &status.videos[..] } else { &[] };
+            let visible = window
+                && active.as_ref() == Some(&srv.tab_id)
+                && srv.center_mode == CenterViewMode::Stage;
+            let mut old = std::mem::take(&mut srv.video_tiles);
+            // Tiles keep their places, new ones come last.
+            let place = |v: &VideoView| old.iter().position(|t| t.id == tile_id(v));
+            let mut order: Vec<_> = videos.iter().map(|v| (place(v), v)).collect();
+            order.sort_by_key(|(place, _)| place.unwrap_or(usize::MAX));
+            for (_, video) in order {
+                let id = tile_id(video);
+                let known = old.iter_mut().find(|t| t.id == id).map(std::mem::take);
+                let known = known.unwrap_or_default();
+                // Also while it starts: the first frame is the one to see.
+                let wanted = video.watch.on() || video.watch == StreamWatch::Starting;
+                let shown = known.shown.filter(|_| visible && wanted);
+                if let Some(screen) = &video.screen {
+                    screen.show(shown);
+                }
+                let member = srv.members.iter().find(|m| m.client_id == video.client);
+                srv.video_tiles.push(VideoTileState {
+                    id,
+                    owner_uid: video.user.clone(),
+                    owner_name: member.map_or_else(
+                        || video.user.chars().take(12).collect(),
+                        |m| m.nickname.clone(),
+                    ),
+                    kind: video.kind,
+                    height: video.height,
+                    fps: video.fps,
+                    bitrate_bps: video.bitrate,
+                    is_live: video.watch != StreamWatch::Ended,
+                    watch: video.watch,
+                    notice: video.notice.clone(),
+                    retry: video.retry,
+                    viewers: video.viewers.clone(),
+                    qualities: video.qualities,
+                    picture: video.screen.as_ref().and_then(|s| s.picture()),
+                    ..known
+                });
+            }
+            for member in &mut srv.members {
+                member.watching_stream = videos.iter().any(|v| {
+                    v.client == member.client_id
+                        && v.kind == VideoTileKind::ScreenShare
+                        && v.watch.on()
+                });
+            }
+            if here {
+                gains = stage_gains(&srv.video_tiles);
+            }
+        }
+        if gains != self.stage_gains {
+            self.stage_gains.clone_from(&gains);
+            self.voice.send(Command::StageGains(gains));
         }
     }
 
@@ -1654,11 +1735,48 @@ impl ClientUiBridge {
     }
 }
 
+/// Shared sound that is not in the focus plays this loud beside another.
+const STAGE_DUCK: f32 = 0.15;
+
+fn tile_id(video: &VideoView) -> String {
+    let slot = match video.kind {
+        VideoTileKind::Camera => Slot::Cam,
+        VideoTileKind::ScreenShare => Slot::Screen,
+    };
+    format!("{}|{}", video.client, slot.as_str())
+}
+
+/// The stream a tile shows.
+pub(super) fn stream_of(tile_id: &str) -> Option<Key> {
+    let (client, slot) = tile_id.rsplit_once('|')?;
+    Some((client.to_owned(), Slot::parse(slot)?))
+}
+
+/// With several streams only one shared sound plays fully: the chosen one, or
+/// that of the tile in the focus.
+fn stage_gains(tiles: &[VideoTileState]) -> HashMap<String, f32> {
+    let shown: Vec<_> = tiles.iter().filter(|t| t.watch.on()).collect();
+    let chosen = shown.iter().find(|t| t.audio_source);
+    let source = chosen.or_else(|| shown.iter().find(|t| t.focused));
+    let Some(source) = source.or(shown.first()).and_then(|t| stream_of(&t.id)) else {
+        return HashMap::new();
+    };
+    let others = shown.iter().filter_map(|t| stream_of(&t.id));
+    others
+        .filter(|(client, _)| *client != source.0)
+        .map(|(client, _)| (client, STAGE_DUCK))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use noxa_ui::{MemberEntry, ServerTabState};
+    use serde_json::json;
+
     use super::*;
     use crate::bridge::BridgeConfig;
     use crate::bridge::voice_call::CallView;
+    use crate::bridge::voice_video::tests::{is_seen, screen as video_screen};
     use crate::host::{DesktopWindowHost, HeadlessWindowHost};
 
     /// A microphone test that runs while its page is shown.
@@ -1940,5 +2058,154 @@ mod tests {
             rx.try_recv().expect("expected Stop"),
             Command::MicCheck(MicCheckCommand::Stop, _)
         ));
+    }
+
+    #[tokio::test]
+    async fn leaving_voice_ends_being_priority_speaker() {
+        type Leave = fn(&mut ClientUiBridge);
+        let moved =
+            |channel: i64| json!({ "client_id": "me", "unique_id": "u-me", "channel_id": channel });
+        let ways: [Leave; 2] = [
+            |bridge| bridge.dispatch_ui_action(UiAction::DisconnectVoice),
+            |bridge| {
+                let away = json!({ "client_id": "me", "unique_id": "u-me", "channel_id": 0 });
+                bridge.project_user_moved(None, &away);
+            },
+        ];
+        for leave in ways {
+            let (mut bridge, _) = testing();
+            let me = MemberEntry {
+                client_id: "me".to_owned(),
+                unique_id: "u-me".to_owned(),
+                is_self: true,
+                voice_channel_id: 1,
+                priority_speaker: true,
+                ..MemberEntry::default()
+            };
+            bridge.ui_state.servers = vec![ServerTabState {
+                tab_id: "tab".to_owned(),
+                voice_channel_id: 1,
+                members: vec![me],
+                ..ServerTabState::default()
+            }];
+            bridge.ui_state.active_server_idx = 0;
+            // The server keeps it in the next channel.
+            bridge.project_user_moved(None, &moved(2));
+            assert!(bridge.ui_state.servers[0].members[0].priority_speaker);
+            leave(&mut bridge);
+            assert!(!bridge.ui_state.servers[0].members[0].priority_speaker);
+        }
+    }
+
+    fn shared_screen(client: &str) -> VideoView {
+        VideoView {
+            client: client.to_owned(),
+            user: format!("u-{client}"),
+            kind: VideoTileKind::ScreenShare,
+            watch: StreamWatch::Watching,
+            notice: String::new(),
+            retry: false,
+            viewers: Vec::new(),
+            height: 0,
+            fps: 0.0,
+            bitrate: 0,
+            qualities: false,
+            screen: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_starts_is_already_looked_at() {
+        let (mut bridge, _) = testing();
+        bridge.ui_state.servers = vec![ServerTabState {
+            tab_id: "tab".to_owned(),
+            center_mode: CenterViewMode::Stage,
+            ..ServerTabState::default()
+        }];
+        bridge.ui_state.active_server_idx = 0;
+        let screen = video_screen(Box::new(|| {}));
+        let mut status = VoiceStatus {
+            tab: "tab".to_owned(),
+            videos: vec![shared_screen("a")],
+            ..VoiceStatus::default()
+        };
+        status.videos[0].screen = Some(Arc::clone(&screen));
+        for (watch, seen) in [
+            (StreamWatch::Offered, false),
+            (StreamWatch::Starting, true),
+            (StreamWatch::Watching, true),
+            (StreamWatch::Ended, false),
+        ] {
+            status.videos[0].watch = watch;
+            bridge.show_videos(&status);
+            bridge.ui_state.servers[0].video_tiles[0].shown = Some([64, 64]);
+            bridge.show_videos(&status);
+            assert_eq!(is_seen(&screen), seen, "{watch:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chosen_tile_stays_chosen_while_its_stream_goes_on() {
+        let (mut bridge, _) = testing();
+        bridge.ui_state.servers = vec![ServerTabState {
+            tab_id: "tab".to_owned(),
+            ..ServerTabState::default()
+        }];
+        bridge.ui_state.active_server_idx = 0;
+        let mut status = VoiceStatus {
+            tab: "tab".to_owned(),
+            videos: vec![shared_screen("a"), shared_screen("b")],
+            ..VoiceStatus::default()
+        };
+        bridge.show_videos(&status);
+        let id = |n: usize| tile_id(&status.videos[n]);
+        let (a, b) = (id(0), id(1));
+        bridge.dispatch_ui_action(UiAction::FocusVideoTile(b.clone()));
+        bridge.show_videos(&status);
+        let chosen = |bridge: &ClientUiBridge| {
+            let tiles = bridge.ui_state.servers[0].video_tiles.iter();
+            tiles
+                .map(|t| (t.id.clone(), t.focused, t.audio_source))
+                .collect::<Vec<_>>()
+        };
+        let tile = |id: &String, focused, sound| (id.clone(), focused, sound);
+        assert_eq!(
+            chosen(&bridge),
+            [tile(&a, false, false), tile(&b, true, false)]
+        );
+        assert!(
+            bridge.stage_gains.contains_key("a"),
+            "its sound is in front"
+        );
+
+        bridge.dispatch_ui_action(UiAction::SelectStageAudioSource(a.clone()));
+        status.videos.reverse();
+        bridge.show_videos(&status);
+        assert_eq!(
+            chosen(&bridge),
+            [tile(&a, false, true), tile(&b, true, false)]
+        );
+        assert!(bridge.stage_gains.contains_key("b"));
+    }
+
+    #[test]
+    fn one_shared_sound_is_in_front() {
+        let tile = |client: &str, watch| VideoTileState {
+            id: format!("{client}|screen"),
+            watch,
+            ..VideoTileState::default()
+        };
+        let mut tiles = vec![
+            tile("a", StreamWatch::Watching),
+            tile("b", StreamWatch::Watching),
+            tile("c", StreamWatch::Offered),
+        ];
+        let ducked = |id: &str| HashMap::from([(id.to_owned(), STAGE_DUCK)]);
+        assert_eq!(stage_gains(&tiles), ducked("b"));
+        tiles[1].focused = true;
+        assert_eq!(stage_gains(&tiles), ducked("a"));
+        tiles[0].audio_source = true;
+        assert_eq!(stage_gains(&tiles), ducked("b"));
+        assert!(stage_gains(&tiles[2..]).is_empty());
     }
 }

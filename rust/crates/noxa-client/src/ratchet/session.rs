@@ -681,6 +681,13 @@ impl RatchetSessionManager {
         ratchet_binding_for(fp, ov)
     }
 
+    /// Whether the session of this connection is being started right now.
+    #[must_use]
+    pub fn is_starting(&self, conn_id: u64) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.ratchet_starting_conn == Some(conn_id)
+    }
+
     /// Single-flight per-connection session start (`startRatchetRecorded`).
     pub fn start_ratchet_recorded(&self, conn_id: u64) -> Result<(), String> {
         {
@@ -1212,9 +1219,10 @@ fn run_drain_loop(
 
     let mut last_quarantine = String::new();
     let mut last_err = String::new();
+    let mut rung = false;
     loop {
         let drained_at = Instant::now();
-        match consumer.drain() {
+        match consumer.poll(rung) {
             Ok(list) => {
                 last_err.clear();
                 let key = String::from_utf8(ratchet_json(&list)).unwrap_or_default();
@@ -1242,6 +1250,7 @@ fn run_drain_loop(
         if quit {
             return;
         }
+        rung = woken;
         if woken {
             let wait = doorbell_drain_wait(drained_at.elapsed());
             if !wait.is_zero() && signal.wait_quit(wait) {
