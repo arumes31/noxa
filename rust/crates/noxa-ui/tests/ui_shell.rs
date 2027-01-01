@@ -7953,7 +7953,12 @@ fn the_camera_button_waits_while_the_camera_starts() {
 
 #[test]
 fn the_stage_says_what_is_shared_and_lets_it_change() {
-    let size = (1400.0, 900.0);
+    for size in [(960.0, 720.0), (1400.0, 900.0)] {
+        check_share_controls(size);
+    }
+}
+
+fn check_share_controls(size: (f32, f32)) {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut shell = NoxaUiShell::default();
