@@ -1,7 +1,7 @@
 //! Settings page: audio and voice (including microphone check, loopback,
 //! 5-second record/playback, and VAD auto-calibration from `mic-check-ui.js`).
 
-use egui::{CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{CornerRadius, Rect, Stroke, Ui, pos2, vec2};
 
 use super::{SETTINGS_FEATURES, device_dropdown, labeled_slider, setting_row_gated};
 use crate::model::{UiAction, UiState, sanitize_display_text};
@@ -22,7 +22,7 @@ mod copy {
     pub const OUTPUT_VOLUME_HELP: &str = "Master playback level (%).";
     pub const VAD_THRESHOLD_TITLE: &str = "Voice activation threshold";
     pub const VAD_THRESHOLD_HELP: &str =
-        "Sensitivity percentage (1-100%; lower triggers more easily).";
+        "Drag the line to adjust sensitivity. Use Test microphone to see the live level.";
     pub const MIC_CHECK_TITLE: &str = "Test your microphone";
     pub const MIC_CHECK_HELP: &str =
         "Preview only · Settings apply after you save. Your existing call is unchanged.";
@@ -184,69 +184,94 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             if !s.vad_threshold.is_finite() {
                 s.vad_threshold = 50.0;
             }
-            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                if labeled_slider(
-                    ui,
-                    &mut s.vad_threshold,
-                    1.0..=100.0,
-                    "Voice activation threshold",
-                    Some("%"),
-                )
-                .changed()
-                {
-                    draft.dirty = true;
-                }
-                // Gate indicator: left muted zone below threshold, right active speaking zone
-                let (bar_r, _) = ui.allocate_exact_size(vec2(220.0, 10.0), Sense::hover());
-                if ui.is_rect_visible(bar_r) {
-                    let thresh_frac = (s.vad_threshold / 100.0).clamp(0.0, 1.0) as f32;
-                    ui.painter()
-                        .rect_filled(bar_r, CornerRadius::same(4), c.bg_panel);
-                    let gate_x = bar_r.left() + bar_r.width() * thresh_frac;
-                    ui.painter().rect_filled(
-                        Rect::from_min_max(pos2(gate_x, bar_r.top()), bar_r.max),
-                        CornerRadius::same(4),
-                        c.accent.gamma_multiply(0.55),
-                    );
-                    let fill_color = if capturing && check.quality == "Clipping" {
-                        c.danger
-                    } else {
-                        c.online
-                    };
-                    // The live level: right of the line others hear you.
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(
-                            bar_r.min,
-                            vec2(bar_r.width() * level.clamp(0.0, 1.0), bar_r.height()),
-                        ),
-                        CornerRadius::same(4),
-                        fill_color,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            pos2(gate_x, bar_r.top() - 1.0),
-                            pos2(gate_x, bar_r.bottom() + 1.0),
-                        ],
-                        Stroke::new(2.0, c.text),
-                    );
-                }
-                if capturing && !check.quality.is_empty() {
-                    let reading = format!(
-                        "{} · {}",
-                        format_db(check.level_db),
-                        sanitize_display_text(&check.quality)
-                    );
-                    ui.label(
-                        egui::RichText::new(reading)
-                            .size(theme.typography.xs)
-                            .color(if check.quality == "Clipping" {
+            let width = ui.available_width().min(250.0);
+            ui.allocate_ui_with_layout(
+                vec2(width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = (width - 72.0).max(64.0);
+                        // The meter is the slider itself. Keep native keyboard and accessibility actions.
+                        let slider = ui
+                            .add(
+                                egui::Slider::new(&mut s.vad_threshold, 1.0..=100.0)
+                                    .show_value(false)
+                                    .handle_shape(egui::style::HandleShape::Rect {
+                                        aspect_ratio: 0.25,
+                                    })
+                                    .step_by(0.1),
+                            )
+                            .accessible_name(copy::VAD_THRESHOLD_TITLE);
+                        let bar = slider.rect;
+                        let value = ui
+                            .add(
+                                egui::DragValue::new(&mut s.vad_threshold)
+                                    .range(1.0..=100.0)
+                                    .speed(0.1)
+                                    .max_decimals(1)
+                                    .suffix("%"),
+                            )
+                            .accessible_name("Threshold percentage");
+                        if slider.changed() || value.changed() {
+                            draft.dirty = true;
+                        }
+                        if ui.is_rect_visible(bar) {
+                            let gate = bar.left() + bar.width() * (s.vad_threshold / 100.0) as f32;
+                            let painter = ui.painter();
+                            painter.rect_filled(bar, CornerRadius::same(4), c.bg_panel);
+                            painter.rect_filled(
+                                Rect::from_min_max(pos2(gate, bar.top()), bar.max),
+                                CornerRadius::same(4),
+                                c.accent.gamma_multiply(0.45),
+                            );
+                            let fill = if capturing && check.quality == "Clipping" {
                                 c.danger
                             } else {
-                                c.text_faint
-                            }),
-                    );
-                }
-            });
+                                c.online
+                            };
+                            if level > 0.0 {
+                                painter.rect_filled(
+                                    Rect::from_min_size(
+                                        bar.min,
+                                        vec2(bar.width() * level.min(1.0), bar.height()),
+                                    ),
+                                    CornerRadius::same(4),
+                                    fill,
+                                );
+                            }
+                            let x = gate.clamp(bar.left() + 1.5, bar.right() - 1.5);
+                            painter.line_segment(
+                                [pos2(x, bar.top()), pos2(x, bar.bottom())],
+                                Stroke::new(3.0, c.text),
+                            );
+                            if slider.has_focus() || slider.hovered() {
+                                painter.rect_stroke(
+                                    bar,
+                                    4,
+                                    Stroke::new(1.0, c.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                    });
+                    if capturing && !check.quality.is_empty() {
+                        let reading = format!(
+                            "{} · {}",
+                            format_db(check.level_db),
+                            sanitize_display_text(&check.quality)
+                        );
+                        ui.label(
+                            egui::RichText::new(reading)
+                                .size(theme.typography.xs)
+                                .color(if check.quality == "Clipping" {
+                                    c.danger
+                                } else {
+                                    c.text_faint
+                                }),
+                        );
+                    }
+                },
+            );
         },
     );
     setting_row_gated(

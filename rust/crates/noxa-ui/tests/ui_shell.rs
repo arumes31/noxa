@@ -1090,6 +1090,86 @@ fn variable_height_chat_virtualization_renders_tall_message_and_large_history() 
 }
 
 #[test]
+fn activation_meter_edits_the_threshold_at_its_visible_position() {
+    for size in [(1280.0, 800.0), (960.0, 720.0)] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut shell = NoxaUiShell::default();
+        let mut state = sample_workspace_state(1);
+        state.dialog = DialogState::Settings;
+        state.settings_draft.active_tab = SettingsTab::AudioVoice;
+        state.voice.mic_check.phase = noxa_ui::MicCheckPhase::Testing;
+        state.voice.mic_check.level = 0.25;
+        for _ in 0..3 {
+            run_shell_frame(
+                &ctx,
+                &mut shell,
+                &mut state,
+                raw_input_sized(size.0, size.1),
+                0.016,
+            );
+        }
+        let (out, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut state,
+            raw_input_sized(size.0, size.1),
+            0.016,
+        );
+        let meter = find_ak_node_rect(&out, "Voice activation threshold").unwrap();
+        let value = find_ak_node_rect(&out, "Threshold percentage").unwrap();
+        assert!(
+            meter.right() <= value.left() && value.right() <= size.0,
+            "{meter:?} {value:?}"
+        );
+        for fraction in [0.75, 0.25] {
+            state.voice.mic_check.level = fraction;
+            let (out, _) = run_shell_frame(
+                &ctx,
+                &mut shell,
+                &mut state,
+                raw_input_sized(size.0, size.1),
+                0.016,
+            );
+            let meter = find_ak_node_rect(&out, "Voice activation threshold").unwrap();
+            assert!(
+                out.shapes.iter().any(|paint| {
+                    matches!(&paint.shape, egui::Shape::Rect(fill)
+                    if fill.rect.min.distance(meter.min) < 1.0
+                        && (fill.rect.width() - meter.width() * fraction).abs() < 1.0
+                        && paint.clip_rect.contains_rect(meter))
+                }),
+                "live level {fraction} must be visible inside {meter:?}"
+            );
+            let at = Pos2::new(meter.left() + meter.width() * fraction, meter.center().y);
+            click_at(&ctx, &mut shell, &mut state, at, size);
+            let actual = state.settings_draft.settings.vad_threshold;
+            assert!(
+                (actual - f64::from(fraction) * 100.0).abs() < 3.0,
+                "{meter:?} at {at:?} got {actual}"
+            );
+            assert!(state.settings_draft.dirty);
+        }
+        let start = meter.center();
+        let end = Pos2::new(meter.right() - 1.0, start.y);
+        for (pos, pressed) in [(start, Some(true)), (end, None), (end, Some(false))] {
+            let mut input = raw_input_sized(size.0, size.1);
+            input.events.push(Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            run_shell_frame(&ctx, &mut shell, &mut state, input, 0.016);
+        }
+        assert!(state.settings_draft.settings.vad_threshold > 97.0);
+    }
+}
+
+#[test]
 fn vad_threshold_stays_on_1_to_100_percentage_scale_and_validates() {
     let ctx = egui::Context::default();
     let mut shell = NoxaUiShell::default();
