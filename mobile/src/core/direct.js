@@ -5,7 +5,7 @@
 // this device arrive live or from the server's per-device spool. History
 // is kept in IndexedDB, encrypted with the database key.
 import { Stores, currentFence, getSealed, keys, putSealedIn, updateSealed } from "./db.js";
-import { fromBase64, keyFingerprint, openDM, sealDM, toBase64 } from "./crypto.js";
+import { fromBase64, keyFingerprint, openDM, publicKeyPEM, sealDM, toBase64 } from "./crypto.js";
 import { MAX_LISTED_REVOCATIONS, ed25519FromPEM, keyCertifiesUID, mergeRevocationPins, parseKeyRecord, trustedDevices, verifyRevocations, withoutRevokedApprovers, withoutRevokedPins } from "./dm-trust.js";
 import { Msg } from "./frame.js";
 import { ProtocolError } from "./connection.js";
@@ -20,7 +20,13 @@ const HISTORY_IMPORTS = "history-imports";
 const MAX_HISTORY_DIGESTS = 4096;
 /** Completed transfer IDs remembered (a replay of a completed transfer imports nothing). */
 const MAX_HISTORY_TRANSFERS = 1024;
+/** The devices of this account that were once verified here (with uid), in Stores.pins. */
+const knownDevicesKey = uid => `known-devices\0${uid}`;
 const HISTORY_PROVENANCE = new Set(["authenticated", "transferred"]);
+
+/** ID and keys of devices: one that returns with another key is a new one. */
+const deviceKeys = devices => devices.map(d => `${d.deviceID} ${toBase64(d.signingKey)} ${d.x25519B64}`);
+const sameDevice = (a, b) => a.device_id === b.device_id && a.signing === b.signing && a.x25519 === b.x25519;
 
 async function chunkDigest(data) {
     const bytes = new TextEncoder().encode(data);
@@ -498,7 +504,7 @@ export class DirectMessages extends EventTarget {
     /** What this device keeps about uid. Unreadable is an error, never "no pin":
      * the next key of the server would replace it without a question. */
     async #pin(uid) {
-        // The other records of this store have names with a NUL (provenKey).
+        // The other records of this store have names with a NUL (provenKey, knownDevicesKey).
         if (uid.includes("\0")) throw new Error("invalid contact ID");
         try {
             return await this.#read(Stores.pins, uid);
@@ -623,19 +629,25 @@ export class DirectMessages extends EventTarget {
                 const ids = entry.devices.map(d => d.deviceID);
                 const proven = !own && !pinned?.proven && keyCertifiesUID(signingKey, uid)
                     && await this.#put(Stores.pins, provenKey(uid), true).then(() => true, () => false);
-                if (proven || !pinned?.signingKey || !Array.isArray(pinned.devices)) {
-                    // First contact (or a pin from before device tracking): remember
-                    // the list. In place of a damaged pin it is empty, so that every
-                    // device shows as new.
-                    pinned = { ...pinned, signingKey: signingB64, at: pinned?.at || Date.now(), devices: pinned?.devices || ids, ...(proven && { proven }) };
+                // First contact (or a pin from before device tracking): remember
+                // the list. In place of a damaged pin it is empty, so that every
+                // device shows as new.
+                const tracked = Array.isArray(pinned?.devices);
+                const known = tracked ? pinned.devices : ids;
+                // A pin from before device keys were kept takes those it knows by ID now.
+                const keys = (tracked && pinned.deviceKeys) || deviceKeys(entry.devices.filter(d => known.includes(d.deviceID)));
+                if (proven || !pinned?.signingKey || !tracked || !pinned.deviceKeys) {
+                    pinned = { ...pinned, signingKey: signingB64, at: pinned?.at || Date.now(), devices: known, deviceKeys: keys, ...(proven && { proven }) };
                     await this.#put(Stores.pins, uid, pinned).catch(() => {});
                 }
                 entry.verified = !!pinned.verified;
                 entry.restored = !!pinned.restored;
-                entry.newDevices = entry.devices.filter(d => !pinned.devices.includes(d.deviceID));
+                entry.newDevices = entry.devices.filter(d => !keys.includes(deviceKeys([d])[0]));
             }
             entry.fingerprint = fingerprint;
         }
+        // Tried again with every lookup; until it is stored, this tab knows it.
+        if (own) await this.rememberDevices(entry.devices, signingKey).catch(() => {});
         await this.#assertActive();
         this.directory.set(uid, entry);
         return entry;
@@ -677,6 +689,54 @@ export class DirectMessages extends EventTarget {
         // key (the principal is derived from it), so every desktop of the
         // account, first or secondary, approves with the root key itself.
         return { signingKey: null, encryptionKey: null, block: ownRootMismatch() };
+    }
+
+    #known = [];
+
+    /**
+     * Keeps verified devices of this account for good, so that the server cannot
+     * make one vanish (hiddenDevices). Devices with the account key itself are
+     * the account's desktops: nobody else can sign as one, so they are left out.
+     * Rejects when they could not be stored.
+     */
+    async rememberDevices(devices, rootKey = this.directory.get(this.ownUID)?.signingKey) {
+        // Nor this device itself, under whatever ID the server lists it.
+        const shared = [rootKey, this.identity?.edPublic].filter(Boolean).map(toBase64);
+        const missing = known => devices.map(d => ({ device_id: d.deviceID, kind: d.kind || "", signing: toBase64(d.signingKey), x25519: toBase64(d.x25519) }))
+            .filter(d => !shared.includes(d.signing) && d.device_id !== this.deviceID && !known.some(k => sameDevice(k, d)));
+        this.#known.push(...missing(this.#known));
+        if (!this.#known.length) return;
+        await updateSealed(Stores.pins, knownDevicesKey(this.ownUID), stored => {
+            const added = this.#known.filter(d => !(stored || []).some(k => sameDevice(k, d)));
+            return added.length ? [...(stored || []), ...added] : undefined;
+        }, await this.#fence);
+    }
+
+    /**
+     * Devices that were once verified for this account and that the server's
+     * device list (listed) does not show with the same keys, though this account
+     * never recorded their revocation, as listed devices with their verified
+     * keys, hidden: true and a reason. The reason is "directory" while messages are still sealed to it,
+     * "rekeyed" when its ID is listed with another key, otherwise "gone", or
+     * "unclear" when the directory could not be loaded.
+     * Rejects when the stored record cannot be read.
+     */
+    async hiddenDevices(listed) {
+        const own = await this.devicesOf(this.ownUID, { refresh: true }).catch(() => null);
+        await this.#assertActive();
+        const stored = await getSealed(Stores.pins, knownDevicesKey(this.ownUID)) || [];
+        const known = [...stored, ...this.#known.filter(d => !stored.some(k => sameDevice(k, d)))];
+        const revoked = (await this.#read(Stores.pins, this.ownUID))?.revoked || [];
+        const shown = listed.filter(d => !d.revoked_at).map(d => {
+            const key = ed25519FromPEM(d.ed25519_public_key || "");
+            return { device_id: d.device_id, signing: key ? toBase64(key) : "", x25519: d.x25519_public_key || "" };
+        });
+        return known.filter(d => !revoked.some(p => p.device_id === d.device_id || p.key === d.signing)
+            // A server that shares no keys can only be asked for the ID.
+            && !shown.some(l => l.signing || l.x25519 ? l.signing === d.signing && l.x25519 === d.x25519 : l.device_id === d.device_id))
+            .map(d => ({ device_id: d.device_id, kind: d.kind, ed25519_public_key: publicKeyPEM(fromBase64(d.signing)), x25519_public_key: d.x25519, hidden: true,
+                reason: own?.devices.some(t => toBase64(t.signingKey) === d.signing && t.x25519B64 === d.x25519) ? "directory"
+                    : shown.some(l => l.device_id === d.device_id) ? "rekeyed" : own?.trust === Trust.ok ? "gone" : "unclear" }));
     }
 
     /** Records that this account revoked one of its devices (raw signing key): nothing is sealed to it any more. */
@@ -740,13 +800,13 @@ export class DirectMessages extends EventTarget {
         if (cached && (cached.trust === Trust.ok || !verified)) cached.verified = !!verified;
     }
 
-    /** Remembers a contact's current devices, so the new-device notice goes away. */
-    async acknowledgeDevices(uid) {
-        const cached = this.directory.get(uid);
+    /** Remembers the devices of a contact that the user was told about (an entry of devicesOf). */
+    async acknowledgeDevices(uid, shown) {
         const pinned = await this.#pin(uid);
-        if (!cached || cached.trust !== Trust.ok || !pinned?.signingKey) return;
-        await this.#put(Stores.pins, uid, { ...pinned, devices: cached.devices.map(d => d.deviceID), restored: false });
-        cached.newDevices = [];
+        // What was shown decides: the cached list can be gone or another one.
+        if (shown.trust !== Trust.ok || !pinned?.signingKey || pinned.signingKey !== toBase64(shown.signingKey)) return;
+        await this.#put(Stores.pins, uid, { ...pinned, devices: shown.devices.map(d => d.deviceID), deviceKeys: deviceKeys(shown.devices), restored: false });
+        this.directory.delete(uid);
     }
 
     /** Accepts a contact's new identity after the user compared it. */

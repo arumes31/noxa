@@ -21,8 +21,6 @@ const OTHER: &str = "c-other";
 const MESSAGE: u64 = 7;
 const OLD_TOAST: u64 = u64::MAX;
 
-const VIDEO: &str = "feat/native-client-video";
-
 const SETTINGS_TEST: &str = "bridge/settings.rs: bridge_snooze_audio_previews_identities";
 const DESKTOP_TEST: &str =
     "bridge/settings.rs: bridge_start_with_windows_and_overlay_preview_wire_backends";
@@ -229,6 +227,7 @@ controls! {
     UiAction::OpenAddServer, UiAction::OpenAddServer, none, Changes("ui.show_login");
     UiAction::OpenNotifications, UiAction::OpenNotifications, none, Changes("ui.dialog");
     UiAction::ClearNotifications, UiAction::ClearNotifications, |c| ui(c).unread_notifications = 3, Changes("ui.unread_notifications");
+    UiAction::DismissNewDevices(_), UiAction::DismissNewDevices(text("uid-other")), |c| { tab(c).contact_new_devices.insert(text("uid-other"), Vec::new()); }, Changes("ui.servers.0.contact_new_devices");
     UiAction::DismissAnnouncement, UiAction::DismissAnnouncement, |c| tab(c).announcement = Some(text("news")), Changes("disk.settings.json");
     UiAction::OpenQuickSwitcher, UiAction::OpenQuickSwitcher, none, Changes("ui.dialog");
     UiAction::OpenUnifiedSearch, UiAction::OpenUnifiedSearch, none, Changes("ui.dialog");
@@ -271,6 +270,8 @@ controls! {
     UiAction::OpenDirectMessages, UiAction::OpenDirectMessages, none, Elsewhere("client_host_e2e.rs: wave_c1_e2ee_dm_send_receive");
     UiAction::SetDmTimer { .. }, UiAction::SetDmTimer { peer: text("dm"), seconds: 300 }, none, Elsewhere("olm_e2e.rs");
     UiAction::SelectDmConversation(_), UiAction::SelectDmConversation(text("dm")), none, Changes("ui.servers.0.active_dm_id");
+    UiAction::ClearDmHistory(_), UiAction::ClearDmHistory(text("dm")),
+        |c| tab(c).dm_conversations = vec![DmConversationItem { id: text("dm"), ..Default::default() }], Changes("ui.dialog");
     UiAction::StartNewDm, UiAction::StartNewDm, none, Changes("ui.dialog");
     UiAction::ToggleDetailsPanel, UiAction::ToggleDetailsPanel, none, Changes("ui.servers.0.details_open");
     UiAction::SelectMember(_), UiAction::SelectMember(Some(text("uid-other"))), none, Changes("ui.servers.0.selected_member_uid");
@@ -283,6 +284,7 @@ controls! {
     UiAction::KickMemberFromServer { .. }, UiAction::KickMemberFromServer { client_id: text(OTHER), nickname: text("Other") }, none, Changes("ui.dialog");
     UiAction::BanMember { .. }, UiAction::BanMember { client_id: text(OTHER), nickname: text("Other") }, none, Changes("ui.dialog");
     UiAction::SubmitModeration(_), UiAction::SubmitModeration(ModerationDialog::default()), none, Elsewhere("privacy_session.rs");
+    UiAction::AddContact(_), UiAction::AddContact(text("uid-new-contact")), none, Changes("disk.settings.json");
     // Blocks first, so that later rows start without a blocked person.
     UiAction::SetUserBlocked { .. }, UiAction::SetUserBlocked { unique_id: text("uid-other"), blocked: false },
         |c| c.bridge.dispatch_ui_action(UiAction::SetUserBlocked { unique_id: text("uid-other"), blocked: true }), Changes("disk.settings.json");
@@ -309,13 +311,14 @@ controls! {
     UiAction::ToggleMicMute, UiAction::ToggleMicMute, none, Sends(MSG_AUDIO_STATE_SET);
     UiAction::ToggleDeafen, UiAction::ToggleDeafen, none, Sends(MSG_AUDIO_STATE_SET);
     UiAction::SetPttActive(_), UiAction::SetPttActive(true), none, Elsewhere(WITH_DATABASE);
-    UiAction::ToggleCamera, UiAction::ToggleCamera, none, Fake { owner: VIDEO, shows: &[] };
+    UiAction::ToggleCamera, UiAction::ToggleCamera, none, Elsewhere(WITH_DATABASE);
     UiAction::ToggleScreenShare, UiAction::ToggleScreenShare, none, Changes("ui.dialog");
+    UiAction::ChangeScreenShare, UiAction::ChangeScreenShare, none, Changes("ui.dialog");
     UiAction::RefreshScreenShareSources, UiAction::RefreshScreenShareSources, |c| ui(c).screen_share_picker.sources = vec![ScreenShareSourceItem {
         id: text("old"), ..Default::default()
     }], Changes("ui.screen_share_picker.sources");
-    UiAction::StartScreenShare { .. }, UiAction::StartScreenShare { source_id: text("screen"), include_audio: true, quality: text("auto") }, none, Fake { owner: VIDEO, shows: &[] };
-    UiAction::StopScreenShare, UiAction::StopScreenShare, none, Sends(MSG_SCREEN_SHARE);
+    UiAction::StartScreenShare { .. }, UiAction::StartScreenShare { source_id: text("monitor:0"), audio: Default::default(), quality: Default::default(), ceiling: 0, region: None }, none, Elsewhere(WITH_DATABASE);
+    UiAction::StopScreenShare, UiAction::StopScreenShare, none, Elsewhere(WITH_DATABASE);
     UiAction::ToggleLowBandwidth, UiAction::ToggleLowBandwidth, none, Sends(MSG_VIDEO_QUALITY);
     UiAction::DisconnectVoice, UiAction::DisconnectVoice, none, Sends(MSG_JOIN_CHANNEL);
     UiAction::OpenVoiceDiagnostics, UiAction::OpenVoiceDiagnostics, none, Changes("ui.dialog");
@@ -389,6 +392,11 @@ controls! {
     UiAction::ChatTool(ChatToolAction::ShowSavedFile), tool(ChatToolAction::ShowSavedFile), none, Elsewhere("chat_controls.rs");
     UiAction::ChatTool(ChatToolAction::CloseAttachment), tool(ChatToolAction::CloseAttachment), opened_file, Changes("chat.view");
     UiAction::ChatTool(ChatToolAction::StopAskingToDelete), tool(ChatToolAction::StopAskingToDelete), none, Changes("disk.settings.json");
+    UiAction::ChatTool(ChatToolAction::OpenOutbox), tool(ChatToolAction::OpenOutbox), none, Changes("ui.dialog");
+    UiAction::ChatTool(ChatToolAction::QueueWhenOnline), tool(ChatToolAction::QueueWhenOnline), none, Elsewhere("outbox.rs");
+    UiAction::ChatTool(ChatToolAction::SendOutbox(_)), tool(ChatToolAction::SendOutbox(text("1"))), none, Elsewhere("outbox.rs");
+    UiAction::ChatTool(ChatToolAction::CancelOutbox { .. }), tool(ChatToolAction::CancelOutbox { id: text("1"), edit: true }), none, Elsewhere("outbox.rs");
+    UiAction::ChatTool(ChatToolAction::ResetOutbox), tool(ChatToolAction::ResetOutbox), none, Elsewhere("outbox.rs");
     UiAction::ChatTool(ChatToolAction::OpenDiscussions), tool(ChatToolAction::OpenDiscussions), channel, Sends(MSG_DISCUSSION_REQUEST);
     UiAction::ChatTool(ChatToolAction::Discussion { .. }), tool(ChatToolAction::Discussion {
         request: Box::new(DiscussionsPanel { channel_id: CHANNEL, ..Default::default() }.refresh()), append: false,
@@ -420,6 +428,8 @@ controls! {
     UiAction::PreviewGamingOverlay(_), UiAction::PreviewGamingOverlay(Box::default()), none, Elsewhere(DESKTOP_TEST);
     UiAction::SetHotkeyRecording(_), UiAction::SetHotkeyRecording(true), none, Elsewhere(DESKTOP_TEST);
     UiAction::ExportIdentity, UiAction::ExportIdentity, |c| ui(c).settings_draft.export_passphrase = text("a long passphrase"), Changes("disk.identity-backup.noxaid");
+    UiAction::CopyHistoryToDevice { .. }, UiAction::CopyHistoryToDevice { device_id: text("device"), days: -1 }, none, Elsewhere("device_confirm.rs");
+    UiAction::RenameDevice { .. }, UiAction::RenameDevice { device_id: text("device"), name: text("Desk") }, none, Sends(MSG_DEVICE_REQUEST);
     UiAction::RevokeDevice(_), UiAction::RevokeDevice(text("device")), none, Sends(MSG_DEVICE_REQUEST);
     UiAction::DeviceLink(DeviceLinkAction::Open), UiAction::DeviceLink(DeviceLinkAction::Open), none, Sends(MSG_DEVICE_REQUEST);
     UiAction::DeviceLink(DeviceLinkAction::NewCode), UiAction::DeviceLink(DeviceLinkAction::NewCode), device_link, Sends(MSG_DEVICE_REQUEST);
@@ -430,6 +440,8 @@ controls! {
     UiAction::Voice(VoiceAction::Retry), UiAction::Voice(VoiceAction::Retry), none, Elsewhere(WITH_DATABASE);
     UiAction::Voice(VoiceAction::SetUserVolume { .. }), UiAction::Voice(VoiceAction::SetUserVolume { unique_id: text("uid-other"), percent: 50 }), none, Changes("disk.settings.json");
     UiAction::Voice(VoiceAction::SetUserMuted { .. }), UiAction::Voice(VoiceAction::SetUserMuted { unique_id: text("uid-other"), muted: true }), none, Changes("disk.settings.json");
+    UiAction::Voice(VoiceAction::SetShareVolume { .. }), UiAction::Voice(VoiceAction::SetShareVolume { unique_id: text("uid-other"), percent: 50 }), none, Changes("disk.settings.json");
+    UiAction::Voice(VoiceAction::SetShareMuted { .. }), UiAction::Voice(VoiceAction::SetShareMuted { unique_id: text("uid-other"), muted: true }), none, Changes("disk.settings.json");
     UiAction::Voice(VoiceAction::SetPrioritySpeaker(_)), UiAction::Voice(VoiceAction::SetPrioritySpeaker(true)), none, Elsewhere(WITH_DATABASE);
     UiAction::Voice(VoiceAction::SetWhisper(_)), UiAction::Voice(VoiceAction::SetWhisper(true)), none, Fake { owner: "nobody; the server refuses whispering", shows: &[] };
     UiAction::Voice(VoiceAction::RefreshDevices), UiAction::Voice(VoiceAction::RefreshDevices), none, Elsewhere(MICROPHONE);

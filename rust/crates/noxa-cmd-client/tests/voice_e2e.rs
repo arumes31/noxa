@@ -9,6 +9,7 @@
 //! `NOXA_TEST_BIN_DIR`; skipped without the first.
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -22,9 +23,11 @@ use base64::engine::general_purpose::STANDARD;
 use noxa_client::app::AppConfig;
 use noxa_client::app::ContactVerification;
 use noxa_client::desktop::{
-    CaptureError, FlagRegistrationHandle, HotkeyBackend, HotkeyPressCallback,
-    HotkeyRegistrationHandle, HotkeySpec, PixelRect, ToastActivationCallback, ToastBackend,
-    WinToast, WinToastAppData, WinToastError,
+    AudioMode, AudioPacket, Camera, CaptureConfig, CaptureError, CapturedFrame,
+    FlagRegistrationHandle, HotkeyBackend, HotkeyPressCallback, HotkeyRegistrationHandle,
+    HotkeySpec, MonitorTarget, NativeAudioSession, NativeCaptureBackend, NativeCaptureSession,
+    PixelRect, Source, ToastActivationCallback, ToastBackend, WinToast, WinToastAppData,
+    WinToastError, WindowTarget,
 };
 use noxa_client::identity::IdentityManager;
 use noxa_client::settings::{Settings, default_settings};
@@ -32,15 +35,19 @@ use noxa_client::tofu::KnownServers;
 use noxa_client::{KeyProtectError, KeyProtector};
 use noxa_client_audio::pretend::PretendDevices;
 use noxa_client_media::Slot;
+use noxa_client_media::quality::Level;
 use noxa_client_updater::{UpdateReconnectEnvelope, UpdaterConfig, UpdaterEngine};
 use noxa_client_video::convert::bgra_to_nv12;
+use noxa_client_video::quality::SharePreset;
 use noxa_client_video::vp8::Vp8Backend;
 use noxa_client_video::{
-    CodecBackend, EncodeSession, Nv12Frame, PictureSource, PipelineConfig, YuvMatrix,
+    CameraBackend, CameraFeed, CameraFormat, CameraPicture, CodecBackend, EncodeSession, Nv12Frame,
+    PictureSource, PipelineConfig, VideoCodec, YuvMatrix,
 };
-use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge, VideoSource};
+use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge, OwnVideo, VideoSink};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{DesktopWindowHost as _, HeadlessWindowHost};
+use noxa_netproto::MediaLimits;
 use noxa_store::{Store, quote_identifier};
 use noxa_ui::{
     ActiveCallState, CallConnectionPhase, CenterViewMode, DialogState, MicrophoneState,
@@ -249,6 +256,8 @@ impl Client {
         let host = Arc::new(HeadlessWindowHost::default());
         let mut config = BridgeConfig::with_host(Arc::clone(&host) as _);
         config.video_codecs = codecs(index);
+        config.camera_backend = Arc::new(Devices(index));
+        config.native_capture_backend = Some(Arc::new(Devices(index)));
         config.e2ee_hooks = Some(HostE2eeHooks::new(&dir, identity.deletion_fence()));
         config.app_config = AppConfig {
             settings,
@@ -1394,24 +1403,157 @@ impl PictureSource for Colour {
     }
 }
 
-/// What a client shares and what it shows, to be changed while it runs.
-fn colour(index: usize, start: u32) -> (Arc<AtomicU32>, VideoSource) {
-    let shown = Arc::new(AtomicU32::new(start));
-    let colour = Arc::clone(&shown);
-    let source: VideoSource = Arc::new(move |codec, bitrate, sink| {
-        eprintln!("{} sends {}", NAMES[index], codec.as_str());
-        let config = PipelineConfig {
-            codec: Some(codec),
+fn start_colour(
+    index: usize,
+    colour: &Arc<AtomicU32>,
+    codec: VideoCodec,
+    bitrate: i64,
+    sink: VideoSink,
+) -> Result<Box<dyn NativeCaptureSession>, CaptureError> {
+    eprintln!("{} sends {}", NAMES[index], codec.as_str());
+    let config = PipelineConfig {
+        codec: Some(codec),
+        fps: 15,
+        bitrate,
+        ..PipelineConfig::default()
+    };
+    let colour = Colour(Arc::clone(colour));
+    let open = move || Ok(Box::new(colour) as Box<dyn PictureSource>);
+    let session = EncodeSession::start(config, codecs(index), open, sink)?;
+    Ok(Box::new(session))
+}
+
+/// Something a client shares, without a device.
+struct Painted(usize, Arc<AtomicU32>);
+
+impl OwnVideo for Painted {
+    fn top(&self, _: MediaLimits, _: bool) -> Level {
+        Level {
+            max_width: 1920,
+            max_height: 1080,
             fps: 15,
-            bitrate,
-            ..PipelineConfig::default()
+            bitrate: 2_500_000,
+        }
+    }
+
+    fn open(
+        &self,
+        codec: VideoCodec,
+        level: Level,
+        _: MediaLimits,
+        sink: VideoSink,
+    ) -> Result<Box<dyn NativeCaptureSession>, CaptureError> {
+        start_colour(self.0, &self.1, codec, level.bitrate, sink)
+    }
+}
+
+/// What a client shares and what it shows, to be changed while it runs.
+fn colour(index: usize, start: u32) -> (Arc<AtomicU32>, Arc<dyn OwnVideo>) {
+    let shown = Arc::new(AtomicU32::new(start));
+    let video = Arc::new(Painted(index, Arc::clone(&shown)));
+    (shown, video)
+}
+
+const CAMERA: u32 = 0x00c8_28c8;
+const MONITOR: u32 = 0x0028_c8c8;
+
+/// The pretend camera and screen of a client; each shows one colour.
+struct Devices(usize);
+
+struct Lens(Instant);
+
+impl CameraFeed for Lens {
+    fn latest(&self, seq: u64) -> Result<Option<CameraPicture>, CaptureError> {
+        let now = self.0.elapsed().as_millis() as u64 / 50 + 1;
+        let [_, r, g, b] = CAMERA.to_be_bytes();
+        Ok((now > seq).then(|| CameraPicture {
+            seq: now,
+            width: 320,
+            height: 180,
+            bgra: Arc::new([b, g, r, 255].repeat(320 * 180)),
+        }))
+    }
+}
+
+impl CameraBackend for Devices {
+    fn cameras(&self) -> Vec<Camera> {
+        vec![Camera {
+            id: "lens".to_owned(),
+            name: "Pretend camera".to_owned(),
+        }]
+    }
+
+    fn open(&self, _: &str, _: CameraFormat) -> Result<Box<dyn CameraFeed>, CaptureError> {
+        Ok(Box::new(Lens(Instant::now())))
+    }
+}
+
+impl NativeCaptureBackend for Devices {
+    fn supported(&self) -> bool {
+        true
+    }
+
+    fn monitors(&self) -> Vec<MonitorTarget> {
+        vec![MonitorTarget {
+            width: 320,
+            height: 180,
+            primary: true,
+            ..MonitorTarget::default()
+        }]
+    }
+
+    fn windows(&self) -> Vec<WindowTarget> {
+        Vec::new()
+    }
+
+    fn cameras(&self) -> Vec<Camera> {
+        Vec::new()
+    }
+
+    fn foreground_window(&self) -> u64 {
+        0
+    }
+
+    fn window_state(&self, _: u64) -> (bool, bool) {
+        (false, false)
+    }
+
+    fn thumbnails(&self, _: &[Source], _: i32, _: i32, _: Duration) -> HashMap<Source, Vec<u8>> {
+        HashMap::new()
+    }
+
+    fn start(
+        &self,
+        config: CaptureConfig,
+        on_frame: Box<dyn Fn(CapturedFrame) + Send + Sync>,
+    ) -> Result<Box<dyn NativeCaptureSession>, CaptureError> {
+        let codec = if config.vp8 {
+            VideoCodec::Vp8
+        } else {
+            VideoCodec::H264
         };
-        let colour = Colour(Arc::clone(&colour));
-        let open = move || Ok(Box::new(colour) as Box<dyn PictureSource>);
-        let session = EncodeSession::start(config, codecs(index), open, sink)?;
-        Ok(Box::new(session) as _)
-    });
-    (shown, source)
+        let sink: VideoSink = Box::new(move |frame| {
+            on_frame(CapturedFrame {
+                data: frame.data,
+                keyframe: frame.keyframe,
+                seq_header: Vec::new(),
+                captured: frame.captured,
+                width: frame.width as i32,
+                height: frame.height as i32,
+            });
+        });
+        let colour = Arc::new(AtomicU32::new(MONITOR));
+        start_colour(self.0, &colour, codec, config.bitrate, sink)
+    }
+
+    fn start_audio(
+        &self,
+        _: AudioMode,
+        _: u64,
+        _: Box<dyn Fn(AudioPacket) + Send + Sync>,
+    ) -> Result<Box<dyn NativeAudioSession>, CaptureError> {
+        Err(CaptureError::AudioUnsupported)
+    }
 }
 
 impl Client {
@@ -1423,6 +1565,12 @@ impl Client {
     fn watch(&mut self, owner: &str, slot: Slot, watch: bool) {
         let tile_id = self.tile(owner, slot).expect("a tile").id.clone();
         self.act(UiAction::WatchStream { tile_id, watch });
+    }
+
+    /// How many cameras and screens of other people are shown or offered.
+    fn others(&self) -> usize {
+        let tiles = self.server().video_tiles.iter();
+        tiles.filter(|t| t.watch != StreamWatch::Own).count()
     }
 
     fn is(&self, owner: &str, slot: Slot, watch: StreamWatch) -> bool {
@@ -1497,7 +1645,8 @@ async fn cameras_and_screens_reach_those_who_watch() {
             .all(|c| c.is("Ada", Cam, StreamWatch::Offered))
     })
     .await;
-    assert!(clients[0].server().video_tiles.is_empty());
+    assert_eq!(clients[0].others(), 0);
+    assert!(clients[0].is("Ada", Cam, StreamWatch::Own));
     for i in [2, 3] {
         clients[i].watch("Ada", Cam, true);
     }
@@ -1584,11 +1733,11 @@ async fn cameras_and_screens_reach_those_who_watch() {
     };
     clients[2].act(block(true));
     until("nothing of blocked people", clients, |all| {
-        all[2].server().video_tiles.is_empty()
+        all[2].others() == 0
     })
     .await;
     rest(clients, Duration::from_secs(4)).await;
-    assert!(clients[2].server().video_tiles.is_empty());
+    assert_eq!(clients[2].others(), 0);
     clients[2].act(block(false));
     until("offered after unblocking", clients, |all| {
         all[2].is("Ada", Cam, StreamWatch::Offered)
@@ -1645,6 +1794,52 @@ async fn cameras_and_screens_reach_those_who_watch() {
     })
     .await;
 
+    // The buttons: nothing runs before they are pressed, and with others in
+    // the channel nothing ends before it was asked.
+    let first_call = |c: &Client| c.call().unwrap().clone();
+    assert!(!first_call(&clients[3]).live);
+    clients[3].act(UiAction::ToggleCamera);
+    clients[3].act(UiAction::StartScreenShare {
+        source_id: "monitor:0".to_owned(),
+        audio: AudioMode::System,
+        quality: SharePreset::Hd,
+        ceiling: 0,
+        region: None,
+    });
+    until("both are offered", clients, |all| {
+        let call = first_call(&all[3]);
+        let free = !call.camera_busy && !call.screen_busy;
+        call.live
+            && free
+            && all[1].is("Dan", Cam, StreamWatch::Offered)
+            && all[1].is("Dan", Screen, StreamWatch::Offered)
+    })
+    .await;
+    clients[1].watch("Dan", Cam, true);
+    clients[1].watch("Dan", Screen, true);
+    let chosen = [(1, "Dan", Screen, MONITOR)];
+    see("the chosen screen", clients, &chosen).await;
+    see(
+        "the camera",
+        clients,
+        &[(1, "Dan", Cam, CAMERA), (3, "Dan", Cam, CAMERA)],
+    )
+    .await;
+    clients[3].act(UiAction::ToggleScreenShare);
+    assert!(first_call(&clients[3]).screen_sharing);
+    confirm(&mut clients[3]);
+    clients[3].act(UiAction::ToggleCamera);
+    confirm(&mut clients[3]);
+    until("both are off", clients, |all| {
+        let call = first_call(&all[3]);
+        !call.live
+            && !call.camera_on
+            && !call.screen_sharing
+            && all[1].is("Dan", Cam, StreamWatch::Ended)
+            && all[1].is("Dan", Screen, StreamWatch::Ended)
+    })
+    .await;
+
     // In a private call the pictures come without asking, in both directions.
     clients[0].act(UiAction::StartPrivateCall {
         peer_uid: unique_id(clients, "Cleo"),
@@ -1679,10 +1874,7 @@ async fn cameras_and_screens_reach_those_who_watch() {
     camera.store(BLUE, Ordering::Relaxed);
     see("the call goes on", clients, &[(2, "Ada", Cam, BLUE)]).await;
     clients[2].act(block(true));
-    until("blocked in the call", clients, |all| {
-        all[2].server().video_tiles.is_empty()
-    })
-    .await;
+    until("blocked in the call", clients, |all| all[2].others() == 0).await;
     // Ada only sees that the picture stops: the connection is lost to her, and
     // the call would end if that lasted.
     rest(clients, Duration::from_millis(500)).await;
@@ -1697,7 +1889,7 @@ async fn cameras_and_screens_reach_those_who_watch() {
     see("unblocked in the call", clients, &both).await;
     clients[0].bridge.share_video(Cam, None);
     until("the camera of the call is off", clients, |all| {
-        all[2].server().video_tiles.is_empty()
+        all[2].others() == 0 && all[0].tile("Ada", Cam).is_none()
     })
     .await;
     clients[2].act(UiAction::DisconnectVoice);

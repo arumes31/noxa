@@ -15,7 +15,7 @@ use noxa_client::e2ee::{
 use noxa_client::ratchet::{
     RatchetIntent, RatchetSessionManager, new_client_msg_id, ratchet_chat_body_with,
 };
-use noxa_ui::UiAction;
+use noxa_ui::{DialogState, UiAction};
 use real_server::{Client, LONG, Server, World, login, secure, started, until};
 
 /// Sends and waits until everyone listed shows the text exactly once.
@@ -46,13 +46,24 @@ fn key_request(principal: &str, device: &str) -> MediaKeyRequest {
 }
 
 fn send_key(ratchet: &RatchetSessionManager, request: &MediaKeyRequest) {
-    let (result, sent) = send_media_key_with(
-        request,
-        &MediaKeyFailureLimiter::new(),
-        Instant::now(),
-        |_| Ok(()),
-        |intent| ratchet.send_ratchet_control(intent),
-    );
+    // Match the media engine's first retry on temporary unavailability.
+    // Reuse the logical ID so an uncertain response cannot duplicate delivery.
+    let send = || {
+        send_media_key_with(
+            request,
+            &MediaKeyFailureLimiter::new(),
+            Instant::now(),
+            |_| Ok(()),
+            |intent| ratchet.send_ratchet_control(intent),
+        )
+    };
+    let (result, sent) = match send() {
+        (result, Err(_)) if result.code == "unavailable" => {
+            std::thread::sleep(Duration::from_secs(10));
+            send()
+        }
+        outcome => outcome,
+    };
     sent.unwrap_or_else(|err| panic!("media key: {err} {result:?}"));
 }
 
@@ -372,6 +383,70 @@ async fn own_messages_carry_the_timer_of_the_chat() {
     .await;
     exchange(&world.server, &mut clients, 1, &ada, "after").await;
     assert!(!clients[1].texts().contains(&"must not leave"));
+}
+
+/// Ben deletes the history with the button. Its text leaves the screen, the local
+/// log and the archive, and does not come back at the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_delete_button_also_erases_the_archive() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let mut clients = vec![world.client("ada", "Ada"), world.client("ben", "Ben")];
+    for i in 0..2 {
+        login(&world.server, &mut clients, i).await;
+        secure(&world.server, &mut clients, i).await;
+    }
+    let (ada, ben) = (world.ada.0.clone(), world.ben.0.clone());
+    clients[0].open(&ben);
+    clients[1].open(&ada);
+    exchange(&world.server, &mut clients, 0, &ben, "old from Ada").await;
+    exchange(&world.server, &mut clients, 1, &ada, "old from Ben").await;
+    let consumer = started(&world.server, &mut clients, 1).await;
+
+    let bridge = &mut clients[1].bridge;
+    bridge.dispatch_ui_action(UiAction::ClearDmHistory(ada.clone()));
+    let DialogState::Confirm(question) = bridge.ui_state().dialog.clone() else {
+        panic!("no question");
+    };
+    bridge.dispatch_ui_action(UiAction::ConfirmDialogResult {
+        id: question.id,
+        confirmed: true,
+    });
+    until("the chat is empty", &world.server, &mut clients, |all| {
+        all[1].texts().is_empty()
+    })
+    .await;
+    let end = Instant::now() + LONG;
+    loop {
+        let reader = Arc::clone(&consumer);
+        let records = tokio::task::spawn_blocking(move || reader.history().unwrap());
+        let records = records.await.unwrap();
+        let text = |r: &noxa_client::ratchet::RatchetRecord| {
+            String::from_utf8_lossy(&r.body).contains("old from")
+        };
+        if !records.iter().any(text) {
+            break;
+        }
+        assert!(Instant::now() < end, "the archive keeps the deleted text");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(consumer);
+
+    let gone = clients.pop().unwrap();
+    gone.hooks.close_all();
+    drop(gone);
+    clients.push(world.client("ben", "Ben"));
+    login(&world.server, &mut clients, 1).await;
+    secure(&world.server, &mut clients, 1).await;
+    clients[1].open(&ada);
+    exchange(&world.server, &mut clients, 0, &ben, "new from Ada").await;
+    assert_eq!(clients[1].texts(), ["new from Ada"]);
+    let stored = clients[1].bridge.app().dm_history_load(&ada).unwrap();
+    let stored: Vec<&str> = stored.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(stored, ["new from Ada"]);
+    // Only this computer was cleared.
+    assert!(clients[0].texts().contains(&"old from Ada"));
 }
 
 /// A message with a timer goes on both sides: from the screen, the local log and

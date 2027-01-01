@@ -19,16 +19,18 @@ use noxa_client::runtime::{
     read_frame_async, write_frame_async,
 };
 use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
+use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_netproto::{
     DEVICE_ACTION_LINK_CANCEL, DEVICE_ACTION_LINK_CREATE, DEVICE_ACTION_LINK_DECIDE,
-    DEVICE_EVENT_LINK_CLAIMED, DEVICE_EVENT_LINKED, DeviceEvent, DeviceInfo, DeviceRequest,
-    DeviceResult, Error, Frame, LINK_STATE_APPROVED, LINK_STATE_DENIED, MSG_DEVICE_EVENT,
-    MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ERROR, MessageType, decode,
+    DEVICE_ACTION_LIST, DEVICE_EVENT_LINK_CLAIMED, DEVICE_EVENT_LINKED, DeviceEvent, DeviceInfo,
+    DeviceRequest, DeviceResult, Error, Frame, LINK_STATE_APPROVED, LINK_STATE_DENIED,
+    MSG_DEVICE_EVENT, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ERROR, MessageType, decode,
     device_approval_transcript, device_key_claim_transcript, encode,
 };
 use noxa_ui::{
-    DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep, DialogState, ServerTabState, UiAction,
+    DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep, DialogState, ServerTabState, SettingsTab,
+    UiAction,
 };
 use serde_json::Value;
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
@@ -57,6 +59,10 @@ struct Script {
     create: VecDeque<Frame>,
     /// Keeps the answer to `link_create` back until this is false.
     slow: bool,
+    /// Answers a decision with something else.
+    unclear: bool,
+    /// What the list of devices shows.
+    listed: Vec<DeviceInfo>,
     /// The phone as the server lists it once it is approved.
     linked: DeviceInfo,
 }
@@ -157,6 +163,9 @@ async fn serve(mut io: ReadHalf<DuplexStream>, out: Writer, script: Arc<Mutex<Sc
             send(&out, &made).await;
             continue;
         }
+        if req.action == DEVICE_ACTION_LIST {
+            res.devices.clone_from(&script.lock().unwrap().listed);
+        }
         if req.action == DEVICE_ACTION_LINK_DECIDE {
             res.state = if req.approve {
                 let info = script.lock().unwrap().linked.clone();
@@ -172,6 +181,9 @@ async fn serve(mut io: ReadHalf<DuplexStream>, out: Writer, script: Arc<Mutex<Sc
             } else {
                 LINK_STATE_DENIED.to_owned()
             };
+        }
+        if req.action == DEVICE_ACTION_LINK_DECIDE && script.lock().unwrap().unclear {
+            res.action = "other".to_owned();
         }
         send(&out, &encode(MSG_DEVICE_RESULT, &res).unwrap()).await;
     }
@@ -195,9 +207,11 @@ impl Desk {
         std::fs::create_dir_all(&dir).unwrap();
         let ids = IdentityManager::new(&dir, "default", "off", None);
         let (me, _) = ids.active_identity().unwrap();
+        let hooks = HostE2eeHooks::new(&dir, ids.deletion_fence());
         let mut cfg = BridgeConfig::with_host(
             Arc::new(HeadlessWindowHost::default()) as Arc<dyn DesktopWindowHost>
-        );
+        )
+        .with_e2ee_hooks(hooks);
         cfg.app_config.config_dir = Some(dir.clone());
         cfg.app_config.identity_manager = Some(ids);
         let mut bridge = ClientUiBridge::new(cfg);
@@ -300,11 +314,7 @@ impl Desk {
         let number = device_key_number(&phone.ed25519);
         assert_eq!(number.split(' ').count(), 12);
         self.until("the claim", |d| {
-            *d.step()
-                == DeviceLinkStep::Claimed {
-                    number: number.clone(),
-                    deciding: false,
-                }
+            *d.step() == DeviceLinkStep::claimed(number.clone())
         })
         .await;
     }
@@ -327,6 +337,34 @@ impl Desk {
             self.bridge.drain_events();
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// The rows of the device page when the server lists `devices`.
+    async fn rows_with(&mut self, devices: &[DeviceInfo]) -> Vec<String> {
+        self.script.lock().unwrap().listed = devices.to_vec();
+        let page = UiAction::OpenSettings(SettingsTab::DevicesE2eeTrust);
+        self.bridge
+            .ui_state_mut()
+            .settings_draft
+            .own_device_number
+            .clear();
+        self.bridge.dispatch_ui_action(page);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self
+                .bridge
+                .ui_state()
+                .settings_draft
+                .own_device_number
+                .is_empty()
+            {
+                self.bridge.drain_events();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("device list response");
+        let rows = &self.bridge.ui_state().settings_draft.linked_devices;
+        rows.iter().map(|d| d.device_id.clone()).collect()
     }
 
     fn end(self) {
@@ -484,18 +522,68 @@ async fn the_link_ends_with_its_window() {
     })
     .await;
 
+    // Another window takes its place: the user learns that the link is gone.
+    let told = |d: &Desk, text: &str| {
+        let toasts = &d.bridge.ui_state().toasts;
+        toasts.iter().any(|t| t.body.contains(text))
+    };
+    assert!(!told(&desk, "withdrawn"));
+    desk.open().await;
+    desk.bridge.ui_state_mut().dialog = DialogState::About;
+    desk.until("the withdrawal", |d| d.withdrawn().len() == 3)
+        .await;
+    assert!(told(&desk, "another window opened"));
+    assert_eq!(desk.bridge.ui_state().dialog, DialogState::About);
+
     // The connection ends: the window closes and says why.
+    desk.bridge.ui_state_mut().dialog = DialogState::None;
     desk.open().await;
     desk.bridge.ui_state_mut().servers[0].connected = false;
     desk.bridge.drain_events();
     assert_eq!(desk.bridge.ui_state().dialog, DialogState::None);
-    let toasts = &desk.bridge.ui_state().toasts;
-    assert!(toasts.iter().any(|t| t.body.contains("left the server")));
+    assert!(told(&desk, "left the server"));
     desk.end();
 }
 
 #[tokio::test]
-async fn an_expired_code_is_renewed_and_a_server_without_the_web_app_says_so() {
+async fn an_approval_without_a_clear_answer_does_not_count_as_failed() {
+    let mut desk = Desk::new("unclear", true);
+    desk.open().await;
+    let phone = Phone::new();
+    desk.script.lock().unwrap().linked = phone.info();
+    desk.script.lock().unwrap().unclear = true;
+    desk.claimed_by(&phone, "link-1").await;
+    desk.act(DeviceLinkAction::Approve(device_key_number(&phone.ed25519)));
+    desk.until("the unknown result", |d| {
+        *d.step() == DeviceLinkStep::Unknown
+    })
+    .await;
+    // The user did approve this device.
+    let toasts = &desk.bridge.ui_state().toasts;
+    assert!(toasts.iter().all(|t| t.title != "New device"));
+    desk.settle().await;
+
+    // The list tells later that the approval worked, and from then on the
+    // server cannot hide this phone. Other keys under its ID prove nothing.
+    assert_eq!(desk.rows_with(&[Phone::new().info()]).await, ["phone"]);
+    assert!(desk.rows_with(&[]).await.is_empty());
+    assert_eq!(desk.rows_with(&[phone.info()]).await, ["phone"]);
+    let hidden = format!("hidden:{}", device_key_number(&phone.ed25519));
+    assert_eq!(desk.rows_with(&[]).await, [hidden]);
+
+    // A denial that gets lost approves nobody, so it stays a plain error.
+    desk.open().await;
+    desk.claimed_by(&phone, "link-2").await;
+    desk.act(DeviceLinkAction::Deny);
+    desk.until("the error", |d| {
+        matches!(d.step(), DeviceLinkStep::Failed(_))
+    })
+    .await;
+    desk.end();
+}
+
+#[tokio::test]
+async fn a_code_is_renewed_and_a_server_without_the_web_app_says_so() {
     let mut desk = Desk::new("expiry", true);
     let refused = |text: &str| {
         let error = Error {
@@ -512,11 +600,9 @@ async fn an_expired_code_is_renewed_and_a_server_without_the_web_app_says_so() {
         refused("the limit of devices is reached"),
         refused("this server has not enabled the mobile web app"),
     ]);
-    desk.act(DeviceLinkAction::Open);
-    desk.until("the end of the code", |d| {
-        *d.step() == DeviceLinkStep::Expired
-    })
-    .await;
+    // The end that the server names is on its own clock: 120 s count from here.
+    let offer = desk.open().await;
+    assert!((100..=120).contains(&offer.seconds_left));
     desk.act(DeviceLinkAction::NewCode);
     desk.offer().await;
     assert_eq!(desk.withdrawn(), ["old"]);

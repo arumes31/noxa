@@ -215,6 +215,13 @@ pub async fn write_chat_mutation<T: WireEncode>(
     Ok(())
 }
 
+/// What went wrong with a send, and whether the server refused the message. An
+/// unknown (1) or internal (5) failure may come after it was stored.
+fn send_failure(err: &ConnError) -> (String, bool) {
+    let refused = matches!(err, ConnError::Server(e) if !matches!(e.code, 0 | 1 | 5));
+    (err.to_string(), refused)
+}
+
 /// Sends a `ChatSend` frame pinned to `epoch`, awaiting and validating
 /// `ChatAccepted` in role mode while preserving structured [`ConnError`]
 /// rejections (`sendChatAcknowledgedOn`).
@@ -685,7 +692,7 @@ async fn chat_filter_set_on(
     decode::<ChatFilterResponse>(Some(&frame)).map_err(|e| e.to_string())
 }
 
-fn subscriptions_from_cm(cm: &ConnManager) -> Vec<i64> {
+pub(crate) fn subscriptions_from_cm(cm: &ConnManager) -> Vec<i64> {
     let raw = cm.last_subscriptions();
     if raw.is_empty() {
         return Vec::new();
@@ -901,29 +908,31 @@ impl App {
         }
         self.send_chat_with_key_retry_on(cm, epoch, msg, text)
             .await
-            .map_err(|e| (e, false))
+            .map_err(|(e, _)| (e, false))
     }
 
     /// Retries only an explicit pre-delivery `recipient_key_stale` or
     /// `recipient_devices_stale` rejection on `MSG_CHAT_SEND`, resealing once
     /// under the original `client_msg_id`. Transport errors and timeouts are
-    /// never retried (`sendChatWithKeyRetryOn` in `client/dm_binding.go`).
+    /// never retried (`sendChatWithKeyRetryOn` in `client/dm_binding.go`). The
+    /// error says whether the server refused the message, so that it is certain
+    /// not to arrive.
     pub(crate) async fn send_chat_with_key_retry_on(
         &self,
         cm: &Arc<ConnManager>,
         epoch: u64,
         msg: ChatSend,
         plaintext: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), (String, bool)> {
         let err = match send_chat_acknowledged_raw_on(cm, epoch, msg.clone()).await {
             Ok(()) => return Ok(()),
             Err(err) => err,
         };
         let ConnError::Server(ref failure) = err else {
-            return Err(err.to_string());
+            return Err(send_failure(&err));
         };
         if failure.origin_type != MSG_CHAT_SEND.0 {
-            return Err(err.to_string());
+            return Err(send_failure(&err));
         }
         if !msg.to_unique_id.is_empty()
             && failure.recipient_devices_stale
@@ -937,22 +946,23 @@ impl App {
             || msg.recipient_public_key.is_empty()
             || !failure.recipient_key_stale
         {
-            return Err(err.to_string());
+            return Err(send_failure(&err));
         }
         if !cm.is_epoch_active(epoch) {
-            return Err(err.to_string());
+            return Err(send_failure(&err));
         }
         let Some(rejected) = parse_dm_public_key(&msg.recipient_public_key) else {
-            return Err(err.to_string());
+            return Err(send_failure(&err));
         };
         self.forget_peer_pub_key(cm, &msg.to_unique_id, rejected);
         let mut retry = self
             .encrypt_chat_for_send(cm, "direct", &msg.to_unique_id, plaintext)
-            .await?;
+            .await
+            .map_err(|e| (e, true))?;
         retry.client_msg_id = msg.client_msg_id;
         send_chat_acknowledged_raw_on(cm, epoch, retry)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| send_failure(&e))
     }
 
     async fn retry_stale_devices_on(
@@ -962,15 +972,16 @@ impl App {
         msg: ChatSend,
         plaintext: &str,
         original_err: ConnError,
-    ) -> Result<(), String> {
+    ) -> Result<(), (String, bool)> {
         if !cm.is_epoch_active(epoch) {
-            return Err(original_err.to_string());
+            return Err(send_failure(&original_err));
         }
         let own_uid = cm.session_snapshot().unique_id;
         self.forget_dm_devices(cm, &msg.to_unique_id, &own_uid);
         let mut retry = self
             .encrypt_chat_for_send(cm, "direct", &msg.to_unique_id, plaintext)
-            .await?;
+            .await
+            .map_err(|e| (e, true))?;
         retry.client_msg_id = msg.client_msg_id;
         let retry_copies_empty = retry.copies.is_empty();
         match send_chat_acknowledged_raw_on(cm, epoch, retry).await {
@@ -980,9 +991,9 @@ impl App {
                     && failure.recipient_devices_stale
                     && !self.self_device_trusted(cm).await =>
             {
-                Err(ERR_DEVICE_UNCONFIRMED.to_owned())
+                Err((ERR_DEVICE_UNCONFIRMED.to_owned(), true))
             }
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(send_failure(&err)),
         }
     }
 

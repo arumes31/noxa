@@ -1593,7 +1593,7 @@ async fn rendered_ui_toggles_do_not_double_toggle() {
     );
     assert!(bridge.tray().status().deafened);
 
-    // Camera does not optimistically flip on when Wave 3 camera media is not connected.
+    // The camera is not shown as on before it runs.
     bridge.dispatch_rendered_ui_action(UiAction::ToggleCamera);
     assert!(
         !bridge
@@ -1898,6 +1898,7 @@ async fn tab_close_index_closed_tab_send_outcomes_and_overlapping_sends() {
             text: "stale closed tab draft".to_owned(),
             reply_to: None,
             error: "disconnected".to_owned(),
+            in_outbox: false,
         },
     ))
     .expect("enqueue");
@@ -1959,6 +1960,7 @@ async fn tab_close_index_closed_tab_send_outcomes_and_overlapping_sends() {
             text: "failed text".to_owned(),
             reply_to: Some(reply.clone()),
             error: "timeout".to_owned(),
+            in_outbox: false,
         },
     ))
     .expect("enqueue");
@@ -1981,6 +1983,7 @@ async fn tab_close_index_closed_tab_send_outcomes_and_overlapping_sends() {
             text: "private words".to_owned(),
             reply_to: None,
             error: "timeout".to_owned(),
+            in_outbox: false,
         },
     ))
     .expect("enqueue");
@@ -2059,7 +2062,7 @@ async fn join_voice_failed_rolls_back_optimistic_state_and_honest_stubs() {
                 tab_id,
                 channel_id: 20,
                 prev_voice_channel_id: 10,
-                prev_active_call: prev_call,
+                prev_active_call: prev_call.map(Box::new),
                 voice_seq: 3,
                 error: "channel password required".to_owned(),
             },
@@ -4405,12 +4408,44 @@ async fn wave_c1_erase_cleared_archive_removes_ratchet_plaintext() {
     );
 
     hooks.install_ratchet_manager_for_test(Arc::clone(&cm), Arc::clone(&mgr));
-    ratchet_hook.erase_cleared_archive(&cm, &bob_uid);
+    let store_for = |id: &Identity| {
+        noxa_client::e2ee::DmHistoryStore::for_identity(
+            data_dir.join("dmhistory"),
+            id,
+            id_mgr.deletion_fence(),
+        )
+        .unwrap()
+    };
+    let other = store_for(&Identity::generate("other").unwrap());
+    other
+        .clear_locked(&std::sync::Mutex::new(()), &bob_uid)
+        .unwrap();
+    ratchet_hook.erase_cleared_archive(&cm, &bob_uid, &other);
+    assert_eq!(consumer.history().unwrap()[0].body, rec.body);
+
+    let store = store_for(&cm.identity().unwrap());
+    store
+        .clear_locked(&std::sync::Mutex::new(()), &bob_uid)
+        .unwrap();
+    let mut later = rec.clone();
+    later.key = "delivery-clear-2".to_owned();
+    later.logical_id = "after-clear".to_owned();
+    later.stored_at = store.load(&bob_uid).unwrap().cleared_at + 1.0;
+    consumer
+        .seed_inbox_record_for_test(&later.key, &later)
+        .unwrap();
+    ratchet_hook.erase_cleared_archive(&cm, &bob_uid, &store);
 
     let after = consumer.history().expect("history after erase");
     assert!(
+        after
+            .iter()
+            .any(|r| r.logical_id == later.logical_id && r.body == later.body)
+    );
+    assert!(
         !after
             .iter()
+            .filter(|r| r.logical_id == rec.logical_id)
             .any(|r| String::from_utf8_lossy(&r.body).contains("top-secret text to erase")),
         "erase_cleared_archive must redact persisted ratchet plaintext for cleared peer"
     );

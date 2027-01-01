@@ -29,7 +29,7 @@ pub(super) fn render_safety_number_modal(
 ) {
     let c = &theme.colors;
     let verified = verification == ContactVerification::Verified;
-    // Of a device: signed by this account, but the server lists another key.
+    // Of a device: signed by this account, but not listed as such (DeviceWarning).
     let other_key = matches!(target, SafetyNumberTarget::Device { .. })
         && verification == ContactVerification::Changed;
     let safe_peer = sanitize_display_text(peer_name);
@@ -61,7 +61,7 @@ pub(super) fn render_safety_number_modal(
                             (BadgeTone::Success, "Verified")
                         }
                         SafetyNumberTarget::Device { .. } if other_key => {
-                            (BadgeTone::Danger, "Other key")
+                            (BadgeTone::Danger, "Warning")
                         }
                         SafetyNumberTarget::Device { .. } => (BadgeTone::Warn, "Unverified"),
                     };

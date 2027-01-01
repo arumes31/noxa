@@ -1313,6 +1313,19 @@ impl DmLogIndex {
         }
     }
 
+    /// Match archive cleanup against the same deletion marks as replay.
+    #[must_use]
+    pub fn was_cleared(
+        &self,
+        log: &DmLog,
+        key: &str,
+        r: &RatchetRecord,
+        replay: bool,
+        now: i64,
+    ) -> bool {
+        !self.has(key) && (self.cleared.contains(key) || replay && deleted_by_date(log, r, now))
+    }
+
     /// Whether the log has the message with this [`ratchet_semantic_key`].
     #[must_use]
     pub fn has(&self, key: &str) -> bool {
@@ -1354,9 +1367,7 @@ pub fn apply_ratchet_record(
     };
     let key = ratchet_semantic_key(&r.sender, target);
     let existing_idx = index.by_key.get(&key).copied();
-    if existing_idx.is_none()
-        && (index.cleared.contains(&key) || replay && deleted_by_date(log, r, now_unix))
-    {
+    if index.was_cleared(log, &key, r, replay, now_unix) {
         let (_, _, erased) = ratchet_body_disappearing(&r.body);
         if !erased && r.purpose != DM_ACTION_DELETE {
             return ApplyRecordResult::DroppedForRedaction(key);

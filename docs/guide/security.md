@@ -314,6 +314,15 @@ still stops sending to it, but your contacts and your other devices may not, and
 noXa tells you. All computers of an account share the account's key, so a single
 one can be signed out but not cut off: after a theft, use a new identity.
 
+noXa remembers every device it confirmed or saw confirmed. When the server stops
+listing one, or lists it with another key, a warning stays in the list until you
+revoke the device or one of your devices signed its removal. After half a year
+without use the server removes a device without such a signature, so that warning
+can also be harmless: revoke the device to finish it.
+
+When a contact adds a device, or one of their devices returns with another key, the
+private chat with them says so until you dismiss it.
+
 #### Safety codes (QR)
 
 Next to the safety number, the desktop's encryption details and the phone's

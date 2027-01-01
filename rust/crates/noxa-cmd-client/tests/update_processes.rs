@@ -552,6 +552,12 @@ fn leftovers_are_removed_but_never_a_running_or_locked_client() {
     assert_eq!(recovery.sweep_stale_backups(&target), 0);
     assert!(previous.exists(), "a rollback still needs it");
     recovery.set_pending_for_test(None);
-    assert_eq!(recovery.sweep_stale_backups(&target), 1);
+    // Windows can keep the image mapped briefly after the process has exited.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while recovery.sweep_stale_backups(&target) == 0 {
+        assert!(Instant::now() < deadline, "the old image stayed locked");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!previous.exists());
     assert!(target.exists() && unrelated.exists());
 }

@@ -854,6 +854,8 @@ pub struct CaptureConfig {
     pub overlays: Vec<OverlayImage>,
     pub canvas_width: i32,
     pub canvas_height: i32,
+    /// VP8 instead of H.264, for viewers that cannot open H.264.
+    pub vp8: bool,
 }
 
 #[derive(Debug, Clone)]

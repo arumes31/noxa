@@ -36,6 +36,13 @@ use super::dm_devices::{DmTrustedDevice, parse_device_x25519};
 /// (`errDevicesUnsupported`).
 pub const ERR_DEVICES_UNSUPPORTED: &str = "this server does not support linked devices yet";
 
+/// The server did not answer an approval properly, so the device may be linked.
+pub const ERR_LINK_RESULT_UNKNOWN: &str = "the server did not say whether the device is linked";
+
+/// How long a link waits for its device. Counted from the answer, because the
+/// end that the server names is on the server's clock.
+pub const DEVICE_LINK_TTL: Duration = Duration::from_secs(120);
+
 /// Minimum spacing between desktop input-activity reports (`deviceActivityInterval`).
 pub const DEVICE_ACTIVITY_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -76,6 +83,25 @@ impl fmt::Debug for DeviceLinkView {
     }
 }
 
+/// What is wrong with how the server lists one of the account's devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceWarning {
+    /// This account signed another key for it than the server lists.
+    OtherKey,
+    /// The list leaves it out, but messages are still sealed to it.
+    Hidden,
+    /// The list leaves it out, and the signed directory could not be loaded.
+    HiddenUnclear,
+    /// It was confirmed once; its ID is now listed with another key.
+    HiddenRekeyed,
+    /// It was confirmed once; no list shows it and no signed removal exists.
+    HiddenGone,
+}
+
+/// Starts the [`DeviceView::row_id`] of a hidden device. A server that lists an
+/// ID like this wants it to be taken for one.
+pub const HIDDEN_ROW: &str = "hidden:";
+
 /// One row of the "PWA / Mobile login" device list (`DeviceView`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DeviceView {
@@ -86,9 +112,45 @@ pub struct DeviceView {
     /// Set by [`mark_trusted_devices`]: a signature of this account covers
     /// exactly the listed keys. Never taken from the server's own flags.
     pub trusted: bool,
-    /// Set by [`mark_trusted_devices`]: this account signed another key for this
-    /// device than the server lists. `info` then carries the signed keys.
-    pub other_key: bool,
+    /// `info` then carries the keys this account signed, not the listed ones.
+    pub warning: Option<DeviceWarning>,
+}
+
+impl DeviceView {
+    /// The row's name in the interface. A hidden device can have the ID of a
+    /// listed one, so its number stands in for it.
+    #[must_use]
+    pub fn row_id(&self) -> String {
+        if self.is_hidden() {
+            format!("{HIDDEN_ROW}{}", self.number)
+        } else {
+            self.info.device_id.clone()
+        }
+    }
+
+    /// Whether this row comes from this desktop's record, not from the server.
+    #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        !matches!(self.warning, None | Some(DeviceWarning::OtherKey))
+    }
+
+    /// The row of a device the server does not list as it should.
+    #[must_use]
+    pub fn hidden(device: &DmTrustedDevice, warning: DeviceWarning) -> Self {
+        let (ed25519_public, x25519_public) = device_key_texts(device);
+        Self {
+            info: DeviceInfo {
+                device_id: device.device_id.clone(),
+                kind: device.kind.clone(),
+                ed25519_public,
+                x25519_public,
+                ..Default::default()
+            },
+            number: device_number(&device.signing),
+            warning: Some(warning),
+            ..Default::default()
+        }
+    }
 }
 
 /// Device event plus what this client computed for it (`deviceEventView`).
@@ -428,7 +490,7 @@ pub fn mark_trusted_devices(views: &mut [DeviceView], trusted: &[DmTrustedDevice
             && !d.ed25519_public.is_empty()
             && listed_keys(d) != Some((t.signing, t.x25519))
         {
-            v.other_key = true;
+            v.warning = Some(DeviceWarning::OtherKey);
             v.number = device_number(&t.signing);
             (d.ed25519_public, d.x25519_public) = device_key_texts(t);
             continue;

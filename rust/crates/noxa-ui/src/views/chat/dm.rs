@@ -1,8 +1,8 @@
 //! 2-column Arctic DM view: conversation list, thread header and typing indicator.
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui,
-    Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, PopupCloseBehavior, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 
 use super::body::render_chat_body_and_composer;
@@ -17,7 +17,8 @@ use crate::model::{
 };
 use crate::theme::{Theme, avatar_color_for_key};
 use crate::widgets::{
-    Icon, icon_button_sized, inline_icon, paint_avatar, paint_icon, paint_status_dot, search_input,
+    Icon, icon_button, icon_button_sized, inline_icon, paint_avatar,
+    paint_icon, paint_status_dot, search_input,
 };
 
 /// 2-Column Arctic DM View (`arctic-dm.css`: 250-300px conversation list + right bubble thread).
@@ -52,12 +53,53 @@ pub(super) fn render_arctic_dm_workspace(
         render_announcement_banner(ui, theme, srv, actions);
     }
 
+    render_new_device_banner(ui, theme, srv, actions);
+
     if srv.chat_search_open {
         render_inline_search_bar(ui, theme, srv, actions);
     }
 
     render_recording_banner(ui, theme, srv);
     render_chat_body_and_composer(ui, theme, srv, actions, anim, true, false, false);
+}
+
+/// Says that the contact of the open chat added a device, until dismissed.
+fn render_new_device_banner(
+    ui: &mut Ui,
+    theme: &Theme,
+    srv: &ServerTabState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(dm) = srv.active_dm() else {
+        return;
+    };
+    if !srv.contact_new_devices.contains_key(&dm.peer_uid) {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(theme.colors.warn.gamma_multiply(0.14))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .outer_margin(egui::Margin::symmetric(16, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let text = format!(
+                    "{} added a new device. It receives your new messages. If you doubt it, ask \
+                     them in another way.",
+                    sanitize_display_text(&dm.title)
+                );
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - 40.0).max(80.0));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(theme.typography.sm))
+                            .wrap(),
+                    );
+                });
+                if icon_button(ui, theme, Icon::Close, "Dismiss", false, false).clicked() {
+                    actions.push(UiAction::DismissNewDevices(dm.peer_uid.clone()));
+                }
+            });
+        });
 }
 
 /// Left column of the 2-Column Arctic DM view (`arctic-dm.css .dm-list`).
@@ -363,7 +405,7 @@ fn render_dm_thread_header(
                         c.bg,
                     );
 
-                    let title_budget = (ui.available_width() - 265.0).clamp(80.0, 260.0);
+                    let title_budget = (ui.available_width() - 299.0).clamp(80.0, 260.0);
                     ui.allocate_ui(vec2(title_budget, 34.0), |ui| {
                         ui.vertical(|ui| {
                             ui.add(
@@ -445,6 +487,36 @@ fn render_dm_thread_header(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Groups keep their history on the server.
+                    if let Some(dm) = active_dm.as_ref().filter(|dm| !dm.is_group) {
+                        let more = icon_button_sized(
+                            ui,
+                            theme,
+                            Icon::More,
+                            "More conversation options",
+                            vec2(30.0, 30.0),
+                            false,
+                            false,
+                        );
+                        egui::Popup::menu(&more)
+                            .close_behavior(PopupCloseBehavior::CloseOnClick)
+                            .gap(4.0)
+                            .width(225.0)
+                            .frame(
+                                egui::Frame::NONE
+                                    .fill(c.bg_panel)
+                                    .stroke(c.border_stroke())
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(egui::Margin::same(6)),
+                            )
+                            .show(|ui| {
+                                ui.set_min_width(210.0);
+                                if ui.button("Delete history…").clicked() {
+                                    actions.push(UiAction::ClearDmHistory(dm.id.clone()));
+                                }
+                            });
+                    }
+
                     if icon_button_sized(
                         ui,
                         theme,

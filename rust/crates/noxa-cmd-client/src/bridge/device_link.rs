@@ -2,18 +2,21 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use noxa_client::e2ee::{
-    DeviceEventView, DeviceLinkState, DeviceLinkView, ERR_DEVICES_UNSUPPORTED, device_label,
+    DEVICE_LINK_TTL, DeviceEventView, DeviceLinkState, DeviceLinkView, ERR_DEVICES_UNSUPPORTED,
+    ERR_LINK_RESULT_UNKNOWN, device_label,
 };
 use noxa_netproto::{
     DEVICE_EVENT_LINK_CLAIMED, DEVICE_EVENT_LINKED, DeviceResult, LINK_STATE_APPROVED,
     LINK_STATE_DENIED,
 };
 use noxa_ui::{
-    DeviceLinkAction, DeviceLinkDialog, DeviceLinkOffer, DeviceLinkStep, DialogState, ToastTone,
+    DEVICE_LINK_UNKNOWN, DeviceLinkAction, DeviceLinkDialog, DeviceLinkOffer, DeviceLinkStep,
+    DialogState, ToastTone,
 };
 use serde_json::Value;
 use url::Url;
@@ -22,7 +25,6 @@ use zeroize::Zeroizing;
 use super::ClientUiBridge;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::files::decode_image;
-use super::helpers::current_unix_ms;
 
 const TITLE: &str = "PWA / Mobile login";
 
@@ -36,6 +38,8 @@ pub(super) struct OpenDeviceLink {
     /// Empty while there is nothing to withdraw.
     link_id: String,
     links: Arc<DeviceLinkState>,
+    /// When the code ends.
+    ends: Instant,
     claim: Option<DeviceEventView>,
 }
 
@@ -45,6 +49,7 @@ pub enum DeviceLinkOutcome {
         request: u64,
         tab_id: String,
         result: Result<DeviceLinkView, String>,
+        arrived: Instant,
     },
     Decided {
         request: u64,
@@ -77,8 +82,7 @@ fn offer(view: &DeviceLinkView) -> DeviceLinkOffer {
         code: Zeroizing::new(view.code.clone()),
         code_shown: false,
         qr,
-        expires_at: view.expires_at,
-        seconds_left: seconds_left(view.expires_at),
+        seconds_left: DEVICE_LINK_TTL.as_secs(),
         web_app: web_app_address(&view.url),
         other_host: view
             .host_mismatch
@@ -98,12 +102,9 @@ fn decided(result: Result<DeviceResult, String>) -> DeviceLinkStep {
         }
         Ok(res) if res.state == LINK_STATE_DENIED => DeviceLinkStep::Denied,
         Ok(_) => DeviceLinkStep::Expired,
+        Err(err) if err == ERR_LINK_RESULT_UNKNOWN => DeviceLinkStep::Unknown,
         Err(err) => DeviceLinkStep::Failed(err),
     }
-}
-
-fn seconds_left(expires_at: i64) -> i64 {
-    (expires_at - current_unix_ms() / 1000).max(0)
 }
 
 impl ClientUiBridge {
@@ -133,6 +134,7 @@ impl ClientUiBridge {
             tab_id,
             link_id: String::new(),
             links: Arc::default(),
+            ends: Instant::now(),
             claim: None,
         });
         self.request_device_link();
@@ -159,6 +161,7 @@ impl ClientUiBridge {
                 request,
                 tab_id,
                 result,
+                arrived: Instant::now(),
             }
         });
     }
@@ -227,6 +230,7 @@ impl ClientUiBridge {
                 request,
                 tab_id,
                 result,
+                arrived,
             } => {
                 if current != Some(request) {
                     // The window closed while the server made the link.
@@ -239,6 +243,7 @@ impl ClientUiBridge {
                     Ok(view) => {
                         if let Some(open) = &mut self.device_link {
                             open.link_id.clone_from(&view.link_id);
+                            open.ends = arrived + DEVICE_LINK_TTL;
                         }
                         DeviceLinkStep::Waiting(offer(&view))
                     }
@@ -256,7 +261,7 @@ impl ClientUiBridge {
                 tab_id,
                 step,
             } => {
-                if matches!(step, DeviceLinkStep::Approved(_)) {
+                if matches!(step, DeviceLinkStep::Approved(_) | DeviceLinkStep::Unknown) {
                     self.load_linked_devices(tab_id);
                 } else {
                     self.approved_device_key.clear();
@@ -273,6 +278,7 @@ impl ClientUiBridge {
                     DeviceLinkStep::Denied => {
                         ("The sign-in was denied.".to_owned(), ToastTone::Info)
                     }
+                    DeviceLinkStep::Unknown => (DEVICE_LINK_UNKNOWN.to_owned(), ToastTone::Warn),
                     DeviceLinkStep::Failed(err) => (err, ToastTone::Error),
                     _ => ("This code expired.".to_owned(), ToastTone::Warn),
                 };
@@ -342,10 +348,7 @@ impl ClientUiBridge {
         *step = if view.number.is_empty() {
             DeviceLinkStep::Failed("the new device has no valid key".to_owned())
         } else {
-            DeviceLinkStep::Claimed {
-                number: view.number.clone(),
-                deciding: false,
-            }
+            DeviceLinkStep::claimed(view.number.clone())
         };
         open.claim = Some(view);
     }
@@ -358,25 +361,41 @@ impl ClientUiBridge {
         };
         let server = self.ui_state.active_server();
         let here = server.is_some_and(|s| s.connected && s.tab_id == open.tab_id);
+        let back = if self.ui_state.device_link.return_to_settings {
+            DialogState::Settings
+        } else {
+            DialogState::None
+        };
+        let mut why = None;
         if !here && self.ui_state.dialog == DialogState::DeviceLink {
-            self.ui_state.dialog = if self.ui_state.device_link.return_to_settings {
-                DialogState::Settings
-            } else {
-                DialogState::None
-            };
-            self.push_toast(
-                TITLE,
-                "The link was withdrawn because you left the server.",
-                ToastTone::Warn,
-            );
+            self.ui_state.dialog = back;
+            why = Some("The link was withdrawn because you left the server.");
+        } else if self.ui_state.dialog != back && self.ui_state.dialog != DialogState::None {
+            why = Some("The link was withdrawn because another window opened. Create a new one.");
         }
         if self.ui_state.dialog != DialogState::DeviceLink {
+            // A decision that is on its way tells its result itself.
+            let undecided = matches!(
+                self.ui_state.device_link.step,
+                DeviceLinkStep::Creating
+                    | DeviceLinkStep::Waiting(_)
+                    | DeviceLinkStep::Claimed {
+                        deciding: false,
+                        ..
+                    }
+            );
+            if matches!(self.ui_state.device_link.step, DeviceLinkStep::Unknown) {
+                self.push_toast(TITLE, DEVICE_LINK_UNKNOWN, ToastTone::Warn);
+            } else if let Some(why) = why.filter(|_| undecided) {
+                self.push_toast(TITLE, why, ToastTone::Warn);
+            }
             self.end_device_link();
             return;
         }
+        let left = open.ends.saturating_duration_since(Instant::now());
         if let DeviceLinkStep::Waiting(offer) = &mut self.ui_state.device_link.step {
-            offer.seconds_left = seconds_left(offer.expires_at);
-            if offer.seconds_left == 0 {
+            offer.seconds_left = left.as_secs();
+            if left.is_zero() {
                 self.ui_state.device_link.step = DeviceLinkStep::Expired;
             }
         }
@@ -387,5 +406,50 @@ impl ClientUiBridge {
             self.withdraw_device_link(open.tab_id, open.link_id);
         }
         self.ui_state.device_link = DeviceLinkDialog::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use noxa_ui::ServerTabState;
+
+    use super::*;
+    use crate::bridge::BridgeConfig;
+    use crate::host::HeadlessWindowHost;
+
+    #[test]
+    fn a_code_ends_by_the_time_since_its_arrival() {
+        let dir = std::env::temp_dir().join(format!("noxa-device-link-end-{}", std::process::id()));
+        let mut config = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        config.app_config.config_dir = Some(dir.clone());
+        let mut bridge = ClientUiBridge::new(config);
+        bridge.ui_state.servers = vec![ServerTabState {
+            tab_id: "tab-1".to_owned(),
+            connected: true,
+            ..ServerTabState::default()
+        }];
+        bridge.ui_state.active_server_idx = 0;
+        bridge.ui_state.dialog = DialogState::DeviceLink;
+        bridge.ui_state.device_link.step = DeviceLinkStep::Waiting(DeviceLinkOffer::default());
+        bridge.device_link = Some(OpenDeviceLink {
+            request: 0,
+            tab_id: "tab-1".to_owned(),
+            link_id: "link-1".to_owned(),
+            links: Arc::default(),
+            ends: Instant::now() + Duration::from_secs(60),
+            claim: None,
+        });
+        bridge.poll_device_link();
+        let DeviceLinkStep::Waiting(offer) = &bridge.ui_state.device_link.step else {
+            panic!("the code ended too early");
+        };
+        assert!((1..60).contains(&offer.seconds_left));
+        bridge.device_link.as_mut().unwrap().ends = Instant::now();
+        bridge.poll_device_link();
+        assert_eq!(bridge.ui_state.device_link.step, DeviceLinkStep::Expired);
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
