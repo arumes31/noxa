@@ -15,6 +15,8 @@ const cases = {
     // The server lists another key than the one this account has signed.
     "a confirmed device with another listed key": { signed: true, confirmed: true },
     "this device listed a second time": { twice: true },
+    // A device this account confirmed is missing from the server's list.
+    "a hidden device": { hidden: true },
 };
 for (const [name, setup] of Object.entries(cases)) test(name, async ({ page }) => {
     // A small phone: every group of the number must be readable there.
@@ -43,7 +45,8 @@ for (const [name, setup] of Object.entries(cases)) test(name, async ({ page }) =
         ];
         if (setup.twice) devices.push(device("unknown", "Unknown PC", me, { confirmed: true }));
         const trusted = [...(setup.untrusted ? [] : [["mine", me]]), ...(setup.signed ? [["tablet", foreign]] : [])].map(([deviceID, key]) => ({ deviceID, signingKey: key.edPublic, x25519: key.xPublic }));
-        app.dm = { devicesOf: async () => ({ devices: trusted }), canSend: async () => trusted.length > 0 };
+        app.dm = { devicesOf: async () => ({ devices: trusted }), canSend: async () => trusted.length > 0,
+            hiddenDevices: async () => setup.hidden ? [{ ...device("laptop", "", listed), hidden: true, reason: "directory" }] : [] };
         const list = document.createElement("ul");
         list.id = "device-list";
         list.className = "list";
@@ -62,11 +65,16 @@ for (const [name, setup] of Object.entries(cases)) test(name, async ({ page }) =
     expect(text).not.toContain(other);
     expect(text.match(/\d{5} \d{5}/g)).toHaveLength(6);
     await expect(list).not.toContainText(/abcd 1234|\d{5}/);
-    await expect(list.getByRole("alert")).toHaveCount(setup.warned || setup.signed || setup.twice ? 1 : 0);
+    await expect(list.getByRole("alert")).toHaveCount(setup.warned || setup.signed || setup.twice || setup.hidden ? 1 : 0);
     if (setup.twice) {
         const row = list.getByRole("listitem").filter({ hasText: "Unknown PC" });
         await expect(row.getByRole("alert")).toContainText("lists this device a second time");
         await expect(row.getByRole("button")).toHaveText(["Rename"]);
+    }
+    if (setup.hidden) {
+        const row = list.getByRole("listitem").filter({ hasText: "missing from the server's list" });
+        await expect(row.getByRole("alert")).toContainText("still receives your private messages");
+        await expect(row.getByRole("button")).toHaveText(["Compare number", "Sign out"]);
     }
     if (setup.signed) await expect(list.getByRole("alert")).toContainText("another key for this device");
     const otherName = setup.otherName || "Tablet";

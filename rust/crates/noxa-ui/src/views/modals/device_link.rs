@@ -6,14 +6,18 @@ use std::time::Duration;
 use egui::{CornerRadius, RichText, ScrollArea, vec2};
 
 use crate::model::{
-    DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep, DialogState, UiAction, UiState,
-    number_lines, sanitize_display_text,
+    DEVICE_LINK_UNKNOWN, DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep, DialogState, UiAction,
+    UiState, number_lines, sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button, button_enabled, modal_frame};
 
+/// How long "Approve" stays off after the number appeared, in seconds.
+const APPROVE_DELAY: f64 = 1.0;
 const INTRO: &str = "Scan this code with your phone's camera. Or open the address on your phone \
     and type the hidden code.";
+const NOT_SHARED: &str =
+    "Do not do this while you share your screen: who sees the code can use it.";
 const COMPARE: &str = "Look at that device: it shows \"Number of this device\". Compare all twelve \
     groups with the number below. Approve only if all are the same and the device is in front of \
     you.";
@@ -60,7 +64,17 @@ pub(super) fn render_device_link_modal(
                         waiting(ui, theme, offer, actions);
                         false
                     }
-                    DeviceLinkStep::Claimed { number, deciding } => {
+                    DeviceLinkStep::Claimed {
+                        number,
+                        deciding,
+                        shown_at,
+                    } => {
+                        let now = ui.input(|i| i.time);
+                        let wait = *shown_at.get_or_insert(now) + APPROVE_DELAY - now;
+                        if wait > 0.0 {
+                            ui.ctx()
+                                .request_repaint_after(Duration::from_secs_f64(wait));
+                        }
                         ui.label(status("A new device wants to sign in to your account."));
                         ui.add_space(6.0);
                         ui.label(hint(COMPARE));
@@ -82,14 +96,16 @@ pub(super) fn render_device_link_modal(
                         // Own IDs: the focus of an earlier button must not land here.
                         ui.push_id("device-link-decision", |ui| {
                             ui.horizontal(|ui| {
-                                let press = |ui: &mut egui::Ui, label, variant| {
-                                    button_enabled(ui, theme, label, variant, !*deciding)
+                                let press = |ui: &mut egui::Ui, label, variant, enabled| {
+                                    button_enabled(ui, theme, label, variant, enabled)
                                 };
-                                if press(ui, "Deny", ButtonVariant::Secondary).clicked() {
+                                let deny = press(ui, "Deny", ButtonVariant::Secondary, !*deciding);
+                                if deny.clicked() {
                                     actions.push(UiAction::DeviceLink(DeviceLinkAction::Deny));
                                 }
                                 // A stray Enter approves nobody; Space still works.
-                                let approve = press(ui, "Approve", ButtonVariant::Primary);
+                                let ready = !*deciding && wait <= 0.0;
+                                let approve = press(ui, "Approve", ButtonVariant::Primary, ready);
                                 if approve.clicked()
                                     && !ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
@@ -120,6 +136,10 @@ pub(super) fn render_device_link_modal(
                     }
                     DeviceLinkStep::Denied => {
                         ui.label(status("The sign-in was denied."));
+                        true
+                    }
+                    DeviceLinkStep::Unknown => {
+                        ui.colored_label(c.danger, DEVICE_LINK_UNKNOWN);
                         true
                     }
                     DeviceLinkStep::Unsupported => {
@@ -173,6 +193,7 @@ fn waiting(
             .color(c.text_dim)
     };
     ui.label(hint(INTRO));
+    ui.label(hint(NOT_SHARED));
     if let Some((link, server)) = &offer.other_host {
         let (link, server) = (sanitize_display_text(link), sanitize_display_text(server));
         ui.add_space(6.0);

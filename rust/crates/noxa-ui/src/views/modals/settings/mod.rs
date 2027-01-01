@@ -49,7 +49,7 @@ pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatur
     connection_alerts: true,
     notification_snooze: true,
     audio_engine: true,
-    video_capture: false,
+    video_capture: true,
     overlay_safe_zones: true,
     overlay_chat_peek: false,
     download_folder: true,
@@ -282,6 +282,11 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         tab: SettingsTab::DevicesE2eeTrust,
         title: "Link and YouTube previews",
         keywords: "url link youtube embed preview vorschau",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::DevicesE2eeTrust,
+        title: "Undo send window",
+        keywords: "undo cancel message delay seconds outbox rückgängig nachricht zurückholen",
     },
     SettingSearchEntry {
         tab: SettingsTab::DevicesE2eeTrust,

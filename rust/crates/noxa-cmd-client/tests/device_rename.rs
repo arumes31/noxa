@@ -6,15 +6,27 @@ mod support;
 
 use noxa_cmd_client::bridge::ClientUiBridge;
 use noxa_netproto::{
-    DEVICE_ACTION_RENAME, DeviceInfo, DeviceRequest, DeviceResult, Frame, MSG_DEVICE_REQUEST,
-    MSG_DEVICE_RESULT, decode, encode,
+    DEVICE_ACTION_LIST, DEVICE_ACTION_RENAME, DeviceInfo, DeviceRequest, DeviceResult, Frame,
+    MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, decode, encode,
 };
-use noxa_ui::{LinkedDeviceEntry, ToastTone, UiAction};
+use noxa_ui::{SettingsTab, ToastTone, UiAction};
 use support::{Reply, TestClient};
 
 /// Renames what it is asked to, or answers for the device "other".
 fn server_answer(frame: &Frame) -> Frame {
     let req = decode::<DeviceRequest>(Some(frame)).unwrap();
+    if req.action == DEVICE_ACTION_LIST {
+        let list = DeviceResult {
+            action: req.action,
+            devices: vec![DeviceInfo {
+                device_id: "phone".to_owned(),
+                name: "Phone".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        return encode(MSG_DEVICE_RESULT, &list).unwrap();
+    }
     let wrong = req.name == "Swapped";
     let device = DeviceInfo {
         device_id: if wrong {
@@ -47,12 +59,19 @@ async fn a_device_gets_the_name_that_the_server_confirms_for_it() {
     let (server, _) = client.connect(|_| {}).await;
     let reply = Reply::With(Box::new(server_answer));
     server.script.on(MSG_DEVICE_REQUEST, reply);
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::OpenSettings(SettingsTab::DevicesE2eeTrust));
+    client
+        .until("the device list", 10, |b| {
+            b.ui_state()
+                .settings_draft
+                .linked_devices
+                .iter()
+                .any(|d| d.device_id == "phone")
+        })
+        .await;
     let draft = &mut client.bridge.ui_state_mut().settings_draft;
-    draft.linked_devices = vec![LinkedDeviceEntry {
-        device_id: "phone".to_owned(),
-        label: "Phone".to_owned(),
-        ..Default::default()
-    }];
     draft.device_rename = Some(("phone".to_owned(), "Kitchen".to_owned()));
     let label = |b: &ClientUiBridge| b.ui_state().settings_draft.linked_devices[0].label.clone();
     let rename = |name: &str| UiAction::RenameDevice {

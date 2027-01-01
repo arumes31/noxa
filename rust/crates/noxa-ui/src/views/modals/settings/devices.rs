@@ -3,6 +3,7 @@
 use egui::{CornerRadius, Ui};
 
 use noxa_client::app::ContactVerification;
+use noxa_client::e2ee::DeviceWarning;
 
 use super::{SETTINGS_FEATURES, setting_row, setting_row_gated};
 use crate::model::{
@@ -11,13 +12,38 @@ use crate::model::{
 };
 use crate::theme::Theme;
 use crate::widgets::{
-    BadgeTone, ButtonVariant, badge_pill, button, text_input_with_width, toggle_switch,
+    BadgeTone, ButtonVariant, badge_pill, button, dropdown, text_input_with_width, toggle_switch,
 };
 
-/// The same words as `acct.otherKey` of the web app.
-const OTHER_KEY_WARNING: &str = "Warning: the server lists another key for this device than the one \
-    your account confirmed. Compare its number first. If it is the same, the device is fine and \
-    the server is wrong. Revoke the device only if its number differs.";
+/// The same words as `acct.otherKey` and `acct.hidden.*` of the web app.
+fn warning_text(warning: DeviceWarning) -> &'static str {
+    match warning {
+        DeviceWarning::OtherKey => {
+            "Warning: the server lists another key for this device than the one your account \
+             confirmed. Compare its number first. If it is the same, the device is fine and the \
+             server is wrong. Revoke the device only if its number differs."
+        }
+        DeviceWarning::Hidden => {
+            "This device was confirmed for your account and still receives your private messages, \
+             but the server does not list it. Revoke it if you do not know it."
+        }
+        DeviceWarning::HiddenUnclear => {
+            "This device was confirmed for your account, but the server does not list it. The \
+             signed device directory could not be loaded, so this device may still receive your \
+             private messages. Open this page again later. Revoke the device if you do not know it."
+        }
+        DeviceWarning::HiddenRekeyed => {
+            "This device was confirmed for your account. The server now lists it with another key. \
+             Revoke it if you did not set it up again."
+        }
+        DeviceWarning::HiddenGone => {
+            "This device was confirmed for your account. The server no longer lists it and shows \
+             no signed removal, so contacts may still send to it. If you removed it, or did not \
+             use it for half a year, revoke it here to finish that. If you still use this device, \
+             do not revoke it."
+        }
+    }
+}
 
 fn own_key_warning_text(number: &str) -> String {
     format!(
@@ -34,10 +60,12 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
     s.allow_plaintext = def.allow_plaintext;
     s.hide_chat_activity = def.hide_chat_activity;
     s.link_previews = def.link_previews;
+    s.chat_undo_seconds = def.chat_undo_seconds;
 }
 
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &mut Vec<UiAction>) {
     let c = &theme.colors;
+    let copying = &state.history_copy;
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
 
@@ -161,6 +189,18 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             .wrap(),
         );
     }
+    if draft.hidden_devices_unknown {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "The devices you confirmed earlier cannot be read on this device. Check on \
+                     another device whether the list is complete.",
+                )
+                .color(c.danger),
+            )
+            .wrap(),
+        );
+    }
     // Only a device that is confirmed itself, by its own check, compares numbers:
     // a new one would show a foreign number where the user looks for its own.
     let may_compare = draft.own_key_warning.is_none()
@@ -197,8 +237,8 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                         if dev.verified {
                             badge_pill(ui, theme, "Verified", BadgeTone::Success);
                         }
-                        if dev.other_key {
-                            badge_pill(ui, theme, "Other key", BadgeTone::Danger);
+                        if dev.warning.is_some() {
+                            badge_pill(ui, theme, "Warning", BadgeTone::Danger);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !dev.is_current
@@ -206,7 +246,9 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             {
                                 revoke_id = Some(dev.device_id.clone());
                             }
-                            if button(ui, theme, "Rename", ButtonVariant::Ghost).clicked() {
+                            if dev.warning.is_none()
+                                && button(ui, theme, "Rename", ButtonVariant::Ghost).clicked()
+                            {
                                 rename = Some((dev.device_id.clone(), safe_label.clone()));
                             }
                             // The number shows only in the dialog: here it could
@@ -221,16 +263,59 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                                     dev.device_id.clone(),
                                     safe_label.clone(),
                                     safe_fp.clone(),
-                                    match (dev.other_key, dev.verified) {
-                                        (true, _) => ContactVerification::Changed,
+                                    match (dev.warning, dev.verified) {
+                                        (Some(_), _) => ContactVerification::Changed,
                                         (_, true) => ContactVerification::Verified,
                                         _ => ContactVerification::Unverified,
                                     },
                                 ));
                             }
+                            // Only to a device whose key this account signed.
+                            if dev.verified
+                                && dev.warning.is_none()
+                                && !dev.is_current
+                                && may_compare
+                                && copying.is_none()
+                            {
+                                let menu = button(ui, theme, "Copy history", ButtonVariant::Ghost);
+                                let menu = egui::Popup::menu(&menu)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClick);
+                                menu.show(|ui| {
+                                    ui.set_max_width(260.0);
+                                    ui.label(
+                                        "Your direct messages on this computer are encrypted for \
+                                         that device only. Which messages?",
+                                    );
+                                    for (label, days) in [
+                                        ("Last 7 days", 7),
+                                        ("Last 30 days", 30),
+                                        ("Last 90 days", 90),
+                                        ("Everything", -1),
+                                    ] {
+                                        if ui.button(label).clicked() {
+                                            actions.push(UiAction::CopyHistoryToDevice {
+                                                device_id: dev.device_id.clone(),
+                                                days,
+                                            });
+                                        }
+                                    }
+                                });
+                            }
                         });
                     });
-                    if let Some((_, name)) = rename.as_mut().filter(|(id, _)| *id == dev.device_id)
+                    if let Some((_, sent, total)) =
+                        copying.as_ref().filter(|(id, ..)| *id == dev.device_id)
+                    {
+                        let text = if *total == 0 {
+                            "Copying history…".to_owned()
+                        } else {
+                            format!("Copying history… {sent}/{total}")
+                        };
+                        ui.label(egui::RichText::new(text).color(c.text_dim));
+                    }
+                    if let Some((_, name)) = rename
+                        .as_mut()
+                        .filter(|(id, _)| dev.warning.is_none() && *id == dev.device_id)
                     {
                         let mut done = false;
                         ui.horizontal(|ui| {
@@ -264,10 +349,10 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             rename = None;
                         }
                     }
-                    if dev.other_key {
+                    if let Some(warning) = dev.warning {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(OTHER_KEY_WARNING).color(c.danger),
+                                egui::RichText::new(warning_text(warning)).color(c.danger),
                             )
                             .wrap(),
                         );
@@ -286,6 +371,31 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         |ui| {
             if button(ui, theme, "Link a device...", ButtonVariant::Secondary).clicked() {
                 actions.push(UiAction::DeviceLink(DeviceLinkAction::Open));
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Undo send window",
+        "How long a text message waits before it is sent. Applies to channels, the server chat and \
+         direct messages. Attachments and recordings are sent immediately.",
+        |ui| {
+            if dropdown(
+                ui,
+                theme,
+                "set-undo-send",
+                &mut s.chat_undo_seconds,
+                &[0, 5, 10, 30],
+                |seconds| match seconds {
+                    0 => "Off",
+                    5 => "5 seconds",
+                    10 => "10 seconds",
+                    30 => "30 seconds",
+                    _ => "Custom",
+                },
+            ) {
+                draft.dirty = true;
             }
         },
     );

@@ -69,6 +69,7 @@ export const DEFAULTS = Object.freeze({
     // Social
     contacts: [], // [{uid, name, note}]
     notes: {}, // unique ID -> private note
+    toldDevices: {}, // warning about an own device -> when it was last told (Unix seconds)
 });
 
 let cache = null;

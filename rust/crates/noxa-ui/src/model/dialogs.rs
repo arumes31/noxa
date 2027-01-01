@@ -316,6 +316,8 @@ pub enum DialogState {
     DeviceLink,
     /// Contents in `UiState::channel_access`.
     ChannelAccess,
+    /// Contents in `ServerTabState::outbox`.
+    Outbox,
 }
 
 /// Visual tone for toast notifications.

@@ -30,7 +30,9 @@ mod invite_links;
 mod live_server_tests;
 mod moderation;
 mod notifications;
+mod outbox;
 mod own_status;
+mod own_video;
 mod polls;
 mod presence;
 mod previews;
@@ -39,6 +41,7 @@ mod reconnect;
 mod roles;
 mod saved_messages;
 mod settings;
+mod share_picker;
 mod speech;
 mod subscriptions;
 mod tabs;
@@ -54,6 +57,7 @@ mod voice_video;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use noxa_authorization::Role;
 use noxa_client::app::{App, AppConfig};
@@ -69,8 +73,9 @@ use noxa_client::ratchet::RatchetRecord;
 use noxa_client::runtime::EventSink;
 use noxa_client::settings::Settings;
 use noxa_client::tofu::KnownServers;
+use noxa_client_media::Slot;
 use noxa_client_updater::{ReconnectCoordinator, RestartHooks, UpdateInfo, UpdaterEngine};
-use noxa_client_video::CodecBackend;
+use noxa_client_video::{CameraBackend, CodecBackend};
 use noxa_ui::{
     ActiveCallState, ChatMessageItem, ConversationKey, DialogState, NoxaUiShell, OlderMessages,
     SettingsDraft, Theme, ToastTone, UiAction, UiState, UpdaterPhase, sanitize_display_text,
@@ -93,12 +98,12 @@ pub use events::{
 
 use events::wake_repaint;
 use helpers::{redact_deep_link_target, shorten_uid};
+pub use own_video::{OwnVideo, SoundSink, VideoSink};
 pub use reconnect::UpdateSession;
 use settings::supported_hotkey_settings;
 use updater::UpdateRestart;
 pub use voice_session::AudioStarter;
 use voice_session::{Command as VoiceCommand, VoiceManager, VoiceSetup};
-pub use voice_share::{VideoSink, VideoSource};
 
 // The names say what the user confirms; it is chance that all of them delete.
 #[allow(clippy::enum_variant_names)]
@@ -127,11 +132,16 @@ enum PendingConfirmAction {
     OpenInvite(invite_links::Invite),
     /// Leaves the voice channel for a private call.
     StartCall {
+        camera: Option<Instant>,
         target: String,
         conversation: String,
     },
     AcceptCall {
         call_id: String,
+    },
+    /// Ends the own camera or screen while others are there.
+    StopVideo {
+        slot: Slot,
     },
     TrustContactKey {
         request_id: String,
@@ -139,6 +149,12 @@ enum PendingConfirmAction {
     SecureRecovery {
         tab_id: String,
         cancel: bool,
+    },
+    /// Takes a message out of the outbox that may have arrived.
+    RemoveUndelivered {
+        edit: bool,
+        tab_id: String,
+        id: String,
     },
     /// Sends a picture whose details could not be removed.
     SendWithDetails {
@@ -175,6 +191,8 @@ pub struct BridgeConfig {
     pub file_dialogs: Option<Arc<dyn noxa_client_win32::FileDialogs>>,
     /// Opens the microphone and speakers; the Windows devices by default.
     pub audio_starter: Option<AudioStarter>,
+    /// The Windows cameras by default.
+    pub camera_backend: Arc<dyn CameraBackend>,
     /// Encodes and decodes video.
     pub video_codecs: Arc<dyn CodecBackend>,
     /// Voice only through TURN relays.
@@ -210,6 +228,7 @@ impl BridgeConfig {
             e2ee_hooks: None,
             file_dialogs: None,
             audio_starter: None,
+            camera_backend: noxa_client_win32::default_camera_backend(),
             video_codecs: noxa_client_win32::default_codec_backend(),
             voice_relay_only: false,
         }
@@ -315,6 +334,13 @@ pub struct ClientUiBridge {
     balloon_notifier: Arc<BalloonNotifier>,
     login_password_store: Option<LoginPasswordStore>,
     native_capture: Arc<dyn NativeCaptureBackend>,
+    cameras: Arc<dyn CameraBackend>,
+    video_codecs: Arc<dyn CodecBackend>,
+    /// A video call was asked for; the camera starts once it is answered.
+    camera_for_call: Option<Instant>,
+    /// What the camera was last started with.
+    camera_used: Option<Settings>,
+    low_bandwidth_told: bool,
     audio_cues: AudioCueResolver,
     audio_playback: Arc<dyn AudioPlaybackBackend>,
     updater: Option<Arc<UpdaterEngine>>,
@@ -442,6 +468,7 @@ pub struct ClientUiBridge {
     clipboard_last_copied: Option<String>,
     in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
     chat_tools: chat_tools::ChatTools,
+    outbox: outbox::Outbox,
     voice: VoiceManager,
     /// What the running microphone test was started with
     /// `(capture_device_id, playback_device_id, echo_cancellation, noise_suppression)`.
@@ -450,6 +477,10 @@ pub struct ClientUiBridge {
     shown_call: Option<String>,
     /// How loud the shared sounds are, as told to the voice session last.
     stage_gains: HashMap<String, f32>,
+    /// The stream shown large, as told to it last.
+    stage_focus: Option<voice_video::Key>,
+    share_scan: share_picker::PickerScan,
+    shared_options: noxa_ui::ScreenSharePickerState,
     /// The channel this user asked to join, in which tab and when.
     join_intent: Option<(String, i64, std::time::Instant)>,
     /// The safety number of the running call while a dialog shows it.
@@ -829,6 +860,11 @@ impl ClientUiBridge {
             balloon_notifier,
             login_password_store,
             native_capture,
+            cameras: cfg.camera_backend,
+            video_codecs: cfg.video_codecs,
+            camera_for_call: None,
+            camera_used: None,
+            low_bandwidth_told: initial_settings.low_bandwidth,
             audio_cues: cfg.audio_cues,
             audio_playback: cfg.audio_playback,
             updater: cfg.updater,
@@ -938,10 +974,14 @@ impl ClientUiBridge {
             clipboard_last_copied: None,
             in_flight_tasks: Vec::new(),
             chat_tools: chat_tools::ChatTools::new(cfg.file_dialogs),
+            outbox: outbox::Outbox::default(),
             voice,
             tested: None,
             shown_call: None,
             stage_gains: HashMap::new(),
+            stage_focus: None,
+            share_scan: share_picker::PickerScan::default(),
+            shared_options: Default::default(),
             join_intent: None,
             comparing_call: None,
             ptt_pointer: false,
@@ -1163,6 +1203,7 @@ impl ClientUiBridge {
     /// Returns the number of processed events.
     pub fn drain_events(&mut self) -> usize {
         self.in_flight_tasks.retain(|h| !h.is_finished());
+        self.start_outbox();
         self.poll_periodic_update_check();
         self.poll_update_startup();
         self.poll_forwarded_launches();
@@ -1218,6 +1259,7 @@ impl ClientUiBridge {
         self.pump_cues();
         self.watch_push_to_talk();
         self.poll_voice();
+        self.poll_share_picker();
         // After the voice: it says whether a call still rings.
         self.pump_focus();
         self.watch_mic_check();

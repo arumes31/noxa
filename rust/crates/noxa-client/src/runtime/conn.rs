@@ -1341,6 +1341,13 @@ impl ConnManager {
         emit
     }
 
+    /// Whether the server waits until its rules are accepted.
+    #[must_use]
+    pub fn rules_pending(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.rules_pending
+    }
+
     /// Captures the authenticated `(addr, fingerprint, x25519_pub)` binding
     /// for offline outbox isolation (`rememberOutboxServer`).
     pub fn remember_outbox_server(&self) {

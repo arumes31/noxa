@@ -108,7 +108,7 @@ test("a damaged pin is restored only by the key that the ID is derived from", as
     assert.deepEqual(restored.signingKey, first);
     assert.deepEqual(restored.newDevices.map(d => d.deviceID), ["desk"]);
     assert.deepEqual((await open().devicesOf(uid)).newDevices.map(d => d.deviceID), ["desk"], "also after a restart");
-    await dm.acknowledgeDevices(uid);
+    await dm.acknowledgeDevices(uid, restored);
     const known = await open().devicesOf(uid);
     assert.deepEqual([known.restored, known.newDevices], [false, []]);
 

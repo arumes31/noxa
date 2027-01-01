@@ -2,29 +2,31 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{
     Color32, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId,
     accesskit::Role, vec2,
 };
+use noxa_client::e2ee::DeviceWarning;
 use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus, validate_settings};
 use noxa_ui::{
     ANIMATION_FPS, ActiveCallState, AdminRoleEntry, AdminTab, AnimationClock, AttachmentItem,
     AuditLogEntry, BanEntry, BlockedPerson, ButtonVariant, CenterViewMode, ChannelKind,
-    ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ComposerScope, ConfirmDialogState,
-    ConnectionQuality, DeliveryReceipt, DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep,
-    DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkedDeviceEntry, LocalIdentityItem,
-    MAX_TOASTS, MemberEntry, ModerationDialog, ModerationKind, ModerationRights,
-    NativeHotkeyCapture, NoxaUiShell, OwnStatus, PokeDialog, PollItem, PollOptionItem,
-    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE,
-    SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState,
-    SpeechLocale, StageLayout, StatusDialog, StatusExpiry, StreamQuality, StreamWatch, Theme,
-    ThemeId, ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim,
-    UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry,
-    alternate_ease_in_out, build_font_definitions, button, css_filter_brightness_saturate,
-    find_sound_cue, find_speech_cue, format_stream_stats, icon_button, is_safe_http_url,
-    paint_icon, parse_hex_color, redact_error_secrets, sanitize_display_text, search_input,
-    server_initial,
+    ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerScope,
+    ConfirmDialogState, ConnectionQuality, ConversationKey, DEVICE_LINK_UNKNOWN, DeliveryReceipt,
+    DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep, DialogState, DmConversationItem,
+    E2eeBadgeState, Icon, LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS, MemberEntry,
+    ModerationDialog, ModerationKind, ModerationRights, NativeHotkeyCapture, NoxaUiShell,
+    OutboxItem, OutboxState, OwnStatus, PokeDialog, PollItem, PollOptionItem, PresenceStatus,
+    ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN,
+    SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState, SpeechLocale,
+    StageLayout, StatusDialog, StatusExpiry, StreamQuality, StreamWatch, Theme, ThemeId,
+    ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase,
+    VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
+    build_font_definitions, button, css_filter_brightness_saturate, find_sound_cue,
+    find_speech_cue, format_stream_stats, icon_button, is_safe_http_url, paint_icon,
+    parse_hex_color, redact_error_secrets, sanitize_display_text, search_input, server_initial,
 };
 
 fn raw_input_sized(width: f32, height: f32) -> RawInput {
@@ -236,6 +238,19 @@ fn sample_workspace_state(message_count: usize) -> UiState {
             ptt_active: false,
             camera_on: true,
             screen_sharing: true,
+            camera_busy: false,
+            screen_busy: false,
+            live: true,
+            share: Some(noxa_ui::OwnShareStatus {
+                source: "Display 1".to_owned(),
+                width: 1920,
+                height: 1080,
+                fps: 29.7,
+                bitrate_bps: 4_200_000,
+                viewers: vec!["Ann".to_owned(), "Bob".to_owned()],
+                viewer_count: Some(3),
+                ..Default::default()
+            }),
             low_bandwidth: false,
             recording_active: true,
             safety_number: Some("12345 67890 54321".to_owned()),
@@ -602,7 +617,7 @@ fn headless_renders_workspace_10k_messages_dm_stage_and_all_modals() {
         fingerprint: "ED25519:abcd1234".to_owned(),
         is_current: false,
         verified: true,
-        other_key: true,
+        warning: Some(DeviceWarning::OtherKey),
         last_seen: "Just now".to_owned(),
     });
     state.dialog = DialogState::Settings;
@@ -1905,6 +1920,34 @@ fn pokes_collect_in_one_popup_above_other_dialogs() {
 }
 
 #[test]
+fn a_new_device_of_a_contact_shows_only_in_the_chat_with_them() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    let srv = &mut state.servers[state.active_server_idx];
+    srv.center_mode = CenterViewMode::DirectMessages;
+    srv.active_call = None;
+    srv.dm_conversations = vec![DmConversationItem {
+        id: "uid-bob".to_owned(),
+        peer_uid: "uid-bob".to_owned(),
+        title: "Bob".to_owned(),
+        ..Default::default()
+    }];
+    srv.active_dm_id = Some("uid-bob".to_owned());
+    let text = "Bob added a new device. It receives your new messages. If you doubt it, ask them in another way.";
+    for (uid, shown) in [("uid-eve", false), ("uid-bob", true)] {
+        let srv = &mut state.servers[state.active_server_idx];
+        srv.contact_new_devices.insert(uid.to_owned(), Vec::new());
+        let input = raw_input_sized(1400.0, 900.0);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+        assert_eq!(find_ak_node_rect(&out, text).is_some(), shown, "{uid}");
+    }
+    let actions = click_label(&ctx, &mut shell, &mut state, "Dismiss");
+    assert!(actions.contains(&UiAction::DismissNewDevices("uid-bob".to_owned())));
+}
+
+#[test]
 fn announcement_banner_shows_the_full_text_until_dismissed() {
     let text = format!("Maintenance {}", "tonight ".repeat(40).trim_end());
     for mode in [
@@ -2884,7 +2927,7 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         last_seen: "just now".to_owned(),
         is_current: false,
         verified: false,
-        other_key: false,
+        warning: None,
     });
     state.settings_draft.linked_devices.push(LinkedDeviceEntry {
         device_id: "this-device".to_owned(),
@@ -4033,7 +4076,6 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
         id: "{0.0.1}.{mic}".to_owned(),
         name: "USB Studio Mic".to_owned(),
     }];
-    state.settings_draft.camera_devices = vec!["HD Webcam".to_owned()];
 
     // 1. Appearance tab: Window opacity slider, UI font size slider (accessible names),
     //    invalid accent blocks Save/Apply without closing or discarding edits.
@@ -5343,6 +5385,74 @@ fn moderation_dialog_returns_reason_and_duration_and_the_block_list_removes_peop
 }
 
 #[test]
+fn the_outbox_offers_to_undo_to_retry_and_to_queue() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let item = |id: &str, state, due_at, conversation| OutboxItem {
+        id: id.to_owned(),
+        conversation,
+        destination: "#general".to_owned(),
+        text: "hello".to_owned(),
+        reply_to_id: 0,
+        state,
+        error: String::new(),
+        due_at,
+    };
+    let srv = state.active_server_mut().unwrap();
+    let here = srv.visible_conversation();
+    let later = now.as_millis() as i64 + 30_000;
+    srv.outbox = vec![item("held", OutboxState::Held, later, here)];
+    let cancel = |id: &str, edit| {
+        let id = id.to_owned();
+        UiAction::ChatTool(ChatToolAction::CancelOutbox { id, edit })
+    };
+    let actions = click_label(&ctx, &mut shell, &mut state, "Undo");
+    assert!(actions.contains(&cancel("held", true)));
+    let actions = click_label(&ctx, &mut shell, &mut state, "Outbox (1)");
+    assert!(actions.contains(&UiAction::ChatTool(ChatToolAction::OpenOutbox)));
+
+    // Another conversation: no editing, as the text would land in the wrong place.
+    let elsewhere = ConversationKey::Direct("eve".to_owned());
+    state.active_server_mut().unwrap().outbox =
+        vec![item("lost", OutboxState::Uncertain, 0, elsewhere)];
+    state.dialog = DialogState::Outbox;
+    let actions = click_label(&ctx, &mut shell, &mut state, "Retry");
+    let retry = ChatToolAction::SendOutbox("lost".to_owned());
+    assert!(actions.contains(&UiAction::ChatTool(retry)));
+    let actions = click_label(&ctx, &mut shell, &mut state, "Remove message");
+    assert!(actions.contains(&cancel("lost", false)));
+
+    // Under an earlier certificate it can only be read, copied and removed.
+    let here = state.active_server().unwrap().visible_conversation();
+    state.active_server_mut().unwrap().outbox =
+        vec![item("old", OutboxState::OldCertificate, 0, here)];
+    let actions = click_label(&ctx, &mut shell, &mut state, "Copy");
+    assert!(actions.contains(&UiAction::CopyText("hello".to_owned())));
+    let frame = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, frame, 0.5);
+    assert!(find_ak_node_rect(&out, "Remove message").is_some());
+    for missing in ["Send now", "Retry", "Edit"] {
+        assert!(find_ak_node_rect(&out, missing).is_none(), "{missing}");
+    }
+
+    // The offer to queue a text appears only while the server is away.
+    state.dialog = DialogState::None;
+    let srv = state.active_server_mut().unwrap();
+    srv.outbox.clear();
+    srv.composer_text = "later".to_owned();
+    srv.send_error = Some("not connected".to_owned());
+    let frame = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, frame, 0.5);
+    assert!(find_ak_node_rect(&out, "Queue when online").is_none());
+    state.active_server_mut().unwrap().connected = false;
+    let actions = click_label(&ctx, &mut shell, &mut state, "Queue when online");
+    assert!(actions.contains(&UiAction::ChatTool(ChatToolAction::QueueWhenOnline)));
+}
+
+#[test]
 fn status_dialog_offers_only_what_is_allowed_and_sends_text_and_end() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
@@ -5725,6 +5835,46 @@ fn a_wrong_key_for_this_device_is_a_warning_and_stops_every_comparison() {
 }
 
 #[test]
+fn history_is_offered_only_to_a_confirmed_device_and_once_at_a_time() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::DevicesE2eeTrust;
+    let device = |id: &str, is_current, verified| LinkedDeviceEntry {
+        device_id: id.to_owned(),
+        label: id.to_owned(),
+        is_current,
+        verified,
+        ..Default::default()
+    };
+    let offered = |shell: &mut NoxaUiShell, state: &mut UiState| {
+        let input = || raw_input_sized(1400.0, 900.0);
+        let _ = run_shell_frame(&ctx, shell, state, input(), 0.5);
+        let (out, _) = run_shell_frame(&ctx, shell, state, input(), 0.5);
+        find_ak_node_rect(&out, "Copy history").is_some()
+    };
+    for (own, phone) in [(true, false), (false, true)] {
+        state.settings_draft.linked_devices =
+            vec![device("desktop", true, own), device("phone", false, phone)];
+        assert!(!offered(&mut shell, &mut state));
+    }
+    state.settings_draft.linked_devices =
+        vec![device("desktop", true, true), device("phone", false, true)];
+    click_label(&ctx, &mut shell, &mut state, "Copy history");
+    let acts = click_label(&ctx, &mut shell, &mut state, "Last 30 days");
+    assert!(acts.iter().any(
+        |a| matches!(a, UiAction::CopyHistoryToDevice { device_id, days: 30 } if device_id == "phone")
+    ));
+    state.history_copy = Some(("phone".to_owned(), 1, 3));
+    assert!(!offered(&mut shell, &mut state));
+    let input = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    assert!(find_ak_node_rect(&out, "Copying history… 1/3").is_some());
+}
+
+#[test]
 fn a_device_is_renamed_in_its_row() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
@@ -5779,7 +5929,7 @@ fn a_device_listed_with_another_key_can_be_compared_but_never_confirmed() {
             ..device("desktop")
         },
         LinkedDeviceEntry {
-            other_key: true,
+            warning: Some(DeviceWarning::OtherKey),
             ..device("phone")
         },
     ];
@@ -5791,8 +5941,22 @@ fn a_device_listed_with_another_key_can_be_compared_but_never_confirmed() {
     let out = frame(&mut shell, &mut state);
     let warning = "Warning: the server lists another key for this device than the one your account confirmed. Compare its number first. If it is the same, the device is fine and the server is wrong. Revoke the device only if its number differs.";
     assert!(find_ak_node_rect(&out, warning).is_some());
-    let compare = find_ak_node_rect(&out, "Compare number").expect("Compare number");
-    let _ = click_at(&ctx, &mut shell, &mut state, compare.center(), size);
+    // The list can be below the visible part of the page: no click by position.
+    let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    let (compare, _) = nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Compare number"))
+        .expect("Compare number");
+    let mut press = raw_input_sized(size.0, size.1);
+    press.events.push(Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *compare,
+            data: None,
+        },
+    ));
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, press, 0.016);
     let out = frame(&mut shell, &mut state);
     assert!(find_ak_node_rect(&out, "ABCD-1234").is_some());
     assert!(find_ak_node_rect(&out, "Mark Verified").is_none());
@@ -5896,8 +6060,44 @@ fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
             let _ = run_shell_frame(ctx, shell, ws, esc, 0.016);
         };
 
+    let menu = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    let call = find_ak_node_rect(&menu, "Start call").unwrap();
+    let (_, calls) = click_at(&ctx, &mut shell, &mut ws, call.center(), sz);
+    assert!(calls.contains(&UiAction::StartPrivateCall {
+        peer_uid: other_uid.clone(),
+        video: false
+    }));
+    let menu = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    let add = find_ak_node_rect(&menu, "Add contact").unwrap();
+    let (_, contacts) = click_at(&ctx, &mut shell, &mut ws, add.center(), sz);
+    assert!(contacts.contains(&UiAction::AddContact(other_uid.clone())));
+
     // 1. Unknown/default rights: Block, Kick from channel, Kick from server, and Ban are shown.
     let menu_out = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    let dm = find_ak_node_rect(&menu_out, "Send private message").unwrap();
+    let info = find_ak_node_rect(&menu_out, "Client info").unwrap();
+    let voice = find_ak_node_rect(&menu_out, "Mute voice").unwrap();
+    let share = find_ak_node_rect(&menu_out, "Reset share volume").unwrap();
+    assert!(
+        dm.bottom() <= info.top() && info.bottom() < voice.top() && voice.bottom() < share.top()
+    );
+    assert!(share.right() <= dm.right());
+    let (_, audio) = click_at(&ctx, &mut shell, &mut ws, voice.center(), sz);
+    assert!(
+        audio.contains(&UiAction::Voice(noxa_ui::VoiceAction::SetUserMuted {
+            unique_id: other_uid.clone(),
+            muted: true,
+        })),
+        "{audio:?}"
+    );
+    let (_, reset) = click_at(&ctx, &mut shell, &mut ws, share.center(), sz);
+    assert!(
+        reset.contains(&UiAction::Voice(noxa_ui::VoiceAction::SetShareVolume {
+            unique_id: other_uid.clone(),
+            percent: 100,
+        })),
+        "{reset:?}"
+    );
     let block_rect = find_ak_node_rect(&menu_out, "Block").expect("Block item in member menu");
     assert!(find_ak_node_rect(&menu_out, "Kick from channel").is_some());
     assert!(find_ak_node_rect(&menu_out, "Kick from server").is_some());
@@ -5924,6 +6124,8 @@ fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
 
     let menu_out = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
     let ban_rect = find_ak_node_rect(&menu_out, "Ban").expect("Ban item in member menu");
+    let last = find_ak_node_rect(&menu_out, "Copy unique ID").unwrap();
+    assert!(last.bottom() <= sz.1, "last menu row {last:?}");
     let (_, ban_acts) = click_at(&ctx, &mut shell, &mut ws, ban_rect.center(), sz);
     assert!(
         ban_acts.contains(&UiAction::BanMember {
@@ -6008,6 +6210,8 @@ fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
     //    Block, Unblock, Kick from channel, Kick from server, or Ban.
     ws.servers[0].moderation_rights = None;
     let self_menu = right_click_member(&ctx, &mut shell, &mut ws, &self_row_label);
+    assert!(find_ak_node_rect(&self_menu, "Mute voice").is_none());
+    assert!(find_ak_node_rect(&self_menu, "Start call").is_none());
     assert!(
         find_ak_node_rect(&self_menu, "Member info").is_some()
             && find_ak_node_rect(&self_menu, "Copy user ID").is_some(),
@@ -7933,19 +8137,23 @@ fn a_new_device_is_approved_by_its_number_and_never_by_enter() {
         find_ak_node_rect(&out, label)
     };
     assert!(shown(&mut state, &mut shell, "Expires in 90 s").is_some());
+    let not_shared = "Do not do this while you share your screen: who sees the code can use it.";
+    assert!(shown(&mut state, &mut shell, not_shared).is_some());
     assert!(shown(&mut state, &mut shell, "ABCD-EFGH").is_none());
     assert!(click_label(&ctx, &mut shell, &mut state, "Show code").is_empty());
     assert!(shown(&mut state, &mut shell, "ABCD-EFGH").is_some());
 
     // A device asks: the window passes on the number that it shows.
     let number = "11111 22222 33333 44444 55555".to_owned();
-    state.device_link.step = DeviceLinkStep::Claimed {
-        number: number.clone(),
-        deciding: false,
-    };
+    state.device_link.step = DeviceLinkStep::claimed(number.clone());
     let lines = "11111 22222 33333 44444\n55555";
     assert!(shown(&mut state, &mut shell, lines).is_some());
     let approve = asked(DeviceLinkAction::Approve(number));
+    // Not at once: a click meant for something else approves nobody.
+    assert!(click_label(&ctx, &mut shell, &mut state, "Approve").is_empty());
+    let mut later = raw_input_sized(size.0, size.1);
+    later.time = Some(ctx.input(|i| i.time) + 1.1);
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, later, 0.5);
     assert_eq!(
         click_label(&ctx, &mut shell, &mut state, "Approve"),
         approve
@@ -7992,6 +8200,11 @@ fn a_new_device_is_approved_by_its_number_and_never_by_enter() {
     // Escape closes the window and leads back to where it was opened.
     let _ = press(&mut state, Key::Escape);
     assert_eq!(state.dialog, DialogState::Settings);
+
+    // Without an answer the window says where to look.
+    state.dialog = DialogState::DeviceLink;
+    state.device_link.step = DeviceLinkStep::Unknown;
+    assert!(shown(&mut state, &mut shell, DEVICE_LINK_UNKNOWN).is_some());
 }
 
 #[test]
@@ -8060,4 +8273,155 @@ fn stage_tiles_offer_show_and_dismiss_streams() {
     // A private call shows everything; there is nothing to choose.
     tile(&mut state, StreamWatch::Direct);
     assert_eq!(frame(&mut state).0, [false; 4]);
+    // Nor about what the user shows.
+    tile(&mut state, StreamWatch::Own);
+    assert_eq!(frame(&mut state).0, [false; 4]);
+}
+
+#[test]
+fn the_camera_button_waits_while_the_camera_starts() {
+    let size = (1400.0, 900.0);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.servers[0].center_mode = CenterViewMode::Stage;
+    for busy in [false, true] {
+        state.servers[0].active_call.as_mut().unwrap().camera_busy = busy;
+        let raw = raw_input_sized(size.0, size.1);
+        run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+        for button in ["Camera On", "Turn camera off"] {
+            let at = find_ak_node_rect(&out, button).expect(button).center();
+            let (_, actions) = click_at(&ctx, &mut shell, &mut state, at, size);
+            let pressed = actions.contains(&UiAction::ToggleCamera);
+            assert_eq!(pressed, !busy, "{button}, busy: {busy}");
+        }
+    }
+}
+
+#[test]
+fn the_stage_says_what_is_shared_and_lets_it_change() {
+    for size in [(960.0, 720.0), (1400.0, 900.0)] {
+        check_share_controls(size);
+    }
+}
+
+fn check_share_controls(size: (f32, f32)) {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.servers[0].center_mode = CenterViewMode::Stage;
+    let call = state.servers[0].active_call.as_ref().unwrap();
+    assert_eq!(
+        call.share.as_ref().unwrap().summary(),
+        "1920 × 1080 · 30 FPS · 4.20 Mbit/s · No sound · Watching: 3 (Ann, Bob)"
+    );
+    let raw = raw_input_sized(size.0, size.1);
+    run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+    for (button, wanted) in [
+        ("Change source or quality", UiAction::ChangeScreenShare),
+        ("Stop sharing", UiAction::ToggleScreenShare),
+    ] {
+        let at = find_ak_node_rect(&out, button).expect(button).center();
+        let (_, actions) = click_at(&ctx, &mut shell, &mut state, at, size);
+        assert!(actions.contains(&wanted), "{actions:?}");
+    }
+}
+
+#[test]
+fn the_sound_of_a_share_is_muted_for_this_user_only() {
+    let size = (1400.0, 900.0);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.servers[0].center_mode = CenterViewMode::Stage;
+    state.servers[0].video_tiles[0].volume = Some(80);
+    let raw = raw_input_sized(size.0, size.1);
+    run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let at = find_ak_node_rect(&out, "Volume of this screen share").expect("the button");
+    click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+    let at = find_ak_node_rect(&out, "Mute for me").expect("the switch");
+    let (_, actions) = click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let wanted = UiAction::Voice(noxa_ui::VoiceAction::SetShareMuted {
+        unique_id: "u-alice".to_owned(),
+        muted: true,
+    });
+    assert!(actions.contains(&wanted), "{actions:?}");
+}
+
+#[test]
+fn the_viewers_list_says_who_is_live_and_who_watches() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    let srv = &mut state.servers[0];
+    srv.center_mode = CenterViewMode::Stage;
+    srv.stage_layout = StageLayout::Theater;
+    srv.stage_side_tab = noxa_ui::StageSideTab::Viewers;
+    srv.members[0].client_id = "a".to_owned();
+    srv.members[1].client_id = "b".to_owned();
+    srv.video_tiles.truncate(1);
+    srv.video_tiles[0].id = "a|screen".to_owned();
+    srv.video_tiles[0].viewers = vec!["b".to_owned()];
+    let raw = raw_input_sized(1400.0, 900.0);
+    run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+    find_ak_node_rect(&out, "Viewers (2)").expect("everybody in the channel");
+    find_ak_node_rect(&out, "WATCHING").expect("who watches");
+}
+
+#[test]
+fn the_screen_picker_asks_for_what_was_chosen() {
+    use noxa_client::desktop::AudioMode;
+    use noxa_client_video::quality::SharePreset;
+
+    let size = (1400.0, 900.0);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.dialog = DialogState::ScreenSharePicker;
+    let call = state.servers[0].active_call.as_mut().unwrap();
+    call.screen_sharing = false;
+    let picker = &mut state.screen_share_picker;
+    picker.sources = vec![noxa_ui::ScreenShareSourceItem {
+        id: "monitor:0".to_owned(),
+        title: "Screen 1".to_owned(),
+        is_display: true,
+        width: 1920,
+        height: 1080,
+        thumbnail_rgba: Some((16, 9, vec![255; 16 * 9 * 4])),
+        ..Default::default()
+    }];
+    picker.selected_source_id = Some("monitor:0".to_owned());
+    // A whole screen has no window whose sound could be taken.
+    picker.audio = AudioMode::Application;
+    picker.quality = SharePreset::Qhd;
+    picker.ceiling = 4_000_000;
+    let raw = raw_input_sized(size.0, size.1);
+    run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let at = find_ak_node_rect(&out, "Select an area").expect("the area");
+    click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let region = state.screen_share_picker.region.clone();
+    assert!(region.is_some());
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+    let at = find_ak_node_rect(&out, "Share").expect("the button");
+    let (_, actions) = click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let wanted = UiAction::StartScreenShare {
+        source_id: "monitor:0".to_owned(),
+        audio: AudioMode::None,
+        quality: SharePreset::Qhd,
+        ceiling: 4_000_000,
+        region,
+    };
+    assert!(actions.contains(&wanted), "{actions:?}");
+    assert_eq!(state.dialog, DialogState::None);
 }

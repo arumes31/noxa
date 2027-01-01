@@ -13,6 +13,7 @@ use noxa_client::app::App;
 use noxa_client::app::chat_attachments::{
     AttachmentMeta, MAX_CHAT_ATTACHMENT_BYTES, format_file_ref, split_file_ref,
 };
+use noxa_client::app::chat_tools::{ChatOutboxEntry, OutboxNotice};
 use noxa_client::ratchet::new_client_msg_id;
 use noxa_client_audio::{
     CaptureSettings, ChannelAudio, PlaybackSettings, Recording, VoiceNoteEvent, VoiceNotes,
@@ -31,6 +32,7 @@ use super::chat::{Mark, quote_reply};
 use super::encryption::EncryptionAnswer;
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::files::{decode_image, friendly_file_error};
+use super::outbox::Delivery;
 use super::{ClientUiBridge, PendingConfirmAction};
 use crate::picture_details::remove_picture_details;
 
@@ -259,6 +261,18 @@ pub enum ChatOutcome {
         result: Result<PathBuf, String>,
     },
     OpenedFile(Result<(), String>),
+    /// The outbox of a tab, or why it cannot be read.
+    Outbox {
+        tab_id: String,
+        listed: Result<Vec<ChatOutboxEntry>, String>,
+        /// Those for earlier certificates of the server, if they were read.
+        left: Option<Vec<ChatOutboxEntry>>,
+    },
+    OutboxNotice {
+        tab_id: String,
+        notice: OutboxNotice,
+    },
+    OutboxAnswer(Box<super::outbox::Answer>),
 }
 
 impl std::fmt::Debug for ChatOutcome {
@@ -561,6 +575,15 @@ impl ClientUiBridge {
                 self.change_settings(|s| s.skip_own_delete_confirm = true);
             }
             ChatToolAction::OpenDiscussions => self.open_discussions(),
+            ChatToolAction::OpenOutbox => self.ui_state.dialog = DialogState::Outbox,
+            ChatToolAction::QueueWhenOnline => self.queue_when_online(),
+            ChatToolAction::SendOutbox(id) => self.send_outbox(id),
+            ChatToolAction::CancelOutbox { id, edit } => {
+                if let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) {
+                    self.cancel_outbox(tab_id, id, edit, false);
+                }
+            }
+            ChatToolAction::ResetOutbox => self.reset_outbox(),
             ChatToolAction::Discussion { request, append } => self.discussion(*request, append),
         }
     }
@@ -624,7 +647,8 @@ impl ClientUiBridge {
                 // The user may look at something else by now; stay there.
                 let view = self.chat_tab_mut(&tab_id).map(|s| s.composer_scope);
                 let tab = tab_id.clone();
-                self.send_message_for_tab(tab, channel_id, dm_id, scope, text, reply_to_id);
+                let now = Delivery::Now;
+                self.send_message_for_tab(tab, channel_id, dm_id, scope, text, reply_to_id, now);
                 if let (Some(view), Some(srv)) = (view, self.chat_tab_mut(&tab_id))
                     && srv.composer_scope != view
                 {
@@ -802,6 +826,15 @@ impl ClientUiBridge {
             } => self.attachment_opened(tab_id, id, content, bytes),
             ChatOutcome::SavePath { tab_id, id, path } => self.save_to(&tab_id, &id, path),
             ChatOutcome::Saved { tab_id, id, result } => self.saved(&tab_id, &id, result),
+            ChatOutcome::Outbox {
+                tab_id,
+                listed,
+                left,
+            } => self.outcome_outbox(&tab_id, listed, left),
+            ChatOutcome::OutboxNotice { tab_id, notice } => {
+                self.outcome_outbox_notice(&tab_id, notice);
+            }
+            ChatOutcome::OutboxAnswer(answer) => self.outcome_outbox_answer(*answer),
             ChatOutcome::OpenedFile(result) => {
                 if let Err(error) = result {
                     self.push_toast("Open file", &error, ToastTone::Error);

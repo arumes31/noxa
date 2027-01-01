@@ -143,6 +143,19 @@ pub struct StatusExpiryRecord {
     pub expires_at: i64,
 }
 
+/// The screen or window that was shared last, to find it again.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharedSource {
+    pub window: bool,
+    /// Of the picker; windows get a new one each time.
+    pub id: String,
+    pub exe: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// One entry of the connect history (max 10, no passwords).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentServer {
@@ -400,12 +413,22 @@ pub struct Settings {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub user_notes: BTreeMap<String, String>,
+    /// When the user was last told of a warning about an own device, in Unix
+    /// seconds by server, number and kind of warning.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub told_device_warnings: BTreeMap<String, i64>,
     #[serde(
         default,
         deserialize_with = "deserialize_null_values",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub recent_channels: BTreeMap<String, Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_shared_source: Option<SharedSource>,
     pub auto_away_minutes: i32,
     pub auto_away_message: String,
     pub onboarding_done: bool,
@@ -652,7 +675,9 @@ pub fn default_settings() -> Settings {
         hide_chat_activity: false,
         hide_lobby_presence: false,
         user_notes: BTreeMap::new(),
+        told_device_warnings: BTreeMap::new(),
         recent_channels: BTreeMap::new(),
+        last_shared_source: None,
         auto_away_minutes: 15,
         auto_away_message: DEFAULT_AUTO_AWAY_MESSAGE.to_string(),
         onboarding_done: false,
@@ -1045,12 +1070,14 @@ where
 }
 
 /// Preserves fields owned by the native client (`mergeGoOwned`):
-/// `notification_snooze_until`, `recents`, `last_seen_version`, `active_identity`.
+/// `notification_snooze_until`, `recents`, `last_seen_version`, `active_identity`,
+/// `told_device_warnings`.
 pub fn merge_go_owned(cur: &Settings, mut incoming: Settings) -> Settings {
     incoming.notification_snooze_until = cur.notification_snooze_until;
     incoming.recents = cur.recents.clone();
     incoming.last_seen_version = cur.last_seen_version.clone();
     incoming.active_identity = cur.active_identity.clone();
+    incoming.told_device_warnings = cur.told_device_warnings.clone();
     incoming
 }
 

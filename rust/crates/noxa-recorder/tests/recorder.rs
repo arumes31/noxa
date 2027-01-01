@@ -430,6 +430,10 @@ fn unexpected_exit_vs_duration_cap_exit_and_missing_output() {
     cmd_slot.lock().unwrap().clone().unwrap().release();
     assert!(session.done().wait_timeout(Duration::from_secs(3)));
     assert!(wait_until(Duration::from_secs(2), || rec.session_count() == 0));
+    // The error is reported just after the session is gone.
+    assert!(wait_until(Duration::from_secs(2), || {
+        !observed.lock().unwrap().is_empty()
+    }));
     assert_eq!(
         *observed.lock().unwrap(),
         vec!["unexpected_exit".to_owned()]

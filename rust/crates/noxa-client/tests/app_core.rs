@@ -36,7 +36,8 @@ use noxa_client::app::chat_attachments::{
     verify_attachment_storage_name, write_chat_attachment_atomically,
 };
 use noxa_client::app::chat_tools::{
-    MAX_SAVED_MESSAGES_BYTES, OUTBOX_STAY_QUEUED, valid_chat_tab_key, valid_outbox_message,
+    MAX_SAVED_MESSAGES_BYTES, OUTBOX_STAY_QUEUED, OutboxNotice, valid_chat_tab_key,
+    valid_outbox_message,
 };
 use noxa_client::app::conversations::{conversation_attachment_location, open_conversation};
 use noxa_client::app::files::{
@@ -60,9 +61,10 @@ use noxa_client::app::{
 };
 use noxa_client::e2ee::{
     DECRYPT_FAILED_TEXT, DmEntry, DmHistoryStore, MISSING_KEY_TEXT, REFUSED_KEY_TEXT,
-    REFUSED_PLAIN_TEXT, seal_channel_key_anonymous, seal_dm, seal_scope,
+    REFUSED_PLAIN_TEXT, open_scope, seal_channel_key_anonymous, seal_dm, seal_scope,
 };
 use noxa_client::identity::{Identity, IdentityManager, load_identity_at_strict};
+use noxa_client::identity_local_data::{local_server_owner, tombstone_identity_local_data};
 use noxa_client::keyprotect::NoopKeyProtector;
 use noxa_client::ratchet::{
     RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body, ratchet_chat_body_with,
@@ -72,26 +74,27 @@ use noxa_client::runtime::{
     AsyncStream, BoxFuture, ConnCapabilities, ConnConfig, ConnManager, DialedStream, EventSink,
     TransportKind, read_frame_async, write_frame_async,
 };
+use noxa_client::security::srv::canonical_server_destination;
 use noxa_client::settings::{AUTO_AWAY_SENTINEL, Bookmark, default_settings};
 use noxa_client::tofu::KnownServers;
 use noxa_netproto::{
     AUTHORIZATION_MODEL_ROLES_V1, AccessCheck, AccessCheckResult, AssetChunk, AssetMutationSaved,
-    AuditEntry, AuditLogResponse, AvatarData, BanEntry, BanListResponse, CHAT_STORED,
-    ChannelAccessPreview, ChannelIconData, ChannelInviteRequest, ChannelInviteResult, ChannelKey,
-    ChatAccepted, ChatFilterResponse, ChatHistoryEntry, ChatHistoryResponse, ChatMutationSaved,
-    ChatPinEntry, ChatPinsResponse, ChatSend, ClientInfoResponse, ComplaintEntry, Complaints,
-    Conversation, ConversationMember, ConversationMessage, ConversationRequest, ConversationResult,
-    DiscussionRequest, DiscussionResult, DiscussionThread, EmojiData, EmojiEntry,
-    EmojiListResponse, FileEntry, FileLinkResponse, FileListResponse, FileMutationSaved,
-    FileTransferInitResponse, FileVersionsResponse, Frame, IngressShieldStatus, LinkPreviewResult,
-    MSG_ACCESS_CHECK, MSG_ACCESS_CHECK_RESULT, MSG_ASSET_MUTATION_SAVED, MSG_AUDIT_LOG,
-    MSG_AUDIT_LOG_RESPONSE, MSG_AVATAR_DATA, MSG_AVATAR_GET, MSG_AVATAR_SET, MSG_BAN_LIST,
-    MSG_BAN_LIST_RESPONSE, MSG_CHANNEL_ACCESS_IMPACT, MSG_CHANNEL_ACCESS_PREVIEW,
+    AuditEntry, AuditLogResponse, AvatarData, BanEntry, BanListResponse, CHAT_RATE_LIMIT_MESSAGE,
+    CHAT_STORED, ChannelAccessPreview, ChannelIconData, ChannelInviteRequest, ChannelInviteResult,
+    ChannelKey, ChatAccepted, ChatFilterResponse, ChatHistoryEntry, ChatHistoryResponse,
+    ChatMutationSaved, ChatPinEntry, ChatPinsResponse, ChatSend, ClientInfoResponse,
+    ComplaintEntry, Complaints, Conversation, ConversationMember, ConversationMessage,
+    ConversationRequest, ConversationResult, DiscussionRequest, DiscussionResult, DiscussionThread,
+    EmojiData, EmojiEntry, EmojiListResponse, FileEntry, FileLinkResponse, FileListResponse,
+    FileMutationSaved, FileTransferInitResponse, FileVersionsResponse, Frame, IngressShieldStatus,
+    LinkPreviewResult, MSG_ACCESS_CHECK, MSG_ACCESS_CHECK_RESULT, MSG_ASSET_MUTATION_SAVED,
+    MSG_AUDIT_LOG, MSG_AUDIT_LOG_RESPONSE, MSG_AVATAR_DATA, MSG_AVATAR_GET, MSG_AVATAR_SET,
+    MSG_BAN_LIST, MSG_BAN_LIST_RESPONSE, MSG_CHANNEL_ACCESS_IMPACT, MSG_CHANNEL_ACCESS_PREVIEW,
     MSG_CHANNEL_ICON_DATA, MSG_CHANNEL_ICON_GET, MSG_CHANNEL_INVITE_REQUEST,
-    MSG_CHANNEL_INVITE_RESULT, MSG_CHAT_ACCEPTED, MSG_CHAT_DELETE, MSG_CHAT_EDIT,
-    MSG_CHAT_FILTER_GET, MSG_CHAT_FILTER_RESPONSE, MSG_CHAT_FILTER_SET, MSG_CHAT_HISTORY,
-    MSG_CHAT_HISTORY_RESPONSE, MSG_CHAT_MUTATION_SAVED, MSG_CHAT_PIN, MSG_CHAT_PINS,
-    MSG_CHAT_PINS_RESPONSE, MSG_CHAT_REACT, MSG_CHAT_SEND, MSG_CLIENT_INFO_QUERY,
+    MSG_CHANNEL_INVITE_RESULT, MSG_CHANNEL_SUBSCRIBE, MSG_CHAT_ACCEPTED, MSG_CHAT_DELETE,
+    MSG_CHAT_EDIT, MSG_CHAT_FILTER_GET, MSG_CHAT_FILTER_RESPONSE, MSG_CHAT_FILTER_SET,
+    MSG_CHAT_HISTORY, MSG_CHAT_HISTORY_RESPONSE, MSG_CHAT_MUTATION_SAVED, MSG_CHAT_PIN,
+    MSG_CHAT_PINS, MSG_CHAT_PINS_RESPONSE, MSG_CHAT_REACT, MSG_CHAT_SEND, MSG_CLIENT_INFO_QUERY,
     MSG_CLIENT_INFO_RESPONSE, MSG_CLIENT_REMOVED, MSG_COMPLAINT_CLEAR, MSG_COMPLAINT_LIST,
     MSG_COMPLAINTS, MSG_CONVERSATION_REQUEST, MSG_CONVERSATION_RESULT, MSG_DISCUSSION_REQUEST,
     MSG_DISCUSSION_RESULT, MSG_EMOJI_DATA, MSG_EMOJI_DELETE, MSG_EMOJI_GET, MSG_EMOJI_LIST,
@@ -109,8 +112,9 @@ use noxa_netproto::{
     MSG_SET_STATUS, MSG_STATUS_SAVED, MSG_WEBHOOK_REQUEST, MSG_WEBHOOK_RESULT, MemberVoiceSet,
     MemberVoiceState, MessageType, PokeAccepted, PollDefinition, PollRequest, PollState,
     RoleBanRemoved, RoleChangeResult, RoleChannelChange, RoleChannelIconSaved, RoleChannelQuery,
-    RoleChannelResult, RoleChannelState, RoleState, ServerBannerData, ServerIconData,
-    ServerInfoResponse, WebhookEntry, WebhookRequest, WebhookResult, decode, encode,
+    RoleChannelResult, RoleChannelState, RoleState, SLOW_MODE_MESSAGE, ServerBannerData,
+    ServerIconData, ServerInfoResponse, WebhookEntry, WebhookRequest, WebhookResult, decode,
+    encode,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -210,8 +214,19 @@ fn make_connected_cm(
     caps: ConnCapabilities,
     sink: Option<Arc<dyn EventSink>>,
 ) -> (Arc<ConnManager>, tokio::io::DuplexStream) {
-    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let id = Identity::generate("test").expect("generate identity");
+    make_connected_cm_as(id, tab_id, addr, auth_model, caps, sink)
+}
+
+fn make_connected_cm_as(
+    id: Identity,
+    tab_id: &str,
+    addr: &str,
+    auth_model: &str,
+    caps: ConnCapabilities,
+    sink: Option<Arc<dyn EventSink>>,
+) -> (Arc<ConnManager>, tokio::io::DuplexStream) {
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let uid = id.unique_id().expect("uid");
     let cm = ConnManager::new(ConnConfig {
         tab_id: tab_id.to_owned(),
@@ -1299,6 +1314,7 @@ async fn dm_history_outbox_tab_layout_saved_messages_and_history_search() {
         None,
     );
     let scope_key = [11u8; 32];
+    cm.set_last_subscriptions_for_test(r#"{"channel_ids":[3]}"#.to_owned());
     cm.scope_keys().put(3, 1, scope_key);
     let sealed_a = seal_scope("hello [file:abc]", &scope_key).unwrap();
     let sealed_b = seal_scope("plain note", &scope_key).unwrap();
@@ -1444,7 +1460,7 @@ async fn dm_history_outbox_tab_layout_saved_messages_and_history_search() {
         .await
         .unwrap();
     assert_eq!(staged.entries.len(), 1);
-    app.pump_chat_outbox().await;
+    app.pump_chat_outbox_for_cm(&cm).await;
     let after_pump = app
         .chat_outbox_for_tab(
             &tab,
@@ -3208,6 +3224,558 @@ async fn outbox_pump_cancellation_releases_sending_claim_and_stay_queued_clears_
     assert_eq!(listed2.entries.len(), 1);
     assert_eq!(listed2.entries[0].state, "held");
     assert!(listed2.entries[0].error.is_empty());
+}
+
+const OUTBOX_ADDR: &str = "outbox.example:12333";
+
+/// One start of the client with the data of `dir`, signed in as `id`.
+fn outbox_client(
+    dir: &TempDir,
+    id: &Identity,
+) -> (Arc<App>, Arc<ConnManager>, String, tokio::io::DuplexStream) {
+    let (cm, server) = make_connected_cm_as(
+        id.clone(),
+        "tab-outbox",
+        OUTBOX_ADDR,
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let app = App::with_config(AppConfig {
+        config_dir: Some(dir.path().to_path_buf()),
+        settings_path: Some(dir.path().join("settings.json")),
+        ..Default::default()
+    });
+    cm.set_last_subscriptions_for_test(r#"{"channel_ids":[3,4]}"#.to_owned());
+    let tab = app.register_tab_with_cm(cm.clone(), OUTBOX_ADDR, "alice", "", true);
+    (app, cm, tab, server)
+}
+
+/// Answers every message and notes its number.
+fn accept_messages(server: tokio::io::DuplexStream, seen: Arc<Mutex<Vec<String>>>) {
+    spawn_mock_control_server(server, move |frame| {
+        if MessageType(frame.msg_type) != MSG_CHAT_SEND {
+            return None;
+        }
+        let sent = decode::<ChatSend>(Some(&frame)).unwrap();
+        seen.lock().unwrap().push(sent.client_msg_id.clone());
+        let accepted = ChatAccepted {
+            client_msg_id: sent.client_msg_id,
+            channel_id: sent.channel_id,
+            to_unique_id: sent.to_unique_id,
+            to_client_id: sent.to_client_id,
+            disposition: CHAT_STORED.to_owned(),
+            message_id: 1,
+        };
+        Some(encode(MSG_CHAT_ACCEPTED, &accepted).unwrap())
+    });
+}
+
+fn outbox_request(action: &str, id: &str) -> ChatOutboxRequest {
+    ChatOutboxRequest {
+        action: action.to_owned(),
+        id: id.to_owned(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_queued_message_survives_a_restart_and_a_lost_answer_and_arrives_once() {
+    let dir = TempDir::new("outbox-restart");
+    let id = Identity::generate("me").unwrap();
+    let list = || outbox_request("list", "");
+    let stage = |queue_offline| ChatOutboxRequest {
+        scope: "channel".to_owned(),
+        target: "3".to_owned(),
+        text: "topsecret".to_owned(),
+        queue_offline,
+        ..outbox_request("stage", "first-attempt")
+    };
+
+    // Offline: only after the user chose to queue it, and under the number of
+    // the attempt that failed.
+    let (app, cm, tab, _server) = outbox_client(&dir, &id);
+    cm.disconnect().await;
+    let refused = app.chat_outbox_for_tab(&tab, stage(false)).await;
+    assert!(refused.unwrap_err().contains("offline"));
+    for _ in 0..2 {
+        let queued = app.chat_outbox_for_tab(&tab, stage(true)).await.unwrap();
+        assert_eq!(queued.entries.len(), 1, "the same attempt is one message");
+        assert_eq!(queued.entries[0].id, "first-attempt");
+        assert_eq!(queued.entries[0].state, "queued");
+        assert!(!format!("{queued:?} {:?}", stage(true)).contains("topsecret"));
+    }
+    let path = app.outbox_store(&cm).unwrap().path;
+    let on_disk = fs::read(&path).unwrap();
+    assert!(!on_disk.windows(9).any(|part| part == b"topsecret"));
+    app.pump_chat_outbox_for_cm(&cm).await;
+    drop(app);
+
+    // The next start: nothing leaves before the key of the channel is there.
+    let (app, cm, tab, mut server) = outbox_client(&dir, &id);
+    app.pump_chat_outbox_for_cm(&cm).await;
+    let waiting = app.chat_outbox_for_tab(&tab, list()).await.unwrap();
+    assert_eq!(waiting.entries[0].state, "queued");
+    assert!(waiting.entries[0].error.contains("key"));
+    // The server takes the message, and the connection breaks before the answer.
+    cm.scope_keys().put(3, 1, [7; 32]);
+    let taken = tokio::spawn(async move {
+        loop {
+            let frame = read_frame_async(&mut server).await.unwrap();
+            if MessageType(frame.msg_type) == MSG_CHAT_SEND {
+                let sent = decode::<ChatSend>(Some(&frame)).unwrap();
+                return (
+                    sent.client_msg_id,
+                    open_scope(&sent.text, &[7; 32]).unwrap(),
+                );
+            }
+        }
+    });
+    app.pump_chat_outbox_for_cm(&cm).await;
+    assert_eq!(
+        taken.await.unwrap(),
+        ("first-attempt".to_owned(), "topsecret".to_owned())
+    );
+    let unsure = app.chat_outbox_for_tab(&tab, list()).await.unwrap();
+    assert_eq!(unsure.entries[0].state, "uncertain");
+    drop(app);
+
+    // It is never sent again by itself, and a retry has the same number.
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    cm.scope_keys().put(3, 2, [8; 32]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    accept_messages(server, seen.clone());
+    app.pump_chat_outbox_for_cm(&cm).await;
+    assert!(seen.lock().unwrap().is_empty());
+    app.chat_outbox_for_tab(&tab, outbox_request("retry", "first-attempt"))
+        .await
+        .unwrap();
+    app.pump_chat_outbox_for_cm(&cm).await;
+    assert_eq!(*seen.lock().unwrap(), ["first-attempt"]);
+    let empty = app.chat_outbox_for_tab(&tab, list()).await.unwrap();
+    assert!(empty.entries.is_empty());
+}
+
+#[tokio::test]
+async fn an_outbox_of_an_earlier_version_is_shown_but_sends_nothing_by_itself() {
+    let dir = TempDir::new("outbox-old");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    cm.scope_keys().put(3, 1, [7; 32]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    accept_messages(server, seen.clone());
+
+    // The file as the earlier client wrote it.
+    let (public, private) = id.x25519().unwrap();
+    let address = canonical_server_destination(OUTBOX_ADDR).unwrap();
+    let owner = local_server_owner(public, &address, "");
+    let mut hash = Sha256::new();
+    hash.update(b"noxa/chat-outbox/v1|");
+    hash.update(private);
+    hash.update(owner);
+    let key: [u8; 32] = hash.finalize().into();
+    let entry = |id: &str, state: &str| {
+        serde_json::json!({ "id": id, "scope": "channel", "target": "3", "text": "old",
+            "reply_to_id": 0, "created_at": 1, "due_at": 1, "state": state })
+    };
+    let entries = [
+        entry("q", "queued"),
+        entry("h", "held"),
+        entry("s", "sending"),
+        entry("u", "uncertain"),
+    ];
+    let path = app.outbox_store(&cm).unwrap().path;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let sealed = seal_scope(&serde_json::to_string(&entries).unwrap(), &key).unwrap();
+    fs::write(&path, sealed).unwrap();
+
+    for _ in 0..3 {
+        app.pump_chat_outbox_for_cm(&cm).await;
+    }
+    let listed = app
+        .chat_outbox_for_tab(&tab, outbox_request("list", ""))
+        .await
+        .unwrap();
+    let states: Vec<_> = listed.entries.iter().map(|e| e.state.as_str()).collect();
+    assert_eq!(states, ["queued", "held", "uncertain", "uncertain"]);
+    assert!(listed.entries.iter().all(|e| !e.waits()));
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Another account on the same server sees and sends none of it.
+    let other = Identity::generate("other").unwrap();
+    let (other_app, other_cm, other_tab, server) = outbox_client(&dir, &other);
+    other_cm.scope_keys().put(3, 1, [7; 32]);
+    accept_messages(server, seen.clone());
+    let listed = other_app
+        .chat_outbox_for_tab(&other_tab, outbox_request("list", ""))
+        .await
+        .unwrap();
+    assert!(listed.entries.is_empty());
+    let foreign = other_app
+        .chat_outbox_for_tab(&other_tab, outbox_request("send", "q"))
+        .await;
+    assert!(foreign.is_err());
+    other_app.pump_chat_outbox_for_cm(&other_cm).await;
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Only the message the user sends leaves; a removed one is gone.
+    app.chat_outbox_for_tab(&tab, outbox_request("send", "h"))
+        .await
+        .unwrap();
+    app.chat_outbox_for_tab(&tab, outbox_request("cancel", "q"))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        app.pump_chat_outbox_for_cm(&cm).await;
+    }
+    assert_eq!(*seen.lock().unwrap(), ["h"]);
+    let listed = app
+        .chat_outbox_for_tab(&tab, outbox_request("list", ""))
+        .await
+        .unwrap();
+    assert_eq!(listed.entries.len(), 2);
+}
+
+fn channel_text(target: &str, text: &str, queue_offline: bool) -> ChatOutboxRequest {
+    ChatOutboxRequest {
+        scope: "channel".to_owned(),
+        target: target.to_owned(),
+        text: text.to_owned(),
+        queue_offline,
+        ..outbox_request("stage", "")
+    }
+}
+
+#[tokio::test]
+async fn messages_to_one_place_leave_in_their_order() {
+    let dir = TempDir::new("outbox-order");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    cm.scope_keys().put(3, 1, [7; 32]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    accept_messages(server, seen.clone());
+    assert!(!app.outbox_waits_for(&tab, "channel", "3"));
+    app.update_settings(|s| s.chat_undo_seconds = 30).unwrap();
+    app.chat_outbox_for_tab(&tab, channel_text("3", "one", false))
+        .await
+        .unwrap();
+    assert!(app.outbox_waits_for(&tab, "channel", "3"));
+    assert!(!app.outbox_waits_for(&tab, "channel", "4"));
+    app.update_settings(|s| s.chat_undo_seconds = 0).unwrap();
+    let both = app
+        .chat_outbox_for_tab(&tab, channel_text("3", "two", false))
+        .await
+        .unwrap();
+    assert_eq!(both.entries[0].due_at, both.entries[1].due_at);
+    // Send now waives only the selected message's delay.
+    app.chat_outbox_for_tab(&tab, outbox_request("send", &both.entries[1].id))
+        .await
+        .unwrap();
+    assert!(app.pump_chat_outbox_for_cm(&cm).await.is_none());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_certificate_leaves_queued_messages_readable_but_unsent() {
+    let dir = TempDir::new("outbox-certificate");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, _server) = outbox_client(&dir, &id);
+    cm.set_tls_metadata_for_test(true, "aa", false);
+    app.chat_outbox_for_tab(&tab, channel_text("3", "waiting", true))
+        .await
+        .unwrap();
+    drop(app);
+
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    cm.set_tls_metadata_for_test(true, "bb", false);
+    cm.scope_keys().put(3, 1, [7; 32]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    accept_messages(server, seen.clone());
+    let list = app.chat_outbox_for_tab(&tab, outbox_request("list", ""));
+    assert!(list.await.unwrap().entries.is_empty());
+    let left = app.chat_outbox_left_behind(&cm).unwrap();
+    assert_eq!((left.len(), left[0].text.as_str()), (1, "waiting"));
+    assert!(left[0].left_behind);
+    let send = app.chat_outbox_for_tab(&tab, outbox_request("send", &left[0].id));
+    assert!(send.await.is_err());
+    for _ in 0..3 {
+        app.pump_chat_outbox_for_cm(&cm).await;
+    }
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Neither another account nor another server sees them.
+    let other = Identity::generate("other").unwrap();
+    let (other_app, other_cm, _, _other_server) = outbox_client(&dir, &other);
+    assert!(
+        other_app
+            .chat_outbox_left_behind(&other_cm)
+            .unwrap()
+            .is_empty()
+    );
+    cm.configure_session_for_test(
+        "elsewhere.example:12333",
+        "cid",
+        "uid",
+        "",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+    );
+    assert!(app.chat_outbox_left_behind(&cm).unwrap().is_empty());
+    cm.configure_session_for_test(
+        OUTBOX_ADDR,
+        "cid",
+        "uid",
+        "",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+    );
+
+    app.chat_outbox_for_tab(&tab, outbox_request("cancel", &left[0].id))
+        .await
+        .unwrap();
+    assert!(app.chat_outbox_left_behind(&cm).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_or_blocked_message_is_reported_once_and_not_sent_again() {
+    let dir = TempDir::new("outbox-refused");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    cm.scope_keys().put(3, 1, [7; 32]);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    spawn_mock_control_server(server, move |frame| {
+        if MessageType(frame.msg_type) != MSG_CHAT_SEND {
+            return None;
+        }
+        count.fetch_add(1, Ordering::Relaxed);
+        let refusal = noxa_netproto::Error {
+            code: 4,
+            message: "too long".to_owned(),
+            origin_type: MSG_CHAT_SEND.0,
+            ..Default::default()
+        };
+        Some(encode(noxa_netproto::MSG_ERROR, &refusal).unwrap())
+    });
+    app.chat_outbox_for_tab(&tab, channel_text("3", "no", false))
+        .await
+        .unwrap();
+    let notice = app.pump_chat_outbox_for_cm(&cm).await;
+    assert_eq!(
+        notice,
+        Some(OutboxNotice::Refused("Refused: too long".to_owned()))
+    );
+    assert!(app.pump_chat_outbox_for_cm(&cm).await.is_none());
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+
+    app.chat_outbox_for_tab(
+        &tab,
+        ChatOutboxRequest {
+            scope: "direct".to_owned(),
+            target: "eve".to_owned(),
+            text: "hi".to_owned(),
+            ..outbox_request("stage", "")
+        },
+    )
+    .await
+    .unwrap();
+    app.update_settings(|s| s.blocked_users = vec!["eve".to_owned()])
+        .unwrap();
+    assert!(matches!(
+        app.pump_chat_outbox_for_cm(&cm).await,
+        Some(OutboxNotice::GivenUp(all)) if all.len() == 1 && all[0].reason.contains("blocked")
+    ));
+    let list = app.chat_outbox_for_tab(&tab, outbox_request("list", ""));
+    let states: Vec<_> = list.await.unwrap().entries;
+    assert!(states.iter().all(|e| e.state == "refused" && !e.waits()));
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+
+    // The outbox cannot be written: nothing leaves without a trace.
+    app.chat_outbox_for_tab(&tab, channel_text("3", "later", false))
+        .await
+        .unwrap();
+    app.deletion_fence().mark_deleted(&id.public_key);
+    let notice = app.pump_chat_outbox_for_cm(&cm).await;
+    assert!(matches!(notice, Some(OutboxNotice::NotSaved(_))));
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+}
+
+/// A server that had too much at once stored nothing: the message stays first.
+#[tokio::test(start_paused = true)]
+async fn a_message_over_the_rate_limit_waits_and_keeps_its_place() {
+    let dir = TempDir::new("outbox-rate");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    cm.scope_keys().put(3, 1, [7; 32]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tries = seen.clone();
+    spawn_mock_control_server(server, move |frame| {
+        if MessageType(frame.msg_type) != MSG_CHAT_SEND {
+            return None;
+        }
+        let sent = decode::<ChatSend>(Some(&frame)).unwrap();
+        let mut tries = tries.lock().unwrap();
+        tries.push(sent.client_msg_id.clone());
+        if tries.len() == 1 {
+            let refusal = noxa_netproto::Error {
+                code: 2,
+                message: format!("{CHAT_RATE_LIMIT_MESSAGE} \u{2014} slow down"),
+                origin_type: MSG_CHAT_SEND.0,
+                ..Default::default()
+            };
+            return Some(encode(noxa_netproto::MSG_ERROR, &refusal).unwrap());
+        }
+        let accepted = ChatAccepted {
+            client_msg_id: sent.client_msg_id,
+            channel_id: sent.channel_id,
+            disposition: CHAT_STORED.to_owned(),
+            message_id: 1,
+            ..Default::default()
+        };
+        Some(encode(MSG_CHAT_ACCEPTED, &accepted).unwrap())
+    });
+    let mut ids = Vec::new();
+    for text in ["one", "two"] {
+        let all = app.chat_outbox_for_tab(&tab, channel_text("3", text, false));
+        ids.push(all.await.unwrap().entries.pop().unwrap().id);
+    }
+    for _ in 0..3 {
+        assert_eq!(app.pump_chat_outbox_for_cm(&cm).await, None);
+    }
+    assert_eq!(*seen.lock().unwrap(), ids[..1]);
+    let list = app.chat_outbox_for_tab(&tab, outbox_request("list", ""));
+    assert!(list.await.unwrap().entries.iter().all(|e| e.waits()));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    for _ in 0..3 {
+        assert_eq!(app.pump_chat_outbox_for_cm(&cm).await, None);
+    }
+    let expected = [ids[0].clone(), ids[0].clone(), ids[1].clone()];
+    assert_eq!(*seen.lock().unwrap(), expected);
+}
+
+/// Other chats go on, and the channel keeps its order.
+#[tokio::test(start_paused = true)]
+async fn slow_mode_holds_back_only_its_own_channel() {
+    let dir = TempDir::new("outbox-slow-mode");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tries = seen.clone();
+    spawn_mock_control_server(server, move |frame| {
+        if MessageType(frame.msg_type) != MSG_CHAT_SEND {
+            return None;
+        }
+        let sent = decode::<ChatSend>(Some(&frame)).unwrap();
+        let mut tries = tries.lock().unwrap();
+        tries.push(sent.client_msg_id.clone());
+        if tries.len() == 1 {
+            let refusal = noxa_netproto::Error {
+                code: 2,
+                message: format!("{SLOW_MODE_MESSAGE}20s before your next message in this channel"),
+                origin_type: MSG_CHAT_SEND.0,
+                ..Default::default()
+            };
+            return Some(encode(noxa_netproto::MSG_ERROR, &refusal).unwrap());
+        }
+        let accepted = ChatAccepted {
+            client_msg_id: sent.client_msg_id,
+            channel_id: sent.channel_id,
+            disposition: CHAT_STORED.to_owned(),
+            message_id: 1,
+            ..Default::default()
+        };
+        Some(encode(MSG_CHAT_ACCEPTED, &accepted).unwrap())
+    });
+    let mut ids = Vec::new();
+    for (channel, text) in [("3", "one"), ("3", "two"), ("4", "other")] {
+        cm.scope_keys().put(channel.parse().unwrap(), 1, [7; 32]);
+        let all = app.chat_outbox_for_tab(&tab, channel_text(channel, text, false));
+        ids.push(all.await.unwrap().entries.pop().unwrap().id);
+    }
+    let round = async || {
+        for _ in 0..4 {
+            assert_eq!(app.pump_chat_outbox_for_cm(&cm).await, None);
+        }
+        let list = app.chat_outbox_for_tab(&tab, outbox_request("list", ""));
+        list.await.unwrap().entries
+    };
+    let waiting = round().await;
+    assert_eq!(*seen.lock().unwrap(), [ids[0].clone(), ids[2].clone()]);
+    assert_eq!(waiting.len(), 2);
+    let slow = |e: &noxa_client::app::chat_tools::ChatOutboxEntry| {
+        e.waits() && e.error == "Waiting for slow mode"
+    };
+    assert!(waiting.iter().all(slow));
+    tokio::time::advance(Duration::from_secs(19)).await;
+    assert_eq!(round().await.len(), 2);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(round().await.is_empty());
+    assert_eq!(seen.lock().unwrap()[2..], ids[..2]);
+}
+
+/// The server drops a subscription over its rate limit, so it is asked again,
+/// but not for ever.
+#[tokio::test(start_paused = true)]
+async fn a_channel_is_asked_for_again_before_its_messages_are_given_up() {
+    let dir = TempDir::new("outbox-subscribe");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    // A cached key alone cannot confirm a subscription the server dropped.
+    cm.set_last_subscriptions_for_test(String::new());
+    cm.scope_keys().put(3, 1, [7; 32]);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    spawn_mock_control_server(server, move |frame| {
+        if MessageType(frame.msg_type) == MSG_CHANNEL_SUBSCRIBE {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    });
+    for channel in ["3", "4"] {
+        app.chat_outbox_for_tab(&tab, channel_text(channel, "hi", false))
+            .await
+            .unwrap();
+    }
+    for _ in 0..3 {
+        assert_eq!(app.pump_chat_outbox_for_cm(&cm).await, None);
+        tokio::time::advance(Duration::from_secs(6)).await;
+    }
+    let Some(OutboxNotice::GivenUp(all)) = app.pump_chat_outbox_for_cm(&cm).await else {
+        panic!("the messages still wait");
+    };
+    let places: Vec<_> = all.iter().map(|e| e.target.as_str()).collect();
+    assert_eq!(places, ["3", "4"]);
+    tokio::task::yield_now().await;
+    // Once for each channel, as they were written one after the other, then
+    // twice more for both.
+    assert_eq!(asked.load(Ordering::Relaxed), 4);
+}
+
+#[tokio::test]
+async fn deleting_an_identity_takes_its_outbox_backups_and_no_others() {
+    let dir = TempDir::new("outbox-deletion");
+    let ids = [
+        Identity::generate("me").unwrap(),
+        Identity::generate("other").unwrap(),
+    ];
+    for id in &ids {
+        let (app, _cm, tab, _server) = outbox_client(&dir, id);
+        for action in ["stage", "reset", "stage"] {
+            let request = ChatOutboxRequest {
+                action: action.to_owned(),
+                ..channel_text("3", "secret", false)
+            };
+            app.chat_outbox_for_tab(&tab, request).await.unwrap();
+        }
+    }
+    let files = || fs::read_dir(dir.path().join("outbox")).unwrap().count();
+    assert_eq!(files(), 4);
+    // Without a known server, as after a new certificate.
+    tombstone_identity_local_data(dir.path(), dir.path(), &ids[0], &[], &[], &[]).unwrap();
+    assert_eq!(files(), 2);
+    let (app, _cm, tab, _server) = outbox_client(&dir, &ids[1]);
+    let list = app.chat_outbox_for_tab(&tab, outbox_request("list", ""));
+    assert_eq!(list.await.unwrap().entries.len(), 1);
 }
 
 #[tokio::test]
