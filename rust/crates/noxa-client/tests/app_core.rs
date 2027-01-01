@@ -4552,10 +4552,12 @@ fn private_messages_are_written_to_the_local_log_once() {
     let edit = archived_change("w", "edit", "waited", 2999.0, "waited, edited");
     let mut before = archived("before", false, 3000.0, "before");
     before.stored_at = deleted_at - 0.5;
-    let dropped = write(&[edit, before, waited], false);
+    let replay = [edit, before, waited];
     let before = BTreeSet::from([ratchet_semantic_key("bob", "before")]);
-    assert_eq!(dropped, before);
-    assert_eq!(bodies(), ["waited"]);
+    for _ in 0..2 {
+        assert_eq!(write(&replay, false), before);
+        assert_eq!(bodies(), ["waited"]);
+    }
 
     // A damaged log is left alone.
     std::fs::write(store.path("bob"), b"damaged").unwrap();
@@ -4595,6 +4597,17 @@ fn a_long_archive_keeps_the_newest_messages() {
     assert_eq!(first.messages[1].client_msg_id, "m45001");
     write(&archive, true);
     assert_eq!(store.load("bob").unwrap(), first);
+
+    // Every unseen timer must still be found by the sweeper after restart.
+    let mut timed = first;
+    for entry in &mut timed.messages {
+        entry.ttl = 30;
+    }
+    let mut extra = timed.messages[0].clone();
+    extra.client_msg_id = "one-more".to_owned();
+    timed.messages.push(extra);
+    store.save(timed.clone()).unwrap();
+    assert_eq!(store.load("bob").unwrap(), timed);
 }
 
 /// Time is given to the app, so nothing here waits.

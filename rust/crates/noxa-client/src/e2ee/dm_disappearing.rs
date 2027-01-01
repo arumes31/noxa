@@ -224,6 +224,8 @@ impl DmDisappearState {
     /// Looks through all logs again at the next sweep, those of another identity.
     pub fn rescan(&self) {
         let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.reopened.fetch_add(1, Ordering::SeqCst);
+        st.redact_at = None;
         st.next = 0;
         st.pending = None;
     }

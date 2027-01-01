@@ -237,9 +237,7 @@ impl ClientUiBridge {
             .find(|(tab_id, peer)| self.is_reading_dm(tab_id, peer))
             .cloned();
         let Some(seen) = seen else { return };
-        self.disappearing.unseen.remove(&seen);
-        self.disappearing.retry_at = None;
-        let (tab_id, peer) = seen;
+        let (tab_id, peer) = seen.clone();
         let key = (tab_id.clone(), ChatScope::Dm(peer.clone()));
         let shown: BTreeSet<String> = self
             .scoped_messages
@@ -252,7 +250,7 @@ impl ClientUiBridge {
             })
             .collect();
         let (app, notes) = (Arc::clone(&self.app), self.disappearing.tx.clone());
-        self.spawn_task(async move {
+        if self.spawn_task(async move {
             let _ = tokio::task::spawn_blocking(move || {
                 let now = Instant::now();
                 let started =
@@ -263,7 +261,12 @@ impl ClientUiBridge {
                 }
             })
             .await;
-        });
+        }) {
+            self.disappearing.unseen.remove(&seen);
+            self.disappearing.retry_at = None;
+        } else {
+            self.disappearing.retry_at = Some(Instant::now() + START_RETRY);
+        }
     }
 
     fn show_expired(&mut self, peer: &str, messages: &[DmExpiredMessage]) {
