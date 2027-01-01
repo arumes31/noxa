@@ -8,6 +8,7 @@ mod channel_access;
 mod channel_form;
 mod channel_notify;
 mod client_info;
+mod device_link;
 mod encryption;
 mod moderation;
 mod notifications;
@@ -41,6 +42,8 @@ use channel_access::render_channel_access_modal;
 use channel_form::render_channel_form_modal;
 use channel_notify::render_channel_notify_modal;
 use client_info::render_client_info_modal;
+pub(crate) use device_link::device_link_closed;
+use device_link::render_device_link_modal;
 use encryption::render_encryption_modal;
 use moderation::render_moderation_modal;
 use notifications::render_notifications_modal;
@@ -168,6 +171,7 @@ pub fn render(
         DialogState::ChannelForm => render_channel_form_modal(ctx, theme, state, actions),
         DialogState::ServerInfo => render_server_info_modal(ctx, theme, state, actions),
         DialogState::ClientInfo => render_client_info_modal(ctx, theme, state, actions),
+        DialogState::DeviceLink => render_device_link_modal(ctx, theme, state, actions),
         DialogState::ChannelAccess => render_channel_access_modal(ctx, theme, state, actions),
         DialogState::Outbox => render_outbox_modal(ctx, theme, state, actions),
     }

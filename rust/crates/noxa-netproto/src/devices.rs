@@ -848,7 +848,8 @@ pub struct PasskeyInfo {
     pub last_used_at: i64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// `Debug` leaves out the secret, the code and the URL of a link.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct DeviceResult {
     pub dm_certificate: Option<PasskeyCertificate>,
     pub action: String,
@@ -871,6 +872,18 @@ pub struct DeviceResult {
     pub vapid_public_key: String,
     pub preferences: Option<PushPreferences>,
     pub history: Vec<HistoryChunk>,
+}
+
+impl fmt::Debug for DeviceResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceResult")
+            .field("action", &self.action)
+            .field("link_id", &self.link_id)
+            .field("state", &self.state)
+            .field("device", &self.device)
+            .field("devices", &self.devices)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

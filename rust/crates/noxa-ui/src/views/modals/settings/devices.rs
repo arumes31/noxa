@@ -6,7 +6,8 @@ use noxa_client::app::ContactVerification;
 
 use super::{SETTINGS_FEATURES, setting_row, setting_row_gated};
 use crate::model::{
-    DialogState, SafetyNumberTarget, UiAction, UiState, number_lines, sanitize_display_text,
+    DeviceLinkAction, DialogState, SafetyNumberTarget, UiAction, UiState, number_lines,
+    sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, dropdown, toggle_switch};
@@ -261,6 +262,18 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             });
         ui.add_space(4.0);
     }
+    ui.add_space(4.0);
+    setting_row(
+        ui,
+        theme,
+        "PWA / Mobile login",
+        "Link a phone or browser to your account with a QR code or a typed code.",
+        |ui| {
+            if button(ui, theme, "Link a device...", ButtonVariant::Secondary).clicked() {
+                actions.push(UiAction::DeviceLink(DeviceLinkAction::Open));
+            }
+        },
+    );
     if let Some(id) = revoke_id {
         actions.push(UiAction::RevokeDevice(id));
     }

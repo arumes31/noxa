@@ -1066,11 +1066,10 @@ where
         bridge_cfg.taskbar_backend = Some(platform.taskbar_backend);
         bridge_cfg.hotkeys_backend = Some(platform.hotkey_backend);
         bridge_cfg.desktop_integration = Some(platform.desktop_integration);
-        bridge_cfg.display_power = Some(Arc::new(DisplayCapturePower::new(
+        bridge_cfg.display_power = Some(Arc::new(DisplayCapturePower::with_boost(
             platform.display_power_backend,
+            CaptureBoost::new(platform.priority_boost_backend),
         )));
-        bridge_cfg.priority_boost =
-            Some(Arc::new(CaptureBoost::new(platform.priority_boost_backend)));
         bridge_cfg.cpu_sampler = Some(Arc::new(CpuSampler::new(platform.cpu_backend)));
         bridge_cfg.balloon_notifier =
             Some(Arc::new(BalloonNotifier::new(platform.balloon_backend)));

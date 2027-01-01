@@ -27,7 +27,7 @@ export const LinkState={approved:'approved',claimed:'claimed',denied:'denied'};
 const gate=async kind=>{if(globalThis.mode===kind){globalThis.entered=true;await globalThis.blocked;}};
 export async function signIn(){await gate('guest');await gate('signin');if(globalThis.revoked)throw new Error('signed out, link it again');return {device_id:'phone',unique_id:'alice',nickname:'Alice'};}
 export async function linkWithPasskey(){await gate('passkey');return {state:'approved'};}
-export async function claimLink(){return {state:'claimed',linkID:'link',approverFingerprint:'desktop'};}
+export async function claimLink(){globalThis.claims=(globalThis.claims||0)+1;return {state:globalThis.claimState||'claimed',linkID:'link',approverFingerprint:'desktop'};}
 export async function waitForDecision(){await gate('link');return 'approved';}
 export const passkeysSupported=()=>true;
 export async function scanPairingQR(){await gate('scan');return {code:'12345678'};}
@@ -59,7 +59,7 @@ export const takeShutdownJitterMs=()=>0,noteShutdownJitter=()=>{},clearShutdownJ
 // noxa-olm-v1 consumer imports of app.js (this fixture server advertises no capability, so none opens).
 export const Msg={},signBundle=()=>({}),signReset=()=>({}),connectionTransport=()=>({}),verifyLinkBinding=()=>'',announcedBinding=()=>'',linkBindingFromStatus=()=>null,signKeyRecord=()=>'';
 export class RatchetConsumer {}
-export const numberOf=async()=>'1 2 3 4',numberLines=text=>text;
+export const numberOf=async()=>globalThis.noNumber?'':'1 2 3 4',numberLines=text=>text;
 `;
 
 function dependencies(source, file) {
@@ -198,5 +198,21 @@ test('actual onboarding entries retain flow-start generation across other-tab lo
         } finally {await ctx.close();}
       }
     }
+    // Without the number of this device the desktop is not even asked, and a
+    // code that somebody else used comes with the advice to deny.
+    const page=await browser.newPage();
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    const link=await page.evaluate(async()=>{
+      const ui=await import('/src/ui/connect.js'), root=document.querySelector('#root');
+      const run=async()=>{await ui.runLink(root,{code:'12345678'},{onSignedIn(){}});return root.querySelector('[role=alert]').textContent;};
+      globalThis.noNumber=true;
+      const missing=await run(), asked=globalThis.claims||0;
+      globalThis.noNumber=false;globalThis.claimState='expired';
+      return {missing,asked,used:await run()};
+    });
+    assert.match(link.missing,/link\.noNumber/);
+    assert.equal(link.asked,0,'no claim without a number');
+    assert.equal(link.used,'link.expired link.denyNow');
+    await page.close();
   } finally {await browser?.close();await new Promise(resolve=>server.close(resolve));}
 });

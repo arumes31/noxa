@@ -370,7 +370,6 @@ impl ClientUiBridge {
         self.voice_seq_by_tab.remove(&removed.tab_id);
         self.latest_send_seq_by_tab.remove(&removed.tab_id);
         self.ui_state.settings_draft.clear_linked_devices();
-        self.release_capture_lease_for_tab(&removed.tab_id);
         if self.rules_prompt_tab_id.as_deref() == Some(removed.tab_id.as_str()) {
             self.rules_prompt_tab_id = None;
             self.ui_state.login.rules_prompt = None;

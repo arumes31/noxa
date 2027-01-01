@@ -3,13 +3,15 @@
 use egui::{CornerRadius, ScrollArea, Ui, vec2};
 
 use crate::model::{
-    ChatMessageItem, ServerTabState, UiAction, sanitize_display_text, sanitize_multiline_text,
+    ChatMessageItem, OlderMessages, ServerTabState, UiAction, sanitize_display_text,
+    sanitize_multiline_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, Icon, button, icon_button_sized, inline_icon};
 
-/// Resolve the root message ID of `msg_id` by walking `reply_to` links with a cycle guard.
-fn resolve_thread_root(messages: &[ChatMessageItem], msg_id: u64) -> Option<u64> {
+/// The message that the thread of the reply `msg_id` starts with, which may not
+/// be loaded; `None` when `msg_id` is not a loaded reply.
+pub fn thread_root(messages: &[ChatMessageItem], msg_id: u64) -> Option<u64> {
     let mut cur = msg_id;
     let mut hops = 0usize;
     let mut root = None;
@@ -30,6 +32,33 @@ fn resolve_thread_root(messages: &[ChatMessageItem], msg_id: u64) -> Option<u64>
     root
 }
 
+/// Says why the first message is not there, and offers to load it.
+fn render_missing_root(
+    ui: &mut Ui,
+    theme: &Theme,
+    srv: &ServerTabState,
+    root_id: u64,
+    actions: &mut Vec<UiAction>,
+) {
+    let (text, load) = match srv.older_messages {
+        OlderMessages::None => ("The first message is not available any more.", None),
+        _ if !srv.connected => ("Connect to the server to load the first message.", None),
+        OlderMessages::Unknown | OlderMessages::Loading => ("Loading the first message…", None),
+        OlderMessages::Failed => ("Could not load the first message.", Some("Try again")),
+        OlderMessages::More => ("The first message is further back.", Some("Keep looking")),
+    };
+    ui.label(
+        egui::RichText::new(text)
+            .size(theme.typography.sm)
+            .color(theme.colors.text_faint),
+    );
+    if let Some(label) = load
+        && button(ui, theme, label, ButtonVariant::Secondary).clicked()
+    {
+        actions.push(UiAction::OpenThread(root_id));
+    }
+}
+
 /// Slide-over Thread Drawer showing the root message and thread replies (`midnight.css`).
 pub(super) fn render_thread_drawer(
     ui: &mut Ui,
@@ -45,7 +74,7 @@ pub(super) fn render_thread_drawer(
     let replies: Vec<ChatMessageItem> = srv
         .messages
         .iter()
-        .filter(|m| m.id != root_id && resolve_thread_root(&srv.messages, m.id) == Some(root_id))
+        .filter(|m| m.id != root_id && thread_root(&srv.messages, m.id) == Some(root_id))
         .cloned()
         .collect();
 
@@ -124,62 +153,56 @@ pub(super) fn render_thread_drawer(
                         {
                             actions.push(UiAction::ReplyToMessage(root.id));
                         }
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} {}",
-                                replies.len(),
-                                if replies.len() == 1 {
-                                    "reply"
-                                } else {
-                                    "replies"
-                                }
-                            ))
-                            .font(theme.typography.semibold_font(theme.typography.xs))
-                            .color(c.text_faint),
-                        );
-                        ui.add_space(6.0);
-                        for rep in &replies {
-                            egui::Frame::NONE
-                                .fill(c.bg_hover.gamma_multiply(0.45))
-                                .corner_radius(CornerRadius::same(theme.radius.sm))
-                                .inner_margin(egui::Margin::same(8))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(sanitize_display_text(
-                                                &rep.author_name,
-                                            ))
-                                            .size(theme.typography.sm)
-                                            .strong()
-                                            .color(c.text),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(sanitize_display_text(
-                                                &rep.timestamp,
-                                            ))
+                    } else {
+                        render_missing_root(ui, theme, srv, root_id, actions);
+                    }
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            replies.len(),
+                            if replies.len() == 1 {
+                                "reply"
+                            } else {
+                                "replies"
+                            }
+                        ))
+                        .font(theme.typography.semibold_font(theme.typography.xs))
+                        .color(c.text_faint),
+                    );
+                    ui.add_space(6.0);
+                    for rep in &replies {
+                        egui::Frame::NONE
+                            .fill(c.bg_hover.gamma_multiply(0.45))
+                            .corner_radius(CornerRadius::same(theme.radius.sm))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(sanitize_display_text(
+                                            &rep.author_name,
+                                        ))
+                                        .size(theme.typography.sm)
+                                        .strong()
+                                        .color(c.text),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(sanitize_display_text(&rep.timestamp))
                                             .font(theme.typography.mono_font(10.5))
                                             .color(c.text_faint),
-                                        );
-                                    });
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(sanitize_multiline_text(&rep.text))
-                                                .size(theme.typography.sm)
-                                                .color(c.text),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
                                     );
                                 });
-                            ui.add_space(6.0);
-                        }
-                    } else {
-                        ui.label(
-                            egui::RichText::new("Original thread message is not loaded.")
-                                .size(theme.typography.sm)
-                                .color(c.text_faint),
-                        );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(sanitize_multiline_text(&rep.text))
+                                            .size(theme.typography.sm)
+                                            .color(c.text),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+                        ui.add_space(6.0);
                     }
                 });
         });

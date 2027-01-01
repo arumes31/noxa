@@ -293,6 +293,11 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         title: "Secure messaging recovery",
         keywords: "e2ee recover restore lost keys messages wiederherstellen",
     },
+    SettingSearchEntry {
+        tab: SettingsTab::DevicesE2eeTrust,
+        title: "PWA / Mobile login",
+        keywords: "link phone qr code web app device handy verbinden",
+    },
     // Audio & Voice
     SettingSearchEntry {
         tab: SettingsTab::AudioVoice,
