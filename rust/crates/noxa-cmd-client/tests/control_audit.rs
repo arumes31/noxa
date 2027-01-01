@@ -21,8 +21,6 @@ const OTHER: &str = "c-other";
 const MESSAGE: u64 = 7;
 const OLD_TOAST: u64 = u64::MAX;
 
-const VIDEO: &str = "feat/native-client-video";
-
 const SETTINGS_TEST: &str = "bridge/settings.rs: bridge_snooze_audio_previews_identities";
 const DESKTOP_TEST: &str =
     "bridge/settings.rs: bridge_start_with_windows_and_overlay_preview_wire_backends";
@@ -302,13 +300,13 @@ controls! {
     UiAction::ToggleMicMute, UiAction::ToggleMicMute, none, Sends(MSG_AUDIO_STATE_SET);
     UiAction::ToggleDeafen, UiAction::ToggleDeafen, none, Sends(MSG_AUDIO_STATE_SET);
     UiAction::SetPttActive(_), UiAction::SetPttActive(true), none, Elsewhere(WITH_DATABASE);
-    UiAction::ToggleCamera, UiAction::ToggleCamera, none, Fake { owner: VIDEO, shows: &[] };
+    UiAction::ToggleCamera, UiAction::ToggleCamera, none, Elsewhere(WITH_DATABASE);
     UiAction::ToggleScreenShare, UiAction::ToggleScreenShare, none, Changes("ui.dialog");
     UiAction::RefreshScreenShareSources, UiAction::RefreshScreenShareSources, |c| ui(c).screen_share_picker.sources = vec![ScreenShareSourceItem {
         id: text("old"), ..Default::default()
     }], Changes("ui.screen_share_picker.sources");
-    UiAction::StartScreenShare { .. }, UiAction::StartScreenShare { source_id: text("screen"), include_audio: true, quality: text("auto") }, none, Fake { owner: VIDEO, shows: &[] };
-    UiAction::StopScreenShare, UiAction::StopScreenShare, none, Sends(MSG_SCREEN_SHARE);
+    UiAction::StartScreenShare { .. }, UiAction::StartScreenShare { source_id: text("monitor:0"), audio: Default::default(), quality: Default::default(), ceiling: 0 }, none, Elsewhere(WITH_DATABASE);
+    UiAction::StopScreenShare, UiAction::StopScreenShare, none, Elsewhere(WITH_DATABASE);
     UiAction::ToggleLowBandwidth, UiAction::ToggleLowBandwidth, none, Sends(MSG_VIDEO_QUALITY);
     UiAction::DisconnectVoice, UiAction::DisconnectVoice, none, Sends(MSG_JOIN_CHANNEL);
     UiAction::OpenVoiceDiagnostics, UiAction::OpenVoiceDiagnostics, none, Changes("ui.dialog");

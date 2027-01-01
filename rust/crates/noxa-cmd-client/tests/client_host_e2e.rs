@@ -1593,7 +1593,7 @@ async fn rendered_ui_toggles_do_not_double_toggle() {
     );
     assert!(bridge.tray().status().deafened);
 
-    // Camera does not optimistically flip on when Wave 3 camera media is not connected.
+    // The camera is not shown as on before it runs.
     bridge.dispatch_rendered_ui_action(UiAction::ToggleCamera);
     assert!(
         !bridge

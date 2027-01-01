@@ -3,6 +3,7 @@
 //! Keep arms to a single call: behaviour belongs in the area module.
 
 use noxa_client::tofu::TrustStatus;
+use noxa_client_media::Slot;
 use noxa_client_win32::FileKind;
 use noxa_ui::{DeliveryReceipt, DialogState, ToastTone, UiAction};
 use serde_json::Value;
@@ -669,11 +670,12 @@ impl ClientUiBridge {
             UiAction::RefreshScreenShareSources => self.action_refresh_screen_share_sources(),
             UiAction::StartScreenShare {
                 source_id,
-                include_audio: _,
+                audio,
                 quality,
-            } => self.action_start_screen_share(source_id, quality),
-            UiAction::StopScreenShare => self.action_stop_screen_share(),
-            UiAction::ToggleLowBandwidth => self.action_toggle_low_bandwidth(already_toggled),
+                ceiling,
+            } => self.action_start_screen_share(&source_id, audio, quality, ceiling),
+            UiAction::StopScreenShare => self.share_video(Slot::Screen, None),
+            UiAction::ToggleLowBandwidth => self.action_toggle_low_bandwidth(),
             UiAction::DisconnectVoice => self.action_disconnect_voice(),
             UiAction::OpenVoiceDiagnostics => {
                 self.action_open_voice_diagnostics();

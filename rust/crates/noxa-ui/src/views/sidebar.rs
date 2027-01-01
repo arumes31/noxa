@@ -2312,6 +2312,11 @@ fn render_voice_dock(
                 voice_label
             };
 
+            let call = srv.active_call.as_ref();
+            let live = call.is_some_and(|c| c.live);
+            let camera_free = call.is_some_and(|c| !c.camera_busy);
+            let screen_free = call.is_some_and(|c| !c.screen_busy);
+
             // 1. Identity + context row (`app-shell.css:94-98`)
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -2331,7 +2336,7 @@ fn render_voice_dock(
                 ui.allocate_ui(vec2(id_w, 34.0), |ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            let nick_w = if sharing {
+                            let nick_w = if live {
                                 (ui.available_width() - 48.0).max(36.0)
                             } else {
                                 ui.available_width().max(36.0)
@@ -2351,7 +2356,7 @@ fn render_voice_dock(
                                     );
                                 },
                             );
-                            if sharing {
+                            if live {
                                 render_live_member_badge(ui, theme, false);
                             }
                         });
@@ -2576,43 +2581,45 @@ fn render_voice_dock(
                     actions.push(UiAction::ToggleDeafen);
                 }
 
-                if icon_button_dock(
-                    ui,
-                    theme,
-                    if camera_on {
-                        Icon::Camera
-                    } else {
-                        Icon::CameraOff
-                    },
-                    if camera_on {
-                        "Turn camera off"
-                    } else {
-                        "Turn camera on"
-                    },
-                    vec2(ctrl_w, 34.0),
-                    camera_on,
-                    false,
-                )
-                .clicked()
-                {
+                let camera = ui.add_enabled_ui(camera_free, |ui| {
+                    icon_button_dock(
+                        ui,
+                        theme,
+                        if camera_on {
+                            Icon::Camera
+                        } else {
+                            Icon::CameraOff
+                        },
+                        if camera_on {
+                            "Turn camera off"
+                        } else {
+                            "Turn camera on"
+                        },
+                        vec2(ctrl_w, 34.0),
+                        camera_on,
+                        false,
+                    )
+                });
+                if camera.inner.clicked() {
                     actions.push(UiAction::ToggleCamera);
                 }
 
-                if icon_button_dock(
-                    ui,
-                    theme,
-                    Icon::Screen,
-                    if sharing {
-                        "Stop screen sharing"
-                    } else {
-                        "Start screen sharing"
-                    },
-                    vec2(ctrl_w, 34.0),
-                    sharing,
-                    false,
-                )
-                .clicked()
-                {
+                let screen = ui.add_enabled_ui(screen_free, |ui| {
+                    icon_button_dock(
+                        ui,
+                        theme,
+                        Icon::Screen,
+                        if sharing {
+                            "Stop screen sharing"
+                        } else {
+                            "Start screen sharing"
+                        },
+                        vec2(ctrl_w, 34.0),
+                        sharing,
+                        false,
+                    )
+                });
+                if screen.inner.clicked() {
                     actions.push(UiAction::ToggleScreenShare);
                 }
 

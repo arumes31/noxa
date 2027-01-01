@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use noxa_client::app::App;
-use noxa_client::desktop::{CaptureError, NativeCaptureSession};
+use noxa_client::desktop::{CaptureError, NativeAudioSession, NativeCaptureSession};
 use noxa_client::e2ee::MediaKeyEvent;
 use noxa_client::ratchet::{ERR_RATCHET_GUEST, ERR_RATCHET_SERVER_OUTDATED, RatchetSessionManager};
 use noxa_client::runtime::ConnManager;
@@ -28,6 +28,7 @@ use noxa_client_audio::{
 use noxa_client_media::call::{CallEvent, CallHandle};
 use noxa_client_media::keys::{KeyState, KeyStatus};
 use noxa_client_media::link::ConnLink;
+use noxa_client_media::quality::Level;
 use noxa_client_media::voice::{self, VoiceConfig, VoiceEvent, VoiceHandle};
 use noxa_client_media::{
     AudioLevel, Codec, EncodedFrame, LinkState, MediaReason, ReceivedFrame, Slot, TransportStats,
@@ -46,9 +47,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
 use super::events::wake_repaint;
+use super::own_video::OwnVideo;
 use super::voice_call::{CallNumber, CallView, Calls};
 use super::voice_roster::{VoiceClient, VoiceRoster};
-use super::voice_share::{Shares, VideoSource};
+use super::voice_share::{OwnView, Shares};
 use super::voice_video::{Key, VideoView, Videos, show_frame};
 use crate::e2ee_hooks::HostE2eeHooks;
 
@@ -126,8 +128,8 @@ pub(super) enum Command {
     StreamQuality(Key, &'static str),
     /// How loud the shared sound of each client is, 1 if absent.
     StageGains(HashMap<String, f32>),
-    /// The user's own camera or screen; without a source it ends.
-    ShareVideo(Slot, Option<VideoSource>),
+    /// The user's own camera or screen; without one it ends.
+    ShareVideo(Slot, Option<Arc<dyn OwnVideo>>),
     Stop(oneshot::Sender<()>),
 }
 
@@ -159,7 +161,14 @@ pub(super) enum Note {
     Capturing(
         u64,
         Slot,
-        Result<Arc<dyn NativeCaptureSession>, CaptureError>,
+        Result<(Arc<dyn NativeCaptureSession>, Level), CaptureError>,
+    ),
+    /// The sound of a screen, or why there is none.
+    Sounding(
+        Slot,
+        Arc<dyn OwnVideo>,
+        Option<Arc<dyn NativeAudioSession>>,
+        Option<&'static str>,
     ),
     Position(Option<(Listener, PositionUpdate)>),
 }
@@ -189,6 +198,8 @@ pub(super) struct VoiceStatus {
     pub key_epoch: u64,
     pub call: Option<CallView>,
     pub videos: Vec<VideoView>,
+    /// The own camera and screen.
+    pub own: Vec<OwnView>,
     pub ui: VoiceUiState,
 }
 
@@ -706,7 +717,10 @@ impl Actor {
                     None => break None,
                 },
                 Some(note) = noted.recv() => self.note(note).await,
-                _ = ticks.tick(), if self.session.is_some() || self.calls.busy() => {
+                _ = ticks.tick(), if self.session.is_some()
+                    || self.calls.busy()
+                    || self.shares.waiting() =>
+                {
                     self.tick().await;
                 }
             }
@@ -766,6 +780,7 @@ impl Actor {
                 self.apply_settings().await;
                 self.calls_settings_changed();
                 self.videos_settings_changed();
+                self.shares_limits_changed();
             }
             Command::Retry => {
                 if let Some(engine) = &self.engine {
@@ -783,6 +798,7 @@ impl Actor {
                 }
             }
             Command::Leave => {
+                self.forget_shares();
                 self.leaving = self.me().map_or(0, |me| me.channel_id);
                 if matches!(
                     self.session.as_ref().map(|s| &s.place),
@@ -823,7 +839,7 @@ impl Actor {
                 self.videos.gains = gains;
                 self.sync_sources();
             }
-            Command::ShareVideo(slot, source) => self.share_video(slot, source),
+            Command::ShareVideo(slot, video) => self.share_video(slot, video),
             Command::Stop(_) => {}
         }
         self.show();
@@ -854,6 +870,11 @@ impl Actor {
                 self.change_login("");
             }
             "disconnected" | "tab_disconnected" | "intentional_disconnect" => {
+                if name == "intentional_disconnect" {
+                    self.forget_shares();
+                } else {
+                    self.shares_interrupted();
+                }
                 self.end_call(false);
                 self.end_session();
             }
@@ -876,6 +897,9 @@ impl Actor {
     }
 
     fn media_event(&mut self, name: &str, payload: &Value) {
+        if name == "media_limits_changed" {
+            self.shares_limits_changed();
+        }
         let Some(target) = self.session.as_ref().and_then(|s| s.target.as_ref()) else {
             return;
         };
@@ -940,6 +964,9 @@ impl Actor {
 
     /// Another login or tab: nothing of the old one may go on.
     fn change_login(&mut self, tab: &str) {
+        if tab != self.tab {
+            self.forget_shares();
+        }
         self.end_call(true);
         self.end_session();
         self.login += 1;
@@ -1013,7 +1040,7 @@ impl Actor {
         }
         self.heard.clear();
         // Nobody there chose to be seen here, or to see.
-        self.end_shares();
+        self.forget_shares();
         self.videos.reset();
         *lock(&self.videos.link) = Some(Target::Voice(handle.clone()));
         handle.move_channel(channel, members);
@@ -1225,7 +1252,7 @@ impl Actor {
             return;
         }
         *lock(&self.outlet) = None;
-        self.end_shares();
+        self.forget_shares();
         self.videos.reset();
         self.generation += 1;
         if let Some(engine) = self.engine.take() {
@@ -1295,6 +1322,7 @@ impl Actor {
             }
             Note::Published(number, slot, result) => self.published(number, slot, result),
             Note::Capturing(number, slot, result) => self.capturing(number, slot, result),
+            Note::Sounding(slot, video, sound, told) => self.sounding(slot, &video, sound, told),
             Note::Position(place) => {
                 if let Some(engine) = &self.engine {
                     engine.set_listener(place.as_ref().map(|p| p.0.clone()));
@@ -1577,7 +1605,7 @@ impl Actor {
         }
         self.hints(now);
         self.videos_tick(now);
-        self.shares_tick();
+        self.shares_tick(now);
         self.show();
     }
 
@@ -1824,6 +1852,7 @@ impl Actor {
             call: self.call_view(),
             push_to_talk: self.push_to_talk,
             videos: self.videos.views(now),
+            own: self.shares.views(),
             ..VoiceStatus::default()
         };
         let ui = &mut status.ui;
@@ -1899,6 +1928,7 @@ impl Actor {
         // Filled by others.
         status.ui.input_devices.clone_from(&old.ui.input_devices);
         status.ui.output_devices.clone_from(&old.ui.output_devices);
+        status.ui.cameras.clone_from(&old.ui.cameras);
         status.ui.mic_check.clone_from(&old.ui.mic_check);
         let changed = *old != status;
         *old = status;

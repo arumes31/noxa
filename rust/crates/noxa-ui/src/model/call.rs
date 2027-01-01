@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use noxa_client::app::ContactVerification;
+use noxa_client::desktop::AudioMode;
 use noxa_client_video::RgbaFrame;
+use noxa_client_video::quality::SharePreset;
 use serde::{Deserialize, Serialize};
 
 /// Format live stream telemetry (`1080p60 · 6.2 Mbps`) matching `shell-model.js`.
@@ -87,6 +89,14 @@ pub struct ActiveCallState {
     pub mic_level: f32,
     pub camera_on: bool,
     pub screen_sharing: bool,
+    /// It starts or stops; its button waits.
+    #[serde(default)]
+    pub camera_busy: bool,
+    #[serde(default)]
+    pub screen_busy: bool,
+    /// The own camera or screen is being captured right now.
+    #[serde(default)]
+    pub live: bool,
     pub low_bandwidth: bool,
     pub recording_active: bool,
     pub safety_number: Option<String>,
@@ -156,6 +166,8 @@ pub enum StreamWatch {
     Direct,
     /// It ended while it was watched.
     Ended,
+    /// The user's own camera or screen.
+    Own,
 }
 
 impl StreamWatch {
@@ -227,30 +239,19 @@ pub struct ScreenShareSourceItem {
 }
 
 /// State for the Screen Share source picker modal (`DialogState::ScreenSharePicker`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenSharePickerState {
     pub loading: bool,
     pub sources: Vec<ScreenShareSourceItem>,
     pub selected_source_id: Option<String>,
-    pub include_audio: bool,
-    pub quality: String,
+    pub audio: AudioMode,
+    #[serde(skip)]
+    pub quality: SharePreset,
+    /// Bits per second; 0 is automatic.
+    pub ceiling: i64,
     pub error: Option<String>,
     /// Generation counter incremented whenever the picker opens, refreshes, or closes
     /// so cached GPU thumbnail textures are invalidated cleanly.
     #[serde(skip)]
     pub scan_gen: u64,
-}
-
-impl Default for ScreenSharePickerState {
-    fn default() -> Self {
-        Self {
-            loading: false,
-            sources: Vec::new(),
-            selected_source_id: None,
-            include_audio: true,
-            quality: "auto".to_owned(),
-            error: None,
-            scan_gen: 0,
-        }
-    }
 }
