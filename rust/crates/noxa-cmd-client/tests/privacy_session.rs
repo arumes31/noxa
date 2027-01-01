@@ -277,7 +277,7 @@ async fn a_message_in_the_log_and_in_the_archive_is_shown_once() {
     let app = Arc::clone(client.bridge.app());
     let me = app.active_identity().unwrap();
     let logged = [first.clone(), second.clone()];
-    app.project_ratchet_records(&me, "server", &logged, false);
+    app.project_ratchet_records(&me, "server", &logged, true);
     let (server_, tab) = client.connect(|_| {}).await;
     client
         .until("the local log", 15, |b| {

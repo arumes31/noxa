@@ -2,7 +2,7 @@
 //! entries, and direct-message log projection (port of
 //! `client/ratchet_session.go`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -296,7 +296,10 @@ pub trait RatchetSessionHost: Send + Sync {
         None
     }
     /// Records of the archive of `_server`, before anything shows them.
-    fn on_project(&self, _server: &str, _records: &[RatchetRecord], _is_new: bool) {}
+    /// Takes records of the archive. `is_new`: this device has not had it
+    /// before. `replay`: the whole archive is read again at the start, and
+    /// nothing was sent or received now.
+    fn on_project(&self, _server: &str, _records: &[RatchetRecord], _is_new: bool, _replay: bool) {}
     fn on_emit_event(&self, _event_json: &str) {}
     fn on_sync_own_revocations(&self, _consumer: &RatchetConsumer) {}
     fn core_override(&self, _ns: &Namespace) -> Option<Arc<dyn RatchetCore>> {
@@ -892,7 +895,7 @@ impl RatchetSessionManager {
             if rec.protocol != RATCHET_PROTOCOL {
                 return;
             }
-            host_proj.on_project(&archive, std::slice::from_ref(&rec), is_new);
+            host_proj.on_project(&archive, std::slice::from_ref(&rec), is_new, false);
             if cur_proj().is_err() {
                 return;
             }
@@ -1213,7 +1216,7 @@ fn run_drain_loop(
                 .into_iter()
                 .filter(|r| r.protocol == RATCHET_PROTOCOL)
                 .collect();
-            host.on_project(&consumer.namespace().server, &current, false);
+            host.on_project(&consumer.namespace().server, &current, false, true);
         }
         Err(err) => {
             warn!(error = %err, "ratchet: history replay failed");
@@ -1277,12 +1280,67 @@ pub enum ApplyRecordResult {
     DroppedForRedaction(String),
 }
 
+/// What [`apply_ratchet_record`] looks up in a log. A long archive must not
+/// search the whole log for each of its records.
+pub struct DmLogIndex {
+    by_key: HashMap<String, usize>,
+    cleared: HashSet<String>,
+    /// The oldest message of a log that has no room for older ones.
+    oldest: Option<i64>,
+}
+
+impl DmLogIndex {
+    #[must_use]
+    pub fn of(log: &DmLog) -> Self {
+        let mut by_key = HashMap::with_capacity(log.messages.len());
+        for (i, e) in log.messages.iter().enumerate() {
+            if e.protocol == RATCHET_PROTOCOL {
+                let key = ratchet_semantic_key(&e.from_unique_id, &e.client_msg_id);
+                by_key.entry(key).or_insert(i);
+            }
+        }
+        let full = log.messages.len() >= DM_HISTORY_LOG_MAX;
+        Self {
+            by_key,
+            cleared: log.cleared_keys.iter().cloned().collect(),
+            oldest: log
+                .messages
+                .iter()
+                .map(|e| e.sent_at)
+                .min()
+                .filter(|_| full),
+        }
+    }
+
+    /// Whether the log has the message with this [`ratchet_semantic_key`].
+    #[must_use]
+    pub fn has(&self, key: &str) -> bool {
+        self.by_key.contains_key(key)
+    }
+}
+
+/// Whether the history of `log` was deleted while `r` was in the archive. What
+/// came later stays, whatever its sender says about the time: it may have waited
+/// at the server, and its entry in the log may have failed.
+fn deleted_by_date(log: &DmLog, r: &RatchetRecord, now_unix: i64) -> bool {
+    let stored_at = if r.stored_at > 0.0 {
+        r.stored_at
+    } else {
+        r.sent_at
+    };
+    // A mark in the future was set by a wrong clock and says nothing.
+    let trusted = log.cleared_at <= now_unix as f64 + 1.0;
+    log.cleared_at > 0.0 && trusted && stored_at <= log.cleared_at
+}
+
 /// Merges one direct [`RatchetRecord`] into `log`, idempotently
-/// (`App.applyRatchetRecord`).
+/// (`App.applyRatchetRecord`). `replay`: it comes from the archive and was not
+/// sent or received now. The caller limits the length of the log.
 pub fn apply_ratchet_record(
     log: &mut DmLog,
+    index: &mut DmLogIndex,
     r: &RatchetRecord,
-    is_new: bool,
+    replay: bool,
     archive_server: &str,
     pending_changes: Vec<DmChange>,
     now_unix: i64,
@@ -1293,15 +1351,10 @@ pub fn apply_ratchet_record(
     } else {
         r.logical_id.as_str()
     };
-    let existing_idx = log.messages.iter().position(|e| {
-        e.protocol == RATCHET_PROTOCOL && e.from_unique_id == r.sender && e.client_msg_id == target
-    });
-
     let key = ratchet_semantic_key(&r.sender, target);
+    let existing_idx = index.by_key.get(&key).copied();
     if existing_idx.is_none()
-        && !is_new
-        && log.cleared_at > 0.0
-        && (r.sent_at <= log.cleared_at || log.cleared_keys.iter().any(|k| k == &key))
+        && (index.cleared.contains(&key) || replay && deleted_by_date(log, r, now_unix))
     {
         let (_, _, erased) = ratchet_body_disappearing(&r.body);
         if !erased && r.purpose != DM_ACTION_DELETE {
@@ -1356,9 +1409,10 @@ pub fn apply_ratchet_record(
         return ApplyRecordResult::Changed;
     }
 
-    if !is_new
-        && log.messages.len() >= DM_HISTORY_LOG_MAX
-        && (r.sent_at as i64) <= log.messages[0].sent_at
+    if replay
+        && index
+            .oldest
+            .is_some_and(|oldest| r.sent_at as i64 <= oldest)
     {
         return ApplyRecordResult::Unchanged;
     }
@@ -1385,14 +1439,11 @@ pub fn apply_ratchet_record(
     }
     log.messages.push(entry);
     let last_idx = log.messages.len() - 1;
+    index.by_key.insert(key, last_idx);
     for change in pending_changes {
         if change.from == r.sender {
             apply_dm_change_entry(&mut log.messages[last_idx], &change);
         }
-    }
-    if log.messages.len() > DM_HISTORY_LOG_MAX {
-        let excess = log.messages.len() - DM_HISTORY_LOG_MAX;
-        log.messages.drain(..excess);
     }
     ApplyRecordResult::Changed
 }

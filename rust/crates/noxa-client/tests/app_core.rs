@@ -6,12 +6,12 @@
 //! transfers/grants/resume/pinned-TLS/chunked-assets, admin/roles/moderation/
 //! invites/shield, social/polls/webhooks, and link/video/x/youtube previews.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -4450,7 +4450,7 @@ fn private_messages_are_written_to_the_local_log_once() {
         log.messages.into_iter().map(|m| m.body).collect()
     };
     let write = |records: &[RatchetRecord], is_new: bool| {
-        app.project_ratchet_records(&me, "server", records, is_new)
+        app.project_ratchet_records(&me, "server", records, !is_new)
     };
 
     // A long log of the older app, one of whose messages is also in the archive.
@@ -4521,8 +4521,77 @@ fn private_messages_are_written_to_the_local_log_once() {
     assert!(write(&[archived("late", false, 2020.0, "late")], true).is_empty());
     assert_eq!(bodies(), ["late"]);
 
+    // Once more, with the clock a day ahead. What is sent after that counts as
+    // new. A message that was being sent when the history was deleted does not.
+    let mut log = store.load("bob").unwrap();
+    log.messages[0].status = "pending".to_owned();
+    store.save(log).unwrap();
+    store.clear_locked(&Mutex::new(()), "bob").unwrap();
+    let mut log = store.load("bob").unwrap();
+    let deleted_at = log.cleared_at;
+    log.cleared_at += 86_400.0;
+    store.save(log).unwrap();
+    let mut mine = archived("mine", true, deleted_at + 10.0, "mine");
+    mine.stored_at = deleted_at + 10.0;
+    for is_new in [true, false] {
+        assert!(write(std::slice::from_ref(&mine), is_new).is_empty());
+        assert_eq!(bodies(), ["mine"]);
+    }
+    let late = archived("late", false, 2020.0, "late");
+    let late_key = BTreeSet::from([ratchet_semantic_key("bob", "late")]);
+    assert_eq!(write(&[late], true), late_key);
+
+    // Bob's message waited at the server from before the deletion and was not
+    // written into the log: the disk was full, or the app crashed. An edit of it
+    // has an earlier time. The next start makes up for it and erases nothing.
+    store.clear_locked(&Mutex::new(()), "bob").unwrap();
+    let deleted_at = store.load("bob").unwrap().cleared_at;
+    let mut waited = archived("waited", false, 3000.0, "waited");
+    waited.stored_at = deleted_at + 0.5;
+    let edit = archived_change("w", "edit", "waited", 2999.0, "waited, edited");
+    let mut before = archived("before", false, 3000.0, "before");
+    before.stored_at = deleted_at - 0.5;
+    let dropped = write(&[edit, before, waited], false);
+    let before = BTreeSet::from([ratchet_semantic_key("bob", "before")]);
+    assert_eq!(dropped, before);
+    assert_eq!(bodies(), ["waited"]);
+
     // A damaged log is left alone.
     std::fs::write(store.path("bob"), b"damaged").unwrap();
     write(&archive, true);
     assert_eq!(std::fs::read(store.path("bob")).unwrap(), b"damaged");
+}
+
+#[test]
+fn a_long_archive_keeps_the_newest_messages() {
+    let dir = TempDir::new("dm-long");
+    let app = App::with_config(AppConfig {
+        config_dir: Some(dir.path().to_path_buf()),
+        settings_path: Some(dir.path().join("settings.json")),
+        ..Default::default()
+    });
+    let me = Identity::generate("me").unwrap();
+    let store = DmHistoryStore::for_identity(
+        dir.path().join("dmhistory"),
+        &me,
+        Arc::clone(app.deletion_fence()),
+    )
+    .unwrap();
+    let write = |records: &[RatchetRecord], replay: bool| {
+        let began = Instant::now();
+        app.project_ratchet_records(&me, "server", records, replay);
+        eprintln!("{} records: {:?}", records.len(), began.elapsed());
+    };
+    // The newest one arrives before the start reads the archive.
+    write(&[archived("newest", false, 90_000.0, "newest")], false);
+    let archive: Vec<_> = (0..50_000)
+        .map(|i| archived(&format!("m{i}"), false, 1000.0 + f64::from(i), "text"))
+        .collect();
+    write(&archive, true);
+    let first = store.load("bob").unwrap();
+    assert_eq!(first.messages.len(), 5000);
+    assert_eq!(first.messages[0].client_msg_id, "newest");
+    assert_eq!(first.messages[1].client_msg_id, "m45001");
+    write(&archive, true);
+    assert_eq!(store.load("bob").unwrap(), first);
 }

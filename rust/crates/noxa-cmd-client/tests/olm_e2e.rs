@@ -257,14 +257,19 @@ async fn a_history_deleted_without_the_server_stays_deleted() {
     };
     assert_eq!(bodies(), ["old from Ada", "old from Ben"]);
     log.clear_locked(&Mutex::new(()), &ada).unwrap();
+    // The clock was an hour ahead. Ben's own later messages are kept anyway.
+    let mut wrong = log.load(&ada).unwrap();
+    wrong.cleared_at += 3600.0;
+    log.save(wrong).unwrap();
 
     clients.push(world.client("ben", "Ben"));
     login(&world.server, &mut clients, 1).await;
     secure(&world.server, &mut clients, 1).await;
     clients[1].open(&ada);
     exchange(&world.server, &mut clients, 0, &ben, "new from Ada").await;
-    assert_eq!(clients[1].texts(), ["new from Ada"]);
-    assert_eq!(bodies(), ["new from Ada"]);
+    exchange(&world.server, &mut clients, 1, &ada, "new from Ben").await;
+    assert_eq!(clients[1].texts(), ["new from Ada", "new from Ben"]);
+    assert_eq!(bodies(), ["new from Ada", "new from Ben"]);
 
     // The text also leaves the archive.
     let consumer = started(&world.server, &mut clients, 1).await;

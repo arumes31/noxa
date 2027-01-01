@@ -23,9 +23,9 @@ use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::e2ee::{
-    DmChange, DmEntry, DmHistoryContext, DmHistoryHost, DmHistoryStore, DmPeer, DmSearchResult,
-    ERR_DM_HISTORY_CONTEXT_CHANGED, is_canonical_uuid, open_file_limited, open_scope, seal_file,
-    seal_scope, sealed_attachment_size_for_plaintext,
+    DM_HISTORY_LOG_MAX, DmChange, DmEntry, DmHistoryContext, DmHistoryHost, DmHistoryStore, DmPeer,
+    DmSearchResult, ERR_DM_HISTORY_CONTEXT_CHANGED, is_canonical_uuid, open_file_limited,
+    open_scope, seal_file, seal_scope, sealed_attachment_size_for_plaintext,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::Identity;
@@ -34,8 +34,8 @@ use crate::identity_local_data::{
     local_server_scope,
 };
 use crate::ratchet::{
-    ApplyRecordResult, RATCHET_PROTOCOL, RatchetRecord, apply_ratchet_record, new_client_msg_id,
-    ratchet_pending_ref,
+    ApplyRecordResult, DmLogIndex, RATCHET_PROTOCOL, RatchetRecord, apply_ratchet_record,
+    new_client_msg_id, ratchet_body_disappearing, ratchet_pending_ref, ratchet_semantic_key,
 };
 use crate::runtime::ConnManager;
 use crate::security::srv::canonical_server_destination;
@@ -575,6 +575,22 @@ impl DmHistoryHost for App {
 
 // --- App DM History, Outbox, Tab Layout & Message Tools ----------------------
 
+/// Keeps the newest [`DM_HISTORY_LOG_MAX`] messages, in the order of the log.
+fn drop_oldest(messages: &mut Vec<DmEntry>) {
+    let excess = messages.len().saturating_sub(DM_HISTORY_LOG_MAX);
+    if excess == 0 {
+        return;
+    }
+    let mut by_age: Vec<usize> = (0..messages.len()).collect();
+    by_age.sort_by_key(|&i| messages[i].sent_at);
+    let old: HashSet<usize> = by_age.into_iter().take(excess).collect();
+    let mut i = 0;
+    messages.retain(|_| {
+        i += 1;
+        !old.contains(&(i - 1))
+    });
+}
+
 impl App {
     // --- DM History (`client/chat_dm_history.go`) ---
 
@@ -623,7 +639,8 @@ impl App {
 
     /// Writes private messages, their edits and deletions from the archive of
     /// `server` into the local log of `identity` (`projectRatchetRecords`).
-    /// Doing it again changes nothing: the archive repeats it at each start.
+    /// Doing it again changes nothing: the archive repeats it at each start
+    /// (`replay`).
     ///
     /// Returns the keys of the messages that a deleted history keeps out and
     /// whose text is still in the archive.
@@ -632,7 +649,7 @@ impl App {
         identity: &Identity,
         server: &str,
         records: &[RatchetRecord],
-        is_new: bool,
+        replay: bool,
     ) -> BTreeSet<String> {
         let mut dropped = BTreeSet::new();
         let mut by_peer: BTreeMap<&str, Vec<&RatchetRecord>> = BTreeMap::new();
@@ -677,7 +694,9 @@ impl App {
             };
             peer.clone_into(&mut log.peer);
             let mut changed = false;
-            for r in records {
+            let mut index = DmLogIndex::of(&log);
+            let mut kept_out = BTreeSet::new();
+            for r in &records {
                 let mut pending = self
                     .dm_pending
                     .lock()
@@ -687,7 +706,7 @@ impl App {
                 } else {
                     Vec::new()
                 };
-                match apply_ratchet_record(&mut log, r, is_new, server, waiting, now) {
+                match apply_ratchet_record(&mut log, &mut index, r, replay, server, waiting, now) {
                     ApplyRecordResult::Unchanged => {}
                     ApplyRecordResult::Changed => changed = true,
                     ApplyRecordResult::PendingChange(change) => {
@@ -699,10 +718,26 @@ impl App {
                         pending.add(&path, change, Instant::now());
                     }
                     ApplyRecordResult::DroppedForRedaction(key) => {
-                        dropped.insert(key);
+                        kept_out.insert(key);
                     }
                 }
             }
+            // An edit of a message that is erased already.
+            let erased: HashSet<String> = records
+                .iter()
+                .filter(|r| r.purpose == "chat" && ratchet_body_disappearing(&r.body).2)
+                .map(|r| ratchet_semantic_key(&r.sender, &r.logical_id))
+                .collect();
+            for r in records.iter().filter(|r| r.purpose == "edit") {
+                let key = ratchet_semantic_key(&r.sender, &r.reference);
+                if erased.contains(&key) && !ratchet_body_disappearing(&r.body).2 {
+                    kept_out.insert(key);
+                }
+            }
+            // An edit can come before its message, which then was kept.
+            kept_out.retain(|key| !index.has(key));
+            dropped.append(&mut kept_out);
+            drop_oldest(&mut log.messages);
             if changed && let Err(err) = store.save(log) {
                 warn!(error = %err, "private messages: the local log was not saved");
             }

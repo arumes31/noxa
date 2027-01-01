@@ -25,7 +25,7 @@ use noxa_client::identity_local_data::{
 };
 use noxa_client::keyprotect::{KeyProtectError, KeyProtector, NoopKeyProtector};
 use noxa_client::ratchet::{
-    ApplyRecordResult, ControlDispatcher, DeletionOutcome, ERR_RATCHET_ERASED_LATER,
+    ApplyRecordResult, ControlDispatcher, DeletionOutcome, DmLogIndex, ERR_RATCHET_ERASED_LATER,
     OlmTrustExpectation, OwnedStoreLocks, RATCHET_PROTOCOL, RATCHET_RETIRE_WIN, RatchetConfig,
     RatchetConnectionContext, RatchetConsumer, RatchetControl, RatchetControlIntent, RatchetCore,
     RatchetDeletionHost, RatchetDeps, RatchetDeviceKeyProvider, RatchetError, RatchetIntent,
@@ -2735,7 +2735,7 @@ impl RatchetSessionHost for TestSessionHost {
     ) -> Result<[u8; 32], RatchetError> {
         self.srv.device_key(principal, device, false)
     }
-    fn on_project(&self, _server: &str, records: &[RatchetRecord], _is_new: bool) {
+    fn on_project(&self, _: &str, records: &[RatchetRecord], _: bool, _: bool) {
         self.projected.lock().unwrap().extend_from_slice(records);
     }
     fn on_emit_event(&self, event_json: &str) {
@@ -2821,14 +2821,15 @@ fn session_manager_lifecycle_and_dm_projection() {
         sent_at: 100.0,
         ..Default::default()
     };
+    let mut index = DmLogIndex::of(&log);
     assert_eq!(
-        apply_ratchet_record(&mut log, &olm_m1, true, "", Vec::new(), 100),
+        apply_ratchet_record(&mut log, &mut index, &olm_m1, false, "", Vec::new(), 100),
         ApplyRecordResult::Changed
     );
     assert_eq!(log.messages.len(), 2);
     // Idempotent replay.
     assert_eq!(
-        apply_ratchet_record(&mut log, &olm_m1, false, "", Vec::new(), 100),
+        apply_ratchet_record(&mut log, &mut index, &olm_m1, true, "", Vec::new(), 100),
         ApplyRecordResult::Unchanged
     );
     // Out-of-order edit returns PendingChange.
@@ -2846,10 +2847,11 @@ fn session_manager_lifecycle_and_dm_projection() {
         status: "accepted".into(),
         ..Default::default()
     };
-    let pending = match apply_ratchet_record(&mut log, &early_edit, false, "", Vec::new(), 101) {
-        ApplyRecordResult::PendingChange(ch) => ch,
-        other => panic!("expected PendingChange, got {other:?}"),
-    };
+    let pending =
+        match apply_ratchet_record(&mut log, &mut index, &early_edit, true, "", Vec::new(), 101) {
+            ApplyRecordResult::PendingChange(ch) => ch,
+            other => panic!("expected PendingChange, got {other:?}"),
+        };
     // Target message arrives with pending edit applied immediately.
     let orig_n1 = RatchetRecord {
         protocol: RATCHET_PROTOCOL.into(),
@@ -2866,7 +2868,7 @@ fn session_manager_lifecycle_and_dm_projection() {
         ..Default::default()
     };
     assert_eq!(
-        apply_ratchet_record(&mut log, &orig_n1, false, "", vec![pending], 101),
+        apply_ratchet_record(&mut log, &mut index, &orig_n1, true, "", vec![pending], 101),
         ApplyRecordResult::Changed
     );
     assert_eq!(log.messages[2].body, "mine (edited)");
@@ -2878,7 +2880,15 @@ fn session_manager_lifecycle_and_dm_projection() {
         ..orig_n1
     };
     assert_eq!(
-        apply_ratchet_record(&mut log, &stale_pending, false, "", Vec::new(), 102),
+        apply_ratchet_record(
+            &mut log,
+            &mut index,
+            &stale_pending,
+            true,
+            "",
+            Vec::new(),
+            102
+        ),
         ApplyRecordResult::Unchanged
     );
     assert_eq!(log.messages[2].status, "accepted");

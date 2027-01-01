@@ -1728,7 +1728,7 @@ impl ConnRatchetHost {
         &self,
         server: &str,
         records: &[RatchetRecord],
-        is_new: bool,
+        replay: bool,
     ) -> BTreeSet<String> {
         let app = self
             .hooks
@@ -1739,7 +1739,7 @@ impl ConnRatchetHost {
         let (Some(app), Ok(identity)) = (app, self.cm.identity()) else {
             return BTreeSet::new();
         };
-        let dropped = app.project_ratchet_records(&identity, server, records, is_new);
+        let dropped = app.project_ratchet_records(&identity, server, records, replay);
         if !dropped.is_empty() {
             let (hooks, cm) = (Arc::clone(&self.hooks), Arc::clone(&self.cm));
             let keys = dropped.clone();
@@ -1899,8 +1899,8 @@ impl RatchetSessionHost for ConnRatchetHost {
         );
     }
 
-    fn on_project(&self, server: &str, records: &[RatchetRecord], is_new: bool) {
-        let dropped = self.log_direct_messages(server, records, is_new);
+    fn on_project(&self, server: &str, records: &[RatchetRecord], is_new: bool, replay: bool) {
+        let dropped = self.log_direct_messages(server, records, replay);
         if is_new {
             // Live new records also flow through `on_emit_event` after the
             // session-current check; only project durable history replay here.
