@@ -38,6 +38,15 @@ impl VideoQuality {
         self.level
     }
 
+    /// The line is too slow for the size or the frames that were asked for.
+    pub fn reduced(&self) -> bool {
+        let (now, top) = (self.level, self.ladder.top);
+        self.estimate.is_some()
+            && (now.fps < top.fps
+                || now.max_width < top.max_width
+                || now.max_height < top.max_height)
+    }
+
     /// Takes the `bits_per_second` of a `TargetBitrate` event. Loss is already
     /// part of it.
     pub fn estimate(
@@ -188,8 +197,10 @@ mod tests {
         let (start, capture) = (Instant::now(), Capture::default());
         let at = |seconds| start + Duration::from_secs(seconds);
         let mut quality = VideoQuality::new(TOP, start);
+        assert!(!quality.reduced(), "nothing is known yet");
         quality.estimate(1_000_000, start, Some(&capture));
         assert_eq!(quality.level().max_height, 720);
+        assert!(quality.reduced());
         // Just enough for 1080p is no headroom.
         quality.estimate(2_200_000, start, Some(&capture));
         quality.tick(at(20), Some(&capture));
@@ -213,6 +224,7 @@ mod tests {
         assert_eq!(quality.level().fps, 30);
         quality.tick(at(44), Some(&capture));
         assert_eq!(quality.level().fps, 60);
+        assert!(!quality.reduced());
     }
 
     #[test]

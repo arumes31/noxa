@@ -37,6 +37,11 @@ pub(super) const NO_SOUND: &str = "Share audio is unavailable; sharing without a
 /// A camera or screen the user chose. It is opened again when the codec or the
 /// connection changes, and once after an error.
 pub trait OwnVideo: Send + Sync {
+    /// What it shows, for the user.
+    fn name(&self) -> String {
+        "Camera".to_owned()
+    }
+
     /// The best quality that was asked for, inside the server's limits.
     fn top(&self, limits: MediaLimits, low_bandwidth: bool) -> Level;
 
@@ -114,6 +119,7 @@ impl OwnVideo for OwnCamera {
 pub(super) struct OwnScreen {
     capture: Arc<dyn NativeCaptureBackend>,
     source: Source,
+    name: String,
     /// Tells a window or screen from another one that got its number.
     exe: Option<String>,
     monitor: Option<MonitorTarget>,
@@ -136,12 +142,21 @@ impl OwnScreen {
     ) -> Option<Self> {
         share_target(preset, ceiling, MediaLimits::default())?;
         let (mut source, mut exe, mut monitor) = (share_picker::source(id)?, None, None);
+        let name;
         if source.window != 0 {
             let mut windows = capture.windows().into_iter();
-            exe = Some(windows.find(|w| w.handle == source.window)?.exe);
+            let window = windows.find(|w| w.handle == source.window)?;
+            name = if window.title.is_empty() {
+                window.exe.clone()
+            } else {
+                window.title
+            };
+            exe = Some(window.exe);
         } else {
             let mut monitors = capture.monitors().into_iter();
             monitor = Some(monitors.find(|m| m.index == source.monitor)?);
+            let part = if region.is_some() { "Part of " } else { "" };
+            name = format!("{part}Display {}", source.monitor + 1);
             source.region = region;
         }
         Some(Self {
@@ -151,6 +166,7 @@ impl OwnScreen {
                 other => other,
             },
             source,
+            name,
             exe,
             monitor,
             preset,
@@ -171,6 +187,10 @@ impl OwnScreen {
 }
 
 impl OwnVideo for OwnScreen {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
     fn top(&self, limits: MediaLimits, _: bool) -> Level {
         let target = share_target(self.preset, self.ceiling, limits)
             .or_else(|| share_target(DEFAULT_SHARE_PRESET, 0, limits));
@@ -374,7 +394,10 @@ mod tests {
         let (preset, audio) = (SharePreset::Hd, AudioMode::None);
         let share_part = OwnScreen::new(capture, "monitor:0", preset, 0, audio, Some(part));
         let asked = CaptureError::Backend("0 0.5 0 1920x1080 true".to_owned());
-        assert_eq!(opened(&share_part.unwrap()), asked);
+        let share_part = share_part.unwrap();
+        assert_eq!(opened(&share_part), asked);
+        assert_eq!(share_part.name(), "Part of Display 1");
+        assert_eq!(share.name(), "game.exe");
         // Windows gives the number of a closed window to another one.
         lock(&computer.windows)[0].exe = "mail.exe".to_owned();
         assert_eq!(opened(&share), CaptureError::SourceClosed);

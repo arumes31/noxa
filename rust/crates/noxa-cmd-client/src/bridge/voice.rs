@@ -14,9 +14,9 @@ use noxa_client_media::{MediaReason, Slot};
 use noxa_client_video::quality::SharePreset;
 use noxa_ui::{
     ActiveCallState, AudioDeviceItem, CallConnectionPhase, CenterViewMode, ComposerScope,
-    ConfirmDialogState, DialogState, MicCheckPhase, SafetyNumberTarget, SettingsTab, SpeechLocale,
-    StageLayout, StreamQuality, StreamWatch, ToastTone, UiAction, VideoTileKind, VideoTileState,
-    VoiceAction, VoiceDiagnosticsSummary,
+    ConfirmDialogState, DialogState, MemberEntry, MicCheckPhase, OwnShareStatus,
+    SafetyNumberTarget, SettingsTab, SpeechLocale, StageLayout, StreamQuality, StreamWatch,
+    ToastTone, UiAction, VideoTileKind, VideoTileState, VoiceAction, VoiceDiagnosticsSummary,
 };
 use serde_json::Value;
 
@@ -722,6 +722,11 @@ impl ClientUiBridge {
         }
     }
 
+    /// Another source, quality or sound for the running share.
+    pub(super) fn action_change_screen_share(&mut self) {
+        self.open_share_picker(true);
+    }
+
     pub(super) fn action_start_screen_share(
         &mut self,
         source_id: &str,
@@ -1332,7 +1337,7 @@ impl ClientUiBridge {
             } else {
                 &[]
             };
-            show_own_state(call, own);
+            show_own_state(call, own, &srv.members);
             if let Some((muted, deafened)) = audio {
                 (call.mic_muted, call.deafened) = (*muted, *deafened);
             }
@@ -1458,6 +1463,9 @@ impl ClientUiBridge {
                     watch: StreamWatch::Own,
                     notice: view.notice.to_owned(),
                     viewers: view.viewers.clone(),
+                    height: view.sending.height,
+                    fps: view.sending.fps,
+                    bitrate_bps: view.sending.bitrate,
                     picture: view.picture.picture(),
                     ..known
                 });
@@ -1728,7 +1736,7 @@ fn stream_id(client: &str, kind: VideoTileKind) -> String {
 }
 
 /// The buttons and the live sign show what the session does.
-fn show_own_state(call: &mut ActiveCallState, own: &[OwnView]) {
+fn show_own_state(call: &mut ActiveCallState, own: &[OwnView], members: &[MemberEntry]) {
     let state = |kind| own.iter().find(|v| v.kind == kind).map(|v| v.state);
     let (camera, screen) = (
         state(VideoTileKind::Camera),
@@ -1738,6 +1746,23 @@ fn show_own_state(call: &mut ActiveCallState, own: &[OwnView]) {
     call.camera_busy = camera == Some(OwnState::Starting);
     call.screen_busy = screen == Some(OwnState::Starting);
     call.live = own.iter().any(|v| v.state == OwnState::Live);
+    let screen = own.iter().find(|v| v.kind == VideoTileKind::ScreenShare);
+    call.share = screen.map(|v| OwnShareStatus {
+        source: v.source.clone(),
+        sound: v.sound,
+        notice: v.notice.to_owned(),
+        reduced: v.reduced.to_owned(),
+        width: v.sending.width,
+        height: v.sending.height,
+        fps: v.sending.fps,
+        bitrate_bps: v.sending.bitrate,
+        viewers: members
+            .iter()
+            .filter(|m| v.viewers.contains(&m.client_id))
+            .map(|m| m.nickname.clone())
+            .collect(),
+        viewer_count: v.viewer_count,
+    });
 }
 
 /// The stream a tile shows.

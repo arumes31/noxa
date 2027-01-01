@@ -170,6 +170,8 @@ pub enum UiAction {
     SetPttActive(bool),
     ToggleCamera,
     ToggleScreenShare,
+    /// Opens the picker for the running share.
+    ChangeScreenShare,
     RefreshScreenShareSources,
     StartScreenShare {
         source_id: String,
@@ -542,6 +544,7 @@ impl fmt::Debug for UiAction {
             Self::SetPttActive(v) => f.debug_tuple("SetPttActive").field(v).finish(),
             Self::ToggleCamera => f.write_str("ToggleCamera"),
             Self::ToggleScreenShare => f.write_str("ToggleScreenShare"),
+            Self::ChangeScreenShare => f.write_str("ChangeScreenShare"),
             Self::RefreshScreenShareSources => f.write_str("RefreshScreenShareSources"),
             Self::StartScreenShare {
                 source_id,

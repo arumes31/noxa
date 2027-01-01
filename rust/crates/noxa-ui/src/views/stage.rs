@@ -181,6 +181,8 @@ pub fn render(
                     });
             }
 
+            render_own_share(ui, theme, srv, actions);
+
             ui.separator();
 
             // Theater mode: Stage on left + collapsible 320px Chat/Viewers right panel (or 48px icon rail)
@@ -396,6 +398,46 @@ fn render_incoming_call_banner(
                 });
             });
     }
+}
+
+/// What of this user's screen the others get, and the way to change or stop it.
+fn render_own_share(ui: &mut Ui, theme: &Theme, srv: &ServerTabState, actions: &mut Vec<UiAction>) {
+    let call = srv.active_call.as_ref();
+    let Some((call, share)) = call.and_then(|c| Some((c, c.share.as_ref()?))) else {
+        return;
+    };
+    let c = &theme.colors;
+    let line = |ui: &mut Ui, text: &str, color: Color32| {
+        let text = egui::RichText::new(sanitize_display_text(text));
+        let text = text.size(theme.typography.sm).color(color);
+        ui.add(egui::Label::new(text).truncate());
+    };
+    egui::Frame::NONE
+        .fill(c.bg_raised)
+        .inner_margin(egui::Margin::symmetric(16, 6))
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let width = (ui.available_width() - 340.0).max(160.0);
+                ui.allocate_ui(vec2(width, 36.0), |ui| {
+                    ui.vertical(|ui| {
+                        line(ui, &format!("You are sharing: {}", share.source), c.text);
+                        line(ui, &share.summary(), c.text_dim);
+                        if !share.reduced.is_empty() {
+                            line(ui, &share.reduced, c.warn);
+                        }
+                    });
+                });
+                let free = !call.screen_busy;
+                let change = ButtonVariant::Secondary;
+                if button_enabled(ui, theme, "Change source or quality", change, free).clicked() {
+                    actions.push(UiAction::ChangeScreenShare);
+                }
+                let stop = ButtonVariant::Danger;
+                if button_enabled(ui, theme, "Stop sharing", stop, free).clicked() {
+                    actions.push(UiAction::ToggleScreenShare);
+                }
+            });
+        });
 }
 
 fn render_stage_header(
@@ -1258,7 +1300,8 @@ fn render_video_tile(
                                 inline_icon(ui, Icon::Speaker, 13.0, c.accent);
                             }
                             let stats = tile.stats_summary();
-                            if tile.watch.on() && !stats.is_empty() {
+                            let moving = tile.watch.on() || tile.watch == StreamWatch::Own;
+                            if moving && !stats.is_empty() {
                                 ui.label(
                                     egui::RichText::new(stats)
                                         .font(theme.typography.mono_font(theme.typography.xs))

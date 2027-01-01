@@ -665,6 +665,7 @@ impl ClientUiBridge {
             UiAction::SetPttActive(active) => self.action_set_ptt_active(active),
             UiAction::ToggleCamera => self.action_toggle_camera(),
             UiAction::ToggleScreenShare => self.action_toggle_screen_share(),
+            UiAction::ChangeScreenShare => self.action_change_screen_share(),
             UiAction::RefreshScreenShareSources => self.action_refresh_screen_share_sources(),
             UiAction::StartScreenShare {
                 source_id,

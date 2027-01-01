@@ -8,6 +8,8 @@ use noxa_client_video::RgbaFrame;
 use noxa_client_video::quality::SharePreset;
 use serde::{Deserialize, Serialize};
 
+use super::info::format_bitrate;
+
 /// Format live stream telemetry (`1080p60 · 6.2 Mbps`) matching `shell-model.js`.
 pub fn format_stream_stats(height: u32, fps: f32, bitrate_bps: u64) -> String {
     let resolution = if height > 0 {
@@ -97,12 +99,60 @@ pub struct ActiveCallState {
     /// The own camera or screen is being captured right now.
     #[serde(default)]
     pub live: bool,
+    #[serde(default)]
+    pub share: Option<OwnShareStatus>,
     pub low_bandwidth: bool,
     pub recording_active: bool,
     pub safety_number: Option<String>,
     #[serde(default)]
     pub verification: ContactVerification,
     pub diagnostics: VoiceDiagnosticsSummary,
+}
+
+/// The running share of this user's screen.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnShareStatus {
+    pub source: String,
+    pub sound: AudioMode,
+    /// What holds it up; empty while it is sent.
+    pub notice: String,
+    /// Why it is not sent as it was asked for.
+    pub reduced: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub bitrate_bps: u64,
+    pub viewers: Vec<String>,
+    /// Also those whose names are not known; `None` in a private call.
+    pub viewer_count: Option<u32>,
+}
+
+impl OwnShareStatus {
+    /// `1920 × 1080 · 30 FPS · 4.20 Mbit/s · System sound · Watching: 2 (Ann, Bob)`
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.notice.is_empty() {
+            parts.push(self.notice.clone());
+        } else if self.height > 0 {
+            parts.push(format!("{} × {}", self.width, self.height));
+            parts.push(format!("{:.0} FPS", self.fps));
+            parts.push(format_bitrate(Some(self.bitrate_bps)));
+        }
+        let sound = match self.sound {
+            AudioMode::None => "No sound",
+            AudioMode::Application => "Sound of this window",
+            AudioMode::System => "System sound",
+        };
+        parts.push(sound.to_owned());
+        match (self.viewer_count, self.viewers.join(", ")) {
+            (None, _) => {}
+            (Some(0), _) => parts.push("Nobody is watching".to_owned()),
+            (Some(n), names) if names.is_empty() => parts.push(format!("Watching: {n}")),
+            (Some(n), names) => parts.push(format!("Watching: {n} ({names})")),
+        }
+        parts.join(" · ")
+    }
 }
 
 /// Stage layout mode (`arctic-stage.css`).

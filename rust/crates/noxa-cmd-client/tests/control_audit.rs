@@ -302,6 +302,7 @@ controls! {
     UiAction::SetPttActive(_), UiAction::SetPttActive(true), none, Elsewhere(WITH_DATABASE);
     UiAction::ToggleCamera, UiAction::ToggleCamera, none, Elsewhere(WITH_DATABASE);
     UiAction::ToggleScreenShare, UiAction::ToggleScreenShare, none, Changes("ui.dialog");
+    UiAction::ChangeScreenShare, UiAction::ChangeScreenShare, none, Changes("ui.dialog");
     UiAction::RefreshScreenShareSources, UiAction::RefreshScreenShareSources, |c| ui(c).screen_share_picker.sources = vec![ScreenShareSourceItem {
         id: text("old"), ..Default::default()
     }], Changes("ui.screen_share_picker.sources");
