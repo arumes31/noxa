@@ -235,6 +235,9 @@ impl ClientUiBridge {
                 PendingConfirmAction::DeleteDirectMessage { tab_id, msg_id } => {
                     self.change_direct_message(tab_id, msg_id, None);
                 }
+                PendingConfirmAction::DeleteDmHistory { owner, peer, name } => {
+                    self.clear_dm_history(owner, peer, name);
+                }
             }
         }
     }

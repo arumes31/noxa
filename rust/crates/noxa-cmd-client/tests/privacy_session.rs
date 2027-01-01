@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use noxa_authorization::Capability;
+use noxa_client::e2ee::DmEntry;
 use noxa_client::ratchet::{
     RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body, ratchet_semantic_key,
 };
@@ -855,4 +856,68 @@ async fn a_status_ends_on_its_own_server_while_another_tab_is_open() {
     assert_eq!(status_on(&states[0]), "");
     assert_eq!(status_on(&states[1]), "busy");
     client.close().await;
+}
+
+fn answer_question(client: &mut TestClient, confirmed: bool) {
+    let DialogState::Confirm(dialog) = client.bridge.ui_state().dialog.clone() else {
+        panic!("no question");
+    };
+    assert!(dialog.danger && dialog.body.contains("the stored history with"));
+    assert!(dialog.body.contains("Only this computer is cleared."));
+    let id = dialog.id;
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::ConfirmDialogResult { id, confirmed });
+}
+
+fn told(bridge: &ClientUiBridge, tone: ToastTone) -> bool {
+    let toasts = &bridge.ui_state().toasts;
+    toasts
+        .iter()
+        .any(|t| t.title == "Direct messages" && t.tone == tone)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_private_history_is_deleted_only_after_the_question_and_only_for_its_owner() {
+    let mut client = TestClient::new("clear-history");
+    let (server_, tab) = client.connect(|_| {}).await;
+    private(&mut client, &tab, "k1", BOB, "", "old words");
+    private(&mut client, &tab, "k2", EVE, "", "other chat");
+    let app = Arc::clone(client.bridge.app());
+    for peer in [BOB, EVE] {
+        let entry = DmEntry {
+            from_unique_id: peer.to_owned(),
+            body: "stored words".to_owned(),
+            ..Default::default()
+        };
+        app.dm_history_append(peer, peer, entry).unwrap();
+    }
+    let stored = |peer: &str| app.dm_history_load(peer).unwrap().len();
+    let select = UiAction::SelectDmConversation(BOB.to_owned());
+    client.bridge.dispatch_ui_action(select);
+    let ask = || UiAction::ClearDmHistory(BOB.to_owned());
+
+    client.bridge.dispatch_ui_action(ask());
+    answer_question(&mut client, false);
+    // The view changed hands between the question and the answer.
+    client.bridge.dispatch_ui_action(ask());
+    app.set_active_tab("");
+    app.set_active_tab(&tab);
+    answer_question(&mut client, true);
+    let refused = |b: &ClientUiBridge| told(b, ToastTone::Warn);
+    client.until("the refusal", 10, refused).await;
+    assert_eq!((stored(BOB), stored(EVE)), (1, 1));
+    assert!(texts(&server(&client).messages).contains(&"old words"));
+    assert!(!told(&client.bridge, ToastTone::Info));
+
+    client.bridge.dispatch_ui_action(ask());
+    answer_question(&mut client, true);
+    private(&mut client, &tab, "k3", BOB, "", "new words");
+    let deleted = |b: &ClientUiBridge| told(b, ToastTone::Info);
+    client.until("the deletion", 10, deleted).await;
+    assert_eq!((stored(BOB), stored(EVE)), (0, 1));
+    assert_eq!(texts(&server(&client).messages), ["new words"]);
+    assert_eq!(preview(&client, BOB), "new words");
+    client.close().await;
+    server_.stop().await;
 }

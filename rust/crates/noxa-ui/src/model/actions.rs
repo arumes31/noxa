@@ -91,6 +91,8 @@ pub enum UiAction {
     ChannelAccess(super::AccessAction),
     OpenDirectMessages,
     SelectDmConversation(String),
+    /// Asks before the stored history of this private chat is deleted.
+    ClearDmHistory(String),
     StartNewDm,
     ToggleDetailsPanel,
     SelectMember(Option<String>),
@@ -427,6 +429,7 @@ impl fmt::Debug for UiAction {
             Self::SelectDmConversation(v) => {
                 f.debug_tuple("SelectDmConversation").field(v).finish()
             }
+            Self::ClearDmHistory(v) => f.debug_tuple("ClearDmHistory").field(v).finish(),
             Self::StartNewDm => f.write_str("StartNewDm"),
             Self::ToggleDetailsPanel => f.write_str("ToggleDetailsPanel"),
             Self::SelectMember(v) => f.debug_tuple("SelectMember").field(v).finish(),

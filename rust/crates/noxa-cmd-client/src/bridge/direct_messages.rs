@@ -4,21 +4,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use noxa_client::e2ee::{DECRYPT_FAILED_TEXT, DmEntry, DmPeer, MISSING_KEY_TEXT};
+use noxa_client::e2ee::{DECRYPT_FAILED_TEXT, DmEntry, DmHistoryContext, DmPeer, MISSING_KEY_TEXT};
 use noxa_client::ratchet::{
     RATCHET_PROTOCOL, RatchetRecord, ratchet_body_text, ratchet_semantic_key,
 };
 use noxa_netproto::{ConversationMessage, ConversationRequest, ConversationResult};
 use noxa_ui::{
-    BlockedPerson, CenterViewMode, ChatMessageItem, ComposerScope, DialogState, DmConversationItem,
-    E2eeBadgeState, OlderMessages, ToastTone, UiAction, sanitize_display_text,
+    BlockedPerson, CenterViewMode, ChatMessageItem, ComposerScope, ConfirmDialogState, DialogState,
+    DmConversationItem, E2eeBadgeState, OlderMessages, ToastTone, UiAction, sanitize_display_text,
 };
 use serde_json::Value;
 
 use super::activity::preview_line;
 use super::channels::initials_of;
 use super::chat::current_view_scope;
-use super::chat_tools::message_preview;
+use super::chat_tools::{ChatOutcome, message_preview};
 use super::cues::Notice;
 use super::events::{
     BridgeAsyncOutcome, BridgeEvent, LOCAL_DM_HISTORY_MSG_ID_BASE, LOCAL_MSG_ID_SEQ_MASK,
@@ -29,7 +29,7 @@ use super::helpers::{
     current_unix_ms, format_unix_ms_timestamp, json_u64, normalize_unix_ms, parse_json_payload,
     shorten_uid,
 };
-use super::{ChatScope, ClientUiBridge};
+use super::{ChatScope, ClientUiBridge, PendingConfirmAction};
 use crate::e2ee_hooks::PURPOSE_UNREADABLE;
 
 /// Messages that the server returns for one request of a group's history.
@@ -957,6 +957,104 @@ impl ClientUiBridge {
                 ToastTone::Warn,
             );
         }
+    }
+
+    /// The only way to delete the stored history of a private chat
+    /// (`clearPMHistory`).
+    pub(super) fn action_clear_dm_history(&mut self, dm_id: &str) {
+        let Some(srv) = self.ui_state.active_server() else {
+            return;
+        };
+        let dm = srv.dm_conversations.iter().find(|d| d.id == dm_id);
+        let Some(dm) = dm.filter(|d| !d.is_group) else {
+            return;
+        };
+        let name = sanitize_display_text(&dm.title);
+        let owner = match self.app.dm_history_context_for_tab(&srv.tab_id) {
+            Ok(owner) => owner,
+            Err(error) => {
+                self.dm_history_not_cleared(&error);
+                return;
+            }
+        };
+        let id = format!("delete-history-{dm_id}");
+        self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
+            id: id.clone(),
+            title: "Delete stored conversation?".to_owned(),
+            body: format!(
+                "This permanently deletes the stored history with {name}. This cannot be undone: \
+                 these messages are end-to-end encrypted and the server has no copy.\n\n\
+                 Only this computer is cleared. Your other devices and {name} keep their copies. \
+                 A message that still waits to be sent stays and is sent later."
+            ),
+            confirm_label: "Delete history".to_owned(),
+            danger: true,
+            ..Default::default()
+        });
+        let peer = dm_id.to_owned();
+        let action = PendingConfirmAction::DeleteDmHistory { owner, peer, name };
+        self.pending_confirm = Some((id, action));
+    }
+
+    pub(super) fn clear_dm_history(&mut self, owner: DmHistoryContext, peer: String, name: String) {
+        let tab_id = owner.tab_id.clone();
+        let key = (tab_id.clone(), ChatScope::Dm(peer.clone()));
+        let messages = self.scoped_messages.get(&key);
+        let shown = messages.map_or_else(Vec::new, |m| m.iter().map(|m| m.id).collect());
+        let (app, report) = (Arc::clone(&self.app), self.reporter());
+        self.spawn_task(async move {
+            let target = peer.clone();
+            let cleared = tokio::task::spawn_blocking(move || {
+                app.dm_history_clear_for_context(&owner, &target)
+            });
+            let result = cleared.await.unwrap_or_else(|e| Err(e.to_string()));
+            report
+                .send(ChatOutcome::DmHistoryCleared {
+                    tab_id,
+                    peer,
+                    name,
+                    shown,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    /// Messages that arrived after the confirmation stay.
+    pub(super) fn outcome_dm_history_cleared(
+        &mut self,
+        tab_id: &str,
+        peer: &str,
+        name: &str,
+        shown: &[u64],
+        result: Result<(), String>,
+    ) {
+        if let Err(error) = result {
+            self.dm_history_not_cleared(&error);
+            return;
+        }
+        let key = (tab_id.to_owned(), ChatScope::Dm(peer.to_owned()));
+        let mut empty = true;
+        if let Some(messages) = self.scoped_messages.get_mut(&key) {
+            messages.retain(|m| !shown.contains(&m.id));
+            empty = messages.is_empty();
+        }
+        if empty
+            && let Some(srv) = self.chat_tab_mut(tab_id)
+            && let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == peer)
+        {
+            dm.last_preview.clear();
+            dm.last_timestamp.clear();
+        }
+        self.refresh_active_server_messages();
+        let text = format!("Stored history with {name} deleted");
+        self.push_answer_toast("Direct messages", &text, ToastTone::Info);
+    }
+
+    fn dm_history_not_cleared(&mut self, error: &str) {
+        let error = sanitize_display_text(error);
+        let text = format!("Could not clear DM history: {error}");
+        self.push_answer_toast("Direct messages", &text, ToastTone::Warn);
     }
 
     pub(super) fn action_start_new_dm(&mut self) {
