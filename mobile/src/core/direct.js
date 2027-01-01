@@ -683,6 +683,7 @@ export class DirectMessages extends EventTarget {
      * never recorded their revocation, as listed devices with their verified
      * keys, hidden: true and a reason. The reason is "directory" while messages are still sealed to it,
      * "rekeyed" when its ID is listed with another key, otherwise "gone".
+     * Without the directory nobody can say "gone".
      * Rejects when the stored record cannot be read.
      */
     async hiddenDevices(listed) {
@@ -700,7 +701,7 @@ export class DirectMessages extends EventTarget {
             && !shown.some(l => l.signing || l.x25519 ? l.signing === d.signing && l.x25519 === d.x25519 : l.device_id === d.device_id))
             .map(d => ({ device_id: d.device_id, kind: d.kind, ed25519_public_key: publicKeyPEM(fromBase64(d.signing)), x25519_public_key: d.x25519, hidden: true,
                 reason: own?.devices.some(t => toBase64(t.signingKey) === d.signing && t.x25519B64 === d.x25519) ? "directory"
-                    : shown.some(l => l.device_id === d.device_id) ? "rekeyed" : "gone" }))
+                    : shown.some(l => l.device_id === d.device_id) ? "rekeyed" : own ? "gone" : "directory" }))
             // The row of the listed device says this itself (checkedDevices).
             .filter(d => d.reason !== "directory" || !shown.some(l => l.signing && l.device_id === d.device_id));
     }
@@ -768,9 +769,9 @@ export class DirectMessages extends EventTarget {
 
     /** Remembers the devices of a contact that the user was told about (an entry of devicesOf). */
     async acknowledgeDevices(uid, shown) {
-        const cached = this.directory.get(uid);
         const pinned = await this.#pin(uid);
-        if (!cached || cached.trust !== Trust.ok || !pinned?.signingKey) return;
+        // What was shown decides: the cached list can be gone or another one.
+        if (shown.trust !== Trust.ok || !pinned?.signingKey || pinned.signingKey !== toBase64(shown.signingKey)) return;
         await this.#put(Stores.pins, uid, { ...pinned, devices: shown.devices.map(d => d.deviceID), deviceKeys: deviceKeys(shown.devices) });
         this.directory.delete(uid);
     }

@@ -142,12 +142,13 @@ impl KnownDevicesStore {
 
 /// The `known` devices of this account that the server does not list (`listed`)
 /// with the same keys although their revocation was never recorded here.
-/// `trusted` is the checked device directory, which messages are sealed to.
+/// `trusted` is the checked device directory, which messages are sealed to;
+/// `None` when it could not be loaded, so that nobody can say a device is gone.
 #[must_use]
 pub fn hidden_devices(
     known: &[DmTrustedDevice],
     listed: &[DeviceInfo],
-    trusted: &[DmTrustedDevice],
+    trusted: Option<&[DmTrustedDevice]>,
     own_revoked: &OwnDeviceRevocations,
     pins: &[SignedRevocationPin],
 ) -> Vec<(DmTrustedDevice, DeviceWarning)> {
@@ -173,15 +174,17 @@ pub fn hidden_devices(
         })
         .filter_map(|k| {
             let same_id = listed.iter().find(|d| d.device_id == k.device_id);
-            let sealed_to = trusted
-                .iter()
-                .any(|t| t.signing == k.signing && t.x25519 == k.x25519);
-            let warning = match same_id {
+            let sealed_to = trusted.map(|trusted| {
+                trusted
+                    .iter()
+                    .any(|t| t.signing == k.signing && t.x25519 == k.x25519)
+            });
+            let warning = match (same_id, sealed_to) {
                 // The row of the listed device says this itself.
-                Some(d) if sealed_to && !d.ed25519_public.is_empty() => return None,
-                _ if sealed_to => DeviceWarning::Hidden,
-                Some(_) => DeviceWarning::HiddenRekeyed,
-                None => DeviceWarning::HiddenGone,
+                (Some(d), Some(true)) if !d.ed25519_public.is_empty() => return None,
+                (_, Some(true)) | (None, None) => DeviceWarning::Hidden,
+                (Some(_), _) => DeviceWarning::HiddenRekeyed,
+                (None, Some(false)) => DeviceWarning::HiddenGone,
             };
             Some((k.clone(), warning))
         })

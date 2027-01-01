@@ -92,6 +92,10 @@ impl ClientUiBridge {
                 &noxa_version::string(),
             )
             .is_empty();
+            if cm.capabilities().devices && !snap.keyless {
+                let tab_id = origin_tab_id.map_or_else(|| self.active_tab_id(), str::to_owned);
+                self.check_linked_devices(tab_id);
+            }
         }
         self.tray.set_connected(true);
         let settings = self.app.get_settings();

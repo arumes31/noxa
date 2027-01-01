@@ -32,7 +32,8 @@ fn warning_text(warning: DeviceWarning) -> &'static str {
         DeviceWarning::HiddenGone => {
             "This device was confirmed for your account. The server no longer lists it and shows \
              no signed removal, so contacts may still send to it. If you removed it, or did not \
-             use it for half a year, revoke it here to finish that."
+             use it for half a year, revoke it here to finish that. If you still use this device, \
+             do not revoke it."
         }
     }
 }

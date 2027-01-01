@@ -50,7 +50,7 @@ pub use device_revocations::{
 };
 pub use devices::{
     DEVICE_ACTIVITY_INTERVAL, DeviceEventView, DeviceLinkKeys, DeviceLinkState, DeviceLinkView,
-    DeviceView, DeviceWarning, ERR_DEVICES_UNSUPPORTED, ProcessedDeviceEvent,
+    DeviceView, DeviceWarning, ERR_DEVICES_UNSUPPORTED, HIDDEN_ROW, ProcessedDeviceEvent,
     build_activity_request, build_cancel_device_link_request, build_confirm_device_request,
     build_create_link_request, build_decide_device_link_request, build_device_link_view,
     build_list_devices_request, build_publish_key_claim_request, build_rename_device_request,

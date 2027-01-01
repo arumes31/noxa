@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { installFakeIndexedDB } from "./fake-idb.mjs";
 installFakeIndexedDB();
 const { Stores, getSealed, openDB, run } = await import("../src/core/db.js");
+const { ProtocolError } = await import("../src/core/connection.js");
 const { DirectMessages } = await import("../src/core/direct.js");
 const { deviceKeyClaimTranscript, generateIdentity, keyClaimRef, keyFingerprint, publicKeyPEM, sign, toBase64 } = await import("../src/core/crypto.js");
 const { approvalTranscript, revocationTranscript, signKeyRecord } = await import("../src/core/dm-trust.js");
@@ -32,7 +33,7 @@ function account() {
         if (!request.action) return { unique_id: uid, public_key: signKeyRecord(uid, desktop.xPublic, desktop.edSecret), devices: server.directory, revocations: server.revocations };
         if (request.action === "list") return { action: "list", devices: server.list };
         server.requests.push(request);
-        if (server.refuses) throw new Error(server.refuses);
+        if (server.refuses) throw server.refuses;
         return { action: request.action };
     } };
     const session = Object.assign(new EventTarget(), { conn, identity: phone, uniqueID: uid, deviceID: "phone", nickname: "me" });
@@ -99,27 +100,36 @@ test("revoking a hidden device cuts it off here even when the server refuses", a
     await dm.devicesOf(uid);
     drop("list", "tablet");
     const [hidden] = await dm.hiddenDevices(server.list);
-    server.refuses = "device not found";
+    server.refuses = new Error("device not found");
     await assert.rejects(revokeDevice(session, hidden, dm), { code: "revoke_refused" });
     assert.equal(server.requests[0].signature.length, 88, "signed over the verified keys, so that contacts can check it");
     assert.deepEqual((await dm.devicesOf(uid)).devices.map(d => d.deviceID), ["desk", "phone"], "the directory still has it, but nothing is sealed to it");
     assert.deepEqual(await reasons(open(), server.list), []);
 });
 
-test("a confirmed device is stored before it is signed; without the record nothing is", async () => {
+test("a confirmed device is stored unless the server plainly refuses", async () => {
     const { uid, server, session, open } = account();
     const dm = open();
     await dm.devicesOf(uid);
     const laptop = generateIdentity(), pem = publicKeyPEM(laptop.edPublic), x = toBase64(laptop.xPublic);
     const target = { device_id: "laptop", name: "Laptop", ed25519_public_key: pem, x25519_public_key: x, key_claim: toBase64(sign(deviceKeyClaimTranscript(keyClaimRef(uid), pem, x), laptop.edSecret)) };
-    server.list.push(target);
-    const number = await numberOf(session, target);
-    await assert.rejects(endorseDevice(session, target, number, async () => { throw new Error("disk full"); }), /disk full/);
-    assert.equal(server.requests.length, 0, "nothing signed or sent");
-    await endorseDevice(session, target, number, device => dm.rememberDevices([device]));
-    assert.equal(server.requests[0].action, "endorse");
-    server.list = server.list.filter(d => d.device_id !== "laptop");
-    assert.deepEqual(await reasons(open(), server.list), ["laptop:gone"], "the server took the signature and hides the device");
+    const without = server.list;
+    server.list = [...without, target];
+    const number = await numberOf(session, target), confirm = () => endorseDevice(session, target, number, device => dm.rememberDevices([device]));
+    server.refuses = new ProtocolError({ code: 403, message: "not now" });
+    await assert.rejects(confirm(), /not now/);
+    assert.deepEqual(await reasons(dm, without), [], "it never became a confirmed device");
+    server.refuses = new Error("request timed out");
+    await assert.rejects(confirm(), /timed out/);
+    assert.deepEqual(await reasons(open(), without), ["laptop:gone"], "the server may have taken the signature and hide the device");
+});
+
+test("without the directory a missing device does not count as gone", async () => {
+    const { uid, server, session, open, drop } = account(), ask = session.conn.request;
+    await open().devicesOf(uid);
+    drop("list", "tablet");
+    session.conn.request = async (type, request) => { if (!request.action) throw new Error("request timed out"); return ask(type, request); };
+    assert.deepEqual(await reasons(open(), server.list), ["tablet:directory"]);
 });
 
 test("a record that cannot be read is reported and never replaced", async () => {
@@ -154,6 +164,10 @@ test("a contact's new device, or a known one with another key, is told until the
     const shown = await dm.devicesOf("bob");
     extra = [...extra, web("bob-phone")];
     assert.deepEqual(await told(), ["bob-web", "bob-phone"]);
+    dm.directory.clear();
+    await dm.acknowledgeDevices("bob", { ...shown, signingKey: generateIdentity().edPublic });
+    assert.deepEqual(await told(), ["bob-web", "bob-phone"], "of another identity");
+    dm.directory.clear();
     await dm.acknowledgeDevices("bob", shown);
     assert.deepEqual(await told(), ["bob-phone"], "only what was shown is dismissed");
 });

@@ -1514,7 +1514,7 @@ impl E2eeAppHook for HostE2eeHooks {
         cm: &ConnManager,
         principal: &str,
         listed: &[DeviceInfo],
-        trusted: &[DmTrustedDevice],
+        trusted: Option<&[DmTrustedDevice]>,
     ) -> Result<Vec<(DmTrustedDevice, DeviceWarning)>, String> {
         let identity = cm.identity()?;
         let addr = cm.session_snapshot().addr;

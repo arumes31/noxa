@@ -11,6 +11,7 @@
 import { deviceNumber } from "../../../shared/safety-qr.js";
 import { deviceKeyClaimTranscript, fromBase64, keyClaimRef, publicKeyPEM, sealDM, sign, toBase64, utf8 } from "./crypto.js";
 import { HISTORY_ENVELOPE_RESERVE, encodeHistoryChunk } from "./history-envelope.js";
+import { ProtocolError } from "./connection.js";
 import { Msg } from "./frame.js";
 import { ed25519FromPEM, revocationTranscript } from "./dm-trust.js";
 import { verifySignature } from "./olm-keys.js";
@@ -217,7 +218,7 @@ export const numberLines = number => number.replace(/((?:\d+ ){3}\d+) /g, "$1\n"
  * Confirms another device of the account for direct messages. number is what
  * the user compared with the one that device shows: exactly the key behind it
  * is signed. The encryption key must carry that device's own key claim.
- * remember stores the device before it can become a confirmed one.
+ * remember stores the device, so that the server cannot hide it.
  */
 export async function endorseDevice(session, target, number, remember = async () => {}) {
     if (!session.deviceID) throw new Error("this device is not registered yet");
@@ -233,11 +234,18 @@ export async function endorseDevice(session, target, number, remember = async ()
     if (now?.ed25519_public_key !== target.ed25519_public_key || now.x25519_public_key !== target.x25519_public_key) {
         throw new Error("the device's keys changed since its number was shown; compare it again");
     }
-    await remember({ deviceID: target.device_id, kind: target.kind, signingKey: ed25519FromPEM(target.ed25519_public_key), x25519: fromBase64(target.x25519_public_key) });
     const signature = sign(approvalTranscript(session.uniqueID, session.deviceID, target.ed25519_public_key, target.x25519_public_key), session.identity.edSecret);
     let binary = "";
     for (const byte of signature) binary += String.fromCharCode(byte);
-    const result = await deviceRequest(session.conn, { action: "endorse", device_id: target.device_id, signature: btoa(binary) });
+    let result, failed;
+    try { result = await deviceRequest(session.conn, { action: "endorse", device_id: target.device_id, signature: btoa(binary) }); } catch (error) { failed = error; }
+    // Only a plain refusal says that the signature is not in use. Without an
+    // answer the server may have taken it and hide the device.
+    if (!(failed instanceof ProtocolError)) {
+        // What cannot be stored now stays in memory and is stored with the next lookup.
+        await remember({ deviceID: target.device_id, kind: target.kind, signingKey: ed25519FromPEM(target.ed25519_public_key), x25519: fromBase64(target.x25519_public_key) }).catch(() => {});
+    }
+    if (failed) throw failed;
     return result.device;
 }
 

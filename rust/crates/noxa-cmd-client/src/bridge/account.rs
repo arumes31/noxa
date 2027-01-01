@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use noxa_client::app::DeviceList;
-use noxa_client::e2ee::{DeviceView, DeviceWarning, device_label};
+use noxa_client::e2ee::{DeviceView, HIDDEN_ROW, device_label};
 use noxa_netproto::DeviceInfo;
 use noxa_ui::{ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone};
 use zeroize::Zeroizing;
@@ -44,11 +44,69 @@ impl ClientUiBridge {
         });
     }
 
+    /// Checks the devices after signing in: a warning must not wait until the
+    /// user opens the page. Errors show there.
+    pub(super) fn check_linked_devices(&mut self, tab_id: String) {
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint_ctx = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let Ok(list) = app.list_devices_for_tab(&tab_id).await else {
+                return;
+            };
+            let result = Ok(list);
+            let outcome = BridgeAsyncOutcome::DevicesLoaded { tab_id, result };
+            let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
+            wake_repaint(&repaint_ctx);
+        });
+    }
+
+    /// One message for each warning that is new since the program started.
+    fn tell_new_device_warnings(&mut self, result: &Result<DeviceList, String>) {
+        let views = result.iter().flat_map(|list| &list.devices);
+        let mut new = false;
+        for view in views {
+            let Some(warning) = view.warning else {
+                continue;
+            };
+            let told = (view.number.clone(), warning);
+            if !self.told_device_warnings.contains(&told) {
+                self.told_device_warnings.push(told);
+                new = true;
+            }
+        }
+        if new {
+            self.push_toast(
+                "Check your devices",
+                "The server does not list a confirmed device of your account as it should. See the \
+                 warning in Settings → Devices & E2EE Trust.",
+                ToastTone::Warn,
+            );
+        }
+    }
+
+    /// The device behind a row of the page. A hidden one is found only among
+    /// the hidden ones, whatever IDs the server lists.
+    fn shown_device(&self, tab_id: &str, row: &str) -> Option<DeviceView> {
+        if tab_id.is_empty() || self.device_views.0 != tab_id {
+            return None;
+        }
+        let hidden = row.strip_prefix(HIDDEN_ROW);
+        let mut views = self.device_views.1.iter();
+        views
+            .find(|v| match hidden {
+                Some(number) => v.is_hidden() && v.number == number,
+                None => !v.is_hidden() && v.info.device_id == row,
+            })
+            .cloned()
+    }
+
     pub(super) fn outcome_devices_loaded(
         &mut self,
         tab_id: String,
         result: Result<DeviceList, String>,
     ) {
+        self.tell_new_device_warnings(&result);
         let is_active = self
             .ui_state
             .active_server()
@@ -58,11 +116,21 @@ impl ClientUiBridge {
         }
         match result {
             Ok(DeviceList {
-                devices,
+                mut devices,
                 own_number,
                 own_key_differs,
                 hidden_unknown,
             }) => {
+                let all = devices.len();
+                devices.retain(|v| v.is_hidden() || !v.info.device_id.starts_with(HIDDEN_ROW));
+                if devices.len() < all {
+                    self.push_toast(
+                        "Linked devices",
+                        "The server lists a device with a forged ID. It is not shown. Do not trust \
+                         the device list of this server.",
+                        ToastTone::Error,
+                    );
+                }
                 self.ui_state.settings_draft.hidden_devices_unknown = hidden_unknown;
                 self.ui_state.settings_draft.own_key_warning =
                     own_key_differs.then(|| own_number.clone());
@@ -79,11 +147,10 @@ impl ClientUiBridge {
                         } = view;
                         LinkedDeviceEntry {
                             device_id: view.row_id(),
-                            label: match warning {
-                                None | Some(DeviceWarning::OtherKey) => {
-                                    device_label(if d.name.is_empty() { &d.kind } else { &d.name })
-                                }
-                                Some(_) => "Device missing from the server's list".to_owned(),
+                            label: if view.is_hidden() {
+                                "Device missing from the server's list".to_owned()
+                            } else {
+                                device_label(if d.name.is_empty() { &d.kind } else { &d.name })
                             },
                             // This device's own number stands above the list,
                             // apart from everything the server says.
@@ -132,7 +199,7 @@ impl ClientUiBridge {
                 }
                 self.push_toast(
                     "Device revoked",
-                    &match device_id.strip_prefix("hidden:") {
+                    &match device_id.strip_prefix(HIDDEN_ROW) {
                         Some(number) => format!("Revoked the device with the number {number}"),
                         None => format!("Revoked linked device {device_id}"),
                     },
@@ -248,10 +315,7 @@ impl ClientUiBridge {
             .filter(|s| s.connected)
             .map(|s| s.tab_id.clone())
             .unwrap_or_default();
-        let view = (!tab_id.is_empty() && self.device_views.0 == tab_id)
-            .then(|| self.device_views.1.iter())
-            .and_then(|mut views| views.find(|v| v.row_id() == device_id))
-            .cloned();
+        let view = self.shown_device(&tab_id, &device_id);
         let refused = match &view {
             _ if self.ui_state.settings_draft.own_key_warning.is_some() => Some(
                 "The server lists a wrong key for this device. See the warning above the list.",
@@ -432,10 +496,7 @@ impl ClientUiBridge {
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint_ctx = Arc::clone(&self.repaint_ctx);
-        let shown = (self.device_views.0 == tab_id)
-            .then(|| self.device_views.1.iter())
-            .and_then(|mut views| views.find(|v| v.row_id() == device_id))
-            .cloned();
+        let shown = self.shown_device(&tab_id, &device_id);
         let server_id = shown
             .as_ref()
             .map_or_else(|| device_id.clone(), |v| v.info.device_id.clone());

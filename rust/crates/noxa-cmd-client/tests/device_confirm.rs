@@ -21,7 +21,7 @@ use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_netproto::{
     DEVICE_ACTION_ENDORSE, DEVICE_ACTION_LIST, DEVICE_ACTION_REVOKE, DEVICE_REVOCATION_REASON_USER,
     DeviceInfo, DeviceRequest, DeviceResult, DmDevice, KeyRequest, KeyResponse, MSG_DEVICE_REQUEST,
-    MSG_DEVICE_RESULT, MSG_KEY_REQUEST, MSG_KEY_RESPONSE, MessageType, decode,
+    MSG_DEVICE_RESULT, MSG_ERROR, MSG_KEY_REQUEST, MSG_KEY_RESPONSE, MessageType, decode,
     device_approval_transcript, device_key_claim_ref, device_key_claim_transcript,
     device_revocation_transcript, encode, key_fingerprint,
 };
@@ -43,6 +43,10 @@ struct Phone {
     /// The device list, or the signed directory too, leaves it out.
     unlisted: bool,
     undirected: bool,
+    /// A device the server made up.
+    fake: Option<DeviceInfo>,
+    /// Refuses a confirmation.
+    refuses: bool,
     /// Answers a confirmation with success without keeping it.
     drops_approvals: bool,
     endorsements: usize,
@@ -158,6 +162,7 @@ async fn serve(
                 if !p.unlisted {
                     res.devices.push(info);
                 }
+                res.devices.extend(p.fake.clone());
             } else if req.action == DEVICE_ACTION_REVOKE {
                 p.revocations.push(req);
                 res.action = "refused".to_owned();
@@ -173,7 +178,17 @@ async fn serve(
                 p.endorsements += 1;
                 res.device = Some(info);
             }
-            encode(MSG_DEVICE_RESULT, &res)
+            if p.refuses && res.action == DEVICE_ACTION_ENDORSE {
+                let refusal = noxa_netproto::Error {
+                    code: 403,
+                    message: "not now".to_owned(),
+                    origin_type: MSG_DEVICE_REQUEST.0,
+                    ..Default::default()
+                };
+                encode(MSG_ERROR, &refusal)
+            } else {
+                encode(MSG_DEVICE_RESULT, &res)
+            }
         } else {
             continue;
         };
@@ -207,7 +222,10 @@ fn toasts(bridge: &ClientUiBridge, title: &str) -> usize {
 async fn reload(bridge: &mut ClientUiBridge) {
     bridge.ui_state_mut().settings_draft.linked_devices.clear();
     bridge.dispatch_ui_action(UiAction::OpenSettings(SettingsTab::DevicesE2eeTrust));
-    wait_for(bridge, "the device list", |b| phone_row(b).is_some()).await;
+    wait_for(bridge, "the device list", |b| {
+        !b.ui_state().settings_draft.linked_devices.is_empty()
+    })
+    .await;
 }
 
 fn verify(bridge: &mut ClientUiBridge, fingerprint: &str) {
@@ -388,6 +406,26 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     let draft = &bridge.ui_state().settings_draft;
     assert!(draft.own_key_warning.is_none() && draft.linked_devices.is_empty());
 
+    // A refused confirmation is not recorded: the phone would count as hidden
+    // as soon as it is gone.
+    phone.lock().unwrap().refuses = true;
+    bridge.ui_state_mut().toasts.clear();
+    reload(&mut bridge).await;
+    let shown = phone_row(&bridge).unwrap().fingerprint.clone();
+    let refused = toasts(&bridge, "Device not confirmed");
+    verify(&mut bridge, &shown);
+    wait_for(&mut bridge, "the refused confirmation", |b| {
+        toasts(b, "Device not confirmed") == refused + 1
+    })
+    .await;
+    phone.lock().unwrap().unlisted = true;
+    let list = bridge.app().list_devices_for_tab(&tab_id).await.unwrap();
+    assert!(list.devices.iter().all(|v| !v.is_hidden()));
+    {
+        let mut p = phone.lock().unwrap();
+        (p.refuses, p.unlisted, p.endorsements) = (false, false, 0);
+    }
+
     // The server says yes but does not keep the signature: no success.
     reload(&mut bridge).await;
     assert_eq!(bridge.ui_state().settings_draft.own_key_warning, None);
@@ -522,6 +560,23 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     reload(&mut bridge).await;
     let warning = row(&bridge).unwrap().warning;
     assert_eq!(warning, Some(DeviceWarning::HiddenGone));
+    // The user was told once for each new warning, not with every list.
+    assert_eq!(toasts(&bridge, "Check your devices"), 2);
+
+    // The server makes up a device with the ID of that row: it is not shown, and
+    // the revocation below still goes to the tablet.
+    phone.lock().unwrap().fake = Some(DeviceInfo {
+        device_id: hidden.clone(),
+        kind: "web".to_owned(),
+        ed25519_public: new_phone(&principal).ed25519,
+        ..Default::default()
+    });
+    reload(&mut bridge).await;
+    let rows = &bridge.ui_state().settings_draft.linked_devices;
+    let same: Vec<_> = rows.iter().filter(|d| d.device_id == hidden).collect();
+    assert!(same.len() == 1 && same[0].warning == Some(DeviceWarning::HiddenGone));
+    assert_eq!(toasts(&bridge, "Linked devices"), 1);
+    assert_eq!(toasts(&bridge, "Check your devices"), 2);
 
     // Its revocation is signed over the keys it was confirmed with.
     bridge.dispatch_ui_action(UiAction::RevokeDevice(hidden.clone()));

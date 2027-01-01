@@ -3,6 +3,7 @@
 // messages to it, back up this device's keys and the server bookmark list.
 import { app } from "../app.js";
 import { backupFileName, exportBackup } from "../core/backup.js";
+import "./account-strings.js";
 import { checkedDevices, copyHistory, endorseDevice, isThisDevice, listDevices, needsConfirmation, numberLines, numberOf, ownDeviceListed, renameDevice, revokeDevice } from "../core/devices.js";
 import { addServer, appURL, fetchServerInfo, listServers, normalizeServer, removeServer } from "../core/servers.js";
 import { get as setting, set as setSettings } from "../core/settings.js";
@@ -123,6 +124,17 @@ export function deviceRow(session, device, { canVouch, refresh, revokeButton, nu
                 needsConfirmation(device) ? h("span", { class: "row-sub acct-warning" }, t("acct.unconfirmed")) : null,
                 device.expiry_warned_at ? h("span", { class: "row-sub acct-warning" }, t("settings.expiry", { date: new Date((device.last_seen_at + 180 * 86400) * 1000).toLocaleDateString() })) : null)),
         h("div", { class: "acct-row-actions" }, actions));
+}
+
+// Each hidden device is told once per page load.
+const told = new Set();
+/** Tells the user after signing in when a device is newly missing from the server's list. */
+export async function warnHidden(session) {
+    const { devices } = await listDevices(session.conn);
+    const key = d => `${d.ed25519_public_key} ${d.reason}`;
+    const fresh = (await app.dm.hiddenDevices(devices)).filter(d => !told.has(key(d)));
+    for (const device of fresh) told.add(key(device));
+    if (fresh.length) toast(t("acct.hidden.new"), "warn");
 }
 
 /** A device of this account that the server does not list as it should (dm.hiddenDevices). */

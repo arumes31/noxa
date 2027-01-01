@@ -3418,11 +3418,13 @@ fn a_confirmed_device_never_vanishes_silently() {
     let (tablet, other) = (device("tablet", 7), device("tablet", 9));
     let known = [tablet.clone()];
     let none = OwnDeviceRevocations::default();
-    let reason = |listed: &[DeviceInfo], trusted: &[DmTrustedDevice]| {
+    let warning = |listed: &[DeviceInfo], trusted: Option<&[DmTrustedDevice]>| {
         hidden_devices(&known, listed, trusted, &none, &[])
             .first()
             .map(|(_, warning)| *warning)
     };
+    let reason =
+        |listed: &[DeviceInfo], trusted: &[DmTrustedDevice]| warning(listed, Some(trusted));
     assert_eq!(reason(&[info(&tablet)], &known), None);
     // Left out of one list, of both, or listed as revoked, which proves nothing.
     assert_eq!(reason(&[], &known), Some(DeviceWarning::Hidden));
@@ -3434,6 +3436,9 @@ fn a_confirmed_device_never_vanishes_silently() {
     let rekeyed = [info(&other)];
     assert_eq!(reason(&rekeyed, &[]), Some(DeviceWarning::HiddenRekeyed));
     assert_eq!(reason(&rekeyed, &known), None);
+    // Without the directory nobody can say that it gets no messages any more.
+    assert_eq!(warning(&[], None), Some(DeviceWarning::Hidden));
+    assert_eq!(warning(&rekeyed, None), Some(DeviceWarning::HiddenRekeyed));
     // A server that shares no keys.
     let bare = DeviceInfo {
         device_id: "tablet".to_owned(),
@@ -3445,14 +3450,14 @@ fn a_confirmed_device_never_vanishes_silently() {
         devices: vec!["tablet".to_owned()],
         ..Default::default()
     };
-    assert!(hidden_devices(&known, &[], &[], &own, &[]).is_empty());
+    assert!(hidden_devices(&known, &[], None, &own, &[]).is_empty());
     let pin = SignedRevocationPin {
         device_id: "tablet-2".to_owned(),
         ed25519_public: info(&tablet).ed25519_public,
         signer_id: "desktop".to_owned(),
         signed_at: 9,
     };
-    assert!(hidden_devices(&known, &[], &[], &none, &[pin]).is_empty());
+    assert!(hidden_devices(&known, &[], None, &none, &[pin]).is_empty());
 }
 
 #[test]

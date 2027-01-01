@@ -32,11 +32,11 @@ use noxa_connectionbenchmark::BenchmarkResult;
 use noxa_netproto::{
     AvatarData, ChatSend, ClientInfoQuery, ClientInfoResponse, DEVICE_ACTION_LIST,
     DEVICE_ACTION_REVOKE, DeviceEvent, DeviceInfo, DeviceRequest, DeviceResult, IceCandidate,
-    IceServer, JoinChannel, MSG_AVATAR_SET, MSG_CLIENT_INFO_QUERY, MSG_CLIENT_INFO_RESPONSE,
-    MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER,
-    MSG_SCREEN_SHARE, MSG_SERVER_RULES_ACCEPT, MSG_VIDEO_QUALITY, MSG_WEBRTC_ANSWER,
-    MSG_WEBRTC_OFFER, MSG_WHISPER_SET, MediaControlSaved, MediaLimits, MoveClient,
-    ServerRulesAccept, WebRTCAnswer, WebRTCOffer, WireDecode as _, decode,
+    IceServer, JoinChannel, LINK_STATE_APPROVED, MSG_AVATAR_SET, MSG_CLIENT_INFO_QUERY,
+    MSG_CLIENT_INFO_RESPONSE, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ICE_CANDIDATE,
+    MSG_PRIORITY_SPEAKER, MSG_SCREEN_SHARE, MSG_SERVER_RULES_ACCEPT, MSG_VIDEO_QUALITY,
+    MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER, MSG_WHISPER_SET, MediaControlSaved, MediaLimits,
+    MoveClient, ServerRulesAccept, WebRTCAnswer, WebRTCOffer, WireDecode as _, decode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -297,13 +297,14 @@ pub trait E2eeAppHook: Send + Sync {
         Ok(())
     }
     /// The own devices once verified here that the server does not list as it
-    /// should (`trusted`: the checked directory). An error: nobody can tell.
+    /// should (`trusted`: the checked directory, if it could be loaded). An
+    /// error: nobody can tell.
     fn hidden_own_devices(
         &self,
         _cm: &ConnManager,
         _principal: &str,
         _listed: &[DeviceInfo],
-        _trusted: &[DmTrustedDevice],
+        _trusted: Option<&[DmTrustedDevice]>,
     ) -> Result<Vec<(DmTrustedDevice, DeviceWarning)>, String> {
         Ok(Vec::new())
     }
@@ -969,18 +970,21 @@ impl App {
                 ..Default::default()
             })
             .collect();
-        let mut trusted = Vec::new();
+        let mut trusted = Some(Vec::new());
         if self.dm_devices_active(&cm) {
             // Without a verified list nothing is marked: every device then
             // shows as unverified.
-            if let Ok(list) = self.lookup_dm_device_list(&cm, &snap.unique_id, true).await {
-                trusted = list;
-                mark_trusted_devices(&mut views, &trusted);
-                mark_unconfirmed_devices(&mut views, &snap.device_id, &trusted);
+            trusted = self
+                .lookup_dm_device_list(&cm, &snap.unique_id, true)
+                .await
+                .ok();
+            if let Some(list) = &trusted {
+                mark_trusted_devices(&mut views, list);
+                mark_unconfirmed_devices(&mut views, &snap.device_id, list);
             }
         }
         let hidden = match &self.e2ee_hook {
-            Some(h) => h.hidden_own_devices(&cm, &snap.unique_id, &infos, &trusted),
+            Some(h) => h.hidden_own_devices(&cm, &snap.unique_id, &infos, trusted.as_deref()),
             None => Ok(Vec::new()),
         };
         let hidden_unknown = hidden.is_err();
@@ -1031,22 +1035,6 @@ impl App {
         if !req.valid() {
             return Err("invalid device request".to_owned());
         }
-        // First of all, so that a server that takes the signature cannot hide it.
-        if let Some(ref h) = self.e2ee_hook
-            && let Some((signing, x25519)) = devices
-                .iter()
-                .find(|d| d.device_id == device_id)
-                .and_then(listed_keys)
-        {
-            let device = DmTrustedDevice {
-                device_id: device_id.to_owned(),
-                kind: String::new(),
-                x25519,
-                signing,
-                first: false,
-            };
-            h.remember_devices(&cm, &snap.unique_id, &[device])?;
-        }
         let frame = cm
             .request(
                 MSG_DEVICE_REQUEST,
@@ -1054,15 +1042,47 @@ impl App {
                 &req,
                 Duration::from_secs(10),
             )
-            .await
-            .map_err(|e| e.to_string());
+            .await;
+        // Only a plain refusal says that the signature is not in use. Without an
+        // answer the server may have taken it and hide the device.
+        if !matches!(frame, Err(ConnError::Server(_))) {
+            self.remember_signed_device(
+                &cm,
+                &snap.unique_id,
+                &DeviceInfo {
+                    device_id: device_id.to_owned(),
+                    ed25519_public: ed25519_public.to_owned(),
+                    x25519_public: x25519_public.to_owned(),
+                    ..Default::default()
+                },
+            );
+        }
         self.forget_dm_devices(&cm, &snap.unique_id, &snap.unique_id);
-        let res = decode::<DeviceResult>(Some(&frame?)).map_err(|e| e.to_string())?;
+        let frame = frame.map_err(|e| e.to_string())?;
+        let res = decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string())?;
         if res.action != req.action {
             return Err("invalid device response".to_owned());
         }
         res.device
             .ok_or_else(|| "invalid device response".to_owned())
+    }
+
+    /// Keeps a device this account just signed, so that the server cannot hide it.
+    fn remember_signed_device(&self, cm: &ConnManager, principal: &str, device: &DeviceInfo) {
+        let (Some(h), Some((signing, x25519))) = (&self.e2ee_hook, listed_keys(device)) else {
+            return;
+        };
+        let signed = DmTrustedDevice {
+            device_id: device.device_id.clone(),
+            kind: device.kind.clone(),
+            x25519,
+            signing,
+            first: false,
+        };
+        if let Err(err) = h.remember_devices(cm, principal, &[signed]) {
+            // Kept in memory and written with the next lookup.
+            tracing::warn!(error = %err, "devices: recording a signed device failed");
+        }
     }
 
     async fn device_request(
@@ -1141,6 +1161,26 @@ impl App {
         )?;
         let res = self.device_request(&cm, &req).await;
         links.remove(&claim.link_id);
+        // The server gives the device its ID only now. The keys are the signed
+        // ones, whatever the answer says.
+        if let Ok(DeviceResult {
+            state,
+            device: Some(device),
+            ..
+        }) = &res
+            && state == LINK_STATE_APPROVED
+            && !device.device_id.is_empty()
+        {
+            self.remember_signed_device(
+                &cm,
+                &snap.unique_id,
+                &DeviceInfo {
+                    ed25519_public: claim.ed25519_public_key.clone(),
+                    x25519_public: claim.x25519_public_key.clone(),
+                    ..device.clone()
+                },
+            );
+        }
         if approve {
             self.forget_dm_devices(&cm, &snap.unique_id, &snap.unique_id);
         }
@@ -1288,7 +1328,7 @@ impl App {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         let root = noxa_auth::load_public_key(&identity.public_key).ok();
-        let hidden = shown.filter(|v| !matches!(v.warning, None | Some(DeviceWarning::OtherKey)));
+        let hidden = shown.filter(|v| v.is_hidden());
         let verified = if let Some(view) = hidden {
             listed_keys(&view.info).map(|(signing, x25519)| DmTrustedDevice {
                 device_id: device_id.to_owned(),

@@ -89,6 +89,10 @@ pub enum DeviceWarning {
     HiddenGone,
 }
 
+/// Starts the [`DeviceView::row_id`] of a hidden device. A server that lists an
+/// ID like this wants it to be taken for one.
+pub const HIDDEN_ROW: &str = "hidden:";
+
 /// One row of the "PWA / Mobile login" device list (`DeviceView`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DeviceView {
@@ -108,10 +112,17 @@ impl DeviceView {
     /// listed one, so its number stands in for it.
     #[must_use]
     pub fn row_id(&self) -> String {
-        match self.warning {
-            None | Some(DeviceWarning::OtherKey) => self.info.device_id.clone(),
-            Some(_) => format!("hidden:{}", self.number),
+        if self.is_hidden() {
+            format!("{HIDDEN_ROW}{}", self.number)
+        } else {
+            self.info.device_id.clone()
         }
+    }
+
+    /// Whether this row comes from this desktop's record, not from the server.
+    #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        !matches!(self.warning, None | Some(DeviceWarning::OtherKey))
     }
 
     /// The row of a device the server does not list as it should.
