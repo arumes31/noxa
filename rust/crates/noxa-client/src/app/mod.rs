@@ -64,7 +64,8 @@ use crate::ratchet::{ConversationSendResult, RatchetConsumer, ratchet_binding_fo
 use crate::runtime::media_control::media_control;
 use crate::runtime::session_control::{join_channel_acknowledged, move_client_acknowledged};
 use crate::runtime::{
-    BoxFuture, ConnManager, ConnectionBenchmarkManager, EventSink, QuicDialer, connection_security,
+    BoxFuture, ConnError, ConnManager, ConnectionBenchmarkManager, EventSink, QuicDialer,
+    connection_security,
 };
 use crate::security::log_redaction::redact_log_secrets;
 use crate::security::logrotate::DailyLogCache;
