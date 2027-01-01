@@ -43,3 +43,17 @@ pub fn show_error(_title: &str, _text: &str) {}
 /// Only Windows separates console and GUI programs.
 #[cfg(not(target_os = "windows"))]
 pub fn attach_parent_console() {}
+
+/// Removes a variable from this process, so that no program started later
+/// inherits its value.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn forget_env(name: &str) {
+    // SAFETY: only unsafe on systems where other threads may read the
+    // environment without a lock; Windows guards it itself.
+    unsafe { std::env::remove_var(name) }
+}
+
+/// Only the Windows client hands secrets over this way.
+#[cfg(not(target_os = "windows"))]
+pub fn forget_env(_name: &str) {}

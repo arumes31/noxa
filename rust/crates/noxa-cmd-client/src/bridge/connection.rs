@@ -628,6 +628,7 @@ impl ClientUiBridge {
                     self.ensure_channel_history_loaded(&result.tab_id, ch_id);
                 }
                 self.ensure_dm_and_conversations_loaded(&result.tab_id);
+                self.restore_update_view(&result.tab_id);
             }
             if owns_login_form {
                 self.invite_connected(&addr, &result.tab_id);

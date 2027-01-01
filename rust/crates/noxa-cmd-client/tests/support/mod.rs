@@ -14,7 +14,7 @@ use noxa_authorization::{Capability, ChannelPolicy, Role, RolePolicy};
 use noxa_broadcast::{Broadcaster, Observers};
 use noxa_client::app::AppConfig;
 use noxa_client::identity::IdentityManager;
-use noxa_client::settings::default_settings;
+use noxa_client::settings::load_settings_at;
 use noxa_client::tofu::KnownServers;
 use noxa_client_win32::{FileDialogs, FileKind};
 use noxa_cmd_client::audio_cues::RecordingAudioPlayback;
@@ -31,7 +31,7 @@ use noxa_state::{Channel, Manager as StateManager};
 use noxa_tlscert::ensure as ensure_tls_cert;
 use noxa_ui::UiAction;
 
-const PASSWORD: &str = "bridge-test-password";
+pub const PASSWORD: &str = "bridge-test-password";
 pub const CHANNEL: i64 = 10;
 
 pub fn temp_dir(prefix: &str) -> PathBuf {
@@ -247,6 +247,8 @@ pub struct TestClient {
     pub audio: Arc<RecordingAudioPlayback>,
     pub dialogs: Arc<Dialogs>,
     pub dir: PathBuf,
+    /// Shown to others instead of the account name "Owner".
+    pub display_name: String,
     user: User,
     public_key: String,
     known: Arc<KnownServers>,
@@ -260,21 +262,24 @@ impl TestClient {
     }
 
     pub fn with(prefix: &str, change: impl FnOnce(&mut BridgeConfig)) -> Self {
-        Self::build(prefix, false, change)
+        Self::start(temp_dir(prefix), change)
     }
 
     /// A client that can also send private and group messages.
     pub fn with_private_messages(prefix: &str) -> Self {
-        Self::build(prefix, true, |cfg| {
-            cfg.app_config.settings.reconnect_on_loss = false;
+        Self::with(prefix, |cfg| {
+            let app = &mut cfg.app_config;
+            app.settings.reconnect_on_loss = false;
+            let fence = app.identity_manager.as_ref().unwrap().deletion_fence();
+            let dir = app.config_dir.as_ref().unwrap();
+            cfg.e2ee_hooks = Some(HostE2eeHooks::new(dir, fence));
         })
     }
 
-    fn build(prefix: &str, private_messages: bool, change: impl FnOnce(&mut BridgeConfig)) -> Self {
-        let dir = temp_dir(prefix);
+    /// A client with the data of `dir`, which may come from an earlier one.
+    pub fn start(dir: PathBuf, change: impl FnOnce(&mut BridgeConfig)) -> Self {
         let identities = IdentityManager::new(&dir, "default", "off", None);
         let (identity, _) = identities.active_identity().expect("client identity");
-        let fence = identities.deletion_fence();
         let user = User {
             id: 42,
             unique_id: identity.unique_id().expect("client uid"),
@@ -284,7 +289,7 @@ impl TestClient {
         };
         let known = Arc::new(KnownServers::load_at(dir.join("known_servers.json")));
         let host = Arc::new(HeadlessWindowHost::default());
-        let mut settings = default_settings();
+        let mut settings = load_settings_at(&dir.join("settings.json"));
         settings.disable_quic = true;
         let mut cfg = BridgeConfig::with_host(Arc::clone(&host) as Arc<dyn DesktopWindowHost>);
         let audio = Arc::new(RecordingAudioPlayback::new());
@@ -299,9 +304,6 @@ impl TestClient {
             identity_manager: Some(identities),
             ..AppConfig::default()
         };
-        if private_messages {
-            cfg = cfg.with_e2ee_hooks(HostE2eeHooks::new(&dir, fence));
-        }
         change(&mut cfg);
         Self {
             bridge: ClientUiBridge::new(cfg),
@@ -309,6 +311,7 @@ impl TestClient {
             audio,
             dialogs,
             public_key: identity.public_key.clone(),
+            display_name: "Owner".to_owned(),
             dir,
             user,
             known,
@@ -420,16 +423,24 @@ impl TestClient {
 
     /// Connects a new tab to a running server through `addr`.
     pub async fn join(&mut self, server: &TestServer, addr: &str, guest: bool) -> String {
-        let addr = addr.to_owned();
         self.known
-            .trust(&addr, &server.fingerprint)
+            .trust(addr, &server.fingerprint)
             .expect("trust server");
+        self.sign_in(addr, guest).await
+    }
 
+    /// Signs in by hand to a server that is already trusted.
+    pub async fn sign_in(&mut self, addr: &str, guest: bool) -> String {
+        let addr = addr.to_owned();
         let name = if guest { "Guest" } else { "Owner" }.to_owned();
         self.bridge.dispatch_ui_action(UiAction::ConnectSubmit {
             addr: addr.clone(),
-            nickname: name.clone(),
-            display_name: name,
+            display_name: if guest {
+                name.clone()
+            } else {
+                self.display_name.clone()
+            },
+            nickname: name,
             password: if guest {
                 String::new()
             } else {

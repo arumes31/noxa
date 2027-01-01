@@ -80,6 +80,24 @@ pub struct TabShutdownHint {
     pub reconnect_jitter: i64,
 }
 
+/// Everything needed to sign a tab in again in another process.
+pub struct SignedInTab {
+    pub tab_id: String,
+    pub addr: String,
+    pub nickname: String,
+    pub display_name: String,
+    pub bookmark: String,
+    /// Voice channel to rejoin, or 0.
+    pub channel_id: i64,
+    pub connected: bool,
+    pub active: bool,
+    /// `None` signs in with the active identity.
+    pub identity: Option<crate::identity::Identity>,
+    pub passwords: LoginPasswords,
+    /// `(server, account, token)`; the token is only sent to that server.
+    pub resume_token: (String, String, Zeroizing<String>),
+}
+
 /// Internal per-tab state guarded by `App::tabs_mu` (`tabState`).
 pub(crate) struct TabState {
     pub(crate) cm: Arc<ConnManager>,
@@ -643,6 +661,13 @@ impl App {
         st.tabs.get(tab_id).map(|t| Arc::clone(&t.cm))
     }
 
+    /// Whether the server sent the user away, so the tab must stay disconnected.
+    #[must_use]
+    pub fn tab_sent_away(&self, tab_id: &str) -> bool {
+        let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        st.tabs.get(tab_id).is_some_and(|t| t.reconnect_suppressed)
+    }
+
     /// Returns all registered tab `ConnManager`s including pending reconnect
     /// replacements (detached snapshot).
     #[must_use]
@@ -1105,8 +1130,14 @@ impl App {
         cm
     }
 
-    fn new_identity_tab(self: &Arc<Self>) -> Result<(String, Arc<ConnManager>), String> {
-        let id_val = self.active_identity()?;
+    fn new_identity_tab(
+        self: &Arc<Self>,
+        identity: Option<crate::identity::Identity>,
+    ) -> Result<(String, Arc<ConnManager>), String> {
+        let id_val = match identity {
+            Some(identity) => identity,
+            None => self.active_identity()?,
+        };
         let tab_id = {
             let mut st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
             if self.is_quitting() {
@@ -1216,6 +1247,95 @@ impl App {
         password: &str,
         server_password: &str,
     ) -> ConnectTabResult {
+        let tab = SignedInTab {
+            tab_id: String::new(),
+            addr: addr.to_owned(),
+            nickname: nickname.to_owned(),
+            display_name: display_name.to_owned(),
+            bookmark: bookmark.to_owned(),
+            channel_id: 0,
+            connected: false,
+            active: true,
+            identity: None,
+            passwords: LoginPasswords {
+                password: password.to_owned(),
+                server_password: server_password.to_owned(),
+            },
+            resume_token: Default::default(),
+        };
+        self.connect_new_tab(tab, |_| {}).await
+    }
+
+    /// Every tab the user is signed in on, or that is about to reconnect.
+    #[must_use]
+    pub fn signed_in_tabs(&self) -> Vec<SignedInTab> {
+        let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        let tabs: Vec<_> = st
+            .order
+            .iter()
+            .filter_map(|id| Some((id, st.tabs.get(id)?)))
+            .filter(|(_, ts)| !ts.reconnect_suppressed && !ts.info.addr.is_empty())
+            .map(|(id, ts)| {
+                (
+                    id.clone(),
+                    ts.info.addr.clone(),
+                    ts.info.nickname.clone(),
+                    ts.bookmark.clone(),
+                    ts.last_voice_channel,
+                    ts.reconnect_allowed,
+                    *id == st.active_id,
+                    ts.login_passwords.clone().unwrap_or_default(),
+                    Arc::clone(&ts.cm),
+                )
+            })
+            .collect();
+        // Managers lock their own state; never under the tab lock.
+        drop(st);
+        tabs.into_iter()
+            .filter_map(
+                |(
+                    tab_id,
+                    addr,
+                    login_name,
+                    bookmark,
+                    channel_id,
+                    reconnecting,
+                    active,
+                    passwords,
+                    cm,
+                )| {
+                    let snap = cm.session_snapshot();
+                    if !snap.connected && !reconnecting {
+                        return None;
+                    }
+                    Some(SignedInTab {
+                        tab_id,
+                        addr,
+                        // The name used to sign in; the server may show another.
+                        nickname: login_name,
+                        display_name: snap.display_name,
+                        bookmark,
+                        channel_id,
+                        connected: snap.connected,
+                        active,
+                        identity: Some(cm.identity().ok()?),
+                        passwords,
+                        resume_token: cm.scoped_resume_token_snapshot(),
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Signs in again as `saved`, in a new tab. The tab is selected when
+    /// `saved.active` is set or no other tab is. `prepare` gets its ID before
+    /// anything is sent.
+    pub async fn connect_new_tab(
+        self: &Arc<Self>,
+        saved: SignedInTab,
+        prepare: impl FnOnce(&str) + Send,
+    ) -> ConnectTabResult {
+        let (addr, nickname, bookmark) = (&saved.addr, &saved.nickname, &saved.bookmark);
         if self.is_quitting() {
             return ConnectTabResult {
                 error: "application is shutting down".to_owned(),
@@ -1234,7 +1354,7 @@ impl App {
                 ..Default::default()
             };
         }
-        let (tab_id, cm) = match self.new_identity_tab() {
+        let (tab_id, cm) = match self.new_identity_tab(saved.identity.clone()) {
             Ok(pair) => pair,
             Err(err) => {
                 return ConnectTabResult {
@@ -1266,13 +1386,16 @@ impl App {
             armed: true,
         };
 
+        prepare(&tab_id);
+        let (server, account, token) = &saved.resume_token;
+        cm.set_resume_token(server, account, token.clone());
         let creds = ConnectCredentials {
             addr: addr.to_owned(),
             trust_addr: None,
             nickname: nickname.to_owned(),
-            display_name: display_name.to_owned(),
-            password: Zeroizing::new(password.to_owned()),
-            server_password: Zeroizing::new(server_password.to_owned()),
+            display_name: saved.display_name.clone(),
+            password: Zeroizing::new(saved.passwords.password.clone()),
+            server_password: Zeroizing::new(saved.passwords.server_password.clone()),
         };
         if let Err(err) = cm.connect_named(creds).await {
             pending_guard.armed = false;
@@ -1295,10 +1418,10 @@ impl App {
                 ts.info.nickname = nickname.to_owned();
                 ts.info.connected = true;
                 ts.bookmark = bookmark.to_owned();
-                ts.login_passwords = Some(LoginPasswords {
-                    password: password.to_owned(),
-                    server_password: server_password.to_owned(),
-                });
+                ts.login_passwords = Some(saved.passwords.clone());
+                if ts.last_voice_channel == 0 {
+                    ts.last_voice_channel = saved.channel_id; // a reconnect rejoins it
+                }
                 true
             } else {
                 false
@@ -1315,7 +1438,15 @@ impl App {
         }
         pending_guard.armed = false;
         self.on_tab_connected(&cm, bookmark, addr, nickname);
-        self.activate(&tab_id);
+        let select = saved.active || {
+            let st = self.tabs_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            st.active_id.is_empty()
+        };
+        if select {
+            self.activate(&tab_id);
+        } else {
+            self.emit_tabs_update();
+        }
         ConnectTabResult {
             tab_id,
             ..Default::default()

@@ -1045,6 +1045,7 @@ where
     bridge_cfg.launch_inbox = Some(Arc::clone(&launch_inbox));
     bridge_cfg.update_launch_envelope =
         getenv(noxa_client_updater::UPDATE_RECONNECT_ENV).filter(|_| started_after_update);
+    noxa_client_win32::console::forget_env(noxa_client_updater::UPDATE_RECONNECT_ENV);
     bridge_cfg.update_restored = confirmation.update_restored();
     bridge_cfg.launch_hidden = start_hidden;
     bridge_cfg.initial_server_addr = cfg.initial_server_addr().map(str::to_owned);
@@ -1118,7 +1119,8 @@ where
         tokio::spawn(sweep_update_leftovers(updater));
     }
 
-    let bridge = ClientUiBridge::new(bridge_cfg);
+    let mut bridge = ClientUiBridge::new(bridge_cfg);
+    bridge.keep_session_across_updates(key_protector);
     if !cfg.headless
         && cfg.data_dir.is_none()
         && let Ok(exe) = std::env::current_exe().map(|exe| plain_windows_path(&exe))

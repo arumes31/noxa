@@ -347,6 +347,8 @@ fn sample_envelope() -> UpdateReconnectEnvelope {
         muted_before_deafen: false,
         stream: None,
         resume_token: "token".into(),
+        resume_scope: None,
+        others: Vec::new(),
     }
 }
 
@@ -471,6 +473,55 @@ fn reconnect_envelope_and_stream_validation() {
     let decoded_with_stream =
         decode_update_reconnect(&prepared.unwrap(), unix_now(), &ok_prot).unwrap();
     assert_eq!(decoded_with_stream.stream.as_ref().unwrap().preset, "hd");
+}
+
+#[test]
+fn the_other_tabs_travel_along_as_far_as_they_fit() {
+    let protector = PassThroughProtector { fail: false };
+    let restored = |others: Vec<UpdateReconnectEnvelope>| {
+        let mut saved = sample_envelope();
+        saved.others = others;
+        (saved.muted, saved.deafened) = (false, true);
+        saved.muted_before_deafen = true;
+        let coord = ReconnectCoordinator::new(None, false);
+        let backend = MockReconnectBackend {
+            tabs: AtomicU32::new(1),
+            can_activate: AtomicBool::new(true),
+            activate_ok: AtomicBool::new(true),
+            connect_connected: true,
+            live_connected: AtomicBool::new(true),
+            drop_during_join: AtomicBool::new(false),
+            handover_committed: false,
+            join_warning: None,
+            events: Mutex::new(Vec::new()),
+            snapshot: Some((saved, String::new())),
+        };
+        coord
+            .prepare_update_reconnect(false, false, false, false, &backend, &protector)
+            .unwrap();
+        let (prepared, _, _) = coord.take_prepared();
+        decode_update_reconnect(&prepared.unwrap(), unix_now(), &protector).unwrap()
+    };
+    let kept = restored(Vec::new());
+    assert!(
+        kept.muted && kept.deafened && kept.muted_before_deafen,
+        "the audio of the captured tab counts"
+    );
+    let mut other = sample_envelope();
+    other.expires = 0; // set for all tabs together
+    other.addr = "127.0.0.1:9444".into();
+    let mut nested = other.clone();
+    nested.others.push(other.clone());
+    let mut unusable = other.clone();
+    unusable.addr = String::new();
+
+    let few = restored(vec![other.clone(), unusable, nested]);
+    assert_eq!(few.others.len(), 1);
+    assert_eq!(few.others[0].addr, other.addr);
+    assert_eq!(few.others[0].expires, few.expires);
+
+    let many = restored(vec![other; 200]).others.len();
+    assert!((10..200).contains(&many), "{many} tabs");
 }
 
 #[tokio::test]

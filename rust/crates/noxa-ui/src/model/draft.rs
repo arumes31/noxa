@@ -1,14 +1,17 @@
 //! Unsent message drafts, one per conversation, kept in memory only.
+//! A restart into an update takes them along in an encrypted file.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 
 use super::chat::ReplyPreview;
 use super::chat_tools::ComposerPanel;
 use super::server::{CenterViewMode, ComposerScope, ServerTabState};
 
 /// The conversation of a server tab that the composer currently writes to.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConversationKey {
     /// Nothing to write to, such as the direct-message view without a selection.
     #[default]

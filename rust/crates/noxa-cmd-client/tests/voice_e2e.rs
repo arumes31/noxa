@@ -16,6 +16,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use noxa_client::app::AppConfig;
 use noxa_client::app::ContactVerification;
 use noxa_client::desktop::{
@@ -25,7 +27,9 @@ use noxa_client::desktop::{
 use noxa_client::identity::IdentityManager;
 use noxa_client::settings::{Settings, default_settings};
 use noxa_client::tofu::KnownServers;
+use noxa_client::{KeyProtectError, KeyProtector};
 use noxa_client_audio::pretend::PretendDevices;
+use noxa_client_updater::{UpdateReconnectEnvelope, UpdaterConfig, UpdaterEngine};
 use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::HeadlessWindowHost;
@@ -33,6 +37,7 @@ use noxa_store::{Store, quote_identifier};
 use noxa_ui::{
     ActiveCallState, CallConnectionPhase, DialogState, MicrophoneState, ServerTabState, UiAction,
 };
+use zeroize::Zeroizing;
 
 const NAMES: [&str; 4] = ["Ada", "Ben", "Cleo", "Dan"];
 const PASSWORD: &str = "voice-e2e-password";
@@ -208,6 +213,16 @@ impl ToastBackend for Toasts {
 
 impl Client {
     fn new(dir: &Path, index: usize, relay_only: bool, activation: &str) -> Self {
+        Self::with(dir, index, relay_only, activation, |_| {})
+    }
+
+    fn with(
+        dir: &Path,
+        index: usize,
+        relay_only: bool,
+        activation: &str,
+        change: impl FnOnce(&mut BridgeConfig),
+    ) -> Self {
         let name = NAMES[index];
         let dir = dir.join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -239,6 +254,7 @@ impl Client {
         config.audio_starter = Some(Arc::new(move |capture, playback, on_packet, on_event| {
             start.start(capture, playback, on_packet, on_event)
         }));
+        change(&mut config);
         let bridge = ClientUiBridge::new(config);
         assert!(bridge.toasts().init("noxa-client", ""));
         Self {
@@ -464,6 +480,111 @@ async fn log_in(clients: &mut [Client], i: usize, address: String) {
     .await;
 }
 
+/// Hides nothing; the envelope never leaves the test.
+struct PlainProtector;
+
+impl KeyProtector for PlainProtector {
+    fn available(&self) -> bool {
+        true
+    }
+    fn protection_name(&self) -> &str {
+        "test"
+    }
+    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, KeyProtectError> {
+        Ok(plain.to_vec())
+    }
+    fn unprotect(&self, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyProtectError> {
+        Ok(Zeroizing::new(data.to_vec()))
+    }
+}
+
+/// What an update hands over for somebody who is deafened in `channel` and was
+/// not muted before.
+fn handed_over(dir: &Path, name: &str, address: &str, channel: i64) -> String {
+    let (id, _) = IdentityManager::new(dir.join(name), "default", "off", None)
+        .active_identity()
+        .unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let mut saved = UpdateReconnectEnvelope::default();
+    saved.version = 1;
+    saved.expires = now.as_secs() as i64 + 300;
+    saved.addr = address.to_owned();
+    saved.nickname = name.to_owned();
+    saved.channel_id = channel;
+    saved.identity.public_key.clone_from(&id.public_key);
+    saved.identity.private_key.clone_from(&id.private_key);
+    saved.identity.x25519_public.clone_from(&id.x25519_public);
+    saved.identity.x25519_private.clone_from(&id.x25519_private);
+    saved.identity.security_counter = id.security_counter;
+    saved.identity.security_level = id.security_level;
+    saved.passwords.password = PASSWORD.to_owned();
+    saved.muted = true;
+    saved.deafened = true;
+    saved.muted_before_deafen = false;
+    STANDARD.encode(serde_json::to_vec(&saved).unwrap())
+}
+
+/// Restarts Cleo as an update does. Her window stands still meanwhile, as a
+/// minimised one can, so nothing but the session itself keeps her silent.
+async fn update_cleo(dir: &Path, clients: &mut Vec<Client>, address: &str, channel: i64) {
+    let cleo_in = |all: &[Client]| {
+        let members = all[0].server().members.iter();
+        let ids = members
+            .filter(|m| m.nickname == NAMES[2] && m.voice_channel_id == channel)
+            .map(|m| m.client_id.clone());
+        ids.collect::<Vec<_>>()
+    };
+    // The server may list a lost session for a while; only a new one counts.
+    let before = cleo_in(clients);
+    let mut old = clients.remove(1);
+    old.bridge.shutdown().await;
+    drop(old);
+    let envelope = handed_over(dir, NAMES[2], address, channel);
+    let mut cleo = Client::with(dir, 2, false, "continuous", |config| {
+        config.updater = Some(Arc::new(UpdaterEngine::new(UpdaterConfig {
+            repo: "invalid-repo-without-slash".to_owned(),
+            ..UpdaterConfig::default()
+        })));
+        config.update_launch_envelope = Some(envelope);
+    });
+    cleo.bridge
+        .keep_session_across_updates(Arc::new(PlainProtector));
+    rest(clients, Duration::from_millis(500)).await;
+    clients[0].devices.forget_heard();
+    cleo.bridge.drain_events();
+    let mut there: Option<Instant> = None;
+    until("silent after the update", clients, |clients| {
+        let sound = clients[0].devices.heard();
+        assert!(
+            sound.is_empty() || level(&sound, TONES[2]) < 0.01,
+            "the microphone opened after the update"
+        );
+        if there.is_none() && cleo_in(clients).iter().any(|id| !before.contains(id)) {
+            there = Some(Instant::now());
+        }
+        there.is_some_and(|since| since.elapsed() > Duration::from_secs(8))
+    })
+    .await;
+    clients.push(cleo);
+    until("live after the update", clients, |all| all[1].live()).await;
+    let call = clients[1].call().unwrap();
+    assert!(call.mic_muted && call.deafened);
+    // She is as she was before she deafened herself: audible.
+    clients[1].act(UiAction::ToggleDeafen);
+    assert!(!clients[1].call().unwrap().mic_muted);
+    until_audible("after undeafening", clients).await;
+}
+
+/// Waits until Ada hears Cleo.
+async fn until_audible(what: &str, clients: &mut [Client]) {
+    clients[0].devices.forget_heard();
+    until(what, clients, |all| {
+        let sound = all[0].devices.heard();
+        !sound.is_empty() && level(&sound, TONES[2]) > 0.01
+    })
+    .await;
+}
+
 fn unique_id(clients: &[Client], name: &str) -> String {
     let members = &clients[0].server().members;
     let member = members.iter().find(|m| m.nickname == name);
@@ -606,12 +727,37 @@ fn typing_never_presses_push_to_talk_and_nothing_keeps_it_pressed() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn voice_works_from_microphone_to_speaker() {
+/// Sound is made in real time: two of these tests at once get in each other's way.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A running server with accounts for everybody; Ada owns it.
+struct Stage {
+    _alone: tokio::sync::MutexGuard<'static, ()>,
+    server: Server,
+    dir: PathBuf,
+    drop_database: String,
+    admin: Store,
+}
+
+impl Stage {
+    async fn clear(mut self, clients: Vec<Client>) {
+        for mut client in clients {
+            client.bridge.shutdown().await;
+        }
+        self.server.stop();
+        let sql = self.admin.pool().get().await.unwrap();
+        let _ = sql.batch_execute(&self.drop_database).await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `None` without a database.
+async fn stage() -> Option<Stage> {
+    let alone = ALONE.lock().await;
     let base = std::env::var("NOXA_TEST_DATABASE_URL").unwrap_or_default();
     if base.trim().is_empty() {
         eprintln!("NOXA_TEST_DATABASE_URL not set; skipping the voice end-to-end test");
-        return;
+        return None;
     }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -669,6 +815,21 @@ async fn voice_works_from_microphone_to_speaker() {
         .unwrap();
     }
     server.start().await;
+    Some(Stage {
+        _alone: alone,
+        server,
+        dir,
+        drop_database: format!("DROP DATABASE {quoted} WITH (FORCE)"),
+        admin,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voice_works_from_microphone_to_speaker() {
+    let Some(mut stage) = stage().await else {
+        return;
+    };
+    let (dir, server) = (stage.dir.clone(), &mut stage.server);
 
     // Ada owns the server, Ben talks by push-to-talk, Dan has only the relay.
     let mut clients = vec![
@@ -877,7 +1038,7 @@ async fn voice_works_from_microphone_to_speaker() {
     // The server restarts: channel and mute state come back by themselves.
     clients[2].act(UiAction::ToggleMicMute);
     rest(&mut clients, Duration::from_millis(500)).await;
-    restart(&mut server, &mut clients).await;
+    restart(server, &mut clients).await;
     until("back in the channel", &mut clients, |all| {
         [0, 2, 3]
             .iter()
@@ -1145,7 +1306,7 @@ async fn voice_works_from_microphone_to_speaker() {
     clients[1].act(press());
     clients[1].act(UiAction::ToggleMicMute);
     rest(&mut clients, Duration::from_millis(500)).await;
-    restart(&mut server, &mut clients).await;
+    restart(server, &mut clients).await;
     until("back after the second restart", &mut clients, |all| {
         all[1].live() && all[2].live()
     })
@@ -1156,12 +1317,31 @@ async fn voice_works_from_microphone_to_speaker() {
     clients[1].act(UiAction::ToggleMicMute);
     all_combinations("after the restart", &mut clients, 1, 2).await;
 
-    for client in &mut clients {
-        client.bridge.shutdown().await;
+    stage.clear(clients).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_microphone_stays_closed_after_an_update() {
+    let Some(stage) = stage().await else {
+        return;
+    };
+    let (dir, address) = (stage.dir.clone(), stage.server.address.clone());
+    let mut clients = vec![
+        Client::new(&dir, 0, false, "continuous"),
+        Client::new(&dir, 2, false, "continuous"),
+    ];
+    for i in 0..clients.len() {
+        log_in(&mut clients, i, address.clone()).await;
     }
-    server.stop();
-    let _ = sql
-        .batch_execute(&format!("DROP DATABASE {quoted} WITH (FORCE)"))
-        .await;
-    let _ = std::fs::remove_dir_all(&dir);
+    let channel = clients[0].channel("Public1");
+    for client in &mut clients {
+        client.act(UiAction::JoinVoiceChannel(channel));
+    }
+    until("both are live", &mut clients, |all| {
+        all.iter().all(Client::live)
+    })
+    .await;
+    until_audible("before the update", &mut clients).await;
+    update_cleo(&dir, &mut clients, &address, channel).await;
+    stage.clear(clients).await;
 }

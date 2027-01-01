@@ -140,6 +140,13 @@ pub struct UpdateReconnectEnvelope {
     pub stream: Option<UpdateStreamResume>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub resume_token: String,
+    /// Server and account the resume token belongs to. The Go client left it
+    /// out; its token is then unused and the password signs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_scope: Option<(String, String)>,
+    /// The other signed-in tabs. The Go client ignores them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<UpdateReconnectEnvelope>,
 }
 
 impl Drop for UpdateReconnectEnvelope {
@@ -169,6 +176,7 @@ impl fmt::Debug for UpdateReconnectEnvelope {
             .field("muted_before_deafen", &self.muted_before_deafen)
             .field("stream", &self.stream)
             .field("resume_token", &redact(&self.resume_token))
+            .field("others", &self.others)
             .finish()
     }
 }
@@ -246,8 +254,16 @@ pub fn decode_update_reconnect(
             .unprotect(&blob)
             .map_err(|_| Error::msg("connection handoff cannot be unlocked"))?,
     );
-    let saved: UpdateReconnectEnvelope = serde_json::from_slice(&raw)
+    let mut saved: UpdateReconnectEnvelope = serde_json::from_slice(&raw)
         .map_err(|_| Error::msg("connection handoff is invalid or expired"))?;
+    check_envelope(&saved, now_unix)?;
+    saved
+        .others
+        .retain(|other| other.others.is_empty() && check_envelope(other, now_unix).is_ok());
+    Ok(saved)
+}
+
+fn check_envelope(saved: &UpdateReconnectEnvelope, now_unix: i64) -> Result<(), Error> {
     let max_expires = now_unix.saturating_add(UPDATE_RECONNECT_TTL.as_secs() as i64);
     if saved.version != 1
         || saved.expires < now_unix
@@ -259,8 +275,7 @@ pub fn decode_update_reconnect(
     {
         return Err(Error::msg("connection handoff is invalid or expired"));
     }
-    saved.identity.unique_id()?;
-    Ok(saved)
+    saved.identity.unique_id().map(drop)
 }
 
 /// Reconnect delay schedule and retry budget for post-update session recovery.
@@ -367,7 +382,7 @@ pub fn check_reconnect_allowed(incoming: Option<&IncomingUpdateHandover>) -> Res
 }
 
 /// Privacy audio flags emitted before any restored connection events replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AudioPrivacyState {
     pub muted: bool,
     pub deafened: bool,
@@ -566,11 +581,22 @@ impl ReconnectCoordinator {
         if snapshot.expires == 0 {
             snapshot.expires = unix_now().saturating_add(UPDATE_RECONNECT_TTL.as_secs() as i64);
         }
-        snapshot.muted = muted || deafened;
-        snapshot.deafened = deafened;
-        snapshot.muted_before_deafen = muted_before_deafen;
+        // The snapshot knows the audio of its own tab. In doubt it is muted.
+        snapshot.deafened |= deafened;
+        snapshot.muted |= muted || snapshot.deafened;
+        snapshot.muted_before_deafen |= muted_before_deafen;
+        for other in &mut snapshot.others {
+            other.version = 1;
+            other.expires = snapshot.expires;
+        }
 
-        let encoded = encode_update_reconnect(&snapshot, protector)
+        let mut encoded = encode_update_reconnect(&snapshot, protector);
+        // shortcut: about 25 tabs fit into an environment variable, the rest
+        // must be opened again; use a protected file if somebody needs more.
+        while encoded.is_err() && snapshot.others.pop().is_some() {
+            encoded = encode_update_reconnect(&snapshot, protector);
+        }
+        let encoded = encoded
             .map_err(|e| Error::msg(format!("Cannot preserve the connection for restart: {e}")))?;
         let resume_token = std::mem::take(&mut snapshot.resume_token);
         guard.prepared_envelope = Some(encoded);
