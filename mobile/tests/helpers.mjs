@@ -1,8 +1,13 @@
 // helpers.mjs — shared steps of the end-to-end specs: linking a phone to a
 // desktop session and opening the server's chat to members.
-import { linkClaimTranscript, linkSAS, toBase64, toBase64URL, utf8 } from "../src/core/crypto.js";
+import { toBase64, toBase64URL, utf8 } from "../src/core/crypto.js";
 import { Msg } from "../src/core/frame.js";
+import { ed25519FromPEM } from "../src/core/dm-trust.js";
+import { deviceNumber } from "../../shared/safety-qr.js";
 import { sign } from "./harness.mjs";
+
+/** The number the desktop shows for the device of a link_claimed event. */
+export const claimedNumber = event => deviceNumber(ed25519FromPEM(event.ed25519_public_key));
 
 const MsgRoleQuery = 133;
 const MsgRoleState = 134;
@@ -38,13 +43,12 @@ export async function linkPhone(page, desktop, webURL, expect) {
     await page.goto(`${webURL}/link#id=${link.link_id}&k=${toBase64URL(secret)}`);
     await page.getByRole("button", { name: "Continue" }).click();
     const event = await claimed;
-    const sas = linkSAS(secret, linkClaimTranscript(event.link_id, event.ed25519_public_key, event.x25519_public_key));
     // A refused claim returns to Connect with a toast; surface its text instead of a bare timeout.
     await Promise.race([
-        page.locator(".sas").waitFor({ timeout: 15000 }),
+        page.locator(".device-number").waitFor({ timeout: 15000 }),
         page.locator(".toast-warn").first().waitFor({ timeout: 15000 }).then(async () => { throw new Error(`link claim failed: ${await page.locator(".toast-warn").first().textContent()}`); }),
     ]);
-    await expect(page.locator(".sas")).toHaveText(sas);
+    await expect(page.locator(".device-number")).toHaveText(await claimedNumber(event));
     await approve(desktop, event);
     // Two "Not now" buttons can show: the passkey offer (a dialog) and the install banner.
     await page.getByRole("dialog").getByRole("button", { name: "Not now" }).click({ timeout: 15000 }).catch(() => {});

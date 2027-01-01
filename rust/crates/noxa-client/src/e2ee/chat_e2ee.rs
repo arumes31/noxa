@@ -2810,7 +2810,15 @@ impl E2eeController {
         if event.wire_decode(&frame.payload).is_err() {
             return None;
         }
+        let link_id = event.link_id.clone();
         let processed = process_device_event(event, &self.device_links)?;
+        if processed.view.second_claim {
+            let _ = self.write_wire(
+                None,
+                MSG_DEVICE_REQUEST,
+                &build_cancel_device_link_request(&link_id),
+            );
+        }
         if processed.forget_own_devices {
             let own = self.state().unique_id;
             self.forget_dm_devices(&[own.as_str()]);
@@ -3015,6 +3023,7 @@ impl E2eeController {
         approve: bool,
         ed25519_public: &str,
         x25519_public: &str,
+        number: &str,
         server_binding: Option<&str>,
     ) -> Result<DeviceResult, String> {
         let st = self.state();
@@ -3027,6 +3036,7 @@ impl E2eeController {
             approve,
             ed25519_public,
             x25519_public,
+            number,
             &identity,
             server_binding,
         )?;

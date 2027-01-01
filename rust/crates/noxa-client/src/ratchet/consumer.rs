@@ -7,7 +7,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -436,6 +436,22 @@ pub fn ratchet_valid_delivery_id(id: &str) -> bool {
         .any(|c| c.is_control() || is_unicode_format_char(c))
 }
 
+/// Where a later round may start once every delivery up to `id` is settled, or
+/// `None` for an ID that says nothing about the order: older servers use random
+/// ones. IDs are "z", the time in microseconds as 16 hex digits, "-" and a UUID.
+/// Messages that are accepted at the same time can become visible in another
+/// order, so the last minute is asked for again.
+#[must_use]
+pub(crate) fn ratchet_round_start(id: &str) -> Option<String> {
+    let (place, rest) = id.strip_prefix('z')?.split_at_checked(16)?;
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if !rest.starts_with('-') || !place.bytes().all(hex) {
+        return None;
+    }
+    let place = u64::from_str_radix(place, 16).ok()?;
+    Some(format!("z{:016x}", place.saturating_sub(60_000_000)))
+}
+
 /// Encodes `v` as compact JSON without HTML escaping (`ratchetJSON`).
 #[must_use]
 pub fn ratchet_json<T: Serialize>(v: &T) -> Vec<u8> {
@@ -781,6 +797,9 @@ pub(crate) struct ConsumerState {
     pub(crate) unretirable: HashSet<String>,
     pub(crate) receive_logged: HashSet<String>,
     pub(crate) store_full_noted: bool,
+    /// Nothing that waits before this is new; empty: ask for everything.
+    pub(crate) round_start: String,
+    pub(crate) full_round_at: Option<Instant>,
 }
 
 impl Default for ConsumerState {
@@ -803,6 +822,8 @@ impl Default for ConsumerState {
             unretirable: HashSet::new(),
             receive_logged: HashSet::new(),
             store_full_noted: false,
+            round_start: String::new(),
+            full_round_at: None,
         }
     }
 }
@@ -815,6 +836,60 @@ pub struct RatchetConsumer {
     cancel_cv: Condvar,
     pub(crate) sticky_code: RwLock<String>,
     pub(crate) serial: Mutex<ConsumerState>,
+    pub(crate) turns: Turns,
+}
+
+/// Who goes next, sending or fetching: each takes several round trips to the
+/// server. A fetch waits for one send at most, and never goes twice in a row
+/// while a send waits.
+#[derive(Default)]
+pub(crate) struct Turns {
+    state: Mutex<TurnState>,
+    free: Condvar,
+}
+
+#[derive(Default)]
+struct TurnState {
+    busy: bool,
+    sends: usize,
+    fetches: usize,
+    fetched_last: bool,
+}
+
+pub(crate) struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    pub(crate) fn send(&self) -> Turn<'_> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.sends += 1;
+        let mut st = self
+            .free
+            .wait_while(st, |t| t.busy || (t.fetches > 0 && !t.fetched_last))
+            .unwrap_or_else(PoisonError::into_inner);
+        st.sends -= 1;
+        (st.busy, st.fetched_last) = (true, false);
+        Turn(self)
+    }
+
+    pub(crate) fn fetch(&self) -> Turn<'_> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.fetches += 1;
+        let mut st = self
+            .free
+            .wait_while(st, |t| t.busy || (t.sends > 0 && t.fetched_last))
+            .unwrap_or_else(PoisonError::into_inner);
+        st.fetches -= 1;
+        (st.busy, st.fetched_last) = (true, true);
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.busy = false;
+        self.0.free.notify_all();
+    }
 }
 
 impl RatchetConsumer {
@@ -839,6 +914,7 @@ impl RatchetConsumer {
             cancel_cv: Condvar::new(),
             sticky_code: RwLock::new(String::new()),
             serial: Mutex::new(ConsumerState::default()),
+            turns: Turns::default(),
         })
     }
 

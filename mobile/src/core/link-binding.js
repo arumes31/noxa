@@ -6,7 +6,7 @@
 // exactly this device's keys, the server relays it on the approved
 // link_status, and this module verifies it at link time and again whenever a
 // secure session opens. Any mismatch blocks secure messaging.
-import { fromBase64, keyFingerprint, publicKeyPEM, toBase64, utf8 } from "./crypto.js";
+import { fromBase64, keyDigest, keyFingerprint, publicKeyPEM, toBase64, utf8 } from "./crypto.js";
 import { ed25519FromPEM } from "./dm-trust.js";
 import { verifySignature } from "./olm-keys.js";
 
@@ -49,7 +49,8 @@ export function linkBindingFromStatus(result) {
 /**
  * Verifies a stored or freshly relayed statement against this device's own
  * keys and returns the binding. approverFingerprint is REQUIRED: the
- * fingerprint the desktop wrote into the scanned QR (never a server value);
+ * digest the desktop wrote into the scanned QR (never a server value), or the 64
+ * bits of it that phones linked by an older version have stored;
  * principal (the signed-in account) is checked when given. Throws {code: "server_binding_unavailable"} without a
  * statement and {code: "server_binding_mismatch"} for anything that does not
  * verify.
@@ -64,7 +65,7 @@ export function verifyLinkBinding(statement, { identity, principal = "", approve
     if (principal && s.principal !== principal) throw mismatch();
     // The anchor is the approver fingerprint the desktop itself put into the
     // scanned QR; without one the statement is never trusted.
-    if (!approverFingerprint || keyFingerprint(s.approverKey) !== approverFingerprint) throw mismatch();
+    if (!approverFingerprint || ![keyDigest(s.approverKey), keyFingerprint(s.approverKey)].includes(approverFingerprint)) throw mismatch();
     let signature;
     try { signature = fromBase64(s.signature); } catch { throw mismatch(); }
     const transcript = linkBindingTranscript(s.principal, s.approverDeviceID, publicKeyPEM(identity.edPublic), toBase64(identity.xPublic), s.binding);

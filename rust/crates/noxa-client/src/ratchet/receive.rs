@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
 use noxa_admission::{
     Copy as AdmissionCopy, Manifest, Target, check_envelope, control_archive_body,
@@ -27,8 +28,8 @@ use super::consumer::{
     RATCHET_RETIRE_WIN, RatchetConsumer, RatchetError, RatchetLogical, RatchetQuarantine,
     RatchetRecord, RatchetTransport, RatchetTrustValue, SessionContextKey, bounded_set_insert,
     ratchet_body_sent_at, ratchet_deterministic, ratchet_initial_one_time_key, ratchet_json,
-    ratchet_latest_attempts, ratchet_receive_disposition, ratchet_semantic_key,
-    ratchet_valid_delivery_id, rfail,
+    ratchet_latest_attempts, ratchet_receive_disposition, ratchet_round_start,
+    ratchet_semantic_key, ratchet_valid_delivery_id, rfail,
 };
 use super::control::ratchet_control_disposition;
 use super::send::{ratchet_attempt_seq, ratchet_resolve_order};
@@ -61,6 +62,9 @@ struct RatchetDelivery {
     manifest: Option<Manifest>,
     copy: Option<AdmissionCopy>,
 }
+
+/// How often everything that waits is asked for, see [`RatchetConsumer::poll`].
+const FULL_ROUND: Duration = Duration::from_secs(600);
 
 impl From<RatchetDeliveryWire> for RatchetDelivery {
     fn from(w: RatchetDeliveryWire) -> Self {
@@ -155,16 +159,60 @@ impl RatchetConsumer {
         Ok(out)
     }
 
-    /// Resolves recent committed attempts, then pages pending deliveries:
-    /// durable receive commit, projection, exact `receive_ack`. Unreadable
-    /// copies are quarantined (never ACKed); returns the current placeholder
-    /// list.
+    /// Fetches the pending deliveries, then resolves recent committed attempts:
+    /// the voice keys of others do not wait for our own unfinished sends.
+    /// Unreadable copies are quarantined (never ACKed); returns the current
+    /// placeholder list.
     pub fn drain(&self) -> Result<Vec<RatchetQuarantine>, RatchetError> {
+        self.round(|st, a| {
+            st.round_start.clear();
+            self.fetch(st, a).map(drop)
+        })
+    }
+
+    /// Like [`Self::drain`], but mostly asks only for what is new: copies that
+    /// cannot be read wait on the server for weeks. `rung` says that the server
+    /// announced something. If nothing new is found then, or after ten minutes,
+    /// everything is asked for, so that no order of the IDs can hide a message.
+    pub fn poll(&self, rung: bool) -> Result<Vec<RatchetQuarantine>, RatchetError> {
+        self.round(|st, a| {
+            if st.full_round_at.is_none_or(|at| at.elapsed() >= FULL_ROUND) {
+                st.round_start.clear();
+            }
+            let partial = !st.round_start.is_empty();
+            let found = self.fetch(st, a)?;
+            if rung && partial && !found {
+                st.round_start.clear();
+                self.fetch(st, a)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn round(
+        &self,
+        fetch: impl FnOnce(&mut ConsumerState, &AccountAuthority) -> Result<(), RatchetError>,
+    ) -> Result<Vec<RatchetQuarantine>, RatchetError> {
+        let _turn = self.turns.fetch();
         let mut st = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
         self.check()?;
         self.ensure_ready(&mut st)?;
         let a = self.authority()?;
+        let fetched = fetch(&mut st, &a);
+        if let Err(err) = &fetched
+            && err.code() == "fenced"
+        {
+            return fetched.map(|()| Vec::new());
+        }
+        self.settle_unfinished(&mut st, &a)?;
+        fetched.map(|()| Self::quarantine_list(&st))
+    }
 
+    fn settle_unfinished(
+        &self,
+        st: &mut ConsumerState,
+        a: &AccountAuthority,
+    ) -> Result<(), RatchetError> {
         let outbox_refs = self.refs(OUTBOX)?;
         let prefix = format!("{}:", a.epoch);
         let mut unretired: Vec<String> = Vec::new();
@@ -177,7 +225,7 @@ impl RatchetConsumer {
             }
         }
         for id in ratchet_resolve_order(&unretired, RATCHET_RETIRE_WIN) {
-            if let Err(err) = self.resolve(&mut st, &id, &a, true) {
+            if let Err(err) = self.resolve(st, &id, a, true) {
                 if err.code() == "fenced" {
                     return Err(err);
                 }
@@ -186,8 +234,19 @@ impl RatchetConsumer {
                 }
             }
         }
+        Ok(())
+    }
 
-        let mut after = String::new();
+    /// Pages pending deliveries: durable receive commit, projection, exact
+    /// `receive_ack`. Starts at `round_start` and moves it on, but never past a
+    /// delivery that must be tried again. Returns whether anything
+    /// new was settled.
+    fn fetch(&self, st: &mut ConsumerState, a: &AccountAuthority) -> Result<bool, RatchetError> {
+        // Until this round ends well, the next one asks for everything.
+        let mut after = std::mem::take(&mut st.round_start);
+        let started = after.clone();
+        let mut next_start = after.clone();
+        let (mut found, mut all_settled) = (false, true);
         for _ in 0..4096 {
             #[derive(Deserialize)]
             struct DeliveryPage {
@@ -199,7 +258,7 @@ impl RatchetConsumer {
                 has_more: bool,
             }
             let page: DeliveryPage = self.handoff_json(
-                &a,
+                a,
                 OlmAdmissionRequest {
                     action: "deliveries".to_owned(),
                     after: after.clone(),
@@ -222,18 +281,26 @@ impl RatchetConsumer {
                     });
                 let qid = if ratchet_valid_delivery_id(&d.id) {
                     d.id.clone()
+                } else if !started.is_empty() {
+                    // Its local name depends on where the round started.
+                    all_settled = false;
+                    continue;
                 } else {
                     format!("malformed:{after}:{i}")
                 };
+                let start = ratchet_round_start(&qid);
                 if st.quarantined.contains_key(&qid) || st.quarantined_controls.contains_key(&qid) {
+                    if all_settled {
+                        next_start = start.unwrap_or(next_start);
+                    }
                     continue;
                 }
-                match self.receive(&mut st, &d, &a) {
+                match self.receive(st, &d, a) {
                     Ok(()) => {
-                        Self::unquarantine(&mut st, &qid);
+                        Self::unquarantine(st, &qid);
                     }
                     Err(err) => {
-                        self.note_store_full(&mut st, &err);
+                        self.note_store_full(st, &err);
                         if err.code() == "fenced" || err.after_commit {
                             return Err(err);
                         }
@@ -264,6 +331,7 @@ impl RatchetConsumer {
                             );
                         }
                         if disposition != "quarantine" {
+                            all_settled = false;
                             continue;
                         }
                         let mut q = RatchetQuarantine {
@@ -321,9 +389,17 @@ impl RatchetConsumer {
                         }
                     }
                 }
+                found = true;
+                if all_settled {
+                    next_start = start.unwrap_or(next_start);
+                }
             }
             if !page.has_more {
-                return Ok(Self::quarantine_list(&st));
+                if started.is_empty() {
+                    st.full_round_at = Some(Instant::now());
+                }
+                st.round_start = next_start;
+                return Ok(found);
             }
             if page.after.is_empty() || page.after == after {
                 return Err(rfail("invalid"));
@@ -425,6 +501,8 @@ impl RatchetConsumer {
                     .map(|(id, _)| id.clone()),
             )
             .collect();
+        // They are tried again, wherever they stand in the queue.
+        st.round_start.clear();
         for id in to_unquarantine {
             Self::unquarantine(st, &id);
         }

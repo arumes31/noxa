@@ -1282,7 +1282,6 @@ impl ClientUiBridge {
             .map(|s| (s.tab_id.clone(), s.voice_channel_id))
             && ch_id > 0
             && !client_id.is_empty()
-            && self.app.connected()
         {
             let app = Arc::clone(&self.app);
             let tx = self.event_tx.clone();
@@ -1346,7 +1345,6 @@ impl ClientUiBridge {
                 .map_or(0, |m| m.voice_channel_id);
             (s.tab_id.clone(), ch)
         }) && !client_id.is_empty()
-            && self.app.connected()
         {
             let app = Arc::clone(&self.app);
             let tx = self.event_tx.clone();

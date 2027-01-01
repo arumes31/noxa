@@ -497,12 +497,14 @@ let storeFullNoticed = false;
 
 function pollRatchet(owner, session) {
     const current = () => app.ratchet === owner && app.session === session && !owner.consumer.closed;
-    let draining = false, again = false;
+    let draining = false, again = false, rung = false;
     const tick = () => {
         clearTimeout(owner.timer);
         if (draining) { again = true; return; }
         draining = true;
-        return drain().finally(() => { draining = false; if (again && current()) { again = false; tick(); } });
+        const round = drain();
+        rung = false;
+        return round.finally(() => { draining = false; if (again && current()) { again = false; tick(); } });
     };
     // The server's content-free "olm_pending" doorbell (Task 2a review A):
     // drain now instead of polling fast; the poll below is only a fallback.
@@ -512,11 +514,11 @@ function pollRatchet(owner, session) {
     const onEvent = event => {
         if (event.detail?.type !== "olm_pending" || !current() || ringTimer) return;
         const wait = Math.max(0, lastRing + DOORBELL_DRAIN_MS - Date.now());
-        ringTimer = setTimeout(() => { ringTimer = 0; lastRing = Date.now(); if (current()) tick(); }, wait);
+        ringTimer = setTimeout(() => { ringTimer = 0; lastRing = Date.now(); rung = true; if (current()) tick(); }, wait);
     };
     session.addEventListener("server-event", onEvent);
     owner.stopDoorbell = () => { clearTimeout(ringTimer); session.removeEventListener("server-event", onEvent); };
-    const drain = () => owner.consumer.drain().then(result => {
+    const drain = () => owner.consumer.poll(rung).then(result => {
         // Unreadable authenticated-protocol copies stay pending on the server
         // and are shown as locked placeholders, never dropped or ACKed.
         if (!current()) return;

@@ -15,7 +15,7 @@ use super::{ChatScope, ClientUiBridge};
 
 /// shortcut: a jump looks at most this many pages back, use the history
 /// window around a message when older bookmarks matter.
-const JUMP_PAGES: u32 = 40;
+pub(super) const JUMP_PAGES: u32 = 40;
 
 #[derive(Debug, Default)]
 pub(super) struct SavedMessages {

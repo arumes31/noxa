@@ -1109,7 +1109,7 @@ mod tests {
         async fn relay_generation(&self) -> Result<u64, String> {
             Ok(0)
         }
-        async fn send_key(&self, _: MediaKeyRequest) -> Result<(), String> {
+        async fn send_key(&self, _: MediaKeyRequest, _: std::sync::Weak<()>) -> Result<(), String> {
             Ok(())
         }
     }

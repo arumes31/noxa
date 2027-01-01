@@ -698,6 +698,69 @@ fn a_late_result_of_the_old_channel_does_not_count_in_the_new_one() {
     assert_eq!(e.poll_send().unwrap().request.device, "d3");
 }
 
+/// One engine whose only listener is `d2`, at a time that the test moves.
+fn sender(tag: &str) -> (KeyEngine, Clock) {
+    let clock = Clock::now();
+    let roster = vec![member(1, tag), member(2, tag)];
+    let e = KeyEngine::start(identity(1, tag), CHANNEL, tag, roster, clock).unwrap();
+    (e, clock)
+}
+
+fn later(clock: Clock, seconds: u64) -> Clock {
+    Clock {
+        mono: clock.mono + Duration::from_secs(seconds),
+        wall_ms: clock.wall_ms + seconds * 1_000,
+    }
+}
+
+#[test]
+fn a_retry_finishes_the_attempt_that_may_be_open() {
+    let (mut e, mut clock) = sender("same");
+    let mut ids = Vec::new();
+    // The last answer means that the attempt is over.
+    for code in ["unavailable", "limit", "roster", "unavailable"] {
+        let send = e.poll_send().unwrap();
+        ids.push(send.request.logical_id);
+        e.sent(send.id, Err(code.to_owned()), clock);
+        clock = later(clock, 31);
+        e.handle_timeout(clock);
+    }
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[1], ids[2]);
+    assert_ne!(ids[2], ids[3]);
+    // Too old for the server to take it now.
+    clock = later(clock, 100);
+    e.handle_timeout(clock);
+    let again = std::iter::from_fn(|| e.poll_send()).last().unwrap();
+    assert_ne!(again.request.logical_id, ids[3]);
+}
+
+#[test]
+fn a_delivery_ends_with_its_time_and_with_its_key() {
+    let (mut e, clock) = sender("wanted");
+    let first = e.poll_send().unwrap();
+    assert!(first.wanted.upgrade().is_some());
+    e.handle_timeout(later(clock, 19));
+    assert!(first.wanted.upgrade().is_some(), "still in time");
+    e.handle_timeout(later(clock, 21));
+    assert!(first.wanted.upgrade().is_none(), "given up");
+
+    // Its listener leaves: that key is never used again.
+    let (mut e, clock) = sender("replaced");
+    let first = e.poll_send().unwrap();
+    e.set_roster(vec![member(1, "replaced"), member(3, "replaced")], clock);
+    for tenth in 1..80 {
+        let mut at = clock;
+        at.mono += Duration::from_millis(100 * tenth);
+        at.wall_ms += 100 * tenth;
+        e.handle_timeout(at);
+    }
+    let next = std::iter::from_fn(|| e.poll_send()).last().unwrap();
+    assert!(next.request.epoch > first.request.epoch);
+    assert!(first.wanted.upgrade().is_none(), "replaced");
+    assert!(next.wanted.upgrade().is_some());
+}
+
 #[test]
 fn one_account_cannot_take_the_waiting_places_of_the_others() {
     let mut w = World::new("queue");

@@ -345,8 +345,13 @@ features:
   sheet; shared text and files go to a chat you pick.
 
 **Linking a phone.** In the desktop client choose **Connections → PWA / Mobile login**. Scan the QR code with the phone camera, or open the server
-address on the phone and type the hidden code. Both screens show the same
-two-digit code; compare it, then approve on the desktop. The phone can then save
+address on the phone and type the hidden code. The phone
+shows **Number of this device**, twelve groups of five digits from its own key,
+and the desktop shows the number of the device that asks. Compare all twelve
+groups, with a typed code just as with the QR code: the server creates the code
+and could use it itself, only the number proves that it is your phone. Approve
+on the desktop only if all groups are the same. If one side shows no such number
+or only two digits, deny and update noXa there. The phone can then save
 a passkey, which lets a new phone sign in without the desktop. A device signs
 its link or passkey request with the key it asks to have linked; the server
 refuses a request without that signature, so the web app must be the version

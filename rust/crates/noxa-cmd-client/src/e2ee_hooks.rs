@@ -9,20 +9,20 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_client::KeyProtector;
 use noxa_client::app::chat_tools::ChatOutboxEntry;
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
-    DmDeviceCache, DmTrustStore, DmTrustedDevice, E2eeDiagnostics, ERR_DM_DEVICES_UNVERIFIED,
-    ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, MediaKeyEvent,
-    OwnDeviceRevocations, OwnRevocationsStore, PEER_CONFIRMATION_TIMEOUT, PinTarget, PubKeyCache,
-    RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore, UnreadableStore,
-    UnreadableUpdate, apply_device_revocations, build_dm_copies, contact_safety_number,
-    media_key_event_from_control, open_device_copy_with, open_dm, pinned_safety_number, seal_dm,
-    sync_own_revocations_on_start, verify_dm_devices, without_own_revoked_devices,
-    without_pinned_revocations, without_revoked_approvers,
+    DmDeviceCache, DmHistoryHost, DmHistoryStore, DmTrustStore, DmTrustedDevice, E2eeDiagnostics,
+    ERR_DM_DEVICES_UNVERIFIED, ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay,
+    MediaKeyEvent, OwnDeviceRevocations, OwnRevocationsStore, PEER_CONFIRMATION_TIMEOUT, PinTarget,
+    PubKeyCache, RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore,
+    UnreadableStore, UnreadableUpdate, apply_device_revocations, build_dm_copies,
+    contact_safety_number, direct_message_ttl, media_key_event_from_control, open_device_copy_with,
+    open_dm, pinned_safety_number, seal_dm, sync_own_revocations_on_start, verify_dm_devices,
+    without_own_revoked_devices, without_pinned_revocations, without_revoked_approvers,
 };
 use noxa_client::identity::Identity;
 use noxa_client::identity_local_data::DeletionFence;
@@ -50,6 +50,9 @@ use crate::bridge::LocalRatchetBridgeEvent;
 
 const KEY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const OLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a message waits for the secure session after signing in.
+const SEND_READY_WAIT: Duration = Duration::from_secs(15);
 
 /// Purpose of the local records about messages that could not be decrypted.
 pub const PURPOSE_UNREADABLE: &str = "unreadable";
@@ -123,6 +126,8 @@ pub struct HostE2eeHooks {
     on_media_key: Mutex<Option<MediaKeyHandler>>,
     /// Pins a question about a changed key is running for.
     key_questions: Mutex<HashSet<PathBuf>>,
+    /// Keeps messages in order that wait for a secure session.
+    waiting_sends: tokio::sync::Mutex<()>,
     me: Weak<Self>,
 }
 
@@ -174,6 +179,7 @@ impl HostE2eeHooks {
         Arc::new_cyclic(|me| Self {
             me: Weak::clone(me),
             key_questions: Mutex::new(HashSet::new()),
+            waiting_sends: tokio::sync::Mutex::new(()),
             config_dir: dir,
             trust,
             own_revocations: Arc::new(OwnRevocationsStore::new()),
@@ -401,7 +407,8 @@ impl HostE2eeHooks {
         }
 
         let conn_id = snap.epoch.max(1);
-        if mgr.ratchet_consumer_on(Some(conn_id)).is_err() {
+        // Attaching again would take the session of a start that just ends.
+        if !mgr.is_starting(conn_id) && mgr.ratchet_consumer_on(Some(conn_id)).is_err() {
             mgr.attach_connection(RatchetConnectionContext {
                 conn_id,
                 epoch: snap.epoch,
@@ -440,6 +447,55 @@ impl HostE2eeHooks {
             .filter(|e| std::ptr::eq(Arc::as_ptr(&e.cm), cm))
             .map(|e| Arc::clone(&e.mgr))
             .ok_or_else(|| ERR_RATCHET_UNAVAILABLE.to_owned())
+    }
+
+    /// The manager for a new message. Right after signing in the secure session
+    /// is not there yet; nothing was sent then, so the message waits for it
+    /// (`outboxStayQueued`), but only on this connection.
+    async fn manager_for_send(
+        self: &Arc<Self>,
+        cm: &ConnManager,
+    ) -> Result<Arc<RatchetSessionManager>, String> {
+        let epoch = cm.current_epoch();
+        let deadline = Instant::now() + SEND_READY_WAIT;
+        let mut turn = None;
+        loop {
+            let made = self.ensure_manager_for_ref_async(cm).await;
+            let waits = match &made {
+                Ok(mgr) => {
+                    let (reason, _) = mgr.ratchet_blocked_reason();
+                    mgr.ratchet_consumer_on(None).is_err()
+                        && (reason.is_empty() || reason.ends_with(ERR_RATCHET_UNAVAILABLE))
+                }
+                Err(err) => err == ERR_RATCHET_UNAVAILABLE,
+            };
+            if !waits && turn.is_none() {
+                return made;
+            }
+            if !cm.is_epoch_active(epoch) {
+                return Err(ERR_RATCHET_UNAVAILABLE.to_owned());
+            }
+            if !waits || Instant::now() >= deadline {
+                return made;
+            }
+            if turn.is_none() {
+                turn = Some(self.waiting_sends.lock().await);
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    /// The local log of the private messages of `cm`'s identity.
+    fn dm_log_store(&self, cm: &ConnManager) -> Result<DmHistoryStore, String> {
+        let app = self
+            .app
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .ok_or("the app is closing")?;
+        let dir = app.dm_history_dir()?;
+        DmHistoryStore::for_identity(dir, &cm.identity()?, Arc::clone(&self.fence))
     }
 
     /// Fetches and strictly verifies `uid`'s signed E2EE key record against the
@@ -1514,17 +1570,24 @@ impl RatchetAppHook for HostRatchetHook {
         Box::pin(async move {
             let mgr = self
                 .hooks
-                .ensure_manager_for_ref_async(cm)
+                .manager_for_send(cm)
                 .await
                 .map_err(|err| (err, false))?;
             let op_id = operation_id.to_owned();
             let peer = target.to_owned();
             let body = text.to_owned();
+            let log = self.hooks.dm_log_store(cm);
             let res = tokio::task::spawn_blocking(move || {
-                mgr.send_ratchet_direct(pinned_epoch, &op_id, &peer, &body, ttl)
+                let ttl = if ttl == 0 {
+                    timer_for_send(&mgr, pinned_epoch, log, &peer, &op_id)?
+                } else {
+                    ttl
+                };
+                Ok::<_, String>(mgr.send_ratchet_direct(pinned_epoch, &op_id, &peer, &body, ttl))
             })
             .await
-            .map_err(|e| (format!("ratchet send task panicked: {e}"), false))?;
+            .map_err(|e| (format!("ratchet send task panicked: {e}"), false))?
+            .map_err(|err| (err, false))?;
             match res {
                 Ok(_) => Ok(()),
                 Err(err) => {
@@ -1543,7 +1606,7 @@ impl RatchetAppHook for HostRatchetHook {
         text: &'a str,
     ) -> BoxFuture<'a, Result<ConversationSendResult, String>> {
         Box::pin(async move {
-            let mgr = self.hooks.ensure_manager_for_ref_async(cm).await?;
+            let mgr = self.hooks.manager_for_send(cm).await?;
             let gid = group_id.to_owned();
             let rref = reference.to_owned();
             let body = text.to_owned();
@@ -1864,6 +1927,37 @@ impl RatchetSessionHost for ConnRatchetHost {
     }
 }
 
+/// The time to live of the message `op_id` to `peer` (`direct_message_ttl`).
+/// shortcut: reads the whole archive for each message, until the local log
+/// gets the timer of every record as it arrives.
+fn timer_for_send(
+    mgr: &RatchetSessionManager,
+    pinned_epoch: Option<u64>,
+    log: Result<DmHistoryStore, String>,
+    peer: &str,
+    op_id: &str,
+) -> Result<i64, String> {
+    let records = mgr
+        .ratchet_send_consumer(pinned_epoch)
+        .and_then(|consumer| consumer.history())
+        .map_err(|err| ratchet_failure(&err))?;
+    let log = log.and_then(|log| log.load(peer)).map_err(|err| {
+        format!(
+            "the time after which messages in this chat disappear could not be read ({err}). Nothing was sent"
+        )
+    })?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| err.to_string())?;
+    Ok(direct_message_ttl(
+        &log,
+        peer,
+        op_id,
+        &records,
+        now.as_secs_f64(),
+    ))
+}
+
 /// The identity, server and account of `cm`.
 fn own_account(cm: &ConnManager) -> Option<(Identity, String, String)> {
     let identity = cm.identity().ok()?;
@@ -1996,6 +2090,83 @@ mod tests {
             MSG_OLM_ADMISSION_REQUEST.0
         );
         cm.close_now();
+    }
+
+    /// Right after signing in the device is not known yet, so there is no
+    /// secure session. A message waits for it instead of failing.
+    #[tokio::test]
+    async fn a_message_right_after_the_login_waits_for_the_secure_session() {
+        let dir = std::env::temp_dir().join(format!("noxa-early-send-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let me = Identity::generate("Me").unwrap();
+        let cm = ConnManager::new(ConnConfig {
+            tab_id: "tab-1".to_owned(),
+            heartbeat_interval: Duration::ZERO,
+            identity: Some(me.clone()),
+            ..ConnConfig::default()
+        });
+        let session = |device: &str, olm: bool| {
+            cm.configure_session_for_test(
+                "127.0.0.1:9987",
+                "cid-1",
+                &me.unique_id().unwrap(),
+                device,
+                "legacy",
+                noxa_client::runtime::ConnCapabilities {
+                    olm,
+                    ..Default::default()
+                },
+            );
+        };
+        let attach = || {
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            cm.attach_stream(DialedStream {
+                stream: Box::new(near),
+                transport: TransportKind::TcpTls,
+                remote_addr: None,
+            });
+            far
+        };
+        session("", true);
+        let _first = attach();
+        session("", true);
+        let hooks = HostE2eeHooks::new(&dir, Arc::new(DeletionFence::new()));
+        let app = App::with_config(noxa_client::app::AppConfig {
+            config_dir: Some(dir.clone()),
+            settings_path: Some(dir.join("settings.json")),
+            ..Default::default()
+        });
+        app.register_tab_with_cm(Arc::clone(&cm), "127.0.0.1:9987", "Me", "", true);
+        hooks.bind_app(&app);
+        let (moment, limit) = (Duration::from_millis(300), Duration::from_secs(10));
+
+        // A new connection in between: this message does not move over to it.
+        let _second = {
+            let send = hooks.manager_for_send(&cm);
+            tokio::pin!(send);
+            assert!(tokio::time::timeout(moment, &mut send).await.is_err());
+            let next = attach();
+            session("", true);
+            let refused = tokio::time::timeout(limit, send).await.unwrap();
+            assert_eq!(refused.err().unwrap(), ERR_RATCHET_UNAVAILABLE);
+            next
+        };
+
+        let send = hooks.manager_for_send(&cm);
+        tokio::pin!(send);
+        assert!(tokio::time::timeout(moment, &mut send).await.is_err());
+        session("desktop", true);
+        let mgr = tokio::time::timeout(limit, send).await.unwrap().unwrap();
+        assert!(mgr.ratchet_consumer_on(None).is_ok());
+        mgr.close();
+
+        // Waiting does not help with a server that has no secure messages.
+        session("desktop", false);
+        let refused = tokio::time::timeout(Duration::from_secs(5), hooks.manager_for_send(&cm));
+        let refused = refused.await.expect("an answer at once");
+        assert_eq!(refused.err().unwrap(), ERR_RATCHET_SERVER_OUTDATED);
+        cm.close_now();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A contact whose key changed stays blocked until the user trusts the

@@ -49,17 +49,18 @@ pub use model::{
     ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ChatToolAction, ClientInfoDialogState,
     ClientVoiceStatsView, ComposerDraft, ComposerPanel, ComposerScope, ConfirmDialogState,
     ConnectSplashState, ConnectionHistorySample, ConnectionOverlayState, ConnectionQuality,
-    ConversationKey, DeliveryReceipt, DialogState, DiscussionMode, DiscussionsPanel,
-    DmConversationItem, E2eeBadgeState, EmojiPanel, EncryptionDetails, EncryptionDialog,
-    FailedSend, FileKey, FileSortColumn, IdentityBackupFile, LinkPreviews, LinkedDeviceEntry,
-    LocalIdentityItem, LoginErrorField, LoginFormState, MAX_CONNECTION_HISTORY_SAMPLES,
-    MAX_INLINE_PICTURE_BYTES, MAX_MODERATION_REASON_BYTES, MAX_SHORT_MESSAGE_BYTES, MAX_TOASTS,
-    MemberEntry, ModerationDialog, ModerationKind, ModerationRights, NativeHotkeyCapture,
-    NewWebhook, NotificationEntry, OlderMessages, OwnShareStatus, OwnStatus, PasswordChange,
-    PendingAttachment, Picture, PictureState, Pictures, PlayerArea, PokeDialog, PokeEntry,
-    PollDuration, PollForm, PollItem, PollOptionItem, PresenceStatus, PreviewContent, PreviewEntry,
-    PreviewKey, PreviewProvider, PreviewState, PreviewTarget, ReactionChip, RecorderPhase,
-    ReplyPreview, RoleMemberRow, RoleTemplate, RolesAction, RolesPanel, RolesQuestion, RulesPrompt,
+    ConversationKey, DeliveryReceipt, DeviceLinkAction, DeviceLinkDialog, DeviceLinkOffer,
+    DeviceLinkStep, DialogState, DiscussionMode, DiscussionsPanel, DmConversationItem,
+    E2eeBadgeState, EmojiPanel, EncryptionDetails, EncryptionDialog, FailedSend, FileKey,
+    FileSortColumn, IdentityBackupFile, LinkPreviews, LinkedDeviceEntry, LocalIdentityItem,
+    LoginErrorField, LoginFormState, MAX_CONNECTION_HISTORY_SAMPLES, MAX_INLINE_PICTURE_BYTES,
+    MAX_MODERATION_REASON_BYTES, MAX_SHORT_MESSAGE_BYTES, MAX_TOASTS, MemberEntry,
+    ModerationDialog, ModerationKind, ModerationRights, NativeHotkeyCapture, NewWebhook,
+    NotificationEntry, OlderMessages, OwnShareStatus, OwnStatus, PasswordChange, PendingAttachment,
+    Picture, PictureState, Pictures, PlayerArea, PokeDialog, PokeEntry, PollDuration, PollForm,
+    PollItem, PollOptionItem, PresenceStatus, PreviewContent, PreviewEntry, PreviewKey,
+    PreviewProvider, PreviewState, PreviewTarget, ReactionChip, RecorderPhase, ReplyPreview,
+    RoleMemberRow, RoleTemplate, RolesAction, RolesPanel, RolesQuestion, RulesPrompt,
     SafetyNumberTarget, SaveState, ScreenSharePickerState, ScreenShareSourceItem, SearchHit,
     SearchScopeTab, ServerEmoji, ServerInfoDialogState, ServerOverviewView, ServerTabState,
     ServerTrafficSummaryView, SettingsDraft, SettingsTab, SharePreview, StageLayout, StageSideTab,
@@ -77,7 +78,7 @@ pub use theme::{
     avatar_color_for_key, blend, build_font_definitions, install_fonts, os_prefers_reduced_motion,
     parse_hex_color, rgb, set_os_reduced_motion_provider,
 };
-pub use views::chat::poll_options;
+pub use views::chat::{poll_options, thread_root};
 pub use views::login::redact_error_secrets;
 pub use voice_model::{
     AudioDeviceItem, MicCheckPhase, MicCheckState, MicrophoneState, PeerAudioStats, VoiceAction,

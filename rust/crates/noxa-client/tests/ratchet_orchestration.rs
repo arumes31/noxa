@@ -15,6 +15,7 @@ use noxa_admission::{
     digest as admission_digest, open as admission_open,
 };
 use noxa_auth::{generate_identity_key_pair, load_private_key};
+use noxa_client::e2ee::{MediaKeyFailureLimiter, MediaKeyRequest, send_media_key_with};
 use noxa_client::identity::{Identity, write_identity_at};
 use noxa_client::identity_local_data::{
     DeletionFence, RATCHET_CONFLICT, RATCHET_ERASING, RATCHET_TOMBSTONE, live_ratchet_keys,
@@ -229,7 +230,12 @@ struct OlmTestServer {
     /// `(principal, device)` -> signed resets
     resets: Mutex<HashMap<(String, String), Vec<Reset>>>,
     seq: AtomicUsize,
+    /// Sees every admission request before it is handled, and may refuse it.
+    before: Mutex<Option<BeforeRequest>>,
 }
+
+type BeforeRequest =
+    Arc<dyn Fn(&str, &OlmAdmissionRequest) -> Result<(), RatchetError> + Send + Sync>;
 
 impl OlmTestServer {
     fn new(server: &str) -> Arc<Self> {
@@ -243,6 +249,7 @@ impl OlmTestServer {
             groups: Mutex::new(HashMap::new()),
             resets: Mutex::new(HashMap::new()),
             seq: AtomicUsize::new(1),
+            before: Mutex::default(),
         })
     }
 
@@ -504,6 +511,12 @@ impl OlmTestServer {
                     req.attempt_id.clone(),
                 );
                 let mut attempts = self.attempts.lock().unwrap();
+                let logical = attempts.get(&key).map(|a| a.manifest.logical_id.clone());
+                let again = attempts.iter().any(|(k, a)| {
+                    k.0 == key.0
+                        && Some(&a.manifest.logical_id) == logical.as_ref()
+                        && a.receipt.as_ref().is_some_and(|r| r.state == "accepted")
+                });
                 let att = attempts.get_mut(&key).ok_or_else(|| rfail("invalid"))?;
                 let parts: Vec<Vec<u8>> = (0..att.manifest.parts.len() as i64)
                     .map(|i| att.parts.get(&i).cloned().unwrap_or_default())
@@ -511,6 +524,20 @@ impl OlmTestServer {
                 let copies = admission_open(&att.manifest, &parts).map_err(|_| rfail("invalid"))?;
                 let mb = att.manifest.bytes().map_err(|_| rfail("invalid"))?;
                 let msg_id = format!("msg-{}", self.seq.fetch_add(1, Ordering::SeqCst));
+                if again {
+                    let rcpt = Receipt {
+                        state: "rejected".to_owned(),
+                        attempt_id: att.manifest.attempt_id.clone(),
+                        digest: admission_digest(&mb),
+                        server: att.manifest.server.clone(),
+                        account_epoch: att.manifest.account_epoch,
+                        logical_id: att.manifest.logical_id.clone(),
+                        message_id: String::new(),
+                        reason: "logical-accepted".to_owned(),
+                    };
+                    att.receipt = Some(rcpt.clone());
+                    return Ok(serde_json::to_vec(&receipt_json(&rcpt)).unwrap());
+                }
                 let rcpt = Receipt {
                     state: "accepted".to_owned(),
                     attempt_id: att.manifest.attempt_id.clone(),
@@ -727,6 +754,10 @@ struct OlmServerClient {
 
 impl RatchetTransportClient for OlmServerClient {
     fn admission(&self, req: OlmAdmissionRequest) -> Result<Vec<u8>, RatchetError> {
+        let before = self.srv.before.lock().unwrap().clone();
+        if let Some(before) = before {
+            before(&self.device, &req)?;
+        }
         self.srv
             .handle_admission(&self.principal, &self.device, req)
     }
@@ -760,6 +791,21 @@ fn make_e2e_consumer(
 ) -> (Arc<RatchetConsumer>, [u8; 32], Zeroizing<[u8; 64]>) {
     let (pub_k, priv_k, _, _) = gen_ed25519();
     srv.register_device(principal, device, pub_k);
+    (
+        open_e2e_consumer(srv, principal, device, tmp, &priv_k),
+        pub_k,
+        priv_k,
+    )
+}
+
+/// Also opens the store of a consumer that is gone, like a new start.
+fn open_e2e_consumer(
+    srv: &Arc<OlmTestServer>,
+    principal: &str,
+    device: &str,
+    tmp: &Path,
+    priv_k: &Zeroizing<[u8; 64]>,
+) -> Arc<RatchetConsumer> {
     let ns = Namespace::new(&srv.server, principal, device);
     let store_dir = tmp.join(format!("{principal}-{device}"));
     let store = Arc::new(
@@ -771,7 +817,7 @@ fn make_e2e_consumer(
         )
         .expect("open store"),
     );
-    let consumer = Arc::new(
+    Arc::new(
         RatchetConsumer::new(RatchetDeps {
             store: RatchetStore::Direct(store),
             core: shared_ratchet_engine(),
@@ -788,8 +834,229 @@ fn make_e2e_consumer(
             before_commit: None,
         })
         .expect("new consumer"),
+    )
+}
+
+fn media_key(id: &str, to: (&str, &str), epoch: i64) -> RatchetControlIntent {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    RatchetControlIntent {
+        logical_id: id.into(),
+        principal: to.0.into(),
+        device: to.1.into(),
+        body: ControlBody {
+            kind: "media-key".into(),
+            scope: ControlScope {
+                r#type: "channel".into(),
+                id: "7".into(),
+            },
+            epoch,
+            expires_at: now.as_secs() as i64 + 120,
+            data: Some(br#"{"k":"v"}"#.to_vec()),
+        },
+    }
+}
+
+/// The epochs of the media keys `consumer` receives.
+fn received_keys(consumer: &RatchetConsumer) -> Arc<Mutex<Vec<i64>>> {
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&keys);
+    consumer.on_control(Arc::new(move |c| sink.lock().unwrap().push(c.epoch)));
+    keys
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A slow server: what is given up while it waits never goes out, and keys of
+/// others arrive before all that waits.
+#[test]
+fn outdated_controls_stay_here_and_a_fetch_waits_for_one_send_only() {
+    let tmp = TempDirGuard::new("outdated");
+    let srv = OlmTestServer::new(&format!("tls-sha256:{}", "d".repeat(64)));
+    let (alice, _, _) = make_e2e_consumer(&srv, "alice", "a1", tmp.path());
+    let (bob, _, _) = make_e2e_consumer(&srv, "bob", "b1", tmp.path());
+    alice.drain().unwrap();
+    bob.drain().unwrap();
+    let (at_alice, at_bob) = (received_keys(&alice), received_keys(&bob));
+    bob.send_control(media_key("from-bob", ("alice", "a1"), 50))
+        .unwrap();
+
+    // Alice's requests in order; the first send stops until it is let go.
+    let go = Arc::new(AtomicBool::new(false));
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (go_c, seen_c) = (Arc::clone(&go), Arc::clone(&seen));
+    *srv.before.lock().unwrap() = Some(Arc::new(move |device, req| {
+        if device == "a1" {
+            seen_c.lock().unwrap().push(req.action.clone());
+            while !go_c.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }));
+    let wanted: Vec<Arc<()>> = (0..6).map(|_| Arc::new(())).collect();
+    let results = std::thread::scope(|s| {
+        let mut sends = Vec::new();
+        for (n, token) in wanted.iter().enumerate() {
+            let (alice, token) = (&alice, Arc::downgrade(token));
+            sends.push(s.spawn(move || {
+                let key = media_key(&format!("k{n}"), ("bob", "b1"), n as i64 + 1);
+                alice.send_control_while(key, &token).map(|_| ())
+            }));
+            if n == 0 {
+                wait_for("the first send runs", || !seen.lock().unwrap().is_empty());
+            }
+        }
+        // The running one goes on, two of those that wait are given up.
+        std::thread::sleep(Duration::from_millis(200));
+        let fetch = s.spawn(|| alice.drain().map(|_| ()));
+        std::thread::sleep(Duration::from_millis(200));
+        let mut wanted = wanted;
+        for n in [4, 2, 0] {
+            wanted.remove(n);
+        }
+        go.store(true, Ordering::SeqCst);
+        fetch.join().unwrap().unwrap();
+        let results: Vec<_> = sends.into_iter().map(|t| t.join().unwrap()).collect();
+        drop(wanted);
+        results
+    });
+    *srv.before.lock().unwrap() = None;
+    for (n, result) in results.iter().enumerate() {
+        match n {
+            2 | 4 => assert_eq!(result.as_ref().unwrap_err().code(), "outdated"),
+            _ => assert!(result.is_ok(), "send {n}: {result:?}"),
+        }
+    }
+    bob.drain().unwrap();
+    wait_for("bob has them", || at_bob.lock().unwrap().len() >= 4);
+    let mut got = at_bob.lock().unwrap().clone();
+    got.sort_unstable();
+    assert_eq!(got, [1, 2, 4, 6]);
+    wait_for("alice has hers", || *at_alice.lock().unwrap() == [50]);
+    let seen = seen.lock().unwrap();
+    let before = seen.iter().take_while(|a| *a != "deliveries");
+    let sent_first = before.filter(|a| *a == "snapshot").count();
+    assert_eq!(sent_first, 1, "{seen:?}");
+}
+
+/// Fetching all the time must not keep the sends back.
+#[test]
+fn sends_and_fetches_take_turns() {
+    let tmp = TempDirGuard::new("turns");
+    let srv = OlmTestServer::new(&format!("tls-sha256:{}", "e".repeat(64)));
+    let (alice, _, _) = make_e2e_consumer(&srv, "alice", "a1", tmp.path());
+    let (bob, _, _) = make_e2e_consumer(&srv, "bob", "b1", tmp.path());
+    alice.drain().unwrap();
+    bob.drain().unwrap();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen_c = Arc::clone(&seen);
+    *srv.before.lock().unwrap() = Some(Arc::new(move |device, req| {
+        if device == "a1" && matches!(req.action.as_str(), "snapshot" | "deliveries") {
+            seen_c.lock().unwrap().push(req.action.clone());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }));
+    let left = AtomicUsize::new(6);
+    std::thread::scope(|s| {
+        for n in 0..6 {
+            let (alice, left) = (&alice, &left);
+            s.spawn(move || {
+                let key = media_key(&format!("t{n}"), ("bob", "b1"), n + 1);
+                alice.send_control(key).unwrap();
+                left.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        for _ in 0..2 {
+            s.spawn(|| {
+                while left.load(Ordering::SeqCst) > 0 {
+                    alice.drain().unwrap();
+                }
+            });
+        }
+    });
+    let seen = seen.lock().unwrap();
+    let first = seen.iter().position(|a| a == "snapshot").unwrap();
+    let last = seen.iter().rposition(|a| a == "snapshot").unwrap();
+    for two in seen[first..=last].windows(2) {
+        assert_ne!(two[0], two[1], "{seen:?}");
+    }
+}
+
+/// Stopped after the new keys are stored and before the open attempts are
+/// finished, both are complete after the next start, each once.
+#[test]
+fn a_stop_between_fetching_and_finishing_loses_nothing() {
+    let tmp = TempDirGuard::new("stop");
+    let srv = OlmTestServer::new(&format!("tls-sha256:{}", "f".repeat(64)));
+    let (alice, _, alice_key) = make_e2e_consumer(&srv, "alice", "a1", tmp.path());
+    let (bob, _, _) = make_e2e_consumer(&srv, "bob", "b1", tmp.path());
+    alice.drain().unwrap();
+    bob.drain().unwrap();
+    let (at_alice, at_bob) = (received_keys(&alice), received_keys(&bob));
+
+    let refuse = |action: &'static str| -> Option<BeforeRequest> {
+        Some(Arc::new(move |device, req| {
+            if device == "a1" && req.action == action {
+                return Err(rfail("unavailable"));
+            }
+            Ok(())
+        }))
+    };
+    *srv.before.lock().unwrap() = refuse("finalize");
+    let open = alice.send_control(media_key("open", ("bob", "b1"), 1));
+    assert_eq!(open.unwrap_err().code(), "unavailable");
+    bob.send_control(media_key("new", ("alice", "a1"), 2))
+        .unwrap();
+    // The first request for the open attempt is as far as it comes.
+    *srv.before.lock().unwrap() = refuse("status");
+    let _ = alice.drain();
+    wait_for("alice has the key", || *at_alice.lock().unwrap() == [2]);
+    bob.drain().unwrap();
+    assert!(at_bob.lock().unwrap().is_empty());
+    alice.close();
+    drop(alice);
+
+    *srv.before.lock().unwrap() = None;
+    let alice = open_e2e_consumer(&srv, "alice", "a1", tmp.path(), &alice_key);
+    let again = received_keys(&alice);
+    alice.drain().unwrap();
+    bob.drain().unwrap();
+    wait_for("bob has the key", || *at_bob.lock().unwrap() == [1]);
+    // Repeating the finished one counts as delivered and delivers nothing.
+    let intent = media_key("open", ("bob", "b1"), 1);
+    let request = MediaKeyRequest {
+        logical_id: intent.logical_id,
+        principal: intent.principal,
+        device: intent.device,
+        kind: intent.body.kind,
+        epoch: intent.body.epoch,
+        expires_at: intent.body.expires_at,
+        data: intent.body.data.unwrap(),
+        ..Default::default()
+    };
+    let (result, sent) = send_media_key_with(
+        &request,
+        &MediaKeyFailureLimiter::new(),
+        std::time::Instant::now(),
+        |_| Ok(()),
+        |mut control| {
+            control.body.scope = intent.body.scope;
+            alice.send_control(control)
+        },
     );
-    (consumer, pub_k, priv_k)
+    assert_eq!((result.state.as_str(), sent), ("accepted", Ok(())));
+    alice.drain().unwrap();
+    bob.drain().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(*at_bob.lock().unwrap(), [1]);
+    assert!(again.lock().unwrap().is_empty(), "stored once");
 }
 
 // ============================================================================
@@ -2774,6 +3041,105 @@ fn control_quarantine_bounded_without_evicting_chat_placeholders() {
     assert_eq!(placeholders2.len(), 1);
     assert_eq!(placeholders2[0].id, chat_id);
     assert!(delivery_calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[test]
+fn copies_that_cannot_be_read_are_not_asked_for_on_every_poll() {
+    let tmp = TempDirGuard::new("skip-seen");
+    let server = format!("tls-sha256:{}", "d".repeat(64));
+    let ns = Namespace::new(&server, "alice", "a1");
+    let store = Arc::new(
+        Store::open(
+            tmp.path(),
+            ns.clone(),
+            durable::identity_protection(&[7u8; 32]),
+            Duration::ZERO,
+        )
+        .unwrap(),
+    );
+    let (_, priv_key, _, _) = gen_ed25519();
+    let placed = |seconds: u64| {
+        format!(
+            "z{:016x}-00000000-0000-4000-8000-000000000000",
+            seconds * 1_000_000
+        )
+    };
+    let ids = Arc::new(Mutex::new(BTreeSet::from(
+        [1000, 1100, 1200, 1300, 1400].map(placed),
+    )));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (ids_t, asked_t) = (Arc::clone(&ids), Arc::clone(&asked));
+    let transport = Arc::new(FnTransport {
+        // Pages of two, as the real server makes them.
+        adm: move |req: OlmAdmissionRequest| {
+            if req.action != "deliveries" {
+                return Ok(b"{}".to_vec());
+            }
+            asked_t.lock().unwrap().push(req.after.clone());
+            let ids = ids_t.lock().unwrap();
+            let page: Vec<&String> = ids.iter().filter(|id| **id > req.after).take(2).collect();
+            let deliveries: Vec<_> = page
+                .iter()
+                .map(|id| serde_json::json!({ "id": id }))
+                .collect();
+            let resp = serde_json::json!({
+                "deliveries": deliveries,
+                "after": page.last().map_or(req.after.as_str(), |id| id.as_str()),
+                "has_more": page.len() == 2,
+            });
+            Ok(serde_json::to_vec(&resp).unwrap())
+        },
+        dir: move |_req: OlmDirectoryRequest| Ok(OlmDirectoryResult::default()),
+    });
+    let consumer = RatchetConsumer::new(RatchetDeps {
+        store: RatchetStore::Direct(store),
+        core: shared_ratchet_engine(),
+        namespace: ns,
+        transport,
+        device_keys: Arc::new(MapDeviceKeys::new()),
+        signer: Arc::new(StaticSigner::new(priv_key)),
+        assert_current: Arc::new(|| Ok(())),
+        trust_reset: None,
+        store_full: None,
+        attempt_ttl: 300,
+        refresh_every: Duration::from_secs(3600),
+        now: None,
+        before_commit: None,
+    })
+    .unwrap();
+
+    let poll = |rung| {
+        asked.lock().unwrap().clear();
+        let waiting = consumer.poll(rung).unwrap().len();
+        (waiting, asked.lock().unwrap().clone())
+    };
+    let add = |id: String| ids.lock().unwrap().insert(id);
+
+    let (waiting, rounds) = poll(false);
+    assert_eq!((waiting, rounds.len()), (5, 3));
+    // Later only what is new, and the last minute once more.
+    let start = placed(1340)[..17].to_owned();
+    assert_eq!(poll(false), (5, vec![start]));
+    // Accepted at the same time, but visible later.
+    add(placed(1399));
+    assert_eq!(poll(false).0, 6);
+
+    // The server announced something that is not behind the start, for example
+    // an older server, whose IDs are random: everything is asked for at once.
+    add("0aaaaaaa-0000-4000-8000-000000000000".to_owned());
+    assert_eq!(poll(false).0, 6);
+    let (waiting, rounds) = poll(true);
+    assert!(waiting == 7 && rounds.contains(&String::new()));
+    add(placed(1500));
+    let (waiting, rounds) = poll(true);
+    assert!(waiting == 8 && !rounds.contains(&String::new()));
+
+    // `drain` and a trust reset start at the beginning.
+    consumer.reset_trust("bob").unwrap();
+    assert_eq!(poll(false).1[0], "");
+    asked.lock().unwrap().clear();
+    consumer.drain().unwrap();
+    assert_eq!(asked.lock().unwrap()[0], "");
 }
 
 #[test]

@@ -361,6 +361,14 @@ where
                 )
             }
         },
+        // The attempt before this retry was finished meanwhile.
+        Err(err) if err.code() == "logical-accepted" => (
+            MediaKeyResult {
+                state: "accepted".to_owned(),
+                code: String::new(),
+            },
+            Ok(()),
+        ),
         Err(err) => {
             let code = if err.code().is_empty() {
                 "unavailable".to_owned()

@@ -173,8 +173,9 @@ receive/ACK as chat. Wire rules (`control.go`, JS mirror in
   sender device and target device, counted apart from messages, so one
   sender can only block its own controls (control copies still count
   towards the recipient's shared pending queue of 4,096 copies / 64 MiB). A control copy still pending
-  `ControlPendingTTL` (24 h) after its manifest deadline is cleared by server
-  maintenance (`ExpirePendingOlmControls`). If it opened a device-pair session,
+  600 s after its manifest deadline (its longest life plus the allowed clock
+  skew) is cleared by server maintenance, which runs every minute. If it opened
+  a device-pair session, it stays for `ControlPendingTTL` (24 h), and
   its one-time key moves from admitted to received in the same statement: the
   server's delivery obligation for the opening message ends as on an
   acknowledgement, and the key stops counting toward the target's unresolved

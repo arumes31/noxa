@@ -14,6 +14,7 @@ mod connection;
 mod cues;
 mod deep_link;
 mod desktop;
+mod device_link;
 mod dialogs;
 mod direct_messages;
 mod dispatch;
@@ -343,6 +344,18 @@ pub struct ClientUiBridge {
     quiet_update_check_in_flight: bool,
     update_check_seq: u64,
     auto_install_download_active: bool,
+    /// When the countdown before an automatic installation ends.
+    auto_install_at: Option<std::time::Instant>,
+    /// An automatic installation waits for another dialog until then.
+    auto_install_waits_until: Option<std::time::Instant>,
+    /// A restart waits for another dialog until then.
+    restart_dialog_deadline: Option<std::time::Instant>,
+    /// The running check follows a recommendation of the server.
+    update_recommended: bool,
+    /// The loading or staged update restarts without a countdown.
+    update_unattended: bool,
+    /// The session could not be captured for a restart in a voice channel.
+    update_capture_failed: bool,
     periodic_update_hours: Option<i32>,
     next_periodic_update_check: Option<std::time::Instant>,
     settings_snapshot: Arc<Mutex<Settings>>,
@@ -375,6 +388,8 @@ pub struct ClientUiBridge {
     /// What lies before the loaded messages; 1:1 messages are always complete.
     older_messages: HashMap<(String, ChatScope), OlderMessages>,
     saved: saved_messages::SavedMessages,
+    /// Pages the open thread may still load to reach its first message.
+    thread_pages: u32,
     channel_history_loaded: HashSet<(String, i64)>,
     subscriptions_asked: HashSet<(String, i64)>,
     message_rights_asked: HashMap<(String, i64), moderation::RightsQuestion>,
@@ -480,6 +495,10 @@ pub struct ClientUiBridge {
     hotkey_capture: Option<Arc<Mutex<noxa_client::desktop::HotkeyCapture>>>,
     /// Polling & sequence state for `ServerInfo`, `ClientInfo`, and member inspector.
     info_poll: info::InfoPollState,
+    /// The link of the open "PWA / Mobile login" window.
+    device_link: Option<device_link::OpenDeviceLink>,
+    /// Signing key of the device this user approved last.
+    approved_device_key: String,
 }
 
 impl Drop for ClientUiBridge {
@@ -845,6 +864,12 @@ impl ClientUiBridge {
             quiet_update_check_in_flight: false,
             update_check_seq: 0,
             auto_install_download_active: false,
+            auto_install_at: None,
+            auto_install_waits_until: None,
+            restart_dialog_deadline: None,
+            update_recommended: false,
+            update_unattended: false,
+            update_capture_failed: false,
             periodic_update_hours: None,
             next_periodic_update_check: None,
             settings_snapshot,
@@ -874,6 +899,7 @@ impl ClientUiBridge {
             scoped_messages: HashMap::new(),
             older_messages: HashMap::new(),
             saved: Default::default(),
+            thread_pages: 0,
             channel_history_loaded: HashSet::new(),
             subscriptions_asked: HashSet::new(),
             message_rights_asked: HashMap::new(),
@@ -943,6 +969,8 @@ impl ClientUiBridge {
             recorded_ptt_guard_spec: None,
             hotkey_capture: None,
             info_poll: info::InfoPollState::default(),
+            device_link: None,
+            approved_device_key: String::new(),
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();
@@ -1104,6 +1132,18 @@ impl ClientUiBridge {
     /// Renders one UI frame via `NoxaUiShell::render_ui` and returns all emitted
     /// `UiAction`s.
     pub fn render_ui(&mut self, ui: &mut egui::Ui, dt_secs: f32) -> Vec<UiAction> {
+        let used = |e: &egui::Event| {
+            !matches!(
+                e,
+                egui::Event::PointerMoved(_)
+                    | egui::Event::MouseMoved(_)
+                    | egui::Event::PointerGone
+                    | egui::Event::WindowFocused(_)
+            )
+        };
+        if ui.input(|i| i.events.iter().any(used)) {
+            self.update_waits_for_used_dialog();
+        }
         let auto_install_armed = self.ui_state.dialog == DialogState::Updater
             && self.ui_state.updater.phase == UpdaterPhase::Available
             && self
@@ -1186,6 +1226,7 @@ impl ClientUiBridge {
         }
         self.poll_waiting_sign_in();
         // After the events: one of them may be the close or call that stops it.
+        self.poll_auto_install();
         self.poll_update_restart();
         self.pump_activity();
         self.pump_cues();
@@ -1197,6 +1238,7 @@ impl ClientUiBridge {
         self.watch_mic_check();
         self.sync_admin_panel_active_tab();
         self.poll_info_dialogs();
+        self.poll_device_link();
         count += self.drain_audio_ends();
         self.forget_new_webhook();
         self.end_left_recording();
@@ -1236,6 +1278,12 @@ impl ClientUiBridge {
     /// Cleanly shuts down the underlying `App`, desktop controllers, and in-flight
     /// worker tasks.
     pub async fn shutdown(&mut self) {
+        // The next version already runs with what was captured before its start.
+        if self.cues.updating
+            && let Err(error) = self.save_update_views()
+        {
+            tracing::warn!(%error, "the last changes are not handed to the next version");
+        }
         if let Some(hooks) = &self.e2ee_hooks {
             hooks.trust_store().confirmations().shut_down();
         }

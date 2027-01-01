@@ -4,6 +4,7 @@
 //! (port of `client/devices.go`).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,9 +20,9 @@ use noxa_netproto::{
     DEVICE_REVOCATION_REASON_USER, DeviceEvent, DeviceInfo, DeviceRequest, DeviceResult,
     ReadMarker, device_approval_transcript, device_key_claim_ref, device_key_claim_transcript,
     device_link_binding_transcript, device_revocation_transcript, key_fingerprint,
-    link_claim_transcript, link_sas,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tracing::warn;
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -49,8 +50,9 @@ pub struct DeviceLinkKeys {
 }
 
 /// View of a newly created device link shown in the "PWA / Mobile login"
-/// dialog (`DeviceLinkView`).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// dialog (`DeviceLinkView`). The URL, the code and the QR code let anybody claim
+/// the link, so `Debug` leaves them out.
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct DeviceLinkView {
     pub link_id: String,
     pub url: String,
@@ -61,6 +63,17 @@ pub struct DeviceLinkView {
     pub link_host: String,
     pub server_host: String,
     pub host_mismatch: bool,
+}
+
+impl fmt::Debug for DeviceLinkView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceLinkView")
+            .field("link_id", &self.link_id)
+            .field("expires_at", &self.expires_at)
+            .field("link_host", &self.link_host)
+            .field("server_host", &self.server_host)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One row of the "PWA / Mobile login" device list (`DeviceView`).
@@ -78,12 +91,20 @@ pub struct DeviceView {
     pub other_key: bool,
 }
 
-/// Device event plus locally derived SAS and fingerprint (`deviceEventView`).
+/// Device event plus what this client computed for it (`deviceEventView`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DeviceEventView {
+    /// As the server sent it. Its texts (`platform`) must not stand beside the
+    /// number.
     pub event: DeviceEvent,
-    pub sas: String,
-    pub fingerprint: String,
+    /// The number of the claimed key. The user compares it with the one the new
+    /// device shows; [`build_decide_device_link_request`] signs only this key.
+    /// The server knows the link's secret and code, so nothing made from them
+    /// can prove which device claimed it.
+    pub number: String,
+    /// Another device claimed the link as well. The link is gone: warn, and let
+    /// the user start again.
+    pub second_claim: bool,
 }
 
 /// Tracks the session's active pending device link(s) and activity throttling.
@@ -116,13 +137,23 @@ impl DeviceLinkState {
             .cloned()
     }
 
-    /// Updates `claimed_ed25519` and `claimed_x25519` if `link_id` is still pending.
-    pub fn record_claimed_keys(&self, link_id: &str, ed25519_pub: &str, x25519_pub: &str) {
+    /// Keeps the keys of the first claim. A claim with other keys removes the
+    /// link and returns false: the user may be comparing the first ones.
+    #[must_use]
+    pub fn record_claimed_keys(&self, link_id: &str, ed25519_pub: &str, x25519_pub: &str) -> bool {
         let mut map = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = map.get_mut(link_id) {
+        let Some(entry) = map.get_mut(link_id) else {
+            return false;
+        };
+        if entry.claimed_ed25519.is_empty() {
             entry.claimed_ed25519 = ed25519_pub.to_owned();
             entry.claimed_x25519 = x25519_pub.to_owned();
         }
+        let same = entry.claimed_ed25519 == ed25519_pub && entry.claimed_x25519 == x25519_pub;
+        if !same {
+            map.remove(link_id);
+        }
+        same
     }
 
     /// Removes a pending link.
@@ -229,7 +260,8 @@ pub fn device_link_qr(url: &str) -> Result<String, String> {
 
 /// Constructs a [`DeviceLinkView`] from a server `link_create` result, building
 /// the `#id=...&k=...&a=...` fragment locally so a server can never inject a
-/// different approver fingerprint (`CreateDeviceLinkForTab`).
+/// different approver (`CreateDeviceLinkForTab`). `a` is the full digest of this
+/// device's key: 64 bits of it would not name one key.
 pub fn build_device_link_view(
     result: &DeviceResult,
     identity: &Identity,
@@ -261,11 +293,11 @@ pub fn build_device_link_view(
     }
     let server_host = connected_host(connected_addr);
     let link_host = host.trim_matches(['[', ']']).to_owned();
-    let approver_fp = key_fingerprint(&identity.public_key);
+    let approver = hex::encode(Sha256::digest(identity.public_key.trim()));
     let k_enc = Zeroizing::new(URL_SAFE_NO_PAD.encode(&result.secret));
     // Match Go's url.Values.Encode() alphabetical key order: a, id, k.
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    serializer.append_pair("a", &approver_fp);
+    serializer.append_pair("a", &approver);
     serializer.append_pair("id", &result.link_id);
     serializer.append_pair("k", &k_enc);
     let fragment = serializer.finish();
@@ -300,8 +332,8 @@ pub struct ProcessedDeviceEvent {
     pub forget_own_devices: bool,
 }
 
-/// Processes a [`DeviceEvent`] against pending `links`, deriving SAS &
-/// fingerprint on verified `link_claimed` events and dropping claims for
+/// Processes a [`DeviceEvent`] against pending `links`, computing the number of
+/// the claimed key on verified `link_claimed` events and dropping claims for
 /// unknown links or invalid key claims (`handleDeviceEvent`).
 #[must_use]
 pub fn process_device_event(
@@ -314,15 +346,15 @@ pub fn process_device_event(
     );
     let mut view = DeviceEventView {
         event: event.clone(),
-        sas: String::new(),
-        fingerprint: String::new(),
+        number: String::new(),
+        second_claim: false,
     };
     if event.event == DEVICE_EVENT_LINK_CLAIMED {
         let keys = links.get(&event.link_id)?;
-        let (link_key, reference): (&[u8], String) = if event.via == "code" {
-            (keys.code.as_bytes(), format!("code:{}", keys.code))
+        let reference = if event.via == "code" {
+            format!("code:{}", keys.code)
         } else {
-            (&keys.secret, format!("link:{}", event.link_id))
+            format!("link:{}", event.link_id)
         };
         if !verify_key_claim(
             &reference,
@@ -333,18 +365,16 @@ pub fn process_device_event(
             warn!(link_id = %event.link_id, "device link: dropping claim without valid key claim");
             return None;
         }
-        links.record_claimed_keys(
+        if links.record_claimed_keys(
             &event.link_id,
             &event.ed25519_public_key,
             &event.x25519_public_key,
-        );
-        let transcript = link_claim_transcript(
-            &event.link_id,
-            &event.ed25519_public_key,
-            &event.x25519_public_key,
-        );
-        view.sas = link_sas(link_key, &transcript);
-        view.fingerprint = key_fingerprint(&event.ed25519_public_key);
+        ) {
+            view.number = device_key_number(&event.ed25519_public_key);
+        } else {
+            warn!(link_id = %event.link_id, "device link: claimed by a second device");
+            view.second_claim = true;
+        }
     }
     Some(ProcessedDeviceEvent {
         view,
@@ -625,6 +655,7 @@ pub fn shared_key_revoke_error(err: &str) -> String {
 
 /// Builds a `DeviceActionLinkDecide` request, signing approval and (when
 /// `server_binding` is present) the TLS server binding (`DecideDeviceLinkForTab`).
+/// `number` is the one the user compared; an approval signs only its key.
 #[allow(clippy::too_many_arguments)]
 pub fn build_decide_device_link_request(
     links: &DeviceLinkState,
@@ -634,6 +665,7 @@ pub fn build_decide_device_link_request(
     approve: bool,
     ed25519_public: &str,
     x25519_public: &str,
+    number: &str,
     identity: &Identity,
     server_binding: Option<&str>,
 ) -> Result<DeviceRequest, String> {
@@ -646,6 +678,9 @@ pub fn build_decide_device_link_request(
             || link.claimed_x25519 != x25519_public)
     {
         return Err("the claiming device's keys are not the ones it proved".to_owned());
+    }
+    if approve && (number.is_empty() || device_key_number(ed25519_public) != number) {
+        return Err("the number is not the one of the claiming device".to_owned());
     }
     let mut request = DeviceRequest {
         action: DEVICE_ACTION_LINK_DECIDE.to_owned(),

@@ -220,6 +220,7 @@ pub enum BridgeAsyncOutcome {
         /// The list as loaded after the answer.
         devices: Result<DeviceList, String>,
     },
+    DeviceLink(super::device_link::DeviceLinkOutcome),
     /// What a recovery of secure messaging did, or why it did not.
     SecureRecovery(Result<&'static str, String>),
     DeviceRevokeCompleted {

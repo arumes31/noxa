@@ -144,9 +144,15 @@ impl ClientUiBridge {
         if confirmed
             && let Some((pid, action)) = pending
             && pid == id
-            && self.app.connected()
         {
             match action {
+                // The other requests answer for their own server.
+                PendingConfirmAction::StartCall { .. }
+                | PendingConfirmAction::AcceptCall { .. }
+                    if !self.app.connected() =>
+                {
+                    self.push_answer_toast("Private call", "Not connected.", ToastTone::Error);
+                }
                 // Handled above: they need no connection.
                 PendingConfirmAction::OpenInvite(_) | PendingConfirmAction::StopVideo { .. } => {}
                 PendingConfirmAction::StartCall {

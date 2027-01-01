@@ -12,18 +12,19 @@ use noxa_ui::{
     ANIMATION_FPS, ActiveCallState, AdminRoleEntry, AdminTab, AnimationClock, AttachmentItem,
     AuditLogEntry, BanEntry, BlockedPerson, ButtonVariant, CenterViewMode, ChannelKind,
     ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ComposerScope, ConfirmDialogState,
-    ConnectionQuality, DeliveryReceipt, DialogState, DmConversationItem, E2eeBadgeState, Icon,
-    LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS, MemberEntry, ModerationDialog,
-    ModerationKind, ModerationRights, NativeHotkeyCapture, NoxaUiShell, OwnStatus, PokeDialog,
-    PollItem, PollOptionItem, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt,
-    SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab,
-    SoundCategory, SpeakingRingState, SpeechLocale, StageLayout, StatusDialog, StatusExpiry,
-    StreamQuality, StreamWatch, Theme, ThemeId, ToastSlideAnim, ToastTone, TofuPrompt, UiAction,
-    UiState, UpdateCountdownAnim, UpdaterPhase, VideoTileKind, VideoTileState,
-    VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out, build_font_definitions, button,
-    css_filter_brightness_saturate, find_sound_cue, find_speech_cue, format_stream_stats,
-    icon_button, is_safe_http_url, paint_icon, parse_hex_color, redact_error_secrets,
-    sanitize_display_text, search_input, server_initial,
+    ConnectionQuality, DeliveryReceipt, DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep,
+    DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkedDeviceEntry, LocalIdentityItem,
+    MAX_TOASTS, MemberEntry, ModerationDialog, ModerationKind, ModerationRights,
+    NativeHotkeyCapture, NoxaUiShell, OwnStatus, PokeDialog, PollItem, PollOptionItem,
+    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE,
+    SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState,
+    SpeechLocale, StageLayout, StatusDialog, StatusExpiry, StreamQuality, StreamWatch, Theme,
+    ThemeId, ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim,
+    UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry,
+    alternate_ease_in_out, build_font_definitions, button, css_filter_brightness_saturate,
+    find_sound_cue, find_speech_cue, format_stream_stats, icon_button, is_safe_http_url,
+    paint_icon, parse_hex_color, redact_error_secrets, sanitize_display_text, search_input,
+    server_initial,
 };
 
 fn raw_input_sized(width: f32, height: f32) -> RawInput {
@@ -6985,11 +6986,10 @@ fn priority_speaking_can_be_switched_in_a_voice_channel_only() {
         member.priority_speaker = member.is_self;
     }
     assert!(press(&mut state, "Stop being priority speaker").contains(&set(false)));
-    // Out of the channel there is nothing to stop either.
+    // Out of the channel there is nothing to stop, and nothing to start either.
     state.servers[0].voice_channel_id = 0;
-    let actions = press(&mut state, "Stop being priority speaker");
-    assert!(!actions.contains(&set(false)));
-    assert!(!press(&mut state, "Become priority speaker").contains(&set(true)));
+    let actions = press(&mut state, "Become priority speaker");
+    assert!(!actions.contains(&set(false)) && !actions.contains(&set(true)));
 }
 
 #[test]
@@ -7772,6 +7772,90 @@ fn the_roles_tab_creates_moves_deletes_and_gives_roles() {
     // An unsaved edit would be lost by a change that loads the roles again.
     assert!(click(&mut state, "Move up").is_empty());
     assert_eq!(click(&mut state, "Discard"), sent(RolesAction::Discard));
+}
+
+#[test]
+fn a_new_device_is_approved_by_its_number_and_never_by_enter() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    state.dialog = DialogState::DeviceLink;
+    state.device_link.return_to_settings = true;
+    let asked = |action| vec![UiAction::DeviceLink(action)];
+    let size = (1400.0, 900.0);
+
+    // The typed code stays hidden until the user asks for it.
+    state.device_link.step = DeviceLinkStep::Waiting(DeviceLinkOffer {
+        code: "ABCD-EFGH".to_owned().into(),
+        seconds_left: 90,
+        ..Default::default()
+    });
+    let shown = |state: &mut UiState, shell: &mut NoxaUiShell, label: &str| {
+        let _ = run_shell_frame(&ctx, shell, state, raw_input_sized(size.0, size.1), 0.5);
+        let (out, _) = run_shell_frame(&ctx, shell, state, raw_input_sized(size.0, size.1), 0.5);
+        find_ak_node_rect(&out, label)
+    };
+    assert!(shown(&mut state, &mut shell, "Expires in 90 s").is_some());
+    assert!(shown(&mut state, &mut shell, "ABCD-EFGH").is_none());
+    assert!(click_label(&ctx, &mut shell, &mut state, "Show code").is_empty());
+    assert!(shown(&mut state, &mut shell, "ABCD-EFGH").is_some());
+
+    // A device asks: the window passes on the number that it shows.
+    let number = "11111 22222 33333 44444 55555".to_owned();
+    state.device_link.step = DeviceLinkStep::Claimed {
+        number: number.clone(),
+        deciding: false,
+    };
+    let lines = "11111 22222 33333 44444\n55555";
+    assert!(shown(&mut state, &mut shell, lines).is_some());
+    let approve = asked(DeviceLinkAction::Approve(number));
+    assert_eq!(
+        click_label(&ctx, &mut shell, &mut state, "Approve"),
+        approve
+    );
+    assert_eq!(
+        click_label(&ctx, &mut shell, &mut state, "Deny"),
+        asked(DeviceLinkAction::Deny)
+    );
+
+    // Enter approves nobody, even with the button in focus; Space does.
+    let button = shown(&mut state, &mut shell, "Approve").expect("Approve");
+    let mut press = |state: &mut UiState, key: Key| {
+        let mut send = |pressed| {
+            let mut raw = raw_input_sized(size.0, size.1);
+            raw.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            run_shell_frame(&ctx, &mut shell, state, raw, 0.016).1
+        };
+        let done = send(true);
+        assert!(send(false).is_empty());
+        done
+    };
+    let in_focus = || {
+        let id = ctx.memory(|m| m.focused())?;
+        Some(ctx.read_response(id)?.rect.center())
+    };
+    assert!(!in_focus().is_some_and(|at| button.contains(at)));
+    assert!(press(&mut state, Key::Enter).is_empty());
+    for _ in 0..20 {
+        if in_focus().is_some_and(|at| button.contains(at)) {
+            break;
+        }
+        assert!(press(&mut state, Key::Tab).is_empty());
+    }
+    assert!(in_focus().is_some_and(|at| button.contains(at)));
+    assert!(press(&mut state, Key::Enter).is_empty());
+    assert_eq!(press(&mut state, Key::Space), approve);
+
+    // Escape closes the window and leads back to where it was opened.
+    let _ = press(&mut state, Key::Escape);
+    assert_eq!(state.dialog, DialogState::Settings);
 }
 
 #[test]
