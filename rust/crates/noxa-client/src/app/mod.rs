@@ -48,8 +48,9 @@ use zeroize::Zeroizing;
 use crate::e2ee::{
     DeviceView, DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, E2eeDiagnostics,
     ERR_DEVICES_UNSUPPORTED, build_confirm_device_request, build_list_devices_request,
-    build_signed_revoke_request, device_key_number, hidden_key_revoke_error, listed_keys,
-    mark_trusted_devices, mark_unconfirmed_devices, own_device_listed, shared_key_revoke_error,
+    build_rename_device_request, build_signed_revoke_request, device_key_number,
+    hidden_key_revoke_error, listed_keys, mark_trusted_devices, mark_unconfirmed_devices,
+    own_device_listed, shared_key_revoke_error,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
@@ -1007,6 +1008,35 @@ impl App {
             return Err("invalid device response".to_owned());
         }
         res.device
+            .ok_or_else(|| "invalid device response".to_owned())
+    }
+
+    /// Renames one of the account's devices (`RenameDeviceForTab`) and returns
+    /// the name the server keeps.
+    pub async fn rename_device_for_tab(
+        &self,
+        tab_id: &str,
+        device_id: &str,
+        name: &str,
+    ) -> Result<String, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        if !cm.capabilities().devices {
+            return Err(ERR_DEVICES_UNSUPPORTED.to_owned());
+        }
+        let req = build_rename_device_request(device_id, name)?;
+        let frame = cm
+            .request(
+                MSG_DEVICE_REQUEST,
+                MSG_DEVICE_RESULT,
+                &req,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let res = decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string())?;
+        res.device
+            .filter(|d| res.action == req.action && d.device_id == req.device_id)
+            .map(|d| d.name)
             .ok_or_else(|| "invalid device response".to_owned())
     }
 

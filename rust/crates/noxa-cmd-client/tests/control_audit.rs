@@ -411,6 +411,7 @@ controls! {
     UiAction::PreviewGamingOverlay(_), UiAction::PreviewGamingOverlay(Box::default()), none, Elsewhere(DESKTOP_TEST);
     UiAction::SetHotkeyRecording(_), UiAction::SetHotkeyRecording(true), none, Elsewhere(DESKTOP_TEST);
     UiAction::ExportIdentity, UiAction::ExportIdentity, |c| ui(c).settings_draft.export_passphrase = text("a long passphrase"), Changes("disk.identity-backup.noxaid");
+    UiAction::RenameDevice { .. }, UiAction::RenameDevice { device_id: text("device"), name: text("Desk") }, none, Sends(MSG_DEVICE_REQUEST);
     UiAction::RevokeDevice(_), UiAction::RevokeDevice(text("device")), none, Sends(MSG_DEVICE_REQUEST);
 
     // Voice
