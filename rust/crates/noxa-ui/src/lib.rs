@@ -63,13 +63,13 @@ pub use model::{
     RolesQuestion, RulesPrompt, SafetyNumberTarget, SaveState, ScreenSharePickerState,
     ScreenShareSourceItem, SearchHit, SearchScopeTab, ServerEmoji, ServerInfoDialogState,
     ServerOverviewView, ServerTabState, ServerTrafficSummaryView, SettingsDraft, SettingsTab,
-    StageLayout, StageSideTab, StatusDialog, StatusExpiry, StreamQuality, ToastItem, ToastTone,
-    TofuPrompt, TrafficCountsView, UiAction, UiState, UnifiedSearchState, UpdateIntroState,
-    UpdaterBannerState, UpdaterPhase, UploadItem, VideoPlayer, VideoTileKind, VideoTileState,
-    VoiceDiagnosticsSummary, VoicePlayback, VoiceRecorder, WebhookEntry, format_bitrate,
-    format_bytes, format_duration, format_stream_stats, format_transport, is_picture_name,
-    is_safe_http_url, message_previews, message_wants_preview, record_emoji_use, safe_clamp_f32,
-    safe_unit_f32, sanitize_display_text, sanitize_multiline_text, server_initial,
+    StageLayout, StageSideTab, StatusDialog, StatusExpiry, StreamQuality, StreamWatch, ToastItem,
+    ToastTone, TofuPrompt, TrafficCountsView, UiAction, UiState, UnifiedSearchState,
+    UpdateIntroState, UpdaterBannerState, UpdaterPhase, UploadItem, VideoPlayer, VideoTileKind,
+    VideoTileState, VoiceDiagnosticsSummary, VoicePlayback, VoiceRecorder, WebhookEntry,
+    format_bitrate, format_bytes, format_duration, format_stream_stats, format_transport,
+    is_picture_name, is_safe_http_url, message_previews, message_wants_preview, record_emoji_use,
+    safe_clamp_f32, safe_unit_f32, sanitize_display_text, sanitize_multiline_text, server_initial,
 };
 pub use shell::NoxaUiShell;
 pub use theme::{

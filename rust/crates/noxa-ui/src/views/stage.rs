@@ -2,18 +2,22 @@
 //! Global Floating Private Call Panel ported 1:1 from `arctic-stage.css` and
 //! `stream-stage.js`.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use egui::{
     Color32, CornerRadius, CursorIcon, Id, Key, Rect, ScrollArea, Sense, Stroke, Ui, WidgetInfo,
     accesskit::Role, pos2, vec2,
 };
 
 use noxa_client::app::ContactVerification;
+use noxa_client_video::RgbaFrame;
 
 use crate::animations::AnimationClock;
 use crate::model::{
     CenterViewMode, ComposerScope, DialogState, ServerTabState, StageLayout, StageSideTab,
-    StreamQuality, UiAction, UiState, VideoTileKind, VideoTileState, sanitize_display_text,
-    server_initial,
+    StreamQuality, StreamWatch, UiAction, UiState, VideoTileKind, VideoTileState,
+    sanitize_display_text, server_initial,
 };
 use crate::theme::{Theme, avatar_color_for_key, rgb};
 use crate::widgets::{
@@ -24,6 +28,81 @@ use crate::widgets::{
 const STAGE_CANVAS_BG: Color32 = rgb(0x060b10);
 const GLASS_BG: Color32 = Color32::from_rgba_premultiplied(10, 14, 20, 196);
 const GLASS_BORDER: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 38);
+
+type Textures = HashMap<String, (Arc<RgbaFrame>, egui::TextureHandle)>;
+
+fn textures_id() -> Id {
+    Id::unique("noxa-stage-textures")
+}
+
+/// Before every frame: no tile counts as seen until it is drawn, and pictures
+/// that are gone leave the graphics memory.
+pub fn begin_frame(ctx: &egui::Context, state: &mut UiState) {
+    for tile in state.servers.iter_mut().flat_map(|s| &mut s.video_tiles) {
+        tile.shown = None;
+    }
+    let shown = state
+        .active_server()
+        .filter(|s| s.center_mode == CenterViewMode::Stage);
+    let tiles = shown.map_or(&[][..], |s| &s.video_tiles);
+    let old = ctx.data_mut(|d| {
+        let textures: &mut Textures = d.get_temp_mut_or_default(textures_id());
+        let gone = |id: &String| !tiles.iter().any(|t| t.id == *id && t.picture.is_some());
+        let gone: Vec<String> = textures.keys().filter(|id| gone(id)).cloned().collect();
+        gone.iter()
+            .filter_map(|id| textures.remove(id))
+            .collect::<Vec<_>>()
+    });
+    drop(old); // needs the context itself
+}
+
+/// The picture of a tile on the graphics card, uploaded once.
+fn tile_texture(ctx: &egui::Context, tile: &VideoTileState) -> Option<egui::TextureHandle> {
+    let picture = tile.picture.as_ref()?;
+    let size = [picture.width as usize, picture.height as usize];
+    if size[0] == 0 || size[1] == 0 || picture.rgba.len() != size[0] * size[1] * 4 {
+        return None;
+    }
+    let known = ctx.data_mut(|d| {
+        let textures: &mut Textures = d.get_temp_mut_or_default(textures_id());
+        textures.get(&tile.id).cloned()
+    });
+    let texture = match known {
+        Some((shown, texture)) if Arc::ptr_eq(&shown, picture) => return Some(texture),
+        other => {
+            // The pictures are opaque.
+            let image = egui::ColorImage::from_rgba_premultiplied(size, &picture.rgba);
+            let options = egui::TextureOptions::LINEAR;
+            match other {
+                Some((_, mut texture)) => {
+                    texture.set(image, options);
+                    texture
+                }
+                None => ctx.load_texture(format!("stream {}", tile.id), image, options),
+            }
+        }
+    };
+    ctx.data_mut(|d| {
+        let textures: &mut Textures = d.get_temp_mut_or_default(textures_id());
+        textures.insert(tile.id.clone(), (Arc::clone(picture), texture.clone()));
+    });
+    Some(texture)
+}
+
+/// What the user did on the tiles, and which of them can be seen.
+#[derive(Default)]
+struct TileEvents {
+    focus: Option<String>,
+    quality: Option<(String, StreamQuality)>,
+    audio: Option<String>,
+    watch: Option<(String, bool)>,
+    shown: Vec<(String, [u32; 2])>,
+}
+
+/// Those who watch one of the streams.
+fn is_viewer(tiles: &[VideoTileState], client: &str) -> bool {
+    !client.is_empty() && tiles.iter().any(|t| t.viewers.iter().any(|v| v == client))
+}
 
 /// Render the active voice/video/screen-share & private-call stage (`arctic-stage.css`).
 pub fn render(
@@ -524,14 +603,11 @@ fn render_theater_split(
                     {
                         srv.stage_side_tab = StageSideTab::Chat;
                     }
-                    let viewers_count = if srv.voice_channel_id > 0 {
-                        srv.members
-                            .iter()
-                            .filter(|m| m.voice_channel_id == srv.voice_channel_id)
-                            .count()
-                    } else {
-                        0
-                    };
+                    let viewers_count = srv
+                        .members
+                        .iter()
+                        .filter(|m| is_viewer(&srv.video_tiles, &m.client_id))
+                        .count();
                     let viewers_label = format!("Viewers ({viewers_count})");
                     if button(
                         ui,
@@ -578,12 +654,11 @@ fn render_theater_split(
                         egui::Frame::NONE
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
-                                let voice_ch = srv.voice_channel_id;
                                 let mut any = false;
                                 for m in srv
                                     .members
                                     .iter()
-                                    .filter(|m| voice_ch > 0 && m.voice_channel_id == voice_ch)
+                                    .filter(|m| is_viewer(&srv.video_tiles, &m.client_id))
                                 {
                                     any = true;
                                     let nick = sanitize_display_text(&m.nickname);
@@ -612,25 +687,12 @@ fn render_theater_split(
                                                 .size(theme.typography.sm)
                                                 .color(c.text),
                                         );
-                                        if m.watching_stream {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    badge_pill(
-                                                        ui,
-                                                        theme,
-                                                        "Watching",
-                                                        BadgeTone::Neutral,
-                                                    );
-                                                },
-                                            );
-                                        }
                                     });
                                     ui.add_space(6.0);
                                 }
                                 if !any {
                                     ui.label(
-                                        egui::RichText::new("No viewers in this voice channel.")
+                                        egui::RichText::new("Nobody is watching a stream.")
                                             .size(theme.typography.xs)
                                             .color(c.text_faint),
                                     );
@@ -834,6 +896,8 @@ fn render_video_grid_area(
         .map(|m| m.nickname.to_ascii_lowercase())
         .collect();
 
+    // One tile may fill the stage, without its margins.
+    let max_tile_h = (ui.available_height() - 28.0).max(180.0);
     ScrollArea::vertical()
         .id_salt("stage-grid-scroll")
         .auto_shrink([false, false])
@@ -883,9 +947,7 @@ fn render_video_grid_area(
                         / cols as f32)
                         .clamp(160.0, available_w);
 
-                    let mut focus_tile_id = None;
-                    let mut quality_change = None;
-                    let mut audio_src = None;
+                    let mut events = TileEvents::default();
 
                     if srv.stage_layout == StageLayout::Focus {
                         let focused_idx = srv
@@ -902,11 +964,16 @@ fn render_video_grid_area(
                                 theme,
                                 tile,
                                 available_w,
-                                (available_w * 9.0 / 16.0).clamp(180.0, 360.0),
+                                (available_w * 9.0 / 16.0).clamp(
+                                    180.0,
+                                    if srv.video_tiles.len() > 1 {
+                                        (max_tile_h - 160.0).max(180.0)
+                                    } else {
+                                        max_tile_h
+                                    },
+                                ),
                                 speaking,
-                                &mut focus_tile_id,
-                                &mut quality_change,
-                                &mut audio_src,
+                                &mut events,
                             );
                         }
                         if srv.video_tiles.len() > 1 {
@@ -926,15 +993,13 @@ fn render_video_grid_area(
                                         248.0_f32.min(available_w),
                                         138.0,
                                         speaking,
-                                        &mut focus_tile_id,
-                                        &mut quality_change,
-                                        &mut audio_src,
+                                        &mut events,
                                     );
                                 }
                             });
                         }
                     } else {
-                        let tile_h = (tile_w * 9.0 / 16.0).clamp(150.0, 340.0);
+                        let tile_h = (tile_w * 9.0 / 16.0).clamp(150.0, max_tile_h);
                         for row in srv.video_tiles.chunks(cols) {
                             ui.horizontal(|ui| {
                                 for tile in row {
@@ -948,9 +1013,7 @@ fn render_video_grid_area(
                                         tile_w,
                                         tile_h,
                                         speaking,
-                                        &mut focus_tile_id,
-                                        &mut quality_change,
-                                        &mut audio_src,
+                                        &mut events,
                                     );
                                 }
                             });
@@ -968,19 +1031,27 @@ fn render_video_grid_area(
                         );
                     }
 
-                    if let Some(id) = focus_tile_id {
+                    for (id, size) in events.shown {
+                        if let Some(tile) = srv.video_tiles.iter_mut().find(|t| t.id == id) {
+                            tile.shown = Some(size);
+                        }
+                    }
+                    if let Some((tile_id, watch)) = events.watch {
+                        actions.push(UiAction::WatchStream { tile_id, watch });
+                    }
+                    if let Some(id) = events.focus {
                         for tile in &mut srv.video_tiles {
                             tile.focused = tile.id == id;
                         }
                         actions.push(UiAction::FocusVideoTile(id));
                     }
-                    if let Some((tile_id, quality)) = quality_change {
+                    if let Some((tile_id, quality)) = events.quality {
                         if let Some(tile) = srv.video_tiles.iter_mut().find(|t| t.id == tile_id) {
                             tile.quality = quality;
                         }
                         actions.push(UiAction::SetVideoTileQuality { tile_id, quality });
                     }
-                    if let Some(id) = audio_src {
+                    if let Some(id) = events.audio {
                         for tile in &mut srv.video_tiles {
                             tile.audio_source = tile.id == id;
                         }
@@ -990,7 +1061,6 @@ fn render_video_grid_area(
         });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_video_tile(
     ui: &mut Ui,
     theme: &Theme,
@@ -998,9 +1068,7 @@ fn render_video_tile(
     width: f32,
     height: f32,
     owner_speaking: bool,
-    focus_tile_id: &mut Option<String>,
-    quality_change: &mut Option<(String, StreamQuality)>,
-    audio_src: &mut Option<String>,
+    events: &mut TileEvents,
 ) {
     let c = &theme.colors;
     let border_stroke = if owner_speaking {
@@ -1014,7 +1082,7 @@ fn render_video_tile(
     let inner_w = (width - 20.0).max(120.0);
     let inner_h = (height - 20.0).max(96.0);
 
-    egui::Frame::NONE
+    let frame = egui::Frame::NONE
         .fill(c.bg_panel)
         .stroke(border_stroke)
         .corner_radius(CornerRadius::same(theme.radius.lg))
@@ -1022,6 +1090,17 @@ fn render_video_tile(
         .show(ui, |ui| {
             ui.set_min_size(vec2(inner_w, inner_h));
             ui.set_max_size(vec2(inner_w, inner_h));
+            let texture = tile_texture(ui.ctx(), tile);
+            if let Some(texture) = &texture {
+                // Behind the controls, whole and undistorted.
+                let area = Rect::from_min_size(ui.max_rect().min, vec2(inner_w, inner_h));
+                let size = texture.resolution_vec2();
+                let scale = (area.width() / size.x).min(area.height() / size.y);
+                let place = Rect::from_center_size(area.center(), size * scale);
+                let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter()
+                    .image(texture.id(), place, whole, Color32::WHITE);
+            }
             ui.vertical(|ui| {
                 // Top glass toolbar: kind badge + quality selector + pin/audio actions
                 ui.horizontal(|ui| {
@@ -1031,7 +1110,21 @@ fn render_video_tile(
                     };
                     badge_pill(ui, theme, kind_txt, BadgeTone::Neutral);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if inner_w >= 210.0 {
+                        if tile.watch == StreamWatch::Watching
+                            && icon_button_sized(
+                                ui,
+                                theme,
+                                Icon::Close,
+                                "Stop watching",
+                                vec2(26.0, 26.0),
+                                false,
+                                false,
+                            )
+                            .clicked()
+                        {
+                            events.watch = Some((tile.id.clone(), false));
+                        }
+                        if inner_w >= 210.0 && tile.qualities && tile.watch.on() {
                             let mut q = tile.quality;
                             egui::ComboBox::from_id_salt(("tile-quality", &tile.id))
                                 .selected_text(q.label())
@@ -1040,23 +1133,30 @@ fn render_video_tile(
                                     for &opt in StreamQuality::ALL {
                                         if ui.selectable_label(q == opt, opt.label()).clicked() {
                                             q = opt;
-                                            *quality_change = Some((tile.id.clone(), opt));
+                                            events.quality = Some((tile.id.clone(), opt));
                                         }
                                     }
                                 });
                         }
-                        if icon_button_sized(
-                            ui,
-                            theme,
-                            Icon::Speaker,
-                            "Use as stage audio source",
-                            vec2(26.0, 26.0),
-                            tile.audio_source,
-                            false,
-                        )
-                        .clicked()
+                        if tile.kind == VideoTileKind::ScreenShare
+                            && tile.watch.on()
+                            && icon_button_sized(
+                                ui,
+                                theme,
+                                Icon::Speaker,
+                                "Use as stage audio source",
+                                vec2(26.0, 26.0),
+                                tile.audio_source,
+                                false,
+                            )
+                            .clicked()
                         {
-                            *audio_src = Some(tile.id.clone());
+                            // Once more: the sound follows the focus again.
+                            events.audio = Some(if tile.audio_source {
+                                String::new()
+                            } else {
+                                tile.id.clone()
+                            });
                         }
                         if icon_button_sized(
                             ui,
@@ -1069,25 +1169,55 @@ fn render_video_tile(
                         )
                         .clicked()
                         {
-                            *focus_tile_id = Some(tile.id.clone());
+                            events.focus = Some(tile.id.clone());
                         }
                     });
                 });
 
                 // Center stream surface (reserves bottom 32px for `.stage-tag` glass pill)
                 let body_h = (ui.available_height() - 32.0).max(20.0);
-                let stats = tile.stats_summary();
+                let button_h = 32.0;
                 ui.allocate_ui(vec2(inner_w, body_h), |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            egui::RichText::new(if stats.is_empty() {
-                                format!("{safe_owner} stream active")
-                            } else {
-                                stats.clone()
-                            })
-                            .font(theme.typography.mono_font(theme.typography.sm))
-                            .color(c.text_dim),
-                        );
+                    ui.set_min_size(vec2(inner_w, body_h));
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((body_h - button_h) / 2.0 - 18.0).max(0.0));
+                        let ask = match tile.watch {
+                            StreamWatch::Offered => Some(("Watch", true)),
+                            StreamWatch::Ended => Some(("Dismiss", false)),
+                            _ if tile.retry => Some(("Try again", true)),
+                            _ => None,
+                        };
+                        let text = if tile.watch == StreamWatch::Starting {
+                            "Starting…"
+                        } else {
+                            tile.notice.as_str()
+                        };
+                        if !text.is_empty() {
+                            egui::Frame::NONE
+                                .fill(if texture.is_some() {
+                                    GLASS_BG
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .corner_radius(CornerRadius::same(theme.radius.sm))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(sanitize_display_text(text))
+                                            .size(theme.typography.sm)
+                                            .color(if texture.is_some() {
+                                                Color32::WHITE
+                                            } else {
+                                                c.text_dim
+                                            }),
+                                    );
+                                });
+                        }
+                        if let Some((label, watch)) = ask
+                            && button(ui, theme, label, ButtonVariant::Primary).clicked()
+                        {
+                            events.watch = Some((tile.id.clone(), watch));
+                        }
                     });
                 });
 
@@ -1122,10 +1252,25 @@ fn render_video_tile(
                             if tile.audio_source {
                                 inline_icon(ui, Icon::Speaker, 13.0, c.accent);
                             }
+                            let stats = tile.stats_summary();
+                            if tile.watch.on() && !stats.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(stats)
+                                        .font(theme.typography.mono_font(theme.typography.xs))
+                                        .color(Color32::from_gray(210)),
+                                );
+                            }
                         });
                     });
             });
         });
+    let rect = frame.response.rect;
+    if ui.is_rect_visible(rect) {
+        let size = rect.size() * ui.ctx().pixels_per_point();
+        let pixels = |length: f32| length.ceil().clamp(1.0, 16_384.0) as u32;
+        let size = [pixels(size.x), pixels(size.y)];
+        events.shown.push((tile.id.clone(), size));
+    }
 }
 
 fn render_stage_controls(

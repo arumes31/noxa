@@ -3044,6 +3044,105 @@ fn control_quarantine_bounded_without_evicting_chat_placeholders() {
 }
 
 #[test]
+fn copies_that_cannot_be_read_are_not_asked_for_on_every_poll() {
+    let tmp = TempDirGuard::new("skip-seen");
+    let server = format!("tls-sha256:{}", "d".repeat(64));
+    let ns = Namespace::new(&server, "alice", "a1");
+    let store = Arc::new(
+        Store::open(
+            tmp.path(),
+            ns.clone(),
+            durable::identity_protection(&[7u8; 32]),
+            Duration::ZERO,
+        )
+        .unwrap(),
+    );
+    let (_, priv_key, _, _) = gen_ed25519();
+    let placed = |seconds: u64| {
+        format!(
+            "z{:016x}-00000000-0000-4000-8000-000000000000",
+            seconds * 1_000_000
+        )
+    };
+    let ids = Arc::new(Mutex::new(BTreeSet::from(
+        [1000, 1100, 1200, 1300, 1400].map(placed),
+    )));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (ids_t, asked_t) = (Arc::clone(&ids), Arc::clone(&asked));
+    let transport = Arc::new(FnTransport {
+        // Pages of two, as the real server makes them.
+        adm: move |req: OlmAdmissionRequest| {
+            if req.action != "deliveries" {
+                return Ok(b"{}".to_vec());
+            }
+            asked_t.lock().unwrap().push(req.after.clone());
+            let ids = ids_t.lock().unwrap();
+            let page: Vec<&String> = ids.iter().filter(|id| **id > req.after).take(2).collect();
+            let deliveries: Vec<_> = page
+                .iter()
+                .map(|id| serde_json::json!({ "id": id }))
+                .collect();
+            let resp = serde_json::json!({
+                "deliveries": deliveries,
+                "after": page.last().map_or(req.after.as_str(), |id| id.as_str()),
+                "has_more": page.len() == 2,
+            });
+            Ok(serde_json::to_vec(&resp).unwrap())
+        },
+        dir: move |_req: OlmDirectoryRequest| Ok(OlmDirectoryResult::default()),
+    });
+    let consumer = RatchetConsumer::new(RatchetDeps {
+        store: RatchetStore::Direct(store),
+        core: shared_ratchet_engine(),
+        namespace: ns,
+        transport,
+        device_keys: Arc::new(MapDeviceKeys::new()),
+        signer: Arc::new(StaticSigner::new(priv_key)),
+        assert_current: Arc::new(|| Ok(())),
+        trust_reset: None,
+        store_full: None,
+        attempt_ttl: 300,
+        refresh_every: Duration::from_secs(3600),
+        now: None,
+        before_commit: None,
+    })
+    .unwrap();
+
+    let poll = |rung| {
+        asked.lock().unwrap().clear();
+        let waiting = consumer.poll(rung).unwrap().len();
+        (waiting, asked.lock().unwrap().clone())
+    };
+    let add = |id: String| ids.lock().unwrap().insert(id);
+
+    let (waiting, rounds) = poll(false);
+    assert_eq!((waiting, rounds.len()), (5, 3));
+    // Later only what is new, and the last minute once more.
+    let start = placed(1340)[..17].to_owned();
+    assert_eq!(poll(false), (5, vec![start]));
+    // Accepted at the same time, but visible later.
+    add(placed(1399));
+    assert_eq!(poll(false).0, 6);
+
+    // The server announced something that is not behind the start, for example
+    // an older server, whose IDs are random: everything is asked for at once.
+    add("0aaaaaaa-0000-4000-8000-000000000000".to_owned());
+    assert_eq!(poll(false).0, 6);
+    let (waiting, rounds) = poll(true);
+    assert!(waiting == 7 && rounds.contains(&String::new()));
+    add(placed(1500));
+    let (waiting, rounds) = poll(true);
+    assert!(waiting == 8 && !rounds.contains(&String::new()));
+
+    // `drain` and a trust reset start at the beginning.
+    consumer.reset_trust("bob").unwrap();
+    assert_eq!(poll(false).1[0], "");
+    asked.lock().unwrap().clear();
+    consumer.drain().unwrap();
+    assert_eq!(asked.lock().unwrap()[0], "");
+}
+
+#[test]
 fn session_manager_drop_breaks_arc_cycle_without_close() {
     let tmp = TempDirGuard::new("weak-drop");
     let fp = "b".repeat(64);
