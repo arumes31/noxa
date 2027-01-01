@@ -501,7 +501,9 @@ impl<L: CallLink> Call<L> {
         let c = self.connections.get(&id);
         if c.is_some_and(|c| c.screen || self.blocked.contains(&c.uid)) {
             tracing::warn!("a participant's connection ended: {end:?}");
-            self.connections.remove(&id);
+            if let Some(c) = self.connections.remove(&id).filter(|c| !c.screen) {
+                *self.visits.entry(c.uid).or_default() += 1;
+            }
         } else {
             self.close(end);
         }
@@ -546,6 +548,7 @@ impl<L: CallLink> Call<L> {
             return;
         }
         let before = self.roster();
+        let people = call_roster(&self.call);
         self.call = call;
         let unblocked: Vec<String> = self.blocked.difference(&blocked).cloned().collect();
         let readmitted = !unblocked.is_empty();
@@ -585,9 +588,10 @@ impl<L: CallLink> Call<L> {
         for id in changed.map(|(id, _)| *id).collect::<Vec<_>>() {
             self.send_state(id);
         }
-        for was in before {
+        for was in people {
             let uid = was.unique_id;
-            if !self.accepted(&uid) || self.client_of(&uid) != was.client_id {
+            let over = !self.accepted(&uid) || self.client_of(&uid) != was.client_id;
+            if over && self.main(&uid).is_none() {
                 *self.visits.entry(uid).or_default() += 1;
             }
         }
@@ -729,8 +733,11 @@ impl<L: CallLink> Call<L> {
         }
     }
 
+    /// Somebody blocked is only heard about the connection that stays: it ends
+    /// if it cannot follow a new relay.
     fn may_signal(&self, uid: &str) -> bool {
-        !self.blocked.contains(uid) && self.call.participant(uid).is_some()
+        let heard = !self.blocked.contains(uid) || self.main(uid).is_some();
+        heard && self.call.participant(uid).is_some()
     }
 
     fn visit(&self, uid: &str) -> u64 {
@@ -769,7 +776,9 @@ impl<L: CallLink> Call<L> {
         if self.visit(&from) != visit {
             return;
         }
-        if self.keys.is_none() || !self.accepted(&from) {
+        let silent = self.blocked.contains(&from);
+        let kept = self.main(&from).filter(|_| silent);
+        if self.keys.is_none() || (!self.accepted(&from) && kept.is_none()) {
             // It can overtake the call state that accepts its sender.
             let theirs = self.held.iter().filter(|h| h.from == from).count();
             if theirs < SIGNAL_BURST as usize && self.may_signal(&from) {
@@ -785,6 +794,11 @@ impl<L: CallLink> Call<L> {
         let screen = d.sub == CALL_SUB_SCREEN;
         if !screen && !d.sub.is_empty() {
             return; // an answer to a screen connection we never offer
+        }
+        if kept.is_some_and(|id| {
+            screen || d.kind == "offer" && self.connections[&id].replaced_by(&d.sdp)
+        }) {
+            return; // nothing new from somebody blocked
         }
         if d.kind == "offer"
             && let Some(old) = self.connection_of(&from, screen)
@@ -1073,15 +1087,7 @@ impl<L: CallLink> Call<L> {
                 });
             }
             // Only the sharer restarts a screen connection.
-            // shortcut: signals of somebody blocked are refused, so a relay that
-            // moves meanwhile ends that connection; let those of a kept
-            // connection through if relays ever move during calls.
-            Care::Restart
-                if !c.offering
-                    && !c.screen
-                    && !self.blocked.contains(&c.uid)
-                    && c.peer.remote_sdp().is_some() =>
-            {
+            Care::Restart if !c.offering && !c.screen && c.peer.remote_sdp().is_some() => {
                 if let Err(e) = self.offer(id, true) {
                     tracing::warn!("moving a call to the new relay failed: {e}");
                 }
@@ -1154,7 +1160,13 @@ impl<L: CallLink> Call<L> {
                     };
                     let uid = c.uid.clone();
                     if state.e2ee != MEDIA_E2EE_VERSION {
-                        return self.close(CallEnd::PeerOutdated(uid));
+                        let end = CallEnd::PeerOutdated(uid);
+                        // Somebody blocked must not end the call.
+                        return if silent {
+                            self.fail(id, end);
+                        } else {
+                            self.close(end);
+                        };
                     }
                     let shares = Some((state.camera, state.screen));
                     if std::mem::replace(&mut c.shares, shares) == shares {
@@ -1566,6 +1578,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn somebody_blocked_cannot_end_the_call() {
+        let id = "outdated-blocked";
+        let mut a = Partner::new(id, "").await;
+        add_sends(&mut a.peer, &[None; 4]).unwrap();
+        a.peer.create_channel(CHANNEL_LABEL).unwrap();
+        let offer = a.peer.offer(false).unwrap();
+        a.say("offer", offer);
+        let mut end = Instant::now() + Duration::from_secs(25);
+        let mut said = false;
+        while Instant::now() < end {
+            a.turn_once().await;
+            if !said && a.events.iter().any(|e| matches!(e, PeerEvent::ChannelOpen)) {
+                a.handle.set_call(call(id), HashSet::from(["a".to_owned()]));
+                a.peer
+                    .send_text(r#"{"camera":false,"screen":false}"#.to_owned());
+                said = true;
+                end = Instant::now() + Duration::from_secs(2);
+            }
+            while let Ok(event) = a.outputs.events.try_recv() {
+                assert!(!matches!(event, CallEvent::Closed(_)), "{event:?}");
+            }
+        }
+        assert!(said, "timed out");
+    }
+
+    #[tokio::test]
     async fn a_native_screen_share_arrives_on_its_own_connection() {
         let mut a = Partner::new("screen", CALL_SUB_SCREEN).await;
         a.peer.add_send(Slot::Screen, Codec::Vp8).unwrap();
@@ -1811,6 +1849,46 @@ mod tests {
         let note = session.notes.recv().await.unwrap();
         session.note(note, start).await;
         assert!(matches!(session.closed, Some(CallEnd::Signaling(_))));
+    }
+
+    #[tokio::test]
+    async fn somebody_blocked_is_heard_only_about_the_connection_that_stays() {
+        let turn = Turn::start(Vec::new()).await;
+        let (mut session, _out) = by_hand(call("kept"));
+        session.servers = turn.servers("b", false);
+        let start = Clock::now();
+        let scope = MediaScope::Call("kept".to_owned());
+        let keys = KeyEngine::start(who("b"), scope, "kept", session.roster(), start);
+        session.keys = Some(keys.unwrap());
+        let id = session.add_connection("a", false, start.mono).await;
+        let id = id.unwrap();
+        session.connections.get_mut(&id).unwrap().was_connected = true;
+        let blocked = HashSet::from(["a".to_owned()]);
+        session.call_changed(call("kept"), blocked, start);
+        assert!(session.may_signal("a"));
+        assert_eq!(session.visit("a"), 0);
+
+        let offer = |sub: &str| PrivateCallDescription {
+            kind: "offer".to_owned(),
+            sdp: "no description".to_owned(),
+            sub: sub.to_owned(),
+            ..PrivateCallDescription::default()
+        };
+        let screen = offer(CALL_SUB_SCREEN);
+        session
+            .description("a".to_owned(), 0, screen, start.mono)
+            .await;
+        assert_eq!(session.connections.len(), 1);
+
+        // What breaks the connection ends only that, and nothing follows.
+        session
+            .description("a".to_owned(), 0, offer(""), start.mono)
+            .await;
+        assert!(session.connections.is_empty() && session.closed.is_none());
+        assert!(!session.may_signal("a"));
+        assert_eq!(session.visit("a"), 1);
+        session.connect(start.mono).await.unwrap();
+        assert!(session.connections.is_empty());
     }
 
     #[tokio::test]
