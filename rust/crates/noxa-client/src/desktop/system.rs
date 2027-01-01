@@ -48,7 +48,7 @@ pub const PROTOCOL_DESCRIPTION: &str = "URL:noXa Protocol";
 pub const SINGLE_INSTANCE_COPY_KIND: usize = 1542;
 /// Bounds a forwarded launch payload in UTF-16 code units.
 pub const SINGLE_INSTANCE_COPY_MAX: usize = 32 * 1024;
-pub const SINGLE_INSTANCE_ADOPT_RETRY: Duration = Duration::from_millis(500);
+pub const SINGLE_INSTANCE_ADOPT_RETRY: Duration = Duration::from_millis(50);
 pub const WAILS_INSTANCE_PREFIX: &str = "wails-app-";
 
 pub const UPDATE_HANDOVER_ENV: &str = "NOXA_UPDATE_HANDOVER";

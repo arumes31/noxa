@@ -110,8 +110,9 @@ pub struct UpdaterBannerState {
     pub speed_bps: u64,
     pub is_patch: bool,
     pub cancelling: bool,
+    /// The bridge counts it down, also while the window is not drawn.
     pub countdown_secs: Option<f32>,
-    /// The automatic restart waits until the user leaves voice or a call.
+    /// The automatic restart waits until a private call, screen share or camera ends.
     #[serde(default)]
     pub restart_waits_for_call: bool,
     pub auto_install_secs: Option<f32>,
@@ -209,13 +210,6 @@ impl UpdaterBannerState {
             }
         }
 
-        if let Some(secs) = self.countdown_secs {
-            if secs.is_finite() && secs > dt {
-                self.countdown_secs = Some(secs - dt);
-            } else {
-                self.countdown_secs = None;
-            }
-        }
         if let Some(secs) = self.auto_install_secs {
             if secs.is_finite() && secs > dt {
                 self.auto_install_secs = Some(secs - dt);
