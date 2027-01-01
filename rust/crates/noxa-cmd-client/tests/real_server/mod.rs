@@ -125,6 +125,21 @@ impl Server {
         std::fs::read_to_string(self.dir.join("server.log")).unwrap_or_default()
     }
 
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Serves the web app from the next start on.
+    pub fn with_web_app(&mut self) {
+        self.env.extend([
+            ("NOXA_WEB_ENABLED", "true".to_owned()),
+            ("NOXA_WEB_ADDR", address()),
+            ("NOXA_WEB_PUBLIC_URL", "https://chat.example".to_owned()),
+            ("NOXA_WEB_TRUSTED_PROXIES", "127.0.0.1/32".to_owned()),
+            ("NOXA_WEB_PUSH_ENABLED", "false".to_owned()),
+        ]);
+    }
+
     pub async fn start(&mut self) {
         let log = std::fs::File::create(self.dir.join("server.log")).unwrap();
         let mut command = self.command("noxa-server");

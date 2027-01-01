@@ -4,6 +4,7 @@
 //! (port of `client/devices.go`).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -49,8 +50,9 @@ pub struct DeviceLinkKeys {
 }
 
 /// View of a newly created device link shown in the "PWA / Mobile login"
-/// dialog (`DeviceLinkView`).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// dialog (`DeviceLinkView`). The URL, the code and the QR code let anybody claim
+/// the link, so `Debug` leaves them out.
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct DeviceLinkView {
     pub link_id: String,
     pub url: String,
@@ -61,6 +63,17 @@ pub struct DeviceLinkView {
     pub link_host: String,
     pub server_host: String,
     pub host_mismatch: bool,
+}
+
+impl fmt::Debug for DeviceLinkView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceLinkView")
+            .field("link_id", &self.link_id)
+            .field("expires_at", &self.expires_at)
+            .field("link_host", &self.link_host)
+            .field("server_host", &self.server_host)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One row of the "PWA / Mobile login" device list (`DeviceView`).

@@ -74,6 +74,8 @@ export function ratchetRetryable(error) {
     return RETRYABLE_RATCHET.has(error.code);
 }
 const MAX_MESSAGES = 5000;
+const provenKey = uid => `proven\0${uid}`;
+
 /** The server names the peer of an unreadable message; a longer name is not a real one. */
 const MAX_PEER_LENGTH = 256;
 // shortcut: a chat shows at most this many placeholders, so that a flood cannot
@@ -496,6 +498,8 @@ export class DirectMessages extends EventTarget {
     /** What this device keeps about uid. Unreadable is an error, never "no pin":
      * the next key of the server would replace it without a question. */
     async #pin(uid) {
+        // The other records of this store have names with a NUL (provenKey).
+        if (uid.includes("\0")) throw new Error("invalid contact ID");
         try {
             return await this.#read(Stores.pins, uid);
         } catch (error) {
@@ -504,6 +508,12 @@ export class DirectMessages extends EventTarget {
                 // OperationError: the record itself is damaged, and no later try can read it.
                 { code: "pin_unreadable", damaged: error?.name === "OperationError" });
         }
+    }
+
+    /** Whether an intact pin once proved that uid is derived from its key. Kept
+     * apart from the pin, for the case that the pin is damaged. */
+    async #provenID(uid) {
+        return !!await this.#read(Stores.pins, provenKey(uid));
     }
 
     /**
@@ -546,11 +556,17 @@ export class DirectMessages extends EventTarget {
             pinned = await this.#pin(uid);
         } catch (error) {
             if (!error.damaged || own || !signingKey) throw error;
-            // Like a changed identity: only the user can compare and confirm it.
-            Object.assign(entry, { trust: Trust.changed, damaged: true, offeredKey: signingKey });
-            await this.#assertActive();
-            this.directory.set(uid, entry);
-            return entry;
+            if (keyCertifiesUID(signingKey, uid)) {
+                // No other key can belong to this ID, so nothing is left to ask.
+                pinned = { devices: [], restored: true };
+            } else {
+                // Like a changed identity: only the user can compare and confirm
+                // it. For an ID that is derived from another key nobody can.
+                if (!await this.#provenID(uid)) Object.assign(entry, { trust: Trust.changed, damaged: true, offeredKey: signingKey });
+                await this.#assertActive();
+                this.directory.set(uid, entry);
+                return entry;
+            }
         }
         entry.verified = !!pinned?.verified;
         // block: this account's own root is not trusted; secure messaging is
@@ -605,14 +621,18 @@ export class DirectMessages extends EventTarget {
                 entry.devices = withoutRevokedPins(entry.devices, merged.pins);
                 this.#noticeRevocations(uid, response.revocations || [], merged.added);
                 const ids = entry.devices.map(d => d.deviceID);
-                if (!pinned || !Array.isArray(pinned.devices)) {
-                    // First contact (or a pin from before device tracking): remember the list.
-                    await this.#put(Stores.pins, uid, { ...pinned, signingKey: signingB64, at: pinned?.at || Date.now(), devices: ids }).catch(() => {});
-                    entry.verified = !!pinned?.verified;
-                } else {
-                    entry.verified = !!pinned.verified;
-                    entry.newDevices = entry.devices.filter(d => !pinned.devices.includes(d.deviceID));
+                const proven = !own && !pinned?.proven && keyCertifiesUID(signingKey, uid)
+                    && await this.#put(Stores.pins, provenKey(uid), true).then(() => true, () => false);
+                if (proven || !pinned?.signingKey || !Array.isArray(pinned.devices)) {
+                    // First contact (or a pin from before device tracking): remember
+                    // the list. In place of a damaged pin it is empty, so that every
+                    // device shows as new.
+                    pinned = { ...pinned, signingKey: signingB64, at: pinned?.at || Date.now(), devices: pinned?.devices || ids, ...(proven && { proven }) };
+                    await this.#put(Stores.pins, uid, pinned).catch(() => {});
                 }
+                entry.verified = !!pinned.verified;
+                entry.restored = !!pinned.restored;
+                entry.newDevices = entry.devices.filter(d => !pinned.devices.includes(d.deviceID));
             }
             entry.fingerprint = fingerprint;
         }
@@ -725,7 +745,7 @@ export class DirectMessages extends EventTarget {
         const cached = this.directory.get(uid);
         const pinned = await this.#pin(uid);
         if (!cached || cached.trust !== Trust.ok || !pinned?.signingKey) return;
-        await this.#put(Stores.pins, uid, { ...pinned, devices: cached.devices.map(d => d.deviceID) });
+        await this.#put(Stores.pins, uid, { ...pinned, devices: cached.devices.map(d => d.deviceID), restored: false });
         cached.newDevices = [];
     }
 
@@ -734,13 +754,16 @@ export class DirectMessages extends EventTarget {
         // Pin exactly the identity the user compared and confirmed, never
         // whatever the server returns on the refresh below.
         if (!(signingKey instanceof Uint8Array) || signingKey.length !== 32) throw new Error("the confirmed key is required");
-        const prior = await this.#pin(uid).catch(error => { if (!error.damaged || uid === this.ownUID) throw error; });
-        if (uid !== this.ownUID && prior?.signingKey && keyCertifiesUID(fromBase64(prior.signingKey), uid)) throw new Error("this contact's key is bound to its account and cannot be replaced");
+        let damaged = false;
+        const prior = await this.#pin(uid).catch(error => { if (!error.damaged || uid === this.ownUID) throw error; damaged = true; });
+        const proven = damaged ? !keyCertifiesUID(signingKey, uid) && await this.#provenID(uid)
+            : uid !== this.ownUID && prior?.signingKey && keyCertifiesUID(fromBase64(prior.signingKey), uid);
+        if (proven) throw new Error("this contact's key is bound to its account and cannot be replaced");
         // The explicit confirmation is stored durably with the (now unpinned)
         // contact: the ratchet consumer applies the reset on its next trust
         // check even if no session is live now or the immediate reset fails.
         // A fresh token per confirmation: clearing is compare-and-clear.
-        await this.#put(Stores.pins, uid, { ratchetReset: crypto.randomUUID(), confirmed: toBase64(signingKey) });
+        await this.#put(Stores.pins, uid, { ratchetReset: crypto.randomUUID(), confirmed: toBase64(signingKey), ...((damaged || prior?.restored) && { devices: [], restored: true }) });
         this.directory.delete(uid);
         const entry = await this.devicesOf(uid, { refresh: true });
         // A live consumer drops the old pins now; the intent itself is cleared

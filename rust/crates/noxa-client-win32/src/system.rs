@@ -410,16 +410,16 @@ impl DisplayCapturePowerBackend for Win32DisplayCapturePowerBackend {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Process priority boost (GetPriorityClass / SetPriorityClass)
+// 3. Process priority boost (SetPriorityClass / D3DKMTSetProcessSchedulingPriorityClass)
 // ---------------------------------------------------------------------------
 
 /// Native Windows [`PriorityBoostBackend`] elevating the current process to
-/// `ABOVE_NORMAL_PRIORITY_CLASS` (without ever lowering higher classes) and
-/// restoring the saved priority class when released.
+/// `ABOVE_NORMAL_PRIORITY_CLASS` and its graphics work to the high class
+/// (without ever lowering higher classes), and restoring both when released.
 #[derive(Debug, Default)]
 pub struct Win32PriorityBoostBackend {
     #[cfg(target_os = "windows")]
-    saved_class: Mutex<Option<u32>>,
+    saved: Mutex<Option<noxa_client::desktop::BoostedProcess>>,
 }
 
 impl Win32PriorityBoostBackend {
@@ -427,7 +427,7 @@ impl Win32PriorityBoostBackend {
     pub fn new() -> Self {
         Self {
             #[cfg(target_os = "windows")]
-            saved_class: Mutex::new(None),
+            saved: Mutex::new(None),
         }
     }
 }
@@ -436,27 +436,33 @@ impl PriorityBoostBackend for Win32PriorityBoostBackend {
     fn apply(&self, on: bool) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
-            let mut guard = self.saved_class.lock().unwrap_or_else(|e| e.into_inner());
+            use noxa_client::desktop::{
+                BoostedProcess, GPU_PRIORITY_UNTOUCHED, compute_boosted_priorities,
+            };
+            let mut guard = self.saved.lock().unwrap_or_else(|e| e.into_inner());
             if !on {
-                if let Some(prev) = *guard {
-                    win32_impl::set_current_priority_class(prev)?;
-                    *guard = None;
-                }
-                return Ok(());
+                let Some(saved) = guard.take() else {
+                    return Ok(());
+                };
+                // One that fails must not leave the other one raised.
+                let cpu = win32_impl::set_current_priority_class(saved.cpu);
+                let gpu = win32_impl::set_current_gpu_priority(saved.gpu);
+                return cpu.and(gpu);
             }
             if guard.is_some() {
                 return Ok(());
             }
-            let current = win32_impl::get_current_priority_class()?;
-            let (boosted, _) = noxa_client::desktop::compute_boosted_priorities(
-                current,
-                noxa_client::desktop::GPU_PRIORITY_UNTOUCHED,
-            );
-            if boosted != current {
-                win32_impl::set_current_priority_class(boosted)?;
-            }
-            *guard = Some(current);
-            Ok(())
+            let cpu = win32_impl::get_current_priority_class()?;
+            let (gpu, unread) = match win32_impl::get_current_gpu_priority() {
+                Ok(gpu) => (gpu, Ok(())),
+                Err(error) => (GPU_PRIORITY_UNTOUCHED, Err(error)),
+            };
+            let (new_cpu, new_gpu) = compute_boosted_priorities(cpu, gpu);
+            win32_impl::set_current_priority_class(new_cpu)?;
+            // Saved also when the graphics part fails: a refresh must not take
+            // the raised class for the one to restore.
+            *guard = Some(BoostedProcess { cpu, gpu });
+            unread.and(win32_impl::set_current_gpu_priority(new_gpu))
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -644,9 +650,12 @@ pub(crate) mod win32_impl {
     use std::time::Duration;
 
     use noxa_client::desktop::{
-        DISPLAY_CAPTURE_DISPLAY_REQUIRED, DISPLAY_CAPTURE_SYSTEM_REQUIRED, PowerTransitionTracker,
-        SilentBalloonData, SystemTimes, TrayIconKey, filetime_value, taskbar_clamp_metric,
-        tray_encode_icon, tray_ico_entry,
+        DISPLAY_CAPTURE_DISPLAY_REQUIRED, DISPLAY_CAPTURE_SYSTEM_REQUIRED, GPU_PRIORITY_UNTOUCHED,
+        PowerTransitionTracker, STATUS_INVALID_PARAMETER, SilentBalloonData, SystemTimes,
+        TrayIconKey, filetime_value, taskbar_clamp_metric, tray_encode_icon, tray_ico_entry,
+    };
+    use windows_sys::Wdk::Graphics::Direct3D::{
+        D3DKMTGetProcessSchedulingPriorityClass, D3DKMTSetProcessSchedulingPriorityClass,
     };
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FILETIME, HWND, LPARAM,
@@ -1014,6 +1023,38 @@ pub(crate) mod win32_impl {
         let ok = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
         if ok == 0 {
             return Err(format!("SetPriorityClass: {}", io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    /// `GPU_PRIORITY_UNTOUCHED` for a process that has not used the graphics card.
+    #[allow(unsafe_code)]
+    pub(super) fn get_current_gpu_priority() -> Result<i32, String> {
+        let mut class = 0;
+        // SAFETY: the pseudo-handle of this process and a writable local.
+        let status =
+            unsafe { D3DKMTGetProcessSchedulingPriorityClass(GetCurrentProcess(), &mut class) };
+        match status as u32 {
+            0 => Ok(class),
+            STATUS_INVALID_PARAMETER => Ok(GPU_PRIORITY_UNTOUCHED),
+            status => Err(format!(
+                "D3DKMTGetProcessSchedulingPriorityClass: NTSTATUS 0x{status:08X}"
+            )),
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn set_current_gpu_priority(class: i32) -> Result<(), String> {
+        if class == GPU_PRIORITY_UNTOUCHED {
+            return Ok(());
+        }
+        // SAFETY: the pseudo-handle of this process and a plain value.
+        let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), class) };
+        if status != 0 {
+            return Err(format!(
+                "D3DKMTSetProcessSchedulingPriorityClass: NTSTATUS 0x{:08X}",
+                status as u32
+            ));
         }
         Ok(())
     }
@@ -1466,9 +1507,22 @@ mod tests {
         let times = cpu.system_times().expect("GetSystemTimes should succeed");
         assert!(times.kernel > 0);
 
+        let now = || {
+            (
+                win32_impl::get_current_priority_class().unwrap(),
+                win32_impl::get_current_gpu_priority().unwrap(),
+            )
+        };
+        let before = now();
         let boost = Win32PriorityBoostBackend::new();
         boost.apply(true).expect("boost priority on");
+        boost.apply(true).expect("a refresh");
+        assert_eq!(
+            now(),
+            noxa_client::desktop::compute_boosted_priorities(before.0, before.1)
+        );
         boost.apply(false).expect("restore priority off");
+        assert_eq!(now(), before);
 
         let power = Win32DisplayCapturePowerBackend::new();
         let h = power.create().expect("create power handle");
