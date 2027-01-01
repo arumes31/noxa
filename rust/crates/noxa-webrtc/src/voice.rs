@@ -25,8 +25,12 @@ use crate::video_watch::{VideoPublication, VideoWatchError, VideoWatchPairs};
 
 /// Default debounce before sending a server renegotiation offer (`voice.go`).
 pub const DEFAULT_RENEG_DEBOUNCE: Duration = Duration::from_millis(200);
-/// Default rate limit between server renegotiation offers (`voice.go`).
+/// Default window for [`RENEG_BURST`] server renegotiation offers.
 pub const DEFAULT_RENEG_RATE_LIMIT: Duration = Duration::from_secs(2);
+/// Offers per window; the original allowed one. Somebody who leaves and comes
+/// back at once costs three: gone, here again, and their voice. Nobody hears
+/// them before the last one.
+const RENEG_BURST: usize = 3;
 /// Default unanswered-offer watchdog timeout (`voice.go`).
 pub const DEFAULT_RENEG_ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
 /// Maximum unanswered-offer backoff (`voice.go`).
@@ -82,7 +86,8 @@ struct RenegState {
     timer: Option<RenegTimerToken>,
     generation: u64,
     pending: bool,
-    last_sent: Option<Instant>,
+    /// The last offers, oldest first.
+    sent: [Option<Instant>; RENEG_BURST],
     unanswered: u32,
     offer_seq: u64,
     offered_at: Option<Instant>,
@@ -799,11 +804,8 @@ impl Voice {
                 t.stop();
             }
             let mut delay = cfg.debounce;
-            if let Some(last) = s.last_sent {
-                let elapsed = last.elapsed();
-                if elapsed < cfg.rate_limit {
-                    delay = cfg.rate_limit - elapsed;
-                }
+            if let Some(oldest) = s.sent[0] {
+                delay = delay.max(cfg.rate_limit.saturating_sub(oldest.elapsed()));
             }
             s.generation += 1;
             let generation = s.generation;
@@ -916,7 +918,8 @@ impl Voice {
             {
                 let mut s = expected.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
-                s.last_sent = Some(now);
+                s.sent.rotate_left(1);
+                s.sent[RENEG_BURST - 1] = Some(now);
                 s.offered_at = Some(now);
                 s.outstanding = offer.clone();
                 s.expired = 0;

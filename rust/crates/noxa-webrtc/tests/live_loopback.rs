@@ -2612,3 +2612,166 @@ fn a_timing_capture_ends_with_its_stream() {
     bob.close();
     voice.close();
 }
+
+/// One listener in a channel, with every offer it got and what answers them.
+struct Listener {
+    voice: Arc<Voice>,
+    client: LoopbackClient,
+    offers: Arc<Mutex<Vec<(Instant, bool)>>>,
+    answers: Arc<AtomicBool>,
+}
+
+const RENEG_TEST_DEBOUNCE: Duration = Duration::from_millis(50);
+const RENEG_TEST_WINDOW: Duration = Duration::from_millis(1500);
+
+impl Listener {
+    /// "bob" is there from the start, and no earlier offer counts any more.
+    fn new() -> Self {
+        let engine = Engine::new_with_network(
+            &[],
+            false,
+            NetworkConfig {
+                udp_addr: "127.0.0.1:0".to_owned(),
+                ..NetworkConfig::default()
+            },
+        )
+        .expect("server engine");
+        let voice = Voice::new(engine, Router::new());
+        voice.set_renegotiation_timings(
+            RENEG_TEST_DEBOUNCE,
+            RENEG_TEST_WINDOW,
+            Duration::from_secs(8),
+        );
+        let client = LoopbackClient::new("alice");
+        let offers = Arc::new(Mutex::new(Vec::new()));
+        let answers = Arc::new(AtomicBool::new(true));
+        let (pc, weak) = (Arc::clone(&client.pc), Arc::downgrade(&voice));
+        let (seen, answering) = (Arc::clone(&offers), Arc::clone(&answers));
+        voice.set_offer_sender(Some(Arc::new(move |_: &str, offer: &str| {
+            let has_bob = offer.contains("bob");
+            seen.lock().unwrap().push((Instant::now(), has_bob));
+            if answering.load(Ordering::Acquire) {
+                let answer = pc.handle_offer(offer).map_err(|e| e.to_string())?;
+                if let Some(voice) = weak.upgrade() {
+                    (voice.handle_answer("alice", &answer)).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        })));
+        voice.join_channel("alice", 1);
+        client.connect_to(&voice);
+        assert!(client.wait_connected(Duration::from_secs(10)));
+        voice.join_channel("bob", 1);
+        let listener = Self {
+            voice,
+            client,
+            offers,
+            answers,
+        };
+        assert!(wait_until(Duration::from_secs(5), || listener.hears_bob()));
+        listener.quiet();
+        listener
+    }
+
+    /// What the last offer says.
+    fn hears_bob(&self) -> bool {
+        (self.offers.lock().unwrap().last()).is_some_and(|(_, bob)| *bob)
+    }
+
+    fn quiet(&self) {
+        std::thread::sleep(RENEG_TEST_WINDOW * 2);
+        self.offers.lock().unwrap().clear();
+    }
+
+    fn bob(&self, here: bool) {
+        if here {
+            self.voice.join_channel("bob", 1);
+        } else {
+            self.voice.leave_channel("bob", 1);
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.offers.lock().unwrap().len()
+    }
+
+    fn close(self) {
+        self.client.close();
+        self.voice.close();
+    }
+}
+
+#[test]
+fn who_leaves_and_returns_is_announced_at_once_and_a_fourth_change_waits() {
+    let listener = Listener::new();
+    let started = Instant::now();
+    listener.bob(false);
+    assert!(wait_until(Duration::from_secs(1), || listener.count() == 1));
+    assert!(!listener.hears_bob());
+    listener.bob(true);
+    assert!(wait_until(Duration::from_secs(5), || listener.count() == 2));
+    assert!(listener.hears_bob());
+    // The voice of somebody who returns often comes later than the debounce.
+    listener.voice.refresh_subscriber("alice");
+    assert!(wait_until(Duration::from_secs(5), || listener.count() == 3));
+    let took = started.elapsed();
+    assert!(took < RENEG_TEST_WINDOW / 2, "announced after {took:?}");
+
+    // Three more changes: one offer with the last state, when the window allows it.
+    for here in [false, true, false] {
+        listener.bob(here);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(wait_until(Duration::from_secs(5), || listener.count() == 4));
+    let between = {
+        let offers = listener.offers.lock().unwrap();
+        offers[3].0 - offers[0].0
+    };
+    assert!(between >= RENEG_TEST_WINDOW, "{between:?}");
+    assert!(!listener.hears_bob());
+    std::thread::sleep(RENEG_TEST_WINDOW * 2);
+    assert_eq!(listener.count(), 4);
+    listener.close();
+}
+
+#[test]
+fn who_joins_and_leaves_all_the_time_stays_limited_and_the_last_state_arrives() {
+    let listener = Listener::new();
+    let started = Instant::now();
+    let mut here = true;
+    while started.elapsed() < RENEG_TEST_WINDOW * 3 {
+        here = !here;
+        listener.bob(here);
+        // Longer than the debounce: only the window limits it.
+        std::thread::sleep(RENEG_TEST_DEBOUNCE * 2);
+    }
+    listener.bob(false);
+    std::thread::sleep(RENEG_TEST_WINDOW * 2);
+    assert!(!listener.hears_bob());
+    let offers = listener.offers.lock().unwrap().clone();
+    assert!(offers.len() >= 4, "{}", offers.len());
+    for four in offers.windows(4) {
+        let took = four[3].0 - four[0].0;
+        assert!(took >= RENEG_TEST_WINDOW, "four offers in {took:?}");
+    }
+    listener.close();
+}
+
+#[test]
+fn no_second_offer_while_one_is_unanswered() {
+    let listener = Listener::new();
+    listener.answers.store(false, Ordering::Release);
+    listener.bob(false);
+    assert!(wait_until(Duration::from_secs(1), || listener.count() == 1));
+    let offer = listener.voice.engine().peer_connection("alice").unwrap();
+    let offer = offer.local_description().unwrap();
+    listener.bob(true);
+    std::thread::sleep(RENEG_TEST_WINDOW);
+    assert_eq!(listener.count(), 1);
+
+    listener.answers.store(true, Ordering::Release);
+    let answer = listener.client.pc.handle_offer(&offer).unwrap();
+    listener.voice.handle_answer("alice", &answer).unwrap();
+    assert!(wait_until(Duration::from_secs(5), || listener.hears_bob()));
+    listener.close();
+}
