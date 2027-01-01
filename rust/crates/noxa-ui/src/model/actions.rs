@@ -190,6 +190,11 @@ pub enum UiAction {
     OpenStage,
     ToggleStageFullscreen,
     FocusVideoTile(String),
+    /// Watch the stream of a tile (again), stop watching it, or dismiss it.
+    WatchStream {
+        tile_id: String,
+        watch: bool,
+    },
     SetVideoTileQuality {
         tile_id: String,
         quality: StreamQuality,
@@ -561,6 +566,11 @@ impl fmt::Debug for UiAction {
             Self::SetStageLayout(v) => f.debug_tuple("SetStageLayout").field(v).finish(),
             Self::OpenStage => f.write_str("OpenStage"),
             Self::ToggleStageFullscreen => f.write_str("ToggleStageFullscreen"),
+            Self::WatchStream { tile_id, watch } => f
+                .debug_struct("WatchStream")
+                .field("tile_id", tile_id)
+                .field("watch", watch)
+                .finish(),
             Self::FocusVideoTile(v) => f.debug_tuple("FocusVideoTile").field(v).finish(),
             Self::SetVideoTileQuality { tile_id, quality } => f
                 .debug_struct("SetVideoTileQuality")

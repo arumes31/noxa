@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use noxa_client::app::App;
+use noxa_client::desktop::{CaptureError, NativeCaptureSession};
 use noxa_client::e2ee::MediaKeyEvent;
 use noxa_client::ratchet::{ERR_RATCHET_GUEST, ERR_RATCHET_SERVER_OUTDATED, RatchetSessionManager};
 use noxa_client::runtime::ConnManager;
@@ -31,9 +32,10 @@ use noxa_client_media::voice::{self, VoiceConfig, VoiceEvent, VoiceHandle};
 use noxa_client_media::{
     AudioLevel, Codec, EncodedFrame, LinkState, MediaReason, ReceivedFrame, Slot, TransportStats,
 };
+use noxa_client_video::CodecBackend;
 use noxa_netproto::{
     CallSession, Frame, IceCandidate, MSG_ICE_CANDIDATE, MSG_WEBRTC_OFFER, MessageType,
-    PositionUpdate, VoiceIceTransport, VoiceTelemetry, WebRTCOffer, decode,
+    PositionUpdate, VideoStreamResult, VoiceIceTransport, VoiceTelemetry, WebRTCOffer, decode,
 };
 use noxa_ui::{
     AudioDeviceItem, CallConnectionPhase, MicCheckPhase, MicrophoneState, ToastTone, VoiceNetwork,
@@ -46,6 +48,8 @@ use tokio::time::MissedTickBehavior;
 use super::events::wake_repaint;
 use super::voice_call::{CallNumber, CallView, Calls};
 use super::voice_roster::{VoiceClient, VoiceRoster};
+use super::voice_share::{Shares, VideoSource};
+use super::voice_video::{Key, VideoView, Videos, show_frame};
 use crate::e2ee_hooks::HostE2eeHooks;
 
 const TICK: Duration = Duration::from_millis(50);
@@ -117,6 +121,13 @@ pub(super) enum Command {
     },
     AcceptCall(String),
     EndCall(String),
+    /// Starts, repeats or stops watching a camera or screen.
+    Watch(Key, bool),
+    StreamQuality(Key, &'static str),
+    /// How loud the shared sound of each client is, 1 if absent.
+    StageGains(HashMap<String, f32>),
+    /// The user's own camera or screen; without a source it ends.
+    ShareVideo(Slot, Option<VideoSource>),
     Stop(oneshot::Sender<()>),
 }
 
@@ -139,6 +150,17 @@ pub(super) enum Note {
     CallState(u64, String, Result<CallSession, String>),
     /// Login and call the number was asked for.
     SafetyNumber(u64, String, CallNumber),
+    /// What there is to watch, for this round of [`Videos`].
+    Streams(u64, Box<Result<VideoStreamResult, String>>),
+    /// The answer to a wish to watch: the round, the stream, its revision.
+    /// With the round, the session and the revision of the question.
+    Watched(u64, u64, Key, u64, Result<bool, String>),
+    Published(u64, Slot, Result<(u64, Codec, bool), String>),
+    Capturing(
+        u64,
+        Slot,
+        Result<Arc<dyn NativeCaptureSession>, CaptureError>,
+    ),
     Position(Option<(Listener, PositionUpdate)>),
 }
 
@@ -166,6 +188,7 @@ pub(super) struct VoiceStatus {
     pub speaking: Option<HashSet<String>>,
     pub key_epoch: u64,
     pub call: Option<CallView>,
+    pub videos: Vec<VideoView>,
     pub ui: VoiceUiState,
 }
 
@@ -190,6 +213,7 @@ pub(super) struct VoiceSetup {
     pub hooks: Option<Arc<HostE2eeHooks>>,
     pub settings: Settings,
     pub audio: Option<AudioStarter>,
+    pub codecs: Arc<dyn CodecBackend>,
     pub relay_only: bool,
     pub repaint: Arc<Mutex<Option<egui::Context>>>,
 }
@@ -287,12 +311,21 @@ pub(super) enum Target {
 }
 
 impl Target {
-    fn send(&self, frame: EncodedFrame) -> bool {
+    pub(super) fn send(&self, slot: Slot, frame: EncodedFrame) -> bool {
         match self {
-            Self::Voice(handle) => handle.send_frame(Slot::Mic, frame),
-            Self::Call(handle) => handle.send_frame(Slot::Mic, frame),
+            Self::Voice(handle) => handle.send_frame(slot, frame),
+            Self::Call(handle) => handle.send_frame(slot, frame),
             #[cfg(test)]
             Self::Test(sent) => sent.send(frame).is_ok(),
+        }
+    }
+
+    pub(super) fn request_keyframe(&self, client: &str, slot: Slot) {
+        match self {
+            Self::Voice(handle) => handle.request_keyframe(client, slot),
+            Self::Call(handle) => handle.request_keyframe(client, slot),
+            #[cfg(test)]
+            Self::Test(_) => {}
         }
     }
 
@@ -402,7 +435,7 @@ impl Session {
         status != "invisible" && self.target.is_none() && std::mem::take(&mut self.invisible)
     }
 
-    fn connected(&self) -> bool {
+    pub(super) fn connected(&self) -> bool {
         self.links.values().any(|s| *s == LinkState::Connected)
     }
 
@@ -549,10 +582,13 @@ pub(super) struct Actor {
     /// Where the running engine's sound goes. Every engine has its own, so
     /// that one that is still ending never reaches the next audience.
     pub outlet: Arc<Mutex<Option<Target>>>,
+    pub videos: Videos,
+    pub shares: Shares,
+    pub codecs: Arc<dyn CodecBackend>,
     applied: noxa_client_audio::ChannelAudio,
     start_audio: AudioStarter,
     relay_only: bool,
-    repaint: Arc<Mutex<Option<egui::Context>>>,
+    pub repaint: Arc<Mutex<Option<egui::Context>>>,
     replaying: bool,
     /// The channel the user left before the server confirmed it.
     leaving: i64,
@@ -627,6 +663,9 @@ impl Actor {
             generation: 0,
             calls: Calls::default(),
             outlet: Arc::default(),
+            videos: Videos::default(),
+            shares: Shares::default(),
+            codecs: setup.codecs,
             applied: noxa_client_audio::ChannelAudio::default(),
             start_audio: setup.audio.unwrap_or_else(|| {
                 Arc::new(|capture, playback, on_packet, on_event| {
@@ -726,6 +765,7 @@ impl Actor {
                 self.settings = *settings;
                 self.apply_settings().await;
                 self.calls_settings_changed();
+                self.videos_settings_changed();
             }
             Command::Retry => {
                 if let Some(engine) = &self.engine {
@@ -777,6 +817,13 @@ impl Actor {
                     self.end_call(true);
                 }
             }
+            Command::Watch(key, active) => self.watch_stream(&key, active),
+            Command::StreamQuality(key, quality) => self.stream_quality(&key, quality),
+            Command::StageGains(gains) => {
+                self.videos.gains = gains;
+                self.sync_sources();
+            }
+            Command::ShareVideo(slot, source) => self.share_video(slot, source),
             Command::Stop(_) => {}
         }
         self.show();
@@ -868,6 +915,8 @@ impl Actor {
                 }
             }
             "private_call_signal" if !self.replaying => self.call_signal(data),
+            "stream_watch_resume" => self.videos.resume(data),
+            "stream_upload_changed" => self.videos.poll_now(),
             _ if self.roster.event(kind, data) => {
                 self.roster_news().await;
             }
@@ -908,7 +957,7 @@ impl Actor {
         Some(current)
     }
 
-    fn my_id(&mut self) -> Option<String> {
+    pub(super) fn my_id(&mut self) -> Option<String> {
         Some(self.cm()?.session_snapshot().client_id).filter(|id| !id.is_empty())
     }
 
@@ -963,6 +1012,10 @@ impl Actor {
             session.members.clone_from(&members);
         }
         self.heard.clear();
+        // Nobody there chose to be seen here, or to see.
+        self.end_shares();
+        self.videos.reset();
+        *lock(&self.videos.link) = Some(Target::Voice(handle.clone()));
         handle.move_channel(channel, members);
         self.roster_changed();
         self.apply_settings().await;
@@ -1041,6 +1094,7 @@ impl Actor {
         if let Some(session) = &mut self.session {
             session.target.clone_from(&target);
         }
+        *lock(&self.videos.link) = target.clone();
         *lock(&self.outlet) = target;
         self.roster_changed();
     }
@@ -1063,10 +1117,11 @@ impl Actor {
         let Some(engine) = self.engine.as_ref().map(Arc::downgrade) else {
             return;
         };
+        let screens = Arc::clone(&self.videos.screens);
         tokio::spawn(async move {
             while let Some(frame) = frames.recv().await {
-                // shortcut: video frames end here, until something decodes them.
-                if frame.codec != Codec::Opus {
+                if frame.slot.is_video() {
+                    show_frame(&screens, frame);
                     continue;
                 }
                 let Some(engine) = engine.upgrade() else {
@@ -1093,7 +1148,7 @@ impl Actor {
             // The lock is held while sending: once the outlet is taken away,
             // no frame is on its way any more.
             if let Some(target) = &*lock(&outlet) {
-                target.send(EncodedFrame {
+                let frame = EncodedFrame {
                     codec: Codec::Opus,
                     rtp_timestamp: packet.timestamp.wrapping_add(offset),
                     data: packet.payload.into(),
@@ -1102,7 +1157,8 @@ impl Actor {
                         level: packet.level,
                         voice: packet.speaking,
                     }),
-                });
+                };
+                target.send(Slot::Mic, frame);
             }
         };
         let notes = self.notes.clone();
@@ -1147,6 +1203,8 @@ impl Actor {
     /// Ends the media at once; nothing recorded so far is sent any more.
     pub(super) fn end_session(&mut self) {
         *lock(&self.outlet) = None;
+        self.end_shares();
+        self.videos.reset();
         self.push_to_talk = false;
         self.generation += 1;
         if let Some(target) = self.session.take().and_then(|s| s.target) {
@@ -1167,6 +1225,8 @@ impl Actor {
             return;
         }
         *lock(&self.outlet) = None;
+        self.end_shares();
+        self.videos.reset();
         self.generation += 1;
         if let Some(engine) = self.engine.take() {
             tokio::task::spawn_blocking(move || drop(engine));
@@ -1196,6 +1256,7 @@ impl Actor {
             return;
         }
         *lock(&self.outlet) = None;
+        self.videos.interrupted();
         session.target = None;
         session.links.clear();
         session.keys = None;
@@ -1205,6 +1266,7 @@ impl Actor {
             session.attempt += 1;
             session.retry = Some(Instant::now() + Duration::from_secs(wait));
         }
+        self.shares_interrupted();
     }
 
     async fn note(&mut self, note: Note) {
@@ -1227,6 +1289,12 @@ impl Actor {
                 }
             }
             Note::SafetyNumber(login, id, number) => self.safety_number(login, &id, number),
+            Note::Streams(round, list) => self.streams_listed(round, *list),
+            Note::Watched(round, session, key, revision, result) => {
+                self.watched(round, session, &key, revision, result);
+            }
+            Note::Published(number, slot, result) => self.published(number, slot, result),
+            Note::Capturing(number, slot, result) => self.capturing(number, slot, result),
             Note::Position(place) => {
                 if let Some(engine) = &self.engine {
                     engine.set_listener(place.as_ref().map(|p| p.0.clone()));
@@ -1253,14 +1321,20 @@ impl Actor {
                     session.attempt = 0;
                     session.closed = None;
                 }
+                self.shares_connected(state);
             }
             VoiceEvent::Tracks(tracks) => {
                 session.tracks = tracks;
+                // Somebody new may show something.
+                self.videos.poll_now();
                 self.sync_sources();
             }
             VoiceEvent::Keys(keys) => session.keys = Some(keys),
-            // Camera and screen: their encoders take these.
-            VoiceEvent::KeyframeNeeded(_) | VoiceEvent::TargetBitrate { .. } => {}
+            VoiceEvent::KeyframeNeeded(slot) => self.keyframe_needed(slot),
+            VoiceEvent::TargetBitrate {
+                slot,
+                bits_per_second,
+            } => self.target_bitrate(slot, bits_per_second),
             VoiceEvent::NegotiationFailed(error) => {
                 tracing::warn!(%error, "voice negotiation failed");
             }
@@ -1283,10 +1357,11 @@ impl Actor {
 
     /// Gives the mixer a source for every voice and shared sound that can
     /// arrive, and drops the others.
-    fn sync_sources(&mut self) {
+    pub(super) fn sync_sources(&mut self) {
         let (Some(engine), Some(session)) = (&self.engine, &self.session) else {
             return;
         };
+        engine.set_stage_gains(self.videos.gains.clone());
         let mut wanted = HashSet::new();
         for (client, slot) in &session.tracks {
             let kind = match slot {
@@ -1294,6 +1369,10 @@ impl Actor {
                 Slot::ScreenAudio => SourceKind::Share,
                 Slot::Cam | Slot::Screen => continue,
             };
+            // The sound of a screen belongs to its picture.
+            if *slot == Slot::ScreenAudio && !self.videos.watches(client, Slot::Screen) {
+                continue;
+            }
             let user = match &session.place {
                 Place::Channel(_) => self.roster.get(client).map(|c| c.unique_id.clone()),
                 Place::Call(_) => self.calls.user_of(client),
@@ -1497,6 +1576,8 @@ impl Actor {
             self.report(target.as_ref());
         }
         self.hints(now);
+        self.videos_tick(now);
+        self.shares_tick();
         self.show();
     }
 
@@ -1742,6 +1823,7 @@ impl Actor {
             tab: self.tab.clone(),
             call: self.call_view(),
             push_to_talk: self.push_to_talk,
+            videos: self.videos.views(now),
             ..VoiceStatus::default()
         };
         let ui = &mut status.ui;
@@ -1954,6 +2036,7 @@ pub(super) mod tests {
             hooks: None,
             settings: Settings::default(),
             audio: Some(audio),
+            codecs: Arc::new(noxa_client_video::vp8::Vp8Backend),
             relay_only: false,
             repaint: Arc::default(),
         };

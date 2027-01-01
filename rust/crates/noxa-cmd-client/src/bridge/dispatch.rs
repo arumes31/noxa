@@ -694,6 +694,7 @@ impl ClientUiBridge {
             UiAction::SetStageLayout(layout) => self.action_set_stage_layout(layout),
             UiAction::OpenStage => self.action_open_stage(),
             UiAction::ToggleStageFullscreen => self.action_toggle_stage_fullscreen(already_toggled),
+            UiAction::WatchStream { tile_id, watch } => self.action_watch_stream(&tile_id, watch),
             UiAction::FocusVideoTile(tile_id) => self.action_focus_video_tile(tile_id),
             UiAction::SetVideoTileQuality { tile_id, quality } => {
                 self.action_set_video_tile_quality(tile_id, quality)

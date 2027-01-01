@@ -974,8 +974,11 @@ impl ClientUiBridge {
             return;
         };
         if !self.app.connected() || tab_id.is_empty() {
+            self.ui_state.admin_panel.status_message = Some("Not connected.".to_owned());
             return;
         }
+        let status = &mut self.ui_state.admin_panel.status_message;
+        status.take_if(|text| text == "Not connected.");
         match tab {
             AdminTab::Roles => {
                 self.fetch_role_state_for_tab(&tab_id);

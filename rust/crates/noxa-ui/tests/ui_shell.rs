@@ -19,12 +19,13 @@ use noxa_ui::{
     NativeHotkeyCapture, NoxaUiShell, OwnStatus, PokeDialog, PollItem, PollOptionItem,
     PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE,
     SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState,
-    SpeechLocale, StageLayout, StatusDialog, StatusExpiry, StreamQuality, Theme, ThemeId,
-    ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase,
-    VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
-    build_font_definitions, button, css_filter_brightness_saturate, find_sound_cue,
-    find_speech_cue, format_stream_stats, icon_button, is_safe_http_url, paint_icon,
-    parse_hex_color, redact_error_secrets, sanitize_display_text, search_input, server_initial,
+    SpeechLocale, StageLayout, StatusDialog, StatusExpiry, StreamQuality, StreamWatch, Theme,
+    ThemeId, ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim,
+    UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry,
+    alternate_ease_in_out, build_font_definitions, button, css_filter_brightness_saturate,
+    find_sound_cue, find_speech_cue, format_stream_stats, icon_button, is_safe_http_url,
+    paint_icon, parse_hex_color, redact_error_secrets, sanitize_display_text, search_input,
+    server_initial,
 };
 
 fn raw_input_sized(width: f32, height: f32) -> RawInput {
@@ -263,6 +264,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
                 focused: true,
                 muted: false,
                 quality: StreamQuality::High1080p60,
+                ..VideoTileState::default()
             },
             VideoTileState {
                 id: "tile-2".to_owned(),
@@ -277,6 +279,7 @@ fn sample_workspace_state(message_count: usize) -> UiState {
                 focused: false,
                 muted: false,
                 quality: StreamQuality::Auto,
+                ..VideoTileState::default()
             },
         ],
         ..Default::default()
@@ -7000,11 +7003,10 @@ fn priority_speaking_can_be_switched_in_a_voice_channel_only() {
         member.priority_speaker = member.is_self;
     }
     assert!(press(&mut state, "Stop being priority speaker").contains(&set(false)));
-    for member in &mut state.servers[0].members {
-        member.priority_speaker = false;
-    }
+    // Out of the channel there is nothing to stop, and nothing to start either.
     state.servers[0].voice_channel_id = 0;
-    assert!(!press(&mut state, "Become priority speaker").contains(&set(true)));
+    let actions = press(&mut state, "Become priority speaker");
+    assert!(!actions.contains(&set(false)) && !actions.contains(&set(true)));
 }
 
 #[test]
@@ -7871,4 +7873,72 @@ fn a_new_device_is_approved_by_its_number_and_never_by_enter() {
     // Escape closes the window and leads back to where it was opened.
     let _ = press(&mut state, Key::Escape);
     assert_eq!(state.dialog, DialogState::Settings);
+}
+
+#[test]
+fn stage_tiles_offer_show_and_dismiss_streams() {
+    let size = (1400.0, 900.0);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.servers[0].center_mode = CenterViewMode::Stage;
+    state.servers[0].video_tiles.truncate(1);
+    let mut frame = |state: &mut UiState| {
+        let raw = raw_input_sized(size.0, size.1);
+        run_shell_frame(&ctx, &mut shell, state, raw.clone(), 0.016);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, state, raw, 0.016);
+        let button = |label: &str| find_ak_node_rect(&out, label);
+        let found = ["Watch", "Stop watching", "Dismiss", "Try again"].map(button);
+        let click = found.iter().flatten().next().map(|rect| rect.center());
+        let actions = click.map(|at| click_at(&ctx, &mut shell, state, at, size).1);
+        (
+            found.map(|rect| rect.is_some()),
+            actions.unwrap_or_default(),
+        )
+    };
+    let asks = |actions: &[UiAction], on: bool| {
+        actions.iter().any(|a| {
+            matches!(a, UiAction::WatchStream { tile_id, watch } if tile_id == "tile-1" && *watch == on)
+        })
+    };
+
+    let tile = |state: &mut UiState, watch| state.servers[0].video_tiles[0].watch = watch;
+    tile(&mut state, StreamWatch::Offered);
+    let (buttons, actions) = frame(&mut state);
+    assert_eq!(buttons, [true, false, false, false]);
+    assert!(asks(&actions, true));
+
+    tile(&mut state, StreamWatch::Watching);
+    let picture = noxa_client_video::RgbaFrame {
+        seq: 1,
+        width: 2,
+        height: 2,
+        video_width: 2,
+        video_height: 2,
+        rtp_timestamp: 0,
+        rgba: vec![255; 16],
+    };
+    state.servers[0].video_tiles[0].picture = Some(std::sync::Arc::new(picture));
+    let (buttons, actions) = frame(&mut state);
+    assert_eq!(buttons, [false, true, false, false]);
+    assert!(asks(&actions, false));
+    // The size on the display is what gets decoded.
+    let shown = state.servers[0].video_tiles[0].shown.expect("it is seen");
+    assert!(shown[0] > 300 && shown[1] > 150, "{shown:?}");
+
+    // Behind the chat nobody sees it.
+    state.servers[0].center_mode = CenterViewMode::ChannelChat;
+    frame(&mut state);
+    assert_eq!(state.servers[0].video_tiles[0].shown, None);
+    state.servers[0].center_mode = CenterViewMode::Stage;
+
+    tile(&mut state, StreamWatch::Ended);
+    let (buttons, actions) = frame(&mut state);
+    assert_eq!(buttons, [false, false, true, false]);
+    assert!(asks(&actions, false));
+
+    // A private call shows everything; there is nothing to choose.
+    tile(&mut state, StreamWatch::Direct);
+    assert_eq!(frame(&mut state).0, [false; 4]);
 }

@@ -12,8 +12,8 @@ use noxa_cmd_client::audio_cues::RecordingAudioPlayback;
 use noxa_cmd_client::bridge::{BridgeAsyncOutcome, BridgeConfig, BridgeEvent, ClientUiBridge};
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_ui::{
-    ComposerScope, ConnectionOverlayState, DeliveryReceipt, MemberEntry, PresenceStatus,
-    ReplyPreview, ServerTabState, UiAction,
+    AdminTab, ChatMessageItem, ComposerScope, ConnectionOverlayState, DeliveryReceipt, DialogState,
+    MemberEntry, PresenceStatus, ReplyPreview, ServerTabState, UiAction,
 };
 use serde_json::{Value, json};
 
@@ -1124,5 +1124,65 @@ async fn a_refused_certificate_ends_the_reconnect_of_its_tab() {
         reason: Some("The certificate was not trusted.".to_owned()),
     });
     assert_eq!(tab(&bridge).connection_overlay, ended);
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn actions_without_a_connection_say_so() {
+    let mut bridge = bridge_with(|_| {});
+    let srv = &mut bridge.ui_state_mut().servers[0];
+    srv.voice_channel_id = 5;
+    srv.messages = vec![ChatMessageItem {
+        id: 7,
+        author_name: "Eve".to_owned(),
+        ..Default::default()
+    }];
+    let confirm = |bridge: &mut ClientUiBridge, question| {
+        bridge.dispatch_ui_action(question);
+        let DialogState::Confirm(dialog) = bridge.ui_state().dialog.clone() else {
+            panic!("no question");
+        };
+        bridge.dispatch_ui_action(UiAction::ConfirmDialogResult {
+            id: dialog.id,
+            confirmed: true,
+        });
+    };
+    confirm(&mut bridge, UiAction::DeleteMessage(7));
+    let prompt = UiAction::DeleteChannelPrompt {
+        channel_id: 5,
+        channel_name: "Lobby".to_owned(),
+    };
+    confirm(&mut bridge, prompt);
+    bridge.dispatch_ui_action(UiAction::MoveMemberToMyChannel {
+        client_id: "c1".to_owned(),
+    });
+    let said = |bridge: &ClientUiBridge, title: &str| {
+        let toasts = &bridge.ui_state().toasts;
+        toasts.iter().any(|toast| toast.title == title)
+    };
+    let titles = ["Delete message", "Channels", "Move user"];
+    for _ in 0..200 {
+        bridge.drain_events();
+        if titles.iter().all(|title| said(&bridge, title)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    for title in titles {
+        assert!(said(&bridge, title), "{title} was silent");
+    }
+
+    bridge.dispatch_ui_action(UiAction::LoadAdminTab(AdminTab::Moderation));
+    let status = bridge.ui_state().admin_panel.status_message.as_deref();
+    assert_eq!(status, Some("Not connected."));
+
+    let srv = &mut bridge.ui_state_mut().servers[0];
+    srv.connected = false;
+    // As the double click in the view does.
+    srv.voice_channel_id = 9;
+    bridge.dispatch_ui_action(UiAction::JoinVoiceChannel(9));
+    assert!(said(&bridge, "Voice channel"));
+    assert_eq!(tab(&bridge).voice_channel_id, 0);
+    assert!(tab(&bridge).active_call.is_none());
     bridge.shutdown().await;
 }

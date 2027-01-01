@@ -2291,7 +2291,8 @@ fn render_voice_dock(
                 ),
             };
 
-            let priority = srv.members.iter().any(|m| m.is_self && m.priority_speaker);
+            let priority = srv.voice_channel_id > 0
+                && srv.members.iter().any(|m| m.is_self && m.priority_speaker);
             let safe_nick = sanitize_display_text(&srv.nickname);
             let self_key = srv
                 .members
@@ -2672,7 +2673,7 @@ fn render_voice_dock(
                                         "Become priority speaker".to_owned()
                                     },
                                     danger: false,
-                                    enabled: priority || srv.voice_channel_id > 0,
+                                    enabled: srv.voice_channel_id > 0,
                                 },
                                 ContextMenuItem {
                                     id: "diag".to_owned(),

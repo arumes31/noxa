@@ -1,7 +1,7 @@
 //! Voice from microphone to speaker: the real server with its TURN relay and
 //! PostgreSQL, and four complete clients without windows. Only the sound
 //! devices are pretend ones; every microphone hears its own tone, so what a
-//! speaker plays tells who is heard.
+//! speaker plays tells who is heard. Cameras and screens show one colour each.
 //!
 //! Needs `NOXA_TEST_DATABASE_URL` (a PostgreSQL where databases can be
 //! created) and the binaries `noxa-server`, `noxa-migrate`, `noxa-adduser` and
@@ -13,6 +13,7 @@ use std::io::Write as _;
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,21 +22,29 @@ use base64::engine::general_purpose::STANDARD;
 use noxa_client::app::AppConfig;
 use noxa_client::app::ContactVerification;
 use noxa_client::desktop::{
-    FlagRegistrationHandle, HotkeyBackend, HotkeyPressCallback, HotkeyRegistrationHandle,
-    HotkeySpec, ToastActivationCallback, ToastBackend, WinToast, WinToastAppData, WinToastError,
+    CaptureError, FlagRegistrationHandle, HotkeyBackend, HotkeyPressCallback,
+    HotkeyRegistrationHandle, HotkeySpec, PixelRect, ToastActivationCallback, ToastBackend,
+    WinToast, WinToastAppData, WinToastError,
 };
 use noxa_client::identity::IdentityManager;
 use noxa_client::settings::{Settings, default_settings};
 use noxa_client::tofu::KnownServers;
 use noxa_client::{KeyProtectError, KeyProtector};
 use noxa_client_audio::pretend::PretendDevices;
+use noxa_client_media::Slot;
 use noxa_client_updater::{UpdateReconnectEnvelope, UpdaterConfig, UpdaterEngine};
-use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
+use noxa_client_video::convert::bgra_to_nv12;
+use noxa_client_video::vp8::Vp8Backend;
+use noxa_client_video::{
+    CodecBackend, EncodeSession, Nv12Frame, PictureSource, PipelineConfig, YuvMatrix,
+};
+use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge, VideoSource};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
-use noxa_cmd_client::host::HeadlessWindowHost;
+use noxa_cmd_client::host::{DesktopWindowHost as _, HeadlessWindowHost};
 use noxa_store::{Store, quote_identifier};
 use noxa_ui::{
-    ActiveCallState, CallConnectionPhase, DialogState, MicrophoneState, ServerTabState, UiAction,
+    ActiveCallState, CallConnectionPhase, CenterViewMode, DialogState, MicrophoneState,
+    ServerTabState, StreamWatch, UiAction, VideoTileState,
 };
 use zeroize::Zeroizing;
 
@@ -183,6 +192,7 @@ struct Client {
     bridge: ClientUiBridge,
     devices: PretendDevices,
     toasts: Arc<Toasts>,
+    host: Arc<HeadlessWindowHost>,
 }
 
 /// The notifications of Windows: what is shown, by tag, and every one so far.
@@ -236,7 +246,9 @@ impl Client {
         let identity = IdentityManager::new(&dir, "default", "off", None);
         let devices = PretendDevices::new(TONES[index]);
         let start = devices.clone();
-        let mut config = BridgeConfig::with_host(Arc::new(HeadlessWindowHost::default()));
+        let host = Arc::new(HeadlessWindowHost::default());
+        let mut config = BridgeConfig::with_host(Arc::clone(&host) as _);
+        config.video_codecs = codecs(index);
         config.e2ee_hooks = Some(HostE2eeHooks::new(&dir, identity.deletion_fence()));
         config.app_config = AppConfig {
             settings,
@@ -262,6 +274,7 @@ impl Client {
             bridge,
             devices,
             toasts,
+            host,
         }
     }
 
@@ -321,6 +334,15 @@ impl Client {
                 .map(|t| (&t.title, &t.body))
                 .collect::<Vec<_>>(),
         )
+    }
+}
+
+/// Ben's computer has no video hardware, so everybody has to use VP8 for Ben.
+fn codecs(index: usize) -> Arc<dyn CodecBackend> {
+    if index == 1 {
+        Arc::new(Vp8Backend)
+    } else {
+        noxa_client_win32::default_codec_backend()
     }
 }
 
@@ -824,6 +846,22 @@ async fn stage() -> Option<Stage> {
     })
 }
 
+/// All four, logged in.
+async fn everybody(dir: &Path, address: &str) -> Vec<Client> {
+    // Ada owns the server, Ben talks by push-to-talk, Dan has only the relay.
+    let mut clients = vec![
+        Client::new(dir, 0, false, "continuous"),
+        Client::new(dir, 1, false, "ptt"),
+        Client::new(dir, 2, false, "continuous"),
+        Client::new(dir, 3, true, "continuous"),
+    ];
+    for i in 0..clients.len() {
+        // One after the other: the server limits logins per address.
+        log_in(&mut clients, i, address.to_owned()).await;
+    }
+    clients
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn voice_works_from_microphone_to_speaker() {
     let Some(mut stage) = stage().await else {
@@ -831,17 +869,7 @@ async fn voice_works_from_microphone_to_speaker() {
     };
     let (dir, server) = (stage.dir.clone(), &mut stage.server);
 
-    // Ada owns the server, Ben talks by push-to-talk, Dan has only the relay.
-    let mut clients = vec![
-        Client::new(&dir, 0, false, "continuous"),
-        Client::new(&dir, 1, false, "ptt"),
-        Client::new(&dir, 2, false, "continuous"),
-        Client::new(&dir, 3, true, "continuous"),
-    ];
-    for i in 0..clients.len() {
-        // One after the other: the server limits logins per address.
-        log_in(&mut clients, i, server.address.clone()).await;
-    }
+    let mut clients = everybody(&dir, &server.address).await;
     let (first, second) = (clients[0].channel("Public1"), clients[0].channel("Public2"));
 
     // Join: connected is only said once the media is, keys included.
@@ -1344,4 +1372,339 @@ async fn the_microphone_stays_closed_after_an_update() {
     until_audible("before the update", &mut clients).await;
     update_cleo(&dir, &mut clients, &address, channel).await;
     stage.clear(clients).await;
+}
+
+/// A camera or screen of one colour, `0xRRGGBB`.
+struct Colour(Arc<AtomicU32>);
+
+impl PictureSource for Colour {
+    fn poll(&mut self) -> Result<Option<(i32, i32)>, CaptureError> {
+        Ok(Some((320, 180)))
+    }
+
+    fn render(
+        &mut self,
+        _: PixelRect,
+        (w, h): (i32, i32),
+        matrix: YuvMatrix,
+    ) -> Result<Nv12Frame, CaptureError> {
+        let [_, r, g, b] = self.0.load(Ordering::Relaxed).to_be_bytes();
+        let (w, h) = (w as usize, h as usize);
+        Ok(bgra_to_nv12(&[b, g, r, 255].repeat(w * h), w, h, matrix).unwrap())
+    }
+}
+
+/// What a client shares and what it shows, to be changed while it runs.
+fn colour(index: usize, start: u32) -> (Arc<AtomicU32>, VideoSource) {
+    let shown = Arc::new(AtomicU32::new(start));
+    let colour = Arc::clone(&shown);
+    let source: VideoSource = Arc::new(move |codec, bitrate, sink| {
+        eprintln!("{} sends {}", NAMES[index], codec.as_str());
+        let config = PipelineConfig {
+            codec: Some(codec),
+            fps: 15,
+            bitrate,
+            ..PipelineConfig::default()
+        };
+        let colour = Colour(Arc::clone(&colour));
+        let open = move || Ok(Box::new(colour) as Box<dyn PictureSource>);
+        let session = EncodeSession::start(config, codecs(index), open, sink)?;
+        Ok(Box::new(session) as _)
+    });
+    (shown, source)
+}
+
+impl Client {
+    fn tile(&self, owner: &str, slot: Slot) -> Option<&VideoTileState> {
+        let mut tiles = self.server().video_tiles.iter();
+        tiles.find(|t| t.owner_name == owner && t.id.ends_with(&format!("|{}", slot.as_str())))
+    }
+
+    fn watch(&mut self, owner: &str, slot: Slot, watch: bool) {
+        let tile_id = self.tile(owner, slot).expect("a tile").id.clone();
+        self.act(UiAction::WatchStream { tile_id, watch });
+    }
+
+    fn is(&self, owner: &str, slot: Slot, watch: StreamWatch) -> bool {
+        self.tile(owner, slot).is_some_and(|t| t.watch == watch)
+    }
+
+    /// Without a window nobody else says that the tiles are on it.
+    fn look_at_stage(&mut self) {
+        if let Some(server) = self.bridge.ui_state_mut().active_server_mut() {
+            server.center_mode = CenterViewMode::Stage;
+            for tile in &mut server.video_tiles {
+                tile.shown = Some([320, 180]);
+            }
+        }
+    }
+
+    fn shows(&self, owner: &str, slot: Slot, colour: u32) -> bool {
+        let picture = self.tile(owner, slot).and_then(|t| t.picture.as_ref());
+        picture.is_some_and(|p| {
+            let middle = ((p.height / 2 * p.width + p.width / 2) * 4) as usize;
+            let expected = &colour.to_be_bytes()[1..];
+            let seen = p.rgba[middle..].iter().zip(expected);
+            (p.width, p.height) == (320, 180) && seen.take(3).all(|(a, b)| a.abs_diff(*b) < 24)
+        })
+    }
+}
+
+/// Waits until each of these sees this colour.
+async fn see(what: &str, clients: &mut [Client], expected: &[(usize, &str, Slot, u32)]) {
+    let mut last = Vec::new();
+    let end = Instant::now() + Duration::from_secs(60);
+    until(what, clients, |all| {
+        all.iter_mut().for_each(Client::look_at_stage);
+        let missing = expected
+            .iter()
+            .filter(|(i, who, slot, colour)| !all[*i].shows(who, *slot, *colour));
+        last = missing
+            .map(|m| format!("{m:?}: {:?}", all[m.0].tile(m.1, m.2)))
+            .collect();
+        assert!(Instant::now() < end, "{what}: missing {last:#?}");
+        last.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cameras_and_screens_reach_those_who_watch() {
+    const RED: u32 = 0x00c8_2828;
+    const GREEN: u32 = 0x0028_b428;
+    const BLUE: u32 = 0x0028_28c8;
+    const GREY: u32 = 0x0080_8080;
+    const YELLOW: u32 = 0x00c8_c828;
+    use Slot::{Cam, Screen};
+
+    let Some(stage) = stage().await else {
+        return;
+    };
+    let mut everybody = everybody(&stage.dir, &stage.server.address).await;
+    let clients = &mut everybody[..];
+    let first = clients[0].channel("Public1");
+    for client in clients.iter_mut() {
+        client.act(UiAction::JoinVoiceChannel(first));
+    }
+    until("voice active", clients, |all| all.iter().all(Client::live)).await;
+
+    // A camera is offered to the others and shown to nobody who did not ask.
+    let (camera, source) = colour(0, RED);
+    clients[0].bridge.share_video(Cam, Some(source));
+    until("the camera is offered", clients, |all| {
+        all[1..]
+            .iter()
+            .all(|c| c.is("Ada", Cam, StreamWatch::Offered))
+    })
+    .await;
+    assert!(clients[0].server().video_tiles.is_empty());
+    for i in [2, 3] {
+        clients[i].watch("Ada", Cam, true);
+    }
+    see(
+        "the camera",
+        clients,
+        &[(2, "Ada", Cam, RED), (3, "Ada", Cam, RED)],
+    )
+    .await;
+    assert!(clients[1].tile("Ada", Cam).unwrap().picture.is_none());
+
+    // More streams at once, of two people; Ben can only open VP8.
+    let (screen, source) = colour(0, GREEN);
+    clients[0].bridge.share_video(Screen, Some(source));
+    let (_, source) = colour(2, BLUE);
+    clients[2].bridge.share_video(Cam, Some(source));
+    until("all are offered", clients, |all| {
+        all[1].server().video_tiles.len() == 3
+            && all[2].is("Ada", Screen, StreamWatch::Offered)
+            && all[0].is("Cleo", Cam, StreamWatch::Offered)
+    })
+    .await;
+    clients[0].watch("Cleo", Cam, true);
+    clients[2].watch("Ada", Screen, true);
+    for (owner, slot) in [("Ada", Cam), ("Ada", Screen), ("Cleo", Cam)] {
+        clients[1].watch(owner, slot, true);
+    }
+    see(
+        "all streams",
+        clients,
+        &[
+            (0, "Cleo", Cam, BLUE),
+            (1, "Ada", Cam, RED),
+            (1, "Ada", Screen, GREEN),
+            (1, "Cleo", Cam, BLUE),
+            (2, "Ada", Cam, RED),
+            (2, "Ada", Screen, GREEN),
+            (3, "Ada", Cam, RED),
+        ],
+    )
+    .await;
+    camera.store(YELLOW, Ordering::Relaxed);
+    let yellow = [1, 2, 3].map(|i| (i, "Ada", Cam, YELLOW));
+    see("the camera moves", clients, &yellow).await;
+    let ada = clients[2]
+        .server()
+        .members
+        .iter()
+        .find(|m| m.nickname == "Ada");
+    assert!(ada.unwrap().watching_stream);
+
+    // What a hidden window would show is not decoded.
+    clients[2].host.hide_to_tray();
+    rest(clients, Duration::from_secs(1)).await;
+    let before = clients[2].tile("Ada", Cam).unwrap().picture.clone();
+    camera.store(RED, Ordering::Relaxed);
+    see(
+        "the others go on",
+        clients,
+        &[(1, "Ada", Cam, RED), (3, "Ada", Cam, RED)],
+    )
+    .await;
+    rest(clients, Duration::from_secs(1)).await;
+    assert!(before.is_some() && before == clients[2].tile("Ada", Cam).unwrap().picture);
+    clients[2].host.show_from_tray();
+    see("shown again", clients, &[(2, "Ada", Cam, RED)]).await;
+
+    // A viewer's connection is made anew: the same streams go on by themselves.
+    clients[2].bridge.voice_waker()();
+    rest(clients, Duration::from_secs(2)).await;
+    camera.store(GREY, Ordering::Relaxed);
+    see(
+        "after sleep",
+        clients,
+        &[(2, "Ada", Cam, GREY), (2, "Ada", Screen, GREEN)],
+    )
+    .await;
+
+    // Blocking takes the streams away; afterwards they are offered again.
+    let ada_id = unique_id(clients, "Ada");
+    let block = |blocked| UiAction::SetUserBlocked {
+        unique_id: ada_id.clone(),
+        blocked,
+    };
+    clients[2].act(block(true));
+    until("nothing of blocked people", clients, |all| {
+        all[2].server().video_tiles.is_empty()
+    })
+    .await;
+    rest(clients, Duration::from_secs(4)).await;
+    assert!(clients[2].server().video_tiles.is_empty());
+    clients[2].act(block(false));
+    until("offered after unblocking", clients, |all| {
+        all[2].is("Ada", Cam, StreamWatch::Offered)
+    })
+    .await;
+    clients[2].watch("Ada", Cam, true);
+    see("watched again", clients, &[(2, "Ada", Cam, GREY)]).await;
+
+    // Stopped by the viewer, and by the one who shares.
+    clients[2].watch("Ada", Cam, false);
+    until("not watched", clients, |all| {
+        let tile = all[2].tile("Ada", Cam).unwrap();
+        tile.watch == StreamWatch::Offered && tile.picture.is_none()
+    })
+    .await;
+    clients[0].bridge.share_video(Cam, None);
+    until("ended for the viewers only", clients, |all| {
+        all[1].is("Ada", Cam, StreamWatch::Ended)
+            && all[3].is("Ada", Cam, StreamWatch::Ended)
+            && all[2].tile("Ada", Cam).is_none()
+    })
+    .await;
+    clients[1].watch("Ada", Cam, false);
+    until("dismissed", clients, |all| {
+        all[1].tile("Ada", Cam).is_none()
+    })
+    .await;
+    screen.store(BLUE, Ordering::Relaxed);
+    see("the screen goes on", clients, &[(1, "Ada", Screen, BLUE)]).await;
+
+    // Another tab, and out of the channel and back.
+    let other = stage.server.address.replace("127.0.0.1", "localhost");
+    clients[1].act(UiAction::OpenAddServer);
+    log_in(clients, 1, other).await;
+    until("no streams in either tab", clients, |all| {
+        let tabs = &all[1].bridge.ui_state().servers;
+        tabs.iter().all(|s| s.video_tiles.is_empty())
+    })
+    .await;
+    clients[1].act(UiAction::SelectServerTab(0));
+    until("offered in the first tab", clients, |all| {
+        all[1].is("Ada", Screen, StreamWatch::Offered)
+    })
+    .await;
+    clients[1].act(UiAction::CloseServerTab(1));
+    clients[3].act(UiAction::DisconnectVoice);
+    until("left", clients, |all| {
+        all[3].server().video_tiles.is_empty()
+    })
+    .await;
+    clients[3].act(UiAction::JoinVoiceChannel(first));
+    until("offered after joining", clients, |all| {
+        all[3].is("Ada", Screen, StreamWatch::Offered)
+    })
+    .await;
+
+    // In a private call the pictures come without asking, in both directions.
+    clients[0].act(UiAction::StartPrivateCall {
+        peer_uid: unique_id(clients, "Cleo"),
+        video: false,
+    });
+    confirm(&mut clients[0]);
+    until("it rings", clients, |all| {
+        all[2].call().is_some_and(|c| c.incoming_ringing)
+    })
+    .await;
+    let call = clients[2].call().unwrap().call_id.clone();
+    clients[2].act(UiAction::AcceptPrivateCall(call));
+    confirm(&mut clients[2]);
+    until("the call is live", clients, |all| {
+        [0, 2]
+            .iter()
+            .all(|i| all[*i].live() && all[*i].call().unwrap().is_private_call)
+    })
+    .await;
+    // Whatever was shared in the channel has ended with it.
+    until("nothing of the channel", clients, |all| {
+        all[0].server().video_tiles.is_empty() && all[2].server().video_tiles.is_empty()
+    })
+    .await;
+    let (camera, source) = colour(0, RED);
+    clients[0].bridge.share_video(Cam, Some(source));
+    let (screen, source) = colour(2, GREEN);
+    clients[2].bridge.share_video(Screen, Some(source));
+    let both = [(2, "Ada", Cam, RED), (0, "Cleo", Screen, GREEN)];
+    see("pictures in the call", clients, &both).await;
+    assert!(clients[2].is("Ada", Cam, StreamWatch::Direct));
+    camera.store(BLUE, Ordering::Relaxed);
+    see("the call goes on", clients, &[(2, "Ada", Cam, BLUE)]).await;
+    clients[2].act(block(true));
+    until("blocked in the call", clients, |all| {
+        all[2].server().video_tiles.is_empty()
+    })
+    .await;
+    // Ada only sees that the picture stops: the connection is lost to her, and
+    // the call would end if that lasted.
+    rest(clients, Duration::from_millis(500)).await;
+    screen.store(YELLOW, Ordering::Relaxed);
+    for _ in 0..20 {
+        clients[0].look_at_stage();
+        rest(clients, Duration::from_millis(100)).await;
+        assert!(!clients[0].shows("Cleo", Screen, YELLOW));
+    }
+    clients[2].act(block(false));
+    let both = [(2, "Ada", Cam, BLUE), (0, "Cleo", Screen, YELLOW)];
+    see("unblocked in the call", clients, &both).await;
+    clients[0].bridge.share_video(Cam, None);
+    until("the camera of the call is off", clients, |all| {
+        all[2].server().video_tiles.is_empty()
+    })
+    .await;
+    clients[2].act(UiAction::DisconnectVoice);
+    until("hung up", clients, |all| {
+        all[0].call().is_none() && all[0].server().video_tiles.is_empty()
+    })
+    .await;
+
+    stage.clear(everybody).await;
 }
