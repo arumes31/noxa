@@ -108,7 +108,7 @@ fn render_share_options(ui: &mut Ui, theme: &Theme, picker: &mut ScreenSharePick
         let chosen = picker.selected_source_id.as_ref();
         let chosen = picker.sources.iter().find(|s| Some(&s.id) == chosen);
         let window = chosen.is_some_and(|s| !s.is_display);
-        if !window && picker.audio == AudioMode::Application {
+        if chosen.is_some_and(|s| s.is_display) && picker.audio == AudioMode::Application {
             picker.audio = AudioMode::System;
         }
         let modes = [AudioMode::None, AudioMode::System, AudioMode::Application];

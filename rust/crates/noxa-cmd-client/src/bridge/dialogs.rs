@@ -158,9 +158,11 @@ impl ClientUiBridge {
                 // Handled above: they need no connection.
                 PendingConfirmAction::OpenInvite(_) | PendingConfirmAction::StopVideo { .. } => {}
                 PendingConfirmAction::StartCall {
+                    camera,
                     target,
                     conversation,
                 } => self.voice.send(VoiceCommand::StartCall {
+                    camera,
                     target,
                     conversation,
                 }),

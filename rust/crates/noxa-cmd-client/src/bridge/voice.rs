@@ -648,6 +648,9 @@ impl ClientUiBridge {
         }
         if slot == Slot::Cam {
             self.camera_for_call = None;
+            if !on {
+                self.camera_used = None;
+            }
         }
         self.voice.send(Command::ShareVideo(slot, video));
     }
@@ -667,7 +670,7 @@ impl ClientUiBridge {
     pub(super) fn video_settings_saved(&mut self, saved: &Settings) {
         let call = self.ui_state.active_server();
         let call = call.and_then(|s| s.active_call.as_ref());
-        let on = call.is_some_and(|c| c.camera_on);
+        let on = call.is_some_and(|c| c.camera_on || c.camera_busy);
         let used = self.camera_used.as_ref();
         if on && used.is_some_and(|u| camera_settings(u) != camera_settings(saved)) {
             self.start_camera();
@@ -917,12 +920,9 @@ impl ClientUiBridge {
             Some(d) if !d.peer_uid.is_empty() => (d.peer_uid.clone(), String::new()),
             _ => (peer_uid, String::new()),
         };
-        let busy = self.ui_state.active_server().is_some_and(|s| {
-            let call = s.active_call.as_ref();
-            call.is_some_and(|c| c.is_private_call)
-        });
-        self.camera_for_call = (video && !busy).then(Instant::now);
+        self.camera_for_call = video.then(Instant::now);
         self.leave_for_call(PendingConfirmAction::StartCall {
+            camera: self.camera_for_call,
             target,
             conversation,
         });
@@ -1355,9 +1355,14 @@ impl ClientUiBridge {
         if !self.voice.active() {
             return;
         }
-        let (status, notices) = {
+        let (status, notices, camera_pending, screen_pending) = {
             let mut shared = lock(&self.voice.shared);
-            (shared.status.clone(), std::mem::take(&mut shared.notices))
+            (
+                shared.status.clone(),
+                std::mem::take(&mut shared.notices),
+                shared.pending_video.contains_key(&Slot::Cam),
+                shared.pending_video.contains_key(&Slot::Screen),
+            )
         };
         for notice in notices {
             self.show_voice_notice(&status.tab, notice);
@@ -1379,6 +1384,10 @@ impl ClientUiBridge {
                 &[]
             };
             show_own_state(call, own);
+            if srv.tab_id == status.tab {
+                call.camera_busy |= camera_pending;
+                call.screen_busy |= screen_pending;
+            }
             if let Some((muted, deafened)) = audio {
                 (call.mic_muted, call.deafened) = (*muted, *deafened);
             }
@@ -1466,7 +1475,7 @@ impl ClientUiBridge {
         } else if status
             .call
             .as_ref()
-            .is_some_and(|c| !c.incoming && !c.waiting)
+            .is_some_and(|c| c.camera == Some(asked) && !c.incoming && !c.waiting)
             && status.phase != CallConnectionPhase::Connecting
         {
             self.start_camera();
@@ -1970,6 +1979,28 @@ mod tests {
             leave(&mut bridge, &host);
             assert_eq!(settle(&mut bridge).await, MicCheckPhase::Idle, "{way}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_accepted_video_request_can_start_the_camera() {
+        let (mut bridge, _) = testing();
+        let asked = Instant::now();
+        bridge.camera_for_call = Some(asked);
+        let mut status = VoiceStatus {
+            phase: CallConnectionPhase::Connected,
+            call: Some(CallView::default()),
+            ..Default::default()
+        };
+        bridge.camera_of_video_call(&status);
+        assert!(bridge.camera_used.is_none());
+        let call = status.call.as_mut().unwrap();
+        call.camera = Some(asked + Duration::from_secs(1));
+        bridge.camera_of_video_call(&status);
+        assert!(bridge.camera_used.is_none());
+        status.call.as_mut().unwrap().camera = Some(asked);
+        bridge.camera_of_video_call(&status);
+        assert!(bridge.camera_used.is_some());
+        assert!(bridge.camera_for_call.is_none());
     }
 
     #[tokio::test]

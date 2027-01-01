@@ -1818,11 +1818,11 @@ async fn cameras_and_screens_reach_those_who_watch() {
     clients[1].watch("Dan", Screen, true);
     let chosen = [(1, "Dan", Screen, MONITOR)];
     see("the chosen screen", clients, &chosen).await;
-    until("the camera", clients, |all| {
-        all.iter_mut().for_each(Client::look_at_stage);
-        let seen = |client: &Client| client.tile("Dan", Cam).unwrap().picture.is_some();
-        seen(&all[1]) && seen(&all[3])
-    })
+    see(
+        "the camera",
+        clients,
+        &[(1, "Dan", Cam, CAMERA), (3, "Dan", Cam, CAMERA)],
+    )
     .await;
     clients[3].act(UiAction::ToggleScreenShare);
     assert!(first_call(&clients[3]).screen_sharing);
