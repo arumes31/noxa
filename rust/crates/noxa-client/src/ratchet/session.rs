@@ -1365,6 +1365,11 @@ pub fn apply_ratchet_record(
     }
 
     if is_change {
+        // A later replay can already have the target in the log. It must
+        // not restore an edit from before the clear or erase the newer target.
+        if replay && deleted_by_date(log, r, now_unix) {
+            return ApplyRecordResult::Unchanged;
+        }
         if r.is_self && !r.status.is_empty() && r.status != "accepted" {
             return ApplyRecordResult::Unchanged;
         }
