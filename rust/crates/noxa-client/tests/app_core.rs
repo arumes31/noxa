@@ -108,8 +108,9 @@ use noxa_netproto::{
     MSG_SET_STATUS, MSG_STATUS_SAVED, MSG_WEBHOOK_REQUEST, MSG_WEBHOOK_RESULT, MemberVoiceSet,
     MemberVoiceState, MessageType, PokeAccepted, PollDefinition, PollRequest, PollState,
     RoleBanRemoved, RoleChangeResult, RoleChannelChange, RoleChannelIconSaved, RoleChannelQuery,
-    RoleChannelResult, RoleChannelState, RoleState, ServerBannerData, ServerIconData,
-    ServerInfoResponse, WebhookEntry, WebhookRequest, WebhookResult, decode, encode,
+    RoleChannelResult, RoleChannelState, RoleState, SLOW_MODE_MESSAGE, ServerBannerData,
+    ServerIconData, ServerInfoResponse, WebhookEntry, WebhookRequest, WebhookResult, decode,
+    encode,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -3540,7 +3541,7 @@ async fn a_refused_or_blocked_message_is_reported_once_and_not_sent_again() {
         count.fetch_add(1, Ordering::Relaxed);
         let refusal = noxa_netproto::Error {
             code: 4,
-            message: "slow mode".to_owned(),
+            message: "too long".to_owned(),
             origin_type: MSG_CHAT_SEND.0,
             ..Default::default()
         };
@@ -3552,7 +3553,7 @@ async fn a_refused_or_blocked_message_is_reported_once_and_not_sent_again() {
     let notice = app.pump_chat_outbox_for_cm(&cm).await;
     assert_eq!(
         notice,
-        Some(OutboxNotice::Refused("Refused: slow mode".to_owned()))
+        Some(OutboxNotice::Refused("Refused: too long".to_owned()))
     );
     assert!(app.pump_chat_outbox_for_cm(&cm).await.is_none());
     assert_eq!(asked.load(Ordering::Relaxed), 1);
@@ -3640,6 +3641,66 @@ async fn a_message_over_the_rate_limit_waits_and_keeps_its_place() {
     }
     let expected = [ids[0].clone(), ids[0].clone(), ids[1].clone()];
     assert_eq!(*seen.lock().unwrap(), expected);
+}
+
+/// Other chats go on, and the channel keeps its order.
+#[tokio::test(start_paused = true)]
+async fn slow_mode_holds_back_only_its_own_channel() {
+    let dir = TempDir::new("outbox-slow-mode");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tries = seen.clone();
+    spawn_mock_control_server(server, move |frame| {
+        if MessageType(frame.msg_type) != MSG_CHAT_SEND {
+            return None;
+        }
+        let sent = decode::<ChatSend>(Some(&frame)).unwrap();
+        let mut tries = tries.lock().unwrap();
+        tries.push(sent.client_msg_id.clone());
+        if tries.len() == 1 {
+            let refusal = noxa_netproto::Error {
+                code: 2,
+                message: format!("{SLOW_MODE_MESSAGE}20s before your next message in this channel"),
+                origin_type: MSG_CHAT_SEND.0,
+                ..Default::default()
+            };
+            return Some(encode(noxa_netproto::MSG_ERROR, &refusal).unwrap());
+        }
+        let accepted = ChatAccepted {
+            client_msg_id: sent.client_msg_id,
+            channel_id: sent.channel_id,
+            disposition: CHAT_STORED.to_owned(),
+            message_id: 1,
+            ..Default::default()
+        };
+        Some(encode(MSG_CHAT_ACCEPTED, &accepted).unwrap())
+    });
+    let mut ids = Vec::new();
+    for (channel, text) in [("3", "one"), ("3", "two"), ("4", "other")] {
+        cm.scope_keys().put(channel.parse().unwrap(), 1, [7; 32]);
+        let all = app.chat_outbox_for_tab(&tab, channel_text(channel, text, false));
+        ids.push(all.await.unwrap().entries.pop().unwrap().id);
+    }
+    let round = async || {
+        for _ in 0..4 {
+            assert_eq!(app.pump_chat_outbox_for_cm(&cm).await, None);
+        }
+        let list = app.chat_outbox_for_tab(&tab, outbox_request("list", ""));
+        list.await.unwrap().entries
+    };
+    let waiting = round().await;
+    assert_eq!(*seen.lock().unwrap(), [ids[0].clone(), ids[2].clone()]);
+    assert_eq!(waiting.len(), 2);
+    let slow = |e: &noxa_client::app::chat_tools::ChatOutboxEntry| {
+        e.waits() && e.error == "Waiting for slow mode"
+    };
+    assert!(waiting.iter().all(slow));
+    tokio::time::advance(Duration::from_secs(19)).await;
+    assert_eq!(round().await.len(), 2);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(round().await.is_empty());
+    assert_eq!(seen.lock().unwrap()[2..], ids[..2]);
 }
 
 /// The server drops a subscription over its rate limit, so it is asked again,

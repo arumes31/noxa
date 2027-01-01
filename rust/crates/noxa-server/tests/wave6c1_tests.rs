@@ -42,8 +42,8 @@ use noxa_netproto::{
     MSG_MEMBER_VOICE_SET, MSG_MEMBER_VOICE_STATE, MSG_MOVE_CLIENT, MSG_POLL_REQUEST,
     MSG_SERVER_RULES, MSG_SERVER_RULES_ACCEPT, MSG_SUBSCRIPTION_STATE, MSG_TYPING,
     MSG_WEBHOOK_REQUEST, MemberVoiceSet, MemberVoiceState, MessageType, MoveClient, POLL_PREFIX,
-    PollDefinition, PollRequest, PollState, ServerRules, ServerRulesAccept, Typing, WebhookEntry,
-    WebhookRequest, WebhookResult, WireEncode, decode, encode, encode_poll,
+    PollDefinition, PollRequest, PollState, SLOW_MODE_MESSAGE, ServerRules, ServerRulesAccept,
+    Typing, WebhookEntry, WebhookRequest, WebhookResult, WireEncode, decode, encode, encode_poll,
 };
 use noxa_rules::Pending as RulesPending;
 use noxa_server::{
@@ -3317,7 +3317,10 @@ async fn chat_pipeline_filters_slowmode_spam_mentions_edit_pin_react_history() {
     let f_slow = read_next_frame(&mut alice.rx).await;
     assert_eq!(f_slow.msg_type, MSG_ERROR.raw());
     let slow_err: WireError = decode(Some(&f_slow)).unwrap();
-    assert!(slow_err.message.contains("slow mode"));
+    // The client takes the seconds from this text.
+    let wait = slow_err.message.strip_prefix(SLOW_MODE_MESSAGE).unwrap();
+    let seconds: u64 = wait.split_once('s').unwrap().0.parse().unwrap();
+    assert!((1..=11).contains(&seconds));
 
     // Move Alice back to channel 10 for edit, pin, react, history, delete.
     h.state.move_client("c-alice", 10).unwrap();

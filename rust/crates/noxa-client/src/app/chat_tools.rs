@@ -14,7 +14,7 @@ use cap_std::fs::Dir;
 use noxa_netproto::{
     CHAT_RATE_LIMIT_MESSAGE, ChannelSubscribe, ChatHistoryEntry, DiscussionRequest,
     DiscussionResult, MAX_DISPLAY_NAME_LENGTH, MSG_CHANNEL_SUBSCRIBE, MSG_DISCUSSION_REQUEST,
-    MSG_DISCUSSION_RESULT, decode, normalize_display_name,
+    MSG_DISCUSSION_RESULT, SLOW_MODE_MESSAGE, decode, normalize_display_name,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -67,6 +67,8 @@ const OUTBOX_KEY_ASKS: u32 = 3;
 
 /// How long the outbox rests after the server had too much at once.
 const OUTBOX_RATE_PAUSE: Duration = Duration::from_secs(4);
+
+const OUTBOX_SLOW_MODE: &str = "Waiting for slow mode";
 
 /// The longest undo time (ms), so nothing is due later than this.
 const OUTBOX_MAX_UNDO: i64 = 30_000;
@@ -162,8 +164,22 @@ enum OutboxFailure {
     StayQueued,
     /// The server had too much at once and stored nothing.
     TooEarly,
+    /// The same for one channel, with the time to wait.
+    SlowMode(Duration),
     Refused(String),
     Unsure(String),
+}
+
+/// The time to wait from a refusal because of slow mode.
+fn slow_mode_wait(refusal: &str) -> Option<Duration> {
+    let (_, wait) = refusal.split_once(SLOW_MODE_MESSAGE)?;
+    let seconds = wait
+        .split_once('s')
+        .and_then(|(s, _)| s.parse::<u64>().ok());
+    // Without a number it is tried again like after the rate limit.
+    Some(seconds.map_or(OUTBOX_RATE_PAUSE, |s| {
+        Duration::from_secs(s.min(24 * 60 * 60))
+    }))
 }
 
 /// The key of the outbox file `owner` of the identity with this private key.
@@ -1286,6 +1302,11 @@ impl App {
                 }
                 let channel = e.target.parse::<i64>().ok();
                 let channel = channel.filter(|_| e.scope == "channel");
+                let slow = channel.is_some()
+                    && st
+                        .paused
+                        .get(&format!("{prefix}{}", e.target))
+                        .is_some_and(|until| tokio::time::Instant::now() < *until);
                 let channel = channel.and_then(|id| channels.get(&id));
                 let gives_up = if e.state == "held" && now.saturating_sub(e.due_at) > limit {
                     e.released = false;
@@ -1310,6 +1331,8 @@ impl App {
                     || (e.scope == "global" && cm.scope_keys().current(0).is_none())
                 {
                     "Waiting for the key of this chat."
+                } else if slow {
+                    OUTBOX_SLOW_MODE
                 } else if ratchet_waiting && e.scope == "direct" {
                     blocked_reason.as_str()
                 } else {
@@ -1381,6 +1404,14 @@ impl App {
             match failure {
                 Ok(()) => {
                     entries.remove(pos);
+                }
+                Err(OutboxFailure::SlowMode(wait)) => {
+                    entries[pos].state.clone_from(&entry.state);
+                    entries[pos].error = OUTBOX_SLOW_MODE.to_owned();
+                    entries[pos].attempted = entry.attempted;
+                    let channel = format!("{}|{}", store.path.to_string_lossy(), entry.target);
+                    st.paused
+                        .insert(channel, tokio::time::Instant::now() + wait);
                 }
                 Err(OutboxFailure::TooEarly) => {
                     entries[pos].state.clone_from(&entry.state);
@@ -1477,6 +1508,8 @@ impl App {
             .map_err(|(msg, refused)| {
                 if refused && msg.contains(CHAT_RATE_LIMIT_MESSAGE) {
                     OutboxFailure::TooEarly
+                } else if let Some(wait) = slow_mode_wait(&msg).filter(|_| refused) {
+                    OutboxFailure::SlowMode(wait)
                 } else if refused {
                     OutboxFailure::Refused(format!("Refused: {msg}"))
                 } else {
