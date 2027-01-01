@@ -857,6 +857,7 @@ impl App {
         if !self.dm_devices_active(&cm) {
             return Err("this server cannot copy history to other devices yet".to_owned());
         }
+        let epoch = cm.current_epoch();
         let snap = cm.session_snapshot();
         if device_id.is_empty() || device_id == snap.device_id {
             return Err("choose another device".to_owned());
@@ -917,7 +918,8 @@ impl App {
             };
             let part = |e: String| format!("part {} of {total}: {e}", seq + 1);
             let frame = cm
-                .request(
+                .request_on(
+                    epoch,
                     MSG_DEVICE_REQUEST,
                     MSG_DEVICE_RESULT,
                     &req,
