@@ -3,7 +3,7 @@
 // messages to it, back up this device's keys and the server bookmark list.
 import { app } from "../app.js";
 import { backupFileName, exportBackup } from "../core/backup.js";
-import { copyHistory, endorseDevice, listDevices, needsConfirmation, renameDevice } from "../core/devices.js";
+import { checkedDevices, copyHistory, endorseDevice, isThisDevice, listDevices, needsConfirmation, numberOf, ownDeviceListed, renameDevice } from "../core/devices.js";
 import { addServer, appURL, fetchServerInfo, listServers, normalizeServer, removeServer } from "../core/servers.js";
 import { get as setting, set as setSettings } from "../core/settings.js";
 import { t } from "../i18n.js";
@@ -16,7 +16,7 @@ import { h, sheet, toast } from "./dom.js";
 export async function renameFlow(session, device) {
     const values = await formSheet({
         title: t("acct.renameNamed", { name: device.name }), submit: t("acct.rename"),
-        fields: [{ name: "name", label: t("acct.deviceName"), value: device.name, maxlength: 64 }],
+        fields: [{ name: "name", label: t("acct.deviceName"), value: device.editName ?? device.name, maxlength: 64 }],
         validate: values => values.name.trim() ? "" : t("acct.deviceName"),
     });
     if (!values) return false;
@@ -50,13 +50,37 @@ export async function historyFlow(session, device) {
     }
 }
 
+/** A device number in three lines of four groups, so that it is easy to compare. */
+const numberLines = number => number.replace(/((?:\d+ ){3}\d+) /g, "$1\n");
+
+/**
+ * "Number of this device": what the user compares on the device in hand. It
+ * comes from the device's own key only; nothing the server sent is in it.
+ */
+export function ownNumberBlock(session) {
+    const number = h("p", { class: "own-number-value mono device-number" });
+    numberOf(session, { current: true }).then(value => { number.textContent = numberLines(value) || "–"; });
+    return h("section", { class: "card own-number", "aria-labelledby": "own-number-title" },
+        h("h2", { class: "row-title", id: "own-number-title" }, t("acct.ownNumber")), number,
+        h("p", { class: "hint" }, t("acct.ownNumberHint")));
+}
+
 /** Confirms a device for direct messages, then offers the history copy. */
 export async function confirmFlow(session, device) {
-    const ok = await sheet(t("acct.confirmTitle", { name: device.name }), t("acct.confirmBody", { fingerprint: device.fingerprint }), [
+    if (!await app.dm?.canSend().catch(() => false)) {
+        toast(t("acct.notTrustedHere"), "warn");
+        return false;
+    }
+    const number = await numberOf(session, device);
+    if (!number) {
+        toast(t("acct.noNumber", { name: device.name }), "warn");
+        return false;
+    }
+    const ok = await sheet(t("acct.confirmTitle", { name: device.name }), t("acct.confirmBody", { number: numberLines(number) }), [
         { label: t("acct.confirm"), value: true, primary: true }, { label: t("acct.cancel"), value: false }]);
     if (!ok) return false;
     try {
-        await endorseDevice(session, device);
+        await endorseDevice(session, device, number);
     } catch (error) {
         toast(t("common.error", { error: error.message }), "warn");
         return false;
@@ -69,27 +93,36 @@ export async function confirmFlow(session, device) {
 }
 
 /**
- * One row of You → Devices. self is this device's entry (its confirmed
- * flag decides whether it may confirm others and copy history).
+ * One row of You → Devices. canVouch: this device is confirmed itself, as far as
+ * it can check, so it may confirm others and copy history. number shows only
+ * after a click, and never on a new device: the user must not mistake it for
+ * the number of the device in hand.
  */
-export function deviceRow(session, device, { self, refresh, revokeButton }) {
-    const canVouch = !!self?.confirmed;
+export function deviceRow(session, device, { canVouch, refresh, revokeButton, number }) {
+    const self = isThisDevice(session, device), twice = self && !device.current && device.device_id !== session.deviceID;
+    if (self) canVouch = false;
+    if (self) revokeButton = null;
     const actions = [
         h("button", { class: "btn", type: "button", "aria-label": t("acct.renameNamed", { name: device.name }), onclick: async () => { if (await renameFlow(session, device)) refresh(); } }, t("acct.rename")),
     ];
     if (canVouch && needsConfirmation(device)) {
         actions.push(h("button", { class: "btn btn-primary", type: "button", "aria-label": t("acct.confirmNamed", { name: device.name }), onclick: async () => { if (await confirmFlow(session, device)) refresh(); } }, t("acct.confirm")));
     }
-    if (canVouch && device.confirmed && !device.current && !device.revoked_at) {
+    if (canVouch && device.confirmed && !device.otherKey && !device.current && !device.revoked_at) {
         actions.push(h("button", { class: "btn", type: "button", "aria-label": t("acct.copyNamed", { name: device.name }), onclick: () => historyFlow(session, device) }, t("acct.copyHistory")));
     }
     if (revokeButton) actions.push(revokeButton);
+    if (canVouch && number && !device.current && !needsConfirmation(device)) {
+        actions.push(h("button", { class: "btn", type: "button", "aria-label": t("acct.compareNamed", { name: device.name }), onclick: () =>
+            sheet(t("acct.compareNamed", { name: device.name }), t("acct.compareBody", { number: numberLines(number) }), [{ label: t("acct.close"), value: true }]) }, t("acct.compare")));
+    }
     return h("li", { class: "acct-device" },
         h("div", { class: "row" },
             h("span", { class: "row-main" },
                 h("span", { class: "row-title" }, device.name),
-                h("span", { class: "row-sub" }, [t(`settings.kind.${device.kind}`), device.current ? t("settings.current") : null, device.first_device ? t("settings.firstDevice") : null].filter(Boolean).join(" · ")),
-                h("span", { class: "row-sub mono" }, device.fingerprint),
+                h("span", { class: "row-sub" }, [device.kind ? t(`settings.kind.${device.kind}`) : null, device.current ? t("settings.current") : null, device.first_device ? t("settings.firstDevice") : null].filter(Boolean).join(" · ")),
+                twice ? h("p", { class: "error", role: "alert" }, t("acct.listedTwice")) : null,
+                device.otherKey ? h("p", { class: "error", role: "alert" }, t("acct.otherKey")) : null,
                 needsConfirmation(device) ? h("span", { class: "row-sub acct-warning" }, t("acct.unconfirmed")) : null,
                 device.expiry_warned_at ? h("span", { class: "row-sub acct-warning" }, t("settings.expiry", { date: new Date((device.last_seen_at + 180 * 86400) * 1000).toLocaleDateString() })) : null)),
         h("div", { class: "acct-row-actions" }, actions));
@@ -123,9 +156,16 @@ export async function backupFlow() {
 
 /** The devices list with rename, confirm, history copy and the given revoke buttons. */
 export async function renderDeviceList(session, list, { revokeButton, refresh }) {
-    const { devices, passkeys } = await listDevices(session.conn);
-    const self = devices.find(d => d.current);
-    list.replaceChildren(...devices.map(device => deviceRow(session, device, { self, refresh, revokeButton: revokeButton(device) })));
+    const { devices: listed, passkeys } = await listDevices(session.conn);
+    const own = await app.dm?.devicesOf(session.uniqueID, { refresh: true }).catch(() => null);
+    const checked = !!own?.devices.some(d => d.deviceID === session.deviceID);
+    const devices = checked ? checkedDevices(own, listed) : listed;
+    const numbers = await Promise.all(devices.map(device => numberOf(session, device)));
+    const ownWrong = devices.length > 0 && !ownDeviceListed(session, devices);
+    // A phone linked by typed code cannot check signatures: say why it offers less.
+    const reason = !checked && !ownWrong && session.uniqueID && app.dm ? [h("li", { class: "acct-device" }, h("p", { class: "hint" }, t("acct.notTrustedHere")))] : [];
+    const warning = ownWrong ? [h("li", { class: "acct-device" }, h("p", { class: "error", role: "alert" }, t("acct.ownKeyWrong")))] : [];
+    list.replaceChildren(...warning, ...reason, ...devices.map((device, i) => deviceRow(session, device, { canVouch: checked && !ownWrong, refresh, revokeButton: revokeButton(device), number: numbers[i] })));
     return { devices, passkeys };
 }
 

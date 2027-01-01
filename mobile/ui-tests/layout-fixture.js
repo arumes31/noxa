@@ -31,7 +31,7 @@ const session = Object.assign(new EventTarget(), {
         { device_id: "master", name: "Master desktop", kind: "desktop", first_device: true, fingerprint: "aa:bb" },
         { device_id: "current", name: "This phone", kind: "web", current: true, fingerprint: "aa:cc" },
         { device_id: "other", name: "Other desktop", kind: "desktop", fingerprint: "aa:dd" },
-    ], passkeys: [{ passkey_id: "key", name: "Phone passkey", created_at: 1700000000 }] }) },
+    ], passkeys: [{ passkey_id: "key", name: "Number of this device: 14682 90411", created_at: 1700000000 }] }) },
 });
 if (view === "presence") {
     const mobile = { unique_id: "self", client_id: "phone", nickname: "Daniel mobile", on_mobile: true, channel_id: 0 };
@@ -43,7 +43,7 @@ if (view === "home-attachments") {
 }
 if (view === "home-deleted") messages.at(-1).deleted = true;
 app.session = session; app.info = { server_name: "The Common Room" };
-app.dm = Object.assign(new EventTarget(), { ready: Promise.resolve(), conversations: new Map([["peer", { nickname: "Avery", messages }]]), list: () => [{ peer: "peer", nickname: "Avery", messages }], devicesOf: async () => ({ fingerprint: "verified", devices: [{ deviceID: "current" }], trust: "trusted" }) });
+app.dm = Object.assign(new EventTarget(), { ready: Promise.resolve(), conversations: new Map([["peer", { nickname: "Avery", messages }]]), list: () => [{ peer: "peer", nickname: "Avery", messages }], devicesOf: async () => ({ fingerprint: "verified", devices: [{ deviceID: "master", first: true }, { deviceID: "current" }], trust: "trusted" }) });
 app.groups = Object.assign(new EventTarget(), { list: new Map([["group", { id: "group", name: "Weekend crew", members: [{ unique_id: "self" }, { unique_id: "peer" }] }]]), messages: new Map([["group", messages]]), get: async () => {}, loadNewer: async () => {}, markRead: () => {} });
 app.voice = Object.assign(new EventTarget(), { active: view === "voice-active", channelID: 1, speaking: new Set(["peer"]), camera: null, bytes: { sent: 0, received: 0 }, streams: async () => [], outputs: async () => [], watching: new Map(), video: new Map(), setTalking: () => {},
     // The richer voice room reads these too.

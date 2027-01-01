@@ -46,8 +46,8 @@ use noxa_client::security::logrotate::{
     DailyLogCache, DailyLogWriter, PRUNE_CHECK_BYTES, is_rotated_log_name,
 };
 use noxa_client::security::safety_qr::{
-    SAFETY_QR_SCHEME_PAIRWISE, safety_account_digest, safety_number, safety_qr_image,
-    safety_qr_payload,
+    SAFETY_QR_SCHEME_PAIRWISE, device_number, safety_account_digest, safety_number,
+    safety_qr_image, safety_qr_payload,
 };
 use noxa_client::security::session_helpers::{
     PositionalInput, build_lobby_privacy_request, check_lobby_privacy_precondition,
@@ -1218,6 +1218,13 @@ fn safety_qr_payload_digest_and_png_rendering() {
     let fooled = safety_number(&alice_uid, &alice, &bob_uid, &foreign).unwrap();
     assert_eq!(fooled.0, text(&vector["foreign_number"]));
     assert_eq!(safety_number(&alice_uid, &alice, &bob_uid, ""), None);
+    for (key, number) in [
+        (&vector["bob"]["signing_key"], "bob_device_number"),
+        (&vector["foreign_signing_key"], "foreign_device_number"),
+    ] {
+        let key: [u8; 32] = hex::decode(text(key)).unwrap().try_into().unwrap();
+        assert_eq!(device_number(&key), text(&vector[number]));
+    }
     assert_eq!(safety_number(&alice_uid, &alice, "a|b", &bob), None);
 
     let url = safety_qr_image(&format!("noxa-sn:v1:k:me:peer:{}", "ab".repeat(32))).unwrap();

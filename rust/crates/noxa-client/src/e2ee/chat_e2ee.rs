@@ -45,8 +45,8 @@ use super::devices::{
     build_activity_request, build_cancel_device_link_request, build_confirm_device_request,
     build_create_link_request, build_decide_device_link_request, build_device_link_view,
     build_list_devices_request, build_publish_key_claim_request, build_rename_device_request,
-    build_report_read_request, build_signed_revoke_request, mark_trusted_devices,
-    mark_unconfirmed_devices, process_device_event, resolve_revoke_signing_key,
+    build_report_read_request, build_signed_revoke_request, hidden_key_revoke_error,
+    mark_trusted_devices, mark_unconfirmed_devices, process_device_event,
 };
 use super::dm_binding::{is_self_device_trusted, send_chat_with_key_retry_ops};
 use super::dm_changes::{
@@ -2908,24 +2908,22 @@ impl E2eeController {
             .ok_or_else(|| "invalid device response".to_owned())
     }
 
-    /// Returns the verified 32-byte signing key of `device_id` (excluding the
-    /// account identity root key) (`verifiedOwnDeviceKey`).
-    #[must_use]
-    pub fn verified_own_device_key(&self, device_id: &str) -> Option<[u8; 32]> {
+    /// The verified entry of `device_id`, unless it holds the account identity
+    /// key itself (`verifiedOwnDeviceKey`).
+    fn verified_own_device(&self, device_id: &str) -> Option<DmTrustedDevice> {
         let st = self.state();
         let identity = st.identity?;
         let root = load_public_key(&identity.public_key).ok()?;
-        let devices = self.dm_device_list(&st.unique_id, false).ok()?;
+        let devices = self.dm_device_list(&st.unique_id, true).ok()?;
         devices
             .into_iter()
             .find(|d| d.device_id == device_id && !d.first && d.signing != root)
-            .map(|d| d.signing)
     }
 
     /// Revokes one of this account's devices with a signed revocation when
     /// possible and records it locally (`revokeOwnDevice`).
     pub fn revoke_own_device(&self, device_id: &str) -> Result<(), String> {
-        let signing = self.verified_own_device_key(device_id);
+        let verified = self.verified_own_device(device_id);
         let st = self.state();
         let identity = self.require_identity()?;
         let fresh_list = if !st.unique_id.is_empty() && !st.device_id.is_empty() {
@@ -2936,17 +2934,24 @@ impl E2eeController {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let (req, listed) = build_signed_revoke_request(
+        let (req, differs) = build_signed_revoke_request(
             &st.unique_id,
             &st.device_id,
             device_id,
             fresh_list.as_deref(),
+            verified.as_ref(),
             &identity,
             now_unix,
         )?;
-        let resolved_signing = resolve_revoke_signing_key(signing, &listed)?;
-        let _ = self.device_request(&req)?;
-        self.persist_own_device_revocation(device_id, resolved_signing.as_ref())
+        let signing = verified.map(|d| d.signing);
+        if let Err(err) = self.device_request(&req) {
+            if !differs {
+                return Err(err);
+            }
+            self.persist_own_device_revocation(device_id, signing.as_ref())?;
+            return Err(hidden_key_revoke_error(&err));
+        }
+        self.persist_own_device_revocation(device_id, signing.as_ref())
     }
 
     /// Durably records a locally initiated own-device revocation and forwards

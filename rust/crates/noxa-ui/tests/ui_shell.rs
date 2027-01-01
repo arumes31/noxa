@@ -599,6 +599,7 @@ fn headless_renders_workspace_10k_messages_dm_stage_and_all_modals() {
         fingerprint: "ED25519:abcd1234".to_owned(),
         is_current: false,
         verified: true,
+        other_key: true,
         last_seen: "Just now".to_owned(),
     });
     state.dialog = DialogState::Settings;
@@ -2788,6 +2789,13 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         last_seen: "just now".to_owned(),
         is_current: false,
         verified: false,
+        other_key: false,
+    });
+    state.settings_draft.linked_devices.push(LinkedDeviceEntry {
+        device_id: "this-device".to_owned(),
+        is_current: true,
+        verified: true,
+        ..Default::default()
     });
 
     // 1. All 8 Gaming Overlay anchor slots produce valid settings
@@ -2845,7 +2853,7 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
     };
     assert!(validate_settings(&bad_dnd).is_err());
 
-    // 3. Devices & E2EE Trust "Safety #" -> "Mark Verified" verifies device, NOT active call, and returns to Settings
+    // 3. Devices & E2EE Trust "Compare number" -> "Mark Verified" verifies device, NOT active call, and returns to Settings
     state.settings_draft.active_tab = SettingsTab::DevicesE2eeTrust;
     state.dialog = DialogState::Settings;
     let _ = run_shell_frame(
@@ -2862,7 +2870,7 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         raw_input_sized(1400.0, 900.0),
         0.016,
     );
-    let sn_btn = find_ak_node_rect(&out, "Safety #").expect("Device Safety # button");
+    let sn_btn = find_ak_node_rect(&out, "Compare number").expect("Device Safety # button");
     let _ = click_at(
         &ctx,
         &mut shell,
@@ -5553,15 +5561,30 @@ fn a_wrong_key_for_this_device_is_a_warning_and_stops_every_comparison() {
     let mut state = sample_workspace_state(2);
     state.dialog = DialogState::Settings;
     state.settings_draft.active_tab = SettingsTab::DevicesE2eeTrust;
-    state.settings_draft.linked_devices = vec![LinkedDeviceEntry {
-        device_id: "phone".to_owned(),
-        label: "Phone".to_owned(),
-        fingerprint: "ABCD-1234".to_owned(),
+    let own = LinkedDeviceEntry {
+        device_id: "this-device".to_owned(),
+        is_current: true,
         ..Default::default()
-    }];
+    };
+    state.settings_draft.linked_devices = vec![
+        LinkedDeviceEntry {
+            device_id: "phone".to_owned(),
+            label: "Phone".to_owned(),
+            fingerprint: "ABCD-1234".to_owned(),
+            ..Default::default()
+        },
+        own,
+    ];
+    state.settings_draft.own_device_number = "1111 2222 3333 4444 5555".to_owned();
     let warning = "Warning: the server does not list this device with its real key. Somebody may be trying to read your messages. No device can be confirmed until this is solved. The real number of this device is 1111-2222. Reconnect and open this page again. If the warning stays, do not write private messages on this server and ask its administrator in another way.";
-    for number in [None, Some("1111-2222".to_owned())] {
+    // A new device compares nothing either: it would show a foreign number.
+    for (number, confirmed) in [
+        (None, true),
+        (None, false),
+        (Some("1111-2222".to_owned()), true),
+    ] {
         let warned = number.is_some();
+        state.settings_draft.linked_devices[1].verified = confirmed;
         state.settings_draft.own_key_warning = number;
         let mut frame = || {
             run_shell_frame(
@@ -5575,8 +5598,53 @@ fn a_wrong_key_for_this_device_is_a_warning_and_stops_every_comparison() {
         let _ = frame();
         let (out, _) = frame();
         assert_eq!(find_ak_node_rect(&out, warning).is_some(), warned);
-        assert_eq!(find_ak_node_rect(&out, "Safety #").is_none(), warned);
+        let compares = find_ak_node_rect(&out, "Compare number").is_some();
+        assert_eq!(compares, confirmed && !warned);
+        // Only this device's own number is visible, never one of the list.
+        assert!(find_ak_node_rect(&out, "Number of this device").is_some());
+        assert!(find_ak_node_rect(&out, "1111 2222 3333 4444\n5555").is_some());
+        assert!(find_ak_node_rect(&out, "ABCD-1234").is_none());
     }
+}
+
+#[test]
+fn a_device_listed_with_another_key_can_be_compared_but_never_confirmed() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::DevicesE2eeTrust;
+    let device = |id: &str| LinkedDeviceEntry {
+        device_id: id.to_owned(),
+        label: id.to_owned(),
+        fingerprint: "ABCD-1234".to_owned(),
+        ..Default::default()
+    };
+    state.settings_draft.linked_devices = vec![
+        LinkedDeviceEntry {
+            is_current: true,
+            verified: true,
+            ..device("desktop")
+        },
+        LinkedDeviceEntry {
+            other_key: true,
+            ..device("phone")
+        },
+    ];
+    let size = (1400.0, 900.0);
+    let frame = |shell: &mut NoxaUiShell, state: &mut UiState| {
+        let _ = run_shell_frame(&ctx, shell, state, raw_input_sized(size.0, size.1), 0.5);
+        run_shell_frame(&ctx, shell, state, raw_input_sized(size.0, size.1), 0.5).0
+    };
+    let out = frame(&mut shell, &mut state);
+    let warning = "Warning: the server lists another key for this device than the one your account confirmed. Compare its number first. If it is the same, the device is fine and the server is wrong. Revoke the device only if its number differs.";
+    assert!(find_ak_node_rect(&out, warning).is_some());
+    let compare = find_ak_node_rect(&out, "Compare number").expect("Compare number");
+    let _ = click_at(&ctx, &mut shell, &mut state, compare.center(), size);
+    let out = frame(&mut shell, &mut state);
+    assert!(find_ak_node_rect(&out, "ABCD-1234").is_some());
+    assert!(find_ak_node_rect(&out, "Mark Verified").is_none());
 }
 
 #[test]

@@ -34,19 +34,19 @@ use noxa_client::e2ee::{
     RequestFailure, RevocationNoticeTracker, ScopeDecryptWork, ScopeKeyStore, SignedRevocationPin,
     SignedRevocationsStore, apply_device_revocations, apply_dm_change_entry,
     apply_ratchet_disappearing_entry, build_confirm_device_request, build_dm_copies,
-    build_history_chunks, build_secure_webrtc_offer, call_media_target_allowed,
-    check_call_media_key_target, check_media_key_target, connected_host, contact_safety_number,
-    dm_enc_state, dm_export_messages, dm_history_apply_change_with, dm_history_key,
-    encrypt_failure, generate_keypair, history_messages_since, is_canonical_uuid,
-    is_offered_disappear_option, mark_unconfirmed_devices, media_e2ee_status, media_e2ee_supported,
+    build_history_chunks, build_secure_webrtc_offer, build_signed_revoke_request,
+    call_media_target_allowed, check_call_media_key_target, check_media_key_target, connected_host,
+    contact_safety_number, device_key_number, device_label, dm_enc_state, dm_export_messages,
+    dm_history_apply_change_with, dm_history_key, encrypt_failure, generate_keypair,
+    history_messages_since, is_canonical_uuid, is_offered_disappear_option, listed_keys,
+    mark_trusted_devices, mark_unconfirmed_devices, media_e2ee_status, media_e2ee_supported,
     media_key_event_from_control, media_key_status_line, normalize_dm_encryption,
     open_device_copy_with, open_dm, open_file, open_file_limited, open_history_chunk, open_scope,
     own_device_listed, own_direct_message_protocol, parse_device_x25519,
     process_received_dm_change, ratchet_body_disappearing, ratchet_chat_body_with, read_dm_pin,
-    record_dm_change, reopen_redaction_for_late_edit, resolve_revoke_signing_key, same_host,
-    seal_channel_key_anonymous, seal_dm, seal_file, seal_scope,
-    sealed_attachment_size_for_plaintext, secretbox_seal, send_media_key_with,
-    transferable_legacy_entry, transferable_ratchet_entry, unseal_channel_key,
+    record_dm_change, reopen_redaction_for_late_edit, same_host, seal_channel_key_anonymous,
+    seal_dm, seal_file, seal_scope, sealed_attachment_size_for_plaintext, secretbox_seal,
+    send_media_key_with, transferable_legacy_entry, transferable_ratchet_entry, unseal_channel_key,
     valid_claimed_device_keys, verify_dm_devices, verify_olm_bundle_evidence, verify_olm_claim,
     verify_reserved_claim, without_own_revoked_devices, without_pinned_revocations,
 };
@@ -1228,6 +1228,35 @@ fn device_linking_sas_approval_binding_and_confirmation() {
         .is_err()
     );
 
+    // The server marks another device as this one, though with the real key.
+    let own = DeviceInfo {
+        device_id: "dev-desktop".to_owned(),
+        ed25519_public: me.public_key.clone(),
+        current: true,
+        ..Default::default()
+    };
+    let own = [own];
+    let own_device_listed =
+        |own: &[DeviceInfo], id, key| own_device_listed(own, id, key, &me.x25519_public().unwrap());
+    assert!(own_device_listed(&own, "dev-desktop", &me.public_key));
+    assert!(!own_device_listed(&own, "", &me.public_key));
+    assert!(!own_device_listed(&own, "phone-1", &me.public_key));
+    assert!(!own_device_listed(&own, "dev-desktop", &phone_ed));
+    let mut other_encryption_key = own.clone();
+    other_encryption_key[0].x25519_public = other_x.clone();
+    assert!(!own_device_listed(
+        &other_encryption_key,
+        "dev-desktop",
+        &me.public_key
+    ));
+
+    assert_eq!(device_label(" iPhone 15\u{202e}\n "), "iPhone 15");
+    assert_eq!(device_label("12345 1234\u{ff15}"), "••••• •••••");
+    assert_eq!(device_label(&"x".repeat(99)).len(), 64);
+    assert_eq!(device_label("14682"), "•••••");
+    assert_eq!(device_label("Pixel 2024"), "Pixel 2024");
+    assert_eq!(device_label("146\u{115f}\u{fe0f}82"), "•••••");
+
     // mark_unconfirmed_devices flags unconfirmed only when self is trusted.
     let mut views = vec![
         DeviceView {
@@ -1257,6 +1286,23 @@ fn device_linking_sas_approval_binding_and_confirmation() {
     mark_unconfirmed_devices(&mut views, "dev-desktop", &trusted);
     assert!(!views[0].needs_confirm);
     assert!(views[1].needs_confirm);
+    // The number is the one of the signed key, though the server lists another.
+    mark_trusted_devices(&mut views, &trusted);
+    assert!(!views[0].trusted && views[0].number.is_empty());
+    let signed = DmTrustedDevice {
+        device_id: "phone-1".to_owned(),
+        first: false,
+        ..trusted[0].clone()
+    };
+    views[1].info.ed25519_public = phone_ed.clone();
+    views[1].info.x25519_public = phone_x.clone();
+    mark_trusted_devices(&mut views, std::slice::from_ref(&signed));
+    assert!(views[1].other_key && !views[1].trusted);
+    assert_eq!(views[1].number, device_key_number(&me.public_key));
+    assert_eq!(
+        listed_keys(&views[1].info),
+        Some((signed.signing, signed.x25519))
+    );
 
     // Unsupported server returns ERR_DEVICES_UNSUPPORTED.
     ctrl.update_state(|st| st.supports_devices = false);
@@ -1391,8 +1437,40 @@ fn own_and_signed_device_revocations_filter_relisted_keys_and_chain_approvers() 
     let list = ctrl.dm_device_list(&own_uid, true).unwrap();
     assert_eq!(list.len(), 3);
 
-    // Mismatched listing key refuses revoke.
-    assert!(resolve_revoke_signing_key(Some(phone_signing), &tablet_ed).is_err());
+    // The server lists another key for the phone than the signed one: the
+    // revocation names the signed key, else that one would stay valid.
+    let listed =
+        [("dev-desktop", &me.public_key), ("phone", &tablet_ed)].map(|(id, key)| DeviceInfo {
+            device_id: id.to_owned(),
+            first_device: id == "dev-desktop",
+            ed25519_public: key.clone(),
+            x25519_public: phone_x_b64.clone(),
+            ..Default::default()
+        });
+    let signed_phone = list.iter().find(|d| d.device_id == "phone");
+    for (verified, named, differs) in [(signed_phone, &phone_ed, true), (None, &tablet_ed, false)] {
+        let built = build_signed_revoke_request(
+            &own_uid,
+            "dev-desktop",
+            "phone",
+            Some(&listed),
+            verified,
+            &me,
+            100,
+        );
+        let (req, other) = built.unwrap();
+        assert_eq!(other, differs);
+        let transcript = device_revocation_transcript(
+            &own_uid,
+            "dev-desktop",
+            "phone",
+            named,
+            &phone_x_b64,
+            100,
+            DEVICE_REVOCATION_REASON_USER,
+        );
+        verify_challenge(&me.public_key, &transcript, &req.signature).unwrap();
+    }
 
     // Revoke phone locally -> phone AND tablet (approved by phone!) are both dropped,
     // AND phone relisted under a new ID "phone-2" is STILL dropped by signing key!
@@ -3257,7 +3335,7 @@ fn a_missing_key_of_this_device_passes_only_when_every_key_is_missing() {
             ..Default::default()
         })
     };
-    let listed = |rows: &[DeviceInfo], id| own_device_listed(rows, id, &own);
+    let listed = |rows: &[DeviceInfo], id| own_device_listed(rows, id, &own, &[0; 32]);
     assert!(listed(&list(&own, &phone), "desktop"));
     assert!(listed(&list("", ""), "desktop"));
     assert!(!listed(&list("", &phone), "desktop"));

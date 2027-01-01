@@ -19,7 +19,7 @@ import "./settings-sections.js";
 import { dmPrivacySettings } from "./dm-settings.js";
 import "./chat-settings.js";
 
-import { backupFlow, renderDeviceList, serversSection } from "./devices.js";
+import { backupFlow, ownNumberBlock, renderDeviceList, serversSection } from "./devices.js";
 
 export async function offerPasskey() {
     if (!passkeysSupported() || !app.session) return;
@@ -158,7 +158,13 @@ export function renderYou(root) {
             const result = await renderDeviceList(session, list, { refresh, revokeButton: device => device.current || device.first_device ? null : h("button", { class: "btn btn-danger", onclick: async () => {
                 const ok = await sheet(t("settings.revoke"), device.name, [{ label: t("settings.revoke"), value: true, danger: true }, { label: t("link.cancel"), value: false }]);
                 if (!ok) return;
-                await revokeDevice(session, device.device_id).catch(e => toast(e.message, "warn"));
+                try {
+                    await revokeDevice(session, device, app.dm);
+                } catch (e) {
+                    const known = { keys_changed: "acct.revokeKeysChanged", revoke_refused: "acct.revokeRefused", revoke_shared: "acct.revokeShared", own_device: "acct.listedTwice" }[e.code];
+                    if (known) await sheet(t("settings.revoke"), t(known, { error: e.message }), [{ label: t("acct.close"), value: true, primary: true }]);
+                    else toast(e.message, "warn");
+                }
                 refresh();
             } }, t("settings.revoke")) });
             passkeys.replaceChildren(...(result.passkeys || []).map(key => h("li", { class: "row" },
@@ -175,6 +181,8 @@ export function renderYou(root) {
     root.replaceChildren(h("section", { class: "screen" },
         header(t("settings.title")),
         h("div", { class: "screen-body" },
+            // Before any text from the server, so that none can stand in for it.
+            ownNumberBlock(session),
             profile.card,
             guest ? null : adminEntry(session),
             h("p", { class: "section-label" }, t("contacts.title")),

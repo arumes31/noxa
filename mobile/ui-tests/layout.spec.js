@@ -15,6 +15,10 @@ for (const width of [320, 390, 1440]) {
             }
             if (view === "voice") await expect(page.getByRole("button", { name: "Lobby", exact: true })).toHaveCount(0);
             if (view === "you") {
+                // The device's own number comes before everything the server wrote.
+                await expect(page.locator(".screen-body > *").first()).toHaveAccessibleName("Number of this device");
+                await expect(page.locator(".screen")).toContainText("Number of this device: ••••• •••••");
+                await expect(page.locator(".screen")).not.toContainText("14682");
                 // Every device can be renamed; only other, non-master devices can be signed out.
                 await expect(page.locator("li").filter({ hasText: "Other desktop" }).getByRole("button", { name: "Sign out", exact: true })).toHaveCount(1);
                 await expect(page.locator("li").filter({ hasText: "Master desktop" }).getByRole("button", { name: "Sign out", exact: true })).toHaveCount(0);

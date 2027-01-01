@@ -27,7 +27,7 @@ use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::identity::Identity;
-use crate::security::safety_qr::safety_qr_image;
+use crate::security::safety_qr::{device_number, safety_qr_image};
 
 use super::dm_devices::{DmTrustedDevice, parse_device_x25519};
 
@@ -67,10 +67,15 @@ pub struct DeviceLinkView {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DeviceView {
     pub info: DeviceInfo,
+    /// The number to compare, from the listed signing key ([`device_key_number`]).
+    pub number: String,
     pub needs_confirm: bool,
     /// Set by [`mark_trusted_devices`]: a signature of this account covers
     /// exactly the listed keys. Never taken from the server's own flags.
     pub trusted: bool,
+    /// Set by [`mark_trusted_devices`]: this account signed another key for this
+    /// device than the server lists. `info` then carries the signed keys.
+    pub other_key: bool,
 }
 
 /// Device event plus locally derived SAS and fingerprint (`deviceEventView`).
@@ -368,11 +373,36 @@ pub fn mark_unconfirmed_devices(
     }
 }
 
+/// The signing and encryption key a listing carries for a device, if both are usable.
+#[must_use]
+pub fn listed_keys(device: &DeviceInfo) -> Option<([u8; 32], [u8; 32])> {
+    let signing = load_public_key(&device.ed25519_public).ok()?;
+    Some((signing, parse_device_x25519(&device.x25519_public)?))
+}
+
+/// The keys of a verified device as the wire carries them (PEM and base64).
+fn device_key_texts(device: &DmTrustedDevice) -> (String, String) {
+    let signing = BASE64_STD.encode(device.signing);
+    let pem = format!("-----BEGIN PUBLIC KEY-----\n{signing}\n-----END PUBLIC KEY-----\n");
+    (pem, BASE64_STD.encode(device.x25519))
+}
+
 /// Flags devices in `views` whose listed signing and encryption keys are the
-/// ones `trusted` verified for that device ID.
+/// ones `trusted` verified for that device ID. When the server lists others, the
+/// view gets the verified ones, which receive the messages.
 pub fn mark_trusted_devices(views: &mut [DeviceView], trusted: &[DmTrustedDevice]) {
     for v in views.iter_mut() {
-        let d = &v.info;
+        let d = &mut v.info;
+        if let Some(t) = trusted.iter().find(|t| t.device_id == d.device_id)
+            && !d.current
+            && !d.ed25519_public.is_empty()
+            && listed_keys(d) != Some((t.signing, t.x25519))
+        {
+            v.other_key = true;
+            v.number = device_number(&t.signing);
+            (d.ed25519_public, d.x25519_public) = device_key_texts(t);
+            continue;
+        }
         v.trusted = d.revoked_at == 0
             && trusted.iter().any(|t| {
                 t.device_id == d.device_id
@@ -383,11 +413,16 @@ pub fn mark_trusted_devices(views: &mut [DeviceView], trusted: &[DmTrustedDevice
 }
 
 /// Whether `list` shows the device `own_id` exactly once and with this
-/// device's real signing key. The list's own `current` flag proves nothing.
+/// device's real keys. The list's own `current` flag proves nothing.
 /// Old servers share no signing key of any device; nothing can be confirmed
 /// there, so their lists pass.
 #[must_use]
-pub fn own_device_listed(list: &[DeviceInfo], own_id: &str, own_ed25519: &str) -> bool {
+pub fn own_device_listed(
+    list: &[DeviceInfo],
+    own_id: &str,
+    own_ed25519: &str,
+    own_x25519: &[u8; 32],
+) -> bool {
     if list.iter().all(|d| d.ed25519_public.is_empty()) {
         return true;
     }
@@ -395,8 +430,43 @@ pub fn own_device_listed(list: &[DeviceInfo], own_id: &str, own_ed25519: &str) -
     let (false, Some(own), None) = (own_id.is_empty(), own.next(), own.next()) else {
         return false;
     };
-    load_public_key(&own.ed25519_public)
-        .is_ok_and(|listed| load_public_key(own_ed25519).is_ok_and(|real| listed == real))
+    (own.x25519_public.is_empty()
+        || parse_device_x25519(&own.x25519_public).as_ref() == Some(own_x25519))
+        && load_public_key(&own.ed25519_public)
+            .is_ok_and(|listed| load_public_key(own_ed25519).is_ok_and(|real| listed == real))
+}
+
+/// A device name from the server as it may be shown: short, without control or
+/// invisible characters, and with its digits hidden when there are more than
+/// eight, or five in a row, so that it cannot pass for (part of) a device
+/// number. The same as `shownName` of the web app.
+#[must_use]
+pub fn device_label(name: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            // Default_Ignorable_Code_Point, line separators and annotations.
+            || matches!(u32::from(c), 0xAD | 0x34F | 0x61C | 0x115F..=0x1160 | 0x17B4..=0x17B5
+                | 0x180B..=0x180F | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0x3164
+                | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
+    };
+    let name: String = name.chars().filter(|&c| !hidden(c)).collect();
+    let name: String = name.trim().chars().take(64).collect();
+    let longest_run = name
+        .split(|c: char| !c.is_numeric())
+        .map(|run| run.chars().count());
+    if name.chars().filter(|c| c.is_numeric()).count() > 8 || longest_run.max() >= Some(5) {
+        return name.replace(char::is_numeric, "•");
+    }
+    name
+}
+
+/// The number the user compares for a device, or empty without a usable key.
+#[must_use]
+pub fn device_key_number(ed25519_public: &str) -> String {
+    load_public_key(ed25519_public)
+        .map(|key| device_number(&key))
+        .unwrap_or_default()
 }
 
 /// Builds a `DeviceActionEndorse` request after re-verifying the target device
@@ -474,42 +544,52 @@ pub fn build_confirm_device_request(
 }
 
 /// Builds a signed (when possible) or unsigned `DeviceActionRevoke` request
-/// from `fresh_list`, returning `(request, listed_ed25519_public)`
-/// (`signedRevokeRequest`).
+/// (`signedRevokeRequest`). The signature names the keys `verified` has, the
+/// device's entry in the list this client checked, and only without one those
+/// the server lists: what is not named stays valid. Returns the request and
+/// whether the server lists other keys than `verified`.
 pub fn build_signed_revoke_request(
     principal: &str,
     self_device: &str,
     device_id: &str,
     fresh_list: Option<&[DeviceInfo]>,
+    verified: Option<&DmTrustedDevice>,
     identity: &Identity,
     now_unix: i64,
-) -> Result<(DeviceRequest, String), String> {
+) -> Result<(DeviceRequest, bool), String> {
     let mut req = DeviceRequest {
         action: DEVICE_ACTION_REVOKE.to_owned(),
         device_id: device_id.to_owned(),
         ..Default::default()
     };
     if principal.is_empty() || self_device.is_empty() {
-        return Ok((req, String::new()));
+        return Ok((req, false));
     }
     let list = fresh_list.ok_or_else(|| "device list required".to_owned())?;
-    let target = list
-        .iter()
-        .find(|d| d.device_id == device_id)
-        .ok_or_else(|| "device not found".to_owned())?;
+    let listed = list.iter().find(|d| d.device_id == device_id);
+    let (ed25519, x25519) = match (verified, listed) {
+        (Some(v), _) => device_key_texts(v),
+        (None, Some(d)) => (d.ed25519_public.clone(), d.x25519_public.clone()),
+        (None, None) => return Err("device not found".to_owned()),
+    };
+    let differs = verified.is_some_and(|v| {
+        listed.is_none_or(|d| {
+            !d.ed25519_public.is_empty() && listed_keys(d) != Some((v.signing, v.x25519))
+        })
+    });
     let self_info = list.iter().find(|d| d.device_id == self_device);
-    let can_sign = self_info.is_some_and(|s| s.first_device || s.confirmed)
-        && !target.ed25519_public.is_empty()
-        && valid_claimed_device_keys(&target.ed25519_public, &target.x25519_public);
+    let can_sign = (verified.is_some() || self_info.is_some_and(|s| s.first_device || s.confirmed))
+        && !ed25519.is_empty()
+        && valid_claimed_device_keys(&ed25519, &x25519);
     if !can_sign {
-        return Ok((req, target.ed25519_public.clone()));
+        return Ok((req, differs));
     }
     let transcript = device_revocation_transcript(
         principal,
         self_device,
         device_id,
-        &target.ed25519_public,
-        &target.x25519_public,
+        &ed25519,
+        &x25519,
         now_unix,
         DEVICE_REVOCATION_REASON_USER,
     );
@@ -518,26 +598,29 @@ pub fn build_signed_revoke_request(
         .to_vec();
     req.signature = signature;
     req.revoked_at = now_unix;
-    Ok((req, target.ed25519_public.clone()))
+    Ok((req, differs))
 }
 
-/// Verifies that the verified signing key (if any) matches the target key in
-/// `listed_ed25519` before executing a revoke (`revokeOwnDevice` guard).
-pub fn resolve_revoke_signing_key(
-    verified_signing: Option<[u8; 32]>,
-    listed_ed25519: &str,
-) -> Result<Option<[u8; 32]>, String> {
-    match load_public_key(listed_ed25519) {
-        Err(_) => Ok(None),
-        Ok(target) => {
-            if let Some(verified) = verified_signing
-                && target != verified
-            {
-                return Err("the device list changed while revoking; try again".to_owned());
-            }
-            Ok(verified_signing)
-        }
-    }
+/// The error when the server did not confirm the revocation of a device whose
+/// key it hides; this desktop has recorded it anyway.
+#[must_use]
+pub fn hidden_key_revoke_error(err: &str) -> String {
+    format!(
+        "This desktop no longer sends to the device, but the server did not confirm the \
+         revocation ({err}). Your contacts and your other devices may still send to it. Tell them."
+    )
+}
+
+/// The error when the server did not confirm the revocation of a device that
+/// has the account's own key, as this desktop itself does.
+#[must_use]
+pub fn shared_key_revoke_error(err: &str) -> String {
+    format!(
+        "It was not cut off ({err}). This device has the key that all computers of your account \
+         share, so nothing can block it alone and your private messages still go to it. If it is \
+         lost or stolen, use a new identity. If you do not know it, the server may have listed \
+         this computer twice."
+    )
 }
 
 /// Builds a `DeviceActionLinkDecide` request, signing approval and (when

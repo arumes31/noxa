@@ -18,6 +18,11 @@
 .acct-device { border-bottom: 1px solid var(--border); }
 .acct-device:last-child { border-bottom: 0; }
 .acct-warning { color: var(--amber); }
+/* Nobody can compare a number that is cut off. */
+.device-number { white-space: pre-line; overflow-wrap: anywhere; }
+.own-number { margin-bottom: 10px; }
+.own-number h2, .own-number p { margin: 0; }
+.own-number-value { margin: 6px 0; font-size: 1.05rem; color: var(--text); }
 .acct-progress { font-size: .8rem; color: var(--text-dim); padding: 0 10px 8px; }
 
 .acct-server-current { color: var(--accent); }

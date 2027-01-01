@@ -9,6 +9,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use noxa_auth::{generate_identity_key_pair, sign_challenge, verify_challenge};
+use noxa_client::e2ee::device_key_number;
 use noxa_client::identity::{Identity, IdentityManager};
 use noxa_client::runtime::{
     ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
@@ -18,10 +19,11 @@ use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_netproto::{
-    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_LIST, DeviceInfo, DeviceRequest, DeviceResult, DmDevice,
-    KeyRequest, KeyResponse, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_KEY_REQUEST,
-    MSG_KEY_RESPONSE, MessageType, decode, device_approval_transcript, device_key_claim_ref,
-    device_key_claim_transcript, encode, key_fingerprint,
+    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_LIST, DEVICE_ACTION_REVOKE, DEVICE_REVOCATION_REASON_USER,
+    DeviceInfo, DeviceRequest, DeviceResult, DmDevice, KeyRequest, KeyResponse, MSG_DEVICE_REQUEST,
+    MSG_DEVICE_RESULT, MSG_KEY_REQUEST, MSG_KEY_RESPONSE, MessageType, decode,
+    device_approval_transcript, device_key_claim_ref, device_key_claim_transcript,
+    device_revocation_transcript, encode, key_fingerprint,
 };
 use noxa_ui::{LinkedDeviceEntry, ServerTabState, SettingsTab, UiAction};
 
@@ -39,6 +41,8 @@ struct Phone {
     /// Answers a confirmation with success without keeping it.
     drops_approvals: bool,
     endorsements: usize,
+    /// The revocations this server got; it refuses all of them.
+    revocations: Vec<DeviceRequest>,
 }
 
 fn new_phone(principal: &str) -> Phone {
@@ -143,6 +147,9 @@ async fn serve(
                 let rows = p.desktop_rows.unwrap_or(|own| vec![own]);
                 res.devices = rows(own);
                 res.devices.push(info);
+            } else if req.action == DEVICE_ACTION_REVOKE {
+                p.revocations.push(req);
+                res.action = "refused".to_owned();
             } else {
                 assert_eq!(req.action, DEVICE_ACTION_ENDORSE);
                 assert_eq!(req.device_id, "phone");
@@ -206,8 +213,11 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     std::fs::create_dir_all(&dir).unwrap();
     let ids = IdentityManager::new(&dir, "default", "off", None);
     let (desktop, _) = ids.active_identity().unwrap();
-    let own_number = key_fingerprint(&desktop.public_key);
     let principal = desktop.unique_id().unwrap();
+    let own_public = desktop.public_key.clone();
+    let own_private = desktop.private_key.clone();
+    let own_x = STANDARD.encode(desktop.x25519_public().unwrap());
+    let own_number = device_key_number(&own_public);
     let hooks = HostE2eeHooks::new(&dir, ids.deletion_fence());
     let mut cfg = BridgeConfig::with_host(
         Arc::new(HeadlessWindowHost::default()) as Arc<dyn DesktopWindowHost>
@@ -261,7 +271,8 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
 
     // The server's "confirmed" is not enough, and the number is the whole one.
     reload(&mut bridge).await;
-    let shown = key_fingerprint(&phone.lock().unwrap().ed25519);
+    let shown = device_key_number(&phone.lock().unwrap().ed25519);
+    assert_eq!(shown.split(' ').count(), 12);
     let row = phone_row(&bridge).unwrap();
     assert!(!row.verified);
     assert_eq!(row.fingerprint, shown);
@@ -269,19 +280,38 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     assert!(rows.iter().any(|d| d.is_current && d.verified));
 
     // Another number than the one that belongs to the key: nothing is signed.
-    verify(&mut bridge, "0000 0000 0000 0000");
-    assert!(!phone_row(&bridge).unwrap().verified);
-    assert_eq!(toasts(&bridge, "Device not confirmed"), 1);
+    // Nor for the short code of older versions, though it is of this key.
+    let short = key_fingerprint(&phone.lock().unwrap().ed25519);
+    for (i, other) in ["00000 00000", &short, ""].iter().enumerate() {
+        verify(&mut bridge, other);
+        assert!(!phone_row(&bridge).unwrap().verified);
+        assert_eq!(toasts(&bridge, "Device not confirmed"), i + 1);
+    }
 
     // The server swaps the phone's keys after the user compared the number.
     *phone.lock().unwrap() = new_phone(&principal);
     verify(&mut bridge, &shown);
     assert!(!phone_row(&bridge).unwrap().verified);
     wait_for(&mut bridge, "the refusal", |b| {
-        toasts(b, "Device not confirmed") == 2
+        toasts(b, "Device not confirmed") == 4
     })
     .await;
     assert_eq!(phone.lock().unwrap().endorsements, 0);
+
+    // The same while the user revokes it: a signature could hit another device.
+    reload(&mut bridge).await;
+    let other = new_phone(&principal);
+    let other_number = device_key_number(&other.ed25519);
+    *phone.lock().unwrap() = other;
+    bridge.dispatch_ui_action(UiAction::RevokeDevice("phone".to_owned()));
+    // The list is loaded again, with the new number to compare.
+    wait_for(&mut bridge, "the refused revocation", |b| {
+        toasts(b, "Device revocation failed") == 1
+            && phone_row(b).is_some_and(|d| d.fingerprint == other_number)
+    })
+    .await;
+    assert!(phone.lock().unwrap().revocations.is_empty());
+    bridge.ui_state_mut().toasts.clear();
 
     // The server lists this desktop with a wrong key, so that both sides would
     // compare its numbers, or hides it in another way: this desktop still
@@ -316,9 +346,10 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
         reload(&mut bridge).await;
         let draft = &bridge.ui_state().settings_draft;
         assert_eq!(draft.own_key_warning.as_ref(), Some(&own_number));
+        assert_eq!(draft.own_device_number, own_number);
         for d in &draft.linked_devices {
             assert_eq!(d.is_current, d.device_id == "desktop");
-            assert!(!d.is_current || (d.fingerprint == own_number && !d.verified));
+            assert!(!d.is_current || (d.fingerprint.is_empty() && !d.verified));
         }
         let refused = toasts(&bridge, "Device not confirmed");
         let shown = phone_row(&bridge).unwrap().fingerprint.clone();
@@ -374,13 +405,7 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     .await;
     assert_eq!(phone.lock().unwrap().endorsements, 1);
 
-    // The list shows another key than the one that was signed.
-    phone.lock().unwrap().listed_ed25519 = Some(new_phone(&principal).ed25519);
-    reload(&mut bridge).await;
-    assert!(!phone_row(&bridge).unwrap().verified);
-    phone.lock().unwrap().listed_ed25519 = None;
-    reload(&mut bridge).await;
-    assert!(phone_row(&bridge).unwrap().verified);
+    let signed = phone.lock().unwrap().clone();
 
     // New keys under the old signature lose the badge.
     {
@@ -392,6 +417,69 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
         };
     }
     reload(&mut bridge).await;
+    assert!(!phone_row(&bridge).unwrap().verified);
+
+    // A second computer has the account's own key. With another key listed and
+    // the revocation refused, the reason is that key, not "the keys changed",
+    // and nothing is blocked here.
+    bridge.ui_state_mut().toasts.clear();
+    let transcript = device_approval_transcript(&principal, "desktop", &own_public, &own_x);
+    *phone.lock().unwrap() = Phone {
+        approval: sign_challenge(&own_private, &transcript).unwrap().to_vec(),
+        listed_ed25519: Some(new_phone(&principal).ed25519),
+        ed25519: own_public.clone(),
+        x25519: own_x,
+        ..Phone::default()
+    };
+    reload(&mut bridge).await;
+    assert!(phone_row(&bridge).unwrap().other_key);
+    bridge.dispatch_ui_action(UiAction::RevokeDevice("phone".to_owned()));
+    wait_for(&mut bridge, "the refusal for a second computer", |b| {
+        toasts(b, "Device revocation failed") == 1
+    })
+    .await;
+    let all = &bridge.ui_state().toasts;
+    assert!(all.iter().any(|t| t.body.contains("all computers of your")));
+    assert_eq!(phone.lock().unwrap().revocations.len(), 1);
+    reload(&mut bridge).await;
+    assert!(phone_row(&bridge).unwrap().other_key);
+
+    // The list shows another key than the one that was signed: only a
+    // comparison, with the number of the signed key, and never a confirmation.
+    bridge.ui_state_mut().toasts.clear();
+    let mut signed = signed;
+    signed.listed_ed25519 = Some(new_phone(&principal).ed25519);
+    signed.endorsements = 0;
+    *phone.lock().unwrap() = signed.clone();
+    reload(&mut bridge).await;
+    let row = phone_row(&bridge).unwrap().clone();
+    assert!(row.other_key && !row.verified);
+    assert_eq!(row.fingerprint, device_key_number(&signed.ed25519));
+    let refused = toasts(&bridge, "Device not confirmed");
+    verify(&mut bridge, &row.fingerprint);
+    assert_eq!(toasts(&bridge, "Device not confirmed"), refused + 1);
+    assert_eq!(phone.lock().unwrap().endorsements, 0);
+
+    // Its revocation names the signed key. The server refuses, so the user is
+    // told that others may still send to it; this desktop stops at once.
+    bridge.dispatch_ui_action(UiAction::RevokeDevice("phone".to_owned()));
+    wait_for(&mut bridge, "the revocation", |b| {
+        toasts(b, "Device revocation failed") == 1 && phone_row(b).is_some_and(|d| !d.other_key)
+    })
+    .await;
+    let all = &bridge.ui_state().toasts;
+    assert!(all.iter().any(|t| t.body.contains("may still send to it")));
+    let revocation = phone.lock().unwrap().revocations.pop().unwrap();
+    let transcript = device_revocation_transcript(
+        &principal,
+        "desktop",
+        "phone",
+        &signed.ed25519,
+        &signed.x25519,
+        revocation.revoked_at,
+        DEVICE_REVOCATION_REASON_USER,
+    );
+    verify_challenge(&own_public, &transcript, &revocation.signature).unwrap();
     assert!(!phone_row(&bridge).unwrap().verified);
 
     server.abort();

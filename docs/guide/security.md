@@ -284,6 +284,36 @@ XSalsa20-Poly1305. Channel passwords restrict voice entry; chat and files use th
 channel's Permissions policy.
 
 
+#### Confirming your own devices
+
+Every device shows a block **Number of this device** above its list of devices
+(web app: **You**, desktop: **Settings → Devices & E2EE Trust**). Before you confirm
+a phone, browser or desktop of your account, compare all twelve groups in the
+question with that block on the other device. Look only at the block: names and
+everything else in the list come from the server. The number covers the device's
+full signing key, the same on the desktop and in the web app, and
+every device computes it from its own key. If the server lists that device with
+another key, the device warns and confirms nothing. Exactly the key whose number
+was shown is signed; when the list changed in the meantime, nothing is.
+
+Always reload or update noXa on the other device first. Older web apps show a text
+for themselves that the server sends, so it can be anything, also a number of the
+new form. Without a block **Number of this device**, confirm nothing.
+
+Devices you confirmed earlier stay confirmed. Compare each once with **Compare
+number**, which only a device that is confirmed itself offers, and revoke every
+device that you do not know or whose number differs. A difference proves a problem.
+Equal numbers prove that this device is the right one, not that no other device was
+ever signed for your account: the server decides which devices each side sees.
+
+If the server lists another key for a confirmed device than the one your account
+signed, the row says so and shows the number of the signed key. Compare it: if it
+is the same, the device is fine and the server is wrong; if not, revoke the device.
+Revoking names that signed key. If the server does not confirm it, this device
+still stops sending to it, but your contacts and your other devices may not, and
+noXa tells you. All computers of an account share the account's key, so a single
+one can be signed out but not cut off: after a theft, use a new identity.
+
 #### Safety codes (QR)
 
 Next to the safety number, the desktop's encryption details and the phone's

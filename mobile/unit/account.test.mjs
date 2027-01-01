@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 
 import { BackupError, exportBackup, importBackup } from "../src/core/backup.js";
 import { deviceKeyClaimTranscript, fromBase64, generateIdentity, keyClaimRef, keyFingerprint, openDM, publicKeyPEM, sign, toBase64 } from "../src/core/crypto.js";
-import { approvalTranscript, buildHistoryChunks, endorseDevice, historyMessagesSince, needsConfirmation } from "../src/core/devices.js";
+import { approvalTranscript, buildHistoryChunks, cleanDevice, endorseDevice, historyMessagesSince, needsConfirmation, numberOf, ownDeviceListed } from "../src/core/devices.js";
 import { isForThisServer, parseInviteLink, pendingInvite, setPendingInvite, webInviteURL } from "../src/core/invite.js";
 import { classifySignIn } from "../src/core/login-errors.js";
 import { addServer, listServers, normalizeServer, removeServer } from "../src/core/servers.js";
@@ -202,21 +202,78 @@ describe("device confirmation", () => {
         let sent;
         const session = {
             uniqueID: "uid-1", deviceID: "dev-1", identity: me,
-            conn: { request: async (type, request) => { sent = request; return { action: "endorse", device: { ...target, confirmed: true } }; } },
+            conn: { request: async (type, request) => {
+                if (request.action === "list") return { action: "list", devices: listed };
+                sent = request;
+                return { action: "endorse", device: { ...target, confirmed: true } };
+            } },
         };
-        const device = await endorseDevice(session, target);
+        const own = { device_id: "dev-1", current: true, ed25519_public_key: publicKeyPEM(me.edPublic), x25519_public_key: toBase64(me.xPublic) };
+        let listed = [own, target];
+        const number = await numberOf(session, target);
+        const device = await endorseDevice(session, target, number);
         assert.equal(device.confirmed, true);
         assert.equal(sent.action, "endorse");
         assert.equal(sent.device_id, "dev-2");
         const transcript = approvalTranscript("uid-1", "dev-1", pem, target.x25519_public_key);
         assert.ok(nacl.sign.detached.verify(transcript, fromBase64(sent.signature), me.edPublic));
-        await assert.rejects(endorseDevice(session, { ...target, fingerprint: "0000 0000 0000 0000" }));
+        // Another number, the short code of older versions, or none.
+        sent = null;
+        for (const other of ["00000 00000", keyFingerprint(pem), "", undefined]) await assert.rejects(endorseDevice(session, target, other), /number you compared/);
+        // The server lists other keys than those that were shown.
+        const foreign = generateIdentity();
+        listed = [own, { ...target, ed25519_public_key: publicKeyPEM(foreign.edPublic) }];
+        await assert.rejects(endorseDevice(session, target, number), /keys changed/);
+        listed = [own];
+        await assert.rejects(endorseDevice(session, target, number), /keys changed/);
+        // It was revoked while the question was open, or is another one by now.
+        for (const change of [{ revoked_at: 5 }, { first_device: true }, { current: true }]) {
+            listed = [own, { ...target, ...change }];
+            await assert.rejects(endorseDevice(session, target, number), change.current ? /wrong key|no longer/ : /no longer be confirmed/);
+        }
+        // It lists a foreign key for this device, or does not name it.
+        for (const wrong of [{ ...own, ed25519_public_key: publicKeyPEM(foreign.edPublic) }, { ...own, x25519_public_key: toBase64(foreign.xPublic) }, { ...own, current: false }]) {
+            listed = [wrong, target];
+            await assert.rejects(endorseDevice(session, target, number), /wrong key for this device/);
+        }
+        assert.equal(sent, null, "nothing signed or sent");
         // 1c-iii-b item 0: the X25519 key is validated before anything is signed.
         sent = null;
         for (const x of [target.x25519_public_key + "\nextra", "short", "A".repeat(43) + "=", " " + target.x25519_public_key])
-            await assert.rejects(endorseDevice(session, { ...target, x25519_public_key: x }), /invalid/);
+            await assert.rejects(endorseDevice(session, { ...target, x25519_public_key: x }, number), /invalid/);
         assert.equal(sent, null, "nothing signed or sent for invalid keys");
-        await assert.rejects(endorseDevice(session, { ...target, ed25519_public_key: pem + "x: y\n", fingerprint: keyFingerprint(pem + "x: y\n") }), /invalid/);
+        await assert.rejects(endorseDevice(session, { ...target, ed25519_public_key: pem + "x: y\n", fingerprint: keyFingerprint(pem + "x: y\n") }, number), /invalid/);
+    });
+    it("shows no device name that could pass for a number", () => {
+        const name = value => cleanDevice({ device_id: "d", name: value }).name;
+        assert.equal(name("Pixel 9 \u202e\n Pro"), "Pixel 9  Pro");
+        assert.equal(name("07781 65198 319"), "••••• ••••• •••");
+        assert.equal(name("１２３４５ 67890"), "••••• •••••");
+        assert.equal(name("x".repeat(99)).length, 64);
+        assert.equal(name(undefined), "–");
+        assert.equal(name("14682"), "•••••", "one group of a number");
+        assert.equal(name("Pixel 2024"), "Pixel 2024");
+        assert.equal(name("146\u115f\ufe0f82"), "•••••", "invisible characters between the digits");
+        assert.equal(cleanDevice({ name: "Lab 20261231" }).editName, "Lab 20261231", "renaming keeps the digits");
+        assert.equal(cleanDevice({ kind: "12345 12345" }).kind, "");
+    });
+    it("shows a foreign key of the server as another number on the device itself", async () => {
+        const [phone, relay] = [generateIdentity(), generateIdentity()];
+        // The server lists the relay's key for the phone and tells the phone the same.
+        const forged = { device_id: "dev-2", fingerprint: keyFingerprint(publicKeyPEM(relay.edPublic)), ed25519_public_key: publicKeyPEM(relay.edPublic), x25519_public_key: toBase64(relay.xPublic) };
+        const desktop = await numberOf({ uniqueID: "uid-1", identity: generateIdentity() }, forged);
+        const session = { uniqueID: "uid-1", identity: phone };
+        const own = await numberOf(session, { ...forged, current: true });
+        assert.notEqual(own, desktop);
+        assert.equal(own, await numberOf({ uniqueID: "uid-1", identity: relay }, { ed25519_public_key: publicKeyPEM(phone.edPublic) }));
+        assert.equal(ownDeviceListed(session, [{ ...forged, current: true }]), false);
+        assert.equal(ownDeviceListed(session, [{ current: true, ed25519_public_key: "no key" }]), false);
+        assert.equal(ownDeviceListed(session, [{ current: true }]), true, "a server that shares no keys");
+        assert.equal(ownDeviceListed(session, [{ current: true }, { current: true }]), false);
+        const real = { device_id: "dev-2", current: true, ed25519_public_key: publicKeyPEM(phone.edPublic) };
+        assert.equal(ownDeviceListed({ ...session, deviceID: "dev-2" }, [real]), true);
+        assert.equal(ownDeviceListed({ ...session, deviceID: "dev-2" }, [{ ...real, device_id: "dev-1" }]), false, "another device marked as this one");
+        assert.equal(await numberOf(session, { ed25519_public_key: "" }), "");
     });
 });
 

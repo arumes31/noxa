@@ -1,5 +1,5 @@
 // A device is confirmed only with its own signature over its signing and
-// encryption key (key claim): the fingerprint the user compares covers the
+// encryption key (key claim): the number the user compares covers the
 // signing key alone, so a listing that pairs the real signing key with another
 // encryption key gets no approval, and nothing is sealed to that key.
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import { test } from "node:test";
 import nacl from "tweetnacl";
 import { deviceKeyClaimTranscript, fromBase64, generateIdentity, keyClaimRef, keyFingerprint, publicKeyPEM, sign, toBase64 } from "../src/core/crypto.js";
 import { LOGIN_CHALLENGE_SCHEME, signIn } from "../src/core/device.js";
-import { approvalTranscript, endorseDevice, hasKeyClaim } from "../src/core/devices.js";
+import { approvalTranscript, endorseDevice, hasKeyClaim, numberOf } from "../src/core/devices.js";
 import { Msg } from "../src/core/frame.js";
 import { verifySignature } from "../src/core/olm-keys.js";
 
@@ -19,15 +19,19 @@ const claim = (identity, ref, x) => toBase64(sign(deviceKeyClaimTranscript(ref, 
 const listed = (x, keyClaim) => ({ device_id: "dev-2", name: "Tablet", kind: "web", ed25519_public_key: pem, fingerprint: keyFingerprint(pem),
     x25519_public_key: toBase64(x), ...(keyClaim ? { key_claim: keyClaim } : {}) });
 
-function session() {
+const own = { device_id: "dev-1", current: true, ed25519_public_key: publicKeyPEM(me.edPublic), x25519_public_key: toBase64(me.xPublic) };
+function session(target) {
     const requests = [];
     return { requests, uniqueID: UID, deviceID: "dev-1", identity: me,
-        conn: { request: async (_type, request) => { requests.push(request); return { action: request.action, device: { confirmed: true } }; } } };
+        conn: { request: async (_type, request) => {
+            if (request.action === "list") return { action: "list", devices: [own, target] };
+            requests.push(request);
+            return { action: request.action, device: { confirmed: true } }; } } };
 }
 
 test("a device with its own key claim is confirmed over exactly the claimed keys", async () => {
-    const s = session();
-    await endorseDevice(s, listed(other.xPublic, claim(other, keyClaimRef(UID), other.xPublic)));
+    const target = listed(other.xPublic, claim(other, keyClaimRef(UID), other.xPublic)), s = session(target);
+    await endorseDevice(s, target, await numberOf(s, target));
     assert.equal(s.requests.length, 1);
     assert.ok(verifySignature(fromBase64(s.requests[0].signature), approvalTranscript(UID, "dev-1", pem, toBase64(other.xPublic)), me.edPublic));
 });
@@ -43,9 +47,8 @@ test("a listing whose encryption key the device did not sign is refused and noth
         "a malformed claim": listed(other.xPublic, "not base64"),
     };
     for (const [name, target] of Object.entries(cases)) {
-        const s = session();
-        assert.equal(target.fingerprint, keyFingerprint(pem), "the fingerprint comparison alone would pass");
-        await assert.rejects(endorseDevice(s, target), /has not proven its encryption key/, name);
+        const s = session(target);
+        await assert.rejects(endorseDevice(s, target, await numberOf(s, target)), /has not proven its encryption key/, name);
         assert.equal(s.requests.length, 0, name);
         assert.equal(hasKeyClaim(UID, target), false, name);
     }

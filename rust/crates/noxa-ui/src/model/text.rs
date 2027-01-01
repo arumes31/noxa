@@ -10,6 +10,13 @@ pub fn safe_unit_f32(v: f32) -> f32 {
     safe_clamp_f32(v, 0.0, 1.0)
 }
 
+/// A device number in lines of four groups, so that it is easy to compare.
+pub fn number_lines(number: &str) -> String {
+    let groups: Vec<&str> = number.split(' ').collect();
+    let lines: Vec<String> = groups.chunks(4).map(|line| line.join(" ")).collect();
+    lines.join("\n")
+}
+
 /// Strip C0/DEL/C1 control characters and Unicode BiDi override/isolate marks
 /// from untrusted single-line display metadata (filenames, nicknames, addresses,
 /// domains, fingerprints).

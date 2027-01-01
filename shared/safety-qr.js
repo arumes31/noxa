@@ -87,3 +87,14 @@ export async function accountPairDigest(a, b, subtle = globalThis.crypto?.subtle
     const data = new TextEncoder().encode(`noxa-safety-key:v1|${entries.sort().join("|")}`);
     return hexOf(await subtle.digest("SHA-256", data));
 }
+
+/**
+ * The number of one device: what the user compares before linking or confirming
+ * it. It covers the device's full signing key and has the form of the safety
+ * number. The desktop computes the same.
+ */
+export async function deviceNumber(signingKey, subtle = globalThis.crypto?.subtle) {
+    const hash = async data => Array.from(new Uint8Array(await subtle.digest("SHA-256", data)), byte => byte.toString(16).padStart(2, "0")).join("");
+    if (!(signingKey instanceof Uint8Array) || signingKey.length !== 32) throw new TypeError("signing key unavailable");
+    return safetyNumber(await hash(new TextEncoder().encode(`noxa-device-key:v1|${await hash(signingKey)}`)));
+}
