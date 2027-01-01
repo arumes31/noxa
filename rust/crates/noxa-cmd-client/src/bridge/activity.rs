@@ -1164,7 +1164,12 @@ impl ClientUiBridge {
             .iter_mut()
             .find(|s| s.tab_id == tab_id)
         {
-            srv.contact_new_devices.insert(uid.to_owned(), devices);
+            let pending = srv.contact_new_devices.entry(uid.to_owned()).or_default();
+            for device in devices {
+                if !pending.contains(&device) {
+                    pending.push(device);
+                }
+            }
         }
     }
 

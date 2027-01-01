@@ -108,6 +108,9 @@ impl KnownDevicesStore {
             record.version = 1;
             record.owner = dm_pin_owner_tag(&root);
             let raw = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+            if raw.len() > MAX_KNOWN_DEVICES_BYTES {
+                return Err("known devices record exceeds the read limit".to_owned());
+            }
             write_private_file_atomic(&path, &raw).map_err(|e| e.to_string())?;
         }
         unsaved.remove(&path);

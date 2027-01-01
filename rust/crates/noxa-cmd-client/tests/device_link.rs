@@ -343,8 +343,26 @@ impl Desk {
     async fn rows_with(&mut self, devices: &[DeviceInfo]) -> Vec<String> {
         self.script.lock().unwrap().listed = devices.to_vec();
         let page = UiAction::OpenSettings(SettingsTab::DevicesE2eeTrust);
+        self.bridge
+            .ui_state_mut()
+            .settings_draft
+            .own_device_number
+            .clear();
         self.bridge.dispatch_ui_action(page);
-        self.settle().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self
+                .bridge
+                .ui_state()
+                .settings_draft
+                .own_device_number
+                .is_empty()
+            {
+                self.bridge.drain_events();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("device list response");
         let rows = &self.bridge.ui_state().settings_draft.linked_devices;
         rows.iter().map(|d| d.device_id.clone()).collect()
     }

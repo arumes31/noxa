@@ -137,7 +137,7 @@ export async function warnHidden(session) {
 }
 
 /** A device of this account that the server does not list as it should (dm.hiddenDevices). */
-async function hiddenRow(session, device, refresh) {
+async function hiddenRow(session, device, refresh, dm) {
     const number = await numberOf(session, device);
     return h("li", { class: "acct-device" },
         h("div", { class: "row" },
@@ -148,7 +148,8 @@ async function hiddenRow(session, device, refresh) {
             h("button", { class: "btn", type: "button", onclick: () => sheet(t("acct.compare"), t("acct.compareBody", { number: numberLines(number) }), [{ label: t("acct.close"), value: true }]) }, t("acct.compare")),
             h("button", { class: "btn btn-danger", type: "button", onclick: async () => {
                 if (!await sheet(t("settings.revoke"), t("acct.hidden"), [{ label: t("settings.revoke"), value: true, danger: true }, { label: t("acct.cancel"), value: false }])) return;
-                await revokeDevice(session, device, app.dm).catch(error => error.code === "revoke_refused"
+                if (session !== app.session || dm !== app.dm) return;
+                await revokeDevice(session, device, dm).catch(error => error.code === "revoke_refused"
                     ? sheet(t("settings.revoke"), t("acct.revokeRefused", { error: error.message }), [{ label: t("acct.close"), value: true, primary: true }])
                     : toast(error.message, "warn"));
                 refresh();
@@ -183,8 +184,9 @@ export async function backupFlow() {
 
 /** The devices list with rename, confirm, history copy and the given revoke buttons. */
 export async function renderDeviceList(session, list, { revokeButton, refresh }) {
+    const dm = app.dm;
     const { devices: listed, passkeys } = await listDevices(session.conn);
-    const own = await app.dm?.devicesOf(session.uniqueID, { refresh: true }).catch(() => null);
+    const own = await dm?.devicesOf(session.uniqueID, { refresh: true }).catch(() => null);
     const checked = !!own?.devices.some(d => d.deviceID === session.deviceID);
     const devices = checked ? checkedDevices(own, listed) : listed;
     const numbers = await Promise.all(devices.map(device => numberOf(session, device)));
@@ -194,10 +196,10 @@ export async function renderDeviceList(session, list, { revokeButton, refresh })
     const warning = ownWrong ? [h("li", { class: "acct-device" }, h("p", { class: "error", role: "alert" }, t("acct.ownKeyWrong")))] : [];
     let hidden;
     try {
-        const warnings = await app.dm?.hiddenDevices(listed) || [];
+        const warnings = await dm?.hiddenDevices(listed) || [];
         hidden = await Promise.all(warnings
             .filter(d => d.reason !== "directory" || !devices.some(row => row.otherKey && row.device_id === d.device_id))
-            .map(device => hiddenRow(session, device, refresh)));
+            .map(device => hiddenRow(session, device, refresh, dm)));
     } catch {
         hidden = [h("li", { class: "acct-device" }, h("p", { class: "error", role: "alert" }, t("acct.hiddenUnknown")))];
     }

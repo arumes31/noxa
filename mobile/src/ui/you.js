@@ -156,10 +156,11 @@ export function renderYou(root) {
         try {
             // Rows offer rename, confirm and history copy (ui/devices.js).
             const result = await renderDeviceList(session, list, { refresh, revokeButton: device => device.current || device.first_device ? null : h("button", { class: "btn btn-danger", onclick: async () => {
+                const dm = app.dm;
                 const ok = await sheet(t("settings.revoke"), device.name, [{ label: t("settings.revoke"), value: true, danger: true }, { label: t("link.cancel"), value: false }]);
-                if (!ok) return;
+                if (!ok || session !== app.session || dm !== app.dm) return;
                 try {
-                    await revokeDevice(session, device, app.dm);
+                    await revokeDevice(session, device, dm);
                 } catch (e) {
                     const known = { keys_changed: "acct.revokeKeysChanged", revoke_refused: "acct.revokeRefused", revoke_shared: "acct.revokeShared", own_device: "acct.listedTwice" }[e.code];
                     if (known) await sheet(t("settings.revoke"), t(known, { error: e.message }), [{ label: t("acct.close"), value: true, primary: true }]);

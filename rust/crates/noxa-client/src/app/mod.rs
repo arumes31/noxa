@@ -977,7 +977,7 @@ impl App {
                 ..Default::default()
             })
             .collect();
-        let mut trusted = Some(Vec::new());
+        let mut trusted = None;
         if self.dm_devices_active(&cm) {
             // Without a verified list nothing is marked: every device then
             // shows as unverified.
