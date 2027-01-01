@@ -26,6 +26,8 @@ const VIDEO: &str = "feat/native-client-video";
 const SETTINGS_TEST: &str = "bridge/settings.rs: bridge_snooze_audio_previews_identities";
 const DESKTOP_TEST: &str =
     "bridge/settings.rs: bridge_start_with_windows_and_overlay_preview_wire_backends";
+/// Tiles come only from real streams, so a made-up one is gone at once.
+const CHOSEN_TILE: &str = "bridge/voice.rs: a_chosen_tile_stays_chosen_while_its_stream_goes_on";
 const WITH_DATABASE: &str = "voice_e2e.rs, which needs a database";
 const MICROPHONE: &str = "needs sound devices; noxa-client-audio tests voice notes with fake ones";
 // Running these here would switch on the microphone of this computer.
@@ -316,10 +318,10 @@ controls! {
     UiAction::SetStageLayout(_), UiAction::SetStageLayout(StageLayout::Theater), none, Changes("ui.servers.0.stage_layout");
     UiAction::OpenStage, UiAction::OpenStage, none, Changes("ui.servers.0.center_mode");
     UiAction::ToggleStageFullscreen, UiAction::ToggleStageFullscreen, none, Changes("ui.servers.0.stage_fullscreen");
-    UiAction::FocusVideoTile(_), UiAction::FocusVideoTile(text("tile")), none, Changes("ui.servers.0.video_tiles.0.focused");
+    UiAction::FocusVideoTile(_), UiAction::FocusVideoTile(text("tile")), none, Elsewhere(CHOSEN_TILE);
     UiAction::SetVideoTileQuality { .. }, UiAction::SetVideoTileQuality { tile_id: text("tile"), quality: StreamQuality::Low480p30 }, none, Elsewhere("noxa-client tests the request; nothing tests the way from the button to it");
     UiAction::WatchStream { .. }, UiAction::WatchStream { tile_id: text("tile"), watch: true }, none, Elsewhere(WITH_DATABASE);
-    UiAction::SelectStageAudioSource(_), UiAction::SelectStageAudioSource(text("tile")), none, Elsewhere("bridge/voice.rs: one_shared_sound_is_in_front");
+    UiAction::SelectStageAudioSource(_), UiAction::SelectStageAudioSource(text("tile")), none, Elsewhere(CHOSEN_TILE);
     UiAction::VerifyCallSafetyNumber, UiAction::VerifyCallSafetyNumber, none, Elsewhere(WITH_DATABASE);
     UiAction::VerifyDeviceSafetyNumber { .. }, UiAction::VerifyDeviceSafetyNumber { device_id: text("device"), fingerprint: text("short…key") }, none, Elsewhere("device_confirm.rs");
     UiAction::OpenEncryptionDetails, UiAction::OpenEncryptionDetails, none, Elsewhere("encryption_dialog.rs");
@@ -500,10 +502,6 @@ fn furnish(state: &mut UiState) {
     server.messages = vec![ChatMessageItem {
         id: MESSAGE,
         text: text("hello"),
-        ..Default::default()
-    }];
-    server.video_tiles = vec![VideoTileState {
-        id: text("tile"),
         ..Default::default()
     }];
     server.active_call = Some(ActiveCallState {

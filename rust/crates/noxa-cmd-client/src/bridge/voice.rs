@@ -2082,6 +2082,64 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_chosen_tile_stays_chosen_while_its_stream_goes_on() {
+        let (mut bridge, _) = testing();
+        bridge.ui_state.servers = vec![ServerTabState {
+            tab_id: "tab".to_owned(),
+            ..ServerTabState::default()
+        }];
+        bridge.ui_state.active_server_idx = 0;
+        let screen = |client: &str| VideoView {
+            client: client.to_owned(),
+            user: format!("u-{client}"),
+            kind: VideoTileKind::ScreenShare,
+            watch: StreamWatch::Watching,
+            notice: String::new(),
+            retry: false,
+            viewers: Vec::new(),
+            height: 0,
+            fps: 0.0,
+            bitrate: 0,
+            qualities: false,
+            screen: None,
+        };
+        let mut status = VoiceStatus {
+            tab: "tab".to_owned(),
+            videos: vec![screen("a"), screen("b")],
+            ..VoiceStatus::default()
+        };
+        bridge.show_videos(&status);
+        let id = |n: usize| tile_id(&status.videos[n]);
+        let (a, b) = (id(0), id(1));
+        bridge.dispatch_ui_action(UiAction::FocusVideoTile(b.clone()));
+        bridge.show_videos(&status);
+        let chosen = |bridge: &ClientUiBridge| {
+            let tiles = bridge.ui_state.servers[0].video_tiles.iter();
+            tiles
+                .map(|t| (t.id.clone(), t.focused, t.audio_source))
+                .collect::<Vec<_>>()
+        };
+        let tile = |id: &String, focused, sound| (id.clone(), focused, sound);
+        assert_eq!(
+            chosen(&bridge),
+            [tile(&a, false, false), tile(&b, true, false)]
+        );
+        assert!(
+            bridge.stage_gains.contains_key("a"),
+            "its sound is in front"
+        );
+
+        bridge.dispatch_ui_action(UiAction::SelectStageAudioSource(a.clone()));
+        status.videos.reverse();
+        bridge.show_videos(&status);
+        assert_eq!(
+            chosen(&bridge),
+            [tile(&a, false, true), tile(&b, true, false)]
+        );
+        assert!(bridge.stage_gains.contains_key("b"));
+    }
+
     #[test]
     fn one_shared_sound_is_in_front() {
         let tile = |client: &str, watch| VideoTileState {
