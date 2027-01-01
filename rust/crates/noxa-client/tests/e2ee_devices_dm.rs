@@ -37,7 +37,7 @@ use noxa_client::e2ee::{
     build_decide_device_link_request, build_dm_copies, build_history_chunks,
     build_secure_webrtc_offer, build_signed_revoke_request, call_media_target_allowed,
     check_call_media_key_target, check_media_key_target, connected_host, contact_safety_number,
-    device_key_number, device_label, dm_enc_state, dm_export_messages,
+    device_key_number, device_label, direct_message_ttl, dm_enc_state, dm_export_messages,
     dm_history_apply_change_with, dm_history_key, encrypt_failure, generate_keypair,
     history_messages_since, is_canonical_uuid, is_offered_disappear_option, listed_keys,
     mark_trusted_devices, mark_unconfirmed_devices, media_e2ee_status, media_e2ee_supported,
@@ -3138,6 +3138,63 @@ fn regression_revocations_deleted_fence_and_transitive_approver() {
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn an_own_message_takes_the_newest_timer_of_the_chat() {
+    const NOW: f64 = 10_000.0;
+    let record = |id: &str, own: bool, at: f64, ttl: i64, timer: Option<i64>| RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        scope: "direct".to_owned(),
+        purpose: "chat".to_owned(),
+        peer: "ben".to_owned(),
+        sender: if own { "ada" } else { "ben" }.to_owned(),
+        logical_id: id.to_owned(),
+        is_self: own,
+        sent_at: at,
+        body: ratchet_chat_body_with("text", at, ttl, timer),
+        ..Default::default()
+    };
+    let ttl = |log: &DmLog, records: &[RatchetRecord]| {
+        direct_message_ttl(log, "ben", "new", records, NOW)
+    };
+    let none = DmLog::default();
+    let on = record("on", false, 100.0, 0, Some(300));
+    let off = record("off", true, 200.0, 0, Some(0));
+    assert_eq!(ttl(&none, &[]), 0);
+    assert_eq!(ttl(&none, std::slice::from_ref(&on)), 300);
+    assert_eq!(ttl(&none, &[on.clone(), off.clone()]), 0);
+
+    // Another person, a group and a text that only has a time to live: no timer.
+    let mut other = on.clone();
+    other.peer = "eve".to_owned();
+    let mut group = on.clone();
+    group.scope = "group".to_owned();
+    let normal = record("old", false, 100.0, 60, None);
+    assert_eq!(ttl(&none, &[other, group, normal]), 0);
+
+    // The log of the older app counts as well, whichever change is newer.
+    let log = DmLog {
+        disappearing: 3600,
+        disappearing_at: 150.0,
+        ..Default::default()
+    };
+    assert_eq!(ttl(&log, &[]), 3600);
+    assert_eq!(ttl(&log, std::slice::from_ref(&on)), 3600);
+    assert_eq!(ttl(&log, &[on.clone(), off.clone()]), 0);
+
+    // A contact cannot switch the timer off with a date far ahead.
+    let late_off = record("late", false, NOW + 90_000.0, 0, Some(0));
+    assert_eq!(ttl(&none, &[on.clone(), late_off]), 300);
+    let late_on = record("late", false, NOW + 90_000.0, 0, Some(30));
+    assert_eq!(ttl(&none, &[off, late_on]), 30);
+
+    // A message that waits for its answer is asked about as it was sent.
+    assert_eq!(
+        ttl(&none, &[on.clone(), record("new", true, 300.0, 0, None)]),
+        0
+    );
+    assert_eq!(ttl(&none, &[on, record("new", true, 300.0, 60, None)]), 60);
 }
 
 #[test]

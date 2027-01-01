@@ -101,6 +101,44 @@ pub fn apply_ratchet_disappearing_entry(
     true
 }
 
+/// The time to live of the own message `logical_id` to `peer` (`0` = it stays):
+/// the newest timer of the local log and of `records`, the archive oldest
+/// first. A message that was already handed over keeps the time it has.
+#[must_use]
+pub fn direct_message_ttl(
+    log: &DmLog,
+    peer: &str,
+    logical_id: &str,
+    records: &[RatchetRecord],
+    now_unix: f64,
+) -> i64 {
+    let (mut current, mut at) = (log.disappearing, log.disappearing_at);
+    for r in records {
+        if r.protocol != RATCHET_PROTOCOL || r.scope != "direct" || r.peer != peer {
+            continue;
+        }
+        let (ttl, timer, _) = ratchet_body_disappearing(&r.body);
+        if r.is_self && r.purpose == "chat" && r.logical_id == logical_id {
+            return ttl;
+        }
+        let Some(timer) = timer else { continue };
+        if !r.is_self && r.sent_at > now_unix + DM_TIMER_SKEW_SECS {
+            // The archive does not say when such a change arrived. It can turn
+            // the timer on but not off, so nothing stays by mistake.
+            if current == 0 {
+                current = timer;
+            }
+        } else if r.sent_at >= at {
+            (current, at) = (timer, r.sent_at);
+        }
+    }
+    if valid_disappear_ttl(current) {
+        current
+    } else {
+        0
+    }
+}
+
 /// Marks an expired entry for redaction again when a late edit arrives
 /// (`reopenRedactionForLateEdit`).
 pub fn reopen_redaction_for_late_edit(entry: &mut DmEntry, purpose: &str) -> bool {
