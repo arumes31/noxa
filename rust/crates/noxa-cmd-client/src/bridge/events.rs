@@ -155,7 +155,7 @@ pub enum BridgeAsyncOutcome {
         tab_id: String,
         channel_id: i64,
         prev_voice_channel_id: i64,
-        prev_active_call: Option<ActiveCallState>,
+        prev_active_call: Option<Box<ActiveCallState>>,
         voice_seq: u64,
         error: String,
     },

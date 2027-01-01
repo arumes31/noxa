@@ -222,7 +222,7 @@ impl ClientUiBridge {
                 tab_id,
                 channel_id,
                 prev_voice_channel_id,
-                prev_active_call,
+                prev_active_call.map(|call| *call),
                 voice_seq,
                 error,
             ),

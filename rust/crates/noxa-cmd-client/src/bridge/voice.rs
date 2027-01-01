@@ -429,7 +429,7 @@ impl ClientUiBridge {
                                     tab_id: tid,
                                     channel_id,
                                     prev_voice_channel_id,
-                                    prev_active_call: prev_call_for_task,
+                                    prev_active_call: prev_call_for_task.map(Box::new),
                                     voice_seq,
                                     error,
                                 },

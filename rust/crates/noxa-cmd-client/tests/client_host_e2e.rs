@@ -2059,7 +2059,7 @@ async fn join_voice_failed_rolls_back_optimistic_state_and_honest_stubs() {
                 tab_id,
                 channel_id: 20,
                 prev_voice_channel_id: 10,
-                prev_active_call: prev_call,
+                prev_active_call: prev_call.map(Box::new),
                 voice_seq: 3,
                 error: "channel password required".to_owned(),
             },
