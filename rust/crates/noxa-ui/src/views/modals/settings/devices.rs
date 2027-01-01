@@ -98,31 +98,6 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
     setting_row(
         ui,
         theme,
-        "Undo send window",
-        "How long a text message waits before it is sent. Applies to channels, the server chat and \
-         direct messages. Attachments and recordings are sent immediately.",
-        |ui| {
-            if dropdown(
-                ui,
-                theme,
-                "set-undo-send",
-                &mut s.chat_undo_seconds,
-                &[0, 5, 10, 30],
-                |seconds| match seconds {
-                    0 => "Off",
-                    5 => "5 seconds",
-                    10 => "10 seconds",
-                    30 => "30 seconds",
-                    _ => "Custom",
-                },
-            ) {
-                draft.dirty = true;
-            }
-        },
-    );
-    setting_row(
-        ui,
-        theme,
         "Secure messaging recovery",
         "Use this after restoring an identity backup or when secure messages on this device stopped \
          working because its message store was lost. This device gets new message keys, signed with \
@@ -312,6 +287,31 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
         |ui| {
             if button(ui, theme, "Link a device...", ButtonVariant::Secondary).clicked() {
                 actions.push(UiAction::DeviceLink(DeviceLinkAction::Open));
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Undo send window",
+        "How long a text message waits before it is sent. Applies to channels, the server chat and \
+         direct messages. Attachments and recordings are sent immediately.",
+        |ui| {
+            if dropdown(
+                ui,
+                theme,
+                "set-undo-send",
+                &mut s.chat_undo_seconds,
+                &[0, 5, 10, 30],
+                |seconds| match seconds {
+                    0 => "Off",
+                    5 => "5 seconds",
+                    10 => "10 seconds",
+                    30 => "30 seconds",
+                    _ => "Custom",
+                },
+            ) {
+                draft.dirty = true;
             }
         },
     );
