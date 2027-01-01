@@ -546,6 +546,9 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
             {
                 state.dialog = DialogState::Settings;
             }
+            DialogState::DeviceLink => {
+                state.dialog = crate::views::modals::device_link_closed(state);
+            }
             _ => {
                 actions.push(UiAction::CloseDialog);
             }

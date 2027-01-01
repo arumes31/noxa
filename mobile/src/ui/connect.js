@@ -157,17 +157,18 @@ export async function runLink(root, link, { onSignedIn, fence }) {
     const releaseUpdates = holdUpdates();
     try {
         fence = fence || await beginIdentity();
+        // From this device's own key, not from anything the server answered: a
+        // server that claims the link itself cannot make the desktop show it.
+        // First of all: without the number the desktop must not even be asked.
+        const number = await numberOf({ identity }, { current: true });
+        if (!number) throw new Error(t("link.noNumber"));
         conn = await Connection.open();
         const claim = await claimLink(conn, identity, link);
         conn.close();
         if (claim.state !== LinkState.claimed) {
-            fail(t("link.expired"));
+            fail(expired());
             return;
         }
-        // From this device's own key, not from anything the server answered: a
-        // server that claims the link itself cannot make the desktop show it.
-        const number = await numberOf({ identity }, { current: true });
-        if (!number) throw new Error(t("link.noNumber"));
         root.replaceChildren(h("main", { class: "connect" }, brand(),
             h("div", { class: "card" },
                 h("p", { class: "row-title", style: "margin:0" }, t("acct.ownNumber")),
@@ -179,7 +180,7 @@ export async function runLink(root, link, { onSignedIn, fence }) {
         const state = await waitForDecision(identity, claim.linkID, { signal: abort.signal, onDecided: result => { decided = result; } });
         if (abort.signal.aborted) return;
         if (state === LinkState.denied) return fail(t("link.denied"));
-        if (state !== LinkState.approved) return fail(t("link.expired"));
+        if (state !== LinkState.approved) return fail(expired());
         // The desktop's signed server binding (its pinned TLS certificate):
         // verified for this device's keys and the approver shown while
         // linking. A statement that does not verify fails the link.
@@ -197,6 +198,11 @@ export async function runLink(root, link, { onSignedIn, fence }) {
         if (error?.name !== "AbortError") fail(signInMessage(error));
     } finally {
         releaseUpdates();
+    }
+
+    // Somebody else may have used the code: then the desktop asks for them.
+    function expired() {
+        return `${t("link.expired")} ${t("link.denyNow")}`;
     }
 
     function fail(message) {

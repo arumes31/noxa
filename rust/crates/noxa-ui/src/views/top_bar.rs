@@ -13,8 +13,8 @@ use egui::{
 
 use crate::animations::AnimationClock;
 use crate::model::{
-    AdminTab, ConnectionQuality, SettingsTab, UiAction, UiState, UpdaterPhase, safe_clamp_f32,
-    sanitize_display_text,
+    AdminTab, ConnectionQuality, DeviceLinkAction, SettingsTab, UiAction, UiState, UpdaterPhase,
+    safe_clamp_f32, sanitize_display_text,
 };
 use crate::theme::{Theme, rgb};
 use crate::widgets::{
@@ -1136,6 +1136,9 @@ fn render_application_menubar(
         }
         if !auth_gate && menu_row(ui, theme, "Disconnect", true).clicked() {
             actions.push(UiAction::DisconnectCurrentTab);
+        }
+        if !auth_gate && menu_row(ui, theme, "PWA / Mobile login…", true).clicked() {
+            actions.push(UiAction::DeviceLink(DeviceLinkAction::Open));
         }
         if !state.login.bookmarks.is_empty() {
             menu_divider(ui, theme);

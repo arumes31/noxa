@@ -83,7 +83,7 @@ impl ClientUiBridge {
             "toast" => self.event_toast(origin_tab_id, payload),
             "ft_progress" => self.project_ft_progress(origin_tab_id, payload),
             "app_closing" => self.event_app_closing(),
-            "device_event" => self.event_device_event(payload),
+            "device_event" => self.event_device_event(origin_tab_id, payload),
             "device_revoked" => self.event_device_revoked(origin_tab_id, payload),
             "olm_pending" => self.event_olm_pending(origin_tab_id),
             _ => {
@@ -295,6 +295,7 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::DevicesLoaded { tab_id, result } => {
                 self.outcome_devices_loaded(tab_id, result)
             }
+            BridgeAsyncOutcome::DeviceLink(outcome) => self.outcome_device_link(outcome),
             BridgeAsyncOutcome::SecureRecovery(result) => match result {
                 Ok(done) => self.push_toast("Secure messaging", done, ToastTone::Success),
                 Err(err) => self.push_toast("Secure messaging", &err, ToastTone::Error),
@@ -792,6 +793,7 @@ impl ClientUiBridge {
                 self.action_preview_speech_cue(locale, volume_pct)
             }
             UiAction::RevokeDevice(device_id) => self.action_revoke_device(device_id),
+            UiAction::DeviceLink(action) => self.action_device_link(action),
 
             // Admin
             UiAction::LoadAdminTab(tab) => {

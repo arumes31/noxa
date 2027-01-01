@@ -26,6 +26,7 @@ const VIDEO: &str = "feat/native-client-video";
 const SETTINGS_TEST: &str = "bridge/settings.rs: bridge_snooze_audio_previews_identities";
 const DESKTOP_TEST: &str =
     "bridge/settings.rs: bridge_start_with_windows_and_overlay_preview_wire_backends";
+const DEVICE_LINK: &str = "device_link.rs, where a phone asks";
 const WITH_DATABASE: &str = "voice_e2e.rs, which needs a database";
 const MICROPHONE: &str = "needs sound devices; noxa-client-audio tests voice notes with fake ones";
 // Running these here would switch on the microphone of this computer.
@@ -100,6 +101,11 @@ fn tofu(c: &mut TestClient) {
         previous_fingerprint: None,
         trust_status: noxa_client::tofu::TrustStatus::Mismatch,
     });
+}
+
+fn device_link(c: &mut TestClient) {
+    c.bridge
+        .dispatch_ui_action(UiAction::DeviceLink(DeviceLinkAction::Open));
 }
 
 fn roles(c: &mut TestClient) {
@@ -409,6 +415,10 @@ controls! {
     UiAction::SetHotkeyRecording(_), UiAction::SetHotkeyRecording(true), none, Elsewhere(DESKTOP_TEST);
     UiAction::ExportIdentity, UiAction::ExportIdentity, |c| ui(c).settings_draft.export_passphrase = text("a long passphrase"), Changes("disk.identity-backup.noxaid");
     UiAction::RevokeDevice(_), UiAction::RevokeDevice(text("device")), none, Sends(MSG_DEVICE_REQUEST);
+    UiAction::DeviceLink(DeviceLinkAction::Open), UiAction::DeviceLink(DeviceLinkAction::Open), none, Sends(MSG_DEVICE_REQUEST);
+    UiAction::DeviceLink(DeviceLinkAction::NewCode), UiAction::DeviceLink(DeviceLinkAction::NewCode), device_link, Sends(MSG_DEVICE_REQUEST);
+    UiAction::DeviceLink(DeviceLinkAction::Approve(_)), UiAction::DeviceLink(DeviceLinkAction::Approve(text("number"))), none, Elsewhere(DEVICE_LINK);
+    UiAction::DeviceLink(DeviceLinkAction::Deny), UiAction::DeviceLink(DeviceLinkAction::Deny), none, Elsewhere(DEVICE_LINK);
 
     // Voice
     UiAction::Voice(VoiceAction::Retry), UiAction::Voice(VoiceAction::Retry), none, Elsewhere(WITH_DATABASE);

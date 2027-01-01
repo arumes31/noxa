@@ -14,6 +14,7 @@ mod connection;
 mod cues;
 mod deep_link;
 mod desktop;
+mod device_link;
 mod dialogs;
 mod direct_messages;
 mod dispatch;
@@ -454,6 +455,10 @@ pub struct ClientUiBridge {
     hotkey_capture: Option<Arc<Mutex<noxa_client::desktop::HotkeyCapture>>>,
     /// Polling & sequence state for `ServerInfo`, `ClientInfo`, and member inspector.
     info_poll: info::InfoPollState,
+    /// The link of the open "PWA / Mobile login" window.
+    device_link: Option<device_link::OpenDeviceLink>,
+    /// Signing key of the device this user approved last.
+    approved_device_key: String,
 }
 
 impl Drop for ClientUiBridge {
@@ -914,6 +919,8 @@ impl ClientUiBridge {
             recorded_ptt_guard_spec: None,
             hotkey_capture: None,
             info_poll: info::InfoPollState::default(),
+            device_link: None,
+            approved_device_key: String::new(),
         };
         let initial_addr = bridge.ui_state.login.addr.clone();
         let initial_nick = bridge.ui_state.login.nickname.clone();
@@ -1172,6 +1179,7 @@ impl ClientUiBridge {
         self.watch_mic_check();
         self.sync_admin_panel_active_tab();
         self.poll_info_dialogs();
+        self.poll_device_link();
         count += self.drain_audio_ends();
         self.forget_new_webhook();
         self.end_left_recording();
