@@ -9,8 +9,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use noxa_auth::{generate_identity_key_pair, sign_challenge, verify_challenge};
-use noxa_client::e2ee::device_key_number;
+use noxa_client::e2ee::{DmEntry, device_key_number, open_history_chunk};
 use noxa_client::identity::{Identity, IdentityManager};
+use noxa_client::ratchet::{
+    RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body, ratchet_chat_body_with,
+    ratchet_semantic_key,
+};
 use noxa_client::runtime::{
     ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
     write_frame_async,
@@ -19,11 +23,11 @@ use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_netproto::{
-    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_LIST, DEVICE_ACTION_REVOKE, DEVICE_REVOCATION_REASON_USER,
-    DeviceInfo, DeviceRequest, DeviceResult, DmDevice, KeyRequest, KeyResponse, MSG_DEVICE_REQUEST,
-    MSG_DEVICE_RESULT, MSG_KEY_REQUEST, MSG_KEY_RESPONSE, MessageType, decode,
-    device_approval_transcript, device_key_claim_ref, device_key_claim_transcript,
-    device_revocation_transcript, encode, key_fingerprint,
+    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_HISTORY_PUT, DEVICE_ACTION_LIST, DEVICE_ACTION_REVOKE,
+    DEVICE_REVOCATION_REASON_USER, DeviceInfo, DeviceRequest, DeviceResult, DmDevice, KeyRequest,
+    KeyResponse, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_KEY_REQUEST, MSG_KEY_RESPONSE,
+    MessageType, decode, device_approval_transcript, device_key_claim_ref,
+    device_key_claim_transcript, device_revocation_transcript, encode, key_fingerprint,
 };
 use noxa_ui::{LinkedDeviceEntry, ServerTabState, SettingsTab, UiAction};
 
@@ -43,16 +47,16 @@ struct Phone {
     endorsements: usize,
     /// The revocations this server got; it refuses all of them.
     revocations: Vec<DeviceRequest>,
+    /// The parts of a history copy; all after the first are refused.
+    history: Vec<DeviceRequest>,
+    /// Opens what is encrypted for this phone.
+    private: [u8; 32],
 }
 
 fn new_phone(principal: &str) -> Phone {
     let (ed25519, private) = generate_identity_key_pair().unwrap();
-    let x25519 = STANDARD.encode(
-        Identity::generate("phone")
-            .unwrap()
-            .x25519_public()
-            .unwrap(),
-    );
+    let (x25519, x25519_private) = Identity::generate("phone").unwrap().x25519().unwrap();
+    let x25519 = STANDARD.encode(x25519);
     let transcript =
         device_key_claim_transcript(&device_key_claim_ref(principal), &ed25519, &x25519);
     let claim = sign_challenge(&private, &transcript).unwrap().to_vec();
@@ -60,6 +64,7 @@ fn new_phone(principal: &str) -> Phone {
         ed25519,
         x25519,
         claim,
+        private: x25519_private,
         ..Phone::default()
     }
 }
@@ -150,6 +155,11 @@ async fn serve(
             } else if req.action == DEVICE_ACTION_REVOKE {
                 p.revocations.push(req);
                 res.action = "refused".to_owned();
+            } else if req.action == DEVICE_ACTION_HISTORY_PUT {
+                if !p.history.is_empty() {
+                    res.action = "refused".to_owned();
+                }
+                p.history.push(req);
             } else {
                 assert_eq!(req.action, DEVICE_ACTION_ENDORSE);
                 assert_eq!(req.device_id, "phone");
@@ -204,6 +214,39 @@ fn verify(bridge: &mut ClientUiBridge, fingerprint: &str) {
         device_id: "phone".to_owned(),
         fingerprint: fingerprint.to_owned(),
     });
+}
+
+async fn copy_history(bridge: &mut ClientUiBridge) -> String {
+    bridge.dispatch_ui_action(UiAction::CopyHistoryToDevice {
+        device_id: "phone".to_owned(),
+        days: -1,
+    });
+    assert!(bridge.ui_state().history_copy.is_some());
+    wait_for(bridge, "the end of the copy", |b| {
+        b.ui_state().history_copy.is_none()
+    })
+    .await;
+    let all = &bridge.ui_state().toasts;
+    let told = all.iter().rfind(|t| t.title == "Copy history").unwrap();
+    told.body.clone()
+}
+
+/// A private message with Bob as the archive of a secure session keeps it.
+fn archived(sender: &str, own: bool, id: &str, body: Vec<u8>) -> RatchetRecord {
+    RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        scope: "direct".to_owned(),
+        purpose: "chat".to_owned(),
+        peer: "bob".to_owned(),
+        sender: sender.to_owned(),
+        logical_id: id.to_owned(),
+        key: ratchet_semantic_key(sender, id),
+        is_self: own,
+        status: if own { "accepted" } else { "" }.to_owned(),
+        sent_at: 1_700_000_000.0,
+        body,
+        ..Default::default()
+    }
 }
 
 #[tokio::test]
@@ -278,6 +321,20 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     assert_eq!(row.fingerprint, shown);
     let rows = &bridge.ui_state().settings_draft.linked_devices;
     assert!(rows.iter().any(|d| d.is_current && d.verified));
+
+    // No private message goes to a device that is not confirmed.
+    let entry = DmEntry {
+        from_unique_id: "bob".to_owned(),
+        body: "secret words".to_owned(),
+        enc_verified: true,
+        enc_mode: "e2e".to_owned(),
+        ..Default::default()
+    };
+    let app = Arc::clone(bridge.app());
+    app.dm_history_append("bob", "Bob", entry).unwrap();
+    let told = copy_history(&mut bridge).await;
+    assert!(told.contains("not confirmed"), "{told}");
+    assert!(phone.lock().unwrap().history.is_empty());
 
     // Another number than the one that belongs to the key: nothing is signed.
     // Nor for the short code of older versions, though it is of this key.
@@ -406,6 +463,46 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     assert_eq!(phone.lock().unwrap().endorsements, 1);
 
     let signed = phone.lock().unwrap().clone();
+
+    // Most messages are only in the archive of the secure session. What was
+    // deleted or has a timer is not copied.
+    let mut deletion = archived("bob", false, "change", Vec::new());
+    deletion.purpose = "delete".to_owned();
+    deletion.reference = "deleted".to_owned();
+    let archive = [
+        archived(&principal, true, "own", ratchet_chat_body("own words")),
+        archived("bob", false, "his", ratchet_chat_body("words of Bob")),
+        archived("bob", false, "deleted", ratchet_chat_body("deleted words")),
+        deletion,
+        archived(
+            "bob",
+            false,
+            "timed",
+            ratchet_chat_body_with("timed words", 1_700_000_000.0, 3600, None),
+        ),
+    ];
+    let identity = cm.identity().unwrap();
+    app.project_ratchet_records(&identity, "server", &archive, false);
+
+    // Now it gets the messages, readable with its own key only.
+    let told = copy_history(&mut bridge).await;
+    assert!(told.starts_with("Copied 3 messages"), "{told}");
+    let part = phone.lock().unwrap().history[0].history.clone().unwrap();
+    assert_eq!((part.seq, part.total), (0, 1));
+    let sender: [u8; 32] = STANDARD.decode(&own_x).unwrap().try_into().unwrap();
+    let opened = open_history_chunk(&part.data, &sender, &signed.private).unwrap();
+    let opened = String::from_utf8_lossy(&opened);
+    for copied in ["secret words", "own words", "words of Bob"] {
+        assert!(opened.contains(copied), "{copied}");
+    }
+    for kept in ["deleted words", "timed words"] {
+        assert!(!opened.contains(kept), "{kept}");
+    }
+    let other = new_phone(&principal).private;
+    assert!(open_history_chunk(&part.data, &sender, &other).is_err());
+    // A refused part is an error, not a smaller copy.
+    let told = copy_history(&mut bridge).await;
+    assert!(told.contains("failed: part 1 of 1"), "{told}");
 
     // New keys under the old signature lose the badge.
     {

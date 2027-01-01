@@ -6,7 +6,9 @@ use std::sync::Arc;
 use noxa_client::app::DeviceList;
 use noxa_client::e2ee::{DeviceView, device_label};
 use noxa_netproto::DeviceInfo;
-use noxa_ui::{ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone};
+use noxa_ui::{
+    ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone, sanitize_display_text,
+};
 use zeroize::Zeroizing;
 
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
@@ -399,6 +401,65 @@ impl ClientUiBridge {
                 }
             }
         }
+    }
+
+    pub(super) fn action_copy_history(&mut self, device_id: String, days: i64) {
+        // Two copies at once would mix their parts on the server.
+        if self.ui_state.history_copy.is_some() {
+            return;
+        }
+        let tab_id = self.active_tab_id();
+        let devices = &self.ui_state.settings_draft.linked_devices;
+        let name = devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .map_or_else(|| "the device".to_owned(), |d| d.label.clone());
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint_ctx = Arc::clone(&self.repaint_ctx);
+        let target = device_id.clone();
+        let started = self.spawn_task(async move {
+            let (progress, repaint) = (tx.clone(), Arc::clone(&repaint_ctx));
+            let id = target.clone();
+            let result = app
+                .copy_history_to_device_for_tab(&tab_id, &target, days, move |sent, total| {
+                    // A full queue only skips one step of the display.
+                    let _ = progress.try_send(BridgeEvent::AsyncOutcome(
+                        BridgeAsyncOutcome::HistoryCopyProgress {
+                            device_id: id.clone(),
+                            sent,
+                            total,
+                        },
+                    ));
+                    wake_repaint(&repaint);
+                })
+                .await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::HistoryCopied { name, result },
+                ))
+                .await;
+            wake_repaint(&repaint_ctx);
+        });
+        if started {
+            self.ui_state.history_copy = Some((device_id, 0, 0));
+        }
+    }
+
+    pub(super) fn outcome_history_copied(&mut self, name: &str, result: Result<usize, String>) {
+        self.ui_state.history_copy = None;
+        let (text, tone) = match result {
+            Ok(0) => ("There are no messages to copy.".to_owned(), ToastTone::Info),
+            Ok(count) => (
+                format!("Copied {count} messages to {name}."),
+                ToastTone::Success,
+            ),
+            Err(err) => (
+                format!("History copy failed: {}", sanitize_display_text(&err)),
+                ToastTone::Error,
+            ),
+        };
+        self.push_answer_toast("Copy history", &text, tone);
     }
 
     pub(super) fn action_revoke_device(&mut self, device_id: String) {

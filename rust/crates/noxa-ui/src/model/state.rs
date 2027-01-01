@@ -41,6 +41,10 @@ pub struct UiState {
     pub active_server_idx: usize,
     pub login: LoginFormState,
     pub settings_draft: SettingsDraft,
+    /// The device that gets a copy of the private messages, and the sent and
+    /// all parts. One copy runs at a time, also while Settings is closed.
+    #[serde(skip)]
+    pub history_copy: Option<(String, usize, usize)>,
     pub admin_panel: AdminPanelState,
     pub unified_search: UnifiedSearchState,
     pub updater: UpdaterBannerState,
@@ -111,6 +115,7 @@ impl Default for UiState {
             blocked_people: Vec::new(),
             saved_messages: Vec::new(),
             blocked_people_return_to_settings: false,
+            history_copy: None,
             voice: crate::voice_model::VoiceUiState::default(),
         }
     }

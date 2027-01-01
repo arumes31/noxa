@@ -304,6 +304,11 @@ pub enum UiAction {
     RevokeDevice(String),
     /// Something done in "PWA / Mobile login".
     DeviceLink(super::DeviceLinkAction),
+    /// Copies the private messages of the last days (-1: all) to a device.
+    CopyHistoryToDevice {
+        device_id: String,
+        days: i64,
+    },
 
     // Admin
     LoadAdminTab(AdminTab),
@@ -702,6 +707,11 @@ impl fmt::Debug for UiAction {
                 .finish(),
             Self::RevokeDevice(v) => f.debug_tuple("RevokeDevice").field(v).finish(),
             Self::DeviceLink(v) => f.debug_tuple("DeviceLink").field(v).finish(),
+            Self::CopyHistoryToDevice { device_id, days } => f
+                .debug_struct("CopyHistoryToDevice")
+                .field("device_id", device_id)
+                .field("days", days)
+                .finish(),
             Self::LoadAdminTab(v) => f.debug_tuple("LoadAdminTab").field(v).finish(),
             Self::Roles(v) => f.debug_tuple("Roles").field(v).finish(),
             Self::SaveRolePermissions {
