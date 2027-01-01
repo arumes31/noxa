@@ -11,6 +11,7 @@ mod client_info;
 mod encryption;
 mod moderation;
 mod notifications;
+mod outbox;
 mod poke;
 mod pokes;
 mod quick_switcher;
@@ -43,6 +44,7 @@ use client_info::render_client_info_modal;
 use encryption::render_encryption_modal;
 use moderation::render_moderation_modal;
 use notifications::render_notifications_modal;
+use outbox::render_outbox_modal;
 use poke::render_poke_modal;
 pub(crate) use pokes::render_pokes;
 use quick_switcher::render_quick_switcher_modal;
@@ -167,6 +169,7 @@ pub fn render(
         DialogState::ServerInfo => render_server_info_modal(ctx, theme, state, actions),
         DialogState::ClientInfo => render_client_info_modal(ctx, theme, state, actions),
         DialogState::ChannelAccess => render_channel_access_modal(ctx, theme, state, actions),
+        DialogState::Outbox => render_outbox_modal(ctx, theme, state, actions),
     }
 }
 

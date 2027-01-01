@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use noxa_client::KeyProtector;
-use noxa_client::app::chat_tools::ChatOutboxEntry;
+use noxa_client::app::chat_tools::{ChatOutboxEntry, OUTBOX_STAY_QUEUED};
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
     DmDeviceCache, DmTrustStore, DmTrustedDevice, E2eeDiagnostics, ERR_DM_DEVICES_UNVERIFIED,
@@ -1556,16 +1556,21 @@ impl RatchetAppHook for HostRatchetHook {
         ttl: i64,
     ) -> BoxFuture<'a, Result<(), (String, bool)>> {
         Box::pin(async move {
-            let mgr = self
-                .hooks
-                .manager_for_send(cm)
-                .await
-                .map_err(|err| (err, false))?;
+            let mgr = self.hooks.manager_for_send(cm).await.map_err(|err| {
+                let waits = pinned_epoch.is_some() && err == ERR_RATCHET_UNAVAILABLE;
+                let reason = if waits {
+                    OUTBOX_STAY_QUEUED.to_owned()
+                } else {
+                    err
+                };
+                (reason, false)
+            })?;
             let op_id = operation_id.to_owned();
             let peer = target.to_owned();
             let body = text.to_owned();
+            let sender = Arc::clone(&mgr);
             let res = tokio::task::spawn_blocking(move || {
-                mgr.send_ratchet_direct(pinned_epoch, &op_id, &peer, &body, ttl)
+                sender.send_ratchet_direct(pinned_epoch, &op_id, &peer, &body, ttl)
             })
             .await
             .map_err(|e| (format!("ratchet send task panicked: {e}"), false))?;
@@ -1573,6 +1578,14 @@ impl RatchetAppHook for HostRatchetHook {
                 Ok(_) => Ok(()),
                 Err(err) => {
                     let uncertain = err.committed.as_ref().is_some_and(|c| c.receipt.is_none());
+                    // Only the outbox names the connection. Without a session
+                    // nothing was sent, so its message waits for the next one.
+                    if pinned_epoch.is_some()
+                        && err.committed.is_none()
+                        && mgr.ratchet_consumer_on(pinned_epoch).is_err()
+                    {
+                        return Err((OUTBOX_STAY_QUEUED.to_owned(), false));
+                    }
                     Err((ratchet_failure(&err), uncertain))
                 }
             }
@@ -2099,6 +2112,18 @@ mod tests {
             session("", true);
             let refused = tokio::time::timeout(limit, send).await.unwrap();
             assert_eq!(refused.err().unwrap(), ERR_RATCHET_UNAVAILABLE);
+            next
+        };
+        // For the outbox that is no failure: its message stays queued.
+        let outbox = HostRatchetHook::new(Arc::clone(&hooks));
+        let epoch = Some(cm.current_epoch());
+        let _third = {
+            let mut send = outbox.send_direct(&cm, epoch, "op-1", "bob", "hi", 0);
+            assert!(tokio::time::timeout(moment, &mut send).await.is_err());
+            let next = attach();
+            session("", true);
+            let stays = tokio::time::timeout(limit, send).await.unwrap();
+            assert_eq!(stays, Err((OUTBOX_STAY_QUEUED.to_owned(), false)));
             next
         };
 

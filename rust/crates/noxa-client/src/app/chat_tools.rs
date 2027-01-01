@@ -36,7 +36,9 @@ use crate::ratchet::new_client_msg_id;
 use crate::runtime::ConnManager;
 use crate::security::srv::canonical_server_destination;
 
-use super::chat::{CHAT_SEARCH_PAGE, chat_history_with, install_page_keys, open_chat_entry};
+use super::chat::{
+    CHAT_SEARCH_PAGE, chat_history_with, install_page_keys, open_chat_entry, valid_operation_id,
+};
 use super::{App, OutboxRuntimeState};
 
 // --- Constants ---------------------------------------------------------------
@@ -75,7 +77,7 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// One queued, held, sending, or uncertain chat message (`ChatOutboxEntry`).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatOutboxEntry {
     pub id: String,
     pub scope: String,
@@ -94,10 +96,36 @@ pub struct ChatOutboxEntry {
     pub attempted: bool,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub ttl: i64,
+    /// Queued in a version whose outbox sends by itself. Older entries lack it
+    /// and wait until the user sends them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub released: bool,
 }
 
-/// Outbox mutation/query request (`ChatOutboxRequest`).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl ChatOutboxEntry {
+    /// Whether it goes out by itself once it is due.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.released && matches!(self.state.as_str(), "held" | "queued")
+    }
+}
+
+impl std::fmt::Debug for ChatOutboxEntry {
+    /// The text and the recipient stay out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatOutboxEntry")
+            .field("id", &self.id)
+            .field("scope", &self.scope)
+            .field("state", &self.state)
+            .field("error", &self.error)
+            .field("released", &self.released)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Outbox mutation/query request (`ChatOutboxRequest`). A `stage` may bring the
+/// number of an earlier attempt as `id`, so that the message arrives only once.
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatOutboxRequest {
     pub action: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -114,6 +142,17 @@ pub struct ChatOutboxRequest {
     pub queue_offline: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub acknowledge_undelivered: bool,
+}
+
+impl std::fmt::Debug for ChatOutboxRequest {
+    /// The text and the recipient stay out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatOutboxRequest")
+            .field("action", &self.action)
+            .field("id", &self.id)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Outbox query/mutation response (`ChatOutboxResult`).
@@ -824,7 +863,15 @@ impl App {
                 if !valid_outbox_message(&request) {
                     return Err("invalid outbox text or destination".to_owned());
                 }
-                if entries.len() >= OUTBOX_REGULAR_CAP {
+                let id = if valid_operation_id(&request.id) {
+                    request.id
+                } else {
+                    new_client_msg_id()
+                };
+                if st.sending.contains(&format!("{path_prefix}{id}")) {
+                    return Err("sending has started; check history".to_owned());
+                }
+                if index.is_none() && entries.len() >= OUTBOX_REGULAR_CAP {
                     return Err("outbox limit reached (100 messages)".to_owned());
                 }
                 let snap = cm.session_snapshot();
@@ -835,23 +882,43 @@ impl App {
                 let seconds = self.get_settings().chat_undo_seconds.clamp(0, 30);
                 let now = now_unix_millis();
                 let state = if connected { "held" } else { "queued" };
+                let due_at = now.saturating_add(i64::from(seconds).saturating_mul(1000));
+                // An attempt with this number did not get an answer: it stays one message.
+                if let Some(idx) = index {
+                    let entry = &mut entries[idx];
+                    if (&entry.scope, &entry.target, &entry.text)
+                        != (&request.scope, &request.target, &request.text)
+                    {
+                        return Err("this message changed; send it as a new one".to_owned());
+                    }
+                    entry.state = state.to_owned();
+                    entry.due_at = due_at;
+                    entry.error.clear();
+                    entry.released = true;
+                    store.save(&entries, &self.deletion_fence)?;
+                    return Ok(ChatOutboxResult {
+                        available: true,
+                        entries,
+                    });
+                }
                 let ttl = if request.scope == "direct" {
                     self.dm_disappearing_ttl(&cm, &request.target)
                 } else {
                     0
                 };
                 entries.push(ChatOutboxEntry {
-                    id: new_client_msg_id(),
+                    id,
                     scope: request.scope,
                     target: request.target,
                     text: request.text,
                     reply_to_id: request.reply_to_id,
                     created_at: now,
-                    due_at: now.saturating_add(i64::from(seconds).saturating_mul(1000)),
+                    due_at,
                     state: state.to_owned(),
                     error: String::new(),
                     attempted: false,
                     ttl,
+                    released: true,
                 });
             }
             "cancel" | "retry" | "send" => {
@@ -877,6 +944,7 @@ impl App {
                     entries[idx].state = "queued".to_owned();
                     entries[idx].due_at = now_unix_millis();
                     entries[idx].error.clear();
+                    entries[idx].released = true;
                 }
             }
             _ => return Err("invalid outbox action".to_owned()),
@@ -917,6 +985,16 @@ impl App {
         let Ok(store) = self.outbox_store(cm) else {
             return;
         };
+        let waiting = {
+            let st = self
+                .outbox_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            store.load(&st.sending)
+        };
+        if !waiting.is_ok_and(|entries| entries.iter().any(ChatOutboxEntry::waits)) {
+            return;
+        }
         let ratchet_on = self.is_ratchet_configured(cm);
         let ratchet_ready = !ratchet_on || self.is_ratchet_ready(cm).await;
         let ratchet_waiting = ratchet_on && !ratchet_ready;
@@ -934,20 +1012,31 @@ impl App {
             let Ok(mut entries) = store.load(&st.sending) else {
                 return;
             };
-            if ratchet_waiting && !blocked_reason.is_empty() {
-                let mut changed = false;
-                for e in &mut entries {
-                    if e.scope == "direct"
-                        && (e.state == "held" || e.state == "queued")
-                        && e.error != blocked_reason
-                    {
-                        e.error = blocked_reason.clone();
-                        changed = true;
-                    }
+            // After a reconnect the key of a channel arrives later than the login.
+            let no_key = |e: &ChatOutboxEntry| {
+                let scope = match e.scope.as_str() {
+                    "direct" => return false,
+                    "global" => Some(0),
+                    _ => e.target.parse().ok(),
+                };
+                scope.is_some_and(|id| cm.scope_keys().current(id).is_none())
+            };
+            let mut changed = false;
+            for e in entries.iter_mut().filter(|e| e.waits()) {
+                let reason = if no_key(e) {
+                    "Waiting for the key of this chat. Open the chat to get it."
+                } else if ratchet_waiting && e.scope == "direct" {
+                    blocked_reason.as_str()
+                } else {
+                    ""
+                };
+                if !reason.is_empty() && e.error != reason {
+                    e.error = reason.to_owned();
+                    changed = true;
                 }
-                if changed {
-                    let _ = store.save(&entries, &self.deletion_fence);
-                }
+            }
+            if changed {
+                let _ = store.save(&entries, &self.deletion_fence);
             }
             let prefix = format!("{}|", store.path.to_string_lossy());
             let now = now_unix_millis();
@@ -956,10 +1045,10 @@ impl App {
                 if st.sending.contains(&format!("{prefix}{}", entry.id)) {
                     return;
                 }
-                if ratchet_waiting && entry.scope == "direct" {
+                if (ratchet_waiting && entry.scope == "direct") || no_key(entry) {
                     continue;
                 }
-                if (entry.state == "held" || entry.state == "queued") && entry.due_at <= now {
+                if entry.waits() && entry.due_at <= now {
                     chosen = Some(i);
                     break;
                 }
@@ -1019,6 +1108,7 @@ impl App {
                 Err(ref msg) if msg == OUTBOX_STAY_QUEUED => {
                     entries[pos].state = prev_state;
                     entries[pos].error.clear();
+                    entries[pos].attempted = entry.attempted;
                 }
                 Err(msg) => {
                     entries[pos].state = "uncertain".to_owned();
@@ -1075,6 +1165,10 @@ impl App {
             .await?;
         if entry.scope != "direct" {
             msg.reply_to_id = entry.reply_to_id;
+        }
+        // A retry has the same number, so the server stores the message once.
+        if valid_operation_id(&entry.id) {
+            msg.client_msg_id.clone_from(&entry.id);
         }
         let current_store = self.outbox_store(cm).ok();
         let still_same = cm.is_epoch_active(captured_epoch)
@@ -1145,6 +1239,7 @@ impl App {
                 error: String::new(),
                 attempted: true,
                 ttl,
+                released: false,
             });
             None
         };
@@ -1230,6 +1325,7 @@ impl App {
             error: reason.to_owned(),
             attempted: true,
             ttl,
+            released: false,
         });
         store.save(&entries, &self.deletion_fence)
     }

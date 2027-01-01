@@ -285,6 +285,11 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
     },
     SettingSearchEntry {
         tab: SettingsTab::DevicesE2eeTrust,
+        title: "Undo send window",
+        keywords: "undo cancel message delay seconds outbox rückgängig nachricht zurückholen",
+    },
+    SettingSearchEntry {
+        tab: SettingsTab::DevicesE2eeTrust,
         title: "Secure messaging recovery",
         keywords: "e2ee recover restore lost keys messages wiederherstellen",
     },

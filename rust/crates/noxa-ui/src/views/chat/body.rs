@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use egui::{Id, ScrollArea, Ui, accesskit::Role};
 
@@ -18,8 +19,8 @@ use super::rich_text::reset_link_menu;
 use super::tools::{render_file_strip, take_dropped_files};
 use crate::animations::AnimationClock;
 use crate::model::{
-    CenterViewMode, ChatMessageItem, ComposerScope, ConversationKey, LinkPreviews, OlderMessages,
-    ServerTabState, UiAction, sanitize_display_text,
+    CenterViewMode, ChatMessageItem, ChatToolAction, ComposerScope, ConversationKey, LinkPreviews,
+    OlderMessages, OutboxState, ServerTabState, UiAction, sanitize_display_text,
 };
 use crate::theme::Theme;
 use crate::widgets::{ButtonVariant, button};
@@ -166,6 +167,54 @@ fn estimate_message_height(
     h + gap
 }
 
+/// The countdown of the message just sent here, and the way into the outbox.
+fn render_outbox_strip(
+    ui: &mut Ui,
+    theme: &Theme,
+    srv: &ServerTabState,
+    actions: &mut Vec<UiAction>,
+) {
+    if srv.outbox.is_empty() && srv.outbox_error.is_none() {
+        return;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let here = srv.visible_conversation();
+    let held = srv.outbox.iter().rev().find(|item| {
+        item.state == OutboxState::Held && item.due_at > now && item.conversation == here
+    });
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(16, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let mut tool = |action| actions.push(UiAction::ChatTool(action));
+                if let Some(item) = held {
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    let seconds = (item.due_at - now + 999) / 1000;
+                    ui.label(
+                        egui::RichText::new(format!("Sending in {seconds}s"))
+                            .size(theme.typography.sm)
+                            .color(theme.colors.text_dim),
+                    );
+                    if button(ui, theme, "Undo", ButtonVariant::Secondary).clicked() {
+                        tool(ChatToolAction::CancelOutbox {
+                            id: item.id.clone(),
+                            edit: true,
+                        });
+                    }
+                    if button(ui, theme, "Send now", ButtonVariant::Ghost).clicked() {
+                        tool(ChatToolAction::SendOutbox(item.id.clone()));
+                    }
+                }
+                let label = format!("Outbox ({})", srv.outbox.len());
+                if button(ui, theme, &label, ButtonVariant::Ghost).clicked() {
+                    tool(ChatToolAction::OpenOutbox);
+                }
+            });
+        });
+}
+
 /// Why the current draft was not sent, and older failed messages with their own Retry.
 fn render_send_errors(
     ui: &mut Ui,
@@ -216,6 +265,21 @@ fn render_send_errors(
                 if has_draft && button(ui, theme, "Retry", ButtonVariant::Secondary).clicked() {
                     submit_draft(srv, actions);
                 }
+                let in_group = matches!(srv.visible_conversation(), ConversationKey::Direct(id)
+                    if srv.dm_conversations.iter().any(|d| d.id == id && d.is_group));
+                if !srv.connected && has_draft && !in_group {
+                    if !srv.pending_attachments.is_empty() {
+                        error_label(
+                            ui,
+                            "You are offline. Only text can be queued; remove the attachments first."
+                                .to_owned(),
+                        );
+                    } else if button(ui, theme, "Queue when online", ButtonVariant::Secondary)
+                        .clicked()
+                    {
+                        actions.push(UiAction::ChatTool(ChatToolAction::QueueWhenOnline));
+                    }
+                }
                 error_label(ui, sanitize_display_text(&err));
             });
         });
@@ -251,6 +315,11 @@ pub(super) fn render_chat_body_and_composer(
     let composer_default_h = 84.0
         + if srv.reply_to.is_some() { 34.0 } else { 0.0 }
         + 32.0 * (usize::from(srv.send_error.is_some()) + srv.failed_sends.len()) as f32
+        + if srv.outbox.is_empty() && srv.outbox_error.is_none() {
+            0.0
+        } else {
+            36.0
+        }
         + if typing_active { 30.0 } else { 0.0 };
     let room = ui.available_height();
     let composer_panel_id = Id::unique(("noxa-chat-composer-panel", embedded));
@@ -268,6 +337,7 @@ pub(super) fn render_chat_body_and_composer(
                 render_arctic_typing_bubble(ui, theme, &dm.typing_peers);
             }
 
+            render_outbox_strip(ui, theme, srv, actions);
             render_send_errors(ui, theme, srv, actions);
             let side = if embedded { 10 } else { 18 };
             render_file_strip(ui, theme, srv, actions, side, room);

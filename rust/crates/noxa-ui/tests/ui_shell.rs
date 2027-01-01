@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{
     Color32, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId,
@@ -11,19 +12,19 @@ use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus, validate_settin
 use noxa_ui::{
     ANIMATION_FPS, ActiveCallState, AdminRoleEntry, AdminTab, AnimationClock, AttachmentItem,
     AuditLogEntry, BanEntry, BlockedPerson, ButtonVariant, CenterViewMode, ChannelKind,
-    ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ComposerScope, ConfirmDialogState,
-    ConnectionQuality, DeliveryReceipt, DialogState, DmConversationItem, E2eeBadgeState, Icon,
-    LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS, MemberEntry, ModerationDialog,
-    ModerationKind, ModerationRights, NativeHotkeyCapture, NoxaUiShell, OwnStatus, PokeDialog,
-    PollItem, PollOptionItem, PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt,
-    SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab,
-    SoundCategory, SpeakingRingState, SpeechLocale, StageLayout, StatusDialog, StatusExpiry,
-    StreamQuality, Theme, ThemeId, ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState,
-    UpdateCountdownAnim, UpdaterPhase, VideoTileKind, VideoTileState, VoiceDiagnosticsSummary,
-    WebhookEntry, alternate_ease_in_out, build_font_definitions, button,
-    css_filter_brightness_saturate, find_sound_cue, find_speech_cue, format_stream_stats,
-    icon_button, is_safe_http_url, paint_icon, parse_hex_color, redact_error_secrets,
-    sanitize_display_text, search_input, server_initial,
+    ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerScope,
+    ConfirmDialogState, ConnectionQuality, ConversationKey, DeliveryReceipt, DialogState,
+    DmConversationItem, E2eeBadgeState, Icon, LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS,
+    MemberEntry, ModerationDialog, ModerationKind, ModerationRights, NativeHotkeyCapture,
+    NoxaUiShell, OutboxItem, OutboxState, OwnStatus, PokeDialog, PollItem, PollOptionItem,
+    PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE,
+    SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState,
+    SpeechLocale, StageLayout, StatusDialog, StatusExpiry, StreamQuality, Theme, ThemeId,
+    ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase,
+    VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
+    build_font_definitions, button, css_filter_brightness_saturate, find_sound_cue,
+    find_speech_cue, format_stream_stats, icon_button, is_safe_http_url, paint_icon,
+    parse_hex_color, redact_error_secrets, sanitize_display_text, search_input, server_initial,
 };
 
 fn raw_input_sized(width: f32, height: f32) -> RawInput {
@@ -5223,6 +5224,61 @@ fn moderation_dialog_returns_reason_and_duration_and_the_block_list_removes_peop
         unique_id: "u-eve".to_owned(),
         blocked: false,
     }));
+}
+
+#[test]
+fn the_outbox_offers_to_undo_to_retry_and_to_queue() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let item = |id: &str, state, due_at, conversation| OutboxItem {
+        id: id.to_owned(),
+        conversation,
+        destination: "#general".to_owned(),
+        text: "hello".to_owned(),
+        reply_to_id: 0,
+        state,
+        error: String::new(),
+        due_at,
+    };
+    let srv = state.active_server_mut().unwrap();
+    let here = srv.visible_conversation();
+    let later = now.as_millis() as i64 + 30_000;
+    srv.outbox = vec![item("held", OutboxState::Held, later, here)];
+    let cancel = |id: &str, edit| {
+        let id = id.to_owned();
+        UiAction::ChatTool(ChatToolAction::CancelOutbox { id, edit })
+    };
+    let actions = click_label(&ctx, &mut shell, &mut state, "Undo");
+    assert!(actions.contains(&cancel("held", true)));
+    let actions = click_label(&ctx, &mut shell, &mut state, "Outbox (1)");
+    assert!(actions.contains(&UiAction::ChatTool(ChatToolAction::OpenOutbox)));
+
+    // Another conversation: no editing, as the text would land in the wrong place.
+    let elsewhere = ConversationKey::Direct("eve".to_owned());
+    state.active_server_mut().unwrap().outbox =
+        vec![item("lost", OutboxState::Uncertain, 0, elsewhere)];
+    state.dialog = DialogState::Outbox;
+    let actions = click_label(&ctx, &mut shell, &mut state, "Retry");
+    let retry = ChatToolAction::SendOutbox("lost".to_owned());
+    assert!(actions.contains(&UiAction::ChatTool(retry)));
+    let actions = click_label(&ctx, &mut shell, &mut state, "Remove message");
+    assert!(actions.contains(&cancel("lost", false)));
+
+    // The offer to queue a text appears only while the server is away.
+    state.dialog = DialogState::None;
+    let srv = state.active_server_mut().unwrap();
+    srv.outbox.clear();
+    srv.composer_text = "later".to_owned();
+    srv.send_error = Some("not connected".to_owned());
+    let frame = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, frame, 0.5);
+    assert!(find_ak_node_rect(&out, "Queue when online").is_none());
+    state.active_server_mut().unwrap().connected = false;
+    let actions = click_label(&ctx, &mut shell, &mut state, "Queue when online");
+    assert!(actions.contains(&UiAction::ChatTool(ChatToolAction::QueueWhenOnline)));
 }
 
 #[test]

@@ -60,14 +60,16 @@ use noxa_client::app::{
 };
 use noxa_client::e2ee::{
     DECRYPT_FAILED_TEXT, DmEntry, MISSING_KEY_TEXT, REFUSED_KEY_TEXT, REFUSED_PLAIN_TEXT,
-    seal_channel_key_anonymous, seal_dm, seal_scope,
+    open_scope, seal_channel_key_anonymous, seal_dm, seal_scope,
 };
 use noxa_client::identity::{Identity, IdentityManager, load_identity_at_strict};
+use noxa_client::identity_local_data::local_server_owner;
 use noxa_client::keyprotect::NoopKeyProtector;
 use noxa_client::runtime::{
     AsyncStream, BoxFuture, ConnCapabilities, ConnConfig, ConnManager, DialedStream, EventSink,
     TransportKind, read_frame_async, write_frame_async,
 };
+use noxa_client::security::srv::canonical_server_destination;
 use noxa_client::settings::{AUTO_AWAY_SENTINEL, Bookmark, default_settings};
 use noxa_client::tofu::KnownServers;
 use noxa_netproto::{
@@ -206,8 +208,19 @@ fn make_connected_cm(
     caps: ConnCapabilities,
     sink: Option<Arc<dyn EventSink>>,
 ) -> (Arc<ConnManager>, tokio::io::DuplexStream) {
-    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let id = Identity::generate("test").expect("generate identity");
+    make_connected_cm_as(id, tab_id, addr, auth_model, caps, sink)
+}
+
+fn make_connected_cm_as(
+    id: Identity,
+    tab_id: &str,
+    addr: &str,
+    auth_model: &str,
+    caps: ConnCapabilities,
+    sink: Option<Arc<dyn EventSink>>,
+) -> (Arc<ConnManager>, tokio::io::DuplexStream) {
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let uid = id.unique_id().expect("uid");
     let cm = ConnManager::new(ConnConfig {
         tab_id: tab_id.to_owned(),
@@ -3204,6 +3217,215 @@ async fn outbox_pump_cancellation_releases_sending_claim_and_stay_queued_clears_
     assert_eq!(listed2.entries.len(), 1);
     assert_eq!(listed2.entries[0].state, "held");
     assert!(listed2.entries[0].error.is_empty());
+}
+
+const OUTBOX_ADDR: &str = "outbox.example:12333";
+
+/// One start of the client with the data of `dir`, signed in as `id`.
+fn outbox_client(
+    dir: &TempDir,
+    id: &Identity,
+) -> (Arc<App>, Arc<ConnManager>, String, tokio::io::DuplexStream) {
+    let (cm, server) = make_connected_cm_as(
+        id.clone(),
+        "tab-outbox",
+        OUTBOX_ADDR,
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let app = App::with_config(AppConfig {
+        config_dir: Some(dir.path().to_path_buf()),
+        settings_path: Some(dir.path().join("settings.json")),
+        ..Default::default()
+    });
+    let tab = app.register_tab_with_cm(cm.clone(), OUTBOX_ADDR, "alice", "", true);
+    (app, cm, tab, server)
+}
+
+/// Answers every message and notes its number.
+fn accept_messages(server: tokio::io::DuplexStream, seen: Arc<Mutex<Vec<String>>>) {
+    spawn_mock_control_server(server, move |frame| {
+        if MessageType(frame.msg_type) != MSG_CHAT_SEND {
+            return None;
+        }
+        let sent = decode::<ChatSend>(Some(&frame)).unwrap();
+        seen.lock().unwrap().push(sent.client_msg_id.clone());
+        let accepted = ChatAccepted {
+            client_msg_id: sent.client_msg_id,
+            channel_id: sent.channel_id,
+            to_unique_id: sent.to_unique_id,
+            to_client_id: sent.to_client_id,
+            disposition: CHAT_STORED.to_owned(),
+            message_id: 1,
+        };
+        Some(encode(MSG_CHAT_ACCEPTED, &accepted).unwrap())
+    });
+}
+
+fn outbox_request(action: &str, id: &str) -> ChatOutboxRequest {
+    ChatOutboxRequest {
+        action: action.to_owned(),
+        id: id.to_owned(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_queued_message_survives_a_restart_and_a_lost_answer_and_arrives_once() {
+    let dir = TempDir::new("outbox-restart");
+    let id = Identity::generate("me").unwrap();
+    let list = || outbox_request("list", "");
+    let stage = |queue_offline| ChatOutboxRequest {
+        scope: "channel".to_owned(),
+        target: "3".to_owned(),
+        text: "topsecret".to_owned(),
+        queue_offline,
+        ..outbox_request("stage", "first-attempt")
+    };
+
+    // Offline: only after the user chose to queue it, and under the number of
+    // the attempt that failed.
+    let (app, cm, tab, _server) = outbox_client(&dir, &id);
+    cm.disconnect().await;
+    let refused = app.chat_outbox_for_tab(&tab, stage(false)).await;
+    assert!(refused.unwrap_err().contains("offline"));
+    for _ in 0..2 {
+        let queued = app.chat_outbox_for_tab(&tab, stage(true)).await.unwrap();
+        assert_eq!(queued.entries.len(), 1, "the same attempt is one message");
+        assert_eq!(queued.entries[0].id, "first-attempt");
+        assert_eq!(queued.entries[0].state, "queued");
+        assert!(!format!("{queued:?} {:?}", stage(true)).contains("topsecret"));
+    }
+    let path = app.outbox_store(&cm).unwrap().path;
+    let on_disk = fs::read(&path).unwrap();
+    assert!(!on_disk.windows(9).any(|part| part == b"topsecret"));
+    app.pump_chat_outbox_for_cm(&cm).await;
+    drop(app);
+
+    // The next start: nothing leaves before the key of the channel is there.
+    let (app, cm, tab, mut server) = outbox_client(&dir, &id);
+    app.pump_chat_outbox_for_cm(&cm).await;
+    let waiting = app.chat_outbox_for_tab(&tab, list()).await.unwrap();
+    assert_eq!(waiting.entries[0].state, "queued");
+    assert!(waiting.entries[0].error.contains("key"));
+    // The server takes the message, and the connection breaks before the answer.
+    cm.scope_keys().put(3, 1, [7; 32]);
+    let taken = tokio::spawn(async move {
+        loop {
+            let frame = read_frame_async(&mut server).await.unwrap();
+            if MessageType(frame.msg_type) == MSG_CHAT_SEND {
+                let sent = decode::<ChatSend>(Some(&frame)).unwrap();
+                return (
+                    sent.client_msg_id,
+                    open_scope(&sent.text, &[7; 32]).unwrap(),
+                );
+            }
+        }
+    });
+    app.pump_chat_outbox_for_cm(&cm).await;
+    assert_eq!(
+        taken.await.unwrap(),
+        ("first-attempt".to_owned(), "topsecret".to_owned())
+    );
+    let unsure = app.chat_outbox_for_tab(&tab, list()).await.unwrap();
+    assert_eq!(unsure.entries[0].state, "uncertain");
+    drop(app);
+
+    // It is never sent again by itself, and a retry has the same number.
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    cm.scope_keys().put(3, 2, [8; 32]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    accept_messages(server, seen.clone());
+    app.pump_chat_outbox_for_cm(&cm).await;
+    assert!(seen.lock().unwrap().is_empty());
+    app.chat_outbox_for_tab(&tab, outbox_request("retry", "first-attempt"))
+        .await
+        .unwrap();
+    app.pump_chat_outbox_for_cm(&cm).await;
+    assert_eq!(*seen.lock().unwrap(), ["first-attempt"]);
+    let empty = app.chat_outbox_for_tab(&tab, list()).await.unwrap();
+    assert!(empty.entries.is_empty());
+}
+
+#[tokio::test]
+async fn an_outbox_of_an_earlier_version_is_shown_but_sends_nothing_by_itself() {
+    let dir = TempDir::new("outbox-old");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    cm.scope_keys().put(3, 1, [7; 32]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    accept_messages(server, seen.clone());
+
+    // The file as the earlier client wrote it.
+    let (public, private) = id.x25519().unwrap();
+    let address = canonical_server_destination(OUTBOX_ADDR).unwrap();
+    let owner = local_server_owner(public, &address, "");
+    let mut hash = Sha256::new();
+    hash.update(b"noxa/chat-outbox/v1|");
+    hash.update(private);
+    hash.update(owner);
+    let key: [u8; 32] = hash.finalize().into();
+    let entry = |id: &str, state: &str| {
+        serde_json::json!({ "id": id, "scope": "channel", "target": "3", "text": "old",
+            "reply_to_id": 0, "created_at": 1, "due_at": 1, "state": state })
+    };
+    let entries = [
+        entry("q", "queued"),
+        entry("h", "held"),
+        entry("s", "sending"),
+        entry("u", "uncertain"),
+    ];
+    let path = app.outbox_store(&cm).unwrap().path;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let sealed = seal_scope(&serde_json::to_string(&entries).unwrap(), &key).unwrap();
+    fs::write(&path, sealed).unwrap();
+
+    for _ in 0..3 {
+        app.pump_chat_outbox_for_cm(&cm).await;
+    }
+    let listed = app
+        .chat_outbox_for_tab(&tab, outbox_request("list", ""))
+        .await
+        .unwrap();
+    let states: Vec<_> = listed.entries.iter().map(|e| e.state.as_str()).collect();
+    assert_eq!(states, ["queued", "held", "uncertain", "uncertain"]);
+    assert!(listed.entries.iter().all(|e| !e.waits()));
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Another account on the same server sees and sends none of it.
+    let other = Identity::generate("other").unwrap();
+    let (other_app, other_cm, other_tab, server) = outbox_client(&dir, &other);
+    other_cm.scope_keys().put(3, 1, [7; 32]);
+    accept_messages(server, seen.clone());
+    let listed = other_app
+        .chat_outbox_for_tab(&other_tab, outbox_request("list", ""))
+        .await
+        .unwrap();
+    assert!(listed.entries.is_empty());
+    let foreign = other_app
+        .chat_outbox_for_tab(&other_tab, outbox_request("send", "q"))
+        .await;
+    assert!(foreign.is_err());
+    other_app.pump_chat_outbox_for_cm(&other_cm).await;
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Only the message the user sends leaves; a removed one is gone.
+    app.chat_outbox_for_tab(&tab, outbox_request("send", "h"))
+        .await
+        .unwrap();
+    app.chat_outbox_for_tab(&tab, outbox_request("cancel", "q"))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        app.pump_chat_outbox_for_cm(&cm).await;
+    }
+    assert_eq!(*seen.lock().unwrap(), ["h"]);
+    let listed = app
+        .chat_outbox_for_tab(&tab, outbox_request("list", ""))
+        .await
+        .unwrap();
+    assert_eq!(listed.entries.len(), 2);
 }
 
 #[tokio::test]

@@ -47,6 +47,18 @@ pub enum ChatToolAction {
         /// Adds the result to the shown page instead of replacing it.
         append: bool,
     },
+    OpenOutbox,
+    /// Queues the text of the composer until the server is back.
+    QueueWhenOnline,
+    /// Sends a waiting or unconfirmed message of the outbox now.
+    SendOutbox(String),
+    /// Takes a message out of the outbox; `edit` puts it back into the composer.
+    CancelOutbox {
+        id: String,
+        edit: bool,
+    },
+    /// Sets an outbox that cannot be read aside and starts an empty one.
+    ResetOutbox,
 }
 
 impl fmt::Debug for ChatToolAction {
@@ -78,7 +90,50 @@ impl fmt::Debug for ChatToolAction {
             Self::StopAskingToDelete => "StopAskingToDelete",
             Self::OpenDiscussions => "OpenDiscussions",
             Self::Discussion { .. } => "Discussion",
+            Self::OpenOutbox => "OpenOutbox",
+            Self::QueueWhenOnline => "QueueWhenOnline",
+            Self::SendOutbox(_) => "SendOutbox",
+            Self::CancelOutbox { .. } => "CancelOutbox",
+            Self::ResetOutbox => "ResetOutbox",
         })
+    }
+}
+
+/// How far a message of the outbox is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxState {
+    /// Waits for the connection.
+    Queued,
+    /// Waits for the end of the undo time.
+    Held,
+    Sending,
+    /// Sent without an answer; only the user sends it again.
+    Uncertain,
+    /// Left by an earlier version; only the user sends it.
+    Old,
+}
+
+/// A message in the outbox of a server.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutboxItem {
+    pub id: String,
+    pub conversation: ConversationKey,
+    pub destination: String,
+    pub text: String,
+    pub reply_to_id: i64,
+    pub state: OutboxState,
+    pub error: String,
+    /// Unix time in milliseconds.
+    pub due_at: i64,
+}
+
+impl fmt::Debug for OutboxItem {
+    /// The text and the recipient stay out of logs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboxItem")
+            .field("id", &self.id)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
     }
 }
 

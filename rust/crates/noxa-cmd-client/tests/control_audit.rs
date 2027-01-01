@@ -377,6 +377,11 @@ controls! {
     UiAction::ChatTool(ChatToolAction::ShowSavedFile), tool(ChatToolAction::ShowSavedFile), none, Elsewhere("chat_controls.rs");
     UiAction::ChatTool(ChatToolAction::CloseAttachment), tool(ChatToolAction::CloseAttachment), opened_file, Changes("chat.view");
     UiAction::ChatTool(ChatToolAction::StopAskingToDelete), tool(ChatToolAction::StopAskingToDelete), none, Changes("disk.settings.json");
+    UiAction::ChatTool(ChatToolAction::OpenOutbox), tool(ChatToolAction::OpenOutbox), none, Changes("ui.dialog");
+    UiAction::ChatTool(ChatToolAction::QueueWhenOnline), tool(ChatToolAction::QueueWhenOnline), none, Elsewhere("outbox.rs");
+    UiAction::ChatTool(ChatToolAction::SendOutbox(_)), tool(ChatToolAction::SendOutbox(text("1"))), none, Elsewhere("outbox.rs");
+    UiAction::ChatTool(ChatToolAction::CancelOutbox { .. }), tool(ChatToolAction::CancelOutbox { id: text("1"), edit: true }), none, Elsewhere("outbox.rs");
+    UiAction::ChatTool(ChatToolAction::ResetOutbox), tool(ChatToolAction::ResetOutbox), none, Elsewhere("outbox.rs");
     UiAction::ChatTool(ChatToolAction::OpenDiscussions), tool(ChatToolAction::OpenDiscussions), channel, Sends(MSG_DISCUSSION_REQUEST);
     UiAction::ChatTool(ChatToolAction::Discussion { .. }), tool(ChatToolAction::Discussion {
         request: Box::new(DiscussionsPanel { channel_id: CHANNEL, ..Default::default() }.refresh()), append: false,

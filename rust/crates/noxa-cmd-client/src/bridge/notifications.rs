@@ -125,7 +125,8 @@ impl ClientUiBridge {
             }
         };
         if activation.action == "reply" {
-            self.send_message_for_tab(tab_id, channel_id, dm_id, scope, activation.reply, None);
+            let (text, now) = (activation.reply, super::outbox::Delivery::Now);
+            self.send_message_for_tab(tab_id, channel_id, dm_id, scope, text, None, now);
         }
     }
 

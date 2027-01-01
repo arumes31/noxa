@@ -9,7 +9,7 @@ use crate::model::{
     DialogState, SafetyNumberTarget, UiAction, UiState, number_lines, sanitize_display_text,
 };
 use crate::theme::Theme;
-use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, toggle_switch};
+use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, dropdown, toggle_switch};
 
 /// The same words as `acct.otherKey` of the web app.
 const OTHER_KEY_WARNING: &str = "Warning: the server lists another key for this device than the one \
@@ -31,6 +31,7 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
     s.allow_plaintext = def.allow_plaintext;
     s.hide_chat_activity = def.hide_chat_activity;
     s.link_previews = def.link_previews;
+    s.chat_undo_seconds = def.chat_undo_seconds;
 }
 
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &mut Vec<UiAction>) {
@@ -87,6 +88,31 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             let mut previews = s.link_previews.unwrap_or(true);
             if toggle_switch(ui, theme, &mut previews, "Link and YouTube previews").changed() {
                 s.link_previews = Some(previews);
+                draft.dirty = true;
+            }
+        },
+    );
+    setting_row(
+        ui,
+        theme,
+        "Undo send window",
+        "How long a text message waits before it is sent. Applies to channels, the server chat and \
+         direct messages. Attachments and recordings are sent immediately.",
+        |ui| {
+            if dropdown(
+                ui,
+                theme,
+                "set-undo-send",
+                &mut s.chat_undo_seconds,
+                &[0, 5, 10, 30],
+                |seconds| match seconds {
+                    0 => "Off",
+                    5 => "5 seconds",
+                    10 => "10 seconds",
+                    30 => "30 seconds",
+                    _ => "Custom",
+                },
+            ) {
                 draft.dirty = true;
             }
         },

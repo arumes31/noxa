@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use noxa_client::app::chat_tools::ChatOutboxRequest;
 use noxa_client::e2ee::{DECRYPT_FAILED_TEXT, MISSING_KEY_TEXT, open_scope, unseal_channel_key};
 use noxa_client::ratchet::new_client_msg_id;
 use noxa_client::security::external_url::external_url;
@@ -30,6 +31,7 @@ use super::helpers::{
     current_unix_ms, format_unix_ms_timestamp, json_u64, normalize_unix_ms, parse_json_payload,
     shorten_uid,
 };
+use super::outbox::Delivery;
 use super::polls::poll_from_text;
 use super::subscriptions::subscribe;
 use super::{ChatScope, ClientUiBridge, PendingConfirmAction, SentText};
@@ -1024,7 +1026,8 @@ impl ClientUiBridge {
         let Some(text) = self.send_files_first(channel_id, to, scope, text, reply_to_id) else {
             return;
         };
-        self.send_message_for_tab(tab_id, channel_id, dm_id, scope, text, reply_to_id);
+        let how = Delivery::AfterUndoTime;
+        self.send_message_for_tab(tab_id, channel_id, dm_id, scope, text, reply_to_id, how);
     }
 
     pub(super) fn action_copy_message_text(&mut self, msg_id: u64) {
@@ -1424,6 +1427,7 @@ impl ClientUiBridge {
             .find(|m| m.id == id && !m.unquotable && !self.app.is_blocked(&m.author_uid))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_message_for_tab(
         &mut self,
         tab_id: String,
@@ -1432,6 +1436,7 @@ impl ClientUiBridge {
         scope: ComposerScope,
         text: String,
         reply_to_id: Option<u64>,
+        delivery: Delivery,
     ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1522,6 +1527,17 @@ impl ClientUiBridge {
             ),
         };
         let operation_id = self.sent_text(send_seq, &tab_id, &conversation, &body, reply_i64);
+        // The outbox takes no messages to groups.
+        let staged = !is_group_conversation
+            && match delivery {
+                Delivery::Now => false,
+                Delivery::AfterUndoTime => {
+                    self.ui_state.servers[target_idx].connected
+                        && self.app.get_settings().chat_undo_seconds > 0
+                }
+                Delivery::WhenOnline => true,
+            };
+        let (wake, report) = (self.outbox.wake(), self.reporter());
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let draft = text.clone();
@@ -1529,7 +1545,30 @@ impl ClientUiBridge {
         let reply_for_task = reply_preview.clone();
         let conversation_for_task = conversation.clone();
         if !self.spawn_task(async move {
-            let res = if is_group_conversation {
+            let res = if staged {
+                let request = ChatOutboxRequest {
+                    action: "stage".to_owned(),
+                    id: operation_id,
+                    scope: wire_scope.to_owned(),
+                    target,
+                    text: body,
+                    reply_to_id: reply_i64,
+                    queue_offline: delivery == Delivery::WhenOnline,
+                    ..Default::default()
+                };
+                let staged = app.chat_outbox_for_tab(&tab_for_task, request).await;
+                let result = match staged {
+                    Ok(outbox) => {
+                        // At once, as the time to undo is short.
+                        let (tab_id, listed) = (tab_for_task.clone(), Ok(outbox.entries));
+                        report.send(ChatOutcome::Outbox { tab_id, listed }).await;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                };
+                wake.notify_one();
+                result
+            } else if is_group_conversation {
                 app.send_conversation_for_tab(&tab_for_task, &target, &body, &operation_id)
                     .await
                     .map(|_| ())
