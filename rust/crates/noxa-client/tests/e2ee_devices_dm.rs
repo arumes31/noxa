@@ -2975,7 +2975,12 @@ fn regression_scope_key_store_epoch_disconnect_and_dm_change_saturation() {
     gate.1.notify_all();
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if !recorded.lock().unwrap().is_empty() {
+        // The worker records the change before publishing its event.
+        if transport2
+            .events()
+            .iter()
+            .any(|(name, body)| name == "event" && body.contains("dm_changed"))
+        {
             break;
         }
         thread::sleep(Duration::from_millis(10));

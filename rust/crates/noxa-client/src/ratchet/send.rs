@@ -663,6 +663,7 @@ impl RatchetConsumer {
             },
             body: record_body,
             sent_at,
+            stored_at: self.now_unix_secs_f64(),
             is_self: true,
             copied: false,
             transport: RatchetTransport::default(),

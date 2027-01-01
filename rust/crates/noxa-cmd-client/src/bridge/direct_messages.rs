@@ -83,6 +83,19 @@ impl Unreadable {
     }
 }
 
+/// Puts `item` where its time is; what just arrived is the last.
+fn place(messages: &mut Vec<ChatMessageItem>, item: ChatMessageItem, is_new: bool) {
+    let at = if is_new {
+        messages.len()
+    } else {
+        let before = messages
+            .iter()
+            .rposition(|m| m.sent_at_ms <= item.sent_at_ms);
+        before.map_or(0, |before| before + 1)
+    };
+    messages.insert(at, item);
+}
+
 impl ClientUiBridge {
     pub(super) fn event_local_ratchet_message(
         &mut self,
@@ -196,6 +209,11 @@ impl ClientUiBridge {
         if rec.purpose != "chat" {
             return;
         }
+        let (ttl, _, expired) = noxa_client::ratchet::ratchet_body_disappearing(&rec.body);
+        if expired {
+            // Its text was erased, there is nothing to show.
+            return;
+        }
         // Messages of blocked people are kept but do not alert.
         let is_new = is_new && !self.is_blocked(&rec.sender);
         let plain = ratchet_body_text(&rec.body);
@@ -236,9 +254,8 @@ impl ClientUiBridge {
             normalize_unix_ms(rec.sent_at.round() as i64).unwrap_or_else(current_unix_ms);
         let timestamp = format_unix_ms_timestamp(sent_at_ms);
         let (clean_text, attachments) = extract_file_attachments(&plain);
-        let preview = message_preview(&plain);
+        let mut preview = message_preview(&plain);
         let editable = rec.is_self && !is_group && !rec.logical_id.is_empty();
-        let (ttl, _, expired) = noxa_client::ratchet::ratchet_body_disappearing(&rec.body);
         let item = ChatMessageItem {
             id,
             author_uid: rec.sender.clone(),
@@ -251,7 +268,7 @@ impl ClientUiBridge {
             e2ee_state: E2eeBadgeState::Encrypted,
             attachments,
             read_only: !editable,
-            unquotable: ttl > 0 || expired,
+            unquotable: ttl > 0,
             ..Default::default()
         };
         let msg_scope = ChatScope::Dm(dm_id.clone());
@@ -283,14 +300,18 @@ impl ClientUiBridge {
             let srv = &mut self.ui_state.servers[target_idx];
             let matches = current_view_scope(srv).as_ref() == Some(&msg_scope);
             if matches {
-                srv.messages.push(item.clone());
+                place(&mut srv.messages, item.clone(), is_new);
             }
             matches && is_active_tab
         };
-        self.scoped_messages
+        let messages = self
+            .scoped_messages
             .entry((tab_id.clone(), msg_scope))
-            .or_default()
-            .push(item);
+            .or_default();
+        place(messages, item, is_new);
+        if !is_new {
+            preview = messages.last().map(item_preview).unwrap_or_default();
+        }
 
         let srv = &mut self.ui_state.servers[target_idx];
         if let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == dm_id) {
@@ -359,29 +380,31 @@ impl ClientUiBridge {
         }
         // Apply any authenticated edit/delete records that arrived before this
         // target chat message (e.g. due to clock skew during history replay).
-        let mut pending = Vec::new();
-        if !rec.key.is_empty()
-            && let Some(mut list) = self
-                .pending_ratchet_changes
-                .remove(&(tab_id.clone(), rec.key.clone()))
-        {
-            pending.append(&mut list);
-        }
+        let mut names = vec![rec.key.clone()];
         if !rec.logical_id.is_empty() {
-            let sem = ratchet_semantic_key(&rec.sender, &rec.logical_id);
-            if let Some(mut list) = self.pending_ratchet_changes.remove(&(tab_id.clone(), sem)) {
-                pending.append(&mut list);
-            }
-            if let Some(mut list) = self
-                .pending_ratchet_changes
-                .remove(&(tab_id.clone(), rec.logical_id.clone()))
-            {
-                pending.append(&mut list);
-            }
+            names.push(ratchet_semantic_key(&rec.sender, &rec.logical_id));
+            names.push(rec.logical_id.clone());
         }
-        let target_scope = ChatScope::Dm(dm_id);
-        for change in pending {
-            self.apply_ratchet_change_to_target(target_idx, &tab_id, &target_scope, id, &change);
+        self.apply_waiting_ratchet_changes(target_idx, &tab_id, &ChatScope::Dm(dm_id), id, names);
+    }
+
+    /// Applies the changes that came before their message, which now is shown
+    /// as `id`. `names` are what they may call it.
+    fn apply_waiting_ratchet_changes(
+        &mut self,
+        target_idx: usize,
+        tab_id: &str,
+        scope: &ChatScope,
+        id: u64,
+        names: Vec<String>,
+    ) {
+        for name in names.into_iter().filter(|name| !name.is_empty()) {
+            let changes = self
+                .pending_ratchet_changes
+                .remove(&(tab_id.to_owned(), name));
+            for change in changes.into_iter().flatten() {
+                self.apply_ratchet_change_to_target(target_idx, tab_id, scope, id, &change);
+            }
         }
     }
 
@@ -1172,7 +1195,22 @@ impl ClientUiBridge {
                 .scoped_messages
                 .entry((tab_id.to_owned(), ChatScope::Dm(dm_id.clone())))
                 .or_default();
+            let mut logged = Vec::new();
             for entry in entries {
+                // The archive shows the same message: whichever comes first.
+                let secure = entry.protocol == RATCHET_PROTOCOL && !entry.client_msg_id.is_empty();
+                let semantic = ratchet_semantic_key(&entry.from_unique_id, &entry.client_msg_id);
+                let key = if entry.key.is_empty() {
+                    semantic.clone()
+                } else {
+                    entry.key.clone()
+                };
+                if secure {
+                    let seen = self.seen_ratchet_keys.entry(tab_id.to_owned()).or_default();
+                    if !seen.insert(key.clone()) || (entry.deleted && !entry.expired) {
+                        continue;
+                    }
+                }
                 let sent_at_ms = normalize_unix_ms(entry.sent_at).unwrap_or(0);
                 let timestamp = if sent_at_ms > 0 {
                     format_unix_ms_timestamp(sent_at_ms)
@@ -1193,7 +1231,12 @@ impl ClientUiBridge {
                 } else {
                     title.clone()
                 };
-                let msg_id = if entry.seq > 0 {
+                let msg_id = if secure {
+                    let seq = self
+                        .next_local_ratchet_msg_id
+                        .fetch_add(1, Ordering::Relaxed);
+                    LOCAL_RATCHET_MSG_ID_BASE | (seq & LOCAL_MSG_ID_SEQ_MASK)
+                } else if entry.seq > 0 {
                     LOCAL_DM_HISTORY_MSG_ID_BASE
                         | (u64::try_from(entry.seq).unwrap_or(1) & LOCAL_MSG_ID_SEQ_MASK)
                 } else {
@@ -1202,14 +1245,30 @@ impl ClientUiBridge {
                         .fetch_add(1, Ordering::Relaxed);
                     LOCAL_DM_HISTORY_MSG_ID_BASE | (seq & LOCAL_MSG_ID_SEQ_MASK)
                 };
-                if scoped.iter().any(|m| {
-                    m.id == msg_id
-                        || (sent_at_ms > 0
-                            && m.sent_at_ms == sent_at_ms
-                            && m.author_uid == entry.from_unique_id
-                            && m.text == clean_text)
-                }) {
+                if !secure
+                    && scoped.iter().any(|m| {
+                        m.id == msg_id
+                            || (sent_at_ms > 0
+                                && m.sent_at_ms == sent_at_ms
+                                && m.author_uid == entry.from_unique_id
+                                && m.text == clean_text)
+                    })
+                {
                     continue;
+                }
+                if secure {
+                    let names = vec![key, semantic, entry.client_msg_id.clone()];
+                    for name in &names {
+                        self.ratchet_msg_lookup
+                            .entry((tab_id.to_owned(), name.clone()))
+                            .or_insert_with(|| (ChatScope::Dm(dm_id.clone()), msg_id));
+                    }
+                    logged.push((msg_id, names));
+                    if entry.is_self {
+                        self.chat_tools
+                            .logical_ids
+                            .insert((tab_id.to_owned(), msg_id), entry.client_msg_id.clone());
+                    }
                 }
                 if !entry.client_msg_id.is_empty() {
                     self.saved
@@ -1232,12 +1291,16 @@ impl ClientUiBridge {
                         E2eeBadgeState::None
                     },
                     attachments,
-                    read_only: true,
+                    read_only: !(secure && entry.is_self),
                     unquotable,
                     ..Default::default()
                 });
             }
             scoped.sort_by_key(|m| (m.sent_at_ms, m.id));
+            let scope = ChatScope::Dm(dm_id);
+            for (id, names) in logged {
+                self.apply_waiting_ratchet_changes(target_idx, tab_id, &scope, id, names);
+            }
         }
         self.refresh_active_server_messages();
     }

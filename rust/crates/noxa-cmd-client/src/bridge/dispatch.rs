@@ -307,6 +307,11 @@ impl ClientUiBridge {
                 result,
                 devices,
             } => self.outcome_device_confirm_completed(tab_id, &device, result, devices),
+            BridgeAsyncOutcome::DeviceRenamed {
+                tab_id,
+                device_id,
+                result,
+            } => self.outcome_device_renamed(&tab_id, &device_id, result),
             BridgeAsyncOutcome::DeviceRevokeCompleted {
                 tab_id,
                 device_id,
@@ -804,6 +809,9 @@ impl ClientUiBridge {
                 self.action_preview_speech_cue(locale, volume_pct)
             }
             UiAction::RevokeDevice(device_id) => self.action_revoke_device(device_id),
+            UiAction::RenameDevice { device_id, name } => {
+                self.action_rename_device(device_id, &name);
+            }
             UiAction::DeviceLink(action) => self.action_device_link(action),
 
             // Admin

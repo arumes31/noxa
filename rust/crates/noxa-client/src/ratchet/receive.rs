@@ -766,6 +766,7 @@ impl RatchetConsumer {
                 },
                 body: body.to_vec(),
                 sent_at: ratchet_body_sent_at(&body, self.now_unix_secs_f64()),
+                stored_at: self.now_unix_secs_f64(),
                 is_self,
                 copied: is_self,
                 transport: RatchetTransport {

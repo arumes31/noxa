@@ -887,6 +887,38 @@ fn the_inbox_gives_a_key_only_to_its_own_channel() {
 }
 
 #[test]
+fn a_slow_join_does_not_restart_the_whole_exchange() {
+    let mut w = World::new("slow-join");
+    w.route = Box::new(|_, _| Route::After(7_500));
+    w.join(1);
+    w.join(2);
+    w.advance(1_000);
+    let initial = w.sends.len();
+    for _ in 0..80 {
+        w.heard(1, 2);
+        w.heard(2, 1);
+        w.advance(100);
+    }
+    assert_eq!(w.sends.len(), initial);
+    assert!(w.heard(1, 2) && w.heard(2, 1));
+}
+
+#[test]
+fn a_stalled_send_cannot_hold_up_recovery_indefinitely() {
+    let mut w = World::new("stall-join");
+    w.route = Box::new(|_, _| Route::Never);
+    w.join(1);
+    w.join(2);
+    w.advance(1_000);
+    let initial = w.sends.len();
+    for _ in 0..120 {
+        w.heard(1, 2);
+        w.advance(100);
+    }
+    assert!(w.sends.len() > initial);
+}
+
+#[test]
 fn a_key_that_got_lost_after_its_delivery_is_sent_again() {
     let mut w = World::new("lost");
     w.join(1);

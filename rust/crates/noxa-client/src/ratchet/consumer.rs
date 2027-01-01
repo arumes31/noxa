@@ -74,6 +74,10 @@ pub struct RatchetTransport {
     pub delivery: String,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// One authoritative archive entry (own send or receipt).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RatchetRecord {
@@ -108,6 +112,10 @@ pub struct RatchetRecord {
     pub body: Vec<u8>,
     #[serde(default)]
     pub sent_at: f64,
+    /// When this device put it into its archive, by its own clock. 0 in
+    /// archives of older versions.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub stored_at: f64,
     #[serde(default, rename = "self")]
     pub is_self: bool,
     #[serde(default)]

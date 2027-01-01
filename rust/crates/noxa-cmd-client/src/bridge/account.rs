@@ -6,7 +6,9 @@ use std::sync::Arc;
 use noxa_client::app::DeviceList;
 use noxa_client::e2ee::{DeviceView, device_label};
 use noxa_netproto::DeviceInfo;
-use noxa_ui::{ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone};
+use noxa_ui::{
+    ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone, sanitize_display_text,
+};
 use zeroize::Zeroizing;
 
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
@@ -399,6 +401,73 @@ impl ClientUiBridge {
                 }
             }
         }
+    }
+
+    pub(super) fn action_rename_device(&mut self, device_id: String, name: &str) {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() || name.chars().count() > 64 {
+            self.push_answer_toast(
+                "Rename device",
+                "Enter a name of 1 to 64 characters.",
+                ToastTone::Warn,
+            );
+            return;
+        }
+        let tab_id = self.active_tab_id();
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint_ctx = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let result = app.rename_device_for_tab(&tab_id, &device_id, &name).await;
+            let _ = tx
+                .send(BridgeEvent::AsyncOutcome(
+                    BridgeAsyncOutcome::DeviceRenamed {
+                        tab_id,
+                        device_id,
+                        result,
+                    },
+                ))
+                .await;
+            wake_repaint(&repaint_ctx);
+        });
+    }
+
+    pub(super) fn outcome_device_renamed(
+        &mut self,
+        tab_id: &str,
+        device_id: &str,
+        result: Result<String, String>,
+    ) {
+        let name = match result {
+            Ok(name) => device_label(&name),
+            Err(err) => {
+                let text = format!(
+                    "The device was not renamed: {}",
+                    sanitize_display_text(&err)
+                );
+                self.push_answer_toast("Rename device", &text, ToastTone::Error);
+                return;
+            }
+        };
+        if self.device_views.0 == tab_id
+            && let Some(view) = self
+                .device_views
+                .1
+                .iter_mut()
+                .find(|v| v.info.device_id == device_id)
+        {
+            view.info.name.clone_from(&name);
+        }
+        if self.active_tab_id() == tab_id {
+            let draft = &mut self.ui_state.settings_draft;
+            let mut rows = draft.linked_devices.iter_mut();
+            if let Some(row) = rows.find(|d| d.device_id == device_id) {
+                row.label.clone_from(&name);
+            }
+            draft.device_rename.take_if(|(id, _)| *id == device_id);
+        }
+        let text = format!("Device renamed to {name}.");
+        self.push_answer_toast("Rename device", &text, ToastTone::Success);
     }
 
     pub(super) fn action_revoke_device(&mut self, device_id: String) {
