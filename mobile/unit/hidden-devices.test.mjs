@@ -147,8 +147,9 @@ test("a record that cannot be read is reported and never replaced", async () => 
     const { uid, server, open } = account();
     const dm = open();
     await dm.devicesOf(uid);
-    const key = `${uid}\nknown-devices`;
+    const key = `known-devices\0${uid}`;
     assert.equal((await getSealed(Stores.pins, key)).length, 1);
+    await assert.rejects(dm.devicesOf(key), /invalid contact ID/, "no contact can reach the record");
     const db = await openDB();
     const broken = { iv: new Uint8Array(12), data: new Uint8Array(32) };
     await run(db, Stores.pins, "readwrite", store => store.put(broken, key));
