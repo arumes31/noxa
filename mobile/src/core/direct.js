@@ -493,12 +493,14 @@ export class DirectMessages extends EventTarget {
 
     // --- Directory and trust ------------------------------------------------
 
+    /** What this device keeps about uid. Unreadable is an error, never "no pin":
+     * the next key of the server would replace it without a question. */
     async #pin(uid) {
         try {
             return await this.#read(Stores.pins, uid);
         } catch (error) {
             if (error?.code === "fenced") throw error;
-            return undefined;
+            throw Object.assign(new Error("the saved key of this contact cannot be read", { cause: error }), { code: "pin_unreadable" });
         }
     }
 
@@ -682,7 +684,7 @@ export class DirectMessages extends EventTarget {
                 continue;
             }
             const record = parseKeyRecord(encoded, uid);
-            const pinned = await this.#pin(uid);
+            const pinned = await this.#pin(uid).catch(() => null);
             if (record && pinned?.signingKey === toBase64(record.signingKey)) return record.encryptionKey;
             if (record && uid === this.ownUID && entry.devices.some(d => d.x25519B64 === toBase64(record.encryptionKey))) return record.encryptionKey;
         }
