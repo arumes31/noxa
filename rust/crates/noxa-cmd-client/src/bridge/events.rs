@@ -224,6 +224,17 @@ pub enum BridgeAsyncOutcome {
     DeviceLink(super::device_link::DeviceLinkOutcome),
     /// What a recovery of secure messaging did, or why it did not.
     SecureRecovery(Result<&'static str, String>),
+    /// Parts of a history copy that were sent, and all of them.
+    HistoryCopyProgress {
+        device_id: String,
+        sent: usize,
+        total: usize,
+    },
+    /// How many messages a device got, or why it did not get all of them.
+    HistoryCopied {
+        name: String,
+        result: Result<usize, String>,
+    },
     DeviceRevokeCompleted {
         tab_id: String,
         device_id: String,

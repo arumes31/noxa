@@ -9,7 +9,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use noxa_auth::{generate_identity_key_pair, sign_challenge, verify_challenge};
-use noxa_client::e2ee::device_key_number;
+use noxa_client::e2ee::{DmEntry, device_key_number, open_history_chunk};
 use noxa_client::identity::{Identity, IdentityManager};
 use noxa_client::runtime::{
     ConnCapabilities, ConnConfig, ConnManager, DialedStream, TransportKind, read_frame_async,
@@ -19,11 +19,11 @@ use noxa_cmd_client::bridge::{BridgeConfig, ClientUiBridge};
 use noxa_cmd_client::e2ee_hooks::HostE2eeHooks;
 use noxa_cmd_client::host::{DesktopWindowHost, HeadlessWindowHost};
 use noxa_netproto::{
-    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_LIST, DEVICE_ACTION_REVOKE, DEVICE_REVOCATION_REASON_USER,
-    DeviceInfo, DeviceRequest, DeviceResult, DmDevice, KeyRequest, KeyResponse, MSG_DEVICE_REQUEST,
-    MSG_DEVICE_RESULT, MSG_KEY_REQUEST, MSG_KEY_RESPONSE, MessageType, decode,
-    device_approval_transcript, device_key_claim_ref, device_key_claim_transcript,
-    device_revocation_transcript, encode, key_fingerprint,
+    DEVICE_ACTION_ENDORSE, DEVICE_ACTION_HISTORY_PUT, DEVICE_ACTION_LIST, DEVICE_ACTION_REVOKE,
+    DEVICE_REVOCATION_REASON_USER, DeviceInfo, DeviceRequest, DeviceResult, DmDevice, KeyRequest,
+    KeyResponse, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_KEY_REQUEST, MSG_KEY_RESPONSE,
+    MessageType, decode, device_approval_transcript, device_key_claim_ref,
+    device_key_claim_transcript, device_revocation_transcript, encode, key_fingerprint,
 };
 use noxa_ui::{LinkedDeviceEntry, ServerTabState, SettingsTab, UiAction};
 
@@ -43,16 +43,16 @@ struct Phone {
     endorsements: usize,
     /// The revocations this server got; it refuses all of them.
     revocations: Vec<DeviceRequest>,
+    /// The parts of a history copy; all after the first are refused.
+    history: Vec<DeviceRequest>,
+    /// Opens what is encrypted for this phone.
+    private: [u8; 32],
 }
 
 fn new_phone(principal: &str) -> Phone {
     let (ed25519, private) = generate_identity_key_pair().unwrap();
-    let x25519 = STANDARD.encode(
-        Identity::generate("phone")
-            .unwrap()
-            .x25519_public()
-            .unwrap(),
-    );
+    let (x25519, x25519_private) = Identity::generate("phone").unwrap().x25519().unwrap();
+    let x25519 = STANDARD.encode(x25519);
     let transcript =
         device_key_claim_transcript(&device_key_claim_ref(principal), &ed25519, &x25519);
     let claim = sign_challenge(&private, &transcript).unwrap().to_vec();
@@ -60,6 +60,7 @@ fn new_phone(principal: &str) -> Phone {
         ed25519,
         x25519,
         claim,
+        private: x25519_private,
         ..Phone::default()
     }
 }
@@ -150,6 +151,11 @@ async fn serve(
             } else if req.action == DEVICE_ACTION_REVOKE {
                 p.revocations.push(req);
                 res.action = "refused".to_owned();
+            } else if req.action == DEVICE_ACTION_HISTORY_PUT {
+                if !p.history.is_empty() {
+                    res.action = "refused".to_owned();
+                }
+                p.history.push(req);
             } else {
                 assert_eq!(req.action, DEVICE_ACTION_ENDORSE);
                 assert_eq!(req.device_id, "phone");
@@ -204,6 +210,21 @@ fn verify(bridge: &mut ClientUiBridge, fingerprint: &str) {
         device_id: "phone".to_owned(),
         fingerprint: fingerprint.to_owned(),
     });
+}
+
+async fn copy_history(bridge: &mut ClientUiBridge) -> String {
+    bridge.dispatch_ui_action(UiAction::CopyHistoryToDevice {
+        device_id: "phone".to_owned(),
+        days: -1,
+    });
+    assert!(bridge.ui_state().history_copy.is_some());
+    wait_for(bridge, "the end of the copy", |b| {
+        b.ui_state().history_copy.is_none()
+    })
+    .await;
+    let all = &bridge.ui_state().toasts;
+    let told = all.iter().rfind(|t| t.title == "Copy history").unwrap();
+    told.body.clone()
 }
 
 #[tokio::test]
@@ -278,6 +299,20 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     assert_eq!(row.fingerprint, shown);
     let rows = &bridge.ui_state().settings_draft.linked_devices;
     assert!(rows.iter().any(|d| d.is_current && d.verified));
+
+    // No private message goes to a device that is not confirmed.
+    let entry = DmEntry {
+        from_unique_id: "bob".to_owned(),
+        body: "secret words".to_owned(),
+        enc_verified: true,
+        enc_mode: "e2e".to_owned(),
+        ..Default::default()
+    };
+    let app = Arc::clone(bridge.app());
+    app.dm_history_append("bob", "Bob", entry).unwrap();
+    let told = copy_history(&mut bridge).await;
+    assert!(told.contains("not confirmed"), "{told}");
+    assert!(phone.lock().unwrap().history.is_empty());
 
     // Another number than the one that belongs to the key: nothing is signed.
     // Nor for the short code of older versions, though it is of this key.
@@ -406,6 +441,20 @@ async fn a_device_is_verified_only_by_this_accounts_signature_over_its_keys() {
     assert_eq!(phone.lock().unwrap().endorsements, 1);
 
     let signed = phone.lock().unwrap().clone();
+
+    // Now it gets the messages, readable with its own key only.
+    let told = copy_history(&mut bridge).await;
+    assert!(told.starts_with("Copied 1 messages"), "{told}");
+    let part = phone.lock().unwrap().history[0].history.clone().unwrap();
+    assert_eq!((part.seq, part.total), (0, 1));
+    let sender: [u8; 32] = STANDARD.decode(&own_x).unwrap().try_into().unwrap();
+    let opened = open_history_chunk(&part.data, &sender, &signed.private).unwrap();
+    assert!(opened.windows(12).any(|w| w == b"secret words"));
+    let other = new_phone(&principal).private;
+    assert!(open_history_chunk(&part.data, &sender, &other).is_err());
+    // A refused part is an error, not a smaller copy.
+    let told = copy_history(&mut bridge).await;
+    assert!(told.contains("failed: part 1 of 1"), "{told}");
 
     // New keys under the old signature lose the badge.
     {

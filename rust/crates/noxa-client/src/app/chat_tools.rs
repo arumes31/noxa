@@ -12,7 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use noxa_netproto::{
-    ChatHistoryEntry, DiscussionRequest, DiscussionResult, MAX_DISPLAY_NAME_LENGTH,
+    ChatHistoryEntry, DEVICE_ACTION_HISTORY_PUT, DeviceRequest, DeviceResult, DiscussionRequest,
+    DiscussionResult, HistoryChunk, MAX_DISPLAY_NAME_LENGTH, MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT,
     MSG_DISCUSSION_REQUEST, MSG_DISCUSSION_RESULT, decode, normalize_display_name,
 };
 use serde::{Deserialize, Serialize};
@@ -24,8 +25,9 @@ use zeroize::Zeroizing;
 
 use crate::e2ee::{
     DmChange, DmEntry, DmHistoryContext, DmHistoryHost, DmHistoryStore, DmPeer, DmSearchResult,
-    ERR_DM_HISTORY_CONTEXT_CHANGED, is_canonical_uuid, open_file_limited, open_scope, seal_file,
-    seal_scope, sealed_attachment_size_for_plaintext,
+    ERR_DM_HISTORY_CONTEXT_CHANGED, HistoryChunkEnv, build_history_chunks, history_messages_since,
+    is_canonical_uuid, open_file_limited, open_scope, seal_file, seal_scope,
+    sealed_attachment_size_for_plaintext,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::Identity;
@@ -800,6 +802,100 @@ impl App {
         peer: &str,
     ) -> Result<(), String> {
         self.dm_guard.clear_for_context(self, owner, peer)
+    }
+
+    /// Copies the private messages of the last `days` days (-1: all) to another
+    /// confirmed device of this account (`CopyHistoryToDeviceForTab`) and
+    /// returns how many. The target's key comes from the verified device list,
+    /// never from the caller. `on_progress` gets the sent and all parts.
+    pub async fn copy_history_to_device_for_tab(
+        &self,
+        tab_id: &str,
+        device_id: &str,
+        days: i64,
+        on_progress: impl Fn(usize, usize) + Send,
+    ) -> Result<usize, String> {
+        if days < -1 || days == 0 {
+            return Err("invalid history range".to_owned());
+        }
+        let cm = self.require_tab_cm(tab_id)?;
+        if !self.dm_devices_active(&cm) {
+            return Err("this server cannot copy history to other devices yet".to_owned());
+        }
+        let snap = cm.session_snapshot();
+        if device_id.is_empty() || device_id == snap.device_id {
+            return Err("choose another device".to_owned());
+        }
+        let identity = cm.identity()?;
+        let trusted = self
+            .lookup_dm_device_list(&cm, &snap.unique_id, true)
+            .await?;
+        if !trusted.iter().any(|d| d.device_id == snap.device_id) {
+            return Err("confirm this device before copying history".to_owned());
+        }
+        let recipient = trusted
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .ok_or_else(|| "this device is not confirmed for direct messages".to_owned())?
+            .x25519;
+        let dir = self.dm_history_dir()?;
+        let store = DmHistoryStore::for_identity(dir, &identity, Arc::clone(&self.deletion_fence))?;
+        let target = device_id.to_owned();
+        let sealed = tokio::task::spawn_blocking(move || {
+            let since = if days > 0 {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                now.saturating_sub(days.saturating_mul(24 * 3600))
+            } else {
+                0
+            };
+            let messages = history_messages_since(&store, since, &snap.unique_id);
+            let (_, private) = identity.x25519()?;
+            let private = Zeroizing::new(private);
+            let env = HistoryChunkEnv {
+                source: snap.device_id,
+                target,
+                transfer: new_client_msg_id(),
+                sign: |t: &[u8]| {
+                    noxa_auth::sign_challenge(&identity.private_key, t)
+                        .map(|s| s.to_vec())
+                        .map_err(|e| e.to_string())
+                },
+            };
+            build_history_chunks(&messages, &recipient, &private, env)
+        });
+        let (chunks, kept) = sealed.await.map_err(|e| e.to_string())??;
+        let total = chunks.len();
+        for (seq, data) in chunks.into_iter().enumerate() {
+            on_progress(seq, total);
+            let req = DeviceRequest {
+                action: DEVICE_ACTION_HISTORY_PUT.to_owned(),
+                device_id: device_id.to_owned(),
+                history: Some(HistoryChunk {
+                    seq: seq as i64,
+                    total: total as i64,
+                    data,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let part = |e: String| format!("part {} of {total}: {e}", seq + 1);
+            let frame = cm
+                .request(
+                    MSG_DEVICE_REQUEST,
+                    MSG_DEVICE_RESULT,
+                    &req,
+                    Duration::from_secs(30),
+                )
+                .await
+                .map_err(|e| part(e.to_string()))?;
+            let res = decode::<DeviceResult>(Some(&frame)).map_err(|e| part(e.to_string()))?;
+            if res.action != req.action {
+                return Err(part("invalid device response".to_owned()));
+            }
+        }
+        Ok(kept)
     }
 
     // --- Outbox (`client/chat_outbox.go`) ---
