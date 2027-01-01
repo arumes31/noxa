@@ -10,7 +10,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey};
 use noxa_admission::{
-    Copy as AdmissionCopy, Manifest, VERSION as ADMISSION_VERSION, expected_binding, freeze,
+    Copy as AdmissionCopy, MAX_PENDING_CONTROLS, Manifest, VERSION as ADMISSION_VERSION,
+    expected_binding, freeze,
 };
 use noxa_authorization::{
     Capability, ChannelChangeKind, ChannelPolicy, ChannelTreeChange, Error as AuthError,
@@ -3559,13 +3560,13 @@ async fn olm_full_lifecycle_directory_admission_delivery_reset_retirement_retent
     let retired_status = store.olm_attempt_status(&alice_src, "1").await.unwrap();
     assert_eq!(retired_status.state, "retired");
 
-    // Messages that wait come in the order in which they were accepted.
-    let sent: Vec<String> = (0..60).map(|i| format!("waiting-{i}")).collect();
-    for (i, logical_id) in sent.iter().enumerate() {
-        let attempt = (i + 10).to_string();
+    // More of the same session, from begin to the receipt.
+    let accept = async |attempt: usize, logical_id: &str, purpose: &str| {
+        let attempt = attempt.to_string();
         let mut m = manifest.clone();
         m.attempt_id = attempt.clone();
-        m.logical_id = logical_id.clone();
+        m.logical_id = logical_id.to_owned();
+        m.purpose = purpose.to_owned();
         m.parts = Vec::new();
         let binding = expected_binding(&m, bob_target);
         let envelope = serde_json::json!({
@@ -3592,15 +3593,17 @@ async fn olm_full_lifecycle_directory_admission_delivery_reset_retirement_retent
             envelope: Some(serde_json::to_vec(&envelope).unwrap()),
         };
         let parts = freeze(&mut m, &[copy]).unwrap();
-        store.begin_olm_attempt(&alice_src, &m).await.unwrap();
+        store.begin_olm_attempt(&alice_src, &m).await?;
         store
             .put_olm_part(&alice_src, &attempt, 0, &parts[0])
-            .await
-            .unwrap();
-        let receipt = store
-            .finalize_olm_attempt(&alice_src, &attempt)
-            .await
-            .unwrap();
+            .await?;
+        store.finalize_olm_attempt(&alice_src, &attempt).await
+    };
+
+    // Messages that wait come in the order in which they were accepted.
+    let sent: Vec<String> = (0..60).map(|i| format!("waiting-{i}")).collect();
+    for (i, logical_id) in sent.iter().enumerate() {
+        let receipt = accept(i + 10, logical_id, "chat").await.unwrap();
         assert_eq!(receipt.state, "accepted");
         if i == 0 {
             // This one already waited before the update: any random ID.
@@ -3646,6 +3649,56 @@ async fn olm_full_lifecycle_directory_admission_delivery_reset_retirement_retent
             .await
             .unwrap();
     }
+
+    // Voice keys nobody fetched block their sender only while they are of use.
+    for i in 0..MAX_PENDING_CONTROLS {
+        let receipt = accept(i + 100, &format!("key-{i}"), "control").await;
+        assert_eq!(receipt.unwrap().state, "accepted");
+    }
+    assert!(matches!(
+        accept(200, "key-refused", "control").await,
+        Err(noxa_store::Error::OlmLimit)
+    ));
+    let sql = store.pool().get().await.unwrap();
+    // As if the first one had opened the session.
+    let opened = "UPDATE olm_sessions SET initial_delivery = d.id \
+                  FROM olm_deliveries d JOIN olm_messages m ON m.id = d.message_id \
+                  WHERE m.logical_id = 'key-0'";
+    assert_eq!(sql.execute(opened, &[]).await.unwrap(), 1);
+    let expired_since = async |seconds: i64| {
+        sql.execute(
+            "UPDATE olm_messages SET manifest = convert_to(jsonb_set(\
+                 convert_from(manifest, 'UTF8')::jsonb, '{deadline}', \
+                 to_jsonb(EXTRACT(EPOCH FROM now())::bigint - $1))::text, 'UTF8') \
+             WHERE logical_id LIKE 'key-%'",
+            &[&seconds],
+        )
+        .await
+        .unwrap();
+    };
+    expired_since(500).await;
+    assert_eq!(store.expire_pending_olm_controls().await.unwrap(), 0);
+    expired_since(600).await;
+    let cleared = store.expire_pending_olm_controls().await.unwrap();
+    assert_eq!(cleared, MAX_PENDING_CONTROLS as i64 - 1);
+    // A device that had fetched one before can still confirm it.
+    let row = sql
+        .query_one(
+            "SELECT d.id, d.digest FROM olm_deliveries d \
+             JOIN olm_messages m ON m.id = d.message_id WHERE m.logical_id = 'key-1'",
+            &[],
+        )
+        .await
+        .unwrap();
+    store
+        .ack_olm_delivery(&bob_src, row.get(0), row.get(1))
+        .await
+        .unwrap();
+    let receipt = accept(201, "new-key", "control").await.unwrap();
+    assert_eq!(receipt.state, "accepted");
+    expired_since(86_400).await;
+    assert_eq!(store.expire_pending_olm_controls().await.unwrap(), 1);
+    drop(sql);
 
     let mut m2 = manifest.clone();
     m2.attempt_id = "2".to_owned();
