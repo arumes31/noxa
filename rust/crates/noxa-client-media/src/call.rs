@@ -495,11 +495,12 @@ impl<L: CallLink> Call<L> {
         self.closed.get_or_insert(end);
     }
 
-    /// An error on one connection: a lost screen share is only that, anything
-    /// else ends the call.
+    /// An error on one connection: a lost screen share is only that, and a
+    /// blocked participant is not missed. Anything else ends the call.
     fn fail(&mut self, id: u64, end: CallEnd) {
-        if self.connections.get(&id).is_some_and(|c| c.screen) {
-            tracing::warn!("a participant's screen connection ended: {end:?}");
+        let c = self.connections.get(&id);
+        if c.is_some_and(|c| c.screen || self.blocked.contains(&c.uid)) {
+            tracing::warn!("a participant's connection ended: {end:?}");
             self.connections.remove(&id);
         } else {
             self.close(end);
@@ -508,15 +509,25 @@ impl<L: CallLink> Call<L> {
 
     // --- participants -------------------------------------------------------
 
-    fn accepted(&self, uid: &str) -> bool {
+    fn in_call(&self, uid: &str) -> bool {
         let accepted = |uid: &str| {
             let p = self.call.participant(uid);
             p.is_some_and(|p| p.state == "accepted")
         };
-        self.call.ended_at == 0
-            && !self.blocked.contains(uid)
-            && accepted(&self.uid)
-            && accepted(uid)
+        self.call.ended_at == 0 && accepted(&self.uid) && accepted(uid)
+    }
+
+    fn accepted(&self, uid: &str) -> bool {
+        !self.blocked.contains(uid) && self.in_call(uid)
+    }
+
+    /// The connection to somebody blocked stays, without sound, pictures or
+    /// keys: without it the call would end for the other side after a while.
+    fn keeps(&self, c: &Connection) -> bool {
+        let silent = self.blocked.contains(&c.uid);
+        self.in_call(&c.uid)
+            && self.client_of(&c.uid) == c.client
+            && (!silent || c.was_connected && !c.screen)
     }
 
     fn client_of(&self, uid: &str) -> String {
@@ -540,7 +551,7 @@ impl<L: CallLink> Call<L> {
         let readmitted = !unblocked.is_empty();
         self.unblocked.extend(unblocked);
         self.unblocked.retain(|uid| !blocked.contains(uid));
-        self.blocked = blocked;
+        let was_blocked = std::mem::replace(&mut self.blocked, blocked);
         let me = self.call.participant(&self.uid);
         if self.call.ended_at != 0 || me.is_none_or(|p| p.state != "accepted") {
             return self.close(CallEnd::Left);
@@ -558,11 +569,21 @@ impl<L: CallLink> Call<L> {
         let gone: Vec<u64> = self
             .connections
             .iter()
-            .filter(|(_, c)| !self.accepted(&c.uid) || self.client_of(&c.uid) != c.client)
+            .filter(|(_, c)| !self.keeps(c))
             .map(|(id, _)| *id)
             .collect();
         for id in gone {
             self.connections.remove(&id);
+        }
+        let connections = &self.connections;
+        self.unblocked
+            .retain(|uid| !connections.values().any(|c| !c.screen && c.uid == *uid));
+        let changed = self
+            .connections
+            .iter()
+            .filter(|(_, c)| was_blocked.contains(&c.uid) != self.blocked.contains(&c.uid));
+        for id in changed.map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.send_state(id);
         }
         for was in before {
             let uid = was.unique_id;
@@ -945,9 +966,11 @@ impl<L: CallLink> Call<L> {
     }
 
     fn send_state(&mut self, id: u64) {
+        let c = self.connections.get(&id);
+        let shown = c.is_some_and(|c| !self.blocked.contains(&c.uid));
         let state = MediaState {
-            camera: self.published[Slot::Cam as usize].is_some(),
-            screen: self.published[Slot::Screen as usize].is_some(),
+            camera: shown && self.published[Slot::Cam as usize].is_some(),
+            screen: shown && self.published[Slot::Screen as usize].is_some(),
             e2ee: MEDIA_E2EE_VERSION.to_owned(),
         };
         if let Some(c) = self.connections.get_mut(&id)
@@ -1050,7 +1073,15 @@ impl<L: CallLink> Call<L> {
                 });
             }
             // Only the sharer restarts a screen connection.
-            Care::Restart if !c.offering && !c.screen && c.peer.remote_sdp().is_some() => {
+            // shortcut: signals of somebody blocked are refused, so a relay that
+            // moves meanwhile ends that connection; let those of a kept
+            // connection through if relays ever move during calls.
+            Care::Restart
+                if !c.offering
+                    && !c.screen
+                    && !self.blocked.contains(&c.uid)
+                    && c.peer.remote_sdp().is_some() =>
+            {
                 if let Err(e) = self.offer(id, true) {
                     tracing::warn!("moving a call to the new relay failed: {e}");
                 }
@@ -1065,7 +1096,9 @@ impl<L: CallLink> Call<L> {
         }
         let Some(keys) = &mut self.keys else { return };
         let now = Instant::now();
-        for c in self.connections.values_mut().filter(|c| !c.screen) {
+        let blocked = &self.blocked;
+        let hears = |c: &&mut Connection| !c.screen && !blocked.contains(&c.uid);
+        for c in self.connections.values_mut().filter(hears) {
             if let Err(reason) = c.peer.send_frame(slot, frame, keys.crypto(), now) {
                 c.peer.count_unsent(reason);
             }
@@ -1098,7 +1131,9 @@ impl<L: CallLink> Call<L> {
             let Some(c) = self.connections.get_mut(&id) else {
                 return;
             };
+            let silent = self.blocked.contains(&c.uid);
             match event {
+                PeerEvent::Frame(_) | PeerEvent::KeyframeNeeded(_) if silent => {}
                 PeerEvent::State(state) => self.transport_changed(id, state),
                 PeerEvent::Candidate(candidate) => {
                     c.trickle.local_count += 1;
@@ -1162,7 +1197,9 @@ impl<L: CallLink> Call<L> {
 
     /// One encoder serves everybody, so the slowest path decides.
     fn report_bitrate(&self) {
-        let connected = |c: &&Connection| !c.screen && c.state == LinkState::Connected;
+        let connected = |c: &&Connection| {
+            !c.screen && c.state == LinkState::Connected && !self.blocked.contains(&c.uid)
+        };
         let all = self.connections.values().filter(connected);
         let Some(total) = all.map(|c| c.peer.target_bitrate()).min() else {
             return;

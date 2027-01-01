@@ -327,16 +327,30 @@ async fn whoever_unblocks_the_other_talks_to_them_again() {
         .await;
     };
     talk("both talk").await;
+    keep_relay(&turn);
+    ann.handle.publish(Slot::Cam, Codec::Vp8);
+    let camera = |of: &Client, from: &str| {
+        let seen = of.seen.lock().unwrap();
+        seen.media.get(from).is_some_and(|m| m.0)
+    };
     // The lower account offers by itself, the higher one usually waits.
     for (who, other) in [(&ann, "bob"), (&bob, "ann")] {
         let blocked = HashSet::from([other.to_owned()]);
         who.handle.set_call(two.clone(), blocked);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let heard = who.got(other, Slot::Mic);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(who.got(other, Slot::Mic), heard);
+        let silent = if who.name == "ann" { &bob } else { &ann };
+        let heard = || (who.got(other, Slot::Mic), silent.got(who.name, Slot::Mic));
+        let before = heard();
+        // Longer than it takes to notice a lost connection: it is still there,
+        // so the call does not end for the other side.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(heard(), before);
+        let link = silent.seen.lock().unwrap().states[who.name];
+        assert_eq!(link, LinkState::Connected);
+        assert!(!camera(silent, who.name), "a blocked person sees no camera");
         who.handle.set_call(two.clone(), HashSet::new());
         talk(&format!("{} unblocked {other}", who.name)).await;
+        until("the camera is back", 5, || camera(&bob, "ann")).await;
     }
     assert_eq!(ann.seen.lock().unwrap().closed, None);
     assert_eq!(bob.seen.lock().unwrap().closed, None);
@@ -364,6 +378,18 @@ async fn an_offer_that_was_blocked_is_made_again_after_unblocking() {
     assert_eq!(bob.seen.lock().unwrap().closed, None);
 }
 
+/// As the server does; without it the relay stops after 15 seconds.
+fn keep_relay(turn: &Turn) {
+    let relay = Arc::downgrade(&turn.manager);
+    tokio::spawn(async move {
+        while let Some(relay) = relay.upgrade() {
+            relay.authorize("ann", true);
+            relay.authorize("bob", true);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+}
+
 /// Ann's offer is on its way when Bob unblocks Ann and offers too.
 async fn crossing_offers(turn: &Turn, answer: u64) -> [Client; 2] {
     let server = Arc::new(Server {
@@ -377,15 +403,7 @@ async fn crossing_offers(turn: &Turn, answer: u64) -> [Client; 2] {
     let ann = Client::join(&server, turn, "ann", two.clone());
     tokio::time::sleep(Duration::from_millis(700)).await;
     bob.handle.set_call(two, HashSet::new());
-    // As the server does; without it the relay stops after 15 seconds.
-    let relay = Arc::downgrade(&turn.manager);
-    tokio::spawn(async move {
-        while let Some(relay) = relay.upgrade() {
-            relay.authorize("ann", true);
-            relay.authorize("bob", true);
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    });
+    keep_relay(turn);
     [ann, bob]
 }
 
