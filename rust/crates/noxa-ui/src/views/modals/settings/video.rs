@@ -1,13 +1,11 @@
 //! Settings page: camera and video.
 
-use egui::{CornerRadius, Ui};
+use egui::Ui;
 
-use super::{
-    SETTINGS_FEATURES, SYSTEM_DEFAULT, device_dropdown, labeled_slider, setting_row_gated,
-};
+use super::{SETTINGS_FEATURES, device_dropdown, labeled_slider, setting_row_gated};
 use crate::model::UiState;
 use crate::theme::Theme;
-use crate::widgets::{BadgeTone, badge_pill, dropdown, toggle_switch};
+use crate::widgets::{dropdown, toggle_switch};
 
 /// Supported discrete camera FPS values matching `noxa-client/src/settings.rs::validate_settings`.
 const SUPPORTED_CAMERA_FPS: &[i32] = &[0, 15, 30, 60];
@@ -58,38 +56,11 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
 }
 
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
-    let c = &theme.colors;
+    let cameras = &state.voice.cameras;
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
     let avail = SETTINGS_FEATURES.video_capture;
 
-    if !avail {
-        egui::Frame::NONE
-            .fill(c.bg_panel)
-            .stroke(c.border_stroke())
-            .corner_radius(CornerRadius::same(theme.radius.md))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    badge_pill(ui, theme, "Not available yet", BadgeTone::Warn);
-                    ui.label(
-                        egui::RichText::new(
-                            "Camera & Video controls are disabled until native video capture wiring lands.",
-                        )
-                        .size(theme.typography.xs)
-                        .color(c.text_dim),
-                    );
-                });
-            });
-        ui.add_space(8.0);
-    }
-
-    let named = |name: &String| crate::voice_model::AudioDeviceItem {
-        id: name.clone(),
-        name: name.clone(),
-    };
-    let listed = draft.camera_devices.iter();
-    let cameras: Vec<_> = listed.filter(|n| *n != SYSTEM_DEFAULT).map(named).collect();
     setting_row_gated(
         ui,
         theme,
@@ -97,7 +68,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState) {
         "Video capture device for camera streams.",
         avail,
         |ui| {
-            if device_dropdown(ui, "set-camera-device", &mut s.camera_device_id, &cameras) {
+            if device_dropdown(ui, "set-camera-device", &mut s.camera_device_id, cameras) {
                 draft.dirty = true;
             }
         },

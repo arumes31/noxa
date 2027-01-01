@@ -231,7 +231,6 @@ pub struct SettingsDraft {
     /// Latest connection benchmark result summary rendered inline on Network & Diagnostics.
     #[serde(skip)]
     pub benchmark_summary: Option<String>,
-    pub camera_devices: Vec<String>,
     pub linked_devices: Vec<LinkedDeviceEntry>,
     /// The device whose name is being edited, and the text so far.
     #[serde(skip)]
@@ -304,7 +303,6 @@ impl std::fmt::Debug for SettingsDraft {
             )
             .field("benchmark_running", &self.benchmark_running)
             .field("benchmark_summary", &self.benchmark_summary)
-            .field("camera_devices", &self.camera_devices)
             .field("linked_devices", &self.linked_devices)
             .field("device_rename", &self.device_rename)
             .field("own_device_number", &self.own_device_number)
@@ -369,7 +367,6 @@ impl SettingsDraft {
             restore_passphrase: String::new(),
             benchmark_running: false,
             benchmark_summary: None,
-            camera_devices: vec!["System Default".to_owned()],
             linked_devices: Vec::new(),
             device_rename: None,
             own_device_number: String::new(),

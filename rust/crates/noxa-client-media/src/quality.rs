@@ -9,7 +9,7 @@ use noxa_client::desktop::NativeCaptureSession;
 use noxa_gocompat_time::Time;
 use noxa_nativesender::Ladder;
 
-pub use noxa_nativesender::Level;
+pub use noxa_nativesender::{Level, next_audio_timestamp};
 
 use crate::peer::START_BITRATE;
 
@@ -38,6 +38,15 @@ impl VideoQuality {
         self.level
     }
 
+    /// The line is too slow for the size or the frames that were asked for.
+    pub fn reduced(&self) -> bool {
+        let (now, top) = (self.level, self.ladder.top);
+        self.estimate.is_some()
+            && (now.fps < top.fps
+                || now.max_width < top.max_width
+                || now.max_height < top.max_height)
+    }
+
     /// Takes the `bits_per_second` of a `TargetBitrate` event. Loss is already
     /// part of it.
     pub fn estimate(
@@ -58,9 +67,21 @@ impl VideoQuality {
         };
         let nanos = now.saturating_duration_since(self.start).as_nanos();
         let now = Time::from_unix(0, 0).add(i64::try_from(nanos).unwrap_or(i64::MAX));
-        let before = std::mem::replace(&mut self.level, self.ladder.update(estimate, now));
+        let level = self.ladder.update(estimate, now);
+        self.apply(level, session);
+    }
+
+    fn apply(&mut self, level: Level, session: Option<&dyn NativeCaptureSession>) {
+        // During the upgrade delay the ladder can still return a previous size.
+        let top = self.ladder.top;
+        let level = Level {
+            max_width: level.max_width.min(top.max_width),
+            max_height: level.max_height.min(top.max_height),
+            fps: level.fps.min(top.fps),
+            bitrate: level.bitrate.min(top.bitrate),
+        };
+        let before = std::mem::replace(&mut self.level, level);
         let Some(session) = session else { return };
-        let level = self.level;
         session.set_bitrate(level.bitrate);
         session.set_fps(level.fps as i32);
         // A new size opens the encoder again.
@@ -69,13 +90,10 @@ impl VideoQuality {
         }
     }
 
-    /// The server changed its limits: `top` is the new highest bitrate.
-    pub fn set_top_bitrate(&mut self, top: i64, session: Option<&dyn NativeCaptureSession>) {
-        self.ladder.top.bitrate = top;
-        self.level.bitrate = self.level.bitrate.min(top);
-        if let Some(session) = session {
-            session.set_bitrate(self.level.bitrate);
-        }
+    /// The server or the user changed the limits: `top` is the new best level.
+    pub fn set_top(&mut self, top: Level, session: Option<&dyn NativeCaptureSession>) {
+        self.ladder.top = top;
+        self.apply(self.level, session);
     }
 }
 
@@ -178,8 +196,10 @@ mod tests {
         let (start, capture) = (Instant::now(), Capture::default());
         let at = |seconds| start + Duration::from_secs(seconds);
         let mut quality = VideoQuality::new(TOP, start);
+        assert!(!quality.reduced(), "nothing is known yet");
         quality.estimate(1_000_000, start, Some(&capture));
         assert_eq!(quality.level().max_height, 720);
+        assert!(quality.reduced());
         // Just enough for 1080p is no headroom.
         quality.estimate(2_200_000, start, Some(&capture));
         quality.tick(at(20), Some(&capture));
@@ -203,6 +223,25 @@ mod tests {
         assert_eq!(quality.level().fps, 30);
         quality.tick(at(44), Some(&capture));
         assert_eq!(quality.level().fps, 60);
+        assert!(!quality.reduced());
+    }
+
+    #[test]
+    fn narrower_limits_hold_during_an_upgrade_wait() {
+        let start = Instant::now();
+        let mut quality = VideoQuality::new(TOP, start);
+        quality.estimate(1_000_000, start, None);
+        quality.estimate(20_000_000, start, None);
+        quality.set_top(
+            Level {
+                max_width: 640,
+                max_height: 360,
+                ..TOP
+            },
+            None,
+        );
+        quality.tick(start + Duration::from_secs(1), None);
+        assert!(quality.level().max_width <= 640 && quality.level().max_height <= 360);
     }
 
     #[test]
@@ -217,9 +256,19 @@ mod tests {
         let mut quality = VideoQuality::new(top, now);
         quality.estimate(50_000_000, now, None);
         assert_eq!(quality.level(), top);
-        quality.set_top_bitrate(1_700_000, Some(&capture));
-        assert_eq!(capture.calls(), [Bitrate(1_700_000)]);
+        let small = Level {
+            max_width: 640,
+            max_height: 360,
+            bitrate: 150_000,
+            ..top
+        };
+        quality.set_top(small, Some(&capture));
+        assert_eq!(capture.calls(), [Bitrate(150_000), Fps(30), Size(640, 360)]);
         quality.tick(now, Some(&capture));
-        assert_eq!(quality.level().bitrate, 1_700_000);
+        assert_eq!(quality.level(), small);
+        // The limits are gone: back to what the user asked for.
+        quality.set_top(top, Some(&capture));
+        quality.tick(now, Some(&capture));
+        assert_eq!(quality.level().bitrate, top.bitrate);
     }
 }

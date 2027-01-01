@@ -941,7 +941,8 @@ impl<L: CallLink> Call<L> {
                 }
             }
             Command::Publish(slot, codec) => {
-                if self.published[slot as usize].replace(codec).is_none() {
+                // Frames in the old codec are of no use with the new one.
+                if self.published[slot as usize].replace(codec) != Some(codec) {
                     self.admission.restart(slot);
                 }
                 self.published_changed(clock);

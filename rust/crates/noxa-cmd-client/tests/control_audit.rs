@@ -21,8 +21,6 @@ const OTHER: &str = "c-other";
 const MESSAGE: u64 = 7;
 const OLD_TOAST: u64 = u64::MAX;
 
-const VIDEO: &str = "feat/native-client-video";
-
 const SETTINGS_TEST: &str = "bridge/settings.rs: bridge_snooze_audio_previews_identities";
 const DESKTOP_TEST: &str =
     "bridge/settings.rs: bridge_start_with_windows_and_overlay_preview_wire_backends";
@@ -282,6 +280,7 @@ controls! {
     UiAction::KickMemberFromServer { .. }, UiAction::KickMemberFromServer { client_id: text(OTHER), nickname: text("Other") }, none, Changes("ui.dialog");
     UiAction::BanMember { .. }, UiAction::BanMember { client_id: text(OTHER), nickname: text("Other") }, none, Changes("ui.dialog");
     UiAction::SubmitModeration(_), UiAction::SubmitModeration(ModerationDialog::default()), none, Elsewhere("privacy_session.rs");
+    UiAction::AddContact(_), UiAction::AddContact(text("uid-new-contact")), none, Changes("disk.settings.json");
     // Blocks first, so that later rows start without a blocked person.
     UiAction::SetUserBlocked { .. }, UiAction::SetUserBlocked { unique_id: text("uid-other"), blocked: false },
         |c| c.bridge.dispatch_ui_action(UiAction::SetUserBlocked { unique_id: text("uid-other"), blocked: true }), Changes("disk.settings.json");
@@ -308,13 +307,14 @@ controls! {
     UiAction::ToggleMicMute, UiAction::ToggleMicMute, none, Sends(MSG_AUDIO_STATE_SET);
     UiAction::ToggleDeafen, UiAction::ToggleDeafen, none, Sends(MSG_AUDIO_STATE_SET);
     UiAction::SetPttActive(_), UiAction::SetPttActive(true), none, Elsewhere(WITH_DATABASE);
-    UiAction::ToggleCamera, UiAction::ToggleCamera, none, Fake { owner: VIDEO, shows: &[] };
+    UiAction::ToggleCamera, UiAction::ToggleCamera, none, Elsewhere(WITH_DATABASE);
     UiAction::ToggleScreenShare, UiAction::ToggleScreenShare, none, Changes("ui.dialog");
+    UiAction::ChangeScreenShare, UiAction::ChangeScreenShare, none, Changes("ui.dialog");
     UiAction::RefreshScreenShareSources, UiAction::RefreshScreenShareSources, |c| ui(c).screen_share_picker.sources = vec![ScreenShareSourceItem {
         id: text("old"), ..Default::default()
     }], Changes("ui.screen_share_picker.sources");
-    UiAction::StartScreenShare { .. }, UiAction::StartScreenShare { source_id: text("screen"), include_audio: true, quality: text("auto") }, none, Fake { owner: VIDEO, shows: &[] };
-    UiAction::StopScreenShare, UiAction::StopScreenShare, none, Sends(MSG_SCREEN_SHARE);
+    UiAction::StartScreenShare { .. }, UiAction::StartScreenShare { source_id: text("monitor:0"), audio: Default::default(), quality: Default::default(), ceiling: 0, region: None }, none, Elsewhere(WITH_DATABASE);
+    UiAction::StopScreenShare, UiAction::StopScreenShare, none, Elsewhere(WITH_DATABASE);
     UiAction::ToggleLowBandwidth, UiAction::ToggleLowBandwidth, none, Sends(MSG_VIDEO_QUALITY);
     UiAction::DisconnectVoice, UiAction::DisconnectVoice, none, Sends(MSG_JOIN_CHANNEL);
     UiAction::OpenVoiceDiagnostics, UiAction::OpenVoiceDiagnostics, none, Changes("ui.dialog");
@@ -435,6 +435,8 @@ controls! {
     UiAction::Voice(VoiceAction::Retry), UiAction::Voice(VoiceAction::Retry), none, Elsewhere(WITH_DATABASE);
     UiAction::Voice(VoiceAction::SetUserVolume { .. }), UiAction::Voice(VoiceAction::SetUserVolume { unique_id: text("uid-other"), percent: 50 }), none, Changes("disk.settings.json");
     UiAction::Voice(VoiceAction::SetUserMuted { .. }), UiAction::Voice(VoiceAction::SetUserMuted { unique_id: text("uid-other"), muted: true }), none, Changes("disk.settings.json");
+    UiAction::Voice(VoiceAction::SetShareVolume { .. }), UiAction::Voice(VoiceAction::SetShareVolume { unique_id: text("uid-other"), percent: 50 }), none, Changes("disk.settings.json");
+    UiAction::Voice(VoiceAction::SetShareMuted { .. }), UiAction::Voice(VoiceAction::SetShareMuted { unique_id: text("uid-other"), muted: true }), none, Changes("disk.settings.json");
     UiAction::Voice(VoiceAction::SetPrioritySpeaker(_)), UiAction::Voice(VoiceAction::SetPrioritySpeaker(true)), none, Elsewhere(WITH_DATABASE);
     UiAction::Voice(VoiceAction::SetWhisper(_)), UiAction::Voice(VoiceAction::SetWhisper(true)), none, Fake { owner: "nobody; the server refuses whispering", shows: &[] };
     UiAction::Voice(VoiceAction::RefreshDevices), UiAction::Voice(VoiceAction::RefreshDevices), none, Elsewhere(MICROPHONE);

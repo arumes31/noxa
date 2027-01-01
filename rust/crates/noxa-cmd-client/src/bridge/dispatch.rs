@@ -3,6 +3,7 @@
 //! Keep arms to a single call: behaviour belongs in the area module.
 
 use noxa_client::tofu::TrustStatus;
+use noxa_client_media::Slot;
 use noxa_client_win32::FileKind;
 use noxa_ui::{DeliveryReceipt, DialogState, ToastTone, UiAction};
 use serde_json::Value;
@@ -223,7 +224,7 @@ impl ClientUiBridge {
                 tab_id,
                 channel_id,
                 prev_voice_channel_id,
-                prev_active_call,
+                prev_active_call.map(|call| *call),
                 voice_seq,
                 error,
             ),
@@ -356,11 +357,9 @@ impl ClientUiBridge {
             } => {
                 self.outcome_conversation_history_loaded(tab_id, conversation_id, before_id, result)
             }
-            BridgeAsyncOutcome::ScreenShareSourcesLoaded {
-                scan_gen,
-                sources,
-                error,
-            } => self.outcome_screen_share_sources_loaded(scan_gen, sources, error),
+            BridgeAsyncOutcome::ScreenShareSourcesLoaded { scan_gen, found } => {
+                self.outcome_screen_share_sources_loaded(scan_gen, *found)
+            }
             BridgeAsyncOutcome::ReconnectTimerFired { tab_id, attempt } => {
                 self.outcome_reconnect_timer_fired(tab_id, attempt)
             }
@@ -627,6 +626,14 @@ impl ClientUiBridge {
                 nickname,
             } => self.action_ban_member(client_id, nickname),
             UiAction::SubmitModeration(dialog) => self.action_submit_moderation(dialog),
+            UiAction::AddContact(uid) => self.change_settings(|s| {
+                if !uid.is_empty() && !s.contacts.iter().any(|c| c.unique_id == uid) {
+                    s.contacts.push(noxa_client::Contact {
+                        unique_id: uid.clone(),
+                        ..Default::default()
+                    });
+                }
+            }),
             UiAction::SetUserBlocked { unique_id, blocked } => {
                 self.action_set_user_blocked(unique_id, blocked)
             }
@@ -674,14 +681,17 @@ impl ClientUiBridge {
             UiAction::SetPttActive(active) => self.action_set_ptt_active(active),
             UiAction::ToggleCamera => self.action_toggle_camera(),
             UiAction::ToggleScreenShare => self.action_toggle_screen_share(),
+            UiAction::ChangeScreenShare => self.action_change_screen_share(),
             UiAction::RefreshScreenShareSources => self.action_refresh_screen_share_sources(),
             UiAction::StartScreenShare {
                 source_id,
-                include_audio: _,
+                audio,
                 quality,
-            } => self.action_start_screen_share(source_id, quality),
-            UiAction::StopScreenShare => self.action_stop_screen_share(),
-            UiAction::ToggleLowBandwidth => self.action_toggle_low_bandwidth(already_toggled),
+                ceiling,
+                region,
+            } => self.action_start_screen_share(&source_id, audio, quality, ceiling, region),
+            UiAction::StopScreenShare => self.share_video(Slot::Screen, None),
+            UiAction::ToggleLowBandwidth => self.action_toggle_low_bandwidth(),
             UiAction::DisconnectVoice => self.action_disconnect_voice(),
             UiAction::OpenVoiceDiagnostics => {
                 self.action_open_voice_diagnostics();

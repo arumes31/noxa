@@ -1593,7 +1593,7 @@ async fn rendered_ui_toggles_do_not_double_toggle() {
     );
     assert!(bridge.tray().status().deafened);
 
-    // Camera does not optimistically flip on when Wave 3 camera media is not connected.
+    // The camera is not shown as on before it runs.
     bridge.dispatch_rendered_ui_action(UiAction::ToggleCamera);
     assert!(
         !bridge
@@ -2062,7 +2062,7 @@ async fn join_voice_failed_rolls_back_optimistic_state_and_honest_stubs() {
                 tab_id,
                 channel_id: 20,
                 prev_voice_channel_id: 10,
-                prev_active_call: prev_call,
+                prev_active_call: prev_call.map(Box::new),
                 voice_seq: 3,
                 error: "channel password required".to_owned(),
             },

@@ -51,7 +51,7 @@ pub use login_passwords::{
 pub use settings::{
     AUTO_AWAY_SENTINEL, Bookmark, ChannelOverride, Contact, DEFAULT_AUTO_AWAY_MESSAGE,
     HotkeyProfile, MAX_AUTO_AWAY_MESSAGE_BYTES, NotifyChannels, RecentServer, SETTINGS_VERSION,
-    Settings, SettingsStore, bounded_emoji_list, clamp_setting, decode_settings_json,
+    Settings, SettingsStore, SharedSource, bounded_emoji_list, clamp_setting, decode_settings_json,
     default_event_sounds, default_settings, format_auto_away_message, is_in_dnd_quiet_hours,
     load_settings_at, merge_go_owned, merge_settings_edit, migrate_event_sound_splits,
     migrate_settings, normalize_overlay_colors, normalize_overlay_style, normalize_panel_width,
