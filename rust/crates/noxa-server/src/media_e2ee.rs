@@ -783,7 +783,10 @@ impl RecordingNoticeManager {
             let stop_res = if let Some(rec) = recorder {
                 rec.stop(channel_id).await
             } else if let Some(rec) = server.deps.recorder.as_ref() {
-                rec.stop(channel_id)
+                let rec = Arc::clone(rec);
+                tokio::task::spawn_blocking(move || rec.stop(channel_id))
+                    .await
+                    .unwrap_or_else(|e| Err(crate::deps::BackendError::Internal(e.to_string())))
             } else {
                 Ok(())
             };

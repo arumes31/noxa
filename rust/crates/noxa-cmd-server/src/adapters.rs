@@ -1092,7 +1092,8 @@ impl ChannelLifecycleBackend for ChannelManagerLifecycleBackend {
             .with_channel_lifecycle_async(channel_id, || async move {
                 let started = op().await?;
                 if state.get_channel(channel_id).is_none() {
-                    let _ = recorder.stop(channel_id);
+                    // Stopping waits for ffmpeg to finish its files.
+                    let _ = tokio::task::spawn_blocking(move || recorder.stop(channel_id)).await;
                     return Err(BackendError::NotFound);
                 }
                 Ok(started)
