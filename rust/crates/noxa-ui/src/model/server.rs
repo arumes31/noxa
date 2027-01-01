@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use super::call::{ActiveCallState, StageLayout, StageSideTab, VideoTileState};
 use super::chat::{ChatMessageItem, DmConversationItem, ReplyPreview};
-use super::chat_tools::{AttachmentView, ComposerPanel, ServerEmoji, UploadItem, VoicePlayback};
+use super::chat_tools::{
+    AttachmentView, ComposerPanel, OutboxItem, ServerEmoji, UploadItem, VoicePlayback,
+};
 use super::draft::{ComposerDraft, ConversationKey, FailedSend, PendingAttachment};
 use super::pictures::Pictures;
 use super::previews::LinkPreviews;
@@ -271,6 +273,12 @@ pub struct ServerTabState {
     /// Messages of the visible conversation that could not be sent.
     #[serde(skip)]
     pub failed_sends: Vec<FailedSend>,
+    /// Messages that wait or were not confirmed, oldest first.
+    #[serde(skip)]
+    pub outbox: Vec<OutboxItem>,
+    /// Why the outbox cannot be read.
+    #[serde(skip)]
+    pub outbox_error: Option<String>,
     #[serde(skip)]
     pub composer_panel: ComposerPanel,
     /// Files that leave with the message just sent.

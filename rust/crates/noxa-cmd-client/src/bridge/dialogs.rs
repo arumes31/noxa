@@ -109,9 +109,7 @@ impl ClientUiBridge {
                 n.unread = false;
             }
         } else if self.ui_state.dialog == DialogState::ScreenSharePicker {
-            self.ui_state.screen_share_picker.sources.clear();
-            self.ui_state.screen_share_picker.scan_gen =
-                self.ui_state.screen_share_picker.scan_gen.wrapping_add(1);
+            self.forget_share_sources();
         }
         // `noxa-ui` may clear `dialog` before emitting `CloseDialog` (Escape/backdrop),
         // so always disarm any pending auto-install countdown here.
@@ -137,6 +135,12 @@ impl ClientUiBridge {
             self.answer_contact_key_change(request_id, confirmed && *pid == id);
             return;
         }
+        if let Some((pid, PendingConfirmAction::StopVideo { slot })) = &pending {
+            if confirmed && *pid == id {
+                self.share_video(*slot, None);
+            }
+            return;
+        }
         if confirmed
             && let Some((pid, action)) = pending
             && pid == id
@@ -149,12 +153,14 @@ impl ClientUiBridge {
                 {
                     self.push_answer_toast("Private call", "Not connected.", ToastTone::Error);
                 }
-                // Handled above: it needs no connection.
-                PendingConfirmAction::OpenInvite(_) => {}
+                // Handled above: they need no connection.
+                PendingConfirmAction::OpenInvite(_) | PendingConfirmAction::StopVideo { .. } => {}
                 PendingConfirmAction::StartCall {
+                    camera,
                     target,
                     conversation,
                 } => self.voice.send(VoiceCommand::StartCall {
+                    camera,
                     target,
                     conversation,
                 }),
@@ -228,6 +234,10 @@ impl ClientUiBridge {
                 PendingConfirmAction::TrustContactKey { .. } => {}
                 PendingConfirmAction::SecureRecovery { tab_id, cancel } => {
                     self.run_secure_recovery(tab_id, cancel);
+                }
+                PendingConfirmAction::RemoveUndelivered { tab_id, id, edit } => {
+                    self.ui_state.dialog = DialogState::Outbox;
+                    self.cancel_outbox(tab_id, id, edit, true);
                 }
                 PendingConfirmAction::SendWithDetails { upload } => {
                     self.send_with_details(&upload);

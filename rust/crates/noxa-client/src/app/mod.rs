@@ -18,7 +18,7 @@ mod secure_recovery;
 pub mod social_polls;
 pub mod tabs;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -398,9 +398,22 @@ pub struct ControlBenchmarkReport {
     pub security: String,
 }
 
+struct OutboxSubscription {
+    manager: std::sync::Weak<ConnManager>,
+    epoch: u64,
+    at: tokio::time::Instant,
+    times: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct OutboxRuntimeState {
     pub(crate) sending: HashSet<String>,
+    /// On which connection a channel was subscribed to for a waiting message,
+    /// when last and how often.
+    asked: HashMap<(String, i64), OutboxSubscription>,
+    /// Until when nothing leaves an outbox, as the server had too much at once,
+    /// or one of its channels (`<path>|<id>`), as that is in slow mode.
+    pub(crate) paused: HashMap<String, tokio::time::Instant>,
 }
 
 enum CloseTimerCancel {

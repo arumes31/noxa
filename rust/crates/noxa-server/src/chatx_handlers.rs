@@ -22,7 +22,8 @@ use noxa_netproto::{
     MSG_CHAT_FILTER_RESPONSE, MSG_CHAT_HISTORY_RESPONSE, MSG_CHAT_KEY_BUNDLE,
     MSG_CHAT_MUTATION_SAVED, MSG_CHAT_PIN, MSG_CHAT_PINS_RESPONSE, MSG_CHAT_REACT, MSG_EMOJI_DATA,
     MSG_EMOJI_DELETE, MSG_EMOJI_LIST_RESPONSE, MSG_EMOJI_RENAME, MSG_EMOJI_UPLOAD, MSG_ERROR,
-    MessageType, POLL_PREFIX, READ_SCOPE_DM, ReadMarker, Typing, decode, decode_poll,
+    MessageType, POLL_PREFIX, READ_SCOPE_DM, ReadMarker, SLOW_MODE_MESSAGE, Typing, decode,
+    decode_poll,
 };
 use noxa_state::Client as StateClient;
 use noxa_store::ChatMessage;
@@ -1058,7 +1059,7 @@ impl ChatContentExtension {
                             origin,
                             ERR_CODE_MALFORMED,
                             &format!(
-                                "slow mode: wait {}s before your next message in this channel",
+                                "{SLOW_MODE_MESSAGE}{}s before your next message in this channel",
                                 wait.as_secs() + 1
                             ),
                         )

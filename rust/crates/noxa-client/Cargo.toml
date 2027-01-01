@@ -49,7 +49,7 @@ zeroize = { version = "1", features = ["derive"] }
 winapi-util = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

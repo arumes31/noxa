@@ -127,6 +127,8 @@ pub struct VoiceUiState {
     pub peer_stats: Vec<PeerAudioStats>,
     pub input_devices: Vec<AudioDeviceItem>,
     pub output_devices: Vec<AudioDeviceItem>,
+    #[serde(default)]
+    pub cameras: Vec<AudioDeviceItem>,
     pub mic_check: MicCheckState,
 }
 
@@ -166,6 +168,15 @@ pub enum VoiceAction {
     },
     /// Only for this user, kept in the settings.
     SetUserMuted {
+        unique_id: String,
+        muted: bool,
+    },
+    /// The same for the sound of a screen share of this person.
+    SetShareVolume {
+        unique_id: String,
+        percent: i32,
+    },
+    SetShareMuted {
         unique_id: String,
         muted: bool,
     },

@@ -422,6 +422,7 @@ impl ClientUiBridge {
             self.refresh_local_identities();
         }
         self.voice.send(VoiceCommand::RefreshDevices);
+        self.refresh_cameras();
         if tab == SettingsTab::DevicesE2eeTrust
             && self.app.connected()
             && let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone())
@@ -1293,6 +1294,7 @@ impl ClientUiBridge {
                 }
                 self.voice
                     .send(VoiceCommand::Settings(Box::new(saved.clone())));
+                self.video_settings_saved(&saved);
                 self.sync_voice_controllers();
                 let new_protection_off = saved.identity_key_protection.eq_ignore_ascii_case("off");
                 let protection_res = if new_protection_off != prev_protection_off

@@ -723,12 +723,16 @@ pub fn tombstone_identity_local_data(
         return Err(rollback_partial_tombstone(&tomb, e.to_string()));
     }
 
-    if let Ok((x_pub, _)) = id.x25519() {
+    if let Ok((x_pub, x_priv)) = id.x25519() {
+        let x_priv = zeroize::Zeroizing::new(x_priv);
+        let mut owners = Vec::with_capacity(scopes.len());
         let mut outbox = Vec::with_capacity(scopes.len());
         let mut saved = Vec::with_capacity(scopes.len());
         let mut layouts = Vec::with_capacity(scopes.len());
         for s in scopes {
-            let owner = hex::encode(local_server_owner(x_pub, &s.canonical, &s.fingerprint));
+            let owner = local_server_owner(x_pub, &s.canonical, &s.fingerprint);
+            owners.push(owner);
+            let owner = hex::encode(owner);
             let layout = hex::encode(chat_tab_layout_name(x_pub, &s.canonical, &s.fingerprint));
             outbox.push(data_root.join("outbox").join(format!("{owner}.sealed")));
             saved.push(
@@ -741,6 +745,11 @@ pub fn tombstone_identity_local_data(
                     .join("chat-tab-layout")
                     .join(format!("{layout}.sealed")),
             );
+        }
+        // Also backups and files for earlier certificates.
+        match crate::app::chat_tools::outbox_files_of(&data_root.join("outbox"), &x_priv, &owners) {
+            Ok(files) => outbox.extend(files),
+            Err(e) => return Err(rollback_partial_tombstone(&tomb, e)),
         }
         if let Err(e) = tomb.move_files(LOCAL_KIND_OUTBOX, &outbox) {
             return Err(rollback_partial_tombstone(&tomb, e.to_string()));

@@ -12,9 +12,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use noxa_authorization::{Capability, RoleEvaluator};
 use noxa_e2ee::decode_key_record;
 use noxa_netproto::{
-    CHAT_QUEUED, CHAT_RELAYED, ChatAccepted, ChatBroadcast, ChatSend, Error as WireError, Frame,
-    MSG_CHAT_ACCEPTED, MSG_CHAT_SEND, MSG_ERROR, MSG_EVENT, MessageType, READ_SCOPE_DM, WireEncode,
-    decode, encode,
+    CHAT_QUEUED, CHAT_RATE_LIMIT_MESSAGE, CHAT_RELAYED, ChatAccepted, ChatBroadcast, ChatSend,
+    Error as WireError, Frame, MSG_CHAT_ACCEPTED, MSG_CHAT_SEND, MSG_ERROR, MSG_EVENT, MessageType,
+    READ_SCOPE_DM, WireEncode, decode, encode,
 };
 use noxa_store::{DMKeyBinding, PendingFilter, SpooledMessage};
 
@@ -551,7 +551,7 @@ impl ChatContentExtension {
                     client,
                     origin,
                     ERR_CODE_MALFORMED,
-                    "chat rate limit exceeded \u{2014} slow down",
+                    &format!("{CHAT_RATE_LIMIT_MESSAGE} \u{2014} slow down"),
                 )
                 .await;
         }

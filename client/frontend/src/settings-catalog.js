@@ -60,6 +60,7 @@ export const SETTINGS_OUTSIDE_DIALOG = Object.freeze({
     settings_base: "edit transaction baseline",
     settings_version: "migration generation",
     bookmarks: "bookmark manager",
+    last_shared_source: "desktop screen share picker",
     recents: "connect dialog history (Go-owned)",
     display_name: "profile / connect dialog",
     sidebar_width: "workspace splitter",
