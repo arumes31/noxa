@@ -12,9 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use noxa_netproto::{
-    ChannelSubscribe, ChatHistoryEntry, DiscussionRequest, DiscussionResult,
-    MAX_DISPLAY_NAME_LENGTH, MSG_CHANNEL_SUBSCRIBE, MSG_DISCUSSION_REQUEST, MSG_DISCUSSION_RESULT,
-    decode, normalize_display_name,
+    CHAT_RATE_LIMIT_MESSAGE, ChannelSubscribe, ChatHistoryEntry, DiscussionRequest,
+    DiscussionResult, MAX_DISPLAY_NAME_LENGTH, MSG_CHANNEL_SUBSCRIBE, MSG_DISCUSSION_REQUEST,
+    MSG_DISCUSSION_RESULT, decode, normalize_display_name,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -60,8 +60,16 @@ pub const OUTBOX_STAY_QUEUED: &str = "\0stay-queued";
 /// How long after its undo time a message still leaves by itself.
 const OUTBOX_HELD_LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
 
-/// How long a channel may take to hand out its key after the subscription.
-const OUTBOX_KEY_WAIT: Duration = Duration::from_secs(15);
+/// How long a channel may take to hand out its key after a subscription, and how
+/// often it is asked: the server drops a request over its rate limit.
+const OUTBOX_KEY_WAIT: Duration = Duration::from_secs(5);
+const OUTBOX_KEY_ASKS: u32 = 3;
+
+/// How long the outbox rests after the server had too much at once.
+const OUTBOX_RATE_PAUSE: Duration = Duration::from_secs(4);
+
+/// The longest undo time (ms), so nothing is due later than this.
+const OUTBOX_MAX_UNDO: i64 = 30_000;
 
 /// Maximum plaintext size for a chat tab layout (64 KiB) (`chatTabLayoutMaxBytes`).
 pub const CHAT_TAB_LAYOUT_MAX_BYTES: usize = 64 * 1024;
@@ -131,15 +139,29 @@ impl ChatOutboxEntry {
 pub enum OutboxNotice {
     /// It was not sent.
     Refused(String),
+    /// These do not leave by themselves any more.
+    GivenUp(Vec<OutboxGivenUp>),
     /// Nobody knows whether it arrived.
     Unsure(String),
     /// It cannot be sent as the outbox cannot be written; it is tried again.
     NotSaved(String),
+    /// It was sent, but the outbox cannot be written and still has it.
+    SentNotSaved(String),
+}
+
+/// A message that was given up, by its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxGivenUp {
+    pub scope: String,
+    pub target: String,
+    pub reason: String,
 }
 
 /// Why an entry did not leave.
 enum OutboxFailure {
     StayQueued,
+    /// The server had too much at once and stored nothing.
+    TooEarly,
     Refused(String),
     Unsure(String),
 }
@@ -963,12 +985,17 @@ impl App {
                 }
                 let key = (path.clone().into_owned(), id);
                 match st.asked.get(&key) {
-                    Some((on, _)) if *on == epoch && has_key => {}
-                    Some((on, at)) if *on == epoch => {
-                        open.insert(id, at.elapsed() >= OUTBOX_KEY_WAIT);
+                    Some((on, ..)) if *on == epoch && has_key => {}
+                    Some((on, at, _)) if *on == epoch && at.elapsed() < OUTBOX_KEY_WAIT => {
+                        open.insert(id, false);
                     }
-                    _ => {
-                        st.asked.insert(key, (epoch, Instant::now()));
+                    Some((on, _, times)) if *on == epoch && *times >= OUTBOX_KEY_ASKS => {
+                        open.insert(id, true);
+                    }
+                    before => {
+                        let times = before.filter(|(on, ..)| *on == epoch).map_or(0, |b| b.2);
+                        let now = tokio::time::Instant::now();
+                        st.asked.insert(key, (epoch, now, times + 1));
                         open.insert(id, false);
                         ask.push(id);
                     }
@@ -1212,6 +1239,11 @@ impl App {
                 .outbox_mu
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let path = store.path.to_string_lossy();
+            let until = st.paused.get(path.as_ref());
+            if until.is_some_and(|until| tokio::time::Instant::now() < *until) {
+                return None;
+            }
             store.load(&st.sending).ok()?
         };
         if !waiting.iter().any(ChatOutboxEntry::waits) {
@@ -1243,9 +1275,15 @@ impl App {
             let now = now_unix_millis();
             let limit = OUTBOX_HELD_LIMIT.as_millis() as i64;
             let mut changed = false;
-            let mut given_up = None;
+            let mut given_up = Vec::new();
+            let undo = i64::from(self.get_settings().chat_undo_seconds.clamp(0, 30)) * 1000;
             let mut chosen = None;
             for (i, e) in entries.iter_mut().enumerate().filter(|(_, e)| e.waits()) {
+                // The clock was ahead when this was written.
+                if e.due_at > now.saturating_add(OUTBOX_MAX_UNDO) {
+                    e.due_at = now.saturating_add(undo);
+                    changed = true;
+                }
                 let channel = e.target.parse::<i64>().ok();
                 let channel = channel.filter(|_| e.scope == "channel");
                 let channel = channel.and_then(|id| channels.get(&id));
@@ -1262,7 +1300,11 @@ impl App {
                     None
                 };
                 let reason = if let Some(reason) = gives_up {
-                    given_up = Some(OutboxNotice::Refused(reason.to_owned()));
+                    given_up.push(OutboxGivenUp {
+                        scope: e.scope.clone(),
+                        target: e.target.clone(),
+                        reason: reason.to_owned(),
+                    });
                     reason
                 } else if channel == Some(&false)
                     || (e.scope == "global" && cm.scope_keys().current(0).is_none())
@@ -1284,8 +1326,8 @@ impl App {
             if changed && let Err(err) = store.save(&entries, &self.deletion_fence) {
                 return Some(OutboxNotice::NotSaved(err));
             }
-            if given_up.is_some() {
-                return given_up;
+            if !given_up.is_empty() {
+                return Some(OutboxNotice::GivenUp(given_up));
             }
             let idx = chosen?;
             let entry = entries[idx].clone();
@@ -1335,9 +1377,19 @@ impl App {
         if let Ok(mut entries) = store.load(&st.sending)
             && let Some(pos) = entries.iter().position(|e| e.id == entry.id)
         {
+            let sent = failure.is_ok();
             match failure {
                 Ok(()) => {
                     entries.remove(pos);
+                }
+                Err(OutboxFailure::TooEarly) => {
+                    entries[pos].state.clone_from(&entry.state);
+                    entries[pos].error =
+                        "Too many messages at once. It is sent in a moment.".into();
+                    entries[pos].attempted = entry.attempted;
+                    let path = store.path.to_string_lossy().into_owned();
+                    let until = tokio::time::Instant::now() + OUTBOX_RATE_PAUSE;
+                    st.paused.insert(path, until);
                 }
                 Err(OutboxFailure::StayQueued) => {
                     entries[pos].state.clone_from(&entry.state);
@@ -1357,7 +1409,11 @@ impl App {
                 }
             }
             if let Err(err) = store.save(&entries, &self.deletion_fence) {
-                notice = Some(OutboxNotice::NotSaved(err));
+                notice = Some(match notice {
+                    _ if sent => OutboxNotice::SentNotSaved(err),
+                    Some(unsure @ OutboxNotice::Unsure(_)) => unsure,
+                    _ => OutboxNotice::NotSaved(err),
+                });
             }
         }
         st.sending.remove(&key);
@@ -1398,7 +1454,14 @@ impl App {
         let mut msg = self
             .encrypt_chat_for_send(cm, &entry.scope, &entry.target, &entry.text)
             .await
-            .map_err(OutboxFailure::Refused)?;
+            .map_err(|err| {
+                // The key was still looked up: nothing left.
+                if still_same() {
+                    OutboxFailure::Refused(err)
+                } else {
+                    OutboxFailure::StayQueued
+                }
+            })?;
         if entry.scope != "direct" {
             msg.reply_to_id = entry.reply_to_id;
         }
@@ -1412,7 +1475,9 @@ impl App {
         self.send_chat_with_key_retry_on(cm, epoch, msg, &entry.text)
             .await
             .map_err(|(msg, refused)| {
-                if refused {
+                if refused && msg.contains(CHAT_RATE_LIMIT_MESSAGE) {
+                    OutboxFailure::TooEarly
+                } else if refused {
                     OutboxFailure::Refused(format!("Refused: {msg}"))
                 } else {
                     OutboxFailure::Unsure(msg)

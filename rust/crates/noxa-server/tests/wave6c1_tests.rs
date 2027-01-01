@@ -23,19 +23,20 @@ use noxa_chatcrypto::load_kek_ring;
 use noxa_config::Config;
 use noxa_netproto::{
     AssetMutationSaved, BAN_SAVED, BAN_UNCONFIRMED, CAPABILITY_CONVERSATION_ACTIVITY, CHAT_QUEUED,
-    CHAT_RELAYED, CHAT_STORED, CallParticipant, CallSession, ChannelAccessPreview,
-    ChannelInviteRequest, ChannelInviteResult, ChannelJoined, ChatAccepted, ChatDelete,
-    ChatDelivered, ChatEdit, ChatFilterGet, ChatFilterResponse, ChatFilterSet, ChatHistory,
-    ChatHistoryEntry, ChatHistoryResponse, ChatKeyBundle, ChatKeyRequest, ChatMutationSaved,
-    ChatPin, ChatPins, ChatPinsResponse, ChatReact, ChatRead, ChatSend, ClientMoved, ClientRemoved,
-    Conversation, ConversationMember, ConversationMessage, ConversationRequest, ConversationResult,
-    DiscussionRequest, DiscussionResult, DiscussionThread, EmojiData, EmojiDelete, EmojiGet,
-    EmojiList, EmojiListResponse, EmojiRename, EmojiUpload, Error as WireError, Frame, JoinChannel,
-    KickClient, MSG_ASSET_MUTATION_SAVED, MSG_CHANNEL_ACCESS_IMPACT, MSG_CHANNEL_ACCESS_PREVIEW,
-    MSG_CHANNEL_INVITE_REQUEST, MSG_CHANNEL_INVITE_RESULT, MSG_CHANNEL_JOINED, MSG_CHAT_ACCEPTED,
-    MSG_CHAT_DELETE, MSG_CHAT_DELIVERED, MSG_CHAT_EDIT, MSG_CHAT_FILTER_SET, MSG_CHAT_HISTORY,
-    MSG_CHAT_KEY_REQUEST, MSG_CHAT_MUTATION_SAVED, MSG_CHAT_PIN, MSG_CHAT_PINS, MSG_CHAT_REACT,
-    MSG_CHAT_READ, MSG_CHAT_SEND, MSG_CLIENT_MOVED, MSG_CLIENT_REMOVED, MSG_CONVERSATION_REQUEST,
+    CHAT_RATE_LIMIT_MESSAGE, CHAT_RELAYED, CHAT_STORED, CallParticipant, CallSession,
+    ChannelAccessPreview, ChannelInviteRequest, ChannelInviteResult, ChannelJoined, ChatAccepted,
+    ChatDelete, ChatDelivered, ChatEdit, ChatFilterGet, ChatFilterResponse, ChatFilterSet,
+    ChatHistory, ChatHistoryEntry, ChatHistoryResponse, ChatKeyBundle, ChatKeyRequest,
+    ChatMutationSaved, ChatPin, ChatPins, ChatPinsResponse, ChatReact, ChatRead, ChatSend,
+    ClientMoved, ClientRemoved, Conversation, ConversationMember, ConversationMessage,
+    ConversationRequest, ConversationResult, DiscussionRequest, DiscussionResult, DiscussionThread,
+    EmojiData, EmojiDelete, EmojiGet, EmojiList, EmojiListResponse, EmojiRename, EmojiUpload,
+    Error as WireError, Frame, JoinChannel, KickClient, MSG_ASSET_MUTATION_SAVED,
+    MSG_CHANNEL_ACCESS_IMPACT, MSG_CHANNEL_ACCESS_PREVIEW, MSG_CHANNEL_INVITE_REQUEST,
+    MSG_CHANNEL_INVITE_RESULT, MSG_CHANNEL_JOINED, MSG_CHAT_ACCEPTED, MSG_CHAT_DELETE,
+    MSG_CHAT_DELIVERED, MSG_CHAT_EDIT, MSG_CHAT_FILTER_SET, MSG_CHAT_HISTORY, MSG_CHAT_KEY_REQUEST,
+    MSG_CHAT_MUTATION_SAVED, MSG_CHAT_PIN, MSG_CHAT_PINS, MSG_CHAT_REACT, MSG_CHAT_READ,
+    MSG_CHAT_SEND, MSG_CLIENT_MOVED, MSG_CLIENT_REMOVED, MSG_CONVERSATION_REQUEST,
     MSG_DISCUSSION_REQUEST, MSG_EMOJI_DELETE, MSG_EMOJI_GET, MSG_EMOJI_LIST, MSG_EMOJI_RENAME,
     MSG_EMOJI_UPLOAD, MSG_ERROR, MSG_EVENT, MSG_JOIN_CHANNEL, MSG_KICK_CLIENT,
     MSG_MEMBER_VOICE_SET, MSG_MEMBER_VOICE_STATE, MSG_MOVE_CLIENT, MSG_POLL_REQUEST,
@@ -4934,6 +4935,39 @@ async fn review_fix_2_rotate_key_fail_closed_and_coalescing() {
     h.ext.rotate_and_redistribute_scope_key(&h.server, 10).await;
     // Generation stays 1 while coalescing window is armed (no per-leave mint storm).
     assert_eq!(h.keys.current(10).await.unwrap().0, 1);
+}
+
+/// The client keeps a message that came too early by this text.
+#[tokio::test]
+async fn a_message_over_the_rate_limit_is_refused_with_the_shared_text() {
+    let mut cfg = Config::default();
+    cfg.chat_rate_msgs = 1;
+    cfg.chat_rate_window_seconds = 60;
+    let h = make_harness_with_cfg(None, cfg);
+    let mut alice = attach_client(&h, "c-alice", "u-2", "Alice", 2, "203.0.113.2:5000", false);
+    h.state.move_client("c-alice", 10).unwrap();
+    let (key_id, key) = h.keys.ensure_scope(10).await.unwrap();
+    for id in ["m-1", "m-2"] {
+        let message = ChatSend {
+            ack_requested: true,
+            channel_id: "10".into(),
+            text: seal_scope_body(&key, "hi").unwrap(),
+            enc: true,
+            key_id,
+            client_msg_id: id.into(),
+            ..Default::default()
+        };
+        send_msg(&h.server, &alice.client, MSG_CHAT_SEND, &message).await;
+    }
+    let refused = loop {
+        let frame = read_next_frame(&mut alice.rx).await;
+        if frame.msg_type == MSG_ERROR.raw() {
+            break decode::<WireError>(Some(&frame)).unwrap();
+        }
+    };
+    assert_eq!(refused.code, ERR_CODE_MALFORMED);
+    assert_eq!(refused.origin_type, MSG_CHAT_SEND.raw());
+    assert!(refused.message.starts_with(CHAT_RATE_LIMIT_MESSAGE));
 }
 
 #[tokio::test]

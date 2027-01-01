@@ -471,7 +471,11 @@ impl HostE2eeHooks {
         };
         let (turn, mut waited) = match Arc::clone(&line).try_lock_owned() {
             Ok(turn) => (turn, false),
-            Err(_) => (line.lock_owned().await, true),
+            // Longer than one message waits, as those before it leave first.
+            Err(_) => match tokio::time::timeout(2 * SEND_READY_WAIT, line.lock_owned()).await {
+                Ok(turn) => (turn, true),
+                Err(_) => return Err(ERR_RATCHET_UNAVAILABLE.to_owned()),
+            },
         };
         loop {
             let made = self.ensure_manager_for_ref_async(cm).await;

@@ -360,8 +360,34 @@ impl ClientUiBridge {
     }
 
     pub(super) fn outcome_outbox_notice(&mut self, tab_id: &str, notice: OutboxNotice) {
-        let server = self.chat_tab_mut(tab_id).map(|srv| srv.label.clone());
+        let srv = self.chat_tab_mut(tab_id);
+        let server = srv.as_ref().map(|srv| srv.label.clone());
         let (title, reason) = match notice {
+            OutboxNotice::GivenUp(all) => {
+                let mut reasons: Vec<(String, Vec<String>)> = Vec::new();
+                for given_up in all {
+                    let place = srv
+                        .as_ref()
+                        .map(|srv| destination(srv, &given_up.scope, &given_up.target).1)
+                        .unwrap_or_default();
+                    match reasons.iter_mut().find(|(why, _)| *why == given_up.reason) {
+                        Some((_, places)) if places.contains(&place) => {}
+                        Some((_, places)) => places.push(place),
+                        None => reasons.push((given_up.reason, vec![place])),
+                    }
+                }
+                let lines = reasons
+                    .iter()
+                    .map(|(why, places)| format!("{}: {why}", places.join(", ")));
+                ("Message not sent", lines.collect::<Vec<_>>().join("\n"))
+            }
+            OutboxNotice::SentNotSaved(reason) => (
+                "Message sent",
+                format!(
+                    "It was sent, but the outbox could not be saved and may still show it. Do not \
+                     write it again. ({reason})"
+                ),
+            ),
             OutboxNotice::Refused(reason) | OutboxNotice::NotSaved(reason) => {
                 ("Message not sent", reason)
             }
@@ -372,27 +398,31 @@ impl ClientUiBridge {
     }
 }
 
-fn item(srv: &ServerTabState, entry: ChatOutboxEntry) -> OutboxItem {
-    let (conversation, destination) = match entry.scope.as_str() {
+/// Where a message goes, and the name of that place.
+fn destination(srv: &ServerTabState, scope: &str, target: &str) -> (ConversationKey, String) {
+    match scope {
         "global" => (ConversationKey::Server, "Server chat".to_owned()),
         "channel" => {
-            let id = entry.target.parse().unwrap_or(0);
+            let id = target.parse().unwrap_or(0);
             let name = srv.channels.iter().find(|c| c.id == id);
-            let name = name.map_or_else(|| entry.target.clone(), |c| c.name.clone());
+            let name = name.map_or_else(|| target.to_owned(), |c| c.name.clone());
             (ConversationKey::Channel(id), format!("#{name}"))
         }
         _ => {
-            let uid = &entry.target;
-            let chat = srv.dm_conversations.iter().find(|d| d.peer_uid == *uid);
-            let member = srv.members.iter().find(|m| m.unique_id == *uid);
+            let chat = srv.dm_conversations.iter().find(|d| d.peer_uid == target);
+            let member = srv.members.iter().find(|m| m.unique_id == target);
             let name = chat
-                .map(|d| &d.title)
-                .or(member.map(|m| &m.nickname))
-                .unwrap_or(uid);
-            let id = chat.map_or(uid, |d| &d.id);
-            (ConversationKey::Direct(id.clone()), name.clone())
+                .map(|d| d.title.as_str())
+                .or(member.map(|m| m.nickname.as_str()))
+                .unwrap_or(target);
+            let id = chat.map_or(target, |d| &d.id);
+            (ConversationKey::Direct(id.to_owned()), name.to_owned())
         }
-    };
+    }
+}
+
+fn item(srv: &ServerTabState, entry: ChatOutboxEntry) -> OutboxItem {
+    let (conversation, destination) = destination(srv, &entry.scope, &entry.target);
     let state = match entry.state.as_str() {
         _ if entry.left_behind => OutboxState::OldCertificate,
         "sending" => OutboxState::Sending,

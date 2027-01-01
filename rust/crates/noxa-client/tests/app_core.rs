@@ -75,22 +75,22 @@ use noxa_client::settings::{AUTO_AWAY_SENTINEL, Bookmark, default_settings};
 use noxa_client::tofu::KnownServers;
 use noxa_netproto::{
     AUTHORIZATION_MODEL_ROLES_V1, AccessCheck, AccessCheckResult, AssetChunk, AssetMutationSaved,
-    AuditEntry, AuditLogResponse, AvatarData, BanEntry, BanListResponse, CHAT_STORED,
-    ChannelAccessPreview, ChannelIconData, ChannelInviteRequest, ChannelInviteResult, ChannelKey,
-    ChatAccepted, ChatFilterResponse, ChatHistoryEntry, ChatHistoryResponse, ChatMutationSaved,
-    ChatPinEntry, ChatPinsResponse, ChatSend, ClientInfoResponse, ComplaintEntry, Complaints,
-    Conversation, ConversationMember, ConversationMessage, ConversationRequest, ConversationResult,
-    DiscussionRequest, DiscussionResult, DiscussionThread, EmojiData, EmojiEntry,
-    EmojiListResponse, FileEntry, FileLinkResponse, FileListResponse, FileMutationSaved,
-    FileTransferInitResponse, FileVersionsResponse, Frame, IngressShieldStatus, LinkPreviewResult,
-    MSG_ACCESS_CHECK, MSG_ACCESS_CHECK_RESULT, MSG_ASSET_MUTATION_SAVED, MSG_AUDIT_LOG,
-    MSG_AUDIT_LOG_RESPONSE, MSG_AVATAR_DATA, MSG_AVATAR_GET, MSG_AVATAR_SET, MSG_BAN_LIST,
-    MSG_BAN_LIST_RESPONSE, MSG_CHANNEL_ACCESS_IMPACT, MSG_CHANNEL_ACCESS_PREVIEW,
+    AuditEntry, AuditLogResponse, AvatarData, BanEntry, BanListResponse, CHAT_RATE_LIMIT_MESSAGE,
+    CHAT_STORED, ChannelAccessPreview, ChannelIconData, ChannelInviteRequest, ChannelInviteResult,
+    ChannelKey, ChatAccepted, ChatFilterResponse, ChatHistoryEntry, ChatHistoryResponse,
+    ChatMutationSaved, ChatPinEntry, ChatPinsResponse, ChatSend, ClientInfoResponse,
+    ComplaintEntry, Complaints, Conversation, ConversationMember, ConversationMessage,
+    ConversationRequest, ConversationResult, DiscussionRequest, DiscussionResult, DiscussionThread,
+    EmojiData, EmojiEntry, EmojiListResponse, FileEntry, FileLinkResponse, FileListResponse,
+    FileMutationSaved, FileTransferInitResponse, FileVersionsResponse, Frame, IngressShieldStatus,
+    LinkPreviewResult, MSG_ACCESS_CHECK, MSG_ACCESS_CHECK_RESULT, MSG_ASSET_MUTATION_SAVED,
+    MSG_AUDIT_LOG, MSG_AUDIT_LOG_RESPONSE, MSG_AVATAR_DATA, MSG_AVATAR_GET, MSG_AVATAR_SET,
+    MSG_BAN_LIST, MSG_BAN_LIST_RESPONSE, MSG_CHANNEL_ACCESS_IMPACT, MSG_CHANNEL_ACCESS_PREVIEW,
     MSG_CHANNEL_ICON_DATA, MSG_CHANNEL_ICON_GET, MSG_CHANNEL_INVITE_REQUEST,
-    MSG_CHANNEL_INVITE_RESULT, MSG_CHAT_ACCEPTED, MSG_CHAT_DELETE, MSG_CHAT_EDIT,
-    MSG_CHAT_FILTER_GET, MSG_CHAT_FILTER_RESPONSE, MSG_CHAT_FILTER_SET, MSG_CHAT_HISTORY,
-    MSG_CHAT_HISTORY_RESPONSE, MSG_CHAT_MUTATION_SAVED, MSG_CHAT_PIN, MSG_CHAT_PINS,
-    MSG_CHAT_PINS_RESPONSE, MSG_CHAT_REACT, MSG_CHAT_SEND, MSG_CLIENT_INFO_QUERY,
+    MSG_CHANNEL_INVITE_RESULT, MSG_CHANNEL_SUBSCRIBE, MSG_CHAT_ACCEPTED, MSG_CHAT_DELETE,
+    MSG_CHAT_EDIT, MSG_CHAT_FILTER_GET, MSG_CHAT_FILTER_RESPONSE, MSG_CHAT_FILTER_SET,
+    MSG_CHAT_HISTORY, MSG_CHAT_HISTORY_RESPONSE, MSG_CHAT_MUTATION_SAVED, MSG_CHAT_PIN,
+    MSG_CHAT_PINS, MSG_CHAT_PINS_RESPONSE, MSG_CHAT_REACT, MSG_CHAT_SEND, MSG_CLIENT_INFO_QUERY,
     MSG_CLIENT_INFO_RESPONSE, MSG_CLIENT_REMOVED, MSG_COMPLAINT_CLEAR, MSG_COMPLAINT_LIST,
     MSG_COMPLAINTS, MSG_CONVERSATION_REQUEST, MSG_CONVERSATION_RESULT, MSG_DISCUSSION_REQUEST,
     MSG_DISCUSSION_RESULT, MSG_EMOJI_DATA, MSG_EMOJI_DELETE, MSG_EMOJI_GET, MSG_EMOJI_LIST,
@@ -3572,7 +3572,7 @@ async fn a_refused_or_blocked_message_is_reported_once_and_not_sent_again() {
         .unwrap();
     assert!(matches!(
         app.pump_chat_outbox_for_cm(&cm).await,
-        Some(OutboxNotice::Refused(why)) if why.contains("blocked")
+        Some(OutboxNotice::GivenUp(all)) if all.len() == 1 && all[0].reason.contains("blocked")
     ));
     let list = app.chat_outbox_for_tab(&tab, outbox_request("list", ""));
     let states: Vec<_> = list.await.unwrap().entries;
@@ -3587,6 +3587,94 @@ async fn a_refused_or_blocked_message_is_reported_once_and_not_sent_again() {
     let notice = app.pump_chat_outbox_for_cm(&cm).await;
     assert!(matches!(notice, Some(OutboxNotice::NotSaved(_))));
     assert_eq!(asked.load(Ordering::Relaxed), 1);
+}
+
+/// A server that had too much at once stored nothing: the message stays first.
+#[tokio::test(start_paused = true)]
+async fn a_message_over_the_rate_limit_waits_and_keeps_its_place() {
+    let dir = TempDir::new("outbox-rate");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    cm.scope_keys().put(3, 1, [7; 32]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tries = seen.clone();
+    spawn_mock_control_server(server, move |frame| {
+        if MessageType(frame.msg_type) != MSG_CHAT_SEND {
+            return None;
+        }
+        let sent = decode::<ChatSend>(Some(&frame)).unwrap();
+        let mut tries = tries.lock().unwrap();
+        tries.push(sent.client_msg_id.clone());
+        if tries.len() == 1 {
+            let refusal = noxa_netproto::Error {
+                code: 2,
+                message: format!("{CHAT_RATE_LIMIT_MESSAGE} \u{2014} slow down"),
+                origin_type: MSG_CHAT_SEND.0,
+                ..Default::default()
+            };
+            return Some(encode(noxa_netproto::MSG_ERROR, &refusal).unwrap());
+        }
+        let accepted = ChatAccepted {
+            client_msg_id: sent.client_msg_id,
+            channel_id: sent.channel_id,
+            disposition: CHAT_STORED.to_owned(),
+            message_id: 1,
+            ..Default::default()
+        };
+        Some(encode(MSG_CHAT_ACCEPTED, &accepted).unwrap())
+    });
+    let mut ids = Vec::new();
+    for text in ["one", "two"] {
+        let all = app.chat_outbox_for_tab(&tab, channel_text("3", text, false));
+        ids.push(all.await.unwrap().entries.pop().unwrap().id);
+    }
+    for _ in 0..3 {
+        assert_eq!(app.pump_chat_outbox_for_cm(&cm).await, None);
+    }
+    assert_eq!(*seen.lock().unwrap(), ids[..1]);
+    let list = app.chat_outbox_for_tab(&tab, outbox_request("list", ""));
+    assert!(list.await.unwrap().entries.iter().all(|e| e.waits()));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    for _ in 0..3 {
+        assert_eq!(app.pump_chat_outbox_for_cm(&cm).await, None);
+    }
+    let expected = [ids[0].clone(), ids[0].clone(), ids[1].clone()];
+    assert_eq!(*seen.lock().unwrap(), expected);
+}
+
+/// The server drops a subscription over its rate limit, so it is asked again,
+/// but not for ever.
+#[tokio::test(start_paused = true)]
+async fn a_channel_is_asked_for_again_before_its_messages_are_given_up() {
+    let dir = TempDir::new("outbox-subscribe");
+    let id = Identity::generate("me").unwrap();
+    let (app, cm, tab, server) = outbox_client(&dir, &id);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    spawn_mock_control_server(server, move |frame| {
+        if MessageType(frame.msg_type) == MSG_CHANNEL_SUBSCRIBE {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    });
+    for channel in ["3", "4"] {
+        app.chat_outbox_for_tab(&tab, channel_text(channel, "hi", false))
+            .await
+            .unwrap();
+    }
+    for _ in 0..3 {
+        assert_eq!(app.pump_chat_outbox_for_cm(&cm).await, None);
+        tokio::time::advance(Duration::from_secs(6)).await;
+    }
+    let Some(OutboxNotice::GivenUp(all)) = app.pump_chat_outbox_for_cm(&cm).await else {
+        panic!("the messages still wait");
+    };
+    let places: Vec<_> = all.iter().map(|e| e.target.as_str()).collect();
+    assert_eq!(places, ["3", "4"]);
+    tokio::task::yield_now().await;
+    // Once for each channel, as they were written one after the other, then
+    // twice more for both.
+    assert_eq!(asked.load(Ordering::Relaxed), 4);
 }
 
 #[tokio::test]
