@@ -302,6 +302,10 @@ pub enum UiAction {
         volume_pct: i32,
     },
     RevokeDevice(String),
+    RenameDevice {
+        device_id: String,
+        name: String,
+    },
     /// Something done in "PWA / Mobile login".
     DeviceLink(super::DeviceLinkAction),
 
@@ -701,6 +705,11 @@ impl fmt::Debug for UiAction {
                 .field("volume_pct", volume_pct)
                 .finish(),
             Self::RevokeDevice(v) => f.debug_tuple("RevokeDevice").field(v).finish(),
+            Self::RenameDevice { device_id, name } => f
+                .debug_struct("RenameDevice")
+                .field("device_id", device_id)
+                .field("name", name)
+                .finish(),
             Self::DeviceLink(v) => f.debug_tuple("DeviceLink").field(v).finish(),
             Self::LoadAdminTab(v) => f.debug_tuple("LoadAdminTab").field(v).finish(),
             Self::Roles(v) => f.debug_tuple("Roles").field(v).finish(),
