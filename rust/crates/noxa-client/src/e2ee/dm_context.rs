@@ -40,8 +40,9 @@ pub const DM_SEARCH_DEFAULT_MAX: usize = 10_000;
 /// Maximum per-peer `.vcxdm` file size read during `peers()` enumeration (64 MiB).
 const MAX_DM_HISTORY_FILE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum deduplicated `cleared_keys` tombstones retained per peer log.
-const MAX_CLEARED_KEYS: usize = 4096;
+/// Maximum deduplicated `cleared_keys` tombstones retained per peer log: at
+/// least those of a full one.
+const MAX_CLEARED_KEYS: usize = DM_HISTORY_LOG_MAX;
 
 /// Error returned when the tab, active identity, or activation generation
 /// changed since the caller captured a [`DmHistoryContext`]
@@ -620,8 +621,8 @@ impl DmHistoryStore {
             }
         }
         for e in &l.messages {
-            if e.protocol == RATCHET_PROTOCOL && ((e.sent_at.saturating_add(1)) as f64) > cleared_at
-            {
+            // By its key and not only by date, because clocks can be wrong.
+            if e.protocol == RATCHET_PROTOCOL {
                 let key = ratchet_semantic_key(&e.from_unique_id, &e.client_msg_id);
                 if seen_keys.insert(key.clone()) {
                     cleared_keys.push(key);
