@@ -27,7 +27,7 @@ pub use media_control::{
     get_media_limits, get_relay_lease, get_spoken_name, has_complete_auth_media_limits,
     has_complete_media_limit_fields, is_roster_event, media_control, positional_input_path,
     publish_position, read_positional_input, refresh_relay, report_voice_diagnostics, revoke_relay,
-    send_ice_candidate, send_webrtc_answer, set_audio_state, set_media_limits,
+    send_ice_candidate, send_webrtc_answer, send_webrtc_offer, set_audio_state, set_media_limits,
     set_priority_speaker, set_screen_share, set_screen_share_quality, set_video_quality,
     spawn_relay_renewal_loop, valid_client_hevc_level, valid_client_video_codecs,
     validate_media_control_reply, video_stream_control, voice_queue, whisper_set,

@@ -12,6 +12,7 @@ use noxa_client::e2ee::{
 use noxa_client::ratchet::RatchetSessionManager;
 use noxa_client::runtime::media_control::{
     check_conn_media_key_target, get_ice_servers, get_media_limits, get_relay_lease,
+    send_webrtc_offer,
 };
 use noxa_client::runtime::private_calls::{
     CallPeerKeyResolver, PrivateCallDescription, open_private_call_description_for_conn,
@@ -20,8 +21,8 @@ use noxa_client::runtime::private_calls::{
 };
 use noxa_client::runtime::{ConnError, ConnManager, SessionSnapshot};
 use noxa_netproto::{
-    CallSignal, IceCandidate, IceServer, MSG_ICE_CANDIDATE, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER,
-    MediaLimits, WebRTCAnswer, WebRTCOffer, decode,
+    CallSignal, IceCandidate, IceServer, MSG_ICE_CANDIDATE, MSG_WEBRTC_ANSWER, MediaLimits,
+    WebRTCAnswer, WebRTCOffer,
 };
 use tokio::runtime::Handle;
 
@@ -30,7 +31,6 @@ use crate::keys::Identity;
 use crate::session::{MediaLink, MediaReason};
 use crate::voice::VoiceLink;
 
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_POLL: Duration = Duration::from_millis(250);
 
@@ -144,19 +144,17 @@ impl MediaLink for ConnLink {
 
 impl VoiceLink for ConnLink {
     async fn offer(&self, offer: WebRTCOffer) -> Result<String, String> {
-        let reply = self
-            .cm
-            .request_on(
-                self.epoch,
-                MSG_WEBRTC_OFFER,
-                MSG_WEBRTC_ANSWER,
-                &offer,
-                ANSWER_TIMEOUT,
-            )
+        // Leaving the channel drops this function. The request then goes on in its own
+        // task, which throws the answer away; the next offer waits for that.
+        let wanted = Arc::new(());
+        let (cm, epoch) = (Arc::clone(&self.cm), self.epoch);
+        let still_wanted = Arc::downgrade(&wanted);
+        let asked =
+            tokio::spawn(async move { send_webrtc_offer(&cm, epoch, &offer, &still_wanted).await });
+        asked
             .await
-            .map_err(server_error)?;
-        let answer = decode::<WebRTCAnswer>(Some(&reply)).map_err(|e| e.to_string())?;
-        Ok(answer.sdp)
+            .map_err(|e| e.to_string())?
+            .map_err(server_error)
     }
 
     async fn answer(&self, sdp: String) -> Result<(), String> {
@@ -384,8 +382,8 @@ mod tests {
     };
     use noxa_netproto::{
         AUTHORIZATION_MODEL_ROLES_V1, CallParticipant, CallRequest, CallResult, CallSession,
-        MSG_CALL_REQUEST, MSG_CALL_RESULT, OlmAdmissionRequest, OlmDirectoryRequest,
-        OlmDirectoryResult, encode,
+        MSG_CALL_REQUEST, MSG_CALL_RESULT, MSG_WEBRTC_OFFER, OlmAdmissionRequest,
+        OlmDirectoryRequest, OlmDirectoryResult, decode, encode,
     };
 
     use super::*;
@@ -862,6 +860,63 @@ mod tests {
             ratchet.close();
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[tokio::test]
+    async fn leaving_before_the_answer_keeps_the_connection_for_the_next_join() {
+        async fn next_offer(far: &mut tokio::io::DuplexStream) -> String {
+            let read = tokio::time::timeout(Duration::from_secs(5), read_frame_async(far));
+            let frame = read.await.expect("no offer came").unwrap();
+            assert_eq!(frame.msg_type, MSG_WEBRTC_OFFER.0);
+            decode::<WebRTCOffer>(Some(&frame)).unwrap().sdp
+        }
+        async fn answer(far: &mut tokio::io::DuplexStream, sdp: &str) {
+            let answer = WebRTCAnswer {
+                sdp: sdp.to_owned(),
+                peer: String::new(),
+            };
+            let reply = encode(MSG_WEBRTC_ANSWER, &answer).unwrap();
+            write_frame_async(far, &reply).await.unwrap();
+        }
+        let account = Account::generate("a").unwrap();
+        let (cm, mut far) = login(&account, "a");
+        let offer = |name: &str| {
+            let (link, sdp) = (conn_link(&cm), name.to_owned());
+            tokio::spawn(async move {
+                let offer = WebRTCOffer {
+                    sdp,
+                    ..WebRTCOffer::default()
+                };
+                link.offer(offer).await
+            })
+        };
+
+        let left = offer("left");
+        assert_eq!(next_offer(&mut far).await, "left");
+        left.abort();
+        assert!(left.await.unwrap_err().is_cancelled());
+        // This one is over before it was its turn.
+        let waiting = offer("waiting");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        let joined = offer("joined");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        answer(&mut far, "late").await;
+        assert_eq!(next_offer(&mut far).await, "joined");
+        answer(&mut far, "for joined").await;
+        assert_eq!(joined.await.unwrap().unwrap(), "for joined");
+
+        // A later login is never asked for an earlier one.
+        let old = conn_link(&cm);
+        let (near, _second) = tokio::io::duplex(64 * 1024);
+        cm.attach_stream(DialedStream {
+            stream: Box::new(near),
+            transport: TransportKind::TcpTls,
+            remote_addr: None,
+        });
+        assert!(old.offer(WebRTCOffer::default()).await.is_err());
     }
 
     #[tokio::test]
