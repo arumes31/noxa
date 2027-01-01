@@ -158,8 +158,11 @@ impl VoiceRoster {
         };
         let before = client.clone();
         match kind {
-            "user_moved" => client.channel_id = channel.unwrap_or(0),
-            "kicked" => client.channel_id = 0,
+            "user_moved" | "kicked" => {
+                let to = channel.filter(|_| kind == "user_moved");
+                client.channel_id = to.unwrap_or(0);
+                client.priority_speaker &= client.channel_id > 0;
+            }
             "status_changed" => client.status = text("status").unwrap_or_default().to_owned(),
             "media_device_changed" => {
                 client.media_device = text("media_device").unwrap_or_default().to_owned();
@@ -295,6 +298,18 @@ mod tests {
         assert_eq!(roster.members().len(), 3);
         assert!(roster.channel_audio(5).music);
         assert!(!roster.channel_audio(1).music);
+    }
+
+    #[test]
+    fn only_who_is_in_a_channel_is_priority_speaker() {
+        let mut roster = roster();
+        let priority = |roster: &VoiceRoster| roster.get("b").unwrap().priority_speaker;
+        let on = json!({ "client_id": "b", "active": true });
+        roster.event("priority_speaker_changed", &on);
+        roster.event("user_moved", &json!({ "client_id": "b", "channel_id": 1 }));
+        assert!(priority(&roster));
+        roster.event("user_moved", &json!({ "client_id": "b", "channel_id": 0 }));
+        assert!(!priority(&roster));
     }
 
     #[test]

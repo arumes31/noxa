@@ -554,6 +554,55 @@ fn a_decoder_failure_stays_in_its_stream() {
     });
 }
 
+/// Hangs in the first frame until the test lets go.
+struct Hangs(Arc<AtomicBool>, Arc<Mutex<()>>);
+
+impl VideoDecoder for Hangs {
+    fn decode(&mut self, _: &[u8], _: i64) -> Result<Option<DecodedPicture>, CodecError> {
+        self.0.store(true, Ordering::Relaxed);
+        drop(self.1.lock());
+        Ok(None)
+    }
+    fn info(&self) -> noxa_client::desktop::EncoderInfo {
+        Default::default()
+    }
+}
+
+impl CodecBackend for Hangs {
+    fn support(&self) -> Vec<CodecSupport> {
+        Vec::new()
+    }
+    fn encoder(&self, _: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, CodecError> {
+        unreachable!()
+    }
+    fn decoder(&self, _: VideoCodec) -> Result<Box<dyn VideoDecoder>, CodecError> {
+        Ok(Box::new(Hangs(Arc::clone(&self.0), Arc::clone(&self.1))))
+    }
+}
+
+#[test]
+fn nobody_waits_for_a_decoder_that_hangs() {
+    let (busy, gate) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(())));
+    let held = gate.lock().unwrap();
+    let codecs = Arc::new(Hangs(Arc::clone(&busy), Arc::clone(&gate)));
+    let viewer = VideoReceiver::start(codecs.clone(), Box::new(|| {}), Box::new(|| {})).unwrap();
+    viewer.push(EncodedFrame {
+        codec: VideoCodec::Vp8,
+        rtp_timestamp: 0,
+        data: vec![0],
+        keyframe: true,
+        captured: Instant::now(),
+        width: 2,
+        height: 2,
+    });
+    wait("the decoder hangs", || busy.load(Ordering::Relaxed));
+    let start = Instant::now();
+    drop(viewer);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    drop(held);
+    wait("its thread ends", || Arc::strong_count(&codecs) == 1);
+}
+
 #[test]
 fn a_slow_decoder_still_shows_pictures() {
     let viewer =
