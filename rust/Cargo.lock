@@ -3193,6 +3193,7 @@ dependencies = [
  "noxa-config",
  "noxa-e2ee-durable",
  "noxa-framecrypt",
+ "noxa-gocompat-time",
  "noxa-mediacc-gcc",
  "noxa-nativesender",
  "noxa-netproto",

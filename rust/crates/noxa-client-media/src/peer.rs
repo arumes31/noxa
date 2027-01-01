@@ -67,7 +67,8 @@ const PLI_REPEATS: u8 = 20;
 const REMB_EXPIRY: Duration = Duration::from_secs(8);
 const RELAY_RETRY_MAX: Duration = Duration::from_secs(30);
 const MIN_BITRATE: i64 = 100_000;
-const START_BITRATE: i64 = 1_000_000;
+/// Enough for a share to start in 1080p.
+pub(crate) const START_BITRATE: i64 = 2_500_000;
 const MAX_BITRATE: i64 = 10_000_000;
 const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f";
 

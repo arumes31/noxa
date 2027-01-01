@@ -309,6 +309,7 @@ pub trait E2eeAppHook: Send + Sync {
     ) -> Result<Vec<(DmTrustedDevice, DeviceWarning)>, String> {
         Ok(Vec::new())
     }
+    /// `0` leaves the time to live of the message to [`RatchetAppHook::send_direct`].
     fn dm_disappearing_ttl(&self, _cm: &ConnManager, _peer: &str) -> i64 {
         0
     }
