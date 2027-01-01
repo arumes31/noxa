@@ -619,6 +619,13 @@ impl ClientUiBridge {
             }
         }
         if rec.purpose == "edit" {
+            // An edit may have waited in the queue while its target expired.
+            if self
+                .disappearing
+                .is_gone(&ratchet_semantic_key(&rec.sender, &rec.reference))
+            {
+                return;
+            }
             let new_text = ratchet_body_text(&rec.body);
             if new_text.trim().is_empty() {
                 return;

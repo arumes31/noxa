@@ -2,7 +2,6 @@
 //! sweeper in `client/dm_disappearing.go`).
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -26,8 +25,8 @@ const CLOCK_WAIT: Duration = Duration::from_secs(5 * 60);
 pub(super) struct Disappearing {
     state: DmDisappearState,
     clock: Mutex<Clock>,
-    /// The identity generation whose logs were looked through.
-    generation: AtomicU64,
+    /// Tab switches can select another identity without changing the manager.
+    owner: Mutex<Option<(u64, Option<String>)>>,
 }
 
 #[derive(Default)]
@@ -74,18 +73,26 @@ impl App {
             .as_ref()
             .map_or(0, |manager| manager.generation());
         let state = &self.disappearing.state;
-        if self
+        let active = self.cm_load();
+        let key = active
+            .as_ref()
+            .and_then(|cm| cm.identity().ok())
+            .map(|id| id.public_key.clone());
+        let mut owner = self
             .disappearing
-            .generation
-            .swap(generation, Ordering::SeqCst)
-            != generation
-        {
+            .owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = (generation, key);
+        if owner.as_ref() != Some(&current) {
+            *owner = Some(current);
             state.rescan();
         }
+        drop(owner);
         if !self.clock_is_sane(now, at) || !state.is_due(now, at) {
             return;
         }
-        let store = match self.disappearing_store() {
+        let store = match self.disappearing_store(active.as_deref()) {
             Ok(Some(store)) => store,
             Ok(None) => return,
             Err(err) => {
@@ -93,7 +100,11 @@ impl App {
                 return;
             }
         };
-        let managers = self.all_tab_managers();
+        let managers: Vec<_> = self
+            .all_tab_managers()
+            .into_iter()
+            .filter(|cm| cm.identity().is_ok_and(|id| store.belongs_to(&id)))
+            .collect();
         let consumers: Vec<_> = managers
             .iter()
             .filter_map(|cm| self.ratchet_hook.as_ref()?.consumer(cm))
@@ -154,9 +165,12 @@ impl App {
 
     /// The logs of the active identity. This runs at the start as well, so it
     /// never creates an identity (`disappearingStore`).
-    fn disappearing_store(&self) -> Result<Option<DmHistoryStore>, String> {
+    fn disappearing_store(
+        &self,
+        active: Option<&crate::runtime::ConnManager>,
+    ) -> Result<Option<DmHistoryStore>, String> {
         let dir = self.dm_history_dir()?;
-        let identity = if let Some(cm) = self.cm_load() {
+        let identity = if let Some(cm) = active {
             cm.identity()?
         } else {
             let _guard = self

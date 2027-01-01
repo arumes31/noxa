@@ -4597,6 +4597,17 @@ fn a_long_archive_keeps_the_newest_messages() {
     assert_eq!(first.messages[1].client_msg_id, "m45001");
     write(&archive, true);
     assert_eq!(store.load("bob").unwrap(), first);
+
+    // Every unseen timer must still be found by the sweeper after restart.
+    let mut timed = first;
+    for entry in &mut timed.messages {
+        entry.ttl = 30;
+    }
+    let mut extra = timed.messages[0].clone();
+    extra.client_msg_id = "one-more".to_owned();
+    timed.messages.push(extra);
+    store.save(timed.clone()).unwrap();
+    assert_eq!(store.load("bob").unwrap(), timed);
 }
 
 /// Time is given to the app, so nothing here waits.
