@@ -99,7 +99,7 @@ export async function showSafetyNumber(peer, name, onChange) {
         h("p", { class: "hint" }, t("safety.hint", { name })),
         safety ? h("p", { class: "safety-number mono" }, safety.number) : null,
         safety ? h("p", { class: "hint" }, t("safety.version")) : null,
-        safety ? null : h("p", { class: "error" }, own.block ? t(`dm.error.${own.block.code}`) : t(contact.trust === Trust.changed ? "safety.changed" : "safety.unavailable", { name })),
+        safety ? null : h("p", { class: "error" }, own.block ? t(`dm.error.${own.block.code}`) : t(contact.damaged ? "dm.pinDamaged" : contact.trust === Trust.changed ? "safety.changed" : "safety.unavailable", { name })),
         code ? h("figure", { class: "safety-qr" }, code, h("figcaption", { class: "hint" }, t("safety.qrHint", { name }))) : null,
         scan, result,
         h("label", { class: "toggle" },

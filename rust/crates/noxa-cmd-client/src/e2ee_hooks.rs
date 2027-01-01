@@ -52,6 +52,9 @@ use crate::bridge::LocalRatchetBridgeEvent;
 const KEY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const OLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long a message waits for the secure session after signing in.
+const SEND_READY_WAIT: Duration = Duration::from_secs(15);
+
 /// Purpose of the local records about messages that could not be decrypted.
 pub const PURPOSE_UNREADABLE: &str = "unreadable";
 
@@ -125,6 +128,8 @@ pub struct HostE2eeHooks {
     on_media_key: Mutex<Option<MediaKeyHandler>>,
     /// Pins a question about a changed key is running for.
     key_questions: Mutex<HashSet<PathBuf>>,
+    /// Keeps messages in order that wait for a secure session.
+    waiting_sends: tokio::sync::Mutex<()>,
     me: Weak<Self>,
 }
 
@@ -176,6 +181,7 @@ impl HostE2eeHooks {
         Arc::new_cyclic(|me| Self {
             me: Weak::clone(me),
             key_questions: Mutex::new(HashSet::new()),
+            waiting_sends: tokio::sync::Mutex::new(()),
             config_dir: dir,
             trust,
             own_revocations: Arc::new(OwnRevocationsStore::new()),
@@ -404,7 +410,8 @@ impl HostE2eeHooks {
         }
 
         let conn_id = snap.epoch.max(1);
-        if mgr.ratchet_consumer_on(Some(conn_id)).is_err() {
+        // Attaching again would take the session of a start that just ends.
+        if !mgr.is_starting(conn_id) && mgr.ratchet_consumer_on(Some(conn_id)).is_err() {
             mgr.attach_connection(RatchetConnectionContext {
                 conn_id,
                 epoch: snap.epoch,
@@ -443,6 +450,43 @@ impl HostE2eeHooks {
             .filter(|e| std::ptr::eq(Arc::as_ptr(&e.cm), cm))
             .map(|e| Arc::clone(&e.mgr))
             .ok_or_else(|| ERR_RATCHET_UNAVAILABLE.to_owned())
+    }
+
+    /// The manager for a new message. Right after signing in the secure session
+    /// is not there yet; nothing was sent then, so the message waits for it
+    /// (`outboxStayQueued`), but only on this connection.
+    async fn manager_for_send(
+        self: &Arc<Self>,
+        cm: &ConnManager,
+    ) -> Result<Arc<RatchetSessionManager>, String> {
+        let epoch = cm.current_epoch();
+        let deadline = Instant::now() + SEND_READY_WAIT;
+        let mut turn = None;
+        loop {
+            let made = self.ensure_manager_for_ref_async(cm).await;
+            let waits = match &made {
+                Ok(mgr) => {
+                    let (reason, _) = mgr.ratchet_blocked_reason();
+                    mgr.ratchet_consumer_on(None).is_err()
+                        && (reason.is_empty() || reason.ends_with(ERR_RATCHET_UNAVAILABLE))
+                }
+                Err(err) => err == ERR_RATCHET_UNAVAILABLE,
+            };
+            if !waits && turn.is_none() {
+                return made;
+            }
+            if !cm.is_epoch_active(epoch) {
+                return Err(ERR_RATCHET_UNAVAILABLE.to_owned());
+            }
+            if !waits || Instant::now() >= deadline {
+                return made;
+            }
+            if turn.is_none() {
+                turn = Some(self.waiting_sends.lock().await);
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
 
     /// Fetches and strictly verifies `uid`'s signed E2EE key record against the
@@ -1612,7 +1656,7 @@ impl RatchetAppHook for HostRatchetHook {
         Box::pin(async move {
             let mgr = self
                 .hooks
-                .ensure_manager_for_ref_async(cm)
+                .manager_for_send(cm)
                 .await
                 .map_err(|err| (err, false))?;
             let op_id = operation_id.to_owned();
@@ -1641,7 +1685,7 @@ impl RatchetAppHook for HostRatchetHook {
         text: &'a str,
     ) -> BoxFuture<'a, Result<ConversationSendResult, String>> {
         Box::pin(async move {
-            let mgr = self.hooks.ensure_manager_for_ref_async(cm).await?;
+            let mgr = self.hooks.manager_for_send(cm).await?;
             let gid = group_id.to_owned();
             let rref = reference.to_owned();
             let body = text.to_owned();
@@ -2094,6 +2138,83 @@ mod tests {
             MSG_OLM_ADMISSION_REQUEST.0
         );
         cm.close_now();
+    }
+
+    /// Right after signing in the device is not known yet, so there is no
+    /// secure session. A message waits for it instead of failing.
+    #[tokio::test]
+    async fn a_message_right_after_the_login_waits_for_the_secure_session() {
+        let dir = std::env::temp_dir().join(format!("noxa-early-send-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let me = Identity::generate("Me").unwrap();
+        let cm = ConnManager::new(ConnConfig {
+            tab_id: "tab-1".to_owned(),
+            heartbeat_interval: Duration::ZERO,
+            identity: Some(me.clone()),
+            ..ConnConfig::default()
+        });
+        let session = |device: &str, olm: bool| {
+            cm.configure_session_for_test(
+                "127.0.0.1:9987",
+                "cid-1",
+                &me.unique_id().unwrap(),
+                device,
+                "legacy",
+                noxa_client::runtime::ConnCapabilities {
+                    olm,
+                    ..Default::default()
+                },
+            );
+        };
+        let attach = || {
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            cm.attach_stream(DialedStream {
+                stream: Box::new(near),
+                transport: TransportKind::TcpTls,
+                remote_addr: None,
+            });
+            far
+        };
+        session("", true);
+        let _first = attach();
+        session("", true);
+        let hooks = HostE2eeHooks::new(&dir, Arc::new(DeletionFence::new()));
+        let app = App::with_config(noxa_client::app::AppConfig {
+            config_dir: Some(dir.clone()),
+            settings_path: Some(dir.join("settings.json")),
+            ..Default::default()
+        });
+        app.register_tab_with_cm(Arc::clone(&cm), "127.0.0.1:9987", "Me", "", true);
+        hooks.bind_app(&app);
+        let (moment, limit) = (Duration::from_millis(300), Duration::from_secs(10));
+
+        // A new connection in between: this message does not move over to it.
+        let _second = {
+            let send = hooks.manager_for_send(&cm);
+            tokio::pin!(send);
+            assert!(tokio::time::timeout(moment, &mut send).await.is_err());
+            let next = attach();
+            session("", true);
+            let refused = tokio::time::timeout(limit, send).await.unwrap();
+            assert_eq!(refused.err().unwrap(), ERR_RATCHET_UNAVAILABLE);
+            next
+        };
+
+        let send = hooks.manager_for_send(&cm);
+        tokio::pin!(send);
+        assert!(tokio::time::timeout(moment, &mut send).await.is_err());
+        session("desktop", true);
+        let mgr = tokio::time::timeout(limit, send).await.unwrap().unwrap();
+        assert!(mgr.ratchet_consumer_on(None).is_ok());
+        mgr.close();
+
+        // Waiting does not help with a server that has no secure messages.
+        session("desktop", false);
+        let refused = tokio::time::timeout(Duration::from_secs(5), hooks.manager_for_send(&cm));
+        let refused = refused.await.expect("an answer at once");
+        assert_eq!(refused.err().unwrap(), ERR_RATCHET_SERVER_OUTDATED);
+        cm.close_now();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A contact whose key changed stays blocked until the user trusts the

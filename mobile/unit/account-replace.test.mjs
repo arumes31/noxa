@@ -61,7 +61,7 @@ class DirectMessages extends EventTarget {
 }
 class RatchetConsumer {
     constructor(options) { Object.assign(this, options); this.closed = false; world.consumers.push(this); }
-    async drain() { return { quarantined: [] }; }
+    async poll() { return { quarantined: [] }; }
     async send() { this.assertCurrent(); throw Object.assign(new Error("not in this test"), { code: "invalid" }); }
     onControl() {}
     async close() { this.closed = true; }

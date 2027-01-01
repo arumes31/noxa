@@ -3,7 +3,7 @@
 // configuration bounds of the PWA RatchetConsumer.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { RatchetConsumer, deterministic, receiveDisposition } from "../src/core/ratchet-consumer.js";
+import { RatchetConsumer, deterministic, receiveDisposition, roundStart } from "../src/core/ratchet-consumer.js";
 
 const coded = code => Object.assign(new Error(String(code)), { code });
 const relabel = async error => deterministic("invalid_evidence", () => { throw error; }).catch(e => e.code);
@@ -80,6 +80,74 @@ test("N1/F6: malformed deliveries become coded invalid placeholders and never ab
     const second = await c.drain();
     assert.equal(second.quarantined.length, 4, "quarantined once, not re-processed or duplicated");
     assert.equal(pages, 2);
+});
+
+/** A server queue of copies that cannot be read, in pages of two like the real one. */
+function queue(ids) {
+    const asked = [], busy = new Set();
+    const c = consumer(fakeStore(), async r => {
+        if (r.action !== "deliveries") return {};
+        asked.push(r.after);
+        const page = ids.filter(id => id > r.after).sort().slice(0, 2);
+        return { deliveries: page.map(id => ({ id, get manifest() { if (busy.has(id)) throw coded("core_unavailable"); return {}; } })), after: page.at(-1) ?? r.after, has_more: page.length === 2 };
+    });
+    ready(c);
+    const poll = async rung => { asked.length = 0; return (await c.poll(rung)).quarantined.length; };
+    return { c, asked, busy, poll };
+}
+const placed = (seconds, n = 0) => `z${(seconds * 1_000_000 + n).toString(16).padStart(16, "0")}-00000000-0000-4000-8000-000000000000`;
+
+test("a later round starts a minute before the newest settled copy, and only behind an ID with a place", () => {
+    assert.equal(roundStart(placed(1000)), placed(940).slice(0, 17));
+    assert.equal(roundStart(placed(1)), `z${"0".repeat(16)}`);
+    for (const id of ["", "ffffffff-ffff-4fff-bfff-ffffffffffff", "z123-4", `z${"g".repeat(16)}-1`, `z${"0".repeat(17)}-1`]) assert.equal(roundStart(id), "", id);
+});
+
+test("copies that cannot be read are not asked for again on every poll", async () => {
+    const ids = [1000, 1100, 1200, 1300, 1400].map(s => placed(s));
+    const { c, asked, poll } = queue(ids);
+    assert.equal(await poll(), 5);
+    assert.equal(asked.length, 3);
+    assert.equal(await poll(), 5);
+    assert.deepEqual(asked, [roundStart(ids.at(-1))], "only what is new");
+    // A message that was accepted at the same time, but became visible later.
+    ids.push(placed(1399));
+    assert.equal(await poll(), 6);
+    // The server announced something that is not behind the start.
+    ids.push("0aaaaaaa-0000-4000-8000-000000000000");
+    assert.equal(await poll(), 6);
+    assert.equal(await poll(true), 7, "everything is asked for at once");
+    assert.ok(asked.includes(""));
+    // Something new was found: no second round.
+    ids.push(placed(1500));
+    assert.equal(await poll(true), 8);
+    assert.ok(!asked.includes(""));
+    // Every ten minutes, and always for drain().
+    c.fullRoundAt -= 600_000;
+    await poll();
+    assert.equal(asked[0], "");
+    asked.length = 0;
+    await c.drain();
+    assert.equal(asked[0], "");
+});
+
+test("a start is never set behind a copy that must be tried again, or on an older server", async () => {
+    const { c, asked, busy, poll } = queue([placed(1000), placed(2000), placed(3000)]);
+    busy.add(placed(2000));
+    assert.equal(await poll(), 2);
+    assert.equal(await poll(), 2);
+    assert.equal(asked[0], roundStart(placed(1000)));
+    busy.clear();
+    assert.equal(await poll(), 3);
+    const old = queue(["1aaaaaaa-0000-4000-8000-000000000000", "ffffffff-ffff-4fff-bfff-ffffffffffff"]);
+    await old.poll();
+    await old.poll();
+    assert.equal(old.asked[0], "", "random IDs have no order");
+    await poll();
+    assert.equal(asked[0], roundStart(placed(3000)));
+    await c.resetTrust("bob");
+    await poll();
+    assert.equal(asked[0], "", "after a trust reset everything is tried again");
 });
 
 test("CodeRabbit: a page without a deliveries array is rejected, not treated as empty", async () => {

@@ -78,7 +78,7 @@ pub use theme::{
     avatar_color_for_key, blend, build_font_definitions, install_fonts, os_prefers_reduced_motion,
     parse_hex_color, rgb, set_os_reduced_motion_provider,
 };
-pub use views::chat::poll_options;
+pub use views::chat::{poll_options, thread_root};
 pub use views::login::redact_error_secrets;
 pub use voice_model::{
     AudioDeviceItem, MicCheckPhase, MicCheckState, MicrophoneState, PeerAudioStats, VoiceAction,

@@ -38,6 +38,7 @@ use header::{
     render_recording_banner,
 };
 use thread::render_thread_drawer;
+pub use thread::thread_root;
 pub use tools::poll_options;
 pub(crate) use tools::render_overlays;
 pub(crate) use tools::texture;

@@ -499,12 +499,16 @@ export class DirectMessages extends EventTarget {
 
     // --- Directory and trust ------------------------------------------------
 
+    /** What this device keeps about uid. Unreadable is an error, never "no pin":
+     * the next key of the server would replace it without a question. */
     async #pin(uid) {
         try {
             return await this.#read(Stores.pins, uid);
         } catch (error) {
             if (error?.code === "fenced") throw error;
-            return undefined;
+            throw Object.assign(new Error("the saved key of this contact cannot be read", { cause: error }),
+                // OperationError: the record itself is damaged, and no later try can read it.
+                { code: "pin_unreadable", damaged: error?.name === "OperationError" });
         }
     }
 
@@ -543,7 +547,17 @@ export class DirectMessages extends EventTarget {
         }
         const entry = { at: Date.now(), trust: Trust.unavailable, devices: [], fingerprint: "", verified: false, newDevices: [] };
         // Still known while the identity is unavailable, so it can be taken back.
-        let pinned = await this.#pin(uid);
+        let pinned;
+        try {
+            pinned = await this.#pin(uid);
+        } catch (error) {
+            if (!error.damaged || own || !signingKey) throw error;
+            // Like a changed identity: only the user can compare and confirm it.
+            Object.assign(entry, { trust: Trust.changed, damaged: true, offeredKey: signingKey });
+            await this.#assertActive();
+            this.directory.set(uid, entry);
+            return entry;
+        }
         entry.verified = !!pinned?.verified;
         // block: this account's own root is not trusted; secure messaging is
         // blocked with the re-link explanation (app.js).
@@ -743,7 +757,7 @@ export class DirectMessages extends EventTarget {
                 continue;
             }
             const record = parseKeyRecord(encoded, uid);
-            const pinned = await this.#pin(uid);
+            const pinned = await this.#pin(uid).catch(() => null);
             if (record && pinned?.signingKey === toBase64(record.signingKey)) return record.encryptionKey;
             if (record && uid === this.ownUID && entry.devices.some(d => d.x25519B64 === toBase64(record.encryptionKey))) return record.encryptionKey;
         }
@@ -781,7 +795,7 @@ export class DirectMessages extends EventTarget {
         // Pin exactly the identity the user compared and confirmed, never
         // whatever the server returns on the refresh below.
         if (!(signingKey instanceof Uint8Array) || signingKey.length !== 32) throw new Error("the confirmed key is required");
-        const prior = await this.#pin(uid);
+        const prior = await this.#pin(uid).catch(error => { if (!error.damaged || uid === this.ownUID) throw error; });
         if (uid !== this.ownUID && prior?.signingKey && keyCertifiesUID(fromBase64(prior.signingKey), uid)) throw new Error("this contact's key is bound to its account and cannot be replaced");
         // The explicit confirmation is stored durably with the (now unpinned)
         // contact: the ratchet consumer applies the reset on its next trust

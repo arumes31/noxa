@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { installFakeIndexedDB } from "./fake-idb.mjs";
 installFakeIndexedDB();
+const { Stores, openDB, run } = await import("../src/core/db.js");
 const { DirectMessages } = await import("../src/core/direct.js");
 const { generateIdentity } = await import("../src/core/crypto.js");
 const { keyCertifiesUID, signKeyRecord, ed25519FromPEM } = await import("../src/core/dm-trust.js"); // gitleaks:allow (import name, not a secret)
@@ -38,4 +39,38 @@ test("a password-account contact keeps the confirmable change", async () => {
     const owner = generateIdentity();
     const { entry } = await lookups("password-peer", signKeyRecord("password-peer", owner.xPublic, owner.edSecret));
     assert.equal(entry.trust, "changed");
+});
+
+test("a saved key that cannot be read is never replaced", async () => {
+    const owner = generateIdentity(), uid = "unreadable-peer";
+    const { dm, other } = await lookups(uid, signKeyRecord(uid, owner.xPublic, owner.edSecret));
+    const db = await openDB();
+    const stored = await run(db, Stores.pins, "readonly", s => s.get(uid));
+    const damaged = { ...stored, sealed: stored.sealed.map(b => b ^ 1) };
+    await run(db, Stores.pins, "readwrite", s => s.put(damaged, uid));
+    dm.directory.clear();
+    const blocked = await dm.devicesOf(uid);
+    assert.deepEqual([blocked.trust, blocked.damaged, blocked.devices], ["changed", true, []]);
+    await assert.rejects(dm.setVerified(uid, true, { signingKey: other.edPublic }), { code: "pin_unreadable" });
+    assert.equal(await run(db, Stores.pins, "readonly", s => s.get(uid)), damaged, "nothing was written over it");
+    // Readable again, it still tells the key of the server from the saved one.
+    await run(db, Stores.pins, "readwrite", s => s.put(stored, uid));
+    const changed = await dm.devicesOf(uid, { refresh: true });
+    assert.deepEqual([changed.trust, changed.damaged], ["changed", undefined]);
+
+    // Damaged for good: only the key that the user compared may take its place.
+    await run(db, Stores.pins, "readwrite", s => s.put(damaged, uid));
+    assert.equal((await dm.trustNewIdentity(uid, owner.edPublic)).trust, "changed", "the server names another key");
+    assert.equal((await dm.trustNewIdentity(uid, other.edPublic)).trust, "ok");
+
+    // A store that does not answer says nothing about the record.
+    const get = crypto.subtle.decrypt;
+    crypto.subtle.decrypt = async () => { throw new Error("busy"); };
+    try {
+        await assert.rejects(dm.devicesOf(uid, { refresh: true }), { code: "pin_unreadable" });
+        await assert.rejects(dm.trustNewIdentity(uid, other.edPublic), { code: "pin_unreadable" });
+    } finally {
+        crypto.subtle.decrypt = get;
+    }
+    db.close();
 });
