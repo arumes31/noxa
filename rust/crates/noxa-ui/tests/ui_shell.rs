@@ -1090,6 +1090,86 @@ fn variable_height_chat_virtualization_renders_tall_message_and_large_history() 
 }
 
 #[test]
+fn activation_meter_edits_the_threshold_at_its_visible_position() {
+    for size in [(1280.0, 800.0), (960.0, 720.0)] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut shell = NoxaUiShell::default();
+        let mut state = sample_workspace_state(1);
+        state.dialog = DialogState::Settings;
+        state.settings_draft.active_tab = SettingsTab::AudioVoice;
+        state.voice.mic_check.phase = noxa_ui::MicCheckPhase::Testing;
+        state.voice.mic_check.level = 0.25;
+        for _ in 0..3 {
+            run_shell_frame(
+                &ctx,
+                &mut shell,
+                &mut state,
+                raw_input_sized(size.0, size.1),
+                0.016,
+            );
+        }
+        let (out, _) = run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut state,
+            raw_input_sized(size.0, size.1),
+            0.016,
+        );
+        let meter = find_ak_node_rect(&out, "Voice activation threshold").unwrap();
+        let value = find_ak_node_rect(&out, "Threshold percentage").unwrap();
+        assert!(
+            meter.right() <= value.left() && value.right() <= size.0,
+            "{meter:?} {value:?}"
+        );
+        for fraction in [0.75, 0.25] {
+            state.voice.mic_check.level = fraction;
+            let (out, _) = run_shell_frame(
+                &ctx,
+                &mut shell,
+                &mut state,
+                raw_input_sized(size.0, size.1),
+                0.016,
+            );
+            let meter = find_ak_node_rect(&out, "Voice activation threshold").unwrap();
+            assert!(
+                out.shapes.iter().any(|paint| {
+                    matches!(&paint.shape, egui::Shape::Rect(fill)
+                    if fill.rect.min.distance(meter.min) < 1.0
+                        && (fill.rect.width() - meter.width() * fraction).abs() < 1.0
+                        && paint.clip_rect.contains_rect(meter))
+                }),
+                "live level {fraction} must be visible inside {meter:?}"
+            );
+            let at = Pos2::new(meter.left() + meter.width() * fraction, meter.center().y);
+            click_at(&ctx, &mut shell, &mut state, at, size);
+            let actual = state.settings_draft.settings.vad_threshold;
+            assert!(
+                (actual - f64::from(fraction) * 100.0).abs() < 3.0,
+                "{meter:?} at {at:?} got {actual}"
+            );
+            assert!(state.settings_draft.dirty);
+        }
+        let start = meter.center();
+        let end = Pos2::new(meter.right() - 1.0, start.y);
+        for (pos, pressed) in [(start, Some(true)), (end, None), (end, Some(false))] {
+            let mut input = raw_input_sized(size.0, size.1);
+            input.events.push(Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            run_shell_frame(&ctx, &mut shell, &mut state, input, 0.016);
+        }
+        assert!(state.settings_draft.settings.vad_threshold > 97.0);
+    }
+}
+
+#[test]
 fn vad_threshold_stays_on_1_to_100_percentage_scale_and_validates() {
     let ctx = egui::Context::default();
     let mut shell = NoxaUiShell::default();
@@ -1111,6 +1191,18 @@ fn vad_threshold_stays_on_1_to_100_percentage_scale_and_validates() {
         state.settings_draft.settings.vad_threshold
     );
     assert!(validate_settings(&state.settings_draft.settings).is_ok());
+    for saved in [0.0, 110.0] {
+        state.settings_draft.settings.vad_threshold = saved;
+        run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut state,
+            raw_input_sized(1280.0, 800.0),
+            0.016,
+        );
+        assert_eq!(state.settings_draft.settings.vad_threshold, saved);
+        assert!(!state.settings_draft.dirty);
+    }
 }
 
 #[test]
@@ -5630,6 +5722,40 @@ fn a_wrong_key_for_this_device_is_a_warning_and_stops_every_comparison() {
         assert!(find_ak_node_rect(&out, "1111 2222 3333 4444\n5555").is_some());
         assert!(find_ak_node_rect(&out, "ABCD-1234").is_none());
     }
+}
+
+#[test]
+fn a_device_is_renamed_in_its_row() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::DevicesE2eeTrust;
+    state.settings_draft.linked_devices = vec![LinkedDeviceEntry {
+        device_id: "phone".to_owned(),
+        label: "Phone ••••••".to_owned(),
+        ..Default::default()
+    }];
+    let renamed = |acts: &[UiAction]| {
+        acts.iter().any(
+            |a| matches!(a, UiAction::RenameDevice { device_id, name } if device_id == "phone" && name == "Tablet"),
+        )
+    };
+    // Unchanged, the hidden digits must not become the name.
+    click_label(&ctx, &mut shell, &mut state, "Rename");
+    let acts = click_label(&ctx, &mut shell, &mut state, "Save name");
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, UiAction::RenameDevice { .. }))
+    );
+    assert!(state.settings_draft.device_rename.is_none());
+
+    click_label(&ctx, &mut shell, &mut state, "Rename");
+    state.settings_draft.device_rename = Some(("phone".to_owned(), "Tablet".to_owned()));
+    let acts = click_label(&ctx, &mut shell, &mut state, "Save name");
+    assert!(renamed(&acts));
 }
 
 #[test]

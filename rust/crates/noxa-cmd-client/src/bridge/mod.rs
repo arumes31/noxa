@@ -17,6 +17,7 @@ mod desktop;
 mod device_link;
 mod dialogs;
 mod direct_messages;
+mod disappearing;
 mod dispatch;
 mod encryption;
 mod events;
@@ -400,6 +401,7 @@ pub struct ClientUiBridge {
     /// The lines for unreadable messages: what each says, and for how many.
     unreadable_lines: HashMap<(String, u64), (direct_messages::Unreadable, usize)>,
     pending_ratchet_changes: HashMap<(String, String), Vec<RatchetRecord>>,
+    disappearing: disappearing::Disappearing,
     client_id_to_uid: HashMap<String, HashMap<String, String>>,
     toast_origins: HashMap<String, notifications::ToastOrigin>,
     toast_origin_order: VecDeque<String>,
@@ -733,6 +735,7 @@ impl ClientUiBridge {
 
         let app = App::with_config(cfg.app_config);
         event_sink.bind_app(&app);
+        let disappearing = disappearing::Disappearing::start(&app, Arc::clone(&repaint_ctx));
         event_sink.attach_voice(voice.clone());
         voice.run(
             voice_commands,
@@ -900,6 +903,7 @@ impl ClientUiBridge {
             ratchet_msg_lookup: HashMap::new(),
             unreadable_lines: HashMap::new(),
             pending_ratchet_changes: HashMap::new(),
+            disappearing,
             client_id_to_uid: HashMap::new(),
             toast_origins: HashMap::new(),
             toast_origin_order: VecDeque::new(),
@@ -1205,6 +1209,7 @@ impl ClientUiBridge {
             count += 1;
             self.project_local_ratchet_message(Some(&ev.tab_id), *ev.record, ev.is_new);
         }
+        self.poll_disappearing();
         self.poll_waiting_sign_in();
         // After the events: one of them may be the close or call that stops it.
         self.poll_auto_install();

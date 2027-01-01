@@ -12,7 +12,9 @@ use noxa_client::e2ee::{
     MediaKeyFailureLimiter, MediaKeyRequest, media_key_event_from_control,
     ratchet_body_disappearing, send_media_key_with,
 };
-use noxa_client::ratchet::{RatchetSessionManager, new_client_msg_id};
+use noxa_client::ratchet::{
+    RatchetIntent, RatchetSessionManager, new_client_msg_id, ratchet_chat_body_with,
+};
 use noxa_ui::{DialogState, UiAction};
 use real_server::{Client, LONG, Server, World, login, secure, started, until};
 
@@ -430,6 +432,87 @@ async fn the_delete_button_also_erases_the_archive() {
     assert_eq!(stored, ["new from Ada"]);
     // Only this computer was cleared.
     assert!(clients[0].texts().contains(&"old from Ada"));
+}
+
+/// A message with a timer goes on both sides: from the screen, the local log and
+/// the archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disappearing_message_leaves_no_text_on_either_side() {
+    const GONE: &str = "This message disappeared";
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let mut clients = vec![world.client("ada", "Ada"), world.client("ben", "Ben")];
+    for i in 0..2 {
+        login(&world.server, &mut clients, i).await;
+        secure(&world.server, &mut clients, i).await;
+    }
+    let (ada, ben) = (world.ada.0.clone(), world.ben.0.clone());
+    clients[0].open(&ben);
+    clients[1].open(&ada);
+    exchange(&world.server, &mut clients, 0, &ben, "this stays").await;
+    let consumers = [
+        started(&world.server, &mut clients, 0).await,
+        started(&world.server, &mut clients, 1).await,
+    ];
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let intent = RatchetIntent {
+        logical_id: new_client_msg_id(),
+        scope: "direct".to_owned(),
+        peer: ben.clone(),
+        purpose: "chat".to_owned(),
+        body: ratchet_chat_body_with("short-lived", now.as_secs_f64(), 2, None),
+        ..Default::default()
+    };
+    let sender = Arc::clone(&consumers[0]);
+    tokio::task::spawn_blocking(move || sender.send(intent).unwrap())
+        .await
+        .unwrap();
+    // Ben's window has no focus yet, so Ben's copy waits.
+    until("gone at Ada", &world.server, &mut clients, |all| {
+        all[0].texts() == ["this stays", GONE] && all[1].texts() == ["this stays", "short-lived"]
+    })
+    .await;
+    let window = egui::Context::default();
+    let focused = egui::RawInput {
+        focused: true,
+        ..Default::default()
+    };
+    window.run_ui(focused, |_| {}).textures_delta.clear();
+    clients[1].bridge.attach_repaint_context(window);
+    until("gone at Ben", &world.server, &mut clients, |all| {
+        all[1].texts() == ["this stays", GONE]
+    })
+    .await;
+
+    for (i, (folder, peer)) in [("ada", &ben), ("ben", &ada)].into_iter().enumerate() {
+        let store = DmHistoryStore::for_identity(
+            world.dir.join(folder).join("dmhistory"),
+            &clients[i].cm().identity().unwrap(),
+            Arc::clone(clients[i].bridge.app().deletion_fence()),
+        )
+        .unwrap();
+        let log = store.load(peer).unwrap();
+        let bodies: Vec<&str> = log.messages.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(bodies, ["this stays", ""], "{folder}");
+        let end = Instant::now() + LONG;
+        loop {
+            let reader = Arc::clone(&consumers[i]);
+            let records = tokio::task::spawn_blocking(move || reader.history().unwrap());
+            let records = records.await.unwrap();
+            let text = |text: &str| {
+                let has = |body: &[u8]| String::from_utf8_lossy(body).contains(text);
+                records.iter().any(|r| has(&r.body))
+            };
+            assert!(text("this stays"), "{folder}");
+            if !text("short-lived") {
+                break;
+            }
+            assert!(Instant::now() < end, "{folder}: the archive keeps the text");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 /// Eight people join a voice channel: everybody sends everybody a key at once.
