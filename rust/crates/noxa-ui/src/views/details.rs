@@ -10,8 +10,8 @@ use egui::{
 use crate::animations::AnimationClock;
 use crate::model::{
     AdminTab, CenterViewMode, ClientInfoDialogState, ComposerScope, MemberEntry, PresenceStatus,
-    ServerTabState, UiAction, UiState, format_bytes, format_duration, format_transport,
-    sanitize_display_text,
+    RolesAction, ServerTabState, UiAction, UiState, format_bytes, format_duration,
+    format_transport, sanitize_display_text,
 };
 use crate::theme::{
     Theme, ThemeId, avatar_color_for_key, blend, parse_hex_color, readable_role_color, rgb,
@@ -1035,7 +1035,11 @@ fn render_member_inspector(
                         }
                         ui.add_space(6.0);
                         if button(ui, theme, "Manage Roles", ButtonVariant::Secondary).clicked() {
-                            actions.push(UiAction::OpenAdminPanel(AdminTab::Roles));
+                            actions.push(if member.unique_id.is_empty() {
+                                UiAction::OpenAdminPanel(AdminTab::Roles)
+                            } else {
+                                UiAction::Roles(RolesAction::ShowMember(member.unique_id.clone()))
+                            });
                         }
                     });
                 });

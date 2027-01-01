@@ -3,6 +3,7 @@
 mod audit_log;
 mod invites;
 mod moderation;
+mod role_tools;
 mod roles;
 mod webhooks;
 

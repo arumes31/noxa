@@ -621,6 +621,7 @@ fn headless_renders_workspace_10k_messages_dm_stage_and_all_modals() {
         color_hex: "#34d9ef".to_owned(),
         member_count: 3,
         capabilities: vec![("channel.create".to_owned(), true)],
+        ..Default::default()
     });
     state.admin_panel.bans.push(BanEntry {
         id: "ban-1".to_owned(),
@@ -2992,6 +2993,7 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         color_hex: "#34d9ef".to_owned(),
         member_count: 2,
         capabilities: vec![("kick".to_owned(), true)],
+        ..Default::default()
     }];
     state.admin_panel.invite_channel_id = 0;
     state.admin_panel.invite_access_kind.clear();
@@ -7547,6 +7549,13 @@ fn the_access_editor_saves_only_what_was_shown() {
         }],
         ..Default::default()
     };
+    let reset = UiAction::ChannelAccess(AccessAction::ResetAll);
+    assert!(!click(&mut state, "Reset rules").contains(&reset));
+    state.channel_access.can_reset = true;
+    // Shown although there are unsaved changes.
+    state.channel_access.kept = Some("Kept: Ash.".to_owned());
+    assert!(click(&mut state, "Reset rules").contains(&reset));
+    click(&mut state, "Kept: Ash.");
     let save = UiAction::ChannelAccess(AccessAction::Save);
     assert!(!click(&mut state, "Save").contains(&save));
     state.channel_access.reviewed = true;
@@ -7599,4 +7608,86 @@ fn channel_menus_offer_access_only_to_those_who_may_change_it() {
         let offered = find_ak_node_rect(&menu, "Channel access…").is_some();
         assert_eq!(offered, may_change, "{name}");
     }
+}
+
+#[test]
+fn the_roles_tab_creates_moves_deletes_and_gives_roles() {
+    use egui::accesskit::Role;
+    use noxa_ui::{RoleMemberRow, RolesAction};
+    let size = (1400.0, 1400.0);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(1);
+    let mut click = |state: &mut UiState, label: &str| {
+        let mut out = None;
+        for _ in 0..3 {
+            let input = raw_input_sized(size.0, size.1);
+            out = Some(run_shell_frame(&ctx, &mut shell, state, input, 0.2).0);
+        }
+        let out = out.unwrap();
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        // The text beside a switch has the same name.
+        let control = tree.nodes.iter().find(|(_, node)| {
+            let role = node.role();
+            node.label() == Some(label) && matches!(role, Role::Button | Role::Switch)
+        });
+        let control = control.unwrap_or_else(|| panic!("no control \"{label}\""));
+        let place = control.1.bounds().unwrap();
+        let center = Pos2::new(
+            ((place.x0 + place.x1) / 2.0) as f32,
+            ((place.y0 + place.y1) / 2.0) as f32,
+        );
+        click_at(&ctx, &mut shell, state, center, size).1
+    };
+    let role = |id: &str, name: &str| AdminRoleEntry {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        capabilities: vec![("speak".to_owned(), false), ("ban".to_owned(), false)],
+        locked: vec!["ban".to_owned()],
+        can_move_up: true,
+        ..Default::default()
+    };
+    state.dialog = DialogState::Admin;
+    let panel = &mut state.admin_panel;
+    panel.active_tab = AdminTab::Roles;
+    panel.roles = vec![role("2", "Helper")];
+    panel.role_tools.saved = panel.roles.clone();
+    panel.role_tools.new_name = "Team".to_owned();
+    panel.role_tools.members = Some(vec![RoleMemberRow {
+        user_id: 7,
+        unique_id: "anna".to_owned(),
+        name: "Anna".to_owned(),
+        role_ids: vec![],
+        manageable: true,
+    }]);
+    let sent = |action| vec![UiAction::Roles(action)];
+    assert_eq!(click(&mut state, "Create role"), sent(RolesAction::Create));
+    let up = RolesAction::Move {
+        role_id: 2,
+        up: true,
+    };
+    assert_eq!(click(&mut state, "Move up"), sent(up));
+    let give = RolesAction::SetMember {
+        unique_id: "anna".to_owned(),
+        role_id: 2,
+        has: true,
+    };
+    assert_eq!(click(&mut state, "Helper for Anna"), sent(give));
+
+    // Deleting asks first.
+    assert!(click(&mut state, "Delete role…").is_empty());
+    assert_eq!(
+        click(&mut state, "Delete role"),
+        sent(RolesAction::Delete(2))
+    );
+
+    // A right that is not ours to give stays as it is.
+    click(&mut state, "ban");
+    assert!(!state.admin_panel.roles_are_edited());
+    click(&mut state, "speak");
+    assert!(state.admin_panel.roles_are_edited());
+    // An unsaved edit would be lost by a change that loads the roles again.
+    assert!(click(&mut state, "Move up").is_empty());
+    assert_eq!(click(&mut state, "Discard"), sent(RolesAction::Discard));
 }

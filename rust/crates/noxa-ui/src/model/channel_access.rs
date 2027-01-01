@@ -130,6 +130,10 @@ pub struct ChannelAccessState {
     pub outdated: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
+    /// Off until the server said whose rules the user may remove.
+    pub can_reset: bool,
+    /// The rules that the last reset had to keep.
+    pub kept: Option<String>,
     pub question: Option<AccessQuestion>,
     pub synced: bool,
     pub can_sync: bool,

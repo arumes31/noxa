@@ -394,6 +394,7 @@ impl ClientUiBridge {
             BridgeAsyncOutcome::ChannelFormLoaded { seq, result } => {
                 self.outcome_channel_form_loaded(seq, result);
             }
+            BridgeAsyncOutcome::Roles(outcome) => self.outcome_roles(outcome),
             BridgeAsyncOutcome::ChannelAccess { serial, outcome } => {
                 self.outcome_channel_access(serial, outcome);
             }
@@ -796,6 +797,7 @@ impl ClientUiBridge {
             UiAction::LoadAdminTab(tab) => {
                 self.load_admin_tab_data(tab);
             }
+            UiAction::Roles(action) => self.action_roles(action),
             UiAction::SaveRolePermissions {
                 role_id,
                 capabilities,

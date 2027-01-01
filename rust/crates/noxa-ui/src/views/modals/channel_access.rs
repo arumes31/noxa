@@ -395,10 +395,14 @@ fn content(
         if button_enabled(ui, theme, label, ButtonVariant::Secondary, possible).clicked() {
             out.push(AccessAction::ToggleSync);
         }
-        if button_enabled(ui, theme, "Reset rules", ButtonVariant::Ghost, editable).clicked() {
+        let possible = editable && view.can_reset;
+        if button_enabled(ui, theme, "Reset rules", ButtonVariant::Ghost, possible).clicked() {
             out.push(AccessAction::ResetAll);
         }
     });
+    if let Some(kept) = &view.kept {
+        note(ui, theme, kept);
+    }
     title(ui, theme, "Presets for everyone");
     ui.horizontal_wrapped(|ui| {
         for preset in &view.presets {

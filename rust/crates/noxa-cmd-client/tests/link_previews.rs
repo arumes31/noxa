@@ -226,6 +226,11 @@ async fn a_video_ends_with_its_channel_its_message_and_the_setting() {
     client
         .bridge
         .dispatch_ui_action(UiAction::SelectChannel(CHANNEL));
+    // A late history of the channel would undo the edits below.
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        client.bridge.drain_events();
+    }
     chat(&mut client, &tab, 1, "https://youtu.be/aqz-KE-bpKQ");
 
     assert!(still_playing(&mut client, |_| {}));

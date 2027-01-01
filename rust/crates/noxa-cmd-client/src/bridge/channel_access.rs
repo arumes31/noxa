@@ -64,6 +64,8 @@ pub(super) struct ChannelAccessContext {
     loaded: u64,
     /// The members seen since then.
     members: BTreeMap<i64, MemberIdentity>,
+    /// `members` has everybody with rules here, except those who are gone.
+    members_known: bool,
     /// The members the shown search found.
     found: Vec<i64>,
     after_save: bool,
@@ -353,6 +355,7 @@ impl ChannelAccessContext {
         view.can_sync =
             self.draft.synced || (self.draft.parent_id > 0 && state.parent_access_available);
         view.dirty = self.draft != self.saved;
+        view.can_reset = self.members_known && !self.draft.synced;
 
         let mut roles: Vec<&Role> = policy.roles.iter().collect();
         roles.sort_by_key(|role| {
@@ -665,7 +668,7 @@ impl ClientUiBridge {
                 if let AccessSubject::Member(id) = subject
                     && !access.members.contains_key(&id)
                 {
-                    self.load_access_members(BTreeSet::from([id]));
+                    self.load_access_members(Some(id));
                 }
             }
             AccessAction::SelectScope(scope) => {
@@ -695,6 +698,7 @@ impl ClientUiBridge {
                 Some(AccessQuestion::Sync(_)) if yes => {
                     access.draft.synced = true;
                     access.draft.overrides.clear();
+                    view.kept = None;
                     self.access_changed();
                 }
                 Some(AccessQuestion::Reload) if yes => self.load_channel_access(),
@@ -707,7 +711,7 @@ impl ClientUiBridge {
                     return;
                 };
                 let everyone = state.policy.everyone_id;
-                if access.draft.synced {
+                if !view.can_reset {
                     return;
                 }
                 if view.can_sync {
@@ -728,16 +732,16 @@ impl ClientUiBridge {
                 kept.retain(|rule| !may_change(rule));
                 let names: BTreeSet<_> = kept.iter().map(|r| access.subject_name(r)).collect();
                 access.draft.overrides = kept;
-                self.access_changed();
-                if !names.is_empty() {
+                view.kept = (!names.is_empty()).then(|| {
                     let names = Vec::from_iter(names).join(", ");
-                    self.ui_state.channel_access.notice =
-                        Some(format!("Kept, because you may not change them: {names}."));
-                }
+                    format!("Kept, because you may not change them: {names}.")
+                });
+                self.access_changed();
             }
             AccessAction::Discard => {
                 access.draft = access.saved.clone();
                 view.error = None;
+                view.kept = None;
                 self.access_changed();
             }
             AccessAction::SearchMembers => self.search_access_members(),
@@ -807,12 +811,20 @@ impl ClientUiBridge {
         });
     }
 
-    /// Asks who these members are and whether the user may manage them. Their
-    /// rules cannot be changed before the answer.
-    fn load_access_members(&mut self, mut ids: BTreeSet<i64>) {
-        if ids.is_empty() {
+    /// Asks who the members with rules and `chosen` are and whether the user may
+    /// manage them. Their rules cannot be changed before the answer.
+    fn load_access_members(&mut self, chosen: Option<i64>) {
+        let access = &self.channel_access;
+        let Some(state) = access.snapshot.as_deref() else {
             return;
-        }
+        };
+        let rules = access.draft.overrides.iter();
+        let rules = rules.chain(&state.effective_overrides);
+        let rules = rules.chain(&state.parent_overrides);
+        let ids = rules.map(|rule| rule.user_id).chain(chosen);
+        let mut ids: BTreeSet<i64> = ids
+            .filter(|id| *id > 0 && !access.members.contains_key(id))
+            .collect();
         let channel_id = self.ui_state.channel_access.channel_id;
         let expected_revision = self.access_revision();
         self.send_access_request(self.channel_access.loaded, |app, tab_id| async move {
@@ -923,18 +935,15 @@ impl ClientUiBridge {
                         view.found.clear();
                         view.search_note = None;
                         access.found.clear();
+                        view.kept = None;
                         access.members.clear();
+                        access.members_known = false;
                         access.loaded = serial;
                         access.saved = policy.clone();
                         access.draft = policy;
-                        let rules = access.draft.overrides.iter();
-                        let rules = rules.chain(&state.effective_overrides);
-                        let rules = rules.chain(&state.parent_overrides);
-                        let ids = rules.map(|rule| rule.user_id).filter(|id| *id > 0);
-                        let ids = ids.collect();
                         access.snapshot = Some(state);
                         self.access_changed();
-                        self.load_access_members(ids);
+                        self.load_access_members(None);
                         if after_save {
                             self.ui_state.channel_access.notice = Some("Saved.".to_owned());
                         }
@@ -958,7 +967,7 @@ impl ClientUiBridge {
                     view.found.push(AccessChoice {
                         value: member.user_id,
                         label: String::new(),
-                        enabled: member.manageable && member.user_id > 0,
+                        enabled: member.user_id > 0,
                     });
                 }
                 view.search_note = Some(match (page.entries.len(), page.more) {
@@ -983,10 +992,20 @@ impl ClientUiBridge {
                 let mut missing = access.changed_members();
                 missing.retain(|id| !impact.members.iter().any(|m| m.user_id == *id));
                 access.unchecked = missing.len();
-                view.impact_note = (access.unchecked > 0).then(|| {
+                let mut found = access.found.clone();
+                found.retain(|id| {
+                    !missing.contains(id) && !impact.members.iter().any(|m| m.user_id == *id)
+                });
+                let left_out = [
+                    (missing.len(), "with changed rules"),
+                    (found.len(), "of the members found"),
+                ];
+                let left_out = left_out.iter().filter(|(count, _)| *count > 0);
+                let left_out: Vec<_> = left_out.map(|(n, who)| format!("{n} more {who}")).collect();
+                view.impact_note = (!left_out.is_empty()).then(|| {
                     format!(
-                        "The server shows at most {MAX_REVIEWED} members at once. {} more with changed rules are not listed here.",
-                        access.unchecked
+                        "The server shows at most {MAX_REVIEWED} members at once. Not listed here: {}.",
+                        left_out.join(", ")
                     )
                 });
                 // An unchanged draft can be looked at, but there is nothing to save.
@@ -996,13 +1015,19 @@ impl ClientUiBridge {
             ChannelAccessOutcome::Known(Ok(members)) => {
                 let members = members.into_iter().map(|m| (m.user_id, m));
                 access.members.extend(members);
+                access.members_known = true;
                 access.show(view);
             }
             ChannelAccessOutcome::Known(Err(error)) => {
                 if let Some(AccessSubject::Member(id)) = view.subject
                     && access.may_manage(id).is_none()
                 {
-                    view.subject_note = Some(error);
+                    view.subject_note = Some(error.clone());
+                }
+                if !access.members_known {
+                    view.error = Some(format!(
+                        "The members with own rules could not be loaded: {error}. Reload to try again."
+                    ));
                 }
             }
             // Another person or right was chosen while the server answered.
@@ -1049,6 +1074,7 @@ impl ClientUiBridge {
                     Ok(_) => {
                         access.after_save = true;
                         access.saved = access.draft.clone();
+                        view.dirty = false;
                         self.load_channel_access();
                     }
                     // The draft stays; the review has to be repeated on the new rules.
