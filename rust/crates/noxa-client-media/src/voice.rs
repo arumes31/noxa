@@ -516,10 +516,13 @@ impl<L: VoiceLink> Voice<L> {
         match command {
             Command::Close => self.close(MediaReason::Closed),
             Command::Publish(slot, codec) => {
-                let new = self.published[slot as usize].replace(codec).is_none();
+                let old = self.published[slot as usize].replace(codec);
                 self.want_offer |= self.peer.is_some();
-                if new {
+                if old != Some(codec) {
+                    // Frames in the old codec are of no use with the new one.
                     self.admission.restart(slot);
+                }
+                if old.is_none() {
                     self.published_changed(clock);
                 }
             }

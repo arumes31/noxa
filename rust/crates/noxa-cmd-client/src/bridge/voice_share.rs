@@ -130,7 +130,12 @@ impl Share {
     }
 
     fn stop(&mut self) {
-        self.alive.store(false, Ordering::Relaxed);
+        {
+            // A frame on its way is handed over before, never after: the next
+            // command can announce another codec.
+            let _clock = lock(&self.clock);
+            self.alive.store(false, Ordering::Relaxed);
+        }
         if let Some(running) = self.running.take() {
             // Waits for the thread of the encoder.
             tokio::task::spawn_blocking(move || running.close());

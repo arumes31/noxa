@@ -471,4 +471,19 @@ async fn a_restarted_camera_does_not_show_what_was_queued() {
     })
     .await;
     assert!(!shows(2));
+
+    // Neither does one that goes on in another codec.
+    for _ in 0..50 {
+        n += 1;
+        assert!(film(4, n));
+    }
+    ann.handle.publish(Slot::Cam, Codec::H264);
+    ann.handle.publish(Slot::Cam, Codec::Vp8);
+    until("the picture after the change", 10, || {
+        n += 1;
+        film(5, n);
+        shows(5)
+    })
+    .await;
+    assert!(!shows(4));
 }
