@@ -5761,6 +5761,13 @@ fn sidebar_member_menu_and_settings_privacy_controls_match_rights() {
         };
 
     let menu = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
+    let call = find_ak_node_rect(&menu, "Start call").unwrap();
+    let (_, calls) = click_at(&ctx, &mut shell, &mut ws, call.center(), sz);
+    assert!(calls.contains(&UiAction::StartPrivateCall {
+        peer_uid: other_uid.clone(),
+        video: false
+    }));
+    let menu = right_click_member(&ctx, &mut shell, &mut ws, &other_nick);
     let add = find_ak_node_rect(&menu, "Add contact").unwrap();
     let (_, contacts) = click_at(&ctx, &mut shell, &mut ws, add.center(), sz);
     assert!(contacts.contains(&UiAction::AddContact(other_uid.clone())));

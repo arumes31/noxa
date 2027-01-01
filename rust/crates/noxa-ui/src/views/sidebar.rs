@@ -77,6 +77,8 @@ fn member_menu(
     let c = &theme.colors;
 
     ui.spacing_mut().item_spacing.y = 1.0;
+    ui.spacing_mut().button_padding.x = 10.0;
+    ui.visuals_mut().widgets.hovered.weak_bg_fill = c.bg_hover;
     let mut chosen = None;
     let mut row = |ui: &mut Ui, id: &'static str, text: &str| {
         let primary = id == "dm";
@@ -111,7 +113,12 @@ fn member_menu(
             if srv.can_manage_access {
                 row(ui, "roles", "Assign roles…");
             }
-            if !member.blocked && srv.active_call.is_none() {
+            if !member.blocked
+                && !srv
+                    .active_call
+                    .as_ref()
+                    .is_some_and(|call| call.is_private_call)
+            {
                 row(ui, "call", "Start call");
             }
             ui.separator();
@@ -260,7 +267,12 @@ fn member_audio(
         .inner_margin(8)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-            ui.label(egui::RichText::new("Personal audio").size(13.0).strong());
+            ui.spacing_mut().button_padding.x = 3.0;
+            ui.label(
+                egui::RichText::new("Personal audio")
+                    .size(12.5)
+                    .color(c.text_dim),
+            );
             for share in [false, true] {
                 let (name, volumes, mutes) = if share {
                     ui.separator();
@@ -281,8 +293,9 @@ fn member_audio(
                 let number = ui
                     .horizontal(|ui| {
                         ui.add_sized(
-                            [100.0, 20.0],
-                            egui::Label::new(egui::RichText::new(name).size(13.0)),
+                            [ui.available_width() - 140.0, 20.0],
+                            egui::Label::new(egui::RichText::new(name).size(13.0))
+                                .halign(egui::Align::Min),
                         );
                         let number = ui
                             .add(
@@ -1731,7 +1744,10 @@ pub fn render(
                                                 open_m_ctx_kbd,
                                                 Some(theme),
                                                 |ui| {
-                                                    ui.set_width(268.0);
+                                                    ui.set_width(
+                                                        (ui.ctx().content_rect().width() - 28.0)
+                                                            .clamp(240.0, 298.0),
+                                                    );
                                                     ui.set_max_height(
                                                         ui.ctx().content_rect().height() - 24.0,
                                                     );
