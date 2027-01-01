@@ -23,9 +23,9 @@ use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::e2ee::{
-    DmChange, DmEntry, DmHistoryContext, DmHistoryHost, DmHistoryStore, DmPeer, DmSearchResult,
-    ERR_DM_HISTORY_CONTEXT_CHANGED, is_canonical_uuid, open_file_limited, open_scope, seal_file,
-    seal_scope, sealed_attachment_size_for_plaintext,
+    DmChange, DmEntry, DmHistoryContext, DmHistoryHost, DmHistoryStore, DmLog, DmPeer,
+    DmSearchResult, ERR_DM_HISTORY_CONTEXT_CHANGED, is_canonical_uuid, open_file_limited,
+    open_scope, seal_file, seal_scope, sealed_attachment_size_for_plaintext,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::Identity;
@@ -35,7 +35,7 @@ use crate::identity_local_data::{
 };
 use crate::ratchet::{
     ApplyRecordResult, RATCHET_PROTOCOL, RatchetRecord, apply_ratchet_record, new_client_msg_id,
-    ratchet_pending_ref,
+    ratchet_body_disappearing, ratchet_pending_ref, ratchet_semantic_key,
 };
 use crate::runtime::ConnManager;
 use crate::security::srv::canonical_server_destination;
@@ -625,8 +625,9 @@ impl App {
     /// `server` into the local log of `identity` (`projectRatchetRecords`).
     /// Doing it again changes nothing: the archive repeats it at each start.
     ///
-    /// Returns the keys of the messages that a deleted history keeps out and
-    /// whose text is still in the archive.
+    /// Returns the keys of the messages that must not be shown, because they
+    /// disappeared or a deleted history keeps them out, and whose text is still
+    /// in the archive.
     pub fn project_ratchet_records(
         &self,
         identity: &Identity,
@@ -677,7 +678,13 @@ impl App {
             };
             peer.clone_into(&mut log.peer);
             let mut changed = false;
-            for r in records {
+            // Disappeared messages whose text the archive still has.
+            let unerased = |log: &DmLog| {
+                let waiting = |m: &&DmEntry| m.expired && !m.redacted;
+                log.messages.iter().filter(waiting).count()
+            };
+            let before = unerased(&log);
+            for r in &records {
                 let mut pending = self
                     .dm_pending
                     .lock()
@@ -701,6 +708,34 @@ impl App {
                     ApplyRecordResult::DroppedForRedaction(key) => {
                         dropped.insert(key);
                     }
+                }
+            }
+            if unerased(&log) > before {
+                // A late edit. Before the save: a running sweep must not settle it.
+                self.disappearing().bump_and_reopen_redaction();
+            }
+            let mut gone = HashSet::new();
+            for m in log
+                .messages
+                .iter()
+                .filter(|m| m.protocol == RATCHET_PROTOCOL)
+            {
+                if m.expired {
+                    gone.insert(ratchet_semantic_key(&m.from_unique_id, &m.client_msg_id));
+                } else {
+                    self.disappearing().note_disappearing(m.expires_at);
+                }
+            }
+            for r in records {
+                let message = if r.purpose == "chat" {
+                    &r.logical_id
+                } else {
+                    &r.reference
+                };
+                let key = ratchet_semantic_key(&r.sender, message);
+                let (_, _, erased) = ratchet_body_disappearing(&r.body);
+                if !erased && r.purpose != "delete" && gone.contains(&key) {
+                    dropped.insert(key);
                 }
             }
             if changed && let Err(err) = store.save(log) {
