@@ -8,9 +8,9 @@ use noxa_client::app::{ContactVerification, SavedMessageReference};
 use noxa_client::e2ee::E2eeDiagnostics;
 use noxa_ui::{
     BlockedPerson, CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel,
-    ComposerScope, DialogState, DmConversationItem, EncryptionDetails, EncryptionDialog,
-    MemberEntry, NoxaUiShell, OlderMessages, ReplyPreview, ServerTabState, Theme, UiAction,
-    UiState, UploadItem,
+    ComposerScope, DialogState, DmConversationItem, EmojiPanel, EncryptionDetails,
+    EncryptionDialog, MemberEntry, NoxaUiShell, OlderMessages, ReplyPreview, ServerEmoji,
+    ServerTabState, Theme, UiAction, UiState, UploadItem,
 };
 
 const TOOLS: [&str; 6] = [
@@ -669,6 +669,47 @@ fn moderators_can_delete_messages_of_others_only_in_their_channels() {
     assert!(offered(2, None));
     assert!(!offered(3, None), "another channel");
     assert!(!offered(2, Some("dm-1")), "a private chat");
+}
+
+#[test]
+fn a_server_emoji_is_deleted_only_after_a_question() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.srv().server_emoji = vec![ServerEmoji {
+        name: "fox".to_owned(),
+        image: None,
+    }];
+    let panel = EmojiPanel {
+        managing: true,
+        ..Default::default()
+    };
+    screen.srv().composer_panel = ComposerPanel::Emoji(panel);
+    let tools = |actions: Vec<UiAction>| -> Vec<ChatToolAction> {
+        let tool = |action| match action {
+            UiAction::ChatTool(tool) => Some(tool),
+            _ => None,
+        };
+        actions.into_iter().filter_map(tool).collect()
+    };
+    assert!(tools(screen.click("Delete :fox:")).is_empty());
+    let delete = ChatToolAction::DeleteServerEmoji("fox".to_owned());
+    assert_eq!(tools(screen.click("Delete")), [delete]);
+
+    let ComposerPanel::Emoji(panel) = &mut screen.srv().composer_panel else {
+        panic!("the picker closed");
+    };
+    // The same name or one with capitals would be refused.
+    panel.busy = false;
+    panel.deleting = None;
+    panel.renaming = Some(("fox".to_owned(), "Fox".to_owned()));
+    assert!(tools(screen.click("Rename")).is_empty());
+    if let ComposerPanel::Emoji(panel) = &mut screen.srv().composer_panel {
+        panel.renaming = Some(("fox".to_owned(), "wolf".to_owned()));
+    }
+    let rename = ChatToolAction::RenameServerEmoji {
+        name: "fox".to_owned(),
+        new_name: "wolf".to_owned(),
+    };
+    assert_eq!(tools(screen.click("Rename")), [rename]);
 }
 
 #[test]
