@@ -127,6 +127,8 @@ pub struct VoiceUiState {
     pub peer_stats: Vec<PeerAudioStats>,
     pub input_devices: Vec<AudioDeviceItem>,
     pub output_devices: Vec<AudioDeviceItem>,
+    #[serde(default)]
+    pub cameras: Vec<AudioDeviceItem>,
     pub mic_check: MicCheckState,
 }
 

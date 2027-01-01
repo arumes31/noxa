@@ -49,7 +49,7 @@ pub(crate) const SETTINGS_FEATURES: SettingsFeatureAvailability = SettingsFeatur
     connection_alerts: true,
     notification_snooze: true,
     audio_engine: true,
-    video_capture: false,
+    video_capture: true,
     overlay_safe_zones: true,
     overlay_chat_peek: false,
     download_folder: true,

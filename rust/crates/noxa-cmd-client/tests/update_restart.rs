@@ -303,30 +303,37 @@ async fn update_restarts_during_a_voice_channel() {
 }
 
 /// The next version brings none of them back.
-#[tokio::test]
-async fn update_waits_for_the_end_of_a_private_call_screen_share_or_camera() {
+#[test]
+fn update_waits_for_the_end_of_a_private_call_screen_share_or_camera() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let calls: [fn(&mut ActiveCallState); 3] = [
         |c| c.is_private_call = true,
         |c| c.screen_sharing = true,
         |c| c.camera_on = true,
     ];
     for (n, begin) in calls.into_iter().enumerate() {
+        // Start outside Tokio so the idle voice actor cannot overwrite the simulated capture.
         let mut f = staged(&format!("call{n}"), |_| {});
-        f.session();
-        let mut call = ActiveCallState::default();
-        begin(&mut call);
-        let server = &mut f.bridge.ui_state_mut().servers[0];
-        server.voice_channel_id = 7;
-        server.active_call = Some(call);
-        f.download_finished().await;
-        assert!(f.bridge.ui_state().updater.restart_waits_for_call);
-        f.run_for(PAST_COUNTDOWN).await;
-        assert_eq!(f.starts(), 0, "call {n}");
+        runtime.block_on(async {
+            f.session();
+            let mut call = ActiveCallState::default();
+            begin(&mut call);
+            let server = &mut f.bridge.ui_state_mut().servers[0];
+            server.voice_channel_id = 7;
+            server.active_call = Some(call);
+            f.download_finished().await;
+            assert!(f.bridge.ui_state().updater.restart_waits_for_call);
+            f.run_for(PAST_COUNTDOWN).await;
+            assert_eq!(f.starts(), 0, "call {n}");
 
-        f.bridge.ui_state_mut().servers[0].active_call = None;
-        f.run_for(PAST_COUNTDOWN).await;
-        assert_eq!(f.starts(), 1, "call {n}");
-        f.bridge.shutdown().await;
+            f.bridge.ui_state_mut().servers[0].active_call = None;
+            f.run_for(PAST_COUNTDOWN).await;
+            assert_eq!(f.starts(), 1, "call {n}");
+            f.bridge.shutdown().await;
+        });
     }
 }
 

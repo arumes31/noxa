@@ -137,6 +137,12 @@ impl ClientUiBridge {
             self.answer_contact_key_change(request_id, confirmed && *pid == id);
             return;
         }
+        if let Some((pid, PendingConfirmAction::StopVideo { slot })) = &pending {
+            if confirmed && *pid == id {
+                self.share_video(*slot, None);
+            }
+            return;
+        }
         if confirmed
             && let Some((pid, action)) = pending
             && pid == id
@@ -149,12 +155,14 @@ impl ClientUiBridge {
                 {
                     self.push_answer_toast("Private call", "Not connected.", ToastTone::Error);
                 }
-                // Handled above: it needs no connection.
-                PendingConfirmAction::OpenInvite(_) => {}
+                // Handled above: they need no connection.
+                PendingConfirmAction::OpenInvite(_) | PendingConfirmAction::StopVideo { .. } => {}
                 PendingConfirmAction::StartCall {
+                    camera,
                     target,
                     conversation,
                 } => self.voice.send(VoiceCommand::StartCall {
+                    camera,
                     target,
                     conversation,
                 }),

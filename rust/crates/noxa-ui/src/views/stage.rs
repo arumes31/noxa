@@ -21,8 +21,8 @@ use crate::model::{
 };
 use crate::theme::{Theme, avatar_color_for_key, rgb};
 use crate::widgets::{
-    BadgeTone, ButtonVariant, Icon, badge_pill, button, icon_button_sized, inline_icon,
-    named_region, paint_avatar, paint_status_dot,
+    BadgeTone, ButtonVariant, Icon, badge_pill, button, button_enabled, icon_button_sized,
+    inline_icon, named_region, paint_avatar, paint_status_dot,
 };
 
 const STAGE_CANVAS_BG: Color32 = rgb(0x060b10);
@@ -1241,7 +1241,12 @@ fn render_video_tile(
                                 None,
                             );
                             if tile.is_live {
-                                badge_pill(ui, theme, "LIVE", BadgeTone::Live);
+                                let sign = if tile.watch == StreamWatch::Own {
+                                    YOU_ARE_LIVE
+                                } else {
+                                    "LIVE"
+                                };
+                                badge_pill(ui, theme, sign, BadgeTone::Live);
                             }
                             ui.label(
                                 egui::RichText::new(&safe_owner)
@@ -1272,6 +1277,9 @@ fn render_video_tile(
         events.shown.push((tile.id.clone(), size));
     }
 }
+
+/// Nobody may overlook that a camera or screen is on.
+const YOU_ARE_LIVE: &str = "YOU ARE LIVE";
 
 fn render_stage_controls(
     ui: &mut Ui,
@@ -1305,7 +1313,15 @@ fn render_stage_controls_inner(
         None => (false, false, false, false, false),
     };
 
+    let call = srv.active_call.as_ref();
+    let live = call.is_some_and(|c| c.live);
+    let camera_free = call.is_some_and(|c| !c.camera_busy);
+    let screen_free = call.is_some_and(|c| !c.screen_busy);
+
     ui.horizontal_wrapped(|ui| {
+        if live {
+            badge_pill(ui, theme, YOU_ARE_LIVE, BadgeTone::Live);
+        }
         if button(
             ui,
             theme,
@@ -1342,7 +1358,7 @@ fn render_stage_controls_inner(
             actions.push(UiAction::ToggleDeafen);
         }
 
-        if button(
+        if button_enabled(
             ui,
             theme,
             if camera_on { "Camera On" } else { "Camera Off" },
@@ -1351,13 +1367,14 @@ fn render_stage_controls_inner(
             } else {
                 ButtonVariant::Secondary
             },
+            camera_free,
         )
         .clicked()
         {
             actions.push(UiAction::ToggleCamera);
         }
 
-        if button(
+        if button_enabled(
             ui,
             theme,
             if sharing {
@@ -1370,6 +1387,7 @@ fn render_stage_controls_inner(
             } else {
                 ButtonVariant::Secondary
             },
+            screen_free,
         )
         .clicked()
         {

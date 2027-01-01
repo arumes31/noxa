@@ -164,12 +164,15 @@ impl EncodedFrame {
 
 /// Puts the encoder's parameter sets before a keyframe that carries none.
 pub fn prepend_parameter_sets(codec: VideoCodec, data: Vec<u8>, header: &[u8]) -> Vec<u8> {
+    if header.is_empty() || codec == VideoCodec::Vp8 {
+        return data;
+    }
     let has_sps = split_annex_b(&data).iter().any(|nal| match codec {
         VideoCodec::H264 => nal[0] & 0x1f == 7,
         VideoCodec::H265 => (nal[0] >> 1) & 0x3f == 33,
         VideoCodec::Vp8 => true,
     });
-    if has_sps || header.is_empty() || codec == VideoCodec::Vp8 {
+    if has_sps {
         return data;
     }
     let mut out = Vec::with_capacity(header.len() + data.len());
