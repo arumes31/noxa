@@ -357,7 +357,10 @@ async fn an_unreadable_message_shows_a_line_and_counts_once() {
         r.peer = BOB.to_owned();
         r.is_self = true;
     });
+    assert_eq!(alerts(&client), before);
+    // Blocking takes her earlier alerts back; a new message brings none.
     block(&mut client, EVE, true);
+    let before = alerts(&client);
     unreadable(&mut client, &tab, |r| {
         r.key = "unreadable:d4".to_owned();
     });
