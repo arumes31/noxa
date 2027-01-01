@@ -1018,6 +1018,26 @@ impl App {
             }
         }
 
+        let changed = matches!(
+            request.action.as_str(),
+            "stage" | "cancel" | "retry" | "send"
+        );
+        let result = self.change_outbox(&cm, &store, request, cancel_checked)?;
+        if changed && cm.session_snapshot().connected {
+            self.follow_outbox_channels(&cm, &store, &result.entries)
+                .await;
+        }
+        Ok(result)
+    }
+
+    /// The part of [`Self::chat_outbox_for_tab`] that holds the outbox lock.
+    fn change_outbox(
+        &self,
+        cm: &ConnManager,
+        store: &ChatOutboxStore,
+        request: ChatOutboxRequest,
+        cancel_checked: Option<ChatOutboxEntry>,
+    ) -> Result<ChatOutboxResult, String> {
         let mut st = self
             .outbox_mu
             .lock()
@@ -1109,7 +1129,7 @@ impl App {
                     });
                 }
                 let ttl = if request.scope == "direct" {
-                    self.dm_disappearing_ttl(&cm, &request.target)
+                    self.dm_disappearing_ttl(cm, &request.target)
                 } else {
                     0
                 };
@@ -1132,7 +1152,7 @@ impl App {
             "cancel" | "retry" | "send" => {
                 let Some(idx) = index else {
                     if request.action == "cancel" {
-                        for (left, mut old) in self.outboxes_left_behind(&cm, &store)? {
+                        for (left, mut old) in self.outboxes_left_behind(cm, store)? {
                             let count = old.len();
                             old.retain(|e| e.id != request.id);
                             if old.len() < count {
@@ -1174,10 +1194,6 @@ impl App {
             _ => return Err("invalid outbox action".to_owned()),
         }
         store.save(&entries, &self.deletion_fence)?;
-        drop(st);
-        if cm.session_snapshot().connected {
-            self.follow_outbox_channels(&cm, &store, &entries).await;
-        }
         Ok(ChatOutboxResult {
             available: true,
             entries,
