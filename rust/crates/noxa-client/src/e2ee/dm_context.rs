@@ -308,10 +308,6 @@ pub struct DmHistoryStore {
 }
 
 impl DmHistoryStore {
-    pub(crate) fn belongs_to(&self, identity: &crate::identity::Identity) -> bool {
-        self.identity_key == identity.public_key
-    }
-
     /// Creates a store bound to `identity` rooted at `dir` (`dmHistoryStoreForIdentity`).
     pub fn for_identity(
         dir: impl Into<PathBuf>,
