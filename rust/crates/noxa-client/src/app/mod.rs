@@ -286,6 +286,7 @@ pub trait E2eeAppHook: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
         Box::pin(async { Err(crate::e2ee::ERR_DM_DEVICES_UNVERIFIED.to_owned()) })
     }
+    /// `0` leaves the time to live of the message to [`RatchetAppHook::send_direct`].
     fn dm_disappearing_ttl(&self, _cm: &ConnManager, _peer: &str) -> i64 {
         0
     }

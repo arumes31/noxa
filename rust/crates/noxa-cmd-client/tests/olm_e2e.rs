@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_client::e2ee::{
-    MEDIA_KEY_CONTROL_KIND, MediaControlScope, MediaKeyEvent, MediaKeyFailureLimiter,
-    MediaKeyRequest, media_key_event_from_control, send_media_key_with,
+    DmDisappearState, DmHistoryStore, MEDIA_KEY_CONTROL_KIND, MediaControlScope, MediaKeyEvent,
+    MediaKeyFailureLimiter, MediaKeyRequest, media_key_event_from_control,
+    ratchet_body_disappearing, send_media_key_with,
 };
 use noxa_client::ratchet::{RatchetSessionManager, new_client_msg_id};
 use real_server::{Client, LONG, Server, World, login, secure, started, until};
@@ -224,6 +225,83 @@ async fn private_messages_reach_the_other_side_through_the_real_server() {
     .await;
     assert!(!clients[0].texts().contains(&"to a changed key"));
     assert!(!clients[2].texts().contains(&"to a changed key"));
+}
+
+/// The time to live of the message `text` in the archive of `client`.
+async fn ttl_of(server: &Server, clients: &mut [Client], i: usize, text: &str) -> i64 {
+    let consumer = started(server, clients, i).await;
+    let records = tokio::task::spawn_blocking(move || consumer.history().unwrap())
+        .await
+        .unwrap();
+    let quoted = format!("\"{text}\"");
+    let record = records
+        .iter()
+        .find(|r| String::from_utf8_lossy(&r.body).contains(&quoted))
+        .unwrap_or_else(|| panic!("{text} is not in the archive"));
+    ratchet_body_disappearing(&record.body).0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_messages_carry_the_timer_of_the_chat() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let mut clients = vec![world.client("ada", "Ada"), world.client("ben", "Ben")];
+    for i in 0..2 {
+        login(&world.server, &mut clients, i).await;
+        secure(&world.server, &mut clients, i).await;
+    }
+    let (ada, ben) = (world.ada.0.clone(), world.ben.0.clone());
+    clients[0].open(&ben);
+    clients[1].open(&ada);
+    exchange(&world.server, &mut clients, 0, &ben, "before").await;
+    assert_eq!(ttl_of(&world.server, &mut clients, 1, "before").await, 0);
+
+    // Ben turns the timer on: it counts for the messages of both.
+    let consumer = started(&world.server, &mut clients, 1).await;
+    let peer = ada.clone();
+    tokio::task::spawn_blocking(move || {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let notice = "the timer is on";
+        let now = now.as_secs_f64();
+        DmDisappearState::set_direct_disappearing(&consumer, &peer, 300, notice, now).unwrap();
+    })
+    .await
+    .unwrap();
+    until("the timer", &world.server, &mut clients, |all| {
+        all.iter().all(|c| c.texts().contains(&"the timer is on"))
+    })
+    .await;
+    exchange(&world.server, &mut clients, 0, &ben, "timed from Ada").await;
+    exchange(&world.server, &mut clients, 1, &ada, "timed from Ben").await;
+    for i in 0..2 {
+        for text in ["timed from Ada", "timed from Ben"] {
+            assert_eq!(ttl_of(&world.server, &mut clients, i, text).await, 300);
+        }
+    }
+
+    // Ada cannot read the log of this chat: the text stays with Ada.
+    let (identity, fence) = (
+        clients[0].cm().identity().unwrap(),
+        Arc::clone(clients[0].bridge.app().deletion_fence()),
+    );
+    let folder = world.dir.join("ada").join("dmhistory");
+    let log = DmHistoryStore::for_identity(&folder, &identity, fence).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(log.path(&ben), b"damaged").unwrap();
+    clients[0].send(&ben, "must not leave");
+    until(
+        "the message is refused",
+        &world.server,
+        &mut clients,
+        |all| {
+            let toasts = &all[0].bridge.ui_state().toasts;
+            toasts.iter().any(|t| t.body.contains("could not be read"))
+        },
+    )
+    .await;
+    exchange(&world.server, &mut clients, 1, &ada, "after").await;
+    assert!(!clients[1].texts().contains(&"must not leave"));
 }
 
 /// Eight people join a voice channel: everybody sends everybody a key at once.

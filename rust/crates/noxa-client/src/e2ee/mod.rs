@@ -81,9 +81,9 @@ pub use dm_devices::{
 pub use dm_disappearing::{
     DM_DISAPPEAR_EVENT, DM_DISAPPEAR_MAX_TTL, DM_DISAPPEAR_OPTIONS, DM_DISAPPEAR_SWEEP_INTERVAL,
     DM_REDACT_GIVE_UP, DM_REDACT_RETRY, DmDisappearState, DmExpiredMessage, DmExpiry,
-    RATCHET_EXPIRED_BODY, apply_ratchet_disappearing_entry, is_offered_disappear_option,
-    ratchet_body_disappearing, ratchet_chat_body_with, ratchet_redacted_archive,
-    reopen_redaction_for_late_edit, valid_disappear_ttl,
+    RATCHET_EXPIRED_BODY, apply_ratchet_disappearing_entry, direct_message_ttl,
+    is_offered_disappear_option, ratchet_body_disappearing, ratchet_chat_body_with,
+    ratchet_redacted_archive, reopen_redaction_for_late_edit, valid_disappear_ttl,
 };
 pub use dm_history_copy::{
     HISTORY_SEAL_OVERHEAD, HistoryChunkEnv, HistoryCopyProgress, build_history_chunks,
