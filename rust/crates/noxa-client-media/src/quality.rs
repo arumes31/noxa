@@ -67,13 +67,19 @@ impl VideoQuality {
         };
         let nanos = now.saturating_duration_since(self.start).as_nanos();
         let now = Time::from_unix(0, 0).add(i64::try_from(nanos).unwrap_or(i64::MAX));
-        let mut level = self.ladder.update(estimate, now);
-        // The ladder's lowest step can be above what was asked for.
-        level.bitrate = level.bitrate.min(self.ladder.top.bitrate);
+        let level = self.ladder.update(estimate, now);
         self.apply(level, session);
     }
 
     fn apply(&mut self, level: Level, session: Option<&dyn NativeCaptureSession>) {
+        // During the upgrade delay the ladder can still return a previous size.
+        let top = self.ladder.top;
+        let level = Level {
+            max_width: level.max_width.min(top.max_width),
+            max_height: level.max_height.min(top.max_height),
+            fps: level.fps.min(top.fps),
+            bitrate: level.bitrate.min(top.bitrate),
+        };
         let before = std::mem::replace(&mut self.level, level);
         let Some(session) = session else { return };
         session.set_bitrate(level.bitrate);
@@ -87,14 +93,7 @@ impl VideoQuality {
     /// The server or the user changed the limits: `top` is the new best level.
     pub fn set_top(&mut self, top: Level, session: Option<&dyn NativeCaptureSession>) {
         self.ladder.top = top;
-        let now = self.level;
-        let level = Level {
-            max_width: now.max_width.min(top.max_width),
-            max_height: now.max_height.min(top.max_height),
-            fps: now.fps.min(top.fps),
-            bitrate: now.bitrate.min(top.bitrate),
-        };
-        self.apply(level, session);
+        self.apply(self.level, session);
     }
 }
 
@@ -225,6 +224,24 @@ mod tests {
         quality.tick(at(44), Some(&capture));
         assert_eq!(quality.level().fps, 60);
         assert!(!quality.reduced());
+    }
+
+    #[test]
+    fn narrower_limits_hold_during_an_upgrade_wait() {
+        let start = Instant::now();
+        let mut quality = VideoQuality::new(TOP, start);
+        quality.estimate(1_000_000, start, None);
+        quality.estimate(20_000_000, start, None);
+        quality.set_top(
+            Level {
+                max_width: 640,
+                max_height: 360,
+                ..TOP
+            },
+            None,
+        );
+        quality.tick(start + Duration::from_secs(1), None);
+        assert!(quality.level().max_width <= 640 && quality.level().max_height <= 360);
     }
 
     #[test]

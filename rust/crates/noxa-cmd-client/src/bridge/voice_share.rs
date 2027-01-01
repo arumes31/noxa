@@ -720,12 +720,10 @@ impl Actor {
             }
             (Some(share), Err(error)) => {
                 let again = share.again;
-                self.stop_share(slot);
-                if again {
+                self.capture_failed(slot, &error);
+                if again && !self.shares.shares.contains_key(&slot) {
                     self.stays_off(slot);
                 }
-                let (text, tone) = ended(slot, &error);
-                self.tell(title(slot), text, tone);
             }
             (None, Ok((running, _))) => {
                 tokio::task::spawn_blocking(move || running.close());
@@ -741,6 +739,8 @@ impl Actor {
         };
         let (video, wanted) = (Arc::clone(&share.video), Arc::clone(&share.wanted));
         let (outlet, notes) = (Arc::clone(&self.outlet), self.notes.clone());
+        // A reconnect reuses the source but creates a new audience flag.
+        let audience = Arc::clone(&wanted);
         let start = share.started;
         let last = Mutex::new(None::<u32>);
         let sink: SoundSink = Arc::new(move |packet: AudioPacket| {
@@ -769,7 +769,7 @@ impl Actor {
             if session.is_none() && told.is_none() {
                 return; // it has none
             }
-            if let Err(unread) = notes.send(Note::Sounding(slot, video, session, told))
+            if let Err(unread) = notes.send(Note::Sounding(slot, audience, session, told))
                 && let Note::Sounding(_, _, Some(session), _) = unread.0
             {
                 session.close();
@@ -780,12 +780,13 @@ impl Actor {
     pub(super) fn sounding(
         &mut self,
         slot: Slot,
-        video: &Arc<dyn OwnVideo>,
+        audience: &Arc<AtomicBool>,
         session: Option<Arc<dyn NativeAudioSession>>,
         told: Option<&'static str>,
     ) {
         let share = self.shares.shares.get_mut(&slot);
-        let share = share.filter(|s| Arc::ptr_eq(&s.video, video) && s.sound.is_none());
+        let share = share
+            .filter(|s| Arc::ptr_eq(&s.wanted, audience) && s.sound_asked && s.sound.is_none());
         let Some(share) = share else {
             if let Some(session) = session {
                 tokio::task::spawn_blocking(move || session.close());

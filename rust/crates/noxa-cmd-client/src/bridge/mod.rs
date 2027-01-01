@@ -123,6 +123,7 @@ enum PendingConfirmAction {
     OpenInvite(invite_links::Invite),
     /// Leaves the voice channel for a private call.
     StartCall {
+        camera: Option<Instant>,
         target: String,
         conversation: String,
     },
