@@ -815,6 +815,60 @@ pub struct RatchetConsumer {
     cancel_cv: Condvar,
     pub(crate) sticky_code: RwLock<String>,
     pub(crate) serial: Mutex<ConsumerState>,
+    pub(crate) turns: Turns,
+}
+
+/// Who goes next, sending or fetching: each takes several round trips to the
+/// server. A fetch waits for one send at most, and never goes twice in a row
+/// while a send waits.
+#[derive(Default)]
+pub(crate) struct Turns {
+    state: Mutex<TurnState>,
+    free: Condvar,
+}
+
+#[derive(Default)]
+struct TurnState {
+    busy: bool,
+    sends: usize,
+    fetches: usize,
+    fetched_last: bool,
+}
+
+pub(crate) struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    pub(crate) fn send(&self) -> Turn<'_> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.sends += 1;
+        let mut st = self
+            .free
+            .wait_while(st, |t| t.busy || (t.fetches > 0 && !t.fetched_last))
+            .unwrap_or_else(PoisonError::into_inner);
+        st.sends -= 1;
+        (st.busy, st.fetched_last) = (true, false);
+        Turn(self)
+    }
+
+    pub(crate) fn fetch(&self) -> Turn<'_> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.fetches += 1;
+        let mut st = self
+            .free
+            .wait_while(st, |t| t.busy || (t.sends > 0 && t.fetched_last))
+            .unwrap_or_else(PoisonError::into_inner);
+        st.fetches -= 1;
+        (st.busy, st.fetched_last) = (true, true);
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.busy = false;
+        self.0.free.notify_all();
+    }
 }
 
 impl RatchetConsumer {
@@ -839,6 +893,7 @@ impl RatchetConsumer {
             cancel_cv: Condvar::new(),
             sticky_code: RwLock::new(String::new()),
             serial: Mutex::new(ConsumerState::default()),
+            turns: Turns::default(),
         })
     }
 

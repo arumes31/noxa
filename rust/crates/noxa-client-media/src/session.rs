@@ -2,7 +2,7 @@
 //! through, end reasons and the delivery of media keys.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use noxa_client::e2ee::MediaKeyRequest;
 use noxa_netproto::IceServer;
@@ -101,9 +101,13 @@ pub trait MediaLink: Send + Sync + 'static {
     fn ice_servers(&self) -> impl Future<Output = Vec<IceServer>> + Send;
     /// Generation of the relay lease; 0 without managed relays.
     fn relay_generation(&self) -> impl Future<Output = Result<u64, String>> + Send;
-    /// Delivers one key control; `Err` is the failure code.
-    fn send_key(&self, request: MediaKeyRequest)
-    -> impl Future<Output = Result<(), String>> + Send;
+    /// Delivers one key control, unless `wanted` ends before its turn; `Err` is
+    /// the failure code.
+    fn send_key(
+        &self,
+        request: MediaKeyRequest,
+        wanted: Weak<()>,
+    ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 pub(crate) type KeyResult = (u64, Result<(), String>);
@@ -118,7 +122,7 @@ pub(crate) fn deliver_keys<L: MediaLink>(
     while let Some(send) = engine.poll_send() {
         let (link, results) = (Arc::clone(link), results.clone());
         tasks.spawn(async move {
-            let _ = results.send((send.id, link.send_key(send.request).await));
+            let _ = results.send((send.id, link.send_key(send.request, send.wanted).await));
         });
     }
 }
