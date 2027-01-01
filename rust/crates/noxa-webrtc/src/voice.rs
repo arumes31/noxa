@@ -86,6 +86,8 @@ struct RenegState {
     timer: Option<RenegTimerToken>,
     generation: u64,
     pending: bool,
+    /// When the first change came that no offer has told yet.
+    pending_since: Option<Instant>,
     /// The last offers, oldest first.
     sent: [Option<Instant>; RENEG_BURST],
     unanswered: u32,
@@ -803,7 +805,9 @@ impl Voice {
             if let Some(t) = s.parked_timer.take() {
                 t.stop();
             }
-            let mut delay = cfg.debounce;
+            let since = *s.pending_since.get_or_insert_with(Instant::now);
+            // Changes that keep coming must not put the offer off for ever.
+            let mut delay = (cfg.debounce).min(cfg.rate_limit.saturating_sub(since.elapsed()));
             if let Some(oldest) = s.sent[0] {
                 delay = delay.max(cfg.rate_limit.saturating_sub(oldest.elapsed()));
             }
@@ -858,6 +862,7 @@ impl Voice {
                 return;
             }
             s.pending = false;
+            s.pending_since = None;
             let wrapper = self.engine.peer_connection(client_id);
             if wrapper.is_some() {
                 s.unanswered = 1;

@@ -2758,6 +2758,25 @@ fn who_joins_and_leaves_all_the_time_stays_limited_and_the_last_state_arrives() 
 }
 
 #[test]
+fn changes_without_a_pause_do_not_put_the_offer_off() {
+    let listener = Listener::new();
+    let started = Instant::now();
+    let mut here = true;
+    while started.elapsed() < RENEG_TEST_WINDOW * 2 {
+        here = !here;
+        listener.bob(here);
+        std::thread::sleep(RENEG_TEST_DEBOUNCE / 5);
+    }
+    let first = (listener.offers.lock().unwrap().first()).map(|(at, _)| *at - started);
+    let late = RENEG_TEST_WINDOW + RENEG_TEST_DEBOUNCE * 4;
+    assert!(first.is_some_and(|after| after < late), "{first:?}");
+    listener.bob(false);
+    std::thread::sleep(RENEG_TEST_WINDOW * 2);
+    assert!(!listener.hears_bob());
+    listener.close();
+}
+
+#[test]
 fn no_second_offer_while_one_is_unanswered() {
     let listener = Listener::new();
     listener.answers.store(false, Ordering::Release);
