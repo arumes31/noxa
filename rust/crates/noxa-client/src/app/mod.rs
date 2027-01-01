@@ -48,11 +48,11 @@ use zeroize::Zeroizing;
 use crate::e2ee::{
     DeviceEventView, DeviceLinkState, DeviceLinkView, DeviceView, DeviceWarning,
     DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, E2eeDiagnostics,
-    ERR_DEVICES_UNSUPPORTED, build_cancel_device_link_request, build_confirm_device_request,
-    build_create_link_request, build_decide_device_link_request, build_device_link_view,
-    build_list_devices_request, build_signed_revoke_request, device_key_number,
-    hidden_key_revoke_error, listed_keys, mark_trusted_devices, mark_unconfirmed_devices,
-    own_device_listed, process_device_event, shared_key_revoke_error,
+    ERR_DEVICES_UNSUPPORTED, ERR_LINK_RESULT_UNKNOWN, build_cancel_device_link_request,
+    build_confirm_device_request, build_create_link_request, build_decide_device_link_request,
+    build_device_link_view, build_list_devices_request, build_signed_revoke_request,
+    device_key_number, hidden_key_revoke_error, listed_keys, mark_trusted_devices,
+    mark_unconfirmed_devices, own_device_listed, process_device_event, shared_key_revoke_error,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
@@ -1089,18 +1089,18 @@ impl App {
         &self,
         cm: &ConnManager,
         req: &DeviceRequest,
-    ) -> Result<DeviceResult, String> {
+    ) -> Result<DeviceResult, ConnError> {
         if !cm.capabilities().devices {
-            return Err(ERR_DEVICES_UNSUPPORTED.to_owned());
+            return Err(ConnError::Protocol(ERR_DEVICES_UNSUPPORTED.to_owned()));
         }
         let wait = Duration::from_secs(10);
         let frame = cm
             .request(MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, req, wait)
-            .await
-            .map_err(|e| e.to_string())?;
-        let res = decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string())?;
+            .await?;
+        let res =
+            decode::<DeviceResult>(Some(&frame)).map_err(|e| ConnError::Protocol(e.to_string()))?;
         if res.action != req.action {
-            return Err("invalid device response".to_owned());
+            return Err(ConnError::Protocol("invalid device response".to_owned()));
         }
         Ok(res)
     }
@@ -1116,7 +1116,8 @@ impl App {
         let identity = cm.identity()?;
         let res = self
             .device_request(&cm, &build_create_link_request())
-            .await?;
+            .await
+            .map_err(|e| e.to_string())?;
         build_device_link_view(&res, &identity, &cm.session_snapshot().addr, links)
     }
 
@@ -1128,7 +1129,8 @@ impl App {
     ) -> Result<(), String> {
         let cm = self.require_tab_cm(tab_id)?;
         let req = build_cancel_device_link_request(link_id);
-        self.device_request(&cm, &req).await.map(drop)
+        let res = self.device_request(&cm, &req).await;
+        res.map(drop).map_err(|e| e.to_string())
     }
 
     /// Approves or denies the device of `claim` (`DecideDeviceLinkForTab`).
@@ -1184,7 +1186,20 @@ impl App {
         if approve {
             self.forget_dm_devices(&cm, &snap.unique_id, &snap.unique_id);
         }
-        res
+        res.map_err(|e| match e {
+            // The approval went out: only an answer can say that it did not work.
+            ConnError::Timeout(_)
+            | ConnError::Closed
+            | ConnError::Io(_)
+            | ConnError::Tls(_)
+            | ConnError::Transport(_)
+            | ConnError::Protocol(_)
+                if approve =>
+            {
+                ERR_LINK_RESULT_UNKNOWN.to_owned()
+            }
+            e => e.to_string(),
+        })
     }
 
     /// Checks a device event of `tab_id` against `links` (`handleDeviceEvent`).

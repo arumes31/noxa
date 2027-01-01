@@ -13,9 +13,9 @@ use noxa_ui::{
     ANIMATION_FPS, ActiveCallState, AdminRoleEntry, AdminTab, AnimationClock, AttachmentItem,
     AuditLogEntry, BanEntry, BlockedPerson, ButtonVariant, CenterViewMode, ChannelKind,
     ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ComposerScope, ConfirmDialogState,
-    ConnectionQuality, DeliveryReceipt, DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep,
-    DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkedDeviceEntry, LocalIdentityItem,
-    MAX_TOASTS, MemberEntry, ModerationDialog, ModerationKind, ModerationRights,
+    ConnectionQuality, DEVICE_LINK_UNKNOWN, DeliveryReceipt, DeviceLinkAction, DeviceLinkOffer,
+    DeviceLinkStep, DialogState, DmConversationItem, E2eeBadgeState, Icon, LinkedDeviceEntry,
+    LocalIdentityItem, MAX_TOASTS, MemberEntry, ModerationDialog, ModerationKind, ModerationRights,
     NativeHotkeyCapture, NoxaUiShell, OwnStatus, PokeDialog, PollItem, PollOptionItem,
     PresenceStatus, ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE,
     SPEECH_CATALOG_EN, SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState,
@@ -7820,13 +7820,15 @@ fn a_new_device_is_approved_by_its_number_and_never_by_enter() {
 
     // A device asks: the window passes on the number that it shows.
     let number = "11111 22222 33333 44444 55555".to_owned();
-    state.device_link.step = DeviceLinkStep::Claimed {
-        number: number.clone(),
-        deciding: false,
-    };
+    state.device_link.step = DeviceLinkStep::claimed(number.clone());
     let lines = "11111 22222 33333 44444\n55555";
     assert!(shown(&mut state, &mut shell, lines).is_some());
     let approve = asked(DeviceLinkAction::Approve(number));
+    // Not at once: a click meant for something else approves nobody.
+    assert!(click_label(&ctx, &mut shell, &mut state, "Approve").is_empty());
+    let mut later = raw_input_sized(size.0, size.1);
+    later.time = Some(ctx.input(|i| i.time) + 1.1);
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, later, 0.5);
     assert_eq!(
         click_label(&ctx, &mut shell, &mut state, "Approve"),
         approve
@@ -7873,6 +7875,11 @@ fn a_new_device_is_approved_by_its_number_and_never_by_enter() {
     // Escape closes the window and leads back to where it was opened.
     let _ = press(&mut state, Key::Escape);
     assert_eq!(state.dialog, DialogState::Settings);
+
+    // Without an answer the window says where to look.
+    state.dialog = DialogState::DeviceLink;
+    state.device_link.step = DeviceLinkStep::Unknown;
+    assert!(shown(&mut state, &mut shell, DEVICE_LINK_UNKNOWN).is_some());
 }
 
 #[test]
