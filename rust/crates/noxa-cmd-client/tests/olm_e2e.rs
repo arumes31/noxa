@@ -328,6 +328,10 @@ async fn own_messages_carry_the_timer_of_the_chat() {
         peer: ada.clone(),
         seconds: 300,
     });
+    clients[1].send(&ada, "while pending");
+    let draft = clients[1].bridge.ui_state().active_server().unwrap();
+    assert_eq!(draft.composer_text, "while pending");
+    assert!(draft.send_error.is_some());
     until("the timer", &world.server, &mut clients, |all| {
         all.iter().all(|c| {
             c.bridge

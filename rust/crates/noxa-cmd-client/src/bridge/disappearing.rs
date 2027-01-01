@@ -38,7 +38,7 @@ pub(super) struct Disappearing {
     gone: HashSet<String>,
     timer_chat: Option<(String, String)>,
     reading_timer: bool,
-    sending_timer: bool,
+    pub(super) sending_timer: Option<(String, String)>,
     /// Chats with received messages whose time starts when they are seen.
     unseen: HashSet<(String, String)>,
     retry_at: Option<Instant>,
@@ -80,7 +80,7 @@ impl Disappearing {
             gone: HashSet::new(),
             timer_chat: None,
             reading_timer: false,
-            sending_timer: false,
+            sending_timer: None,
             unseen: HashSet::new(),
             retry_at: None,
             tx,
@@ -122,7 +122,7 @@ impl ClientUiBridge {
         if peer != current {
             return;
         }
-        if self.disappearing.sending_timer {
+        if self.disappearing.sending_timer.is_some() {
             self.push_answer_toast(
                 "Disappearing messages",
                 "A timer change is still pending. Try again in a moment.",
@@ -143,7 +143,8 @@ impl ClientUiBridge {
             return;
         };
         let notes = self.disappearing.tx.clone();
-        self.disappearing.sending_timer = self.spawn_task(async move {
+        let pending = (tab, peer.clone());
+        let started = self.spawn_task(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let notice = if seconds == 0 {
                     "Disappearing messages turned off".to_owned()
@@ -162,6 +163,7 @@ impl ClientUiBridge {
             .unwrap_or_else(|e| Err(e.to_string()));
             let _ = notes.send(Note::TimerSent(result));
         });
+        self.disappearing.sending_timer = started.then_some(pending);
     }
 
     // Read the saved timer once per open chat. Older notices can replay out of order.
@@ -209,7 +211,7 @@ impl ClientUiBridge {
                     }
                 }
                 Note::TimerSent(result) => {
-                    self.disappearing.sending_timer = false;
+                    self.disappearing.sending_timer = None;
                     self.disappearing.timer_chat = None;
                     if result.is_err() {
                         self.push_answer_toast(
