@@ -154,6 +154,14 @@ async fn a_message_is_queued_offline_only_when_the_user_says_so() {
 struct LostAnswer(Mutex<Vec<String>>);
 
 impl RatchetAppHook for LostAnswer {
+    fn check_outbox_cancelable<'a>(
+        &'a self,
+        _: &'a ConnManager,
+        _: &'a noxa_client::app::chat_tools::ChatOutboxEntry,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("may still be delivered".into()) })
+    }
+
     fn is_configured(&self, _: &ConnManager) -> bool {
         true
     }
@@ -219,6 +227,49 @@ async fn an_unconfirmed_private_message_has_one_retry_and_no_copy_in_the_compose
         .until("the message to leave", 20, |b| srv(b).outbox.is_empty())
         .await;
     assert_eq!(*hook.0.lock().unwrap(), [id.clone(), id]);
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editing_an_uncertain_message_restores_the_text_after_confirmation() {
+    let client = TestClient::with("outbox-edit", |cfg| {
+        cfg.app_config.ratchet_hook = Some(Arc::new(LostAnswer::default()));
+    });
+    let (mut client, server, _) = start_with(client).await;
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::OpenMemberDm("bob".into()));
+    client.bridge.dispatch_ui_action(UiAction::SendMessage {
+        channel_id: 0,
+        dm_id: Some("bob".into()),
+        scope: ComposerScope::Direct,
+        text: "keep me".into(),
+        reply_to_id: None,
+    });
+    let id = waiting(&mut client, OutboxState::Uncertain).await;
+    tool(
+        &mut client,
+        ChatToolAction::CancelOutbox {
+            id: id.clone(),
+            edit: true,
+        },
+    );
+    client
+        .until("confirmation", 10, |b| {
+            matches!(b.ui_state().dialog, DialogState::Confirm(_))
+        })
+        .await;
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::ConfirmDialogResult {
+            id,
+            confirmed: true,
+        });
+    client
+        .until("text restored", 10, |b| srv(b).composer_text == "keep me")
+        .await;
+    assert!(srv(&client.bridge).outbox.is_empty());
     client.close().await;
     server.stop().await;
 }

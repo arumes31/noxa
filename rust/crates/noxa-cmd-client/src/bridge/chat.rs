@@ -1572,9 +1572,9 @@ impl ClientUiBridge {
         let reply_for_task = reply_preview.clone();
         let conversation_for_task = conversation.clone();
         if !self.spawn_task(async move {
-            // The outbox takes no messages to groups. A new message does not
-            // overtake those that wait for the same place.
-            let staged = !is_group_conversation
+            // Only text waits behind earlier messages. Attachments are already uploaded.
+            let staged = delivery != Delivery::Now
+                && !is_group_conversation
                 && (to_outbox || app.outbox_waits_for(&tab_for_task, wire_scope, &target));
             let res = if staged {
                 let request = ChatOutboxRequest {

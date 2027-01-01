@@ -152,11 +152,20 @@ pub enum OutboxNotice {
 }
 
 /// A message that was given up, by its place.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutboxGivenUp {
     pub scope: String,
     pub target: String,
     pub reason: String,
+}
+
+impl std::fmt::Debug for OutboxGivenUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboxGivenUp")
+            .field("scope", &self.scope)
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why an entry did not leave.
@@ -979,8 +988,12 @@ impl App {
         cm: &ConnManager,
         store: &ChatOutboxStore,
         entries: &[ChatOutboxEntry],
-    ) -> HashMap<i64, bool> {
-        let epoch = cm.current_epoch();
+    ) -> Option<HashMap<i64, bool>> {
+        let snap = cm.session_snapshot();
+        if !snap.connected || snap.client_id.is_empty() || cm.rules_pending() {
+            return None;
+        }
+        let epoch = snap.epoch;
         let held = subscriptions_from_cm(cm);
         let path = store.path.to_string_lossy();
         let mut open = HashMap::new();
@@ -1008,6 +1021,9 @@ impl App {
                     Some((on, _, times)) if *on == epoch && *times >= OUTBOX_KEY_ASKS => {
                         open.insert(id, true);
                     }
+                    _ if ask.len() >= 4 => {
+                        open.insert(id, false);
+                    }
                     before => {
                         let times = before.filter(|(on, ..)| *on == epoch).map_or(0, |b| b.2);
                         let now = tokio::time::Instant::now();
@@ -1026,7 +1042,7 @@ impl App {
             // Without the connection the next one asks again.
             let _ = cm.write_on(epoch, MSG_CHANNEL_SUBSCRIBE, &ask).await;
         }
-        open
+        Some(open)
     }
 
     /// Lists, stages, cancels, retries, sends, or resets the outbox for `tab_id`
@@ -1066,8 +1082,9 @@ impl App {
             "stage" | "cancel" | "retry" | "send"
         );
         let result = self.change_outbox(&cm, &store, request, cancel_checked)?;
-        if changed && cm.session_snapshot().connected {
-            self.follow_outbox_channels(&cm, &store, &result.entries)
+        if changed {
+            let _ = self
+                .follow_outbox_channels(&cm, &store, &result.entries)
                 .await;
         }
         Ok(result)
@@ -1273,7 +1290,7 @@ impl App {
         } else {
             String::new()
         };
-        let channels = self.follow_outbox_channels(cm, &store, &waiting).await;
+        let channels = self.follow_outbox_channels(cm, &store, &waiting).await?;
 
         let claim = {
             let mut st = self
@@ -1397,9 +1414,18 @@ impl App {
             .outbox_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Ok(mut entries) = store.load(&st.sending)
-            && let Some(pos) = entries.iter().position(|e| e.id == entry.id)
-        {
+        let mut entries = match store.load(&st.sending) {
+            Ok(entries) => entries,
+            Err(err) => {
+                return Some(match failure {
+                    Ok(()) => OutboxNotice::SentNotSaved(err),
+                    Err(OutboxFailure::Unsure(msg)) => OutboxNotice::Unsure(msg),
+                    Err(OutboxFailure::Refused(msg)) => OutboxNotice::Refused(msg),
+                    _ => OutboxNotice::NotSaved(err),
+                });
+            }
+        };
+        if let Some(pos) = entries.iter().position(|e| e.id == entry.id) {
             let sent = failure.is_ok();
             match failure {
                 Ok(()) => {

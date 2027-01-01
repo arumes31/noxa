@@ -135,6 +135,7 @@ enum PendingConfirmAction {
     },
     /// Takes a message out of the outbox that may have arrived.
     RemoveUndelivered {
+        edit: bool,
         tab_id: String,
         id: String,
     },

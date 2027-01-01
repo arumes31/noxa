@@ -54,8 +54,8 @@ pub struct Answer {
 /// What the outbox of the open tab was last shown with.
 #[derive(Default)]
 struct Shown {
-    /// The tab, if anything was in it.
-    tab: Option<String>,
+    /// Skip repeated empty updates only while the same tab stays open.
+    empty_tab: Option<String>,
     /// Its file, and what waits under earlier certificates of the server.
     left: Option<(PathBuf, Vec<ChatOutboxEntry>)>,
 }
@@ -134,10 +134,10 @@ async fn show(app: &App, report: &Reporter, shown: &mut Shown, asked: bool) {
         .as_ref()
         .map_or(Vec::new(), |(_, left)| left.clone());
     let empty = left.is_empty() && listed.as_ref().is_ok_and(Vec::is_empty);
-    if empty && !asked && shown.tab.as_ref() != Some(&tab.id) {
+    if empty && !asked && shown.empty_tab.as_ref() == Some(&tab.id) {
         return;
     }
-    shown.tab = (!empty).then(|| tab.id.clone());
+    shown.empty_tab = empty.then(|| tab.id.clone());
     let (tab_id, left) = (tab.id, Some(left));
     report
         .send(ChatOutcome::Outbox {
@@ -204,6 +204,9 @@ impl ClientUiBridge {
             let mut items = srv.outbox.iter();
             items.find(|item| edit && item.id == id).cloned()
         });
+        if edit && item.is_none() {
+            return;
+        }
         let request = ChatOutboxRequest {
             action: "cancel".to_owned(),
             id,
@@ -268,6 +271,7 @@ impl ClientUiBridge {
                     ..Default::default()
                 });
                 let action = PendingConfirmAction::RemoveUndelivered {
+                    edit: edit.is_some(),
                     tab_id,
                     id: id.clone(),
                 };
