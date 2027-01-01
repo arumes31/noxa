@@ -46,7 +46,7 @@ test("app lifecycle owns, polls and fences the ratchet consumer across reconnect
     const keyPublished = [];
     class RatchetConsumer {
         constructor(options) { Object.assign(this, options); this.closed = false; this.drains = 0; this.sent = []; consumers.push(this); }
-        async drain() { this.drains++; return { quarantined: [{ id: "q" + consumers.indexOf(this), scope: "direct" }], full: true }; }
+        async poll() { this.drains++; return { quarantined: [{ id: "q" + consumers.indexOf(this), scope: "direct" }], full: true }; }
         // Mirrors the real consumer: every operation first runs the app's
         // assertCurrent closure, so a stale session can never transport.
         async send(intent) { this.assertCurrent(); this.sent.push(intent); return { receipt: { state: "accepted" } }; }

@@ -62,7 +62,7 @@ class DirectMessages extends EventTarget {
     attachRatchet() { return Promise.resolve(); } async showQuarantined() {} showQueued() {}
     async send() {} async devicesOf() { return { trust: "ok", devices: [] }; } async importHistory() {} close() {}
 }
-class RatchetConsumer { constructor(o) { Object.assign(this, o); } async drain() { return { quarantined: [] }; } onControl() {} async close() {} }
+class RatchetConsumer { constructor(o) { Object.assign(this, o); } async poll() { return { quarantined: [] }; } onControl() {} async close() {} }
 class Groups extends EventTarget { attachRatchet() { return Promise.resolve(); } showQuarantined() {} async refresh() {} close() {} }
 class Empty extends EventTarget { async refresh() {} close() {} async leave() {} }
 const none = () => {};
