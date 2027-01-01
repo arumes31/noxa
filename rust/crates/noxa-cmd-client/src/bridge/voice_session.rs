@@ -118,6 +118,7 @@ pub(super) enum Command {
     /// With the settings to try, which may not be saved.
     MicCheck(MicCheckCommand, Box<Settings>),
     StartCall {
+        camera: Option<Instant>,
         target: String,
         conversation: String,
     },
@@ -168,7 +169,7 @@ pub(super) enum Note {
     /// The sound of a screen, or why there is none.
     Sounding(
         Slot,
-        Arc<dyn OwnVideo>,
+        Arc<std::sync::atomic::AtomicBool>,
         Option<Arc<dyn NativeAudioSession>>,
         Option<&'static str>,
     ),
@@ -209,6 +210,7 @@ pub(super) struct VoiceStatus {
 pub(super) struct Shared {
     pub status: VoiceStatus,
     pub notices: Vec<Notice>,
+    pub pending_video: HashMap<Slot, usize>,
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -276,7 +278,15 @@ impl VoiceManager {
 
     pub(super) fn send(&self, command: Command) {
         if let Some(commands) = &self.commands {
-            let _ = commands.send(command);
+            if let Command::ShareVideo(slot, _) = &command {
+                let slot = *slot;
+                let mut shared = lock(&self.shared);
+                if commands.send(command).is_ok() {
+                    *shared.pending_video.entry(slot).or_default() += 1;
+                }
+            } else {
+                let _ = commands.send(command);
+            }
         }
     }
 
@@ -826,9 +836,10 @@ impl Actor {
             Command::RefreshDevices => self.refresh_devices(),
             Command::MicCheck(command, settings) => self.mic_check(command, settings),
             Command::StartCall {
+                camera,
                 target,
                 conversation,
-            } => self.start_call(target, conversation),
+            } => self.start_call(target, conversation, camera),
             Command::AcceptCall(id) => self.accept_call(&id),
             Command::EndCall(id) => {
                 if self.calls.id() == Some(id.as_str()) {
@@ -845,7 +856,20 @@ impl Actor {
                 self.videos.gains = gains;
                 self.sync_sources();
             }
-            Command::ShareVideo(slot, video) => self.share_video(slot, video),
+            Command::ShareVideo(slot, video) => {
+                self.share_video(slot, video);
+                self.show();
+                let mut shared = lock(&self.shared);
+                if let Some(count) = shared.pending_video.get_mut(&slot) {
+                    *count -= 1;
+                    if *count == 0 {
+                        shared.pending_video.remove(&slot);
+                    }
+                }
+                drop(shared);
+                wake_repaint(&self.repaint);
+                return;
+            }
             Command::Stop(_) => {}
         }
         self.show();
@@ -1026,6 +1050,7 @@ impl Actor {
         self.end_call(true);
         let moving = self.session.as_ref().and_then(|s| s.target.clone());
         let Some(Target::Voice(handle)) = moving else {
+            self.forget_shares();
             self.end_session();
             self.session = Some(Session::new(Place::Channel(channel)));
             self.boot();
@@ -1328,7 +1353,7 @@ impl Actor {
             }
             Note::Published(number, slot, result) => self.published(number, slot, result),
             Note::Capturing(number, slot, result) => self.capturing(number, slot, result),
-            Note::Sounding(slot, video, sound, told) => self.sounding(slot, &video, sound, told),
+            Note::Sounding(slot, wanted, sound, told) => self.sounding(slot, &wanted, sound, told),
             Note::Position(place) => {
                 if let Some(engine) = &self.engine {
                     engine.set_listener(place.as_ref().map(|p| p.0.clone()));

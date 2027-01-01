@@ -34,6 +34,7 @@ const OVER: i64 = i64::MAX;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct CallView {
+    pub camera: Option<Instant>,
     pub id: String,
     /// We are being called and have not answered.
     pub incoming: bool,
@@ -83,6 +84,8 @@ pub(super) struct CallNumber {
 pub(super) struct Calls {
     current: Option<Call>,
     starting: bool,
+    starting_camera: Option<Instant>,
+    accepted_camera: Option<(String, Instant)>,
     versions: HashMap<String, i64>,
     consent: HashSet<String>,
     /// Goes out with the next status.
@@ -141,7 +144,12 @@ impl Actor {
     }
 
     /// The user confirmed leaving the voice channel, if there was one.
-    pub(super) fn start_call(&mut self, target: String, conversation: String) {
+    pub(super) fn start_call(
+        &mut self,
+        target: String,
+        conversation: String,
+        camera: Option<Instant>,
+    ) {
         if self.calls.busy() || self.calls.starting {
             let text = "Finish your current private call first.".to_owned();
             self.tell(TITLE, text, ToastTone::Warn);
@@ -152,6 +160,7 @@ impl Actor {
             self.tell(TITLE, text, ToastTone::Warn);
             return;
         }
+        self.calls.starting_camera = camera;
         self.request_call(CallRequest {
             action: "start".to_owned(),
             target,
@@ -167,6 +176,7 @@ impl Actor {
         if !ringing || self.calls.starting || !self.calls.grant(id) {
             return;
         }
+        self.calls.starting_camera = None;
         self.request_call(CallRequest {
             action: "accept".to_owned(),
             id: id.to_owned(),
@@ -216,9 +226,11 @@ impl Actor {
             return;
         }
         self.calls.starting = false;
+        let camera = self.calls.starting_camera.take();
         match call {
             Ok(call) => {
                 if self.calls.grant(&call.id) {
+                    self.calls.accepted_camera = camera.map(|time| (call.id.clone(), time));
                     // News of this call may have come before the consent.
                     let newer = self.calls.current.as_ref().map(|c| c.session.clone());
                     self.apply_call(call);
@@ -627,6 +639,12 @@ impl Actor {
         let number = call.safety_number.as_ref();
         let number = number.filter(|n| *peers == [n.peer.clone()]);
         Some(CallView {
+            camera: self
+                .calls
+                .accepted_camera
+                .as_ref()
+                .filter(|(id, _)| id == &call.session.id)
+                .map(|(_, time)| *time),
             id: call.session.id.clone(),
             incoming: call.me().is_some_and(|me| me.state == "ringing"),
             waiting: call.accepted().count() < 2,

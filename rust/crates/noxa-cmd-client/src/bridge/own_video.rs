@@ -178,11 +178,11 @@ impl OwnScreen {
         if let Some(monitor) = &self.monitor {
             return self.capture.monitors().contains(monitor);
         }
-        // A window on another virtual desktop is not listed, but still there.
+        // A live but unlisted handle may have been reassigned to another program.
         let windows = self.capture.windows();
         let listed = windows.iter().find(|w| w.handle == self.source.window);
         self.capture.window_state(self.source.window).0
-            && listed.is_none_or(|w| Some(&w.exe) == self.exe.as_ref())
+            && listed.is_some_and(|w| Some(&w.exe) == self.exe.as_ref())
     }
 }
 
@@ -398,6 +398,9 @@ mod tests {
         assert_eq!(opened(&share_part), asked);
         assert_eq!(share_part.name(), "Part of Display 1");
         assert_eq!(share.name(), "game.exe");
+        let removed = lock(&computer.windows).pop().unwrap();
+        assert_eq!(opened(&share), CaptureError::SourceClosed);
+        lock(&computer.windows).push(removed);
         // Windows gives the number of a closed window to another one.
         lock(&computer.windows)[0].exe = "mail.exe".to_owned();
         assert_eq!(opened(&share), CaptureError::SourceClosed);
