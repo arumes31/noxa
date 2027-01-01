@@ -31,12 +31,12 @@ use cap_std::fs::Dir;
 use noxa_connectionbenchmark::BenchmarkResult;
 use noxa_netproto::{
     AvatarData, ChatSend, ClientInfoQuery, ClientInfoResponse, DEVICE_ACTION_LIST,
-    DEVICE_ACTION_REVOKE, DeviceInfo, DeviceResult, IceCandidate, IceServer, JoinChannel,
-    MSG_AVATAR_SET, MSG_CLIENT_INFO_QUERY, MSG_CLIENT_INFO_RESPONSE, MSG_DEVICE_REQUEST,
-    MSG_DEVICE_RESULT, MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER, MSG_SCREEN_SHARE,
-    MSG_SERVER_RULES_ACCEPT, MSG_VIDEO_QUALITY, MSG_WEBRTC_ANSWER, MSG_WEBRTC_OFFER,
-    MSG_WHISPER_SET, MediaControlSaved, MediaLimits, MoveClient, ServerRulesAccept, WebRTCAnswer,
-    WebRTCOffer, decode,
+    DEVICE_ACTION_REVOKE, DeviceEvent, DeviceInfo, DeviceRequest, DeviceResult, IceCandidate,
+    IceServer, JoinChannel, MSG_AVATAR_SET, MSG_CLIENT_INFO_QUERY, MSG_CLIENT_INFO_RESPONSE,
+    MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, MSG_ICE_CANDIDATE, MSG_PRIORITY_SPEAKER,
+    MSG_SCREEN_SHARE, MSG_SERVER_RULES_ACCEPT, MSG_VIDEO_QUALITY, MSG_WEBRTC_ANSWER,
+    MSG_WEBRTC_OFFER, MSG_WHISPER_SET, MediaControlSaved, MediaLimits, MoveClient,
+    ServerRulesAccept, WebRTCAnswer, WebRTCOffer, WireDecode as _, decode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,10 +46,13 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::e2ee::{
-    DeviceView, DmHistoryContextGuard, DmPendingChanges, DmTrustedDevice, E2eeDiagnostics,
-    ERR_DEVICES_UNSUPPORTED, build_confirm_device_request, build_list_devices_request,
+    DeviceEventView, DeviceLinkState, DeviceLinkView, DeviceView, DmHistoryContextGuard,
+    DmPendingChanges, DmTrustedDevice, E2eeDiagnostics, ERR_DEVICES_UNSUPPORTED,
+    build_cancel_device_link_request, build_confirm_device_request, build_create_link_request,
+    build_decide_device_link_request, build_device_link_view, build_list_devices_request,
     build_signed_revoke_request, device_key_number, hidden_key_revoke_error, listed_keys,
-    mark_trusted_devices, mark_unconfirmed_devices, own_device_listed, shared_key_revoke_error,
+    mark_trusted_devices, mark_unconfirmed_devices, own_device_listed, process_device_event,
+    shared_key_revoke_error,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
 use crate::identity::{
@@ -57,7 +60,7 @@ use crate::identity::{
     load_identity_at_strict, open_identity_backup, seal_identity_backup, stamp_identity_exported,
 };
 use crate::identity_local_data::DeletionFence;
-use crate::ratchet::{ConversationSendResult, RatchetConsumer};
+use crate::ratchet::{ConversationSendResult, RatchetConsumer, ratchet_binding_for};
 use crate::runtime::media_control::media_control;
 use crate::runtime::session_control::{join_channel_acknowledged, move_client_acknowledged};
 use crate::runtime::{
@@ -1008,6 +1011,108 @@ impl App {
         }
         res.device
             .ok_or_else(|| "invalid device response".to_owned())
+    }
+
+    async fn device_request(
+        &self,
+        cm: &ConnManager,
+        req: &DeviceRequest,
+    ) -> Result<DeviceResult, String> {
+        if !cm.capabilities().devices {
+            return Err(ERR_DEVICES_UNSUPPORTED.to_owned());
+        }
+        let wait = Duration::from_secs(10);
+        let frame = cm
+            .request(MSG_DEVICE_REQUEST, MSG_DEVICE_RESULT, req, wait)
+            .await
+            .map_err(|e| e.to_string())?;
+        let res = decode::<DeviceResult>(Some(&frame)).map_err(|e| e.to_string())?;
+        if res.action != req.action {
+            return Err("invalid device response".to_owned());
+        }
+        Ok(res)
+    }
+
+    /// Starts "PWA / Mobile login" on `tab_id` (`CreateDeviceLinkForTab`).
+    /// `links` keeps what later proves which device claimed the link.
+    pub async fn create_device_link_for_tab(
+        &self,
+        tab_id: &str,
+        links: &DeviceLinkState,
+    ) -> Result<DeviceLinkView, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        let identity = cm.identity()?;
+        let res = self
+            .device_request(&cm, &build_create_link_request())
+            .await?;
+        build_device_link_view(&res, &identity, &cm.session_snapshot().addr, links)
+    }
+
+    /// Withdraws a link that waits (`CancelDeviceLinkForTab`).
+    pub async fn cancel_device_link_for_tab(
+        &self,
+        tab_id: &str,
+        link_id: &str,
+    ) -> Result<(), String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        let req = build_cancel_device_link_request(link_id);
+        self.device_request(&cm, &req).await.map(drop)
+    }
+
+    /// Approves or denies the device of `claim` (`DecideDeviceLinkForTab`).
+    /// `number` is the one the user saw; an approval signs only its key.
+    pub async fn decide_device_link_for_tab(
+        &self,
+        tab_id: &str,
+        links: &DeviceLinkState,
+        claim: &DeviceEvent,
+        approve: bool,
+        number: &str,
+    ) -> Result<DeviceResult, String> {
+        let cm = self.require_tab_cm(tab_id)?;
+        let identity = cm.identity()?;
+        let snap = cm.session_snapshot();
+        // The pinned certificate of this server; the new device has no other
+        // source for it.
+        let binding = ratchet_binding_for(&snap.fingerprint, "").ok();
+        let req = build_decide_device_link_request(
+            links,
+            &snap.unique_id,
+            &snap.device_id,
+            &claim.link_id,
+            approve,
+            &claim.ed25519_public_key,
+            &claim.x25519_public_key,
+            number,
+            &identity,
+            binding.as_deref(),
+        )?;
+        let res = self.device_request(&cm, &req).await;
+        links.remove(&claim.link_id);
+        if approve {
+            self.forget_dm_devices(&cm, &snap.unique_id, &snap.unique_id);
+        }
+        res
+    }
+
+    /// Checks a device event of `tab_id` against `links` (`handleDeviceEvent`).
+    /// `None` for a claim that proves nothing or belongs to no open link.
+    pub fn device_event_for_tab(
+        &self,
+        tab_id: &str,
+        payload: &[u8],
+        links: &DeviceLinkState,
+    ) -> Option<DeviceEventView> {
+        let mut event = DeviceEvent::default();
+        event.wire_decode(payload).ok()?;
+        let processed = process_device_event(event, links)?;
+        if processed.forget_own_devices
+            && let Ok(cm) = self.require_tab_cm(tab_id)
+        {
+            let own = cm.session_snapshot().unique_id;
+            self.forget_dm_devices(&cm, &own, &own);
+        }
+        Some(processed.view)
     }
 
     async fn device_list(&self, cm: &ConnManager) -> Result<Vec<DeviceInfo>, String> {

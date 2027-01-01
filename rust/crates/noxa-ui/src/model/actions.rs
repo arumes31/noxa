@@ -302,6 +302,8 @@ pub enum UiAction {
         volume_pct: i32,
     },
     RevokeDevice(String),
+    /// Something done in "PWA / Mobile login".
+    DeviceLink(super::DeviceLinkAction),
 
     // Admin
     LoadAdminTab(AdminTab),
@@ -699,6 +701,7 @@ impl fmt::Debug for UiAction {
                 .field("volume_pct", volume_pct)
                 .finish(),
             Self::RevokeDevice(v) => f.debug_tuple("RevokeDevice").field(v).finish(),
+            Self::DeviceLink(v) => f.debug_tuple("DeviceLink").field(v).finish(),
             Self::LoadAdminTab(v) => f.debug_tuple("LoadAdminTab").field(v).finish(),
             Self::Roles(v) => f.debug_tuple("Roles").field(v).finish(),
             Self::SaveRolePermissions {

@@ -312,6 +312,8 @@ pub enum DialogState {
     ServerInfo,
     /// Contents in `UiState::client_info`.
     ClientInfo,
+    /// Contents in `UiState::device_link`.
+    DeviceLink,
     /// Contents in `UiState::channel_access`.
     ChannelAccess,
 }
