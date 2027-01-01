@@ -10,7 +10,9 @@ use crate::model::{
     sanitize_display_text,
 };
 use crate::theme::Theme;
-use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button, toggle_switch};
+use crate::widgets::{
+    BadgeTone, ButtonVariant, badge_pill, button, text_input_with_width, toggle_switch,
+};
 
 /// The same words as `acct.otherKey` of the web app.
 const OTHER_KEY_WARNING: &str = "Warning: the server lists another key for this device than the one \
@@ -167,6 +169,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             .iter()
             .any(|d| d.is_current && d.verified);
     let mut revoke_id = None;
+    let mut rename = draft.device_rename.take();
     let mut verify_device: Option<(String, String, String, ContactVerification)> = None;
     for dev in &draft.linked_devices {
         let safe_label = sanitize_display_text(&dev.label);
@@ -203,6 +206,9 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             {
                                 revoke_id = Some(dev.device_id.clone());
                             }
+                            if button(ui, theme, "Rename", ButtonVariant::Ghost).clicked() {
+                                rename = Some((dev.device_id.clone(), safe_label.clone()));
+                            }
                             // The number shows only in the dialog: here it could
                             // be taken for the number of this device.
                             if !safe_fp.is_empty()
@@ -224,6 +230,40 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             }
                         });
                     });
+                    if let Some((_, name)) = rename.as_mut().filter(|(id, _)| *id == dev.device_id)
+                    {
+                        let mut done = false;
+                        ui.horizontal(|ui| {
+                            let field = text_input_with_width(
+                                ui,
+                                theme,
+                                "device-name",
+                                name,
+                                "Device name",
+                                false,
+                                "Device name",
+                                260.0,
+                            );
+                            let enter =
+                                field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if button(ui, theme, "Save name", ButtonVariant::Secondary).clicked()
+                                || enter
+                            {
+                                // An unchanged name can be one with hidden digits.
+                                done = *name == safe_label;
+                                if !done {
+                                    actions.push(UiAction::RenameDevice {
+                                        device_id: dev.device_id.clone(),
+                                        name: name.clone(),
+                                    });
+                                }
+                            }
+                            done |= button(ui, theme, "Cancel", ButtonVariant::Ghost).clicked();
+                        });
+                        if done {
+                            rename = None;
+                        }
+                    }
                     if dev.other_key {
                         ui.add(
                             egui::Label::new(
@@ -236,6 +276,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             });
         ui.add_space(4.0);
     }
+    draft.device_rename = rename;
     ui.add_space(4.0);
     setting_row(
         ui,
