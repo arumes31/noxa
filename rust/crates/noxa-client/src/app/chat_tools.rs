@@ -3,7 +3,7 @@
 //! (port of `client/chat_dm_history.go`, `client/chat_outbox.go`,
 //! `client/chat_tab_layout.go`, and `client/message_tools.go`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,10 +19,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::e2ee::{
-    DmEntry, DmHistoryContext, DmHistoryHost, DmHistoryStore, DmPeer, DmSearchResult,
+    DmChange, DmEntry, DmHistoryContext, DmHistoryHost, DmHistoryStore, DmPeer, DmSearchResult,
     ERR_DM_HISTORY_CONTEXT_CHANGED, is_canonical_uuid, open_file_limited, open_scope, seal_file,
     seal_scope, sealed_attachment_size_for_plaintext,
 };
@@ -32,7 +33,10 @@ use crate::identity_local_data::{
     CHAT_TAB_LAYOUT_LABEL, ERR_IDENTITY_DELETED, chat_tab_layout_name, local_server_owner,
     local_server_scope,
 };
-use crate::ratchet::new_client_msg_id;
+use crate::ratchet::{
+    ApplyRecordResult, RATCHET_PROTOCOL, RatchetRecord, apply_ratchet_record, new_client_msg_id,
+    ratchet_pending_ref,
+};
 use crate::runtime::ConnManager;
 use crate::security::srv::canonical_server_destination;
 
@@ -615,6 +619,95 @@ impl App {
             now_unix,
             Instant::now(),
         )
+    }
+
+    /// Writes private messages, their edits and deletions from the archive of
+    /// `server` into the local log of `identity` (`projectRatchetRecords`).
+    /// Doing it again changes nothing: the archive repeats it at each start.
+    ///
+    /// Returns the keys of the messages that a deleted history keeps out and
+    /// whose text is still in the archive.
+    pub fn project_ratchet_records(
+        &self,
+        identity: &Identity,
+        server: &str,
+        records: &[RatchetRecord],
+        is_new: bool,
+    ) -> BTreeSet<String> {
+        let mut dropped = BTreeSet::new();
+        let mut by_peer: BTreeMap<&str, Vec<&RatchetRecord>> = BTreeMap::new();
+        for r in records {
+            if r.protocol == RATCHET_PROTOCOL
+                && r.scope == "direct"
+                && !r.peer.is_empty()
+                && matches!(r.purpose.as_str(), "chat" | "edit" | "delete")
+            {
+                by_peer.entry(&r.peer).or_default().push(r);
+            }
+        }
+        if by_peer.is_empty() {
+            return dropped;
+        }
+        let store = self.dm_history_dir().and_then(|dir| {
+            DmHistoryStore::for_identity(dir, identity, Arc::clone(&self.deletion_fence))
+        });
+        let store = match store {
+            Ok(store) => store,
+            Err(err) => {
+                warn!(error = %err, "private messages: no local log");
+                return dropped;
+            }
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        for (peer, records) in by_peer {
+            let path = store.path(peer).to_string_lossy().into_owned();
+            let _log = self
+                .dm_guard
+                .dm_mutex()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut log = match store.load(peer) {
+                Ok(log) => log,
+                Err(err) => {
+                    warn!(error = %err, "private messages: the local log cannot be read");
+                    continue;
+                }
+            };
+            peer.clone_into(&mut log.peer);
+            let mut changed = false;
+            for r in records {
+                let mut pending = self
+                    .dm_pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let waiting = if r.purpose == "chat" {
+                    pending.take(&path, &ratchet_pending_ref(&r.logical_id), Instant::now())
+                } else {
+                    Vec::new()
+                };
+                match apply_ratchet_record(&mut log, r, is_new, server, waiting, now) {
+                    ApplyRecordResult::Unchanged => {}
+                    ApplyRecordResult::Changed => changed = true,
+                    ApplyRecordResult::PendingChange(change) => {
+                        let reference = ratchet_pending_ref(&change.reference);
+                        let change = DmChange {
+                            reference,
+                            ..change
+                        };
+                        pending.add(&path, change, Instant::now());
+                    }
+                    ApplyRecordResult::DroppedForRedaction(key) => {
+                        dropped.insert(key);
+                    }
+                }
+            }
+            if changed && let Err(err) = store.save(log) {
+                warn!(error = %err, "private messages: the local log was not saved");
+            }
+        }
+        dropped
     }
 
     pub(crate) fn erase_cleared_archive_for_peer(&self, peer: &str) {

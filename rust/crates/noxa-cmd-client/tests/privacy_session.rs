@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use noxa_authorization::Capability;
-use noxa_client::ratchet::{RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body};
+use noxa_client::ratchet::{
+    RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body, ratchet_semantic_key,
+};
 use noxa_cmd_client::bridge::{
     BridgeAsyncOutcome, BridgeEvent, ClientUiBridge, LocalRatchetBridgeEvent,
 };
@@ -240,6 +242,77 @@ async fn private_and_group_messages_of_a_blocked_person_are_hidden_without_alert
     block(&mut client, EVE, false);
     assert_eq!(texts(&server(&client).messages), ["in the group", "hello"]);
     assert_eq!(preview(&client, EVE), "second");
+    client.close().await;
+    server_.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_in_the_log_and_in_the_archive_is_shown_once() {
+    let record = |id: &str, purpose: &str, of: &str, at: f64, text: &str| RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        key: ratchet_semantic_key(EVE, id),
+        logical_id: id.to_owned(),
+        scope: "direct".to_owned(),
+        peer: EVE.to_owned(),
+        sender: EVE.to_owned(),
+        purpose: purpose.to_owned(),
+        reference: of.to_owned(),
+        body: ratchet_chat_body(text),
+        sent_at: at,
+        ..Default::default()
+    };
+    let replay = |client: &mut TestClient, tab: &str, record: &RatchetRecord, is_new: bool| {
+        let event = LocalRatchetBridgeEvent {
+            tab_id: tab.to_owned(),
+            record: Box::new(record.clone()),
+            is_new,
+        };
+        client.bridge.local_ratchet_sender().send(event).unwrap();
+        client.bridge.drain_events();
+    };
+    let first = record("m1", "chat", "", 1_700_000_000.6, "first");
+    let second = record("m2", "chat", "", 1_700_000_010.0, "second");
+
+    let mut client = TestClient::new("log-and-archive");
+    let app = Arc::clone(client.bridge.app());
+    let me = app.active_identity().unwrap();
+    let logged = [first.clone(), second.clone()];
+    app.project_ratchet_records(&me, "server", &logged, false);
+    let (server_, tab) = client.connect(|_| {}).await;
+    client
+        .until("the local log", 15, |b| {
+            let srv = b.ui_state().active_server();
+            srv.is_some_and(|s| s.dm_conversations.iter().any(|d| d.id == EVE))
+        })
+        .await;
+    client
+        .bridge
+        .dispatch_ui_action(UiAction::SelectDmConversation(EVE.to_owned()));
+    assert_eq!(texts(&server(&client).messages), ["first", "second"]);
+
+    // The archive repeats both and has an older one that the log lost.
+    let older = record("m0", "chat", "", 1_600_000_000.0, "older");
+    for r in [&older, &first, &second] {
+        replay(&mut client, &tab, r, false);
+    }
+    let shown = ["older", "first", "second"];
+    assert_eq!(texts(&server(&client).messages), shown);
+    assert_eq!(preview(&client, EVE), "second");
+    assert_eq!(server(&client).unread_count, 0);
+
+    // Changes find the message that came from the log.
+    let edit = record("m3", "edit", "m1", 1_700_000_020.0, "first, edited");
+    replay(&mut client, &tab, &edit, true);
+    let delete = record("m4", "delete", "m2", 1_700_000_030.0, "");
+    replay(&mut client, &tab, &delete, true);
+    let shown = ["older", "first, edited"];
+    assert_eq!(texts(&server(&client).messages), shown);
+
+    // An erased record is no empty message.
+    let mut erased = record("m5", "chat", "", 1_700_000_040.0, "");
+    erased.body = br#"{"expired":true}"#.to_vec();
+    replay(&mut client, &tab, &erased, false);
+    assert_eq!(texts(&server(&client).messages), shown);
     client.close().await;
     server_.stop().await;
 }
