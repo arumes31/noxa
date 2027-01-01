@@ -13,7 +13,7 @@ use noxa_netproto::{
 use noxa_ui::{
     CenterViewMode, ChatMessageItem, ComposerScope, ConfirmDialogState, ConversationKey,
     DialogState, DmConversationItem, E2eeBadgeState, OlderMessages, ReactionChip, ReplyPreview,
-    ServerTabState, ToastTone, sanitize_display_text,
+    ServerTabState, ToastTone, sanitize_display_text, thread_root,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -31,6 +31,7 @@ use super::helpers::{
     shorten_uid,
 };
 use super::polls::poll_from_text;
+use super::saved_messages::JUMP_PAGES;
 use super::subscriptions::subscribe;
 use super::{ChatScope, ClientUiBridge, PendingConfirmAction, SentText};
 
@@ -1149,11 +1150,30 @@ impl ClientUiBridge {
         if let Some(srv) = self.ui_state.active_server_mut() {
             srv.active_thread_msg_id = Some(msg_id);
         }
-        self.push_toast(
-            "Thread",
-            &format!("Opened discussion thread for message #{msg_id}"),
-            ToastTone::Info,
-        );
+        self.thread_pages = JUMP_PAGES;
+        self.continue_thread(true);
+    }
+
+    /// Loads older pages until the first message of the open thread is there.
+    /// The history has no gaps, so all replies are loaded by then.
+    fn continue_thread(&mut self, retry: bool) {
+        let Some(srv) = self.ui_state.active_server_mut() else {
+            return;
+        };
+        let Some(open) = srv.active_thread_msg_id else {
+            return;
+        };
+        let root = thread_root(&srv.messages, open).unwrap_or(open);
+        srv.active_thread_msg_id = Some(root);
+        let more = match srv.older_messages {
+            OlderMessages::More => self.thread_pages > 0,
+            OlderMessages::Failed => retry,
+            _ => false,
+        };
+        if more && !srv.messages.iter().any(|m| m.id == root) {
+            self.thread_pages = self.thread_pages.saturating_sub(1);
+            self.action_load_older_messages();
+        }
     }
 
     pub(super) fn action_toggle_pin_message(&mut self, message_id: u64) {
@@ -1651,6 +1671,7 @@ impl ClientUiBridge {
         }
         self.mark_saved_messages();
         self.continue_jump();
+        self.continue_thread(false);
     }
 
     fn channel_message_is_encrypted(&self, tab_id: &str, msg_id: u64) -> bool {
@@ -2020,6 +2041,60 @@ mod tests {
             page(&mut bridge, 400, 400..450),
             (400, 51, OlderMessages::None)
         );
+    }
+
+    #[tokio::test]
+    async fn an_open_thread_loads_back_to_its_first_message() {
+        let host = Arc::new(crate::host::HeadlessWindowHost::default());
+        let mut bridge = ClientUiBridge::new(crate::bridge::BridgeConfig::with_host(host));
+        let key = ("a".to_owned(), ChatScope::Channel(1));
+        bridge.ui_state.servers = vec![ServerTabState {
+            tab_id: "a".to_owned(),
+            connected: true,
+            active_channel_id: 1,
+            center_mode: CenterViewMode::ChannelChat,
+            ..Default::default()
+        }];
+        bridge.ui_state.active_server_idx = 0;
+        bridge.ui_state.toasts.clear();
+        let message = |id, parent| ChatMessageItem {
+            id,
+            reply_to: Some(ReplyPreview {
+                message_id: parent,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let show = |bridge: &mut ClientUiBridge, messages, older| {
+            // As when the page asked for before has arrived.
+            bridge.channel_history_in_flight.clear();
+            bridge.scoped_messages.insert(key.clone(), messages);
+            bridge.older_messages.insert(key.clone(), older);
+            bridge.refresh_active_server_messages();
+            let srv = bridge.ui_state.active_server().unwrap();
+            (srv.active_thread_msg_id, srv.older_messages)
+        };
+        show(&mut bridge, vec![message(9, 7)], OlderMessages::More);
+        bridge.dispatch_ui_action(noxa_ui::UiAction::OpenThread(9));
+        let srv = bridge.ui_state.active_server().unwrap();
+        assert_eq!(srv.active_thread_msg_id, Some(7));
+        assert_eq!(srv.older_messages, OlderMessages::Loading);
+        assert!(bridge.ui_state.toasts.is_empty());
+
+        // A failed page is only asked for again by the user.
+        let failed = show(&mut bridge, vec![message(9, 7)], OlderMessages::Failed);
+        assert_eq!(failed, (Some(7), OlderMessages::Failed));
+        bridge.dispatch_ui_action(noxa_ui::UiAction::OpenThread(7));
+        let srv = bridge.ui_state.active_server().unwrap();
+        assert_eq!(srv.older_messages, OlderMessages::Loading);
+
+        // The next page shows that the thread starts even earlier.
+        let page = vec![message(7, 3), message(9, 7)];
+        let next = show(&mut bridge, page, OlderMessages::More);
+        assert_eq!(next, (Some(3), OlderMessages::Loading));
+        let page = vec![message(3, 0), message(7, 3), message(9, 7)];
+        let done = show(&mut bridge, page, OlderMessages::More);
+        assert_eq!(done, (Some(3), OlderMessages::More));
     }
 
     #[test]

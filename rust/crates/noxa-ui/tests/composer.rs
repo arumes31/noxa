@@ -9,7 +9,8 @@ use noxa_client::e2ee::E2eeDiagnostics;
 use noxa_ui::{
     BlockedPerson, CenterViewMode, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerPanel,
     ComposerScope, DialogState, DmConversationItem, EncryptionDetails, EncryptionDialog,
-    MemberEntry, NoxaUiShell, OlderMessages, ServerTabState, Theme, UiAction, UiState, UploadItem,
+    MemberEntry, NoxaUiShell, OlderMessages, ReplyPreview, ServerTabState, Theme, UiAction,
+    UiState, UploadItem,
 };
 
 const TOOLS: [&str; 6] = [
@@ -668,4 +669,25 @@ fn moderators_can_delete_messages_of_others_only_in_their_channels() {
     assert!(offered(2, None));
     assert!(!offered(3, None), "another channel");
     assert!(!offered(2, Some("dm-1")), "a private chat");
+}
+
+#[test]
+fn a_thread_shows_its_replies_while_the_first_message_is_missing() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    let mut reply = messages(100..101).remove(0);
+    reply.author_name = "Replier".to_owned();
+    reply.reply_to = Some(ReplyPreview {
+        message_id: 7,
+        ..Default::default()
+    });
+    screen.srv().messages = vec![reply];
+    screen.srv().active_thread_msg_id = Some(7);
+    screen.srv().older_messages = OlderMessages::Loading;
+    screen.rect("Loading the first message…");
+    screen.rect("1 reply");
+    screen.srv().older_messages = OlderMessages::Failed;
+    let retry = screen.click("Try again");
+    assert!(retry.contains(&UiAction::OpenThread(7)), "{retry:?}");
+    screen.srv().older_messages = OlderMessages::None;
+    screen.rect("The first message is not available any more.");
 }
