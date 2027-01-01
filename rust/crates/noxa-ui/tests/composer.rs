@@ -560,7 +560,10 @@ fn zen_mode_leaves_only_channels_and_voice() {
     screen.click("Zen mode");
     let zen = texts(&mut screen);
     assert!(!shows(&zen, "Attach files") && !shows(&zen, "Close room details"));
-    assert!(screen.rect("random").is_positive(), "the channels stay");
+    assert!(
+        screen.rect("Voice channel random, 0 members").is_positive(),
+        "the channels stay"
+    );
 
     screen.click("Exit zen mode");
     assert_eq!(texts(&mut screen), before);

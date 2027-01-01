@@ -2324,7 +2324,11 @@ mod tests {
                 focused,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ui| ui.text_edit_singleline(&mut String::new()).request_focus());
+            ctx.run_ui(raw, |ui| {
+                ui.text_edit_singleline(&mut String::new()).request_focus()
+            })
+            .textures_delta
+            .clear();
         };
         *repaint_ctx.lock().unwrap() = Some(ctx.clone());
         frame(true);
@@ -2406,20 +2410,28 @@ mod tests {
         }));
         let mut bridge = ClientUiBridge::new(cfg);
 
-        // Save PTT, mute, and deafen bindings -> backend has all three registered.
+        // Save bindings for all five supported actions.
         let mut saved = bridge.app().get_settings();
         saved.hotkey_ptt = "Space".to_owned();
         saved.hotkey_mute = "Ctrl+M".to_owned();
         saved.hotkey_deafen = "Ctrl+D".to_owned();
+        saved.hotkey_compact = "Ctrl+Shift+C".to_owned();
+        saved.hotkey_zen = "Ctrl+Shift+Z".to_owned();
         bridge.dispatch_ui_action(UiAction::SaveSettings(Box::new(saved)));
-        let expected: BTreeSet<String> = ["ptt", "mute_toggle", "deafen_toggle"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let expected: BTreeSet<String> = [
+            "ptt",
+            "mute_toggle",
+            "deafen_toggle",
+            "compact_toggle",
+            "zen_toggle",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         assert_eq!(
             *active.lock().unwrap_or_else(|e| e.into_inner()),
             expected,
-            "all three supported hotkeys must be registered before recording"
+            "all five supported hotkeys must be registered before recording"
         );
 
         // 1. Arm recording on Hotkeys tab -> backend unregisters all hotkeys.

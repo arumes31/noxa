@@ -540,7 +540,9 @@ mod tests {
         srv.active_dm_id = Some("g".to_owned());
         srv.center_mode = CenterViewMode::DirectMessages;
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
         *bridge.repaint_ctx.lock().unwrap() = Some(ctx);
         assert!(bridge.is_reading_dm(TAB, "g"));
         bridge.ui_state.zen_mode = true;
