@@ -918,6 +918,9 @@ async fn a_private_history_is_deleted_only_after_the_question_and_only_for_its_o
     assert_eq!((stored(BOB), stored(EVE)), (0, 1));
     assert_eq!(texts(&server(&client).messages), ["new words"]);
     assert_eq!(preview(&client, BOB), "new words");
+    let notes = &client.bridge.ui_state().notifications;
+    assert!(!notes.iter().any(|n| n.body == "old words"));
+    assert!(notes.iter().any(|n| n.body == "other chat"));
     client.close().await;
     server_.stop().await;
 }

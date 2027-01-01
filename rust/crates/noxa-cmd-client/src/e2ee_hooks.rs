@@ -1215,23 +1215,35 @@ impl HostE2eeHooks {
 
     /// Erases persisted decrypted ratchet records for `peer` in `cm`'s durable
     /// store (`eraseClearedArchive` parity).
-    pub fn erase_cleared_archive_on(&self, cm: &ConnManager, peer: &str) {
-        if peer.is_empty() {
+    pub fn erase_cleared_archive_on(&self, cm: &ConnManager, peer: &str, store: &DmHistoryStore) {
+        let Some((identity, addr, principal)) = own_account(cm) else {
+            return;
+        };
+        if peer.is_empty() || !store.belongs_to(&identity) {
             return;
         }
-        if let Some((identity, addr, principal)) = own_account(cm)
-            && let Err(err) = self
-                .unreadable
-                .hide(&self.trust, &identity, &addr, &principal, peer)
+        if let Err(err) = self
+            .unreadable
+            .hide(&self.trust, &identity, &addr, &principal, peer)
         {
             warn!(error = %err, "ratchet: the unreadable messages of a deleted chat stay");
         }
         let Some(consumer) = self.active_ratchet_consumer(cm) else {
             return;
         };
+        // The server account ID can differ from the local identity ID.
+        if consumer.namespace().principal != principal {
+            return;
+        }
         let Ok(records) = consumer.history() else {
             return;
         };
+        let Ok(log) = store.load(peer) else { return };
+        let index = noxa_client::ratchet::DmLogIndex::of(&log);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         let mut targets = BTreeSet::new();
         for r in records {
             if r.protocol != RATCHET_PROTOCOL || r.scope != "direct" || r.peer != peer {
@@ -1241,7 +1253,10 @@ impl HostE2eeHooks {
             if erased || r.purpose == DM_ACTION_DELETE {
                 continue;
             }
-            targets.insert(dm_record_key(&r));
+            let key = dm_record_key(&r);
+            if index.was_cleared(&log, &key, &r, true, now) {
+                targets.insert(key);
+            }
         }
         if !targets.is_empty()
             && let Err(err) = consumer.redact(&targets)
@@ -1658,8 +1673,8 @@ impl RatchetAppHook for HostRatchetHook {
         })
     }
 
-    fn erase_cleared_archive(&self, cm: &ConnManager, peer: &str) {
-        self.hooks.erase_cleared_archive_on(cm, peer);
+    fn erase_cleared_archive(&self, cm: &ConnManager, peer: &str, store: &DmHistoryStore) {
+        self.hooks.erase_cleared_archive_on(cm, peer, store);
     }
 
     fn consumer(&self, cm: &ConnManager) -> Option<Arc<RatchetConsumer>> {

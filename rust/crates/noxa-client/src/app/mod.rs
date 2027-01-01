@@ -206,7 +206,13 @@ pub trait RatchetAppHook: Send + Sync {
     }
     /// Erases archived ratchet message text for `peer` on `cm` after a local DM
     /// history clear (`eraseClearedArchive` in `client/ratchet_session.go`).
-    fn erase_cleared_archive(&self, _cm: &ConnManager, _peer: &str) {}
+    fn erase_cleared_archive(
+        &self,
+        _cm: &ConnManager,
+        _peer: &str,
+        _store: &crate::e2ee::DmHistoryStore,
+    ) {
+    }
     /// Handles an `"olm_pending"` server doorbell by waking or running a drain
     /// pass to fetch and decrypt pending Olm envelopes for `cm`.
     fn on_olm_pending(&self, _cm: &Arc<ConnManager>) {}

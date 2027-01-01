@@ -568,8 +568,8 @@ impl DmHistoryHost for App {
         self.active_identity()
     }
 
-    fn erase_cleared_archive(&self, peer: &str) {
-        self.erase_cleared_archive_for_peer(peer);
+    fn erase_cleared_archive(&self, peer: &str, store: &DmHistoryStore) {
+        self.erase_cleared_archive_for_peer(peer, store);
     }
 }
 
@@ -745,7 +745,7 @@ impl App {
         dropped
     }
 
-    pub(crate) fn erase_cleared_archive_for_peer(&self, peer: &str) {
+    pub(crate) fn erase_cleared_archive_for_peer(&self, peer: &str, store: &DmHistoryStore) {
         let Some(ref hook) = self.ratchet_hook else {
             return;
         };
@@ -756,7 +756,7 @@ impl App {
             managers.push(active);
         }
         for cm in managers {
-            hook.erase_cleared_archive(&cm, peer);
+            hook.erase_cleared_archive(&cm, peer, store);
         }
     }
 
@@ -768,7 +768,7 @@ impl App {
         }
         let store = self.capture_dm_history_store()?;
         store.clear_locked(self.dm_guard.dm_mutex(), peer)?;
-        self.erase_cleared_archive(peer);
+        self.erase_cleared_archive(peer, &store);
         Ok(())
     }
 

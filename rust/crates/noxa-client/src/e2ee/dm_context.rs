@@ -326,6 +326,11 @@ impl DmHistoryStore {
     }
 
     #[must_use]
+    pub fn belongs_to(&self, identity: &Identity) -> bool {
+        self.identity_key == identity.public_key
+    }
+
+    #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -658,7 +663,7 @@ pub trait DmHistoryHost: Send + Sync {
     /// otherwise active local identity).
     fn resolve_identity(&self, tab_id: &str) -> Result<Identity, String>;
     /// Optional archive-erasure hook invoked after `clear_for_context`.
-    fn erase_cleared_archive(&self, _peer: &str) {}
+    fn erase_cleared_archive(&self, _peer: &str, _store: &DmHistoryStore) {}
 }
 
 /// Enforces `client/dm_context.go` ownership capture across DM history
@@ -798,7 +803,7 @@ impl DmHistoryContextGuard {
     ) -> Result<(), String> {
         let (store, _) = self.capture(host, &owner.tab_id, Some(owner))?;
         store.clear_locked(&self.dm_mu, peer)?;
-        host.erase_cleared_archive(peer);
+        host.erase_cleared_archive(peer, &store);
         Ok(())
     }
 

@@ -1039,6 +1039,12 @@ impl ClientUiBridge {
             messages.retain(|m| !shown.contains(&m.id));
             empty = messages.is_empty();
         }
+        for &id in shown {
+            self.forget_notification(tab_id, id, true);
+        }
+        if empty {
+            self.clear_direct_toast(tab_id, peer);
+        }
         if empty
             && let Some(srv) = self.chat_tab_mut(tab_id)
             && let Some(dm) = srv.dm_conversations.iter_mut().find(|d| d.id == peer)

@@ -5130,6 +5130,8 @@ fn a_private_chat_but_no_group_offers_to_delete_its_history() {
     ctx.enable_accesskit();
     let mut shell = NoxaUiShell::default();
     let mut state = sample_workspace_state(2);
+    // The sample connection toast covers the conversation menu.
+    state.toasts.clear();
     let srv = &mut state.servers[0];
     srv.center_mode = CenterViewMode::DirectMessages;
     srv.active_dm_id = Some("dm-bob".to_owned());
