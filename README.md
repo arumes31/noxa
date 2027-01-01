@@ -39,6 +39,7 @@ The server is one Rust binary with PostgreSQL.
 
 - **Your server, your data.** Accounts, messages and files live on a machine you control; there is no central account service.
 - **Private by design.** Direct messages, private groups, calls and channel media are end-to-end encrypted; see [what is encrypted](#what-is-encrypted).
+- **Disappearing messages.** In a one-to-one desktop chat, choose **Timer** to set how long new messages from both people last. Choose **Off** to stop timing future messages.
 - **Built for groups that talk.** Low-latency Opus voice, screen sharing that keeps its frame rate in games, roles and channel permissions for communities.
 
 <a id="try-it"></a>

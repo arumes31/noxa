@@ -219,7 +219,10 @@ impl ClientUiBridge {
         if rec.purpose != "chat" {
             return;
         }
-        let (ttl, _, expired) = noxa_client::ratchet::ratchet_body_disappearing(&rec.body);
+        let (ttl, timer, expired) = noxa_client::ratchet::ratchet_body_disappearing(&rec.body);
+        if timer.is_some() && rec.scope == "direct" {
+            self.disappearing.refresh_timer(&rec.peer);
+        }
         if expired {
             // Its text was erased, there is nothing to show.
             return;

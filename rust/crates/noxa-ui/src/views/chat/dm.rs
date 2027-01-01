@@ -17,8 +17,7 @@ use crate::model::{
 };
 use crate::theme::{Theme, avatar_color_for_key};
 use crate::widgets::{
-    BadgeTone, Icon, badge_pill, icon_button_sized, inline_icon, paint_avatar, paint_icon,
-    paint_status_dot, search_input,
+    Icon, icon_button_sized, inline_icon, paint_avatar, paint_icon, paint_status_dot, search_input,
 };
 
 /// 2-Column Arctic DM View (`arctic-dm.css`: 250-300px conversation list + right bubble thread).
@@ -403,13 +402,39 @@ fn render_dm_thread_header(
                     });
 
                     render_e2ee_pill(ui, theme, dm.e2ee_state);
-                    if let Some(secs) = dm.disappearing_ttl_secs {
-                        badge_pill(
-                            ui,
-                            theme,
-                            &format!("Disappearing {secs}s"),
-                            BadgeTone::Neutral,
-                        );
+                    if !dm.is_group {
+                        let options = [
+                            (0, "Off"),
+                            (30, "30 seconds"),
+                            (300, "5 minutes"),
+                            (3600, "1 hour"),
+                            (86400, "1 day"),
+                            (604800, "1 week"),
+                        ];
+                        let label = match dm.disappearing_ttl_secs {
+                            Some(seconds) if seconds > 0 => options
+                                .iter()
+                                .find(|(value, _)| *value as u64 == seconds)
+                                .map_or_else(
+                                    || format!("Timer · {seconds}s"),
+                                    |(_, name)| format!("Timer · {name}"),
+                                ),
+                            _ => "Timer".to_owned(),
+                        };
+                        ui.menu_button(label, |ui| {
+                            ui.label("Disappearing messages");
+                            ui.label("Applies to new messages from both of you.");
+                            for (seconds, name) in options {
+                                let selected = dm.disappearing_ttl_secs == Some(seconds as u64);
+                                if ui.selectable_label(selected, name).clicked() {
+                                    actions.push(UiAction::SetDmTimer {
+                                        peer: dm.id.clone(),
+                                        seconds,
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 } else {
                     ui.label(

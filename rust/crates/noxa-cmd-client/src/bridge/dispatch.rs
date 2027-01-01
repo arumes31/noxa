@@ -589,6 +589,7 @@ impl ClientUiBridge {
             UiAction::OpenChannelAccess(channel_id) => self.action_open_channel_access(channel_id),
             UiAction::ChannelAccess(action) => self.action_channel_access(action),
             UiAction::OpenDirectMessages => self.action_open_direct_messages(),
+            UiAction::SetDmTimer { peer, seconds } => self.set_dm_timer(peer, seconds),
             UiAction::SelectDmConversation(dm_id) => self.action_select_dm_conversation(dm_id),
             UiAction::StartNewDm => self.action_start_new_dm(),
             UiAction::ToggleDetailsPanel => self.action_toggle_details_panel(already_toggled),

@@ -269,6 +269,7 @@ controls! {
     UiAction::ChannelAccess(_), UiAction::ChannelAccess(AccessAction::Check), none, Elsewhere("channel_access.rs");
     UiAction::SubmitChannelForm, UiAction::SubmitChannelForm, none, Elsewhere("channel_form.rs");
     UiAction::OpenDirectMessages, UiAction::OpenDirectMessages, none, Elsewhere("client_host_e2e.rs: wave_c1_e2ee_dm_send_receive");
+    UiAction::SetDmTimer { .. }, UiAction::SetDmTimer { peer: text("dm"), seconds: 300 }, none, Elsewhere("olm_e2e.rs");
     UiAction::SelectDmConversation(_), UiAction::SelectDmConversation(text("dm")), none, Changes("ui.servers.0.active_dm_id");
     UiAction::StartNewDm, UiAction::StartNewDm, none, Changes("ui.dialog");
     UiAction::ToggleDetailsPanel, UiAction::ToggleDetailsPanel, none, Changes("ui.servers.0.details_open");

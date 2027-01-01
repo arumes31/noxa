@@ -5109,6 +5109,26 @@ fn settings_p16_part2_search_jump_notifications_snooze_identities_and_benchmark(
     );
 }
 
+#[test]
+fn a_private_chat_timer_changes_only_that_conversation() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.toasts.clear();
+    state.servers[0].center_mode = CenterViewMode::DirectMessages;
+    click_label(&ctx, &mut shell, &mut state, "Timer · 1 hour");
+    let acts = click_label(&ctx, &mut shell, &mut state, "5 minutes");
+    assert!(acts.contains(&UiAction::SetDmTimer {
+        peer: "dm-bob".into(),
+        seconds: 300
+    }));
+    state.servers[0].dm_conversations[0].is_group = true;
+    let input = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    assert!(find_ak_node_rect(&out, "Timer · 1 hour").is_none());
+}
+
 /// Renders one frame, clicks the control named `label` and returns the actions.
 fn click_label(
     ctx: &egui::Context,

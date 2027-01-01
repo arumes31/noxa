@@ -487,7 +487,7 @@ impl HostE2eeHooks {
     }
 
     /// The local log of the private messages of `cm`'s identity.
-    fn dm_log_store(&self, cm: &ConnManager) -> Result<DmHistoryStore, String> {
+    pub(crate) fn dm_log_store(&self, cm: &ConnManager) -> Result<DmHistoryStore, String> {
         let app = self
             .app
             .lock()

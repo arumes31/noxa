@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use noxa_client::app::App;
-use noxa_client::e2ee::{DM_DISAPPEAR_SWEEP_INTERVAL, DmExpiredMessage};
+use noxa_client::e2ee::{DM_DISAPPEAR_SWEEP_INTERVAL, DmDisappearState, DmExpiredMessage};
 use noxa_client::ratchet::ratchet_semantic_key;
-use noxa_ui::ChatMessageItem;
+use noxa_ui::{CenterViewMode, ChatMessageItem, ToastTone};
 use tokio::sync::mpsc;
 
 use super::events::wake_repaint;
@@ -20,6 +20,8 @@ pub(super) const GONE: &str = "This message disappeared";
 const START_RETRY: Duration = Duration::from_secs(5);
 
 enum Note {
+    TimerRead(Option<u64>),
+    TimerSent(Result<(), String>),
     Expired {
         peer: String,
         messages: Vec<DmExpiredMessage>,
@@ -34,6 +36,9 @@ pub(super) struct Disappearing {
     /// What disappeared, by [`ratchet_semantic_key`]. Something that was still
     /// on its way to the screen must not show it again.
     gone: HashSet<String>,
+    timer_chat: Option<(String, String)>,
+    reading_timer: bool,
+    sending_timer: bool,
     /// Chats with received messages whose time starts when they are seen.
     unseen: HashSet<(String, String)>,
     retry_at: Option<Instant>,
@@ -73,6 +78,9 @@ impl Disappearing {
         }
         Self {
             gone: HashSet::new(),
+            timer_chat: None,
+            reading_timer: false,
+            sending_timer: false,
             unseen: HashSet::new(),
             retry_at: None,
             tx,
@@ -88,15 +96,129 @@ impl Disappearing {
         self.gone.insert(semantic_key);
     }
 
+    pub(super) fn refresh_timer(&mut self, peer: &str) {
+        if self.timer_chat.as_ref().is_some_and(|(_, id)| id == peer) {
+            self.timer_chat = None;
+        }
+    }
+
     pub(super) fn note_unseen(&mut self, tab_id: &str, peer: &str) {
         self.unseen.insert((tab_id.to_owned(), peer.to_owned()));
     }
 }
 
 impl ClientUiBridge {
+    fn timer_chat(&self) -> Option<(String, String)> {
+        let srv = self.ui_state.active_server()?;
+        let dm = srv.active_dm()?;
+        (srv.center_mode == CenterViewMode::DirectMessages && !dm.is_group)
+            .then(|| (srv.tab_id.clone(), dm.id.clone()))
+    }
+
+    pub(super) fn set_dm_timer(&mut self, peer: String, seconds: i64) {
+        let Some((tab, current)) = self.timer_chat() else {
+            return;
+        };
+        if peer != current {
+            return;
+        }
+        if self.disappearing.sending_timer {
+            self.push_answer_toast(
+                "Disappearing messages",
+                "A timer change is still pending. Try again in a moment.",
+                ToastTone::Warn,
+            );
+            return;
+        }
+        let consumer = self
+            .app
+            .tab_cm_by_id(&tab)
+            .and_then(|cm| self.e2ee_hooks.as_ref()?.active_ratchet_consumer(&cm));
+        let Some(consumer) = consumer else {
+            self.push_answer_toast(
+                "Disappearing messages",
+                "Wait for a secure connection and try again.",
+                ToastTone::Warn,
+            );
+            return;
+        };
+        let notes = self.disappearing.tx.clone();
+        self.disappearing.sending_timer = self.spawn_task(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let notice = if seconds == 0 {
+                    "Disappearing messages turned off".to_owned()
+                } else {
+                    format!("Disappearing messages set to {seconds} seconds")
+                };
+                DmDisappearState::set_direct_disappearing(
+                    &consumer,
+                    &peer,
+                    seconds,
+                    &notice,
+                    current_unix_ms() as f64 / 1000.0,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = notes.send(Note::TimerSent(result));
+        });
+    }
+
+    // Read the saved timer once per open chat. Older notices can replay out of order.
+    fn read_dm_timer(&mut self) {
+        let current = self.timer_chat();
+        if self.disappearing.timer_chat == current {
+            return;
+        }
+        self.disappearing.timer_chat = None;
+        if self.disappearing.reading_timer {
+            return;
+        }
+        let Some((tab, peer)) = current else { return };
+        let Some(cm) = self.app.tab_cm_by_id(&tab) else {
+            return;
+        };
+        let Some(hooks) = self.e2ee_hooks.clone() else {
+            return;
+        };
+        self.disappearing.timer_chat = Some((tab, peer.clone()));
+        let notes = self.disappearing.tx.clone();
+        self.disappearing.reading_timer = self.spawn_task(async move {
+            let ttl = tokio::task::spawn_blocking(move || {
+                let log = hooks.dm_log_store(&cm).ok()?.load(&peer).ok()?;
+                u64::try_from(log.disappearing).ok()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = notes.send(Note::TimerRead(ttl));
+        });
+    }
+
     pub(super) fn poll_disappearing(&mut self) {
+        self.read_dm_timer();
         while let Ok(note) = self.disappearing.rx.try_recv() {
             match note {
+                Note::TimerRead(ttl) => {
+                    self.disappearing.reading_timer = false;
+                    if let Some((tab, peer)) = &self.disappearing.timer_chat
+                        && let Some(srv) = self.ui_state.active_server_mut()
+                        && srv.tab_id == *tab
+                        && let Some(dm) = srv.dm_conversations.iter_mut().find(|dm| dm.id == *peer)
+                    {
+                        dm.disappearing_ttl_secs = ttl;
+                    }
+                }
+                Note::TimerSent(result) => {
+                    self.disappearing.sending_timer = false;
+                    self.disappearing.timer_chat = None;
+                    if result.is_err() {
+                        self.push_answer_toast(
+                            "Disappearing messages",
+                            "Could not confirm the timer change. Check the chat before sending.",
+                            ToastTone::Warn,
+                        );
+                    }
+                }
                 Note::Expired { peer, messages } => self.show_expired(&peer, &messages),
                 Note::NotStarted { tab_id, peer } => {
                     self.disappearing.note_unseen(&tab_id, &peer);
