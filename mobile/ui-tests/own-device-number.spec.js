@@ -74,7 +74,7 @@ for (const [name, setup] of Object.entries(cases)) test(name, async ({ page }) =
     if (setup.hidden) {
         const row = list.getByRole("listitem").filter({ hasText: "missing from the server's list" });
         await expect(row.getByRole("alert")).toContainText("still receives your private messages");
-        await expect(row.getByRole("button")).toHaveText(["Compare number", "Revoke"]);
+        await expect(row.getByRole("button")).toHaveText(["Compare number", "Sign out"]);
     }
     if (setup.signed) await expect(list.getByRole("alert")).toContainText("another key for this device");
     const otherName = setup.otherName || "Tablet";
