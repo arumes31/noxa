@@ -48,15 +48,15 @@ pub use device_revocations::{
     sync_own_revocations_on_start, sync_own_revocations_to_ratchet, without_own_revoked_devices,
 };
 pub use devices::{
-    DEVICE_ACTIVITY_INTERVAL, DeviceEventView, DeviceLinkKeys, DeviceLinkState, DeviceLinkView,
-    DeviceView, ERR_DEVICES_UNSUPPORTED, ProcessedDeviceEvent, build_activity_request,
-    build_cancel_device_link_request, build_confirm_device_request, build_create_link_request,
-    build_decide_device_link_request, build_device_link_view, build_list_devices_request,
-    build_publish_key_claim_request, build_rename_device_request, build_report_read_request,
-    build_signed_revoke_request, connected_host, device_key_number, device_label, device_link_qr,
-    hidden_key_revoke_error, listed_keys, mark_trusted_devices, mark_unconfirmed_devices,
-    own_device_listed, process_device_event, same_host, shared_key_revoke_error,
-    valid_claimed_device_keys,
+    DEVICE_ACTIVITY_INTERVAL, DEVICE_LINK_TTL, DeviceEventView, DeviceLinkKeys, DeviceLinkState,
+    DeviceLinkView, DeviceView, ERR_DEVICES_UNSUPPORTED, ERR_LINK_RESULT_UNKNOWN,
+    ProcessedDeviceEvent, build_activity_request, build_cancel_device_link_request,
+    build_confirm_device_request, build_create_link_request, build_decide_device_link_request,
+    build_device_link_view, build_list_devices_request, build_publish_key_claim_request,
+    build_rename_device_request, build_report_read_request, build_signed_revoke_request,
+    connected_host, device_key_number, device_label, device_link_qr, hidden_key_revoke_error,
+    listed_keys, mark_trusted_devices, mark_unconfirmed_devices, own_device_listed,
+    process_device_event, same_host, shared_key_revoke_error, valid_claimed_device_keys,
 };
 pub use dm_binding::{
     ERR_DEVICE_UNCONFIRMED, encrypt_failure, is_recipient_devices_stale, is_recipient_key_stale,

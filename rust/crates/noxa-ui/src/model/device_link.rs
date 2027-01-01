@@ -20,23 +20,44 @@ pub enum DeviceLinkStep {
     Creating,
     Waiting(DeviceLinkOffer),
     Expired,
-    /// A device opened the link.
+    /// A device opened the link. Starts as [`DeviceLinkStep::claimed`].
     Claimed {
         /// Calculated from the key of that device. Nothing else about the
         /// device is shown: the server could have written it.
         number: String,
         /// The decision is on its way.
         deciding: bool,
+        /// When the number appeared (UI time). Nobody compares it at once, so
+        /// a click that was meant for something else must not approve.
+        shown_at: Option<f64>,
     },
     /// A second device opened the same link, so nobody knows which is which.
     ClaimedTwice,
     /// With the name of the new device.
     Approved(String),
     Denied,
+    /// The approval went out, but no answer came back.
+    Unknown,
     /// This server has no web app.
     Unsupported,
     Failed(String),
 }
+
+impl DeviceLinkStep {
+    /// A device with this number asks, and nothing is decided yet.
+    #[must_use]
+    pub fn claimed(number: String) -> Self {
+        Self::Claimed {
+            number,
+            deciding: false,
+            shown_at: None,
+        }
+    }
+}
+
+/// For [`DeviceLinkStep::Unknown`].
+pub const DEVICE_LINK_UNKNOWN: &str = "The server did not answer, so the device may be linked or \
+    not. Check the list in Settings → Devices & E2EE Trust before you try again.";
 
 /// A link that waits for a phone. Who knows the code or the picture can open
 /// it, so `Debug` leaves them out.
@@ -45,8 +66,7 @@ pub struct DeviceLinkOffer {
     pub code: Zeroizing<String>,
     pub code_shown: bool,
     pub qr: Option<Arc<egui::ColorImage>>,
-    pub expires_at: i64,
-    pub seconds_left: i64,
+    pub seconds_left: u64,
     /// Public address of the web app, without the secret. Empty if it may not
     /// be opened.
     pub web_app: String,

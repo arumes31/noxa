@@ -36,6 +36,13 @@ use super::dm_devices::{DmTrustedDevice, parse_device_x25519};
 /// (`errDevicesUnsupported`).
 pub const ERR_DEVICES_UNSUPPORTED: &str = "this server does not support linked devices yet";
 
+/// The server did not answer an approval properly, so the device may be linked.
+pub const ERR_LINK_RESULT_UNKNOWN: &str = "the server did not say whether the device is linked";
+
+/// How long a link waits for its device. Counted from the answer, because the
+/// end that the server names is on the server's clock.
+pub const DEVICE_LINK_TTL: Duration = Duration::from_secs(120);
+
 /// Minimum spacing between desktop input-activity reports (`deviceActivityInterval`).
 pub const DEVICE_ACTIVITY_INTERVAL: Duration = Duration::from_secs(60);
 

@@ -57,6 +57,8 @@ struct Script {
     create: VecDeque<Frame>,
     /// Keeps the answer to `link_create` back until this is false.
     slow: bool,
+    /// Answers a decision with something else.
+    unclear: bool,
     /// The phone as the server lists it once it is approved.
     linked: DeviceInfo,
 }
@@ -172,6 +174,9 @@ async fn serve(mut io: ReadHalf<DuplexStream>, out: Writer, script: Arc<Mutex<Sc
             } else {
                 LINK_STATE_DENIED.to_owned()
             };
+        }
+        if req.action == DEVICE_ACTION_LINK_DECIDE && script.lock().unwrap().unclear {
+            res.action = "other".to_owned();
         }
         send(&out, &encode(MSG_DEVICE_RESULT, &res).unwrap()).await;
     }
@@ -300,11 +305,7 @@ impl Desk {
         let number = device_key_number(&phone.ed25519);
         assert_eq!(number.split(' ').count(), 12);
         self.until("the claim", |d| {
-            *d.step()
-                == DeviceLinkStep::Claimed {
-                    number: number.clone(),
-                    deciding: false,
-                }
+            *d.step() == DeviceLinkStep::claimed(number.clone())
         })
         .await;
     }
@@ -484,18 +485,62 @@ async fn the_link_ends_with_its_window() {
     })
     .await;
 
+    // Another window takes its place: the user learns that the link is gone.
+    let told = |d: &Desk, text: &str| {
+        let toasts = &d.bridge.ui_state().toasts;
+        toasts.iter().any(|t| t.body.contains(text))
+    };
+    assert!(!told(&desk, "withdrawn"));
+    desk.open().await;
+    desk.bridge.ui_state_mut().dialog = DialogState::About;
+    desk.until("the withdrawal", |d| d.withdrawn().len() == 3)
+        .await;
+    assert!(told(&desk, "another window opened"));
+    assert_eq!(desk.bridge.ui_state().dialog, DialogState::About);
+
     // The connection ends: the window closes and says why.
+    desk.bridge.ui_state_mut().dialog = DialogState::None;
     desk.open().await;
     desk.bridge.ui_state_mut().servers[0].connected = false;
     desk.bridge.drain_events();
     assert_eq!(desk.bridge.ui_state().dialog, DialogState::None);
-    let toasts = &desk.bridge.ui_state().toasts;
-    assert!(toasts.iter().any(|t| t.body.contains("left the server")));
+    assert!(told(&desk, "left the server"));
     desk.end();
 }
 
 #[tokio::test]
-async fn an_expired_code_is_renewed_and_a_server_without_the_web_app_says_so() {
+async fn an_approval_without_a_clear_answer_does_not_count_as_failed() {
+    let mut desk = Desk::new("unclear", true);
+    desk.open().await;
+    let phone = Phone::new();
+    desk.script.lock().unwrap().linked = phone.info();
+    desk.script.lock().unwrap().unclear = true;
+    desk.claimed_by(&phone, "link-1").await;
+    desk.act(DeviceLinkAction::Approve(device_key_number(&phone.ed25519)));
+    desk.until("the unknown result", |d| {
+        *d.step() == DeviceLinkStep::Unknown
+    })
+    .await;
+    // The user did approve this device.
+    let toasts = &desk.bridge.ui_state().toasts;
+    assert!(toasts.iter().all(|t| t.title != "New device"));
+
+    desk.settle().await;
+
+    // A denial that gets lost approves nobody, so it stays a plain error.
+    desk.act(DeviceLinkAction::NewCode);
+    desk.offer().await;
+    desk.claimed_by(&phone, "link-2").await;
+    desk.act(DeviceLinkAction::Deny);
+    desk.until("the error", |d| {
+        matches!(d.step(), DeviceLinkStep::Failed(_))
+    })
+    .await;
+    desk.end();
+}
+
+#[tokio::test]
+async fn a_code_is_renewed_and_a_server_without_the_web_app_says_so() {
     let mut desk = Desk::new("expiry", true);
     let refused = |text: &str| {
         let error = Error {
@@ -512,11 +557,9 @@ async fn an_expired_code_is_renewed_and_a_server_without_the_web_app_says_so() {
         refused("the limit of devices is reached"),
         refused("this server has not enabled the mobile web app"),
     ]);
-    desk.act(DeviceLinkAction::Open);
-    desk.until("the end of the code", |d| {
-        *d.step() == DeviceLinkStep::Expired
-    })
-    .await;
+    // The end that the server names is on its own clock: 120 s count from here.
+    let offer = desk.open().await;
+    assert!((100..=120).contains(&offer.seconds_left));
     desk.act(DeviceLinkAction::NewCode);
     desk.offer().await;
     assert_eq!(desk.withdrawn(), ["old"]);
