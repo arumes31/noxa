@@ -22,8 +22,8 @@ use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::e2ee::{
-    DM_HISTORY_LOG_MAX, DmChange, DmEntry, DmHistoryContext, DmHistoryHost, DmHistoryStore, DmPeer,
-    DmSearchResult, ERR_DM_HISTORY_CONTEXT_CHANGED, is_canonical_uuid, open_file_limited,
+    DM_HISTORY_LOG_MAX, DmChange, DmEntry, DmHistoryContext, DmHistoryHost, DmHistoryStore, DmLog,
+    DmPeer, DmSearchResult, ERR_DM_HISTORY_CONTEXT_CHANGED, is_canonical_uuid, open_file_limited,
     open_scope, seal_file, seal_scope, sealed_attachment_size_for_plaintext,
 };
 use crate::fs_util::{create_dir_all_mode, write_private_file_atomic};
@@ -749,12 +749,15 @@ impl DmHistoryHost for App {
 // --- App DM History, Outbox, Tab Layout & Message Tools ----------------------
 
 /// Keeps the newest [`DM_HISTORY_LOG_MAX`] messages, in the order of the log.
+/// Nothing would erase the archive of a message with a timer without its entry.
 fn drop_oldest(messages: &mut Vec<DmEntry>) {
     let excess = messages.len().saturating_sub(DM_HISTORY_LOG_MAX);
     if excess == 0 {
         return;
     }
-    let mut by_age: Vec<usize> = (0..messages.len()).collect();
+    let mut by_age: Vec<usize> = (0..messages.len())
+        .filter(|&i| messages[i].ttl == 0 || messages[i].redacted)
+        .collect();
     by_age.sort_by_key(|&i| messages[i].sent_at);
     let old: HashSet<usize> = by_age.into_iter().take(excess).collect();
     let mut i = 0;
@@ -815,8 +818,9 @@ impl App {
     /// Doing it again changes nothing: the archive repeats it at each start
     /// (`replay`).
     ///
-    /// Returns the keys of the messages that a deleted history keeps out and
-    /// whose text is still in the archive.
+    /// Returns the keys of the messages that must not be shown, because they
+    /// disappeared or a deleted history keeps them out, and whose text is still
+    /// in the archive.
     pub fn project_ratchet_records(
         &self,
         identity: &Identity,
@@ -869,6 +873,12 @@ impl App {
             let mut changed = false;
             let mut index = DmLogIndex::of(&log);
             let mut kept_out = BTreeSet::new();
+            // Disappeared messages whose text the archive still has.
+            let unerased = |log: &DmLog| {
+                let waiting = |m: &&DmEntry| m.expired && !m.redacted;
+                log.messages.iter().filter(waiting).count()
+            };
+            let before = unerased(&log);
             for r in &records {
                 let mut pending = self
                     .dm_pending
@@ -910,6 +920,34 @@ impl App {
             // An edit can come before its message, which then was kept.
             kept_out.retain(|key| !index.has(key));
             dropped.append(&mut kept_out);
+            if unerased(&log) > before {
+                // A late edit. Before the save: a running sweep must not settle it.
+                self.disappearing().bump_and_reopen_redaction();
+            }
+            let mut gone = HashSet::new();
+            for m in log
+                .messages
+                .iter()
+                .filter(|m| m.protocol == RATCHET_PROTOCOL)
+            {
+                if m.expired {
+                    gone.insert(ratchet_semantic_key(&m.from_unique_id, &m.client_msg_id));
+                } else {
+                    self.disappearing().note_disappearing(m.expires_at);
+                }
+            }
+            for r in records {
+                let message = if r.purpose == "chat" {
+                    &r.logical_id
+                } else {
+                    &r.reference
+                };
+                let key = ratchet_semantic_key(&r.sender, message);
+                let (_, _, erased) = ratchet_body_disappearing(&r.body);
+                if !erased && r.purpose != "delete" && gone.contains(&key) {
+                    dropped.insert(key);
+                }
+            }
             drop_oldest(&mut log.messages);
             if changed && let Err(err) = store.save(log) {
                 warn!(error = %err, "private messages: the local log was not saved");

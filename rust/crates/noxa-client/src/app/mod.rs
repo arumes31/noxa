@@ -11,6 +11,7 @@ pub mod chat_attachments;
 pub mod chat_tools;
 mod contact_trust;
 pub mod conversations;
+mod disappearing;
 pub mod files;
 pub mod previews;
 mod secure_recovery;
@@ -504,6 +505,7 @@ pub struct App {
 
     pub(crate) dm_guard: DmHistoryContextGuard,
     pub(crate) dm_pending: Mutex<DmPendingChanges>,
+    disappearing: disappearing::Disappearing,
     pub(crate) outbox_mu: Mutex<OutboxRuntimeState>,
     pub(crate) chat_tab_layout_mu: Mutex<()>,
     pub(crate) saved_messages_mu: Mutex<()>,
@@ -563,6 +565,7 @@ impl App {
             deletion_fence: fence,
             dm_guard,
             dm_pending: Mutex::new(DmPendingChanges::default()),
+            disappearing: Default::default(),
             outbox_mu: Mutex::new(OutboxRuntimeState::default()),
             chat_tab_layout_mu: Mutex::new(()),
             saved_messages_mu: Mutex::new(()),

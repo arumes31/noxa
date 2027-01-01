@@ -1,7 +1,7 @@
 //! Pictures shown directly in messages (`image-thumbs.js`), and how moving ones run
 //! (`chat-gif-playback.js`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -198,6 +198,10 @@ impl Pictures {
             self.entries.remove(&key);
             total -= size;
         }
+    }
+
+    pub fn forget(&mut self, ids: &HashSet<String>) {
+        self.entries.retain(|(_, id), _| !ids.contains(id));
     }
 
     pub fn forget_failures(&mut self) {

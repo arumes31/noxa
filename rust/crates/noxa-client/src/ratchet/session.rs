@@ -1306,6 +1306,7 @@ impl DmLogIndex {
             oldest: log
                 .messages
                 .iter()
+                .filter(|e| e.ttl == 0)
                 .map(|e| e.sent_at)
                 .min()
                 .filter(|_| full),
@@ -1415,6 +1416,7 @@ pub fn apply_ratchet_record(
     }
 
     if replay
+        && ratchet_body_disappearing(&r.body).0 == 0
         && index
             .oldest
             .is_some_and(|oldest| r.sent_at as i64 <= oldest)
