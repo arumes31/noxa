@@ -837,6 +837,19 @@ impl App {
         self.dm_guard.clear_for_context(self, owner, peer)
     }
 
+    /// Reject a delayed confirmation if the log changed in the meantime.
+    pub fn dm_history_clear_confirmed(
+        &self,
+        owner: &DmHistoryContext,
+        peer: &str,
+        confirmed: SystemTime,
+    ) -> Result<(), String> {
+        let (store, _) = self.dm_guard.capture(self, &owner.tab_id, Some(owner))?;
+        store.clear_before(self.dm_guard.dm_mutex(), peer, Some(confirmed))?;
+        self.erase_cleared_archive(peer, &store);
+        Ok(())
+    }
+
     // --- Outbox (`client/chat_outbox.go`) ---
 
     /// Reports supported local delivery features (`ChatDeliveryFeatures`).

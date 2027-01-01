@@ -895,6 +895,12 @@ async fn a_private_history_is_deleted_only_after_the_question_and_only_for_its_o
     let stored = |peer: &str| app.dm_history_load(peer).unwrap().len();
     let select = UiAction::SelectDmConversation(BOB.to_owned());
     client.bridge.dispatch_ui_action(select);
+    let owner = app.dm_history_context_for_tab(&tab).unwrap();
+    assert!(
+        app.dm_history_clear_confirmed(&owner, BOB, std::time::UNIX_EPOCH)
+            .is_err()
+    );
+    assert_eq!(stored(BOB), 1);
     let ask = || UiAction::ClearDmHistory(BOB.to_owned());
 
     client.bridge.dispatch_ui_action(ask());

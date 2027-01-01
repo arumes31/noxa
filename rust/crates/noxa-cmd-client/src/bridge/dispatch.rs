@@ -335,7 +335,16 @@ impl ClientUiBridge {
                 before_id,
                 result,
             } => self.outcome_channel_history_loaded(tab_id, channel_id, before_id, result),
-            BridgeAsyncOutcome::LocalDmHistoryLoaded { tab_id, result } => {
+            BridgeAsyncOutcome::LocalDmHistoryLoaded {
+                tab_id,
+                revision,
+                result,
+            } => {
+                if revision != self.dm_history_revision {
+                    self.dm_history_loaded_tabs.remove(&tab_id);
+                    self.ensure_dm_and_conversations_loaded(&tab_id);
+                    return;
+                }
                 self.outcome_local_dm_history_loaded(tab_id, result)
             }
             BridgeAsyncOutcome::ConversationsLoaded { tab_id, result } => {

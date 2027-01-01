@@ -610,11 +610,30 @@ impl DmHistoryStore {
     /// Clears a peer's stored conversation while retaining disappearing timer
     /// and `cleared_at` / `cleared_keys` tombstones (`App.dmHistoryClearWith`).
     pub fn clear_locked(&self, dm_mu: &Mutex<()>, peer: &str) -> Result<(), String> {
+        self.clear_before(dm_mu, peer, None)
+    }
+
+    pub(crate) fn clear_before(
+        &self,
+        dm_mu: &Mutex<()>,
+        peer: &str,
+        confirmed: Option<SystemTime>,
+    ) -> Result<(), String> {
         if peer.is_empty() {
             return Err("peer is required".to_owned());
         }
         let _guard = dm_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        let l = self.load(peer).unwrap_or_default();
+        let l = self.load(peer)?;
+        // A message may have arrived while the worker was waiting for the log.
+        if let Some(confirmed) = confirmed {
+            match std::fs::metadata(self.path(peer)).and_then(|m| m.modified()) {
+                Ok(changed) if changed > confirmed => {
+                    return Err("The conversation changed. Review it before deleting.".to_owned());
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+                _ => {}
+            }
+        }
         let cleared_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| (d.as_millis() as f64) / 1000.0);

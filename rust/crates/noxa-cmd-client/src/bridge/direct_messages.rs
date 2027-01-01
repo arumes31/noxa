@@ -997,6 +997,7 @@ impl ClientUiBridge {
     }
 
     pub(super) fn clear_dm_history(&mut self, owner: DmHistoryContext, peer: String, name: String) {
+        let confirmed = std::time::SystemTime::now();
         let tab_id = owner.tab_id.clone();
         let key = (tab_id.clone(), ChatScope::Dm(peer.clone()));
         let messages = self.scoped_messages.get(&key);
@@ -1004,13 +1005,14 @@ impl ClientUiBridge {
         let (app, report) = (Arc::clone(&self.app), self.reporter());
         self.spawn_task(async move {
             let target = peer.clone();
+            let confirmed_owner = owner.clone();
             let cleared = tokio::task::spawn_blocking(move || {
-                app.dm_history_clear_for_context(&owner, &target)
+                app.dm_history_clear_confirmed(&confirmed_owner, &target, confirmed)
             });
             let result = cleared.await.unwrap_or_else(|e| Err(e.to_string()));
             report
                 .send(ChatOutcome::DmHistoryCleared {
-                    tab_id,
+                    owner,
                     peer,
                     name,
                     shown,
@@ -1023,7 +1025,7 @@ impl ClientUiBridge {
     /// Messages that arrived after the confirmation stay.
     pub(super) fn outcome_dm_history_cleared(
         &mut self,
-        tab_id: &str,
+        owner: &DmHistoryContext,
         peer: &str,
         name: &str,
         shown: &[u64],
@@ -1031,6 +1033,15 @@ impl ClientUiBridge {
     ) {
         if let Err(error) = result {
             self.dm_history_not_cleared(&error);
+            return;
+        }
+        self.dm_history_revision = self.dm_history_revision.wrapping_add(1);
+        let tab_id = owner.tab_id.as_str();
+        if !self
+            .app
+            .dm_history_context_for_tab(tab_id)
+            .is_ok_and(|now| now.identity_uid == owner.identity_uid)
+        {
             return;
         }
         let key = (tab_id.to_owned(), ChatScope::Dm(peer.to_owned()));
@@ -1131,6 +1142,7 @@ impl ClientUiBridge {
             let tx_local = self.event_tx.clone();
             let repaint_local = Arc::clone(&self.repaint_ctx);
             let tid_local = tab_id.to_owned();
+            let revision = self.dm_history_revision;
             if !self.spawn_task(async move {
                 let result = tokio::task::spawn_blocking(move || {
                     let peers = app_local.dm_history_peers_for_context(&dm_ctx)?;
@@ -1148,6 +1160,7 @@ impl ClientUiBridge {
                 let _ = tx_local
                     .send(BridgeEvent::AsyncOutcome(
                         BridgeAsyncOutcome::LocalDmHistoryLoaded {
+                            revision,
                             tab_id: tid_local,
                             result,
                         },
