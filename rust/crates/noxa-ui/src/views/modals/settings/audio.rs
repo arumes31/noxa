@@ -195,6 +195,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                         let slider = ui
                             .add(
                                 egui::Slider::new(&mut s.vad_threshold, 1.0..=100.0)
+                                    .clamping(egui::SliderClamping::Edits)
                                     .show_value(false)
                                     .handle_shape(egui::style::HandleShape::Rect {
                                         aspect_ratio: 0.25,
@@ -207,6 +208,7 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             .add(
                                 egui::DragValue::new(&mut s.vad_threshold)
                                     .range(1.0..=100.0)
+                                    .clamp_existing_to_range(false)
                                     .speed(0.1)
                                     .max_decimals(1)
                                     .suffix("%"),
@@ -216,7 +218,8 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             draft.dirty = true;
                         }
                         if ui.is_rect_visible(bar) {
-                            let gate = bar.left() + bar.width() * (s.vad_threshold / 100.0) as f32;
+                            let gate = bar.left()
+                                + bar.width() * (s.vad_threshold / 100.0).clamp(0.0, 1.0) as f32;
                             let painter = ui.painter();
                             painter.rect_filled(bar, CornerRadius::same(4), c.bg_panel);
                             painter.rect_filled(

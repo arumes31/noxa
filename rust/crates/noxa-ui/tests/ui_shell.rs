@@ -1191,6 +1191,18 @@ fn vad_threshold_stays_on_1_to_100_percentage_scale_and_validates() {
         state.settings_draft.settings.vad_threshold
     );
     assert!(validate_settings(&state.settings_draft.settings).is_ok());
+    for saved in [0.0, 110.0] {
+        state.settings_draft.settings.vad_threshold = saved;
+        run_shell_frame(
+            &ctx,
+            &mut shell,
+            &mut state,
+            raw_input_sized(1280.0, 800.0),
+            0.016,
+        );
+        assert_eq!(state.settings_draft.settings.vad_threshold, saved);
+        assert!(!state.settings_draft.dirty);
+    }
 }
 
 #[test]
