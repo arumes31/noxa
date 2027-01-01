@@ -236,6 +236,19 @@ fn sample_workspace_state(message_count: usize) -> UiState {
             ptt_active: false,
             camera_on: true,
             screen_sharing: true,
+            camera_busy: false,
+            screen_busy: false,
+            live: true,
+            share: Some(noxa_ui::OwnShareStatus {
+                source: "Display 1".to_owned(),
+                width: 1920,
+                height: 1080,
+                fps: 29.7,
+                bitrate_bps: 4_200_000,
+                viewers: vec!["Ann".to_owned(), "Bob".to_owned()],
+                viewer_count: Some(3),
+                ..Default::default()
+            }),
             low_bandwidth: false,
             recording_active: true,
             safety_number: Some("12345 67890 54321".to_owned()),
@@ -3941,7 +3954,6 @@ fn p16_settings_transactional_save_validation_apply_sliders_and_device_default()
         id: "{0.0.1}.{mic}".to_owned(),
         name: "USB Studio Mic".to_owned(),
     }];
-    state.settings_draft.camera_devices = vec!["HD Webcam".to_owned()];
 
     // 1. Appearance tab: Window opacity slider, UI font size slider (accessible names),
     //    invalid accent blocks Save/Apply without closing or discarding edits.
@@ -7912,4 +7924,150 @@ fn stage_tiles_offer_show_and_dismiss_streams() {
     // A private call shows everything; there is nothing to choose.
     tile(&mut state, StreamWatch::Direct);
     assert_eq!(frame(&mut state).0, [false; 4]);
+    // Nor about what the user shows.
+    tile(&mut state, StreamWatch::Own);
+    assert_eq!(frame(&mut state).0, [false; 4]);
+}
+
+#[test]
+fn the_camera_button_waits_while_the_camera_starts() {
+    let size = (1400.0, 900.0);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.servers[0].center_mode = CenterViewMode::Stage;
+    for busy in [false, true] {
+        state.servers[0].active_call.as_mut().unwrap().camera_busy = busy;
+        let raw = raw_input_sized(size.0, size.1);
+        run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+        for button in ["Camera On", "Turn camera off"] {
+            let at = find_ak_node_rect(&out, button).expect(button).center();
+            let (_, actions) = click_at(&ctx, &mut shell, &mut state, at, size);
+            let pressed = actions.contains(&UiAction::ToggleCamera);
+            assert_eq!(pressed, !busy, "{button}, busy: {busy}");
+        }
+    }
+}
+
+#[test]
+fn the_stage_says_what_is_shared_and_lets_it_change() {
+    let size = (1400.0, 900.0);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.servers[0].center_mode = CenterViewMode::Stage;
+    let call = state.servers[0].active_call.as_ref().unwrap();
+    assert_eq!(
+        call.share.as_ref().unwrap().summary(),
+        "1920 × 1080 · 30 FPS · 4.20 Mbit/s · No sound · Watching: 3 (Ann, Bob)"
+    );
+    let raw = raw_input_sized(size.0, size.1);
+    run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+    for (button, wanted) in [
+        ("Change source or quality", UiAction::ChangeScreenShare),
+        ("Stop sharing", UiAction::ToggleScreenShare),
+    ] {
+        let at = find_ak_node_rect(&out, button).expect(button).center();
+        let (_, actions) = click_at(&ctx, &mut shell, &mut state, at, size);
+        assert!(actions.contains(&wanted), "{actions:?}");
+    }
+}
+
+#[test]
+fn the_sound_of_a_share_is_muted_for_this_user_only() {
+    let size = (1400.0, 900.0);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.servers[0].center_mode = CenterViewMode::Stage;
+    state.servers[0].video_tiles[0].volume = Some(80);
+    let raw = raw_input_sized(size.0, size.1);
+    run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let at = find_ak_node_rect(&out, "Volume of this screen share").expect("the button");
+    click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+    let at = find_ak_node_rect(&out, "Mute for me").expect("the switch");
+    let (_, actions) = click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let wanted = UiAction::Voice(noxa_ui::VoiceAction::SetShareMuted {
+        unique_id: "u-alice".to_owned(),
+        muted: true,
+    });
+    assert!(actions.contains(&wanted), "{actions:?}");
+}
+
+#[test]
+fn the_viewers_list_says_who_is_live_and_who_watches() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    let srv = &mut state.servers[0];
+    srv.center_mode = CenterViewMode::Stage;
+    srv.stage_layout = StageLayout::Theater;
+    srv.stage_side_tab = noxa_ui::StageSideTab::Viewers;
+    srv.members[0].client_id = "a".to_owned();
+    srv.members[1].client_id = "b".to_owned();
+    srv.video_tiles.truncate(1);
+    srv.video_tiles[0].id = "a|screen".to_owned();
+    srv.video_tiles[0].viewers = vec!["b".to_owned()];
+    let raw = raw_input_sized(1400.0, 900.0);
+    run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+    find_ak_node_rect(&out, "Viewers (2)").expect("everybody in the channel");
+    find_ak_node_rect(&out, "WATCHING").expect("who watches");
+}
+
+#[test]
+fn the_screen_picker_asks_for_what_was_chosen() {
+    use noxa_client::desktop::AudioMode;
+    use noxa_client_video::quality::SharePreset;
+
+    let size = (1400.0, 900.0);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.dialog = DialogState::ScreenSharePicker;
+    let call = state.servers[0].active_call.as_mut().unwrap();
+    call.screen_sharing = false;
+    let picker = &mut state.screen_share_picker;
+    picker.sources = vec![noxa_ui::ScreenShareSourceItem {
+        id: "monitor:0".to_owned(),
+        title: "Screen 1".to_owned(),
+        is_display: true,
+        width: 1920,
+        height: 1080,
+        thumbnail_rgba: Some((16, 9, vec![255; 16 * 9 * 4])),
+        ..Default::default()
+    }];
+    picker.selected_source_id = Some("monitor:0".to_owned());
+    // A whole screen has no window whose sound could be taken.
+    picker.audio = AudioMode::Application;
+    picker.quality = SharePreset::Qhd;
+    picker.ceiling = 4_000_000;
+    let raw = raw_input_sized(size.0, size.1);
+    run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let at = find_ak_node_rect(&out, "Select an area").expect("the area");
+    click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let region = state.screen_share_picker.region.clone();
+    assert!(region.is_some());
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+    let at = find_ak_node_rect(&out, "Share").expect("the button");
+    let (_, actions) = click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let wanted = UiAction::StartScreenShare {
+        source_id: "monitor:0".to_owned(),
+        audio: AudioMode::None,
+        quality: SharePreset::Qhd,
+        ceiling: 4_000_000,
+        region,
+    };
+    assert!(actions.contains(&wanted), "{actions:?}");
+    assert_eq!(state.dialog, DialogState::None);
 }

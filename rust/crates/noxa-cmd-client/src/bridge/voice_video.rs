@@ -14,7 +14,7 @@ use noxa_client_media::{Codec, ReceivedFrame, Slot};
 use noxa_client_video::quality::receiver_codecs;
 use noxa_client_video::{EncodedFrame, RgbaFrame, VideoCodec, VideoReceiver};
 use noxa_netproto::{MEDIA_E2EE_CODEC_VERSION, VideoStream, VideoStreamControl, VideoStreamResult};
-use noxa_ui::{StreamWatch, ToastTone, VideoTileKind};
+use noxa_ui::{StreamQuality, StreamWatch, ToastTone, VideoTileKind};
 use serde_json::Value;
 
 use super::events::wake_repaint;
@@ -103,6 +103,7 @@ pub(super) struct VideoView {
     pub bitrate: u64,
     /// The server has smaller versions of it to choose from.
     pub qualities: bool,
+    pub quality: StreamQuality,
     pub screen: Option<Arc<Screen>>,
 }
 
@@ -112,6 +113,8 @@ struct Stream {
     revision: u64,
     viewers: Vec<String>,
     qualities: bool,
+    /// The version the server was asked for since it is watched.
+    asked: &'static str,
     /// Of a private call: shown without asking.
     direct: bool,
     watching: bool,
@@ -137,6 +140,7 @@ impl Stream {
             revision: 0,
             viewers: Vec::new(),
             qualities: false,
+            asked: "",
             direct: false,
             watching: false,
             pending: false,
@@ -204,6 +208,7 @@ impl Stream {
             fps: self.fps,
             bitrate: self.bitrate,
             qualities: self.qualities,
+            quality: StreamQuality::Auto,
             screen: self.screen.clone(),
         }
     }
@@ -232,6 +237,29 @@ pub(super) struct Videos {
     pub shares: HashMap<String, (bool, bool)>,
     /// How loud the shared sound of each client is, 1 if absent.
     pub gains: HashMap<String, f32>,
+    /// What the user chose instead of the automatic quality.
+    choices: HashMap<Key, StreamQuality>,
+    /// The stream that is shown large.
+    pub focus: Option<Key>,
+}
+
+/// Which version of a stream to ask for. Automatic is the full size for what is
+/// read or shown large, and the middle one for the rest.
+// shortcut: nothing measures how much can be received, so a slow line is not
+// noticed; add it once the client has an estimate for the incoming side.
+fn wanted_quality(
+    choice: StreamQuality,
+    slot: Slot,
+    large: bool,
+    low_bandwidth: bool,
+) -> &'static str {
+    match choice {
+        _ if low_bandwidth => "low",
+        StreamQuality::Auto if large || slot == Slot::Screen => "high",
+        StreamQuality::High1080p60 => "high",
+        StreamQuality::Auto | StreamQuality::Medium720p60 => "mid",
+        StreamQuality::Low480p30 | StreamQuality::LowBandwidth => "low",
+    }
 }
 
 /// Hands a received video frame to its decoder.
@@ -262,6 +290,7 @@ impl Videos {
         self.wanted.clear();
         self.shares.clear();
         self.gains.clear();
+        self.choices.clear();
         self.poll_at = None;
         self.polling = false;
     }
@@ -296,7 +325,28 @@ impl Videos {
 
     pub(super) fn views(&self, now: Instant) -> Vec<VideoView> {
         let streams = self.streams.iter();
-        streams.map(|(key, s)| s.view(key, now)).collect()
+        let view = |(key, stream): (&Key, &Stream)| VideoView {
+            quality: self.choices.get(key).copied().unwrap_or_default(),
+            ..stream.view(key, now)
+        };
+        streams.map(view).collect()
+    }
+
+    /// What the server has to be asked for, each with whether the user chose it.
+    fn new_qualities(&mut self, low_bandwidth: bool) -> Vec<(Key, &'static str, bool)> {
+        let mut new = Vec::new();
+        for (key, stream) in &mut self.streams {
+            if !(stream.watching && stream.qualities) || stream.direct || stream.ended.is_some() {
+                continue;
+            }
+            let choice = self.choices.get(key).copied().unwrap_or_default();
+            let large = self.focus.as_ref() == Some(key);
+            let quality = wanted_quality(choice, key.1, large, low_bandwidth);
+            if std::mem::replace(&mut stream.asked, quality) != quality {
+                new.push((key.clone(), quality, choice != StreamQuality::Auto));
+            }
+        }
+        new
     }
 
     /// A watch the server wants to go on after a session was resumed.
@@ -397,6 +447,7 @@ impl Actor {
         for key in again {
             self.watch_again(&key);
         }
+        self.sync_qualities();
     }
 
     fn watch_again(&mut self, key: &Key) {
@@ -585,6 +636,7 @@ impl Actor {
         match result {
             Ok(active) => {
                 stream.watching = active;
+                stream.asked = "";
                 stream.alive = Instant::now();
             }
             Err(error) => {
@@ -595,24 +647,48 @@ impl Actor {
             }
         }
         self.sync_sources();
+        self.sync_qualities();
     }
 
-    pub(super) fn stream_quality(&mut self, (client, slot): &Key, quality: &'static str) {
-        let key = (client.clone(), *slot);
-        let generation = self.videos.streams.get(&key).map(|s| s.generation);
-        let (Some(generation), Some(cm)) = (generation, self.cm()) else {
+    /// The user's own choice for one stream.
+    pub(super) fn stream_quality(&mut self, key: Key, quality: StreamQuality) {
+        self.videos.choices.insert(key, quality);
+        self.sync_qualities();
+    }
+
+    /// Tells the server which version of each watched stream is wanted.
+    pub(super) fn sync_qualities(&mut self) {
+        let Some(cm) = self.cm().filter(|_| self.in_channel()) else {
             return;
         };
-        let session = self.videos.session.to_string();
-        let shared = Arc::clone(&self.shared);
-        tokio::spawn(async move {
-            let (slot, generation) = (key.1.as_str(), generation.to_string());
-            let set = set_stream_video_quality(&cm, &key.0, slot, &generation, &session, quality);
-            if let Err(error) = set.await {
-                let notice = Notice::Toast("Stream quality", error, ToastTone::Warn);
-                lock(&shared).notices.push(notice);
+        let can = cm.session_snapshot().caps.stream_video_quality;
+        let low = self.settings.low_bandwidth;
+        for (key, quality, chosen) in self.videos.new_qualities(low) {
+            if !can {
+                if chosen {
+                    let text = "This server cannot change the quality of a single stream.";
+                    let notice = Notice::Toast("Stream quality", text.to_owned(), ToastTone::Warn);
+                    lock(&self.shared).notices.push(notice);
+                }
+                continue;
             }
-        });
+            let generation = self.videos.streams.get(&key).map_or(0, |s| s.generation);
+            let session = self.videos.session.to_string();
+            let (shared, cm) = (Arc::clone(&self.shared), Arc::clone(&cm));
+            tokio::spawn(async move {
+                let (slot, generation) = (key.1.as_str(), generation.to_string());
+                let set =
+                    set_stream_video_quality(&cm, &key.0, slot, &generation, &session, quality);
+                match set.await {
+                    Err(error) if chosen => {
+                        let notice = Notice::Toast("Stream quality", error, ToastTone::Warn);
+                        lock(&shared).notices.push(notice);
+                    }
+                    Err(error) => tracing::debug!(%error, "the stream quality was not set"),
+                    Ok(()) => {}
+                }
+            });
+        }
     }
 
     fn open_screen(&mut self, key: &Key) {
@@ -883,6 +959,47 @@ pub(super) mod tests {
         actor.videos_settings_changed();
         assert_eq!(shown(&actor), [("b".to_owned(), StreamWatch::Offered)]);
         assert!(lock(&actor.videos.screens).is_empty());
+    }
+
+    #[test]
+    fn the_automatic_quality_is_full_for_screens_and_what_is_large() {
+        let mut videos = Videos::default();
+        let key = |client: &str, slot| (client.to_owned(), slot);
+        let (camera, screen) = (key("a", Slot::Cam), key("a", Slot::Screen));
+        for key in [&camera, &screen] {
+            let mut stream = Stream::new("u-a".to_owned());
+            (stream.watching, stream.qualities) = (true, true);
+            videos.streams.insert(key.clone(), stream);
+        }
+        // Only its owner chooses the size of this one.
+        let mut source = Stream::new("u-b".to_owned());
+        source.watching = true;
+        videos.streams.insert(key("b", Slot::Cam), source);
+
+        let asked = |new: Vec<(Key, &'static str, bool)>| {
+            let new = new
+                .into_iter()
+                .map(|(key, quality, by)| (key.1, quality, by));
+            new.collect::<Vec<_>>()
+        };
+        let first = asked(videos.new_qualities(false));
+        assert_eq!(
+            first,
+            [(Slot::Cam, "mid", false), (Slot::Screen, "high", false)]
+        );
+        assert!(videos.new_qualities(false).is_empty(), "asked only once");
+
+        videos.focus = Some(camera.clone());
+        assert_eq!(
+            asked(videos.new_qualities(false)),
+            [(Slot::Cam, "high", false)]
+        );
+        videos.choices.insert(screen, StreamQuality::Medium720p60);
+        assert_eq!(
+            asked(videos.new_qualities(false)),
+            [(Slot::Screen, "mid", true)]
+        );
+        assert_eq!(videos.new_qualities(true).len(), 2, "both get small");
     }
 
     #[tokio::test]

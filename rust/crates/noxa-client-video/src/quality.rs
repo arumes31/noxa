@@ -10,17 +10,22 @@ use crate::types::{CodecSupport, Support, VideoCodec};
 pub const SHARE_BITRATES: [i64; 5] = [0, 2_000_000, 4_000_000, 6_000_000, 8_000_000];
 pub const DEFAULT_SHARE_PRESET: SharePreset = SharePreset::Hd;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SharePreset {
     Balanced,
     Text,
     Motion,
+    #[default]
     Hd,
     HdMotion,
     Qhd,
     Uhd,
     Original,
-    Custom { width: i32, height: i32, fps: i32 },
+    Custom {
+        width: i32,
+        height: i32,
+        fps: i32,
+    },
 }
 
 impl SharePreset {
@@ -111,6 +116,18 @@ pub fn publication_codecs(support: &[CodecSupport], hevc: bool) -> Vec<VideoCode
         out.push(VideoCodec::H265);
     }
     if hardware(VideoCodec::H264) {
+        out.push(VideoCodec::H264);
+    }
+    out.push(VideoCodec::Vp8);
+    out
+}
+
+/// Codecs to offer for a screen, best first: as in the original client H.264 is
+/// also encoded without hardware.
+pub fn screen_codecs(support: &[CodecSupport]) -> Vec<VideoCodec> {
+    let h264 = |s: &CodecSupport| s.codec == VideoCodec::H264 && s.encode > Support::None;
+    let mut out = Vec::new();
+    if support.iter().any(h264) {
         out.push(VideoCodec::H264);
     }
     out.push(VideoCodec::Vp8);
@@ -217,6 +234,8 @@ mod tests {
         let soft = support(Support::Software, Support::Software);
         let hard = support(Support::Hardware, Support::Hardware);
         assert_eq!(publication_codecs(&soft, true), [VideoCodec::Vp8]);
+        assert_eq!(screen_codecs(&soft), [VideoCodec::H264, VideoCodec::Vp8]);
+        assert_eq!(screen_codecs(&[]), [VideoCodec::Vp8]);
         assert_eq!(
             publication_codecs(&hard, true),
             [VideoCodec::H265, VideoCodec::H264, VideoCodec::Vp8]

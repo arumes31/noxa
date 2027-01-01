@@ -16,7 +16,7 @@ use noxa_client::desktop::{
     CaptureConfig, CaptureError, CaptureStats, CapturedFrame, EncoderInfo, NativeCaptureSession,
     OverlayImage, Scene, clamp_scene,
 };
-use noxa_client_video::{EncodeSession, PictureSource, PipelineConfig};
+use noxa_client_video::{EncodeSession, PictureSource, PipelineConfig, VideoCodec};
 use windows::Graphics::Capture::GraphicsCaptureSession;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 
@@ -67,6 +67,11 @@ pub(crate) fn start(
         return Err(CaptureError::Unsupported);
     }
     let config = PipelineConfig {
+        codec: Some(if cfg.vp8 {
+            VideoCodec::Vp8
+        } else {
+            VideoCodec::H264
+        }),
         max_width: cfg.max_width,
         max_height: cfg.max_height,
         fps: cfg.fps,

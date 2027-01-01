@@ -18,15 +18,14 @@ use noxa_netproto::{
     RoleChannelResult, RoleChannelState, RoleState, ServerInfoResponse, SpokenNameData,
     WebhookResult,
 };
-use noxa_ui::{
-    ActiveCallState, ConversationKey, ReplyPreview, ScreenShareSourceItem, UpdaterPhase,
-};
+use noxa_ui::{ActiveCallState, ConversationKey, ReplyPreview, UpdaterPhase};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::channel_access::ChannelAccessOutcome;
 use super::cues::NameRequest;
 use super::own_status::StatusChange;
+use super::share_picker::ShareSources;
 use super::tabs::extract_payload_tab_id;
 use super::voice_session::VoiceManager;
 
@@ -156,7 +155,7 @@ pub enum BridgeAsyncOutcome {
         tab_id: String,
         channel_id: i64,
         prev_voice_channel_id: i64,
-        prev_active_call: Option<ActiveCallState>,
+        prev_active_call: Option<Box<ActiveCallState>>,
         voice_seq: u64,
         error: String,
     },
@@ -259,8 +258,7 @@ pub enum BridgeAsyncOutcome {
     },
     ScreenShareSourcesLoaded {
         scan_gen: u64,
-        sources: Vec<ScreenShareSourceItem>,
-        error: Option<String>,
+        found: Box<ShareSources>,
     },
     ReconnectTimerFired {
         tab_id: String,

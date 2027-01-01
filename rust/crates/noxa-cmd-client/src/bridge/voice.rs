@@ -1,30 +1,33 @@
 //! Voice channels, private calls, stage, camera, and screen share.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use noxa_client::app::ContactVerification;
-use noxa_client::desktop::{GamingOverlaySnapshot, GamingOverlaySpeaker, Source};
-use noxa_client::runtime::{set_screen_share, set_video_quality};
+use noxa_client::desktop::{AudioMode, GamingOverlaySnapshot, GamingOverlaySpeaker, Region};
+use noxa_client::runtime::set_video_quality;
 use noxa_client::settings::Settings;
 use noxa_client_audio::{ActivationMode, AudioFlow, MicCheckMode};
 use noxa_client_media::{MediaReason, Slot};
+use noxa_client_video::quality::SharePreset;
 use noxa_ui::{
-    ActiveCallState, CallConnectionPhase, CenterViewMode, ComposerScope, ConfirmDialogState,
-    DialogState, MicCheckPhase, SafetyNumberTarget, ScreenShareSourceItem, SettingsTab,
-    SpeechLocale, StageLayout, StreamQuality, StreamWatch, ToastTone, UiAction, VideoTileKind,
-    VideoTileState, VoiceAction, VoiceDiagnosticsSummary,
+    ActiveCallState, AudioDeviceItem, CallConnectionPhase, CenterViewMode, ComposerScope,
+    ConfirmDialogState, DialogState, MemberEntry, MicCheckPhase, OwnShareStatus,
+    SafetyNumberTarget, ServerTabState, SettingsTab, SpeechLocale, StageLayout, StreamQuality,
+    StreamWatch, ToastTone, UiAction, VideoTileKind, VideoTileState, VoiceAction,
+    VoiceDiagnosticsSummary,
 };
 use serde_json::Value;
 
 use super::channels::{is_own_client, member_index};
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
 use super::helpers::parse_json_payload;
+use super::own_video::{OwnCamera, OwnScreen, OwnVideo};
 use super::settings::{populate_settings_base, rebase_changed_settings_fields};
 use super::voice_session::{Command, MicCheckCommand, Notice, VoiceStatus, lock, reason_text};
-use super::voice_share::VideoSource;
+use super::voice_share::{OwnState, OwnView};
 use super::voice_video::{Key, VideoView};
 use super::{ClientUiBridge, PendingConfirmAction};
 
@@ -36,6 +39,22 @@ fn tested_settings(s: &Settings) -> (String, String, bool, bool) {
         s.playback_device_id.clone(),
         s.echo_cancellation,
         s.noise_suppression,
+    )
+}
+
+/// How long a video call may ring before its camera is forgotten.
+const CAMERA_FOR_CALL: Duration = Duration::from_secs(120);
+
+/// What an open camera depends on.
+fn camera_settings(s: &Settings) -> impl PartialEq + use<> {
+    (
+        (s.camera_device_id.clone(), s.camera_fps),
+        (
+            s.camera_background.clone(),
+            s.camera_background_scene.clone(),
+        ),
+        (s.camera_background_image.clone(), s.camera_blur_strength),
+        s.camera_mirror_preview,
     )
 }
 
@@ -306,34 +325,6 @@ impl ClientUiBridge {
         );
     }
 
-    pub(super) fn outcome_screen_share_sources_loaded(
-        &mut self,
-        scan_gen: u64,
-        sources: Vec<ScreenShareSourceItem>,
-        error: Option<String>,
-    ) {
-        let picker = &mut self.ui_state.screen_share_picker;
-        if picker.scan_gen != scan_gen {
-            return;
-        }
-        picker.loading = false;
-        picker.error = error;
-        picker.sources = sources;
-        picker.scan_gen = picker.scan_gen.wrapping_add(1);
-        if picker
-            .selected_source_id
-            .as_ref()
-            .is_none_or(|sel| !picker.sources.iter().any(|s| &s.id == sel))
-        {
-            picker.selected_source_id = picker
-                .sources
-                .iter()
-                .find(|s| s.is_display && s.primary)
-                .or_else(|| picker.sources.first())
-                .map(|s| s.id.clone());
-        }
-    }
-
     pub(super) fn action_join_voice_channel(&mut self, channel_id: i64, already_toggled: bool) {
         let Some(srv) = self.ui_state.active_server_mut() else {
             return;
@@ -438,7 +429,7 @@ impl ClientUiBridge {
                                     tab_id: tid,
                                     channel_id,
                                     prev_voice_channel_id,
-                                    prev_active_call: prev_call_for_task,
+                                    prev_active_call: prev_call_for_task.map(Box::new),
                                     voice_seq,
                                     error,
                                 },
@@ -617,59 +608,146 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_toggle_camera(&mut self) {
-        if let Some(srv) = self.ui_state.active_server_mut()
-            && let Some(call) = srv.active_call.as_mut()
-        {
-            if call.camera_on {
-                call.camera_on = false;
-            } else {
-                self.push_toast(
-                    "Camera",
-                    "Native camera capture is not connected yet (Wave 3 media engine).",
-                    ToastTone::Info,
-                );
+    /// Starts to send a camera or screen to the channel or call; `None` ends it.
+    pub fn share_video(&mut self, slot: Slot, video: Option<Arc<dyn OwnVideo>>) {
+        // Locked until the session says how it went.
+        let (busy, on) = (self.voice.active(), video.is_some());
+        let call = self.ui_state.active_server_mut();
+        if let Some(call) = call.and_then(|s| s.active_call.as_mut()) {
+            match slot {
+                Slot::Cam => (call.camera_busy, call.camera_on) = (busy, call.camera_on && on),
+                _ => (call.screen_busy, call.screen_sharing) = (busy, call.screen_sharing && on),
             }
+        }
+        if slot == Slot::Cam {
+            self.camera_for_call = None;
+        }
+        self.voice.send(Command::ShareVideo(slot, video));
+    }
+
+    fn start_camera(&mut self) {
+        let camera = OwnCamera {
+            cameras: Arc::clone(&self.cameras),
+            codecs: Arc::clone(&self.video_codecs),
+            settings: self.app.get_settings(),
+        };
+        self.camera_used = Some(camera.settings.clone());
+        self.share_video(Slot::Cam, Some(Arc::new(camera)));
+    }
+
+    /// Another camera, background or rate is used at once. What limits only
+    /// the bitrate reaches the session with the settings.
+    pub(super) fn video_settings_saved(&mut self, saved: &Settings) {
+        let call = self.ui_state.active_server();
+        let call = call.and_then(|s| s.active_call.as_ref());
+        let on = call.is_some_and(|c| c.camera_on);
+        let used = self.camera_used.as_ref();
+        if on && used.is_some_and(|u| camera_settings(u) != camera_settings(saved)) {
+            self.start_camera();
+        }
+        if self.low_bandwidth_told != saved.low_bandwidth {
+            self.tell_low_bandwidth(saved.low_bandwidth);
         }
     }
 
-    pub(super) fn action_toggle_screen_share(&mut self) {
-        let already_sharing = self
+    pub(super) fn action_toggle_camera(&mut self) {
+        let Some(call) = self
             .ui_state
             .active_server()
             .and_then(|s| s.active_call.as_ref())
-            .is_some_and(|c| c.screen_sharing);
-        if already_sharing {
-            self.dispatch_ui_action(UiAction::StopScreenShare);
+        else {
+            return;
+        };
+        if call.camera_busy {
+            return;
+        }
+        if call.camera_on {
+            self.ask_to_stop(Slot::Cam);
         } else {
-            self.ui_state.screen_share_picker.loading = true;
-            self.ui_state.screen_share_picker.error = None;
-            self.ui_state.screen_share_picker.sources.clear();
-            self.ui_state.screen_share_picker.scan_gen =
-                self.ui_state.screen_share_picker.scan_gen.wrapping_add(1);
-            self.ui_state.dialog = DialogState::ScreenSharePicker;
-            self.spawn_screen_share_source_scan();
+            self.start_camera();
         }
     }
 
-    pub(super) fn action_refresh_screen_share_sources(&mut self) {
-        self.ui_state.screen_share_picker.loading = true;
-        self.ui_state.screen_share_picker.error = None;
-        self.ui_state.screen_share_picker.sources.clear();
-        self.ui_state.screen_share_picker.scan_gen =
-            self.ui_state.screen_share_picker.scan_gen.wrapping_add(1);
-        self.spawn_screen_share_source_scan();
+    /// Nobody is cut off by a slip: with others in the channel it asks first.
+    fn ask_to_stop(&mut self, slot: Slot) {
+        let others = self.ui_state.active_server().map_or(0, |srv| {
+            let here = |m: &&noxa_ui::MemberEntry| {
+                !m.is_self && srv.voice_channel_id > 0 && m.voice_channel_id == srv.voice_channel_id
+            };
+            srv.members.iter().filter(here).count()
+        });
+        if others == 0 {
+            self.share_video(slot, None);
+            return;
+        }
+        let (title, what, confirm) = match slot {
+            Slot::Cam => ("Turn camera off?", "camera", "Turn off"),
+            _ => ("Stop sharing?", "screen share", "Stop sharing"),
+        };
+        let people = if others == 1 {
+            "1 person in your channel".to_owned()
+        } else {
+            format!("{others} people in your channel")
+        };
+        let id = format!("stop-video-{}", slot.as_str());
+        self.pending_confirm = Some((id.clone(), PendingConfirmAction::StopVideo { slot }));
+        self.ui_state.dialog = DialogState::Confirm(ConfirmDialogState {
+            id,
+            title: title.to_owned(),
+            body: format!("{people} can receive your {what}."),
+            confirm_label: confirm.to_owned(),
+            danger: false,
+            dont_ask_again: None,
+        });
     }
 
-    pub(super) fn action_start_screen_share(&mut self, source_id: String, quality: String) {
-        let label = self
+    /// Lists the cameras for the settings; no camera is opened for it.
+    pub(super) fn refresh_cameras(&mut self) {
+        let cameras = Arc::clone(&self.cameras);
+        let (shared, repaint) = (
+            Arc::clone(&self.voice.shared),
+            Arc::clone(&self.repaint_ctx),
+        );
+        let _ = self.spawn_task(async move {
+            let list = tokio::task::spawn_blocking(move || cameras.cameras()).await;
+            let list = list.unwrap_or_default().into_iter();
+            let item = |camera: noxa_client::desktop::Camera| AudioDeviceItem {
+                id: camera.id,
+                name: camera.name,
+            };
+            lock(&shared).status.ui.cameras = list.map(item).collect();
+            wake_repaint(&repaint);
+        });
+    }
+
+    pub(super) fn action_toggle_screen_share(&mut self) {
+        let call = self
             .ui_state
-            .screen_share_picker
-            .sources
-            .iter()
-            .find(|s| s.id == source_id)
-            .map(|s| s.title.clone())
-            .unwrap_or_else(|| source_id.clone());
+            .active_server()
+            .and_then(|s| s.active_call.as_ref());
+        if call.is_some_and(|c| c.screen_busy) {
+            return;
+        }
+        if call.is_some_and(|c| c.screen_sharing) {
+            self.ask_to_stop(Slot::Screen);
+        } else {
+            self.open_share_picker(false);
+        }
+    }
+
+    /// Another source, quality or sound for the running share.
+    pub(super) fn action_change_screen_share(&mut self) {
+        self.open_share_picker(true);
+    }
+
+    pub(super) fn action_start_screen_share(
+        &mut self,
+        source_id: &str,
+        audio: AudioMode,
+        quality: SharePreset,
+        ceiling: i64,
+        region: Option<Region>,
+    ) {
         if !self.native_capture.supported() {
             self.push_toast(
                 "Screen sharing",
@@ -678,48 +756,38 @@ impl ClientUiBridge {
             );
             return;
         }
-        // Do not broadcast a misleading LIVE badge (`set_screen_share(true)`)
-        // until Wave 3 wires the native WebRTC video encoder/publisher.
-        self.push_toast(
-            "Screen share source selected",
-            &format!(
-                "Selected \"{label}\" ({quality}). Live video streaming will activate once the Wave 3 WebRTC media engine is wired."
-            ),
-            ToastTone::Info,
-        );
+        let capture = Arc::clone(&self.native_capture);
+        let Some(screen) = OwnScreen::new(capture, source_id, quality, ceiling, audio, region)
+        else {
+            self.push_toast(
+                "Screen sharing",
+                "This window or screen is gone. Choose another one.",
+                ToastTone::Warn,
+            );
+            return;
+        };
+        self.remember_shared_source(source_id);
+        self.forget_share_sources();
+        self.share_video(Slot::Screen, Some(Arc::new(screen)));
     }
 
-    pub(super) fn action_stop_screen_share(&mut self) {
-        let mut tab_id = String::new();
-        if let Some(srv) = self.ui_state.active_server_mut()
-            && let Some(call) = srv.active_call.as_mut()
-        {
-            tab_id = srv.tab_id.clone();
-            call.screen_sharing = false;
+    pub(super) fn action_toggle_low_bandwidth(&mut self) {
+        let low = !lock(&self.settings_snapshot).low_bandwidth;
+        if let Err(error) = self.try_change_settings(|s| s.low_bandwidth = low) {
+            self.push_toast("Settings error", &error, ToastTone::Error);
+            return;
         }
-        if let Some(cm) = self.tab_or_active_cm(&tab_id) {
-            let _ = self.spawn_task(async move {
-                let _ = set_screen_share(&cm, false).await;
-            });
-        }
+        self.tell_low_bandwidth(low);
     }
 
-    pub(super) fn action_toggle_low_bandwidth(&mut self, already_toggled: bool) {
-        let mut low = false;
-        let mut tab_id = String::new();
-        if let Some(srv) = self.ui_state.active_server_mut()
-            && let Some(call) = srv.active_call.as_mut()
-        {
-            tab_id = srv.tab_id.clone();
-            if !already_toggled {
-                call.low_bandwidth = !call.low_bandwidth;
-            }
-            low = call.low_bandwidth;
-        }
-        if let Some(cm) = self.tab_or_active_cm(&tab_id) {
-            let q = if low { "low" } else { "high" };
+    /// The pictures of the others; the session limits the own camera itself.
+    fn tell_low_bandwidth(&mut self, low: bool) {
+        self.low_bandwidth_told = low;
+        let tab_id = self.ui_state.active_server().map(|s| s.tab_id.clone());
+        if let Some(cm) = self.tab_or_active_cm(&tab_id.unwrap_or_default()) {
+            let quality = if low { "low" } else { "high" };
             let _ = self.spawn_task(async move {
-                if let Err(error) = set_video_quality(&cm, q).await {
+                if let Err(error) = set_video_quality(&cm, quality).await {
                     tracing::warn!(%error, "the video quality was not set");
                 }
             });
@@ -803,6 +871,7 @@ impl ClientUiBridge {
             .and_then(|s| s.active_call.as_ref())
             .is_some_and(|c| c.call_id == call_id && c.incoming_ringing);
         if ringing {
+            self.camera_for_call = None;
             self.leave_for_call(PendingConfirmAction::AcceptCall { call_id });
         }
     }
@@ -820,13 +889,11 @@ impl ClientUiBridge {
             Some(d) if !d.peer_uid.is_empty() => (d.peer_uid.clone(), String::new()),
             _ => (peer_uid, String::new()),
         };
-        if video {
-            self.push_toast(
-                "Video call",
-                "The camera is not available yet, so this is a voice call.",
-                ToastTone::Info,
-            );
-        }
+        let busy = self.ui_state.active_server().is_some_and(|s| {
+            let call = s.active_call.as_ref();
+            call.is_some_and(|c| c.is_private_call)
+        });
+        self.camera_for_call = (video && !busy).then(Instant::now);
         self.leave_for_call(PendingConfirmAction::StartCall {
             target,
             conversation,
@@ -913,12 +980,6 @@ impl ClientUiBridge {
         {
             tile.quality = quality;
         }
-        let quality = match quality {
-            StreamQuality::Auto => "default",
-            StreamQuality::High1080p60 => "high",
-            StreamQuality::Medium720p60 => "mid",
-            StreamQuality::Low480p30 | StreamQuality::LowBandwidth => "low",
-        };
         if let Some(key) = stream_of(&tile_id) {
             self.voice.send(Command::StreamQuality(key, quality));
         }
@@ -1144,23 +1205,19 @@ impl ClientUiBridge {
                 return;
             }
             VoiceAction::SetUserVolume { unique_id, percent } => {
-                let percent = percent.clamp(0, 200);
-                self.change_user(move |s| {
-                    if percent == 100 {
-                        s.user_volumes.remove(&unique_id);
-                    } else {
-                        s.user_volumes.insert(unique_id.clone(), percent);
-                    }
-                });
+                self.change_user(|s| set_volume(&mut s.user_volumes, &unique_id, percent));
                 return;
             }
             VoiceAction::SetUserMuted { unique_id, muted } => {
-                self.change_user(move |s| {
-                    s.muted_users.retain(|id| *id != unique_id);
-                    if muted {
-                        s.muted_users.push(unique_id.clone());
-                    }
-                });
+                self.change_user(|s| set_listed(&mut s.muted_users, &unique_id, muted));
+                return;
+            }
+            VoiceAction::SetShareVolume { unique_id, percent } => {
+                self.change_user(|s| set_volume(&mut s.user_share_volumes, &unique_id, percent));
+                return;
+            }
+            VoiceAction::SetShareMuted { unique_id, muted } => {
+                self.change_user(|s| set_listed(&mut s.muted_share_users, &unique_id, muted));
                 return;
             }
         };
@@ -1269,6 +1326,7 @@ impl ClientUiBridge {
         }
         self.show_private_call(&status);
         self.show_channel_call();
+        let low_bandwidth = lock(&self.settings_snapshot).low_bandwidth;
         for srv in &mut self.ui_state.servers {
             let audio = self.tab_muted_fallback.get(&srv.tab_id);
             let Some(call) = &mut srv.active_call else {
@@ -1276,6 +1334,13 @@ impl ClientUiBridge {
             };
             // Shown is what the microphone does, not what was wished for.
             call.ptt_active = srv.tab_id == status.tab && status.push_to_talk;
+            call.low_bandwidth = low_bandwidth;
+            let own = if srv.tab_id == status.tab {
+                &status.own[..]
+            } else {
+                &[]
+            };
+            show_own_state(call, own, &srv.members);
             if let Some((muted, deafened)) = audio {
                 (call.mic_muted, call.deafened) = (*muted, *deafened);
             }
@@ -1346,32 +1411,69 @@ impl ClientUiBridge {
             }
         }
         self.show_videos(&status);
+        self.camera_of_video_call(&status);
         self.ui_state.voice = status.ui;
         if changed {
             self.sync_voice_controllers();
         }
     }
 
-    /// Starts to send a camera or screen to the channel or call; `None` ends it.
-    pub fn share_video(&self, slot: Slot, source: Option<VideoSource>) {
-        self.voice.send(Command::ShareVideo(slot, source));
+    /// Who started a video call sees the camera start once it is answered.
+    fn camera_of_video_call(&mut self, status: &VoiceStatus) {
+        let Some(asked) = self.camera_for_call else {
+            return;
+        };
+        if asked.elapsed() > CAMERA_FOR_CALL {
+            self.camera_for_call = None;
+        } else if status
+            .call
+            .as_ref()
+            .is_some_and(|c| !c.incoming && !c.waiting)
+            && status.phase != CallConnectionPhase::Connecting
+        {
+            self.start_camera();
+        }
     }
 
-    /// The cameras and screens of the others, and which of them are looked at.
+    /// All cameras and screens, and which of them are looked at.
     fn show_videos(&mut self, status: &VoiceStatus) {
         let window = !self.host.is_hidden() && !self.host.is_minimized();
         let active = self.ui_state.active_server().map(|s| s.tab_id.clone());
-        let mut gains = HashMap::new();
+        let (mut gains, mut focus) = (HashMap::new(), None);
+        let settings = lock(&self.settings_snapshot);
         for srv in &mut self.ui_state.servers {
             let here = srv.tab_id == status.tab;
             if !here && srv.video_tiles.is_empty() {
                 continue;
             }
             let videos = if here { &status.videos[..] } else { &[] };
+            let own = if here { &status.own[..] } else { &[] };
             let visible = window
                 && active.as_ref() == Some(&srv.tab_id)
                 && srv.center_mode == CenterViewMode::Stage;
             let mut old = std::mem::take(&mut srv.video_tiles);
+            for view in own {
+                let id = stream_id(&view.client, view.kind);
+                let known = old.iter_mut().find(|t| t.id == id).map(std::mem::take);
+                let known = known.unwrap_or_default();
+                view.picture.show(known.shown.filter(|_| visible));
+                let me = srv.members.iter().find(|m| m.is_self);
+                srv.video_tiles.push(VideoTileState {
+                    id,
+                    owner_uid: me.map(|m| m.unique_id.clone()).unwrap_or_default(),
+                    owner_name: me.map_or_else(|| srv.nickname.clone(), |m| m.nickname.clone()),
+                    kind: view.kind,
+                    is_live: view.state == OwnState::Live,
+                    watch: StreamWatch::Own,
+                    notice: view.notice.to_owned(),
+                    viewers: view.viewers.clone(),
+                    height: view.sending.height,
+                    fps: view.sending.fps,
+                    bitrate_bps: view.sending.bitrate,
+                    picture: view.picture.picture(),
+                    ..known
+                });
+            }
             // Tiles keep their places, new ones come last.
             let place = |v: &VideoView| old.iter().position(|t| t.id == tile_id(v));
             let mut order: Vec<_> = videos.iter().map(|v| (place(v), v)).collect();
@@ -1404,6 +1506,13 @@ impl ClientUiBridge {
                     retry: video.retry,
                     viewers: video.viewers.clone(),
                     qualities: video.qualities,
+                    quality: video.quality,
+                    muted: settings.muted_share_users.contains(&video.user),
+                    volume: (video.kind == VideoTileKind::ScreenShare && !video.user.is_empty())
+                        .then(|| {
+                            let volumes = &settings.user_share_volumes;
+                            volumes.get(&video.user).copied().unwrap_or(100)
+                        }),
                     picture: video.screen.as_ref().and_then(|s| s.picture()),
                     ..known
                 });
@@ -1417,11 +1526,17 @@ impl ClientUiBridge {
             }
             if here {
                 gains = stage_gains(&srv.video_tiles);
+                focus = large_stream(srv);
             }
         }
+        drop(settings);
         if gains != self.stage_gains {
             self.stage_gains.clone_from(&gains);
             self.voice.send(Command::StageGains(gains));
+        }
+        if focus != self.stage_focus {
+            self.stage_focus.clone_from(&focus);
+            self.voice.send(Command::StreamFocus(focus));
         }
     }
 
@@ -1559,105 +1674,6 @@ impl ClientUiBridge {
             .insert(tab_id.to_owned(), (voice_channel_id, active_call));
     }
 
-    fn spawn_screen_share_source_scan(&mut self) {
-        let scan_gen = self.ui_state.screen_share_picker.scan_gen;
-        let capture = Arc::clone(&self.native_capture);
-        let tx = self.event_tx.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        let _ = self.spawn_task(async move {
-            let (sources, error) = tokio::task::spawn_blocking(move || {
-                if !capture.supported() {
-                    return (
-                        Vec::new(),
-                        Some("Screen capture is not supported on this platform.".to_owned()),
-                    );
-                }
-                let monitors = capture.monitors();
-                let windows = capture.windows();
-                let mut req_sources = Vec::with_capacity(monitors.len() + windows.len());
-                for m in &monitors {
-                    req_sources.push(Source {
-                        monitor: m.index,
-                        ..Default::default()
-                    });
-                }
-                for w in &windows {
-                    req_sources.push(Source {
-                        window: w.handle,
-                        ..Default::default()
-                    });
-                }
-                let thumbs =
-                    capture.thumbnails(&req_sources, 320, 180, std::time::Duration::from_secs(2));
-                let mut items = Vec::with_capacity(monitors.len() + windows.len());
-                for m in monitors {
-                    let key = Source {
-                        monitor: m.index,
-                        ..Default::default()
-                    };
-                    let rgba = thumbs
-                        .get(&key)
-                        .and_then(|jpg| noxa_client_win32::decode_thumbnail_jpeg_rgba(jpg));
-                    items.push(ScreenShareSourceItem {
-                        id: format!("monitor:{}", m.index),
-                        title: if m.primary {
-                            format!("Display {} (Primary)", m.index + 1)
-                        } else {
-                            format!("Display {}", m.index + 1)
-                        },
-                        app_name: String::new(),
-                        is_display: true,
-                        primary: m.primary,
-                        width: u32::try_from(m.width.max(0)).unwrap_or(0),
-                        height: u32::try_from(m.height.max(0)).unwrap_or(0),
-                        thumbnail_rgba: rgba,
-                    });
-                }
-                for w in windows {
-                    let key = Source {
-                        window: w.handle,
-                        ..Default::default()
-                    };
-                    let rgba = thumbs
-                        .get(&key)
-                        .and_then(|jpg| noxa_client_win32::decode_thumbnail_jpeg_rgba(jpg));
-                    items.push(ScreenShareSourceItem {
-                        id: format!("window:{}", w.handle),
-                        title: if w.title.is_empty() {
-                            w.exe.clone()
-                        } else {
-                            w.title
-                        },
-                        app_name: w.exe,
-                        is_display: false,
-                        primary: false,
-                        width: 0,
-                        height: 0,
-                        thumbnail_rgba: rgba,
-                    });
-                }
-                (items, None)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                (
-                    Vec::new(),
-                    Some(format!("Failed to list capture sources: {e}")),
-                )
-            });
-            let _ = tx
-                .send(BridgeEvent::AsyncOutcome(
-                    BridgeAsyncOutcome::ScreenShareSourcesLoaded {
-                        scan_gen,
-                        sources,
-                        error,
-                    },
-                ))
-                .await;
-            wake_repaint(&repaint);
-        });
-    }
-
     pub(super) fn sync_voice_controllers(&self) {
         let (connected, in_channel, speaking, muted, deafened, speakers, channel_name) =
             if let Some(srv) = self.ui_state.active_server() {
@@ -1725,17 +1741,77 @@ impl ClientUiBridge {
 const STAGE_DUCK: f32 = 0.15;
 
 fn tile_id(video: &VideoView) -> String {
-    let slot = match video.kind {
+    stream_id(&video.client, video.kind)
+}
+
+fn stream_id(client: &str, kind: VideoTileKind) -> String {
+    let slot = match kind {
         VideoTileKind::Camera => Slot::Cam,
         VideoTileKind::ScreenShare => Slot::Screen,
     };
-    format!("{}|{}", video.client, slot.as_str())
+    format!("{client}|{}", slot.as_str())
+}
+
+/// Percent from 0 to 200; the normal volume is not kept.
+fn set_volume(volumes: &mut BTreeMap<String, i32>, user: &str, percent: i32) {
+    if percent == 100 {
+        volumes.remove(user);
+    } else {
+        volumes.insert(user.to_owned(), percent.clamp(0, 200));
+    }
+}
+
+fn set_listed(users: &mut Vec<String>, user: &str, listed: bool) {
+    users.retain(|id| id != user);
+    if listed {
+        users.push(user.to_owned());
+    }
+}
+
+/// The buttons and the live sign show what the session does.
+fn show_own_state(call: &mut ActiveCallState, own: &[OwnView], members: &[MemberEntry]) {
+    let state = |kind| own.iter().find(|v| v.kind == kind).map(|v| v.state);
+    let (camera, screen) = (
+        state(VideoTileKind::Camera),
+        state(VideoTileKind::ScreenShare),
+    );
+    (call.camera_on, call.screen_sharing) = (camera.is_some(), screen.is_some());
+    call.camera_busy = camera == Some(OwnState::Starting);
+    call.screen_busy = screen == Some(OwnState::Starting);
+    call.live = own.iter().any(|v| v.state == OwnState::Live);
+    let screen = own.iter().find(|v| v.kind == VideoTileKind::ScreenShare);
+    call.share = screen.map(|v| OwnShareStatus {
+        source: v.source.clone(),
+        sound: v.sound,
+        notice: v.notice.to_owned(),
+        reduced: v.reduced.to_owned(),
+        width: v.sending.width,
+        height: v.sending.height,
+        fps: v.sending.fps,
+        bitrate_bps: v.sending.bitrate,
+        viewers: members
+            .iter()
+            .filter(|m| v.viewers.contains(&m.client_id))
+            .map(|m| m.nickname.clone())
+            .collect(),
+        viewer_count: v.viewer_count,
+    });
 }
 
 /// The stream a tile shows.
 pub(super) fn stream_of(tile_id: &str) -> Option<Key> {
     let (client, slot) = tile_id.rsplit_once('|')?;
     Some((client.to_owned(), Slot::parse(slot)?))
+}
+
+/// The one large picture of the focus layout, as the stage picks it.
+fn large_stream(srv: &ServerTabState) -> Option<Key> {
+    let tiles = &srv.video_tiles;
+    if srv.stage_layout != StageLayout::Focus || tiles.len() < 2 {
+        return None;
+    }
+    let focused = tiles.iter().find(|t| t.focused).or(tiles.first());
+    stream_of(&focused?.id)
 }
 
 /// With several streams only one shared sound plays fully: the chosen one, or
@@ -1756,7 +1832,6 @@ fn stage_gains(tiles: &[VideoTileState]) -> HashMap<String, f32> {
 
 #[cfg(test)]
 mod tests {
-    use noxa_ui::{MemberEntry, ServerTabState};
     use serde_json::json;
 
     use super::*;
@@ -2096,6 +2171,7 @@ mod tests {
             fps: 0.0,
             bitrate: 0,
             qualities: false,
+            quality: StreamQuality::Auto,
             screen: None,
         }
     }
@@ -2175,6 +2251,20 @@ mod tests {
     }
 
     #[test]
+    fn a_volume_is_kept_unless_it_is_the_normal_one() {
+        let (mut volumes, mut muted) = (BTreeMap::new(), vec!["b".to_owned()]);
+        set_volume(&mut volumes, "a", 250);
+        assert_eq!(volumes["a"], 200);
+        set_volume(&mut volumes, "a", 100);
+        assert!(volumes.is_empty());
+        set_listed(&mut muted, "a", true);
+        set_listed(&mut muted, "a", true);
+        assert_eq!(muted, ["b", "a"]);
+        set_listed(&mut muted, "b", false);
+        assert_eq!(muted, ["a"]);
+    }
+
+    #[test]
     fn one_shared_sound_is_in_front() {
         let tile = |client: &str, watch| VideoTileState {
             id: format!("{client}|screen"),
@@ -2193,5 +2283,14 @@ mod tests {
         tiles[0].audio_source = true;
         assert_eq!(stage_gains(&tiles), ducked("b"));
         assert!(stage_gains(&tiles[2..]).is_empty());
+
+        let mut srv = ServerTabState {
+            video_tiles: tiles,
+            ..ServerTabState::default()
+        };
+        srv.stage_layout = StageLayout::Grid;
+        assert_eq!(large_stream(&srv), None);
+        srv.stage_layout = StageLayout::Focus;
+        assert_eq!(large_stream(&srv), Some(("b".to_owned(), Slot::Screen)));
     }
 }
