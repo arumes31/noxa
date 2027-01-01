@@ -117,7 +117,8 @@ async fn a_new_identity_of_a_contact_needs_consent() {
     })
     .await;
 
-    confirm(&mut clients[1], "Security key of Ada changed");
+    // The server may still know the old session and call her "Ada#2".
+    confirm(&mut clients[1], "Security key of Ada");
     exchange(&world.server, &mut clients, 1, &ada, "after the consent").await;
     exchange(&world.server, &mut clients, 0, &ben, "from the new key").await;
     assert!(!clients[0].texts().contains(&"before the consent"));
