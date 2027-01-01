@@ -4,7 +4,6 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use noxa_client::desktop::{EncoderInfo, OverlayImage};
@@ -107,7 +106,6 @@ impl Shared {
 /// The decoder of one stream; dropping it stops it.
 pub struct VideoReceiver {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl VideoReceiver {
@@ -127,13 +125,10 @@ impl VideoReceiver {
             on_keyframe_request,
         });
         let worker = Arc::clone(&shared);
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("noxa-video-decode".to_owned())
             .spawn(move || decode_loop(&worker, &*codecs, &on_picture))?;
-        Ok(Self {
-            shared,
-            thread: Some(thread),
-        })
+        Ok(Self { shared })
     }
 
     /// Takes the next decrypted frame, in decoding order. Never blocks.
@@ -222,12 +217,11 @@ impl VideoReceiver {
 }
 
 impl Drop for VideoReceiver {
+    /// Does not wait for the thread: the window can hold the last copy, and a
+    /// decoder can hang. The thread ends by itself after the current frame.
     fn drop(&mut self) {
         self.shared.lock().stop = true;
         self.shared.wake.notify_one();
-        if let Some(thread) = self.thread.take() {
-            crate::thread::stopped(thread);
-        }
     }
 }
 

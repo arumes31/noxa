@@ -153,7 +153,8 @@ pub(super) enum Note {
     /// What there is to watch, for this round of [`Videos`].
     Streams(u64, Box<Result<VideoStreamResult, String>>),
     /// The answer to a wish to watch: the round, the stream, its revision.
-    Watched(u64, Key, u64, Result<bool, String>),
+    /// With the round, the session and the revision of the question.
+    Watched(u64, u64, Key, u64, Result<bool, String>),
     Published(u64, Slot, Result<(u64, Codec, bool), String>),
     Capturing(
         u64,
@@ -1289,8 +1290,8 @@ impl Actor {
             }
             Note::SafetyNumber(login, id, number) => self.safety_number(login, &id, number),
             Note::Streams(round, list) => self.streams_listed(round, *list),
-            Note::Watched(round, key, revision, result) => {
-                self.watched(round, &key, revision, result);
+            Note::Watched(round, session, key, revision, result) => {
+                self.watched(round, session, &key, revision, result);
             }
             Note::Published(number, slot, result) => self.published(number, slot, result),
             Note::Capturing(number, slot, result) => self.capturing(number, slot, result),

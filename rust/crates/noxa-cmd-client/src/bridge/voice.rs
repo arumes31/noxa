@@ -1370,7 +1370,9 @@ impl ClientUiBridge {
                 let id = tile_id(video);
                 let known = old.iter_mut().find(|t| t.id == id).map(std::mem::take);
                 let known = known.unwrap_or_default();
-                let shown = known.shown.filter(|_| visible && video.watch.on());
+                // Also while it starts: the first frame is the one to see.
+                let wanted = video.watch.on() || video.watch == StreamWatch::Starting;
+                let shown = known.shown.filter(|_| visible && wanted);
                 if let Some(screen) = &video.screen {
                     screen.show(shown);
                 }
@@ -1762,6 +1764,7 @@ mod tests {
     use super::*;
     use crate::bridge::BridgeConfig;
     use crate::bridge::voice_call::CallView;
+    use crate::bridge::voice_video::tests::{is_seen, screen as video_screen};
     use crate::host::{DesktopWindowHost, HeadlessWindowHost};
 
     /// A microphone test that runs while its page is shown.
@@ -2082,15 +2085,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_chosen_tile_stays_chosen_while_its_stream_goes_on() {
-        let (mut bridge, _) = testing();
-        bridge.ui_state.servers = vec![ServerTabState {
-            tab_id: "tab".to_owned(),
-            ..ServerTabState::default()
-        }];
-        bridge.ui_state.active_server_idx = 0;
-        let screen = |client: &str| VideoView {
+    fn shared_screen(client: &str) -> VideoView {
+        VideoView {
             client: client.to_owned(),
             user: format!("u-{client}"),
             kind: VideoTileKind::ScreenShare,
@@ -2103,10 +2099,50 @@ mod tests {
             bitrate: 0,
             qualities: false,
             screen: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_starts_is_already_looked_at() {
+        let (mut bridge, _) = testing();
+        bridge.ui_state.servers = vec![ServerTabState {
+            tab_id: "tab".to_owned(),
+            center_mode: CenterViewMode::Stage,
+            ..ServerTabState::default()
+        }];
+        bridge.ui_state.active_server_idx = 0;
+        let screen = video_screen(Box::new(|| {}));
         let mut status = VoiceStatus {
             tab: "tab".to_owned(),
-            videos: vec![screen("a"), screen("b")],
+            videos: vec![shared_screen("a")],
+            ..VoiceStatus::default()
+        };
+        status.videos[0].screen = Some(Arc::clone(&screen));
+        for (watch, seen) in [
+            (StreamWatch::Offered, false),
+            (StreamWatch::Starting, true),
+            (StreamWatch::Watching, true),
+            (StreamWatch::Ended, false),
+        ] {
+            status.videos[0].watch = watch;
+            bridge.show_videos(&status);
+            bridge.ui_state.servers[0].video_tiles[0].shown = Some([64, 64]);
+            bridge.show_videos(&status);
+            assert_eq!(is_seen(&screen), seen, "{watch:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chosen_tile_stays_chosen_while_its_stream_goes_on() {
+        let (mut bridge, _) = testing();
+        bridge.ui_state.servers = vec![ServerTabState {
+            tab_id: "tab".to_owned(),
+            ..ServerTabState::default()
+        }];
+        bridge.ui_state.active_server_idx = 0;
+        let mut status = VoiceStatus {
+            tab: "tab".to_owned(),
+            videos: vec![shared_screen("a"), shared_screen("b")],
             ..VoiceStatus::default()
         };
         bridge.show_videos(&status);

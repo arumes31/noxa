@@ -29,6 +29,9 @@ const ENDED: Duration = Duration::from_secs(60);
 const STUCK: Duration = Duration::from_secs(8);
 const RETRY: Duration = Duration::from_secs(15);
 const RETRIES: u8 = 3;
+/// A still screen is repeated every second, so after this long without any
+/// data it is not just still.
+const SILENT: Duration = Duration::from_secs(15);
 /// After our connection was rebuilt the same streams go on.
 const REBUILT: Duration = Duration::from_secs(30);
 /// How long the server's wish to go on with a stream is remembered.
@@ -118,6 +121,8 @@ struct Stream {
     screen: Option<Arc<Screen>>,
     /// When it last was fine, and how many pictures there were.
     alive: Instant,
+    /// When something last arrived.
+    heard: Instant,
     decoded: u64,
     retries: u8,
     fps: f32,
@@ -139,6 +144,7 @@ impl Stream {
             ended: None,
             screen: None,
             alive: Instant::now(),
+            heard: Instant::now(),
             decoded: 0,
             retries: 0,
             fps: 0.0,
@@ -280,10 +286,7 @@ impl Videos {
     fn close(&mut self, key: &Key) {
         let screen = self.streams.get_mut(key).and_then(|s| s.screen.take());
         let listed = lock(&self.screens).remove(key);
-        if screen.is_some() || listed.is_some() {
-            // Ending a decoder waits for its thread.
-            tokio::task::spawn_blocking(move || drop((screen, listed)));
-        }
+        drop((screen, listed));
     }
 
     pub(super) fn watches(&self, client: &str, slot: Slot) -> bool {
@@ -370,12 +373,16 @@ impl Actor {
                 continue;
             };
             let bytes = screen.bytes.swap(0, Ordering::Relaxed);
+            if bytes > 0 {
+                stream.heard = now;
+            }
             stream.bitrate = (bytes as f32 * 8.0 / seconds) as u64;
             let decoded = screen.receiver.stats().decoded;
             stream.fps = decoded.saturating_sub(stream.decoded) as f32 / seconds;
             let new = decoded != stream.decoded;
             // A screen on which nothing moves is fine once it is there.
-            let still = key.1 == Slot::Screen && decoded > 0;
+            let silent = now.duration_since(stream.heard) >= SILENT;
+            let still = key.1 == Slot::Screen && decoded > 0 && !silent;
             if new || still || !screen.seen.load(Ordering::Relaxed) {
                 stream.alive = now;
                 stream.retries = if new { 0 } else { stream.retries };
@@ -437,6 +444,10 @@ impl Actor {
                 self.videos.streams.remove(&key);
                 let until = now + REBUILT;
                 self.videos.wanted.insert(key, (Some(generation), until));
+            }
+            // The answers to what was asked before do not count any more.
+            for stream in self.videos.streams.values_mut() {
+                stream.pending = false;
             }
         }
         let mut offered: BTreeMap<Key, (String, VideoStream)> = BTreeMap::new();
@@ -547,20 +558,21 @@ impl Actor {
                 let found = found.await.unwrap_or_else(|_| vec![VideoCodec::Vp8]);
                 request.codecs = found.iter().map(|c| c.as_str().to_owned()).collect();
             }
-            let revision = request.revision;
+            let (session, revision) = (request.session, request.revision);
             let result = control(&cm, request).await.map(|_| active);
-            let _ = notes.send(Note::Watched(round, key, revision, result));
+            let _ = notes.send(Note::Watched(round, session, key, revision, result));
         });
     }
 
     pub(super) fn watched(
         &mut self,
         round: u64,
+        session: u64,
         key: &Key,
         revision: u64,
         result: Result<bool, String>,
     ) {
-        if round != self.videos.round {
+        if (round, session) != (self.videos.round, self.videos.session) {
             return;
         }
         let Some(stream) = self.videos.streams.get_mut(key) else {
@@ -612,6 +624,7 @@ impl Actor {
             return;
         }
         stream.decoded = 0;
+        stream.heard = stream.alive;
         let (link, asked) = (Arc::clone(&self.videos.link), key.clone());
         let repaint = Arc::clone(&self.repaint);
         let receiver = VideoReceiver::start(
@@ -668,22 +681,19 @@ impl Actor {
     /// The block list may have changed: nothing of a blocked person is shown,
     /// and the server stops sending it.
     pub(super) fn videos_settings_changed(&mut self) {
-        if !self.in_channel() {
-            if matches!(
-                self.session.as_ref().map(|s| &s.place),
-                Some(Place::Call(_))
-            ) {
-                self.sync_call_videos();
-            }
-            return;
+        let place = self.session.as_ref().map(|s| &s.place);
+        if matches!(place, Some(Place::Call(_))) {
+            return self.sync_call_videos();
         }
+        // While the connection is rebuilt there is nobody to tell.
+        let connected = self.in_channel();
         let streams = self.videos.streams.iter();
         let blocked: Vec<Key> = streams
             .filter(|(_, s)| self.blocked(&s.user))
             .map(|(key, _)| key.clone())
             .collect();
         for key in blocked {
-            if self.videos.streams.get(&key).is_some_and(Stream::held) {
+            if connected && self.videos.streams.get(&key).is_some_and(Stream::held) {
                 self.request_watch(&key, false);
             }
             self.videos.close(&key);
@@ -694,14 +704,27 @@ impl Actor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use noxa_client_video::convert::bgra_to_nv12;
     use noxa_client_video::vp8::{Vp8Backend, Vp8Encoder};
     use noxa_client_video::{EncoderConfig, VideoEncoder, YuvMatrix};
     use serde_json::json;
 
+    use super::super::voice_session::Session;
     use super::super::voice_session::tests::actor;
     use super::*;
+
+    pub(in crate::bridge) fn screen(ask: Box<dyn Fn() + Send + Sync>) -> Arc<Screen> {
+        Arc::new(Screen {
+            receiver: VideoReceiver::start(Arc::new(Vp8Backend), ask, Box::new(|| {})).unwrap(),
+            seen: AtomicBool::new(false),
+            bytes: AtomicU64::new(0),
+        })
+    }
+
+    pub(in crate::bridge) fn is_seen(screen: &Screen) -> bool {
+        screen.seen.load(Ordering::Relaxed)
+    }
 
     fn keyframe() -> ReceivedFrame {
         let config = EncoderConfig {
@@ -733,11 +756,7 @@ mod tests {
         let ask = Box::new(move || {
             count.fetch_add(1, Ordering::Relaxed);
         });
-        let screen = Arc::new(Screen {
-            receiver: VideoReceiver::start(Arc::new(Vp8Backend), ask, Box::new(|| {})).unwrap(),
-            seen: AtomicBool::new(false),
-            bytes: AtomicU64::new(0),
-        });
+        let screen = screen(ask);
         let screens = Screens::default();
         lock(&screens).insert(("a".to_owned(), Slot::Cam), Arc::clone(&screen));
 
@@ -782,6 +801,88 @@ mod tests {
     fn shown(actor: &Actor) -> Vec<(String, StreamWatch)> {
         let views = actor.videos.views(Instant::now()).into_iter();
         views.map(|v| (v.client, v.watch)).collect()
+    }
+
+    /// "a" and "b" are in the channel.
+    fn channel(actor: &mut Actor) {
+        let client =
+            |id: &str| json!({ "client_id": id, "unique_id": format!("u-{id}"), "channel_id": 5 });
+        let snapshot = json!({ "root_channels": [{
+            "ChannelID": 5, "children": null,
+            "clients": [client("me"), client("a"), client("b")],
+        }] });
+        actor.roster.snapshot(&snapshot.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_screen_without_any_data_is_not_just_still() {
+        let (mut actor, _) = actor();
+        let key = ("a".to_owned(), Slot::Screen);
+        let mut stream = Stream::new("u-a".to_owned());
+        stream.watching = true;
+        actor.videos.streams.insert(key.clone(), stream);
+        actor.open_screen(&key);
+        let screen = actor.videos.streams[&key].screen.clone().unwrap();
+        screen.show(Some([64, 64]));
+        let frame = ReceivedFrame {
+            slot: Slot::Screen,
+            ..keyframe()
+        };
+        show_frame(&actor.videos.screens, frame);
+        let end = Instant::now() + Duration::from_secs(10);
+        while screen.receiver.stats().decoded == 0 {
+            assert!(Instant::now() < end);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut at = Instant::now();
+        let mut pass = |actor: &mut Actor, seconds: u32, sends: bool| {
+            for _ in 0..seconds {
+                at += Duration::from_secs(1);
+                screen.bytes.store(u64::from(sends), Ordering::Relaxed);
+                actor.videos_tick(at);
+            }
+            let view = actor.videos.views(at).remove(0);
+            (view.retry, view.notice)
+        };
+        let fine = (false, String::new());
+        assert_eq!(pass(&mut actor, 60, true), fine, "still, but it sends");
+        assert_eq!(pass(&mut actor, 10, false), fine);
+        let (retry, notice) = pass(&mut actor, 14, false);
+        assert!(retry && !notice.is_empty());
+        assert_eq!(pass(&mut actor, 1, true), fine);
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_before_a_new_session_closes_nothing() {
+        let (mut actor, _) = actor();
+        channel(&mut actor);
+        actor.offered("me", list(2, &[("a", "cam", 1)]));
+        let key = ("a".to_owned(), Slot::Cam);
+        actor.open_screen(&key);
+        let stream = actor.videos.streams.get_mut(&key).unwrap();
+        (stream.pending, stream.revision) = (true, 1);
+        let round = actor.videos.round;
+        let refused = || Err("gone".to_owned());
+        actor.watched(round, 1, &key, 1, refused());
+        assert_eq!(shown(&actor), [("a".to_owned(), StreamWatch::Starting)]);
+        assert!(actor.videos.streams[&key].screen.is_some());
+        actor.watched(round, 2, &key, 1, refused());
+        assert_eq!(shown(&actor), [("a".to_owned(), StreamWatch::Offered)]);
+        assert!(actor.videos.streams[&key].screen.is_none());
+    }
+
+    #[tokio::test]
+    async fn somebody_blocked_while_the_connection_is_rebuilt_is_gone_at_once() {
+        let (mut actor, _) = actor();
+        channel(&mut actor);
+        actor.session = Some(Session::new(Place::Channel(5)));
+        actor.offered("me", list(1, &[("a", "cam", 1), ("b", "cam", 1)]));
+        watching(&mut actor, "a");
+        assert!(!actor.in_channel(), "not connected");
+        actor.settings.blocked_users = vec!["u-a".to_owned()];
+        actor.videos_settings_changed();
+        assert_eq!(shown(&actor), [("b".to_owned(), StreamWatch::Offered)]);
+        assert!(lock(&actor.videos.screens).is_empty());
     }
 
     #[tokio::test]
