@@ -416,6 +416,8 @@ controls! {
     UiAction::Voice(VoiceAction::Retry), UiAction::Voice(VoiceAction::Retry), none, Elsewhere(WITH_DATABASE);
     UiAction::Voice(VoiceAction::SetUserVolume { .. }), UiAction::Voice(VoiceAction::SetUserVolume { unique_id: text("uid-other"), percent: 50 }), none, Changes("disk.settings.json");
     UiAction::Voice(VoiceAction::SetUserMuted { .. }), UiAction::Voice(VoiceAction::SetUserMuted { unique_id: text("uid-other"), muted: true }), none, Changes("disk.settings.json");
+    UiAction::Voice(VoiceAction::SetShareVolume { .. }), UiAction::Voice(VoiceAction::SetShareVolume { unique_id: text("uid-other"), percent: 50 }), none, Changes("disk.settings.json");
+    UiAction::Voice(VoiceAction::SetShareMuted { .. }), UiAction::Voice(VoiceAction::SetShareMuted { unique_id: text("uid-other"), muted: true }), none, Changes("disk.settings.json");
     UiAction::Voice(VoiceAction::SetPrioritySpeaker(_)), UiAction::Voice(VoiceAction::SetPrioritySpeaker(true)), none, Elsewhere(WITH_DATABASE);
     UiAction::Voice(VoiceAction::SetWhisper(_)), UiAction::Voice(VoiceAction::SetWhisper(true)), none, Fake { owner: "nobody; the server refuses whispering", shows: &[] };
     UiAction::Voice(VoiceAction::RefreshDevices), UiAction::Voice(VoiceAction::RefreshDevices), none, Elsewhere(MICROPHONE);

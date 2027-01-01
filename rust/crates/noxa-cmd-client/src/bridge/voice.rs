@@ -1,6 +1,6 @@
 //! Voice channels, private calls, stage, camera, and screen share.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -1198,23 +1198,19 @@ impl ClientUiBridge {
                 return;
             }
             VoiceAction::SetUserVolume { unique_id, percent } => {
-                let percent = percent.clamp(0, 200);
-                self.change_user(move |s| {
-                    if percent == 100 {
-                        s.user_volumes.remove(&unique_id);
-                    } else {
-                        s.user_volumes.insert(unique_id.clone(), percent);
-                    }
-                });
+                self.change_user(|s| set_volume(&mut s.user_volumes, &unique_id, percent));
                 return;
             }
             VoiceAction::SetUserMuted { unique_id, muted } => {
-                self.change_user(move |s| {
-                    s.muted_users.retain(|id| *id != unique_id);
-                    if muted {
-                        s.muted_users.push(unique_id.clone());
-                    }
-                });
+                self.change_user(|s| set_listed(&mut s.muted_users, &unique_id, muted));
+                return;
+            }
+            VoiceAction::SetShareVolume { unique_id, percent } => {
+                self.change_user(|s| set_volume(&mut s.user_share_volumes, &unique_id, percent));
+                return;
+            }
+            VoiceAction::SetShareMuted { unique_id, muted } => {
+                self.change_user(|s| set_listed(&mut s.muted_share_users, &unique_id, muted));
                 return;
             }
         };
@@ -1437,6 +1433,7 @@ impl ClientUiBridge {
         let window = !self.host.is_hidden() && !self.host.is_minimized();
         let active = self.ui_state.active_server().map(|s| s.tab_id.clone());
         let mut gains = HashMap::new();
+        let settings = lock(&self.settings_snapshot);
         for srv in &mut self.ui_state.servers {
             let here = srv.tab_id == status.tab;
             if !here && srv.video_tiles.is_empty() {
@@ -1502,6 +1499,12 @@ impl ClientUiBridge {
                     retry: video.retry,
                     viewers: video.viewers.clone(),
                     qualities: video.qualities,
+                    muted: settings.muted_share_users.contains(&video.user),
+                    volume: (video.kind == VideoTileKind::ScreenShare && !video.user.is_empty())
+                        .then(|| {
+                            let volumes = &settings.user_share_volumes;
+                            volumes.get(&video.user).copied().unwrap_or(100)
+                        }),
                     picture: video.screen.as_ref().and_then(|s| s.picture()),
                     ..known
                 });
@@ -1517,6 +1520,7 @@ impl ClientUiBridge {
                 gains = stage_gains(&srv.video_tiles);
             }
         }
+        drop(settings);
         if gains != self.stage_gains {
             self.stage_gains.clone_from(&gains);
             self.voice.send(Command::StageGains(gains));
@@ -1733,6 +1737,22 @@ fn stream_id(client: &str, kind: VideoTileKind) -> String {
         VideoTileKind::ScreenShare => Slot::Screen,
     };
     format!("{client}|{}", slot.as_str())
+}
+
+/// Percent from 0 to 200; the normal volume is not kept.
+fn set_volume(volumes: &mut BTreeMap<String, i32>, user: &str, percent: i32) {
+    if percent == 100 {
+        volumes.remove(user);
+    } else {
+        volumes.insert(user.to_owned(), percent.clamp(0, 200));
+    }
+}
+
+fn set_listed(users: &mut Vec<String>, user: &str, listed: bool) {
+    users.retain(|id| id != user);
+    if listed {
+        users.push(user.to_owned());
+    }
 }
 
 /// The buttons and the live sign show what the session does.
@@ -2205,6 +2225,20 @@ mod tests {
             [tile(&a, false, true), tile(&b, true, false)]
         );
         assert!(bridge.stage_gains.contains_key("b"));
+    }
+
+    #[test]
+    fn a_volume_is_kept_unless_it_is_the_normal_one() {
+        let (mut volumes, mut muted) = (BTreeMap::new(), vec!["b".to_owned()]);
+        set_volume(&mut volumes, "a", 250);
+        assert_eq!(volumes["a"], 200);
+        set_volume(&mut volumes, "a", 100);
+        assert!(volumes.is_empty());
+        set_listed(&mut muted, "a", true);
+        set_listed(&mut muted, "a", true);
+        assert_eq!(muted, ["b", "a"]);
+        set_listed(&mut muted, "b", false);
+        assert_eq!(muted, ["a"]);
     }
 
     #[test]

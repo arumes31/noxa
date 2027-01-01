@@ -7894,6 +7894,52 @@ fn the_stage_says_what_is_shared_and_lets_it_change() {
 }
 
 #[test]
+fn the_sound_of_a_share_is_muted_for_this_user_only() {
+    let size = (1400.0, 900.0);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    state.servers[0].center_mode = CenterViewMode::Stage;
+    state.servers[0].video_tiles[0].volume = Some(80);
+    let raw = raw_input_sized(size.0, size.1);
+    run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let at = find_ak_node_rect(&out, "Volume of this screen share").expect("the button");
+    click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+    let at = find_ak_node_rect(&out, "Mute for me").expect("the switch");
+    let (_, actions) = click_at(&ctx, &mut shell, &mut state, at.center(), size);
+    let wanted = UiAction::Voice(noxa_ui::VoiceAction::SetShareMuted {
+        unique_id: "u-alice".to_owned(),
+        muted: true,
+    });
+    assert!(actions.contains(&wanted), "{actions:?}");
+}
+
+#[test]
+fn the_viewers_list_says_who_is_live_and_who_watches() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    let srv = &mut state.servers[0];
+    srv.center_mode = CenterViewMode::Stage;
+    srv.stage_layout = StageLayout::Theater;
+    srv.stage_side_tab = noxa_ui::StageSideTab::Viewers;
+    srv.members[0].client_id = "a".to_owned();
+    srv.members[1].client_id = "b".to_owned();
+    srv.video_tiles.truncate(1);
+    srv.video_tiles[0].id = "a|screen".to_owned();
+    srv.video_tiles[0].viewers = vec!["b".to_owned()];
+    let raw = raw_input_sized(1400.0, 900.0);
+    run_shell_frame(&ctx, &mut shell, &mut state, raw.clone(), 0.016);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, raw, 0.016);
+    find_ak_node_rect(&out, "Viewers (2)").expect("everybody in the channel");
+    find_ak_node_rect(&out, "WATCHING").expect("who watches");
+}
+
+#[test]
 fn the_screen_picker_asks_for_what_was_chosen() {
     use noxa_client::desktop::AudioMode;
     use noxa_client_video::quality::SharePreset;

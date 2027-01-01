@@ -240,7 +240,10 @@ pub struct VideoTileState {
     pub is_live: bool,
     pub audio_source: bool,
     pub focused: bool,
+    /// This user does not hear its sound.
     pub muted: bool,
+    /// Percent of its sound for this user; `None`: it is not theirs to set.
+    pub volume: Option<i32>,
     pub quality: StreamQuality,
     pub watch: StreamWatch,
     /// What to say about the picture, or instead of it.
