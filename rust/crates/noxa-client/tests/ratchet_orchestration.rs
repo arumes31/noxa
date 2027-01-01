@@ -284,6 +284,13 @@ impl OlmTestServer {
         }
     }
 
+    fn delivery_deadline(&self, principal: &str, device: &str, idx: usize) -> i64 {
+        let deliveries = self.deliveries.lock().unwrap();
+        let delivery = &deliveries[&(principal.to_owned(), device.to_owned())][idx];
+        let manifest: serde_json::Value = serde_json::from_slice(&delivery.manifest_json).unwrap();
+        manifest["deadline"].as_i64().unwrap()
+    }
+
     fn tamper_delivery_envelope(&self, principal: &str, device: &str, idx: usize) {
         if let Some(list) = self
             .deliveries
@@ -1151,6 +1158,9 @@ fn e2e_multi_device_send_ooo_receive_replay_and_group() {
     let q = bob1.drain().unwrap();
     assert_eq!(q.len(), 1);
     assert_eq!(q[0].code, "digest_mismatch");
+    // Dated when it was sent, not when it could not be read.
+    let sent_at = srv.delivery_deadline("bob", "b1", 0) - 300;
+    assert_eq!(q[0].seen_at, sent_at as f64);
 
     // Bi-directional reply: bob1 replies to alice.
     let alice_received: Arc<Mutex<Vec<RatchetRecord>>> = Arc::new(Mutex::new(Vec::new()));

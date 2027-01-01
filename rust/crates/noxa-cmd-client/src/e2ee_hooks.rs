@@ -18,20 +18,20 @@ use noxa_client::e2ee::{
     DmDeviceCache, DmTrustStore, DmTrustedDevice, E2eeDiagnostics, ERR_DM_DEVICES_UNVERIFIED,
     ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay, MediaKeyEvent,
     OwnDeviceRevocations, OwnRevocationsStore, PEER_CONFIRMATION_TIMEOUT, PinTarget, PubKeyCache,
-    RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore,
-    apply_device_revocations, build_dm_copies, contact_safety_number, media_key_event_from_control,
-    open_device_copy_with, open_dm, pinned_safety_number, seal_dm, sync_own_revocations_on_start,
-    verify_dm_devices, without_own_revoked_devices, without_pinned_revocations,
-    without_revoked_approvers,
+    RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore, UnreadableStore,
+    UnreadableUpdate, apply_device_revocations, build_dm_copies, contact_safety_number,
+    media_key_event_from_control, open_device_copy_with, open_dm, pinned_safety_number, seal_dm,
+    sync_own_revocations_on_start, verify_dm_devices, without_own_revoked_devices,
+    without_pinned_revocations, without_revoked_approvers,
 };
 use noxa_client::identity::Identity;
 use noxa_client::identity_local_data::DeletionFence;
 use noxa_client::ratchet::{
     ConversationSendResult, ERR_RATCHET_GUEST, ERR_RATCHET_SERVER_OUTDATED,
     ERR_RATCHET_UNAVAILABLE, OwnedStoreLocks, RATCHET_PROTOCOL, RatchetConfig,
-    RatchetConnectionContext, RatchetConsumer, RatchetError, RatchetRecord, RatchetSessionHost,
-    RatchetSessionManager, RatchetTrustResetStore, new_client_msg_id, ratchet_body_disappearing,
-    ratchet_failure, ratchet_semantic_key, rfail,
+    RatchetConnectionContext, RatchetConsumer, RatchetError, RatchetQuarantine, RatchetRecord,
+    RatchetSessionHost, RatchetSessionManager, RatchetTransport, RatchetTrustResetStore,
+    new_client_msg_id, ratchet_body_disappearing, ratchet_failure, ratchet_semantic_key, rfail,
 };
 use noxa_client::runtime::{BoxFuture, ConnError, ConnManager, SessionSnapshot};
 use noxa_netproto::{
@@ -50,6 +50,9 @@ use crate::bridge::LocalRatchetBridgeEvent;
 
 const KEY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const OLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Purpose of the local records about messages that could not be decrypted.
+pub const PURPOSE_UNREADABLE: &str = "unreadable";
 
 /// Sentinel error returned when a legacy DM ciphertext has already been seen.
 pub const ERR_LEGACY_DM_REPLAY: &str = "replayed legacy direct message";
@@ -107,6 +110,7 @@ pub struct HostE2eeHooks {
     trust: Arc<DmTrustStore>,
     own_revocations: Arc<OwnRevocationsStore>,
     signed_revocations: Arc<SignedRevocationsStore>,
+    unreadable: UnreadableStore,
     revocation_notices: Arc<RevocationNoticeTracker>,
     fence: Arc<DeletionFence>,
     key_protector: Arc<dyn KeyProtector>,
@@ -174,6 +178,7 @@ impl HostE2eeHooks {
             trust,
             own_revocations: Arc::new(OwnRevocationsStore::new()),
             signed_revocations: Arc::new(SignedRevocationsStore::new()),
+            unreadable: UnreadableStore::default(),
             revocation_notices: Arc::new(RevocationNoticeTracker::new()),
             fence,
             key_protector,
@@ -1158,6 +1163,13 @@ impl HostE2eeHooks {
         if peer.is_empty() {
             return;
         }
+        if let Some((identity, addr, principal)) = own_account(cm)
+            && let Err(err) = self
+                .unreadable
+                .hide(&self.trust, &identity, &addr, &principal, peer)
+        {
+            warn!(error = %err, "ratchet: the unreadable messages of a deleted chat stay");
+        }
         let Some(consumer) = self.active_ratchet_consumer(cm) else {
             return;
         };
@@ -1184,6 +1196,64 @@ impl HostE2eeHooks {
             && let Err(err) = consumer.redact(&targets)
         {
             warn!(peer = %peer, error = %err, "ratchet: failed to erase cleared DM archive");
+        }
+    }
+
+    /// Shows the messages that could not be decrypted, each once as new.
+    fn emit_unreadable(&self, cm: &ConnManager, current: Vec<RatchetQuarantine>) {
+        let history = self
+            .active_ratchet_consumer(cm)
+            .and_then(|consumer| consumer.history().ok())
+            .unwrap_or_default();
+        let read: HashSet<String> = history
+            .into_iter()
+            .map(|r| r.transport.delivery)
+            .filter(|id| !id.is_empty())
+            .collect();
+        let Some((identity, addr, principal)) = own_account(cm) else {
+            return;
+        };
+        let update = self
+            .unreadable
+            .update(
+                &self.trust,
+                &identity,
+                &addr,
+                &principal,
+                current.clone(),
+                &read,
+            )
+            .unwrap_or_else(|err| {
+                warn!(error = %err, "ratchet: the record of unreadable messages failed");
+                // Better counted again after a restart than never shown.
+                UnreadableUpdate {
+                    shown: current.into_iter().map(|q| (q, true)).collect(),
+                    readable: Vec::new(),
+                }
+            });
+        let gone = update.readable.into_iter().map(|q| (q, false, "readable"));
+        let shown = update.shown.into_iter().map(|(q, new)| (q, new, ""));
+        for (q, is_new, status) in gone.chain(shown) {
+            // No sender can write this purpose: a manifest with it is refused.
+            let record = RatchetRecord {
+                protocol: RATCHET_PROTOCOL.to_owned(),
+                purpose: PURPOSE_UNREADABLE.to_owned(),
+                key: format!("unreadable:{}", q.id),
+                is_self: q.sender == principal,
+                sender: q.sender,
+                scope: q.scope,
+                peer: q.peer,
+                conversation: q.conversation,
+                sent_at: q.seen_at,
+                transport: RatchetTransport {
+                    delivery: q.id,
+                    ..Default::default()
+                },
+                status: status.to_owned(),
+                reason: q.code,
+                ..Default::default()
+            };
+            self.emit_local_ratchet_record(cm, record, is_new);
         }
     }
 
@@ -1736,23 +1806,14 @@ impl RatchetSessionHost for ConnRatchetHost {
     }
 
     fn on_sync_own_revocations(&self, consumer: &RatchetConsumer) {
-        let Ok(identity) = self.cm.identity() else {
+        let Some((identity, addr, principal)) = own_account(&self.cm) else {
             return;
         };
-        let snap = self.cm.session_snapshot();
-        let principal = if !snap.unique_id.is_empty() {
-            snap.unique_id
-        } else {
-            identity.unique_id().unwrap_or_default()
-        };
-        if principal.is_empty() {
-            return;
-        }
         sync_own_revocations_on_start(
             &self.hooks.own_revocations,
             &self.hooks.trust,
             &identity,
-            &snap.addr,
+            &addr,
             &principal,
             consumer,
         );
@@ -1790,11 +1851,29 @@ impl RatchetSessionHost for ConnRatchetHost {
             }
             return;
         }
+        if kind == "ratchet_quarantine" {
+            let copies = data.get("placeholders").cloned().unwrap_or_default();
+            let copies = serde_json::from_value(copies).unwrap_or_default();
+            self.hooks.emit_unreadable(&self.cm, copies);
+            return;
+        }
         // Other locally produced ratchet lifecycle notices travel on a
         // dedicated local event name, never on the untrusted `"event"` channel.
         self.cm
             .emit("local_ratchet_status", Value::String(event_json.to_owned()));
     }
+}
+
+/// The identity, server and account of `cm`.
+fn own_account(cm: &ConnManager) -> Option<(Identity, String, String)> {
+    let identity = cm.identity().ok()?;
+    let snap = cm.session_snapshot();
+    let principal = if snap.unique_id.is_empty() {
+        identity.unique_id().ok()?
+    } else {
+        snap.unique_id
+    };
+    Some((identity, snap.addr, principal))
 }
 
 /// The session of the connection `conn`, also after it ended: what is already
@@ -1855,7 +1934,6 @@ mod tests {
     use std::time::Duration;
 
     use noxa_client::app::ContactVerification;
-    use noxa_client::identity::Identity;
     use noxa_client::runtime::{
         ConnConfig, DialedStream, TransportKind, read_frame_async, write_frame_async,
     };
@@ -2026,6 +2104,56 @@ mod tests {
         resets.trust_reset_done("bob", &token).unwrap();
         assert!(resets.trust_reset("bob").unwrap().is_none());
         cm.close_now();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_message_is_reported_as_new_only_once() {
+        let dir = std::env::temp_dir().join(format!("noxa-unreadable-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let identity = Identity::generate("me").unwrap();
+        let event = serde_json::json!({
+            "type": "ratchet_quarantine",
+            "data": { "placeholders": [{
+                "id": "d1", "sender": "eve", "peer": "eve", "scope": "direct",
+                "code": "lost_key", "seen_at": 5.0,
+            }] },
+        })
+        .to_string();
+        // The second round is the next start of the app.
+        for first in [true, false] {
+            let cm = ConnManager::new(ConnConfig {
+                identity: Some(identity.clone()),
+                ..ConnConfig::default()
+            });
+            cm.configure_session_for_test(
+                "127.0.0.1:9987",
+                "c1",
+                "me",
+                "desktop",
+                "legacy",
+                Default::default(),
+            );
+            let hooks = HostE2eeHooks::new(&dir, Arc::new(DeletionFence::new()));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            hooks.attach_local_bridge_sink(tx, Arc::default());
+            let host = ConnRatchetHost {
+                cm,
+                hooks,
+                runtime: tokio::runtime::Handle::current(),
+            };
+            host.on_emit_event(&event);
+            host.on_emit_event(&event);
+            for new in [first, false] {
+                let sent = rx.try_recv().unwrap();
+                assert_eq!(sent.is_new, new);
+                assert_eq!(sent.record.purpose, PURPOSE_UNREADABLE);
+                assert_eq!(sent.record.peer, "eve");
+                assert_eq!(sent.record.transport.delivery, "d1");
+                assert!(sent.record.body.is_empty() && !sent.record.is_self);
+            }
+            assert!(rx.try_recv().is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

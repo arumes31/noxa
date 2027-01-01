@@ -179,6 +179,9 @@ pub struct DmConversationItem {
     /// The part of a group's unread messages the server's count contains.
     #[serde(default)]
     pub counted_unread: u32,
+    /// One of the unread ones stands for all messages that cannot be read.
+    #[serde(default)]
+    pub unreadable_counted: bool,
     pub e2ee_state: E2eeBadgeState,
     pub typing_peers: Vec<String>,
     pub disappearing_ttl_secs: Option<u64>,
@@ -190,6 +193,7 @@ pub struct DmConversationItem {
 impl DmConversationItem {
     /// Everything was read; returns what to take out of the server's count.
     pub fn take_unread(&mut self) -> u32 {
+        self.unreadable_counted = false;
         let counted = std::mem::take(&mut self.counted_unread);
         let unread = std::mem::take(&mut self.unread_count);
         if self.is_group { counted } else { unread }

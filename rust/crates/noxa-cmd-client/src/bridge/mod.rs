@@ -370,6 +370,8 @@ pub struct ClientUiBridge {
     poll_in_flight: HashMap<(String, u64), bool>,
     seen_ratchet_keys: HashMap<String, HashSet<String>>,
     ratchet_msg_lookup: HashMap<(String, String), (ChatScope, u64)>,
+    /// The lines for unreadable messages: what each says, and for how many.
+    unreadable_lines: HashMap<(String, u64), (direct_messages::Unreadable, usize)>,
     pending_ratchet_changes: HashMap<(String, String), Vec<RatchetRecord>>,
     client_id_to_uid: HashMap<String, HashMap<String, String>>,
     toast_origins: HashMap<String, notifications::ToastOrigin>,
@@ -860,6 +862,7 @@ impl ClientUiBridge {
             poll_in_flight: HashMap::new(),
             seen_ratchet_keys: HashMap::new(),
             ratchet_msg_lookup: HashMap::new(),
+            unreadable_lines: HashMap::new(),
             pending_ratchet_changes: HashMap::new(),
             client_id_to_uid: HashMap::new(),
             toast_origins: HashMap::new(),

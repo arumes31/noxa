@@ -319,7 +319,7 @@ try {
     assert.equal(retried, 1);
 
     // 14. P2-7: a copy that fails authentication is quarantined (locked
-    //     placeholder, no unread, no ACK), then opens on the next session.
+    //     placeholder, new once, no ACK), then opens on the next session.
     await drain("bob-phone");
     await run("alice-phone", () => T.dm.send("bob", "tampered in transit", "", { id: "q-1" }));
     await post({ op: "corrupt", device: "bob-phone" });
@@ -332,7 +332,7 @@ try {
     assert.deepEqual(q.list, [["alice", "alice", "direct"]]);
     // Task 4 P3-7: the placeholder is never attributed (unauthenticated manifest).
     assert.deepEqual(q.view, [["", null]]);
-    assert.equal(q.unread, unreadQ);
+    assert.equal(q.unread, unreadQ + 1);
     const healed = await run("bob-phone", async () => {
         await T.restart();
         const result = await T.consumer.drain();

@@ -21,6 +21,7 @@ pub mod media_e2ee;
 pub mod nacl;
 pub mod olm_directory;
 pub mod signed_device_revocations;
+pub mod unreadable;
 
 pub use call_media_e2ee::{
     CALL_MEDIA_SCOPE_TYPE, CALL_MEDIA_STATE_TTL, CallMediaStateCache, ERR_CALL_MEDIA_SCOPE,
@@ -118,3 +119,4 @@ pub use signed_device_revocations::{
     read_signed_revocations, revoked_device, signed_revocations_path, trusted_for_revocations,
     without_pinned_revocations, without_revoked_approvers,
 };
+pub use unreadable::{UnreadableStore, UnreadableUpdate};

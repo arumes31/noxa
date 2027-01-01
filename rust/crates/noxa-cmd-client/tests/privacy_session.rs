@@ -244,6 +244,132 @@ async fn private_and_group_messages_of_a_blocked_person_are_hidden_without_alert
     server_.stop().await;
 }
 
+/// The local record of a copy that could not be decrypted.
+fn unreadable(client: &mut TestClient, tab: &str, change: impl FnOnce(&mut RatchetRecord)) {
+    let mut record = RatchetRecord {
+        protocol: RATCHET_PROTOCOL.to_owned(),
+        key: "unreadable:d1".to_owned(),
+        scope: "direct".to_owned(),
+        peer: EVE.to_owned(),
+        sender: EVE.to_owned(),
+        purpose: "unreadable".to_owned(),
+        reason: "lost_key".to_owned(),
+        sent_at: 1_600_000_000.0,
+        ..Default::default()
+    };
+    change(&mut record);
+    let is_new = record.status.is_empty();
+    client
+        .bridge
+        .local_ratchet_sender()
+        .send(LocalRatchetBridgeEvent {
+            tab_id: tab.to_owned(),
+            record: Box::new(record),
+            is_new,
+        })
+        .expect("queue unreadable message");
+    client.bridge.drain_events();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_message_shows_a_line_and_counts_once() {
+    const LOST: &str = "A message could not be read. Ask this person to send it again.";
+    const LOST_2: &str = "2 messages could not be read. Ask this person to send them again.";
+    const LOST_3: &str = "3 messages could not be read. Ask this person to send them again.";
+    let mut client = TestClient::new("unreadable");
+    let (server_, tab) = client.connect(|_| {}).await;
+    let open = |client: &mut TestClient, id: &str| {
+        let action = UiAction::SelectDmConversation(id.to_owned());
+        client.bridge.dispatch_ui_action(action);
+    };
+
+    // The first thing ever heard of this chat.
+    unreadable(&mut client, &tab, |_| {});
+    unreadable(&mut client, &tab, |_| {});
+    assert_eq!(preview(&client, EVE), LOST);
+    let dms = &server(&client).dm_conversations;
+    assert_eq!((dms.len(), dms[0].unread_count), (1, 1));
+    assert_eq!(server(&client).unread_count, 1);
+
+    // More of them in a row are one line and one unread message.
+    for id in ["unreadable:d5", "unreadable:d6"] {
+        unreadable(&mut client, &tab, |r| {
+            r.key = id.to_owned();
+            r.sent_at = 1_610_000_000.0;
+        });
+    }
+    assert_eq!(preview(&client, EVE), LOST_3);
+    assert_eq!(server(&client).dm_conversations[0].unread_count, 1);
+    assert_eq!(server(&client).unread_count, 1);
+    unreadable(&mut client, &tab, |r| {
+        r.key = "unreadable:d6".to_owned();
+        r.status = "readable".to_owned();
+    });
+    assert_eq!(preview(&client, EVE), LOST_2);
+
+    // It stands where it was sent, before the later message.
+    private(&mut client, &tab, "k1", EVE, "", "later");
+    unreadable(&mut client, &tab, |r| {
+        r.key = "unreadable:d2".to_owned();
+        r.sent_at = 1_650_000_000.0;
+    });
+    assert_eq!(preview(&client, EVE), "later");
+    open(&mut client, EVE);
+    assert_eq!(texts(&server(&client).messages), [LOST_3, "later"]);
+    let line = &server(&client).messages[0];
+    assert!(line.is_system && line.author_uid.is_empty() && line.author_name.is_empty());
+    assert_eq!(server(&client).unread_count, 0);
+
+    // One can be read after all; what never was shown cannot go.
+    for id in ["unreadable:d2", "unreadable:other"] {
+        unreadable(&mut client, &tab, |r| {
+            r.key = id.to_owned();
+            r.status = "readable".to_owned();
+        });
+    }
+    assert_eq!(texts(&server(&client).messages), [LOST_2, "later"]);
+    unreadable(&mut client, &tab, |r| {
+        r.key = "unreadable:d5".to_owned();
+        r.status = "readable".to_owned();
+    });
+    assert_eq!(texts(&server(&client).messages), [LOST, "later"]);
+
+    // Behind a normal message a new line starts; another reason has its own.
+    for (id, reason) in [
+        ("d7", "lost_key"),
+        ("d8", "identity_changed"),
+        ("d9", "lost_key"),
+    ] {
+        unreadable(&mut client, &tab, |r| {
+            r.key = format!("unreadable:{id}");
+            r.reason = reason.to_owned();
+            r.sent_at = 1_900_000_000.0;
+        });
+    }
+    let shown = texts(&server(&client).messages);
+    assert_eq!((shown.len(), shown[2]), (4, LOST_2));
+    assert!(shown[3].starts_with("A message cannot be read yet"));
+
+    // Own messages and those of blocked people show without an alert.
+    let before = alerts(&client);
+    unreadable(&mut client, &tab, |r| {
+        r.key = "unreadable:d3".to_owned();
+        r.peer = BOB.to_owned();
+        r.is_self = true;
+    });
+    assert_eq!(alerts(&client), before);
+    // Blocking takes her earlier alerts back; a new message brings none.
+    block(&mut client, EVE, true);
+    let before = alerts(&client);
+    unreadable(&mut client, &tab, |r| {
+        r.key = "unreadable:d4".to_owned();
+    });
+    assert_eq!(alerts(&client), before);
+    assert!(preview(&client, BOB).starts_with("A message you sent"));
+    client.close().await;
+    server_.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocking_ends_a_reply_and_offers_none() {
     let mut client = TestClient::with_private_messages("privacy-reply");
