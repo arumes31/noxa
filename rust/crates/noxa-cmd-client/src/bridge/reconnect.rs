@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use noxa_client::desktop::SINGLE_INSTANCE_ADOPT_RETRY;
 use noxa_client_updater::{
     AudioPrivacyState, ReconnectBackend, RestoreConnectionResult, SecretProtector,
 };
@@ -47,7 +48,15 @@ impl ClientUiBridge {
     pub(super) fn poll_update_startup(&mut self) {
         let pending = self.update_startup_pending();
         self.ui_state.update_transition_blocking = pending;
-        if pending || self.update_session_restored {
+        if pending {
+            // Nobody hears the user meanwhile, and nothing else draws a frame.
+            let ctx = self.repaint_ctx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctx) = ctx.as_ref() {
+                ctx.request_repaint_after(SINGLE_INSTANCE_ADOPT_RETRY);
+            }
+            return;
+        }
+        if self.update_session_restored {
             return;
         }
         let (Some(updater), Some(session)) = (self.updater.clone(), self.update_session.clone())
