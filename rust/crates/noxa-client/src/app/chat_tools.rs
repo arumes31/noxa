@@ -985,7 +985,7 @@ impl App {
     /// Returns those with an answer still to come or refused (`true`).
     async fn follow_outbox_channels(
         &self,
-        cm: &ConnManager,
+        cm: &Arc<ConnManager>,
         store: &ChatOutboxStore,
         entries: &[ChatOutboxEntry],
     ) -> Option<HashMap<i64, bool>> {
@@ -1013,21 +1013,33 @@ impl App {
                     continue;
                 }
                 let key = (path.clone().into_owned(), id);
-                match st.asked.get(&key) {
-                    Some((on, ..)) if *on == epoch && has_key => {}
-                    Some((on, at, _)) if *on == epoch && at.elapsed() < OUTBOX_KEY_WAIT => {
+                // A replacement manager can start again at epoch one.
+                let manager = Arc::downgrade(cm);
+                match st
+                    .asked
+                    .get(&key)
+                    .filter(|s| s.epoch == epoch && s.manager.ptr_eq(&manager))
+                {
+                    Some(s) if s.at.elapsed() < OUTBOX_KEY_WAIT => {
                         open.insert(id, false);
                     }
-                    Some((on, _, times)) if *on == epoch && *times >= OUTBOX_KEY_ASKS => {
+                    Some(s) if s.times >= OUTBOX_KEY_ASKS => {
                         open.insert(id, true);
                     }
                     _ if ask.len() >= 4 => {
                         open.insert(id, false);
                     }
                     before => {
-                        let times = before.filter(|(on, ..)| *on == epoch).map_or(0, |b| b.2);
-                        let now = tokio::time::Instant::now();
-                        st.asked.insert(key, (epoch, now, times + 1));
+                        let times = before.map_or(1, |s| s.times + 1);
+                        st.asked.insert(
+                            key,
+                            super::OutboxSubscription {
+                                manager,
+                                epoch,
+                                at: tokio::time::Instant::now(),
+                                times,
+                            },
+                        );
                         open.insert(id, false);
                         ask.push(id);
                     }
@@ -1213,6 +1225,14 @@ impl App {
                 let Some(idx) = index else {
                     if request.action == "cancel" {
                         for (left, mut old) in self.outboxes_left_behind(cm, store)? {
+                            // A new connection cannot confirm delivery under the old certificate.
+                            if !request.acknowledge_undelivered
+                                && old.iter().any(|e| {
+                                    e.id == request.id && e.attempted && e.scope == "direct"
+                                })
+                            {
+                                return Err("this message may still be delivered".to_owned());
+                            }
                             let count = old.len();
                             old.retain(|e| e.id != request.id);
                             if old.len() < count {
@@ -1298,6 +1318,10 @@ impl App {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let mut entries = store.load(&st.sending).ok()?;
+            // Subscription results cover only the snapshot we checked.
+            if entries != waiting || cm.current_epoch() != snap.epoch {
+                return None;
+            }
             let prefix = format!("{}|", store.path.to_string_lossy());
             if entries
                 .iter()
@@ -1353,7 +1377,12 @@ impl App {
                 } else if ratchet_waiting && e.scope == "direct" {
                     blocked_reason.as_str()
                 } else {
-                    if e.due_at <= now && chosen.is_none() {
+                    if e.due_at <= now
+                        && chosen.is_none()
+                        && !waiting[..i]
+                            .iter()
+                            .any(|older| older.waits() && older.goes_to(&e.scope, &e.target))
+                    {
                         chosen = Some(i);
                     }
                     continue;

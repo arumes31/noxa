@@ -1310,6 +1310,7 @@ async fn dm_history_outbox_tab_layout_saved_messages_and_history_search() {
         None,
     );
     let scope_key = [11u8; 32];
+    cm.set_last_subscriptions_for_test(r#"{"channel_ids":[3]}"#.to_owned());
     cm.scope_keys().put(3, 1, scope_key);
     let sealed_a = seal_scope("hello [file:abc]", &scope_key).unwrap();
     let sealed_b = seal_scope("plain note", &scope_key).unwrap();
@@ -3241,6 +3242,7 @@ fn outbox_client(
         settings_path: Some(dir.path().join("settings.json")),
         ..Default::default()
     });
+    cm.set_last_subscriptions_for_test(r#"{"channel_ids":[3,4]}"#.to_owned());
     let tab = app.register_tab_with_cm(cm.clone(), OUTBOX_ADDR, "alice", "", true);
     (app, cm, tab, server)
 }
@@ -3461,6 +3463,10 @@ async fn messages_to_one_place_leave_in_their_order() {
         .await
         .unwrap();
     assert_eq!(both.entries[0].due_at, both.entries[1].due_at);
+    // Send now waives only the selected message's delay.
+    app.chat_outbox_for_tab(&tab, outbox_request("send", &both.entries[1].id))
+        .await
+        .unwrap();
     assert!(app.pump_chat_outbox_for_cm(&cm).await.is_none());
     assert!(seen.lock().unwrap().is_empty());
 }
@@ -3710,6 +3716,9 @@ async fn a_channel_is_asked_for_again_before_its_messages_are_given_up() {
     let dir = TempDir::new("outbox-subscribe");
     let id = Identity::generate("me").unwrap();
     let (app, cm, tab, server) = outbox_client(&dir, &id);
+    // A cached key alone cannot confirm a subscription the server dropped.
+    cm.set_last_subscriptions_for_test(String::new());
+    cm.scope_keys().put(3, 1, [7; 32]);
     let asked = Arc::new(AtomicUsize::new(0));
     let count = asked.clone();
     spawn_mock_control_server(server, move |frame| {

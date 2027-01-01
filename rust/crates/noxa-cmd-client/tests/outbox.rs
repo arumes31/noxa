@@ -19,6 +19,7 @@ async fn start(prefix: &str) -> (TestClient, TestServer, String) {
 async fn start_with(mut client: TestClient) -> (TestClient, TestServer, String) {
     let (server, tab) = client.connect(|_| {}).await;
     let cm = client.bridge.app().tab_cm_by_id(&tab).unwrap();
+    cm.set_last_subscriptions_for_test(format!(r#"{{"channel_ids":[{CHANNEL}]}}"#));
     cm.scope_keys().put(CHANNEL, 1, [7; 32]);
     client
         .bridge

@@ -45,9 +45,10 @@ pub(super) fn render_outbox_modal(
             {
                 actions.push(UiAction::ChatTool(ChatToolAction::ResetOutbox));
             }
-            return;
-        }
-        if srv.outbox.is_empty() {
+            if srv.outbox.is_empty() {
+                return;
+            }
+        } else if srv.outbox.is_empty() {
             line(ui, "Your outbox is empty.", theme.colors.text);
             return;
         }

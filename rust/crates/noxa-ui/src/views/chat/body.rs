@@ -197,15 +197,17 @@ fn render_outbox_strip(
                             .size(theme.typography.sm)
                             .color(theme.colors.text_dim),
                     );
-                    if button(ui, theme, "Undo", ButtonVariant::Secondary).clicked() {
-                        tool(ChatToolAction::CancelOutbox {
-                            id: item.id.clone(),
-                            edit: true,
-                        });
-                    }
-                    if button(ui, theme, "Send now", ButtonVariant::Ghost).clicked() {
-                        tool(ChatToolAction::SendOutbox(item.id.clone()));
-                    }
+                    ui.push_id(&item.id, |ui| {
+                        if button(ui, theme, "Undo", ButtonVariant::Secondary).clicked() {
+                            tool(ChatToolAction::CancelOutbox {
+                                id: item.id.clone(),
+                                edit: true,
+                            });
+                        }
+                        if button(ui, theme, "Send now", ButtonVariant::Ghost).clicked() {
+                            tool(ChatToolAction::SendOutbox(item.id.clone()));
+                        }
+                    });
                 }
                 let label = format!("Outbox ({})", srv.outbox.len());
                 if button(ui, theme, &label, ButtonVariant::Ghost).clicked() {
