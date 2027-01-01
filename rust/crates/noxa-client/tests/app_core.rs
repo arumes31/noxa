@@ -65,7 +65,8 @@ use noxa_client::e2ee::{
 use noxa_client::identity::{Identity, IdentityManager, load_identity_at_strict};
 use noxa_client::keyprotect::NoopKeyProtector;
 use noxa_client::ratchet::{
-    RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body, ratchet_semantic_key,
+    RATCHET_PROTOCOL, RatchetRecord, ratchet_chat_body, ratchet_chat_body_with,
+    ratchet_semantic_key,
 };
 use noxa_client::runtime::{
     AsyncStream, BoxFuture, ConnCapabilities, ConnConfig, ConnManager, DialedStream, EventSink,
@@ -4596,4 +4597,164 @@ fn a_long_archive_keeps_the_newest_messages() {
     assert_eq!(first.messages[1].client_msg_id, "m45001");
     write(&archive, true);
     assert_eq!(store.load("bob").unwrap(), first);
+
+    // Every unseen timer must still be found by the sweeper after restart.
+    let mut timed = first;
+    for entry in &mut timed.messages {
+        entry.ttl = 30;
+    }
+    let mut extra = timed.messages[0].clone();
+    extra.client_msg_id = "one-more".to_owned();
+    timed.messages.push(extra);
+    store.save(timed.clone()).unwrap();
+    assert_eq!(store.load("bob").unwrap(), timed);
+}
+
+/// Time is given to the app, so nothing here waits.
+#[tokio::test]
+async fn disappearing_messages_go_when_their_time_is_up() {
+    let dir = TempDir::new("dm-expiry");
+    let (cm, _server) = make_connected_cm(
+        "tab",
+        "server:12333",
+        AUTHORIZATION_MODEL_ROLES_V1,
+        ConnCapabilities::default(),
+        None,
+    );
+    let me = cm.identity().unwrap();
+    let ids = dir.path().join("identities");
+    fs::create_dir_all(&ids).unwrap();
+    let raw = serde_json::to_vec_pretty(&me).unwrap();
+    fs::write(ids.join("default.json"), raw).unwrap();
+    let start = || {
+        App::with_config(AppConfig {
+            config_dir: Some(dir.path().to_path_buf()),
+            settings_path: Some(dir.path().join("settings.json")),
+            identity_manager: Some(IdentityManager::new(
+                dir.path(),
+                "default",
+                "off",
+                Some(Arc::new(NoopKeyProtector)),
+            )),
+            ..Default::default()
+        })
+    };
+    let app = start();
+    let tab = app.register_tab_with_cm(cm, "server:12333", "me", "", true);
+    let folder = dir.path().join("dmhistory");
+    let store =
+        DmHistoryStore::for_identity(&folder, &me, Arc::clone(app.deletion_fence())).unwrap();
+    let bodies = || -> Vec<String> {
+        let log = store.load("bob").unwrap();
+        log.messages.into_iter().map(|m| m.body).collect()
+    };
+    let began = Instant::now();
+    let sweep = |app: &App, now: i64, passed: u64| -> Vec<String> {
+        let mut gone = Vec::new();
+        let at = began + Duration::from_secs(passed);
+        app.sweep_disappearing(now, at, |peer, messages| {
+            assert_eq!(peer, "bob");
+            gone.extend(messages.iter().map(|m| m.client_msg_id.clone()));
+        });
+        gone
+    };
+    let timed = |id: &str, own: bool, at: f64, ttl: i64| RatchetRecord {
+        body: ratchet_chat_body_with(id, at, ttl, None),
+        ..archived(id, own, at, id)
+    };
+
+    // My own copy counts from sending, a received one from being seen.
+    assert!(sweep(&app, 1000, 0).is_empty());
+    let records = [
+        timed("mine", true, 1000.0, 30),
+        timed("theirs", false, 1000.0, 30),
+        archived("stays", true, 1000.0, "stays"),
+    ];
+    app.project_ratchet_records(&me, "server", &records, false);
+    assert!(sweep(&app, 1029, 29).is_empty());
+    assert_eq!(sweep(&app, 1030, 30), ["mine"]);
+    assert_eq!(bodies(), ["", "theirs", "stays"]);
+    let at = began + Duration::from_secs(100);
+    let none = app.start_disappearing_for_tab(&tab, "bob", &BTreeSet::new(), 1100, at);
+    assert!(none.unwrap().is_empty(), "it is not on screen");
+    let seen = BTreeSet::from([ratchet_semantic_key("bob", "theirs")]);
+    let started = app.start_disappearing_for_tab(&tab, "bob", &seen, 1100, at);
+    assert_eq!(started.unwrap()[0].expires_at, 1130);
+    let again = app.start_disappearing_for_tab(&tab, "bob", &seen, 1110, at);
+    assert!(again.unwrap().is_empty(), "the time starts once");
+
+    // A clock that jumps far ahead and is set right again deletes nothing.
+    assert!(sweep(&app, 9_000_000, 105).is_empty());
+    let wrong = began + Duration::from_secs(106);
+    let refused = app.start_disappearing_for_tab(&tab, "bob", &seen, 9_000_001, wrong);
+    assert!(refused.is_err());
+    assert!(sweep(&app, 1110, 110).is_empty());
+    assert_eq!(bodies(), ["", "theirs", "stays"]);
+    // One that stays there is right.
+    assert!(sweep(&app, 9_000_000, 115).is_empty());
+    assert!(sweep(&app, 9_000_200, 315).is_empty());
+    assert_eq!(sweep(&app, 9_000_301, 416), ["theirs"]);
+
+    // The archive repeats its text after a restart: it must not be shown. A late
+    // edit does not bring text back either.
+    let app = start();
+    let dropped = app.project_ratchet_records(&me, "server", &records, true);
+    let keys = [
+        ratchet_semantic_key("me", "mine"),
+        ratchet_semantic_key("bob", "theirs"),
+    ];
+    assert_eq!(dropped, BTreeSet::from(keys.clone()));
+    let edit = archived_change("e", "edit", "theirs", 1120.0, "edited");
+    let dropped = app.project_ratchet_records(&me, "server", &[edit], false);
+    assert_eq!(dropped, BTreeSet::from([keys[1].clone()]));
+    assert_eq!(bodies(), ["", "", "stays"]);
+
+    // What became due while the app was closed goes at once. What has no time,
+    // or was not seen yet, stays.
+    let records = [
+        timed("overdue", true, 9_000_000.0, 60),
+        timed("unseen", false, 9_000_000.0, 60),
+    ];
+    app.project_ratchet_records(&me, "server", &records, false);
+    let app = start();
+    assert_eq!(sweep(&app, 9_900_000, 0), ["overdue"]);
+    assert_eq!(bodies(), ["", "", "stays", "", "unseen"]);
+
+    // Started while the clock was ahead and then set right: it stays no longer
+    // than its timer says.
+    let mut log = store.load("bob").unwrap();
+    log.messages[4].expires_at = 9_999_999_999;
+    store.save(log).unwrap();
+    let app = start();
+    assert!(sweep(&app, 9_900_000, 0).is_empty());
+    assert!(sweep(&app, 9_900_059, 59).is_empty());
+    assert_eq!(sweep(&app, 9_900_060, 60), ["unseen"]);
+
+    // A full log keeps what has a timer, or its archive would never be erased.
+    let mut archive = vec![timed("old", false, 500.0, 60)];
+    for i in 0..5100 {
+        archive.push(archived(&format!("m{i}"), false, 9_000_000.0, "text"));
+    }
+    app.project_ratchet_records(&me, "server", &archive, true);
+    let log = store.load("bob").unwrap();
+    assert_eq!(log.messages.len(), 5000);
+    assert!(log.messages.iter().any(|m| m.client_msg_id == "old"));
+}
+
+#[test]
+fn looking_for_disappearing_messages_creates_no_identity() {
+    let dir = TempDir::new("dm-expiry-new");
+    let app = App::with_config(AppConfig {
+        config_dir: Some(dir.path().to_path_buf()),
+        settings_path: Some(dir.path().join("settings.json")),
+        identity_manager: Some(IdentityManager::new(
+            dir.path(),
+            "default",
+            "off",
+            Some(Arc::new(NoopKeyProtector)),
+        )),
+        ..Default::default()
+    });
+    app.sweep_disappearing(1000, Instant::now(), |_, _| panic!("nothing is there"));
+    assert!(!dir.path().join("identities").join("default.json").exists());
 }

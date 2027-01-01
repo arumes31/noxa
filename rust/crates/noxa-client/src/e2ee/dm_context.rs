@@ -308,6 +308,10 @@ pub struct DmHistoryStore {
 }
 
 impl DmHistoryStore {
+    pub(crate) fn belongs_to(&self, identity: &crate::identity::Identity) -> bool {
+        self.identity_key == identity.public_key
+    }
+
     /// Creates a store bound to `identity` rooted at `dir` (`dmHistoryStoreForIdentity`).
     pub fn for_identity(
         dir: impl Into<PathBuf>,
@@ -362,15 +366,23 @@ impl DmHistoryStore {
         serde_json::from_slice(&plain).map_err(|e| e.to_string())
     }
 
-    /// Seals and atomically persists `log` (trimmed to [`DM_HISTORY_LOG_MAX`]),
+    /// Seals and atomically persists `log` (keeping pending timers beyond [`DM_HISTORY_LOG_MAX`]),
     /// checking the deletion fence and rejecting symlinks (`dmHistoryStore.save`).
     pub fn save(&self, mut log: DmLog) -> Result<(), String> {
         if self.fence.is_deleted(&self.identity_key) {
             return Err(ERR_IDENTITY_DELETED.to_owned());
         }
         if log.messages.len() > DM_HISTORY_LOG_MAX {
-            let excess = log.messages.len() - DM_HISTORY_LOG_MAX;
-            log.messages.drain(..excess);
+            // Timed entries are also the work list for archive erasure.
+            let mut excess = log.messages.len() - DM_HISTORY_LOG_MAX;
+            log.messages.retain(|entry| {
+                if excess > 0 && (entry.ttl == 0 || entry.redacted) {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         let path = self.path(&log.peer);
         let _flock = lock_state_dir(&self.dir, ".dmhistory.lock").map_err(|e| e.to_string())?;
