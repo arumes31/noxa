@@ -337,8 +337,12 @@ impl ClientUiBridge {
         };
         if !srv.connected {
             // The view has already moved the mark.
-            let committed = self.committed_voice.get(&srv.tab_id);
-            srv.voice_channel_id = committed.map_or(0, |(channel, _)| *channel);
+            let committed = self.committed_voice.get(&srv.tab_id).cloned();
+            let (channel, call) = committed.unwrap_or((0, None));
+            srv.voice_channel_id = channel;
+            if !srv.active_call.as_ref().is_some_and(|c| c.is_private_call) {
+                srv.active_call = call;
+            }
             self.push_answer_toast("Voice channel", "Not connected.", ToastTone::Error);
             return;
         }
