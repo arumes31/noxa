@@ -14,6 +14,7 @@ getrandom = "0.4.4"
 hkdf = "0.13.0"
 noxa-client = { path = "../noxa-client" }
 noxa-framecrypt = { path = "../noxa-framecrypt" }
+noxa-gocompat-time = { path = "../noxa-gocompat-time" }
 noxa-mediacc-gcc = { path = "../noxa-mediacc-gcc" }
 noxa-nativesender = { path = "../noxa-nativesender" }
 noxa-netproto = { path = "../noxa-netproto" }
