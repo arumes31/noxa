@@ -15,7 +15,9 @@ use noxa_admission::{
     digest as admission_digest, open as admission_open,
 };
 use noxa_auth::{generate_identity_key_pair, load_private_key};
-use noxa_client::e2ee::{MediaKeyFailureLimiter, MediaKeyRequest, send_media_key_with};
+use noxa_client::e2ee::{
+    DmEntry, DmLog, MediaKeyFailureLimiter, MediaKeyRequest, send_media_key_with,
+};
 use noxa_client::identity::{Identity, write_identity_at};
 use noxa_client::identity_local_data::{
     DeletionFence, RATCHET_CONFLICT, RATCHET_ERASING, RATCHET_TOMBSTONE, live_ratchet_keys,
@@ -26,11 +28,10 @@ use noxa_client::ratchet::{
     ApplyRecordResult, ControlDispatcher, DeletionOutcome, ERR_RATCHET_ERASED_LATER,
     OlmTrustExpectation, OwnedStoreLocks, RATCHET_PROTOCOL, RATCHET_RETIRE_WIN, RatchetConfig,
     RatchetConnectionContext, RatchetConsumer, RatchetControl, RatchetControlIntent, RatchetCore,
-    RatchetDeletionHost, RatchetDeps, RatchetDeviceKeyProvider, RatchetDmEntry, RatchetDmLog,
-    RatchetError, RatchetIntent, RatchetLiveness, RatchetRecord, RatchetSessionHost,
-    RatchetSessionManager, RatchetSigner, RatchetStore, RatchetTransportClient,
-    apply_ratchet_record, delete_identity_with_stores, doorbell_drain_wait,
-    finish_ratchet_deletion, finish_ratchet_deletion_with_eraser, log_code,
+    RatchetDeletionHost, RatchetDeps, RatchetDeviceKeyProvider, RatchetError, RatchetIntent,
+    RatchetLiveness, RatchetRecord, RatchetSessionHost, RatchetSessionManager, RatchetSigner,
+    RatchetStore, RatchetTransportClient, apply_ratchet_record, delete_identity_with_stores,
+    doorbell_drain_wait, finish_ratchet_deletion, finish_ratchet_deletion_with_eraser, log_code,
     open_durable_ratchets_with_policy, ratchet_binding_for, ratchet_body_sent_at,
     ratchet_chat_body, ratchet_check_fanout, ratchet_code, ratchet_control_disposition,
     ratchet_deterministic, ratchet_initial_one_time_key, ratchet_json, ratchet_latest_attempts,
@@ -2734,7 +2735,7 @@ impl RatchetSessionHost for TestSessionHost {
     ) -> Result<[u8; 32], RatchetError> {
         self.srv.device_key(principal, device, false)
     }
-    fn on_project(&self, records: &[RatchetRecord], _is_new: bool) {
+    fn on_project(&self, _server: &str, records: &[RatchetRecord], _is_new: bool) {
         self.projected.lock().unwrap().extend_from_slice(records);
     }
     fn on_emit_event(&self, event_json: &str) {
@@ -2794,9 +2795,9 @@ fn session_manager_lifecycle_and_dm_projection() {
     mgr.close();
 
     // Mixed legacy + Olm DM projection & status non-regression.
-    let mut log = RatchetDmLog {
+    let mut log = DmLog {
         peer: "bob".into(),
-        messages: vec![RatchetDmEntry {
+        messages: vec![DmEntry {
             seq: 1,
             from_unique_id: "bob".into(),
             body: "legacy m1".into(),
@@ -2821,13 +2822,13 @@ fn session_manager_lifecycle_and_dm_projection() {
         ..Default::default()
     };
     assert_eq!(
-        apply_ratchet_record(&mut log, &olm_m1, true, "", Vec::new(), 100.0),
+        apply_ratchet_record(&mut log, &olm_m1, true, "", Vec::new(), 100),
         ApplyRecordResult::Changed
     );
     assert_eq!(log.messages.len(), 2);
     // Idempotent replay.
     assert_eq!(
-        apply_ratchet_record(&mut log, &olm_m1, false, "", Vec::new(), 100.0),
+        apply_ratchet_record(&mut log, &olm_m1, false, "", Vec::new(), 100),
         ApplyRecordResult::Unchanged
     );
     // Out-of-order edit returns PendingChange.
@@ -2845,7 +2846,7 @@ fn session_manager_lifecycle_and_dm_projection() {
         status: "accepted".into(),
         ..Default::default()
     };
-    let pending = match apply_ratchet_record(&mut log, &early_edit, false, "", Vec::new(), 101.0) {
+    let pending = match apply_ratchet_record(&mut log, &early_edit, false, "", Vec::new(), 101) {
         ApplyRecordResult::PendingChange(ch) => ch,
         other => panic!("expected PendingChange, got {other:?}"),
     };
@@ -2865,7 +2866,7 @@ fn session_manager_lifecycle_and_dm_projection() {
         ..Default::default()
     };
     assert_eq!(
-        apply_ratchet_record(&mut log, &orig_n1, false, "", vec![pending], 101.0),
+        apply_ratchet_record(&mut log, &orig_n1, false, "", vec![pending], 101),
         ApplyRecordResult::Changed
     );
     assert_eq!(log.messages[2].body, "mine (edited)");
@@ -2877,7 +2878,7 @@ fn session_manager_lifecycle_and_dm_projection() {
         ..orig_n1
     };
     assert_eq!(
-        apply_ratchet_record(&mut log, &stale_pending, false, "", Vec::new(), 102.0),
+        apply_ratchet_record(&mut log, &stale_pending, false, "", Vec::new(), 102),
         ApplyRecordResult::Unchanged
     );
     assert_eq!(log.messages[2].status, "accepted");

@@ -42,13 +42,12 @@ pub use send::{
     ratchet_resolve_order, ratchet_terminal,
 };
 pub use session::{
-    ApplyRecordResult, ConversationSendResult, DM_HISTORY_MAX, DM_TIMER_SKEW_SECS,
-    ERR_LEGACY_READ_ONLY, ERR_RATCHET_GUEST, ERR_RATCHET_IDENTITY_DELETED,
-    ERR_RATCHET_SERVER_OUTDATED, ERR_RATCHET_UNAVAILABLE, IdentityRatchetSigner, RatchetConfig,
-    RatchetConnectionContext, RatchetDmChange, RatchetDmEntry, RatchetDmLog, RatchetMessageEvent,
-    RatchetSession, RatchetSessionHost, RatchetSessionManager, RatchetTextBody, apply_dm_change,
-    apply_ratchet_disappearing, apply_ratchet_record, ratchet_binding_for, ratchet_chat_body,
-    ratchet_failure, ratchet_pending_ref, ratchet_sent, shared_ratchet_engine,
+    ApplyRecordResult, ConversationSendResult, DM_TIMER_SKEW_SECS, ERR_LEGACY_READ_ONLY,
+    ERR_RATCHET_GUEST, ERR_RATCHET_IDENTITY_DELETED, ERR_RATCHET_SERVER_OUTDATED,
+    ERR_RATCHET_UNAVAILABLE, IdentityRatchetSigner, RatchetConfig, RatchetConnectionContext,
+    RatchetMessageEvent, RatchetSession, RatchetSessionHost, RatchetSessionManager,
+    RatchetTextBody, apply_ratchet_record, ratchet_binding_for, ratchet_chat_body, ratchet_failure,
+    ratchet_pending_ref, ratchet_sent, shared_ratchet_engine,
 };
 pub use store::{
     key_protection_required, open_durable_ratchets, open_durable_ratchets_with_policy,
