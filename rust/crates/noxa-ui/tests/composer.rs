@@ -542,6 +542,49 @@ fn saved_messages_are_filtered_moved_and_opened() {
 }
 
 #[test]
+fn zen_mode_leaves_only_channels_and_voice() {
+    let mut screen = Screen::new(1280.0, 800.0, 1.0);
+    screen.srv().details_open = true;
+    let texts = |screen: &mut Screen| {
+        screen.frame(vec![]);
+        let (out, _) = screen.frame(vec![]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let texts = nodes.iter().filter_map(|(_, n)| n.label());
+        texts.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let shows = |texts: &[String], label: &str| texts.iter().any(|t| t == label);
+    let before = texts(&mut screen);
+    assert!(shows(&before, "Attach files") && shows(&before, "Close room details"));
+
+    screen.click("View");
+    screen.click("Zen mode");
+    let zen = texts(&mut screen);
+    assert!(!shows(&zen, "Attach files") && !shows(&zen, "Close room details"));
+    assert!(
+        screen.rect("Voice channel random, 0 members").is_positive(),
+        "the channels stay"
+    );
+
+    screen.click("Exit zen mode");
+    assert_eq!(texts(&mut screen), before);
+
+    screen.state.zen_mode = true;
+    screen.srv().link_previews.lightbox = Some(noxa_ui::PreviewKey {
+        provider: noxa_ui::PreviewProvider::Image,
+        resource: "test".to_owned(),
+    });
+    screen.frame(vec![]);
+    screen.frame(vec![Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(!screen.state.zen_mode);
+}
+
+#[test]
 fn the_encryption_dialog_shows_a_number_only_when_it_can_be_compared() {
     const NUMBER: &str = "12345 67890";
     let mut screen = Screen::new(1280.0, 800.0, 1.0);

@@ -27,6 +27,9 @@ pub const MAX_TOASTS: usize = 8;
 pub struct UiState {
     pub window_maximized: bool,
     pub compact_mode: bool,
+    /// Only the channels and the voice controls are shown. Never saved.
+    #[serde(skip)]
+    pub zen_mode: bool,
     pub show_login: bool,
     pub alpha_badge: Option<String>,
     pub unread_notifications: u32,
@@ -86,6 +89,7 @@ impl Default for UiState {
         Self {
             window_maximized: false,
             compact_mode: false,
+            zen_mode: false,
             show_login: true,
             alpha_badge: Some("ALPHA".to_owned()),
             unread_notifications: 0,

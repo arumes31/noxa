@@ -731,7 +731,7 @@ impl ClientUiBridge {
                     recompute_thread_counts(&mut srv.messages);
                 }
             }
-            matches && is_active_tab
+            matches && is_active_tab && !self.ui_state.zen_mode
         };
 
         if is_self && let Some(id) = obj.get("client_msg_id").and_then(Value::as_str) {

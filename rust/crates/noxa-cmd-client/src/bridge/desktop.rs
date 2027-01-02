@@ -406,6 +406,7 @@ mod tests {
         hotkeys.set_allow_registration(false);
         let settings = Settings {
             hotkey_mute: "Ctrl+M".to_owned(),
+            hotkey_compact: "Ctrl+K".to_owned(),
             whisper_reply_hotkey: "Ctrl+R".to_owned(),
             ..Settings::default()
         };
@@ -425,6 +426,7 @@ mod tests {
         hooks.apply_hotkey_profile("game");
         let bound = bound.lock().unwrap();
         assert!(bound.contains(&"mute_toggle".to_owned()));
+        assert!(bound.contains(&"compact_toggle".to_owned()));
         assert!(!bound.contains(&"whisper_reply".to_owned()), "{bound:?}");
     }
 }

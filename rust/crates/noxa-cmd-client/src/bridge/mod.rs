@@ -627,6 +627,7 @@ impl ClientUiBridge {
         let suppressed_ptt_specs = Arc::new(Mutex::new(Vec::<String>::new()));
         let hk_tx = event_tx.clone();
         let hk_repaint = Arc::clone(&repaint_ctx);
+        let has_hotkey_backend = cfg.hotkeys_backend.is_some();
         let hk_backend = cfg
             .hotkeys_backend
             .take()
@@ -661,6 +662,8 @@ impl ClientUiBridge {
                 wake_repaint(&hk_repaint);
             }),
         );
+
+        hotkeys.set_allow_registration(has_hotkey_backend);
 
         let toast_tx = event_tx.clone();
         let toast_show_tx = event_tx.clone();

@@ -260,6 +260,7 @@ impl ClientUiBridge {
     /// Whether the user is looking at the direct conversation `dm_id` right now.
     pub(super) fn is_reading_dm(&self, tab_id: &str, dm_id: &str) -> bool {
         self.is_window_focused()
+            && !self.ui_state.zen_mode
             && self.ui_state.active_server().is_some_and(|s| {
                 s.tab_id == tab_id
                     && matches!(current_view_scope(s), Some(ChatScope::Dm(id)) if id == dm_id)
@@ -770,9 +771,6 @@ impl ClientUiBridge {
     }
 
     fn pump_reads(&mut self, now: u64) {
-        if !self.is_window_focused() {
-            return;
-        }
         let Some(srv) = self.ui_state.active_server() else {
             return;
         };
@@ -780,6 +778,9 @@ impl ClientUiBridge {
             return;
         };
         let tab_id = srv.tab_id.clone();
+        if !self.is_reading_dm(&tab_id, &dm_id) {
+            return;
+        }
         let dm = srv.dm_conversations.iter().find(|d| d.id == dm_id);
         if dm.is_some_and(|d| d.is_group) {
             self.mark_group_read(&tab_id, &dm_id);

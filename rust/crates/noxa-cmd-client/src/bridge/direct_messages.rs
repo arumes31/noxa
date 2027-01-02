@@ -318,7 +318,7 @@ impl ClientUiBridge {
             if matches {
                 place(&mut srv.messages, item.clone(), is_new);
             }
-            matches && is_active_tab
+            matches && is_active_tab && !self.ui_state.zen_mode
         };
         let messages = self
             .scoped_messages
@@ -775,7 +775,7 @@ impl ClientUiBridge {
             if matches && !srv.messages.iter().any(|m| m.id == item.id) {
                 srv.messages.push(item.clone());
             }
-            matches && is_active_tab
+            matches && is_active_tab && !self.ui_state.zen_mode
         };
         if already_seen {
             return;

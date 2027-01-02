@@ -1281,6 +1281,14 @@ fn render_application_menubar(
             state.compact_mode = !state.compact_mode;
             actions.push(UiAction::ToggleCompactMode);
         }
+        let zen = if state.zen_mode {
+            "Exit zen mode"
+        } else {
+            "Zen mode"
+        };
+        if menu_row(ui, theme, zen, true).clicked() {
+            state.zen_mode = !state.zen_mode;
+        }
         let dnd = state.settings_draft.settings.dnd_enabled;
         if menu_row(
             ui,

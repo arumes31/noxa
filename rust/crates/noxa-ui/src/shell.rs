@@ -325,7 +325,8 @@ impl NoxaUiShell {
                 });
 
             // Optional right room/member details panel (single left-edge divider facing center)
-            let details_open = state.active_server().is_some_and(|srv| srv.details_open);
+            let details_open =
+                !state.zen_mode && state.active_server().is_some_and(|srv| srv.details_open);
             if details_open {
                 egui::Panel::right("noxa-details")
                     .default_size(self.theme.spacing.details_width)
@@ -356,6 +357,16 @@ impl NoxaUiShell {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(self.theme.colors.bg))
                 .show(ui, |ui| {
+                    if state.zen_mode {
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                            ui.add_space(12.0);
+                            let variant = ButtonVariant::Secondary;
+                            if button(ui, &self.theme, "Exit zen mode", variant).clicked() {
+                                state.zen_mode = false;
+                            }
+                        });
+                        return;
+                    }
                     let is_stage = state
                         .active_server()
                         .is_some_and(|srv| srv.center_mode == CenterViewMode::Stage);
@@ -501,9 +512,10 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
     });
     // Taken only where it does something, so that popups and chat tools see it too.
     // The picture viewer closes with Escape by itself.
-    let viewer_open = state
-        .active_server()
-        .is_some_and(|srv| srv.link_previews.lightbox.is_some());
+    let viewer_open = !state.zen_mode
+        && state
+            .active_server()
+            .is_some_and(|srv| srv.link_previews.lightbox.is_some());
     let take_escape =
         || !viewer_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
 
@@ -565,6 +577,15 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut UiState, actions: &mut Vec<
     let chat_tool_open = state
         .active_server()
         .is_some_and(|s| s.attachment_view.is_some() || s.composer_panel != ComposerPanel::None);
+    if state.zen_mode
+        && !ctx.egui_wants_keyboard_input()
+        && !egui::Popup::is_any_open(ctx)
+        && take_escape()
+    {
+        state.zen_mode = false;
+        return;
+    }
+
     if !chat_tool_open
         && let Some(srv) = state.active_server_mut()
         && srv.center_mode == CenterViewMode::Stage
