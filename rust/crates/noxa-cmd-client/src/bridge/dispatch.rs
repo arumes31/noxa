@@ -624,6 +624,14 @@ impl ClientUiBridge {
                 nickname,
             } => self.action_ban_member(client_id, nickname),
             UiAction::SubmitModeration(dialog) => self.action_submit_moderation(dialog),
+            UiAction::AddContact(uid) => self.change_settings(|s| {
+                if !uid.is_empty() && !s.contacts.iter().any(|c| c.unique_id == uid) {
+                    s.contacts.push(noxa_client::Contact {
+                        unique_id: uid.clone(),
+                        ..Default::default()
+                    });
+                }
+            }),
             UiAction::SetUserBlocked { unique_id, blocked } => {
                 self.action_set_user_blocked(unique_id, blocked)
             }

@@ -280,6 +280,7 @@ controls! {
     UiAction::KickMemberFromServer { .. }, UiAction::KickMemberFromServer { client_id: text(OTHER), nickname: text("Other") }, none, Changes("ui.dialog");
     UiAction::BanMember { .. }, UiAction::BanMember { client_id: text(OTHER), nickname: text("Other") }, none, Changes("ui.dialog");
     UiAction::SubmitModeration(_), UiAction::SubmitModeration(ModerationDialog::default()), none, Elsewhere("privacy_session.rs");
+    UiAction::AddContact(_), UiAction::AddContact(text("uid-new-contact")), none, Changes("disk.settings.json");
     // Blocks first, so that later rows start without a blocked person.
     UiAction::SetUserBlocked { .. }, UiAction::SetUserBlocked { unique_id: text("uid-other"), blocked: false },
         |c| c.bridge.dispatch_ui_action(UiAction::SetUserBlocked { unique_id: text("uid-other"), blocked: true }), Changes("disk.settings.json");
