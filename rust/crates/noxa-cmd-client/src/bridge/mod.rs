@@ -33,6 +33,7 @@ mod notifications;
 mod outbox;
 mod own_status;
 mod own_video;
+mod pins;
 mod polls;
 mod presence;
 mod previews;
@@ -406,6 +407,8 @@ pub struct ClientUiBridge {
     saved: saved_messages::SavedMessages,
     /// Pages the open thread may still load to reach its first message.
     thread_pages: u32,
+    /// Pinned messages of each channel whose history is loaded.
+    pins: HashMap<(String, i64), HashSet<u64>>,
     channel_history_loaded: HashSet<(String, i64)>,
     subscriptions_asked: HashSet<(String, i64)>,
     message_rights_asked: HashMap<(String, i64), moderation::RightsQuestion>,
@@ -921,6 +924,7 @@ impl ClientUiBridge {
             older_messages: HashMap::new(),
             saved: Default::default(),
             thread_pages: 0,
+            pins: HashMap::new(),
             channel_history_loaded: HashSet::new(),
             subscriptions_asked: HashSet::new(),
             message_rights_asked: HashMap::new(),

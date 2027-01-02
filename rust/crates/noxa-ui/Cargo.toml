@@ -15,6 +15,7 @@ noxa-client = { path = "../noxa-client" }
 noxa-client-video = { path = "../noxa-client-video" }
 noxa-netproto = { path = "../noxa-netproto" }
 serde = { version = "1", features = ["derive"] }
+time = "0.3"
 url = "2"
 zeroize = "1"
 

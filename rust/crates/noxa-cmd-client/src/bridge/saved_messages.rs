@@ -254,7 +254,6 @@ impl ClientUiBridge {
             _ => ChatScope::Channel(to.channel_id),
         };
         if let Some(srv) = self.ui_state.active_server_mut() {
-            srv.pinned_only = false;
             srv.chat_search_open = false;
             srv.chat_search_query.clear();
         }

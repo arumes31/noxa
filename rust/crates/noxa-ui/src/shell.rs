@@ -362,6 +362,7 @@ impl NoxaUiShell {
                     if is_stage {
                         views::stage::render(ui, &self.theme, state, &mut actions, &self.clock);
                     } else {
+                        views::chat::publish_utc_offset(ui.ctx(), state.utc_offset_minutes);
                         views::chat::render(ui, &self.theme, state, &mut actions, &self.clock);
                     }
                 });

@@ -13,6 +13,7 @@ mod encryption;
 mod moderation;
 mod notifications;
 mod outbox;
+mod pinned_messages;
 mod poke;
 mod pokes;
 mod quick_switcher;
@@ -48,6 +49,7 @@ use encryption::render_encryption_modal;
 use moderation::render_moderation_modal;
 use notifications::render_notifications_modal;
 use outbox::render_outbox_modal;
+use pinned_messages::render_pinned_messages_modal;
 use poke::render_poke_modal;
 pub(crate) use pokes::render_pokes;
 use quick_switcher::render_quick_switcher_modal;
@@ -163,6 +165,9 @@ pub fn render(
             render_channel_notify_modal(ctx, theme, state, dialog, actions);
         }
         DialogState::Poke(dialog) => render_poke_modal(ctx, theme, state, dialog, actions),
+        DialogState::PinnedMessages(dialog) => {
+            render_pinned_messages_modal(ctx, theme, state, &dialog, actions);
+        }
         DialogState::BlockedPeople => render_blocked_people_modal(ctx, theme, state, actions),
         DialogState::Encryption(dialog) => {
             render_encryption_modal(ctx, theme, state, &dialog, actions);

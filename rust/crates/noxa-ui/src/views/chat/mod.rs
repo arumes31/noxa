@@ -29,6 +29,7 @@ use crate::animations::AnimationClock;
 use crate::model::{CenterViewMode, ServerTabState, UiAction, UiState};
 use crate::theme::Theme;
 use crate::widgets::named_region;
+pub(crate) use body::publish_utc_offset;
 use body::render_chat_body_and_composer;
 use dm::render_arctic_dm_workspace;
 use files::render_files_pane;

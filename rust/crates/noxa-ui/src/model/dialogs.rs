@@ -301,6 +301,7 @@ pub enum DialogState {
     SavedMessages {
         collection: Option<String>,
     },
+    PinnedMessages(PinnedMessages),
     Encryption(EncryptionDialog),
     Status(StatusDialog),
     ChannelNotify(ChannelNotifyDialog),
@@ -318,6 +319,15 @@ pub enum DialogState {
     ChannelAccess,
     /// Contents in `ServerTabState::outbox`.
     Outbox,
+}
+
+/// Pinned messages of a channel; channel 0 is the server chat.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMessages {
+    pub tab_id: String,
+    pub channel_id: i64,
+    /// Number and text of each message; `None` while the list is on its way.
+    pub pins: Option<Result<Vec<(u64, String)>, String>>,
 }
 
 /// Visual tone for toast notifications.

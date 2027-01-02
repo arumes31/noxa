@@ -318,9 +318,12 @@ impl ClientUiBridge {
         self.own_roles.remove(&removed.tab_id);
         self.subscriptions_asked
             .retain(|(tid, _)| tid != &removed.tab_id);
+        self.message_rights_asked
+            .retain(|(tid, _), _| tid != &removed.tab_id);
         self.older_messages
             .retain(|(tid, _), _| tid != &removed.tab_id);
         self.saved.forget_tab(&removed.tab_id);
+        self.pins.retain(|(tid, _), _| tid != &removed.tab_id);
         self.channel_history_loaded
             .retain(|(tid, _)| tid != &removed.tab_id);
         self.channel_history_in_flight

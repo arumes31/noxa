@@ -309,6 +309,8 @@ impl ClientUiBridge {
             self.mutate_tab_message(&tab_id, ChatScope::is_channel, msg_id, |m| {
                 m.pinned = pinned;
             });
+            let channel_id = data.get("channel_id").and_then(Value::as_i64).unwrap_or(0);
+            self.note_pin(&tab_id, channel_id, msg_id, pinned);
             self.confirm_mark(&tab_id, msg_id, Mark::Pin, pinned);
         }
     }
@@ -899,6 +901,9 @@ impl ClientUiBridge {
                 let ids: Vec<i64> = resp.messages.iter().map(|m| m.id).collect();
                 self.note_history_page(&tab_id, scope, before_id, &ids, CHANNEL_PAGE);
                 self.merge_channel_history(&tab_id, channel_id, resp.messages);
+                if before_id == 0 {
+                    self.load_pins(&tab_id, channel_id);
+                }
             }
             Err(err) => {
                 if before_id > 0 {
@@ -1899,6 +1904,7 @@ impl ClientUiBridge {
             .scoped_messages
             .entry((tab_id.to_owned(), scope.clone()))
             .or_default();
+        let pins = self.pins.get(&(tab_id.to_owned(), channel_id));
         let mut polls = Vec::new();
         for entry in entries {
             let msg_id = u64::try_from(entry.id).unwrap_or(0);
@@ -1976,7 +1982,7 @@ impl ClientUiBridge {
                 poll,
                 read_only: entry.deleted,
                 version: entry.version,
-                pinned: known.pinned,
+                pinned: known.pinned || pins.is_some_and(|pins| pins.contains(&msg_id)),
                 saved: known.saved,
                 ..Default::default()
             });
