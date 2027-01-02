@@ -65,6 +65,7 @@ pub(super) fn reset_defaults(s: &mut noxa_client::Settings, def: noxa_client::Se
 
 pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &mut Vec<UiAction>) {
     let c = &theme.colors;
+    let copying = &state.history_copy;
     let draft = &mut state.settings_draft;
     let s = &mut draft.settings;
 
@@ -269,8 +270,49 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                                     },
                                 ));
                             }
+                            // Only to a device whose key this account signed.
+                            if dev.verified
+                                && dev.warning.is_none()
+                                && !dev.is_current
+                                && may_compare
+                                && copying.is_none()
+                            {
+                                let menu = button(ui, theme, "Copy history", ButtonVariant::Ghost);
+                                let menu = egui::Popup::menu(&menu)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClick);
+                                menu.show(|ui| {
+                                    ui.set_max_width(260.0);
+                                    ui.label(
+                                        "Your direct messages on this computer are encrypted for \
+                                         that device only. Which messages?",
+                                    );
+                                    for (label, days) in [
+                                        ("Last 7 days", 7),
+                                        ("Last 30 days", 30),
+                                        ("Last 90 days", 90),
+                                        ("Everything", -1),
+                                    ] {
+                                        if ui.button(label).clicked() {
+                                            actions.push(UiAction::CopyHistoryToDevice {
+                                                device_id: dev.device_id.clone(),
+                                                days,
+                                            });
+                                        }
+                                    }
+                                });
+                            }
                         });
                     });
+                    if let Some((_, sent, total)) =
+                        copying.as_ref().filter(|(id, ..)| *id == dev.device_id)
+                    {
+                        let text = if *total == 0 {
+                            "Copying history…".to_owned()
+                        } else {
+                            format!("Copying history… {sent}/{total}")
+                        };
+                        ui.label(egui::RichText::new(text).color(c.text_dim));
+                    }
                     if let Some((_, name)) = rename
                         .as_mut()
                         .filter(|(id, _)| dev.warning.is_none() && *id == dev.device_id)

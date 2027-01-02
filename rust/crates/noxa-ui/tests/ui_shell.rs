@@ -5813,6 +5813,46 @@ fn a_wrong_key_for_this_device_is_a_warning_and_stops_every_comparison() {
 }
 
 #[test]
+fn history_is_offered_only_to_a_confirmed_device_and_once_at_a_time() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    state.dialog = DialogState::Settings;
+    state.settings_draft.active_tab = SettingsTab::DevicesE2eeTrust;
+    let device = |id: &str, is_current, verified| LinkedDeviceEntry {
+        device_id: id.to_owned(),
+        label: id.to_owned(),
+        is_current,
+        verified,
+        ..Default::default()
+    };
+    let offered = |shell: &mut NoxaUiShell, state: &mut UiState| {
+        let input = || raw_input_sized(1400.0, 900.0);
+        let _ = run_shell_frame(&ctx, shell, state, input(), 0.5);
+        let (out, _) = run_shell_frame(&ctx, shell, state, input(), 0.5);
+        find_ak_node_rect(&out, "Copy history").is_some()
+    };
+    for (own, phone) in [(true, false), (false, true)] {
+        state.settings_draft.linked_devices =
+            vec![device("desktop", true, own), device("phone", false, phone)];
+        assert!(!offered(&mut shell, &mut state));
+    }
+    state.settings_draft.linked_devices =
+        vec![device("desktop", true, true), device("phone", false, true)];
+    click_label(&ctx, &mut shell, &mut state, "Copy history");
+    let acts = click_label(&ctx, &mut shell, &mut state, "Last 30 days");
+    assert!(acts.iter().any(
+        |a| matches!(a, UiAction::CopyHistoryToDevice { device_id, days: 30 } if device_id == "phone")
+    ));
+    state.history_copy = Some(("phone".to_owned(), 1, 3));
+    assert!(!offered(&mut shell, &mut state));
+    let input = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    assert!(find_ak_node_rect(&out, "Copying history… 1/3").is_some());
+}
+
+#[test]
 fn a_device_is_renamed_in_its_row() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();

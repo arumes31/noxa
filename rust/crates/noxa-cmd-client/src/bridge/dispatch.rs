@@ -310,6 +310,14 @@ impl ClientUiBridge {
                 result,
                 devices,
             } => self.outcome_device_confirm_completed(tab_id, &device, result, devices),
+            BridgeAsyncOutcome::HistoryCopyProgress {
+                device_id,
+                sent,
+                total,
+            } => self.ui_state.history_copy = Some((device_id, sent, total)),
+            BridgeAsyncOutcome::HistoryCopied { name, result } => {
+                self.outcome_history_copied(&name, result);
+            }
             BridgeAsyncOutcome::DeviceRenamed {
                 tab_id,
                 device_id,
@@ -817,6 +825,9 @@ impl ClientUiBridge {
                 self.action_rename_device(device_id, &name);
             }
             UiAction::DeviceLink(action) => self.action_device_link(action),
+            UiAction::CopyHistoryToDevice { device_id, days } => {
+                self.action_copy_history(device_id, days);
+            }
 
             // Admin
             UiAction::LoadAdminTab(tab) => {
