@@ -275,6 +275,9 @@ pub enum BridgeAsyncOutcome {
         result: Result<BanListResponse, String>,
     },
     AuditLogLoaded {
+        serial: u64,
+        /// The page is older than this entry; 0 for the newest one.
+        before_id: i64,
         tab_id: String,
         result: Result<AuditLogResponse, String>,
     },

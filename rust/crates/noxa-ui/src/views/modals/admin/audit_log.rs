@@ -2,11 +2,17 @@
 
 use egui::{ScrollArea, Ui};
 
-use crate::model::{UiState, sanitize_display_text};
+use crate::model::{UiAction, UiState, sanitize_display_text};
 use crate::theme::Theme;
-use crate::widgets::{BadgeTone, badge_pill, search_input};
+use crate::widgets::{BadgeTone, ButtonVariant, badge_pill, button_enabled, search_input};
 
-pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, body_h: f32) {
+pub(super) fn render(
+    ui: &mut Ui,
+    theme: &Theme,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    body_h: f32,
+) {
     let c = &theme.colors;
 
     search_input(
@@ -38,13 +44,14 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, body_h: f3
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if matching.is_empty() {
-                let empty_msg = if state.admin_panel.audit_entries.is_empty() {
+                let empty_msg = if state.admin_panel.audit_loading {
+                    "Loading…"
+                } else if state.admin_panel.audit_entries.is_empty() {
                     "No audit log entries."
                 } else {
                     "No audit entries match your filter."
                 };
                 ui.label(egui::RichText::new(empty_msg).color(c.text_faint));
-                return;
             }
             for idx in matching {
                 let entry = &state.admin_panel.audit_entries[idx];
@@ -64,6 +71,15 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, body_h: f3
                     ui.label(sanitize_display_text(&entry.detail));
                 });
                 ui.separator();
+            }
+            let panel = &state.admin_panel;
+            // Also below an empty filter result: older entries can match.
+            if !panel.audit_entries.is_empty() && !panel.audit_complete {
+                let variant = ButtonVariant::Secondary;
+                let enabled = !panel.audit_loading;
+                if button_enabled(ui, theme, "Load older entries", variant, enabled).clicked() {
+                    actions.push(UiAction::LoadOlderAuditLog);
+                }
             }
         });
 }

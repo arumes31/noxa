@@ -78,7 +78,7 @@ pub(super) fn render_admin_modal(
             match state.admin_panel.active_tab {
                 AdminTab::Roles => roles::render(ui, theme, state, actions, body_h),
                 AdminTab::Moderation => moderation::render(ui, theme, state, actions, body_h),
-                AdminTab::AuditLog => audit_log::render(ui, theme, state, body_h),
+                AdminTab::AuditLog => audit_log::render(ui, theme, state, actions, body_h),
                 AdminTab::Webhooks => webhooks::render(ui, theme, state, actions, body_h),
                 AdminTab::ChannelInvites => {
                     invites::render(ui, theme, state, actions, active_ch_id, active_ch_name)

@@ -220,47 +220,90 @@ impl ClientUiBridge {
 
     pub(super) fn outcome_audit_log_loaded(
         &mut self,
-        tab_id: String,
+        serial: u64,
+        before_id: i64,
+        tab_id: &str,
         result: Result<AuditLogResponse, String>,
     ) {
-        if !self
-            .ui_state
-            .active_server()
-            .is_some_and(|s| s.tab_id == tab_id)
+        if serial != self.audit_serial
+            || !self
+                .ui_state
+                .active_server()
+                .is_some_and(|s| s.tab_id == tab_id)
         {
             return;
         }
+        let panel = &mut self.ui_state.admin_panel;
+        if before_id != 0 && panel.audit_entries.last().map(|e| e.id) != Some(before_id) {
+            return; // the list was loaded anew meanwhile
+        }
+        panel.audit_loading = false;
         match result {
             Ok(resp) => {
-                self.ui_state.admin_panel.audit_entries = resp
-                    .entries
-                    .into_iter()
-                    .map(|e| AuditLogEntry {
-                        timestamp: if e.created_at > 0 {
-                            format_unix_ms_timestamp(normalize_unix_ms(e.created_at).unwrap_or(0))
-                        } else {
-                            String::new()
-                        },
-                        actor: sanitize_display_text(&e.actor),
-                        action: sanitize_display_text(&e.action),
-                        detail: if e.target.is_empty() {
+                if before_id == 0 {
+                    panel.audit_entries.clear();
+                }
+                panel.audit_complete = resp.entries.is_empty();
+                let page = resp.entries.into_iter().map(|e| AuditLogEntry {
+                    id: e.id,
+                    timestamp: if e.created_at > 0 {
+                        format_unix_ms_timestamp(normalize_unix_ms(e.created_at).unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                    actor: sanitize_display_text(&e.actor),
+                    action: sanitize_display_text(&e.action),
+                    detail: if e.target.is_empty() {
+                        sanitize_display_text(&e.detail)
+                    } else if e.detail.is_empty() {
+                        sanitize_display_text(&e.target)
+                    } else {
+                        format!(
+                            "{} — {}",
+                            sanitize_display_text(&e.target),
                             sanitize_display_text(&e.detail)
-                        } else if e.detail.is_empty() {
-                            sanitize_display_text(&e.target)
-                        } else {
-                            format!(
-                                "{} — {}",
-                                sanitize_display_text(&e.target),
-                                sanitize_display_text(&e.detail)
-                            )
-                        },
-                    })
-                    .collect();
+                        )
+                    },
+                });
+                panel.audit_entries.extend(page);
             }
             Err(err) => {
-                self.ui_state.admin_panel.status_message = Some(err);
+                panel.status_message = Some(err);
             }
         }
+    }
+
+    pub(super) fn action_load_older_audit_log(&mut self) {
+        let panel = &self.ui_state.admin_panel;
+        if let Some(oldest) = panel
+            .audit_entries
+            .last()
+            .filter(|_| !panel.audit_loading && !panel.audit_complete)
+        {
+            self.load_audit_log(oldest.id);
+        }
+    }
+
+    fn load_audit_log(&mut self, before_id: i64) {
+        let Some(tab_id) = self.ui_state.active_server().map(|s| s.tab_id.clone()) else {
+            return;
+        };
+        self.audit_serial += 1;
+        let serial = self.audit_serial;
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.ui_state.admin_panel.audit_loading = self.spawn_task(async move {
+            let result = app.audit_log_for_tab(&tab_id, before_id, 100).await;
+            let outcome = BridgeAsyncOutcome::AuditLogLoaded {
+                serial,
+                before_id,
+                tab_id,
+                result,
+            };
+            let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
+            wake_repaint(&repaint);
+        });
     }
 
     pub(super) fn outcome_webhooks_loaded(
@@ -955,8 +998,11 @@ impl ClientUiBridge {
         ap.selected_role_id = None;
         ap.role_tools = Default::default();
         self.roles_serial += 1;
+        self.audit_serial += 1;
         ap.bans.clear();
         ap.audit_entries.clear();
+        ap.audit_loading = false;
+        ap.audit_complete = false;
         ap.webhooks.clear();
         ap.new_webhook = None;
         ap.creating_webhook = false;
@@ -998,20 +1044,7 @@ impl ClientUiBridge {
                     wake_repaint(&repaint);
                 });
             }
-            AdminTab::AuditLog => {
-                let app = Arc::clone(&self.app);
-                let tx = self.event_tx.clone();
-                let repaint = Arc::clone(&self.repaint_ctx);
-                let _ = self.spawn_task(async move {
-                    let result = app.audit_log_for_tab(&tab_id, 0, 100).await;
-                    let _ = tx
-                        .send(BridgeEvent::AsyncOutcome(
-                            BridgeAsyncOutcome::AuditLogLoaded { tab_id, result },
-                        ))
-                        .await;
-                    wake_repaint(&repaint);
-                });
-            }
+            AdminTab::AuditLog => self.load_audit_log(0),
             AdminTab::Webhooks => {
                 let ch_id = self
                     .ui_state
@@ -1120,5 +1153,64 @@ impl ClientUiBridge {
                 ))
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use noxa_netproto::AuditEntry;
+    use noxa_ui::ServerTabState;
+
+    use super::*;
+    use crate::bridge::BridgeConfig;
+    use crate::host::HeadlessWindowHost;
+
+    fn page(ids: &[i64]) -> Result<AuditLogResponse, String> {
+        let entry = |&id| AuditEntry {
+            id,
+            ..Default::default()
+        };
+        Ok(AuditLogResponse {
+            entries: ids.iter().map(entry).collect(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn older_audit_entries_follow_the_newer_ones() {
+        let host = Arc::new(HeadlessWindowHost::default());
+        let mut bridge = ClientUiBridge::new(BridgeConfig::with_host(host));
+        bridge.ui_state_mut().servers.push(ServerTabState {
+            tab_id: "tab".to_owned(),
+            ..Default::default()
+        });
+        let mut answer = |before_id, tab_id: &str, result| {
+            bridge.ui_state_mut().admin_panel.audit_loading = true;
+            bridge.outcome_audit_log_loaded(bridge.audit_serial, before_id, tab_id, result);
+            let panel = &bridge.ui_state().admin_panel;
+            let ids: Vec<i64> = panel.audit_entries.iter().map(|e| e.id).collect();
+            (ids, panel.audit_loading, panel.audit_complete)
+        };
+        assert_eq!(answer(0, "tab", page(&[9, 8])), (vec![9, 8], false, false));
+        assert_eq!(
+            answer(8, "tab", page(&[7, 6])),
+            (vec![9, 8, 7, 6], false, false)
+        );
+        // A repeated answer, and one of another server.
+        assert_eq!(answer(8, "tab", page(&[7, 6])).0, [9, 8, 7, 6]);
+        assert_eq!(answer(6, "other", page(&[5])).0, [9, 8, 7, 6]);
+        // After an error the same page can be asked for again.
+        let failed = answer(6, "tab", Err("offline".to_owned()));
+        assert_eq!(failed, (vec![9, 8, 7, 6], false, false));
+        assert_eq!(answer(6, "tab", page(&[])), (vec![9, 8, 7, 6], false, true));
+        // Loaded anew.
+        assert_eq!(answer(0, "tab", page(&[10])), (vec![10], false, false));
+        // A slower refresh from before the latest one cannot replace it.
+        bridge.audit_serial += 1;
+        bridge.outcome_audit_log_loaded(bridge.audit_serial - 1, 0, "tab", page(&[9]));
+        assert_eq!(bridge.ui_state().admin_panel.audit_entries[0].id, 10);
+        // No runtime in this test, so no task can deliver a result.
+        bridge.action_load_older_audit_log();
+        assert!(!bridge.ui_state().admin_panel.audit_loading);
     }
 }
