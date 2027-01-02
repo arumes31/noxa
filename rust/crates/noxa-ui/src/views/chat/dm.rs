@@ -17,8 +17,8 @@ use crate::model::{
 };
 use crate::theme::{Theme, avatar_color_for_key};
 use crate::widgets::{
-    Icon, icon_button, icon_button_sized, inline_icon, paint_avatar,
-    paint_icon, paint_status_dot, search_input,
+    Icon, icon_button, icon_button_sized, inline_icon, paint_avatar, paint_icon, paint_status_dot,
+    search_input,
 };
 
 /// 2-Column Arctic DM View (`arctic-dm.css`: 250-300px conversation list + right bubble thread).
