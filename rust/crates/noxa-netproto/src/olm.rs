@@ -18,6 +18,11 @@ const MAX_OLM_ADMISSION_BYTES: usize = 768 << 10;
 pub const CAPABILITY_OLM_DIRECTORY: &str = olmdir::VERSION;
 pub const CAPABILITY_OLM_ADMISSION: &str = "noxa-olm-admission-v1";
 pub const REQUEST_RATE_LIMIT_MESSAGE: &str = "request rate limit exceeded; retry shortly";
+/// How the refusal of a chat message starts that is only too early: the protocol
+/// has no code of its own for it.
+pub const CHAT_RATE_LIMIT_MESSAGE: &str = "chat rate limit exceeded";
+/// The same for a channel in slow mode; the seconds to wait follow, as in `7s`.
+pub const SLOW_MODE_MESSAGE: &str = "slow mode: wait ";
 
 fn decode_olmdir_key(src: &[u8]) -> Result<Key, TypeError> {
     let mut k = Key::default();

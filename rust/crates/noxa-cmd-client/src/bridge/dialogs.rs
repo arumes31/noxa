@@ -235,6 +235,10 @@ impl ClientUiBridge {
                 PendingConfirmAction::SecureRecovery { tab_id, cancel } => {
                     self.run_secure_recovery(tab_id, cancel);
                 }
+                PendingConfirmAction::RemoveUndelivered { tab_id, id, edit } => {
+                    self.ui_state.dialog = DialogState::Outbox;
+                    self.cancel_outbox(tab_id, id, edit, true);
+                }
                 PendingConfirmAction::SendWithDetails { upload } => {
                     self.send_with_details(&upload);
                 }

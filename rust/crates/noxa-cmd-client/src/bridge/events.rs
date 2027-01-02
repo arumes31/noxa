@@ -141,6 +141,8 @@ pub enum BridgeAsyncOutcome {
         text: String,
         reply_to: Option<ReplyPreview>,
         error: String,
+        /// The outbox keeps it, as it may have arrived.
+        in_outbox: bool,
     },
     SendMessageSucceeded {
         tab_id: String,

@@ -30,6 +30,7 @@ mod invite_links;
 mod live_server_tests;
 mod moderation;
 mod notifications;
+mod outbox;
 mod own_status;
 mod own_video;
 mod polls;
@@ -141,6 +142,12 @@ enum PendingConfirmAction {
     SecureRecovery {
         tab_id: String,
         cancel: bool,
+    },
+    /// Takes a message out of the outbox that may have arrived.
+    RemoveUndelivered {
+        edit: bool,
+        tab_id: String,
+        id: String,
     },
     /// Sends a picture whose details could not be removed.
     SendWithDetails {
@@ -453,6 +460,7 @@ pub struct ClientUiBridge {
     clipboard_last_copied: Option<String>,
     in_flight_tasks: Vec<tokio::task::JoinHandle<()>>,
     chat_tools: chat_tools::ChatTools,
+    outbox: outbox::Outbox,
     voice: VoiceManager,
     /// What the running microphone test was started with
     /// `(capture_device_id, playback_device_id, echo_cancellation, noise_suppression)`.
@@ -957,6 +965,7 @@ impl ClientUiBridge {
             clipboard_last_copied: None,
             in_flight_tasks: Vec::new(),
             chat_tools: chat_tools::ChatTools::new(cfg.file_dialogs),
+            outbox: outbox::Outbox::default(),
             voice,
             tested: None,
             shown_call: None,
@@ -1185,6 +1194,7 @@ impl ClientUiBridge {
     /// Returns the number of processed events.
     pub fn drain_events(&mut self) -> usize {
         self.in_flight_tasks.retain(|h| !h.is_finished());
+        self.start_outbox();
         self.poll_periodic_update_check();
         self.poll_update_startup();
         self.poll_forwarded_launches();
