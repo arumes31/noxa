@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxa_client::e2ee::{
-    DmDisappearState, DmHistoryStore, MEDIA_KEY_CONTROL_KIND, MediaControlScope, MediaKeyEvent,
+    DmHistoryStore, MEDIA_KEY_CONTROL_KIND, MediaControlScope, MediaKeyEvent,
     MediaKeyFailureLimiter, MediaKeyRequest, media_key_event_from_control,
     ratchet_body_disappearing, send_media_key_with,
 };
@@ -335,18 +335,22 @@ async fn own_messages_carry_the_timer_of_the_chat() {
     assert_eq!(ttl_of(&world.server, &mut clients, 1, "before").await, 0);
 
     // Ben turns the timer on: it counts for the messages of both.
-    let consumer = started(&world.server, &mut clients, 1).await;
-    let peer = ada.clone();
-    tokio::task::spawn_blocking(move || {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let notice = "the timer is on";
-        let now = now.as_secs_f64();
-        DmDisappearState::set_direct_disappearing(&consumer, &peer, 300, notice, now).unwrap();
-    })
-    .await
-    .unwrap();
+    clients[1].bridge.dispatch_ui_action(UiAction::SetDmTimer {
+        peer: ada.clone(),
+        seconds: 300,
+    });
+    clients[1].send(&ada, "while pending");
+    let draft = clients[1].bridge.ui_state().active_server().unwrap();
+    assert_eq!(draft.composer_text, "while pending");
+    assert!(draft.send_error.is_some());
     until("the timer", &world.server, &mut clients, |all| {
-        all.iter().all(|c| c.texts().contains(&"the timer is on"))
+        all.iter().all(|c| {
+            c.bridge
+                .ui_state()
+                .active_server()
+                .and_then(|s| s.active_dm())
+                .is_some_and(|dm| dm.disappearing_ttl_secs == Some(300))
+        })
     })
     .await;
     exchange(&world.server, &mut clients, 0, &ben, "timed from Ada").await;

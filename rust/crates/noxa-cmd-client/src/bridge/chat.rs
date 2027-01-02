@@ -1019,6 +1019,33 @@ impl ClientUiBridge {
         self.older_messages.insert(key, older);
     }
 
+    // Keep the draft and any attachments until this chat's new timer is known.
+    fn timer_blocks_send(&mut self, tab: &str, peer: Option<&str>, text: &str) -> bool {
+        let Some((pending_tab, pending_peer)) = &self.disappearing.sending_timer else {
+            return false;
+        };
+        let Some(peer) = peer.filter(|_| pending_tab == tab) else {
+            return false;
+        };
+        let Some(srv) = self.ui_state.servers.iter_mut().find(|s| s.tab_id == tab) else {
+            return false;
+        };
+        let id = srv
+            .dm_conversations
+            .iter()
+            .find(|d| d.id == peer || d.peer_uid == peer)
+            .map_or(peer, |d| d.id.as_str());
+        if id != pending_peer {
+            return false;
+        }
+        let key = ConversationKey::for_send(0, Some(id), ComposerScope::Direct);
+        let reply = srv.last_submitted_draft.take().and_then(|(_, r)| r);
+        let error = "Wait for the timer change, then send again.";
+        srv.restore_failed_send(&key, text.to_owned(), reply, error.to_owned());
+        self.push_answer_toast("Disappearing messages", error, ToastTone::Warn);
+        true
+    }
+
     pub(super) fn action_send_message(
         &mut self,
         channel_id: i64,
@@ -1032,6 +1059,11 @@ impl ClientUiBridge {
             .active_server()
             .map(|s| s.tab_id.clone())
             .unwrap_or_default();
+        if scope == ComposerScope::Direct
+            && self.timer_blocks_send(&tab_id, dm_id.as_deref(), &text)
+        {
+            return;
+        }
         let to = dm_id.clone();
         let Some(text) = self.send_files_first(channel_id, to, scope, text, reply_to_id) else {
             return;
@@ -1469,6 +1501,12 @@ impl ClientUiBridge {
     ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
+            return;
+        }
+        // Notification replies and text after attachments also arrive here.
+        if scope == ComposerScope::Direct
+            && self.timer_blocks_send(&tab_id, dm_id.as_deref(), &text)
+        {
             return;
         }
         // Never fall back to another server: the text was written for this tab.
