@@ -8,21 +8,22 @@ use egui::{
     Color32, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId,
     accesskit::Role, vec2,
 };
+use noxa_client::e2ee::DeviceWarning;
 use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus, validate_settings};
 use noxa_ui::{
     ANIMATION_FPS, ActiveCallState, AdminRoleEntry, AdminTab, AnimationClock, AttachmentItem,
     AuditLogEntry, BanEntry, BlockedPerson, ButtonVariant, CenterViewMode, ChannelKind,
     ChannelNotifyDialog, ChannelTreeItem, ChatMessageItem, ChatToolAction, ComposerScope,
-    ConfirmDialogState, ConnectionQuality, ConversationKey, DeliveryReceipt, DeviceLinkAction,
-    DeviceLinkOffer, DeviceLinkStep, DialogState, DmConversationItem, E2eeBadgeState, Icon,
-    LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS, MemberEntry, ModerationDialog,
-    ModerationKind, ModerationRights, NativeHotkeyCapture, NoxaUiShell, OutboxItem, OutboxState,
-    OwnStatus, PokeDialog, PollItem, PollOptionItem, PresenceStatus, ReactionChip, ReplyPreview,
-    RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN, SearchHit, ServerTabState,
-    SettingsTab, SoundCategory, SpeakingRingState, SpeechLocale, StageLayout, StatusDialog,
-    StatusExpiry, StreamQuality, StreamWatch, Theme, ThemeId, ToastSlideAnim, ToastTone,
-    TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase, VideoTileKind,
-    VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
+    ConfirmDialogState, ConnectionQuality, ConversationKey, DEVICE_LINK_UNKNOWN, DeliveryReceipt,
+    DeviceLinkAction, DeviceLinkOffer, DeviceLinkStep, DialogState, DmConversationItem,
+    E2eeBadgeState, Icon, LinkedDeviceEntry, LocalIdentityItem, MAX_TOASTS, MemberEntry,
+    ModerationDialog, ModerationKind, ModerationRights, NativeHotkeyCapture, NoxaUiShell,
+    OutboxItem, OutboxState, OwnStatus, PokeDialog, PollItem, PollOptionItem, PresenceStatus,
+    ReactionChip, ReplyPreview, RulesPrompt, SOUND_CATALOG, SPEECH_CATALOG_DE, SPEECH_CATALOG_EN,
+    SearchHit, ServerTabState, SettingsTab, SoundCategory, SpeakingRingState, SpeechLocale,
+    StageLayout, StatusDialog, StatusExpiry, StreamQuality, StreamWatch, Theme, ThemeId,
+    ToastSlideAnim, ToastTone, TofuPrompt, UiAction, UiState, UpdateCountdownAnim, UpdaterPhase,
+    VideoTileKind, VideoTileState, VoiceDiagnosticsSummary, WebhookEntry, alternate_ease_in_out,
     build_font_definitions, button, css_filter_brightness_saturate, find_sound_cue,
     find_speech_cue, format_stream_stats, icon_button, is_safe_http_url, paint_icon,
     parse_hex_color, redact_error_secrets, sanitize_display_text, search_input, server_initial,
@@ -616,7 +617,7 @@ fn headless_renders_workspace_10k_messages_dm_stage_and_all_modals() {
         fingerprint: "ED25519:abcd1234".to_owned(),
         is_current: false,
         verified: true,
-        other_key: true,
+        warning: Some(DeviceWarning::OtherKey),
         last_seen: "Just now".to_owned(),
     });
     state.dialog = DialogState::Settings;
@@ -1919,6 +1920,34 @@ fn pokes_collect_in_one_popup_above_other_dialogs() {
 }
 
 #[test]
+fn a_new_device_of_a_contact_shows_only_in_the_chat_with_them() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(3);
+    let srv = &mut state.servers[state.active_server_idx];
+    srv.center_mode = CenterViewMode::DirectMessages;
+    srv.active_call = None;
+    srv.dm_conversations = vec![DmConversationItem {
+        id: "uid-bob".to_owned(),
+        peer_uid: "uid-bob".to_owned(),
+        title: "Bob".to_owned(),
+        ..Default::default()
+    }];
+    srv.active_dm_id = Some("uid-bob".to_owned());
+    let text = "Bob added a new device. It receives your new messages. If you doubt it, ask them in another way.";
+    for (uid, shown) in [("uid-eve", false), ("uid-bob", true)] {
+        let srv = &mut state.servers[state.active_server_idx];
+        srv.contact_new_devices.insert(uid.to_owned(), Vec::new());
+        let input = raw_input_sized(1400.0, 900.0);
+        let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+        assert_eq!(find_ak_node_rect(&out, text).is_some(), shown, "{uid}");
+    }
+    let actions = click_label(&ctx, &mut shell, &mut state, "Dismiss");
+    assert!(actions.contains(&UiAction::DismissNewDevices("uid-bob".to_owned())));
+}
+
+#[test]
 fn announcement_banner_shows_the_full_text_until_dismissed() {
     let text = format!("Maintenance {}", "tonight ".repeat(40).trim_end());
     for mode in [
@@ -2898,7 +2927,7 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
         last_seen: "just now".to_owned(),
         is_current: false,
         verified: false,
-        other_key: false,
+        warning: None,
     });
     state.settings_draft.linked_devices.push(LinkedDeviceEntry {
         device_id: "this-device".to_owned(),
@@ -5838,7 +5867,7 @@ fn a_device_listed_with_another_key_can_be_compared_but_never_confirmed() {
             ..device("desktop")
         },
         LinkedDeviceEntry {
-            other_key: true,
+            warning: Some(DeviceWarning::OtherKey),
             ..device("phone")
         },
     ];
@@ -8046,19 +8075,23 @@ fn a_new_device_is_approved_by_its_number_and_never_by_enter() {
         find_ak_node_rect(&out, label)
     };
     assert!(shown(&mut state, &mut shell, "Expires in 90 s").is_some());
+    let not_shared = "Do not do this while you share your screen: who sees the code can use it.";
+    assert!(shown(&mut state, &mut shell, not_shared).is_some());
     assert!(shown(&mut state, &mut shell, "ABCD-EFGH").is_none());
     assert!(click_label(&ctx, &mut shell, &mut state, "Show code").is_empty());
     assert!(shown(&mut state, &mut shell, "ABCD-EFGH").is_some());
 
     // A device asks: the window passes on the number that it shows.
     let number = "11111 22222 33333 44444 55555".to_owned();
-    state.device_link.step = DeviceLinkStep::Claimed {
-        number: number.clone(),
-        deciding: false,
-    };
+    state.device_link.step = DeviceLinkStep::claimed(number.clone());
     let lines = "11111 22222 33333 44444\n55555";
     assert!(shown(&mut state, &mut shell, lines).is_some());
     let approve = asked(DeviceLinkAction::Approve(number));
+    // Not at once: a click meant for something else approves nobody.
+    assert!(click_label(&ctx, &mut shell, &mut state, "Approve").is_empty());
+    let mut later = raw_input_sized(size.0, size.1);
+    later.time = Some(ctx.input(|i| i.time) + 1.1);
+    let _ = run_shell_frame(&ctx, &mut shell, &mut state, later, 0.5);
     assert_eq!(
         click_label(&ctx, &mut shell, &mut state, "Approve"),
         approve
@@ -8105,6 +8138,11 @@ fn a_new_device_is_approved_by_its_number_and_never_by_enter() {
     // Escape closes the window and leads back to where it was opened.
     let _ = press(&mut state, Key::Escape);
     assert_eq!(state.dialog, DialogState::Settings);
+
+    // Without an answer the window says where to look.
+    state.dialog = DialogState::DeviceLink;
+    state.device_link.step = DeviceLinkStep::Unknown;
+    assert!(shown(&mut state, &mut shell, DEVICE_LINK_UNKNOWN).is_some());
 }
 
 #[test]

@@ -74,6 +74,7 @@ export const SETTINGS_OUTSIDE_DIALOG = Object.freeze({
     sound_pack: "fixed to the noxa pack",
     low_bandwidth: "voice controls",
     e2ee_verified: "safety-number verification dialog",
+    told_device_warnings: "warnings about hidden devices that were told",
     last_read_channels: "chat read markers",
     dismissed_announcement: "announcement banner",
     emoji_recents: "emoji picker",

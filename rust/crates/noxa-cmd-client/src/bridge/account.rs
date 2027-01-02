@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use noxa_client::app::DeviceList;
-use noxa_client::e2ee::{DeviceView, device_label};
+use noxa_client::e2ee::{DeviceView, HIDDEN_ROW, device_label};
 use noxa_netproto::DeviceInfo;
 use noxa_ui::{
     ConfirmDialogState, DialogState, LinkedDeviceEntry, ToastTone, sanitize_display_text,
@@ -12,7 +12,11 @@ use noxa_ui::{
 use zeroize::Zeroizing;
 
 use super::events::{BridgeAsyncOutcome, BridgeEvent, wake_repaint};
+use super::helpers::current_unix_ms;
 use super::{ClientUiBridge, PendingConfirmAction};
+
+/// After how many seconds a warning about a device is told once more.
+const TELL_DEVICES_AGAIN: i64 = 7 * 24 * 60 * 60;
 
 impl ClientUiBridge {
     /// Exports an Argon2id + XSalsa20-Poly1305 encrypted backup of the active
@@ -46,11 +50,79 @@ impl ClientUiBridge {
         });
     }
 
+    /// Checks the devices after signing in: a warning must not wait until the
+    /// user opens the page. Errors show there.
+    pub(super) fn check_linked_devices(&mut self, tab_id: String) {
+        let app = Arc::clone(&self.app);
+        let tx = self.event_tx.clone();
+        let repaint_ctx = Arc::clone(&self.repaint_ctx);
+        let _ = self.spawn_task(async move {
+            let Ok(list) = app.list_devices_for_tab(&tab_id).await else {
+                return;
+            };
+            let result = Ok(list);
+            let outcome = BridgeAsyncOutcome::DevicesLoaded { tab_id, result };
+            let _ = tx.send(BridgeEvent::AsyncOutcome(outcome)).await;
+            wake_repaint(&repaint_ctx);
+        });
+    }
+
+    /// One message for the warnings that are new or were last told a week ago.
+    fn tell_new_device_warnings(&mut self, tab_id: &str, result: &Result<DeviceList, String>) {
+        let views = result.iter().flat_map(|list| &list.devices);
+        let addr = self
+            .app
+            .tab_cm_by_id(tab_id)
+            .map(|cm| cm.session_snapshot().addr)
+            .unwrap_or_default();
+        let now = current_unix_ms() / 1000;
+        let told = self.app.get_settings().told_device_warnings;
+        let new: Vec<String> = views
+            .filter_map(|v| Some(format!("{addr} {} {:?}", v.number, v.warning?)))
+            // A time in the future comes from a clock that was wrong.
+            .filter(|key| {
+                told.get(key)
+                    .is_none_or(|at| !(0..TELL_DEVICES_AGAIN).contains(&(now - at)))
+            })
+            .collect();
+        if !new.is_empty() {
+            self.change_settings(|s| {
+                let recent = |at: &i64| (0..TELL_DEVICES_AGAIN).contains(&(now - at));
+                s.told_device_warnings.retain(|_, at| recent(at));
+                let keys = new.iter().map(|key| (key.clone(), now));
+                s.told_device_warnings.extend(keys);
+            });
+            self.push_toast(
+                "Check your devices",
+                "The server does not list a confirmed device of your account as it should. See the \
+                 warning in Settings → Devices & E2EE Trust.",
+                ToastTone::Warn,
+            );
+        }
+    }
+
+    /// The device behind a row of the page. A hidden one is found only among
+    /// the hidden ones, whatever IDs the server lists.
+    fn shown_device(&self, tab_id: &str, row: &str) -> Option<DeviceView> {
+        if tab_id.is_empty() || self.device_views.0 != tab_id {
+            return None;
+        }
+        let hidden = row.strip_prefix(HIDDEN_ROW);
+        let mut views = self.device_views.1.iter();
+        views
+            .find(|v| match hidden {
+                Some(number) => v.is_hidden() && v.number == number,
+                None => !v.is_hidden() && v.info.device_id == row,
+            })
+            .cloned()
+    }
+
     pub(super) fn outcome_devices_loaded(
         &mut self,
         tab_id: String,
         result: Result<DeviceList, String>,
     ) {
+        self.tell_new_device_warnings(&tab_id, &result);
         let is_active = self
             .ui_state
             .active_server()
@@ -60,25 +132,42 @@ impl ClientUiBridge {
         }
         match result {
             Ok(DeviceList {
-                devices,
+                mut devices,
                 own_number,
                 own_key_differs,
+                hidden_unknown,
             }) => {
+                let all = devices.len();
+                devices.retain(|v| v.is_hidden() || !v.info.device_id.starts_with(HIDDEN_ROW));
+                if devices.len() < all {
+                    self.push_toast(
+                        "Linked devices",
+                        "The server lists a device with a forged ID. It is not shown. Do not trust \
+                         the device list of this server.",
+                        ToastTone::Error,
+                    );
+                }
+                self.ui_state.settings_draft.hidden_devices_unknown = hidden_unknown;
                 self.ui_state.settings_draft.own_key_warning =
                     own_key_differs.then(|| own_number.clone());
                 self.ui_state.settings_draft.own_device_number = own_number;
                 self.ui_state.settings_draft.linked_devices = devices
                     .iter()
-                    .map(
-                        |DeviceView {
-                             info: d,
-                             number,
-                             trusted,
-                             other_key,
-                             ..
-                         }| LinkedDeviceEntry {
-                            device_id: d.device_id.clone(),
-                            label: device_label(if d.name.is_empty() { &d.kind } else { &d.name }),
+                    .map(|view| {
+                        let DeviceView {
+                            info: d,
+                            number,
+                            trusted,
+                            warning,
+                            ..
+                        } = view;
+                        LinkedDeviceEntry {
+                            device_id: view.row_id(),
+                            label: if view.is_hidden() {
+                                "Device missing from the server's list".to_owned()
+                            } else {
+                                device_label(if d.name.is_empty() { &d.kind } else { &d.name })
+                            },
                             // This device's own number stands above the list,
                             // apart from everything the server says.
                             fingerprint: if d.current {
@@ -92,10 +181,10 @@ impl ClientUiBridge {
                                 String::new()
                             },
                             is_current: d.current,
-                            other_key: *other_key,
+                            warning: *warning,
                             verified: *trusted && !(d.current && own_key_differs),
-                        },
-                    )
+                        }
+                    })
                     .collect();
                 self.device_views = (tab_id, devices);
             }
@@ -126,7 +215,10 @@ impl ClientUiBridge {
                 }
                 self.push_toast(
                     "Device revoked",
-                    &format!("Revoked linked device {device_id}"),
+                    &match device_id.strip_prefix(HIDDEN_ROW) {
+                        Some(number) => format!("Revoked the device with the number {number}"),
+                        None => format!("Revoked linked device {device_id}"),
+                    },
                     ToastTone::Success,
                 );
             }
@@ -239,16 +331,15 @@ impl ClientUiBridge {
             .filter(|s| s.connected)
             .map(|s| s.tab_id.clone())
             .unwrap_or_default();
-        let view = (!tab_id.is_empty() && self.device_views.0 == tab_id)
-            .then(|| self.device_views.1.iter())
-            .and_then(|mut views| views.find(|v| v.info.device_id == device_id))
-            .cloned();
+        let view = self.shown_device(&tab_id, &device_id);
         let refused = match &view {
             _ if self.ui_state.settings_draft.own_key_warning.is_some() => Some(
                 "The server lists a wrong key for this device. See the warning above the list.",
             ),
             None => Some("Open the device list again, then compare the number once more."),
-            Some(v) if v.trusted || v.other_key => Some("This device is already confirmed."),
+            Some(v) if v.trusted || v.warning.is_some() => {
+                Some("This device is already confirmed.")
+            }
             Some(v) if fingerprint.is_empty() || v.number != fingerprint => {
                 Some("The device's key changed since its number was shown. Compare it again.")
             }
@@ -488,15 +579,15 @@ impl ClientUiBridge {
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint_ctx = Arc::clone(&self.repaint_ctx);
-        let shown = (self.device_views.0 == tab_id)
-            .then(|| self.device_views.1.iter())
-            .and_then(|mut views| views.find(|v| v.info.device_id == device_id))
-            .map(|v| v.info.clone());
+        let shown = self.shown_device(&tab_id, &device_id);
+        let server_id = shown
+            .as_ref()
+            .map_or_else(|| device_id.clone(), |v| v.info.device_id.clone());
         let dev_for_task = device_id.clone();
         let tab_for_task = tab_id.clone();
         let _ = self.spawn_task(async move {
             let result = app
-                .revoke_device_for_tab(&tab_for_task, &dev_for_task, shown.as_ref())
+                .revoke_device_for_tab(&tab_for_task, &server_id, shown.as_ref())
                 .await;
             let _ = tx
                 .send(BridgeEvent::AsyncOutcome(

@@ -1,6 +1,7 @@
 //! Settings tabs, linked devices and the editable settings draft.
 
 use noxa_client::Settings;
+use noxa_client::e2ee::DeviceWarning;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
 
@@ -95,9 +96,9 @@ pub struct LinkedDeviceEntry {
     pub fingerprint: String,
     pub is_current: bool,
     pub verified: bool,
-    /// The server lists another key for this device than the one this account
-    /// signed. `fingerprint` is the number of the signed one.
-    pub other_key: bool,
+    /// The server does not list this device as this account confirmed it.
+    /// `fingerprint` is the number of the confirmed key.
+    pub warning: Option<DeviceWarning>,
     pub last_seen: String,
 }
 
@@ -242,6 +243,9 @@ pub struct SettingsDraft {
     /// key. No device can be confirmed then.
     #[serde(skip)]
     pub own_key_warning: Option<String>,
+    /// The record of confirmed devices cannot be read.
+    #[serde(skip)]
+    pub hidden_devices_unknown: bool,
     pub speech_locale: SpeechLocale,
 }
 
@@ -307,6 +311,7 @@ impl std::fmt::Debug for SettingsDraft {
             .field("device_rename", &self.device_rename)
             .field("own_device_number", &self.own_device_number)
             .field("own_key_warning", &self.own_key_warning)
+            .field("hidden_devices_unknown", &self.hidden_devices_unknown)
             .field("speech_locale", &self.speech_locale)
             .finish()
     }
@@ -325,6 +330,7 @@ impl SettingsDraft {
         self.device_rename = None;
         self.own_device_number.clear();
         self.own_key_warning = None;
+        self.hidden_devices_unknown = false;
     }
 
     pub fn from_settings(settings: Settings) -> Self {
@@ -371,6 +377,7 @@ impl SettingsDraft {
             device_rename: None,
             own_device_number: String::new(),
             own_key_warning: None,
+            hidden_devices_unknown: false,
             speech_locale,
         }
     }

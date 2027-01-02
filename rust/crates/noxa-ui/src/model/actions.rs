@@ -153,6 +153,8 @@ pub enum UiAction {
     ToggleCompactMode,
     ToggleDnd,
     DismissAnnouncement,
+    /// Takes the new devices of the contact with this unique ID as known.
+    DismissNewDevices(String),
     DismissPokes,
     /// `status` is `online`, `away`, `busy` or `invisible`.
     SetStatus {
@@ -533,6 +535,7 @@ impl fmt::Debug for UiAction {
             Self::ToggleCompactMode => f.write_str("ToggleCompactMode"),
             Self::ToggleDnd => f.write_str("ToggleDnd"),
             Self::DismissAnnouncement => f.write_str("DismissAnnouncement"),
+            Self::DismissNewDevices(uid) => f.debug_tuple("DismissNewDevices").field(uid).finish(),
             Self::DismissPokes => f.write_str("DismissPokes"),
             Self::SetStatus {
                 status,

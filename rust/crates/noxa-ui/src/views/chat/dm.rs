@@ -17,8 +17,8 @@ use crate::model::{
 };
 use crate::theme::{Theme, avatar_color_for_key};
 use crate::widgets::{
-    BadgeTone, Icon, badge_pill, icon_button_sized, inline_icon, paint_avatar, paint_icon,
-    paint_status_dot, search_input,
+    BadgeTone, Icon, badge_pill, icon_button, icon_button_sized, inline_icon, paint_avatar,
+    paint_icon, paint_status_dot, search_input,
 };
 
 /// 2-Column Arctic DM View (`arctic-dm.css`: 250-300px conversation list + right bubble thread).
@@ -53,12 +53,53 @@ pub(super) fn render_arctic_dm_workspace(
         render_announcement_banner(ui, theme, srv, actions);
     }
 
+    render_new_device_banner(ui, theme, srv, actions);
+
     if srv.chat_search_open {
         render_inline_search_bar(ui, theme, srv, actions);
     }
 
     render_recording_banner(ui, theme, srv);
     render_chat_body_and_composer(ui, theme, srv, actions, anim, true, false, false);
+}
+
+/// Says that the contact of the open chat added a device, until dismissed.
+fn render_new_device_banner(
+    ui: &mut Ui,
+    theme: &Theme,
+    srv: &ServerTabState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(dm) = srv.active_dm() else {
+        return;
+    };
+    if !srv.contact_new_devices.contains_key(&dm.peer_uid) {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(theme.colors.warn.gamma_multiply(0.14))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .outer_margin(egui::Margin::symmetric(16, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let text = format!(
+                    "{} added a new device. It receives your new messages. If you doubt it, ask \
+                     them in another way.",
+                    sanitize_display_text(&dm.title)
+                );
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - 40.0).max(80.0));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(theme.typography.sm))
+                            .wrap(),
+                    );
+                });
+                if icon_button(ui, theme, Icon::Close, "Dismiss", false, false).clicked() {
+                    actions.push(UiAction::DismissNewDevices(dm.peer_uid.clone()));
+                }
+            });
+        });
 }
 
 /// Left column of the 2-Column Arctic DM view (`arctic-dm.css .dm-list`).

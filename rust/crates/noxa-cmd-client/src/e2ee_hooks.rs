@@ -15,13 +15,14 @@ use noxa_client::KeyProtector;
 use noxa_client::app::chat_tools::{ChatOutboxEntry, OUTBOX_STAY_QUEUED};
 use noxa_client::app::{App, E2eeAppHook, RatchetAppHook};
 use noxa_client::e2ee::{
-    DmDeviceCache, DmHistoryHost, DmHistoryStore, DmTrustStore, DmTrustedDevice, E2eeDiagnostics,
-    ERR_DM_DEVICES_UNVERIFIED, ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY, LegacyDmReplay,
-    MediaKeyEvent, OwnDeviceRevocations, OwnRevocationsStore, PEER_CONFIRMATION_TIMEOUT, PinTarget,
-    PubKeyCache, RATCHET_CIPHER_DESCRIPTION, RevocationNoticeTracker, SignedRevocationsStore,
-    UnreadableStore, UnreadableUpdate, apply_device_revocations, build_dm_copies,
-    contact_safety_number, direct_message_ttl, media_key_event_from_control, open_device_copy_with,
-    open_dm, pinned_safety_number, seal_dm, sync_own_revocations_on_start, verify_dm_devices,
+    DeviceWarning, DmDeviceCache, DmHistoryHost, DmHistoryStore, DmTrustStore, DmTrustedDevice,
+    E2eeDiagnostics, ERR_DM_DEVICES_UNVERIFIED, ERR_DM_IDENTITY_CHANGED, ERR_PEER_NO_E2E_KEY,
+    KnownDevicesStore, LegacyDmReplay, MediaKeyEvent, OwnDeviceRevocations, OwnRevocationsStore,
+    PEER_CONFIRMATION_TIMEOUT, PinTarget, PubKeyCache, RATCHET_CIPHER_DESCRIPTION,
+    RevocationNoticeTracker, SignedRevocationsStore, UnreadableStore, UnreadableUpdate,
+    apply_device_revocations, build_dm_copies, contact_safety_number, direct_message_ttl,
+    hidden_devices, media_key_event_from_control, open_device_copy_with, open_dm,
+    pinned_safety_number, seal_dm, sync_own_revocations_on_start, verify_dm_devices,
     without_own_revoked_devices, without_pinned_revocations, without_revoked_approvers,
 };
 use noxa_client::identity::Identity;
@@ -35,8 +36,8 @@ use noxa_client::ratchet::{
 };
 use noxa_client::runtime::{BoxFuture, ConnError, ConnManager, SessionSnapshot};
 use noxa_netproto::{
-    ChatBroadcast, ChatSend, DM_ACTION_DELETE, Frame, KeyRequest, KeyResponse, MSG_KEY_REQUEST,
-    MSG_KEY_RESPONSE, MSG_OLM_ADMISSION_REQUEST, MSG_OLM_ADMISSION_RESULT,
+    ChatBroadcast, ChatSend, DM_ACTION_DELETE, DeviceInfo, Frame, KeyRequest, KeyResponse,
+    MSG_KEY_REQUEST, MSG_KEY_RESPONSE, MSG_OLM_ADMISSION_REQUEST, MSG_OLM_ADMISSION_RESULT,
     MSG_OLM_DIRECTORY_REQUEST, MSG_OLM_DIRECTORY_RESULT, MessageType, OlmAdmissionRequest,
     OlmAdmissionResult, OlmDirectoryRequest, OlmDirectoryResult, REQUEST_RATE_LIMIT_MESSAGE,
     WireEncode, decode,
@@ -112,6 +113,7 @@ pub struct HostE2eeHooks {
     config_dir: PathBuf,
     trust: Arc<DmTrustStore>,
     own_revocations: Arc<OwnRevocationsStore>,
+    known_devices: KnownDevicesStore,
     signed_revocations: Arc<SignedRevocationsStore>,
     unreadable: UnreadableStore,
     revocation_notices: Arc<RevocationNoticeTracker>,
@@ -186,6 +188,7 @@ impl HostE2eeHooks {
             config_dir: dir,
             trust,
             own_revocations: Arc::new(OwnRevocationsStore::new()),
+            known_devices: KnownDevicesStore::default(),
             signed_revocations: Arc::new(SignedRevocationsStore::new()),
             unreadable: UnreadableStore::default(),
             revocation_notices: Arc::new(RevocationNoticeTracker::new()),
@@ -860,9 +863,63 @@ impl HostE2eeHooks {
             &verified_pin,
         );
         if uid == own_uid {
-            Ok(without_own_revoked_devices(devices, &own_revoked))
-        } else {
+            let devices = without_own_revoked_devices(devices, &own_revoked);
+            // Those with the account's key are its computers: nobody else can
+            // sign as one.
+            let others: Vec<DmTrustedDevice> = devices
+                .iter()
+                .filter(|d| d.signing.as_slice() != signing && d.device_id != snap.device_id)
+                .cloned()
+                .collect();
+            if let Err(err) =
+                self.known_devices
+                    .remember(&self.trust, &identity, &snap.addr, uid, &others)
+            {
+                // Kept in memory; the device page reports an unreadable record.
+                warn!(error = %err, "devices: recording the verified devices failed");
+            }
             Ok(devices)
+        } else {
+            let new = self.new_contact_devices(&identity, &snap.addr, uid, &devices);
+            if !new.is_empty() {
+                let event = serde_json::json!({"unique_id": uid, "devices": new});
+                cm.emit("contact_new_devices", event);
+            }
+            Ok(devices)
+        }
+    }
+
+    /// The verified `devices` of a contact that this desktop has not seen before.
+    /// The first list is taken as it is, like the contact's key.
+    fn new_contact_devices(
+        &self,
+        identity: &Identity,
+        addr: &str,
+        uid: &str,
+        devices: &[DmTrustedDevice],
+    ) -> Vec<DmTrustedDevice> {
+        let known = self.known_devices.load(&self.trust, identity, addr, uid);
+        let recorded = known.and_then(|known| match known {
+            Some(known) => Ok(known),
+            None => self
+                .known_devices
+                .remember(&self.trust, identity, addr, uid, devices)
+                .map(|()| devices.to_vec()),
+        });
+        match recorded {
+            Ok(known) => devices
+                .iter()
+                .filter(|d| {
+                    !known.iter().any(|k| {
+                        k.device_id == d.device_id && k.signing == d.signing && k.x25519 == d.x25519
+                    })
+                })
+                .cloned()
+                .collect(),
+            Err(err) => {
+                warn!(error = %err, "devices: the record of a contact's devices failed");
+                Vec::new()
+            }
         }
     }
 
@@ -1500,6 +1557,47 @@ impl E2eeAppHook for HostE2eeHooks {
         force: bool,
     ) -> BoxFuture<'a, Result<Vec<DmTrustedDevice>, String>> {
         Box::pin(async move { self.fetch_verified_dm_devices(cm, epoch, uid, force).await })
+    }
+
+    fn remember_devices(
+        &self,
+        cm: &ConnManager,
+        uid: &str,
+        devices: &[DmTrustedDevice],
+    ) -> Result<(), String> {
+        self.known_devices
+            .remember(
+                &self.trust,
+                &cm.identity()?,
+                &cm.session_snapshot().addr,
+                uid,
+                devices,
+            )
+            .map_err(|e| format!("this desktop could not record the device: {e}"))
+    }
+
+    fn hidden_own_devices(
+        &self,
+        cm: &ConnManager,
+        principal: &str,
+        listed: &[DeviceInfo],
+        trusted: Option<&[DmTrustedDevice]>,
+    ) -> Result<Vec<(DmTrustedDevice, DeviceWarning)>, String> {
+        let identity = cm.identity()?;
+        let addr = cm.session_snapshot().addr;
+        let Some(known) = self
+            .known_devices
+            .load(&self.trust, &identity, &addr, principal)?
+        else {
+            return Ok(Vec::new());
+        };
+        let own_revoked = self
+            .own_revocations
+            .load(&self.trust, &identity, &addr, principal)?;
+        let pins = self
+            .signed_revocations
+            .load_pins(&self.trust, &identity, &addr, principal)?;
+        Ok(hidden_devices(&known, listed, trusted, &own_revoked, &pins))
     }
 
     fn diagnostics<'a>(
@@ -2576,6 +2674,41 @@ mod tests {
         assert!(!is_loopback_addr("127.0.0.1:99999"));
         assert!(!is_loopback_addr("127.0.0.1:+80"));
         assert!(!is_loopback_addr(""));
+    }
+
+    #[test]
+    fn a_contact_with_a_new_device_or_a_new_key_is_noticed_until_acknowledged() {
+        let dir = std::env::temp_dir().join(format!("noxa-new-device-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hooks = HostE2eeHooks::new(&dir, Arc::new(DeletionFence::new()));
+        let me = Identity::generate("me").unwrap();
+        let addr = "127.0.0.1:9987";
+        let device = |id: &str, key: u8| DmTrustedDevice {
+            device_id: id.to_owned(),
+            kind: String::new(),
+            x25519: [key; 32],
+            signing: [key; 32],
+            first: false,
+        };
+        let new =
+            |devices: &[DmTrustedDevice]| hooks.new_contact_devices(&me, addr, "ben", devices);
+        let first = [device("desktop", 1), device("phone", 2)];
+        assert!(new(&first).is_empty());
+        // Another device, and a known ID with another key, until acknowledged.
+        let later = [device("desktop", 1), device("phone", 3), device("web", 4)];
+        for _ in 0..2 {
+            assert_eq!(new(&later), later[1..]);
+        }
+        assert!(
+            hooks
+                .new_contact_devices(&me, addr, "ada", &later)
+                .is_empty()
+        );
+        let seen = &later[1..2];
+        let (trust, known) = (&hooks.trust, &hooks.known_devices);
+        known.remember(trust, &me, addr, "ben", seen).unwrap();
+        assert_eq!(new(&later), later[2..]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Both sides see the same number, only that number counts as compared,

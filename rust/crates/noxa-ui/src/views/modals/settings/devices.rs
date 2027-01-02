@@ -3,6 +3,7 @@
 use egui::{CornerRadius, Ui};
 
 use noxa_client::app::ContactVerification;
+use noxa_client::e2ee::DeviceWarning;
 
 use super::{SETTINGS_FEATURES, setting_row, setting_row_gated};
 use crate::model::{
@@ -14,10 +15,35 @@ use crate::widgets::{
     BadgeTone, ButtonVariant, badge_pill, button, dropdown, text_input_with_width, toggle_switch,
 };
 
-/// The same words as `acct.otherKey` of the web app.
-const OTHER_KEY_WARNING: &str = "Warning: the server lists another key for this device than the one \
-    your account confirmed. Compare its number first. If it is the same, the device is fine and \
-    the server is wrong. Revoke the device only if its number differs.";
+/// The same words as `acct.otherKey` and `acct.hidden.*` of the web app.
+fn warning_text(warning: DeviceWarning) -> &'static str {
+    match warning {
+        DeviceWarning::OtherKey => {
+            "Warning: the server lists another key for this device than the one your account \
+             confirmed. Compare its number first. If it is the same, the device is fine and the \
+             server is wrong. Revoke the device only if its number differs."
+        }
+        DeviceWarning::Hidden => {
+            "This device was confirmed for your account and still receives your private messages, \
+             but the server does not list it. Revoke it if you do not know it."
+        }
+        DeviceWarning::HiddenUnclear => {
+            "This device was confirmed for your account, but the server does not list it. The \
+             signed device directory could not be loaded, so this device may still receive your \
+             private messages. Open this page again later. Revoke the device if you do not know it."
+        }
+        DeviceWarning::HiddenRekeyed => {
+            "This device was confirmed for your account. The server now lists it with another key. \
+             Revoke it if you did not set it up again."
+        }
+        DeviceWarning::HiddenGone => {
+            "This device was confirmed for your account. The server no longer lists it and shows \
+             no signed removal, so contacts may still send to it. If you removed it, or did not \
+             use it for half a year, revoke it here to finish that. If you still use this device, \
+             do not revoke it."
+        }
+    }
+}
 
 fn own_key_warning_text(number: &str) -> String {
     format!(
@@ -162,6 +188,18 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
             .wrap(),
         );
     }
+    if draft.hidden_devices_unknown {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "The devices you confirmed earlier cannot be read on this device. Check on \
+                     another device whether the list is complete.",
+                )
+                .color(c.danger),
+            )
+            .wrap(),
+        );
+    }
     // Only a device that is confirmed itself, by its own check, compares numbers:
     // a new one would show a foreign number where the user looks for its own.
     let may_compare = draft.own_key_warning.is_none()
@@ -198,8 +236,8 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                         if dev.verified {
                             badge_pill(ui, theme, "Verified", BadgeTone::Success);
                         }
-                        if dev.other_key {
-                            badge_pill(ui, theme, "Other key", BadgeTone::Danger);
+                        if dev.warning.is_some() {
+                            badge_pill(ui, theme, "Warning", BadgeTone::Danger);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !dev.is_current
@@ -207,7 +245,9 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             {
                                 revoke_id = Some(dev.device_id.clone());
                             }
-                            if button(ui, theme, "Rename", ButtonVariant::Ghost).clicked() {
+                            if dev.warning.is_none()
+                                && button(ui, theme, "Rename", ButtonVariant::Ghost).clicked()
+                            {
                                 rename = Some((dev.device_id.clone(), safe_label.clone()));
                             }
                             // The number shows only in the dialog: here it could
@@ -222,8 +262,8 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                                     dev.device_id.clone(),
                                     safe_label.clone(),
                                     safe_fp.clone(),
-                                    match (dev.other_key, dev.verified) {
-                                        (true, _) => ContactVerification::Changed,
+                                    match (dev.warning, dev.verified) {
+                                        (Some(_), _) => ContactVerification::Changed,
                                         (_, true) => ContactVerification::Verified,
                                         _ => ContactVerification::Unverified,
                                     },
@@ -231,7 +271,9 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             }
                         });
                     });
-                    if let Some((_, name)) = rename.as_mut().filter(|(id, _)| *id == dev.device_id)
+                    if let Some((_, name)) = rename
+                        .as_mut()
+                        .filter(|(id, _)| dev.warning.is_none() && *id == dev.device_id)
                     {
                         let mut done = false;
                         ui.horizontal(|ui| {
@@ -265,10 +307,10 @@ pub(super) fn render(ui: &mut Ui, theme: &Theme, state: &mut UiState, actions: &
                             rename = None;
                         }
                     }
-                    if dev.other_key {
+                    if let Some(warning) = dev.warning {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(OTHER_KEY_WARNING).color(c.danger),
+                                egui::RichText::new(warning_text(warning)).color(c.danger),
                             )
                             .wrap(),
                         );
