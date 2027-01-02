@@ -239,6 +239,7 @@ impl ChatContentExtension {
                     Ok(lease) => lease,
                     Err(err) => return server.send_role_error(client, origin, err).await,
                 };
+                client.role_action_free().await;
                 let _meta = server.role_metadata_mu.lock().await;
                 let _action = client.lock_role_action().await;
                 if let Err(err) = server.require_role_session(client) {
@@ -405,6 +406,7 @@ impl ChatContentExtension {
                 Ok(lease) => lease,
                 Err(err) => return server.send_role_error(client, origin, err).await,
             };
+            client.role_action_free().await;
             let _meta = server.role_metadata_mu.lock().await;
             let _action = client.lock_role_action().await;
             let evaluator =
@@ -795,6 +797,9 @@ impl ChatContentExtension {
 
         let move_res: Result<Option<i64>, AuthzError> = async {
             let policy = server.lease_role_session(client).await?;
+            if let Some(target) = server.client_by_id(&msg.client_id) {
+                target.role_action_free().await;
+            }
             let _meta = server.role_metadata_mu.lock().await;
             if client.session_revoked() || client.rules_blocked() {
                 return Err(AuthzError::RoleForbidden);
