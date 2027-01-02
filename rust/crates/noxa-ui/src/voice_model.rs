@@ -171,6 +171,15 @@ pub enum VoiceAction {
         unique_id: String,
         muted: bool,
     },
+    /// The same for the sound of a screen share of this person.
+    SetShareVolume {
+        unique_id: String,
+        percent: i32,
+    },
+    SetShareMuted {
+        unique_id: String,
+        muted: bool,
+    },
     SetPrioritySpeaker(bool),
     SetWhisper(bool),
     RefreshDevices,

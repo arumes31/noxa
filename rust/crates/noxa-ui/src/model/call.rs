@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use noxa_client::app::ContactVerification;
-use noxa_client::desktop::AudioMode;
+use noxa_client::desktop::{AudioMode, Region};
 use noxa_client_video::RgbaFrame;
 use noxa_client_video::quality::SharePreset;
 use serde::{Deserialize, Serialize};
+
+use super::info::format_bitrate;
 
 /// Format live stream telemetry (`1080p60 · 6.2 Mbps`) matching `shell-model.js`.
 pub fn format_stream_stats(height: u32, fps: f32, bitrate_bps: u64) -> String {
@@ -97,12 +99,60 @@ pub struct ActiveCallState {
     /// The own camera or screen is being captured right now.
     #[serde(default)]
     pub live: bool,
+    #[serde(default)]
+    pub share: Option<OwnShareStatus>,
     pub low_bandwidth: bool,
     pub recording_active: bool,
     pub safety_number: Option<String>,
     #[serde(default)]
     pub verification: ContactVerification,
     pub diagnostics: VoiceDiagnosticsSummary,
+}
+
+/// The running share of this user's screen.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnShareStatus {
+    pub source: String,
+    pub sound: AudioMode,
+    /// What holds it up; empty while it is sent.
+    pub notice: String,
+    /// Why it is not sent as it was asked for.
+    pub reduced: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub bitrate_bps: u64,
+    pub viewers: Vec<String>,
+    /// Also those whose names are not known; `None` in a private call.
+    pub viewer_count: Option<u32>,
+}
+
+impl OwnShareStatus {
+    /// `1920 × 1080 · 30 FPS · 4.20 Mbit/s · System sound · Watching: 2 (Ann, Bob)`
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.notice.is_empty() {
+            parts.push(self.notice.clone());
+        } else if self.height > 0 {
+            parts.push(format!("{} × {}", self.width, self.height));
+            parts.push(format!("{:.0} FPS", self.fps));
+            parts.push(format_bitrate(Some(self.bitrate_bps)));
+        }
+        let sound = match self.sound {
+            AudioMode::None => "No sound",
+            AudioMode::Application => "Sound of this window",
+            AudioMode::System => "System sound",
+        };
+        parts.push(sound.to_owned());
+        match (self.viewer_count, self.viewers.join(", ")) {
+            (None, _) => {}
+            (Some(0), _) => parts.push("Nobody is watching".to_owned()),
+            (Some(n), names) if names.is_empty() => parts.push(format!("Watching: {n}")),
+            (Some(n), names) => parts.push(format!("Watching: {n} ({names})")),
+        }
+        parts.join(" · ")
+    }
 }
 
 /// Stage layout mode (`arctic-stage.css`).
@@ -190,7 +240,10 @@ pub struct VideoTileState {
     pub is_live: bool,
     pub audio_source: bool,
     pub focused: bool,
+    /// This user does not hear its sound.
     pub muted: bool,
+    /// Percent of its sound for this user; `None`: it is not theirs to set.
+    pub volume: Option<i32>,
     pub quality: StreamQuality,
     pub watch: StreamWatch,
     /// What to say about the picture, or instead of it.
@@ -231,11 +284,28 @@ pub struct ScreenShareSourceItem {
     pub app_name: String,
     pub is_display: bool,
     pub primary: bool,
+    /// It covers its screen, as a running game does.
+    pub game: bool,
     pub width: u32,
     pub height: u32,
     /// Optional decoded RGBA8 thumbnail `(width, height, pixels)` for preview cards.
     #[serde(skip)]
     pub thumbnail_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// A large picture of the chosen source.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SharePreview {
+    pub source_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for SharePreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}x{}", self.source_id, self.width, self.height)
+    }
 }
 
 /// State for the Screen Share source picker modal (`DialogState::ScreenSharePicker`).
@@ -244,7 +314,14 @@ pub struct ScreenSharePickerState {
     pub loading: bool,
     pub sources: Vec<ScreenShareSourceItem>,
     pub selected_source_id: Option<String>,
+    /// The sound with a whole screen.
     pub audio: AudioMode,
+    /// The sound with a window; its own one until the user says otherwise.
+    pub window_audio: Option<AudioMode>,
+    /// The part of the screen to share.
+    pub region: Option<Region>,
+    #[serde(skip)]
+    pub preview: Option<SharePreview>,
     #[serde(skip)]
     pub quality: SharePreset,
     /// Bits per second; 0 is automatic.
@@ -254,4 +331,23 @@ pub struct ScreenSharePickerState {
     /// so cached GPU thumbnail textures are invalidated cleanly.
     #[serde(skip)]
     pub scan_gen: u64,
+}
+
+impl ScreenSharePickerState {
+    #[must_use]
+    pub fn chosen(&self) -> Option<&ScreenShareSourceItem> {
+        let id = self.selected_source_id.as_ref()?;
+        self.sources.iter().find(|s| s.id == *id)
+    }
+
+    /// The sound that goes with the chosen source.
+    #[must_use]
+    pub fn sound(&self) -> AudioMode {
+        match self.chosen() {
+            Some(s) if !s.is_display => self.window_audio.unwrap_or(AudioMode::Application),
+            // A whole screen has no window whose sound could be taken.
+            _ if self.audio == AudioMode::Application => AudioMode::None,
+            _ => self.audio,
+        }
+    }
 }

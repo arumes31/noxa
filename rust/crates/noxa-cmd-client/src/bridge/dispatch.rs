@@ -222,7 +222,7 @@ impl ClientUiBridge {
                 tab_id,
                 channel_id,
                 prev_voice_channel_id,
-                prev_active_call,
+                prev_active_call.map(|call| *call),
                 voice_seq,
                 error,
             ),
@@ -355,11 +355,9 @@ impl ClientUiBridge {
             } => {
                 self.outcome_conversation_history_loaded(tab_id, conversation_id, before_id, result)
             }
-            BridgeAsyncOutcome::ScreenShareSourcesLoaded {
-                scan_gen,
-                sources,
-                error,
-            } => self.outcome_screen_share_sources_loaded(scan_gen, sources, error),
+            BridgeAsyncOutcome::ScreenShareSourcesLoaded { scan_gen, found } => {
+                self.outcome_screen_share_sources_loaded(scan_gen, *found)
+            }
             BridgeAsyncOutcome::ReconnectTimerFired { tab_id, attempt } => {
                 self.outcome_reconnect_timer_fired(tab_id, attempt)
             }
@@ -673,13 +671,15 @@ impl ClientUiBridge {
             UiAction::SetPttActive(active) => self.action_set_ptt_active(active),
             UiAction::ToggleCamera => self.action_toggle_camera(),
             UiAction::ToggleScreenShare => self.action_toggle_screen_share(),
+            UiAction::ChangeScreenShare => self.action_change_screen_share(),
             UiAction::RefreshScreenShareSources => self.action_refresh_screen_share_sources(),
             UiAction::StartScreenShare {
                 source_id,
                 audio,
                 quality,
                 ceiling,
-            } => self.action_start_screen_share(&source_id, audio, quality, ceiling),
+                region,
+            } => self.action_start_screen_share(&source_id, audio, quality, ceiling, region),
             UiAction::StopScreenShare => self.share_video(Slot::Screen, None),
             UiAction::ToggleLowBandwidth => self.action_toggle_low_bandwidth(),
             UiAction::DisconnectVoice => self.action_disconnect_voice(),
