@@ -171,6 +171,9 @@ domain with a trusted certificate, see [Mobile web app](docs/guide/configuration
 4. Click a voice channel to join. Choose push-to-talk or voice activation and test your microphone under **Settings → Capture**.
 5. To use your phone, open **Connections → PWA / Mobile login** in the desktop client and scan the QR code. On Android install from Chrome; on iPhone open in Safari and add to the Home Screen.
 
+Use **Connections → Manage bookmarks** to rename saved servers, organize them
+into folders and change their order within each folder.
+
 The published desktop build is for Windows x64. Linux and macOS code exists in
 the source but no builds are published; use the web app there. More in the
 [client README](client/README.md).

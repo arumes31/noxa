@@ -4,6 +4,7 @@
 mod about;
 mod admin;
 mod blocked;
+mod bookmarks;
 mod channel_access;
 mod channel_form;
 mod channel_notify;
@@ -37,6 +38,7 @@ use crate::widgets::{ButtonVariant, button, confirm_dialog, modal_frame};
 use about::render_about_modal;
 use admin::render_admin_modal;
 use blocked::render_blocked_people_modal;
+use bookmarks::render_bookmarks_modal;
 use channel_access::render_channel_access_modal;
 use channel_form::render_channel_form_modal;
 use channel_notify::render_channel_notify_modal;
@@ -143,6 +145,9 @@ pub fn render(
         }
         DialogState::Moderation(dialog) => {
             render_moderation_modal(ctx, theme, state, dialog, actions);
+        }
+        DialogState::Bookmarks { edit } => {
+            render_bookmarks_modal(ctx, theme, state, edit, actions);
         }
         DialogState::SavedMessages { collection } => {
             render_saved_messages_modal(ctx, theme, state, collection, actions);

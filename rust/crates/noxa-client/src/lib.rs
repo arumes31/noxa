@@ -56,8 +56,8 @@ pub use settings::{
     load_settings_at, merge_go_owned, merge_settings_edit, migrate_event_sound_splits,
     migrate_settings, normalize_overlay_colors, normalize_overlay_style, normalize_panel_width,
     normalize_settings, overlay_blue_color, parse_hhmm_minutes, save_settings_at,
-    save_settings_at_with_rename, settings_path, valid_overlay_color, validate_camera_background,
-    validate_settings,
+    save_settings_at_with_rename, settings_path, sort_bookmarks, valid_overlay_color,
+    validate_camera_background, validate_settings,
 };
 pub use tofu::{
     KnownServers, TofuError, TrustStatus, decode_known_servers, known_servers_path,

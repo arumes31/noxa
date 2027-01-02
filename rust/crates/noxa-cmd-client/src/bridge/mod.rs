@@ -4,6 +4,7 @@
 mod account;
 mod activity;
 mod admin;
+mod bookmarks;
 mod channel_access;
 mod channel_form;
 mod channel_notify;
@@ -789,6 +790,7 @@ impl ClientUiBridge {
         ui_state.login.identity_uid_short = shorten_uid(&uid);
         ui_state.login.client_version = app.client_version_short();
         ui_state.login.bookmarks = initial_settings.bookmarks.clone();
+        noxa_client::sort_bookmarks(&mut ui_state.login.bookmarks);
         ui_state.login.recents = initial_settings.recents.clone();
         ui_state.updater.current_version = app.client_version_short();
         if let Some(addr) = cfg.initial_server_addr {

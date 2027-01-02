@@ -1449,8 +1449,7 @@ fn tofu_mismatch_puts_abort_first_suppresses_shortcuts_and_bookmark_clears_passw
         raw_input_sized(1280.0, 800.0),
         0.016,
     );
-    let bm_rect =
-        find_ak_node_rect(&out, "Alice @ server-b.example:9443").expect("bookmark button");
+    let bm_rect = find_ak_node_rect(&out, "Server B").expect("bookmark button");
     click_at(
         &ctx,
         &mut shell,

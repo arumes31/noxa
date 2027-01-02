@@ -246,6 +246,11 @@ controls! {
     }], Changes("ui.login.addr");
     UiAction::SelectRecentServer(_), UiAction::SelectRecentServer(0), |c| ui(c).login.addr.clear(), Changes("ui.login.addr");
     UiAction::ToggleBookmark { .. }, UiAction::ToggleBookmark { addr: text("a.test"), nickname: text("n") }, none, Changes("disk.settings.json");
+    UiAction::OpenBookmarks, UiAction::OpenBookmarks, none, Changes("ui.dialog");
+    UiAction::ChangeBookmark(..), UiAction::ChangeBookmark(Box::new(noxa_client::Bookmark {
+        name: text("edit-bookmark.test"), addr: text("edit-bookmark.test"), nickname: text("n"), ..Default::default()
+    }), BookmarkChange::Edit { name: text("Home"), folder: String::new() }),
+        |c| c.bridge.dispatch_ui_action(UiAction::ToggleBookmark { addr: text("edit-bookmark.test"), nickname: text("n") }), Changes("ui.login.bookmarks");
     UiAction::RefreshSavedPasswordHint { .. }, UiAction::RefreshSavedPasswordHint { addr: text("a.test"), nickname: text("n") },
         |c| ui(c).login.has_saved_password = true, Changes("ui.login.has_saved_password");
     UiAction::TofuAccept { .. }, UiAction::TofuAccept { server_addr: text("voice.test:9987"), fingerprint: ["ab"; 32].join(":") }, tofu, Changes("disk.known_servers.json");

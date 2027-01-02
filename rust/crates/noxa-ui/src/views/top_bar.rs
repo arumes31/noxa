@@ -13,8 +13,8 @@ use egui::{
 
 use crate::animations::AnimationClock;
 use crate::model::{
-    AdminTab, ConnectionQuality, DeviceLinkAction, SettingsTab, UiAction, UiState, UpdaterPhase,
-    safe_clamp_f32, sanitize_display_text,
+    AdminTab, ConnectionQuality, DeviceLinkAction, DialogState, SettingsTab, UiAction, UiState,
+    UpdaterPhase, safe_clamp_f32, sanitize_display_text,
 };
 use crate::theme::{Theme, rgb};
 use crate::widgets::{
@@ -1140,6 +1140,10 @@ fn render_application_menubar(
         if !auth_gate && menu_row(ui, theme, "PWA / Mobile login…", true).clicked() {
             actions.push(UiAction::DeviceLink(DeviceLinkAction::Open));
         }
+        if menu_row(ui, theme, "Manage bookmarks…", true).clicked() {
+            state.dialog = DialogState::Bookmarks { edit: None };
+            actions.push(UiAction::OpenBookmarks);
+        }
         if !state.login.bookmarks.is_empty() {
             menu_divider(ui, theme);
             menu_section_label(ui, theme, "Bookmarks");
@@ -1149,14 +1153,7 @@ fn render_application_menubar(
                 .iter()
                 .enumerate()
                 .take(12)
-                .map(|(i, b)| {
-                    let label = if !b.name.is_empty() {
-                        sanitize_display_text(&b.name)
-                    } else {
-                        sanitize_display_text(&b.addr)
-                    };
-                    (i, label)
-                })
+                .map(|(i, b)| (i, super::login::bookmark_label(b)))
                 .collect();
             for (idx, label) in bookmarks {
                 if menu_row(ui, theme, &label, true).clicked() {

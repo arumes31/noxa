@@ -1279,6 +1279,7 @@ impl ClientUiBridge {
                 self.host.set_always_on_top(saved.always_on_top);
                 self.ui_state.login.recents = saved.recents.clone();
                 self.ui_state.login.bookmarks = saved.bookmarks.clone();
+                noxa_client::sort_bookmarks(&mut self.ui_state.login.bookmarks);
                 let with_base = populate_settings_base(saved.clone());
                 self.ui_state.settings_draft.settings = with_base.clone();
                 self.ui_state.settings_draft.speech_locale =

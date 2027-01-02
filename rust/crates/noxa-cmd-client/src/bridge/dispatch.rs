@@ -563,6 +563,12 @@ impl ClientUiBridge {
             UiAction::ToggleBookmark { addr, nickname } => {
                 self.action_toggle_bookmark(addr, nickname)
             }
+            UiAction::OpenBookmarks => {
+                self.ui_state.dialog = DialogState::Bookmarks { edit: None };
+            }
+            UiAction::ChangeBookmark(bookmark, change) => {
+                self.action_change_bookmark(&bookmark, change);
+            }
             UiAction::RefreshSavedPasswordHint { addr, nickname } => {
                 self.sync_saved_password_hint(&addr, &nickname, true);
             }
