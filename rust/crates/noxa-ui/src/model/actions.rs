@@ -4,7 +4,7 @@ use std::fmt;
 
 use noxa_client::Settings;
 use noxa_client::app::SavedMessageReference;
-use noxa_client::desktop::AudioMode;
+use noxa_client::desktop::{AudioMode, Region};
 use noxa_client_video::quality::SharePreset;
 
 use super::admin::AdminTab;
@@ -124,6 +124,7 @@ pub enum UiAction {
     },
     /// The user confirmed the kick or ban dialog.
     SubmitModeration(ModerationDialog),
+    AddContact(String),
     SetUserBlocked {
         unique_id: String,
         blocked: bool,
@@ -173,6 +174,8 @@ pub enum UiAction {
     SetPttActive(bool),
     ToggleCamera,
     ToggleScreenShare,
+    /// Opens the picker for the running share.
+    ChangeScreenShare,
     RefreshScreenShareSources,
     StartScreenShare {
         source_id: String,
@@ -180,6 +183,8 @@ pub enum UiAction {
         quality: SharePreset,
         /// Bits per second; 0 is automatic.
         ceiling: i64,
+        /// The part of a screen, in fractions of it.
+        region: Option<Region>,
     },
     StopScreenShare,
     ToggleLowBandwidth,
@@ -489,6 +494,7 @@ impl fmt::Debug for UiAction {
             Self::SubmitModeration(dialog) => {
                 f.debug_tuple("SubmitModeration").field(dialog).finish()
             }
+            Self::AddContact(_) => f.write_str("AddContact"),
             Self::SetUserBlocked { unique_id, blocked } => f
                 .debug_struct("SetUserBlocked")
                 .field("unique_id", unique_id)
@@ -555,18 +561,21 @@ impl fmt::Debug for UiAction {
             Self::SetPttActive(v) => f.debug_tuple("SetPttActive").field(v).finish(),
             Self::ToggleCamera => f.write_str("ToggleCamera"),
             Self::ToggleScreenShare => f.write_str("ToggleScreenShare"),
+            Self::ChangeScreenShare => f.write_str("ChangeScreenShare"),
             Self::RefreshScreenShareSources => f.write_str("RefreshScreenShareSources"),
             Self::StartScreenShare {
                 source_id,
                 audio,
                 quality,
                 ceiling,
+                region,
             } => f
                 .debug_struct("StartScreenShare")
                 .field("source_id", source_id)
                 .field("audio", audio)
                 .field("quality", quality)
                 .field("ceiling", ceiling)
+                .field("region", region)
                 .finish(),
             Self::StopScreenShare => f.write_str("StopScreenShare"),
             Self::ToggleLowBandwidth => f.write_str("ToggleLowBandwidth"),

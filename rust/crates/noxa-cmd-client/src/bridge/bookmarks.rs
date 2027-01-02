@@ -6,6 +6,15 @@ use noxa_ui::{BookmarkChange, DialogState, ToastTone};
 use super::ClientUiBridge;
 use super::connection::server_of_invite;
 
+fn number_bookmarks(bookmarks: &mut [Bookmark]) {
+    let mut in_folder = std::collections::HashMap::new();
+    for b in bookmarks {
+        let next = in_folder.entry(b.folder.clone()).or_insert(0);
+        b.order = *next;
+        *next += 1;
+    }
+}
+
 impl ClientUiBridge {
     pub(super) fn action_toggle_bookmark(&mut self, addr: String, nickname: String) {
         // A pasted invite is saved as its server, without the secret token.
@@ -19,6 +28,7 @@ impl ClientUiBridge {
             if let Some(pos) = existing {
                 s.bookmarks.remove(pos);
             } else {
+                sort_bookmarks(&mut s.bookmarks);
                 s.bookmarks.insert(
                     0,
                     noxa_client::Bookmark {
@@ -28,6 +38,7 @@ impl ClientUiBridge {
                         ..Default::default()
                     },
                 );
+                number_bookmarks(&mut s.bookmarks);
             }
         }) {
             Ok(updated) => self.show_bookmarks(updated),
@@ -72,12 +83,7 @@ impl ClientUiBridge {
                     }
                 }
             }
-            let mut in_folder = std::collections::HashMap::new();
-            for b in &mut s.bookmarks {
-                let next = in_folder.entry(b.folder.clone()).or_insert(0);
-                b.order = *next;
-                *next += 1;
-            }
+            number_bookmarks(&mut s.bookmarks);
         });
         match result {
             Ok(updated) => self.show_bookmarks(updated),
@@ -219,6 +225,13 @@ mod tests {
         bridge.dispatch_ui_action(UiAction::ChangeBookmark(gone, BookmarkChange::Remove));
         assert_eq!(bridge.app().get_settings().bookmarks, left);
         assert!(!bridge.ui_state().toasts.is_empty());
+        bridge.dispatch_ui_action(UiAction::ToggleBookmark {
+            addr: "z.test".to_owned(),
+            nickname: String::new(),
+        });
+        let saved = bridge.app().get_settings().bookmarks;
+        assert_eq!(names(&saved), ["z.test", "a", "d", "Home"]);
+        assert_eq!((saved[0].order, saved[1].order), (0, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

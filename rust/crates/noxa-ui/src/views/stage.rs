@@ -15,15 +15,18 @@ use noxa_client_video::RgbaFrame;
 
 use crate::animations::AnimationClock;
 use crate::model::{
-    CenterViewMode, ComposerScope, DialogState, ServerTabState, StageLayout, StageSideTab,
-    StreamQuality, StreamWatch, UiAction, UiState, VideoTileKind, VideoTileState,
+    CenterViewMode, ComposerScope, DialogState, MemberEntry, ServerTabState, StageLayout,
+    StageSideTab, StreamQuality, StreamWatch, UiAction, UiState, VideoTileKind, VideoTileState,
     sanitize_display_text, server_initial,
 };
 use crate::theme::{Theme, avatar_color_for_key, rgb};
+use crate::voice_model::VoiceAction;
 use crate::widgets::{
     BadgeTone, ButtonVariant, Icon, badge_pill, button, button_enabled, icon_button_sized,
     inline_icon, named_region, paint_avatar, paint_status_dot,
 };
+
+use super::details::{Hearing, hearing_controls};
 
 const STAGE_CANVAS_BG: Color32 = rgb(0x060b10);
 const GLASS_BG: Color32 = Color32::from_rgba_premultiplied(10, 14, 20, 196);
@@ -96,7 +99,21 @@ struct TileEvents {
     quality: Option<(String, StreamQuality)>,
     audio: Option<String>,
     watch: Option<(String, bool)>,
+    hearing: Option<VoiceAction>,
     shown: Vec<(String, [u32; 2])>,
+}
+
+/// Who shows one of these streams right now.
+fn is_live(tiles: &[VideoTileState], client: &str) -> bool {
+    let shows = |t: &VideoTileState| t.id.rsplit_once('|').is_some_and(|(id, _)| id == client);
+    !client.is_empty() && tiles.iter().any(|t| t.is_live && shows(t))
+}
+
+/// Everybody in this voice channel.
+fn in_voice(srv: &ServerTabState) -> impl Iterator<Item = &MemberEntry> {
+    let here = srv.voice_channel_id;
+    let here = move |m: &&MemberEntry| here > 0 && m.voice_channel_id == here;
+    srv.members.iter().filter(here)
 }
 
 /// Those who watch one of the streams.
@@ -180,6 +197,8 @@ pub fn render(
                         });
                     });
             }
+
+            render_own_share(ui, theme, srv, actions);
 
             ui.separator();
 
@@ -398,6 +417,51 @@ fn render_incoming_call_banner(
     }
 }
 
+/// What of this user's screen the others get, and the way to change or stop it.
+fn render_own_share(ui: &mut Ui, theme: &Theme, srv: &ServerTabState, actions: &mut Vec<UiAction>) {
+    let call = srv.active_call.as_ref();
+    let Some((call, share)) = call.and_then(|c| Some((c, c.share.as_ref()?))) else {
+        return;
+    };
+    let c = &theme.colors;
+    let line = |ui: &mut Ui, text: &str, color: Color32| {
+        let text = egui::RichText::new(sanitize_display_text(text));
+        let text = text.size(theme.typography.sm).color(color);
+        ui.add(egui::Label::new(text).truncate());
+    };
+    egui::Frame::NONE
+        .fill(c.bg_raised)
+        .inner_margin(egui::Margin::symmetric(16, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let available = ui.available_width();
+                let width = if available < 500.0 {
+                    available
+                } else {
+                    available - 340.0
+                };
+                ui.allocate_ui(vec2(width, 36.0), |ui| {
+                    ui.vertical(|ui| {
+                        line(ui, &format!("You are sharing: {}", share.source), c.text);
+                        line(ui, &share.summary(), c.text_dim);
+                        if !share.reduced.is_empty() {
+                            line(ui, &share.reduced, c.warn);
+                        }
+                    });
+                });
+                let free = !call.screen_busy;
+                let change = ButtonVariant::Secondary;
+                if button_enabled(ui, theme, "Change source or quality", change, free).clicked() {
+                    actions.push(UiAction::ChangeScreenShare);
+                }
+                let stop = ButtonVariant::Danger;
+                if button_enabled(ui, theme, "Stop sharing", stop, free).clicked() {
+                    actions.push(UiAction::ToggleScreenShare);
+                }
+            });
+        });
+}
+
 fn render_stage_header(
     ui: &mut Ui,
     theme: &Theme,
@@ -603,12 +667,7 @@ fn render_theater_split(
                     {
                         srv.stage_side_tab = StageSideTab::Chat;
                     }
-                    let viewers_count = srv
-                        .members
-                        .iter()
-                        .filter(|m| is_viewer(&srv.video_tiles, &m.client_id))
-                        .count();
-                    let viewers_label = format!("Viewers ({viewers_count})");
+                    let viewers_label = format!("Viewers ({})", in_voice(srv).count());
                     if button(
                         ui,
                         theme,
@@ -655,11 +714,7 @@ fn render_theater_split(
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
                                 let mut any = false;
-                                for m in srv
-                                    .members
-                                    .iter()
-                                    .filter(|m| is_viewer(&srv.video_tiles, &m.client_id))
-                                {
+                                for m in in_voice(srv) {
                                     any = true;
                                     let nick = sanitize_display_text(&m.nickname);
                                     ui.horizontal(|ui| {
@@ -687,12 +742,18 @@ fn render_theater_split(
                                                 .size(theme.typography.sm)
                                                 .color(c.text),
                                         );
+                                        if is_live(&srv.video_tiles, &m.client_id) {
+                                            badge_pill(ui, theme, "LIVE", BadgeTone::Live);
+                                        }
+                                        if is_viewer(&srv.video_tiles, &m.client_id) {
+                                            badge_pill(ui, theme, "WATCHING", BadgeTone::Accent);
+                                        }
                                     });
                                     ui.add_space(6.0);
                                 }
                                 if !any {
                                     ui.label(
-                                        egui::RichText::new("Nobody is watching a stream.")
+                                        egui::RichText::new("Nobody is in a voice channel here.")
                                             .size(theme.typography.xs)
                                             .color(c.text_faint),
                                     );
@@ -1039,6 +1100,9 @@ fn render_video_grid_area(
                     if let Some((tile_id, watch)) = events.watch {
                         actions.push(UiAction::WatchStream { tile_id, watch });
                     }
+                    if let Some(action) = events.hearing {
+                        actions.push(UiAction::Voice(action));
+                    }
                     if let Some(id) = events.focus {
                         for tile in &mut srv.video_tiles {
                             tile.focused = tile.id == id;
@@ -1258,12 +1322,16 @@ fn render_video_tile(
                                 inline_icon(ui, Icon::Speaker, 13.0, c.accent);
                             }
                             let stats = tile.stats_summary();
-                            if tile.watch.on() && !stats.is_empty() {
+                            let moving = tile.watch.on() || tile.watch == StreamWatch::Own;
+                            if moving && !stats.is_empty() {
                                 ui.label(
                                     egui::RichText::new(stats)
                                         .font(theme.typography.mono_font(theme.typography.xs))
                                         .color(Color32::from_gray(210)),
                                 );
+                            }
+                            if tile.watch.on() {
+                                share_sound(ui, theme, tile, events);
                             }
                         });
                     });
@@ -1276,6 +1344,36 @@ fn render_video_tile(
         let size = [pixels(size.x), pixels(size.y)];
         events.shown.push((tile.id.clone(), size));
     }
+}
+
+/// How loud this user hears the sound of a share.
+fn share_sound(ui: &mut Ui, theme: &Theme, tile: &VideoTileState, events: &mut TileEvents) {
+    let Some(percent) = tile.volume else {
+        return;
+    };
+    let icon = if tile.muted {
+        Icon::SpeakerOff
+    } else {
+        Icon::Headphones
+    };
+    let tip = "Volume of this screen share";
+    let button = icon_button_sized(ui, theme, icon, tip, vec2(22.0, 22.0), false, tile.muted);
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let hearing = Hearing {
+                percent,
+                muted: tile.muted,
+            };
+            let key = ("share-volume", &tile.owner_uid);
+            let (percent, muted) = hearing_controls(ui, key, tip, hearing);
+            let unique_id = tile.owner_uid.clone();
+            if let Some(percent) = percent {
+                events.hearing = Some(VoiceAction::SetShareVolume { unique_id, percent });
+            } else if let Some(muted) = muted {
+                events.hearing = Some(VoiceAction::SetShareMuted { unique_id, muted });
+            }
+        });
 }
 
 /// Nobody may overlook that a camera or screen is on.

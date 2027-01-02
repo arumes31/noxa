@@ -109,9 +109,7 @@ impl ClientUiBridge {
                 n.unread = false;
             }
         } else if self.ui_state.dialog == DialogState::ScreenSharePicker {
-            self.ui_state.screen_share_picker.sources.clear();
-            self.ui_state.screen_share_picker.scan_gen =
-                self.ui_state.screen_share_picker.scan_gen.wrapping_add(1);
+            self.forget_share_sources();
         }
         // `noxa-ui` may clear `dialog` before emitting `CloseDialog` (Escape/backdrop),
         // so always disarm any pending auto-install countdown here.

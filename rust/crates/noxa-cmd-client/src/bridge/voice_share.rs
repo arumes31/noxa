@@ -2,12 +2,13 @@
 //! session's side of it. [`OwnVideo`] opens the devices.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use noxa_client::desktop::{
-    AudioPacket, CaptureError, NativeAudioSession, NativeCaptureSession, native_share_decision,
+    AudioMode, AudioPacket, CaptureError, NativeAudioSession, NativeCaptureSession,
+    native_share_decision,
 };
 use noxa_client::runtime::set_video_quality;
 use noxa_client_media::quality::{Level, VideoQuality, next_audio_timestamp};
@@ -62,6 +63,33 @@ pub(super) enum OwnState {
     Waiting,
 }
 
+/// What left the encoder since it was asked the last time.
+#[derive(Default)]
+struct Sent {
+    bytes: AtomicU64,
+    frames: AtomicU64,
+    width: AtomicU32,
+    height: AtomicU32,
+}
+
+impl Sent {
+    fn count(&self, bytes: usize, width: u32, height: u32) {
+        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.width.store(width, Ordering::Relaxed);
+        self.height.store(height, Ordering::Relaxed);
+    }
+}
+
+/// How the own picture is sent, measured over about a second.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Sending {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub bitrate: u64,
+}
+
 /// What the window shows of the own camera or screen.
 #[derive(Clone, PartialEq)]
 pub(super) struct OwnView {
@@ -69,7 +97,15 @@ pub(super) struct OwnView {
     pub kind: VideoTileKind,
     pub state: OwnState,
     pub notice: &'static str,
+    /// Why it is not sent as it was asked for.
+    pub reduced: &'static str,
+    /// What is shown, for people.
+    pub source: String,
+    pub sound: AudioMode,
+    pub sending: Sending,
     pub viewers: Vec<String>,
+    /// Also those whose names we may not know; `None`: nobody counts them.
+    pub viewer_count: Option<u32>,
     pub picture: Arc<OwnPicture>,
 }
 
@@ -91,6 +127,11 @@ struct Share {
     /// Whether anybody watches; its sound reads it, too.
     wanted: Arc<AtomicBool>,
     viewers: Vec<String>,
+    viewer_count: Option<u32>,
+    sent: Arc<Sent>,
+    sending: Sending,
+    /// The server allows less than what was asked for.
+    limited: bool,
     /// It was started by itself after an interruption, which has to be said.
     again: bool,
     restarts: usize,
@@ -116,6 +157,10 @@ impl Share {
             quality: VideoQuality::new(top, now),
             wanted: Arc::new(AtomicBool::new(true)),
             viewers: Vec::new(),
+            viewer_count: None,
+            sent: Arc::default(),
+            sending: Sending::default(),
+            limited: false,
             again,
             restarts: 0,
             minimized: false,
@@ -163,12 +208,29 @@ impl Share {
             _ if !self.wanted() => "Waiting for viewers · upload paused",
             _ => "",
         };
+        let running = self.running.as_ref().filter(|_| self.wanted());
+        let reduced = match running {
+            None => "",
+            Some(_) if self.quality.reduced() => {
+                "Quality reduced by the available network bandwidth."
+            }
+            Some(_) if self.limited => "Server video limits apply to this share.",
+            Some(running) if !running.info().hardware => {
+                "The picture is encoded without graphics hardware; this uses more CPU."
+            }
+            Some(_) => "",
+        };
         OwnView {
             client: self.client.clone(),
             kind: kind(slot),
             state,
             notice,
+            reduced,
+            source: self.video.name(),
+            sound: self.sound.as_ref().map_or(AudioMode::None, |s| s.mode()),
+            sending: self.sending.clone(),
             viewers: self.viewers.clone(),
+            viewer_count: self.viewer_count,
             picture: Arc::clone(&self.picture),
         }
     }
@@ -219,7 +281,12 @@ impl Shares {
             kind: kind(*slot),
             state: OwnState::Waiting,
             notice: "The connection is lost; nothing is sent.",
+            reduced: "",
+            source: lost.video.name(),
+            sound: AudioMode::None,
+            sending: Sending::default(),
             viewers: Vec::new(),
+            viewer_count: None,
             picture: Arc::clone(&lost.picture),
         });
         running.chain(lost).collect()
@@ -321,6 +388,7 @@ impl Actor {
         let (limits, low) = (self.limits(), self.settings.low_bandwidth);
         for share in self.shares.shares.values_mut() {
             let top = share.video.top(limits, low);
+            share.limited = top != share.video.top(MediaLimits::default(), low);
             share.quality.set_top(top, share.running.as_deref());
         }
     }
@@ -559,6 +627,7 @@ impl Actor {
     fn run_share(&mut self, slot: Slot, codec: Codec) {
         let target = self.session.as_ref().and_then(|s| s.target.clone());
         let limits = self.limits();
+        let low = self.settings.low_bandwidth;
         let number = self.shares.number();
         let (Some(share), Some(target)) = (self.shares.shares.get_mut(&slot), target) else {
             return;
@@ -573,13 +642,18 @@ impl Actor {
             #[cfg(test)]
             Target::Test(_) => {}
         }
+        let asked = share.video.top(MediaLimits::default(), low);
+        let top = share.video.top(limits, low);
+        share.limited = top != asked;
         let (alive, clock) = (Arc::clone(&share.alive), Arc::clone(&share.clock));
+        let sent = Arc::clone(&share.sent);
         let outlet = Arc::clone(&self.outlet);
         let sink: VideoSink = Box::new(move |frame| {
             let mut clock = lock(&clock);
             if !alive.load(Ordering::Relaxed) {
                 return; // stopped, or another capture goes on with the stream
             }
+            sent.count(frame.data.len(), frame.width, frame.height);
             let video = EncodedFrame {
                 codec,
                 rtp_timestamp: clock.timestamp(frame.captured),
@@ -757,6 +831,7 @@ impl Actor {
                 continue;
             };
             share.viewers.clone_from(&ours.viewers);
+            share.viewer_count = ours.viewer_count.and_then(|n| u32::try_from(n).ok());
             let wanted = ours.upload_active.unwrap_or(true);
             if share.wanted.swap(wanted, Ordering::Relaxed) != wanted
                 && let Some(running) = &share.running
@@ -796,14 +871,22 @@ impl Actor {
         for (slot, error) in failed {
             self.capture_failed(slot, &error);
         }
-        let measured = self.shares.measured;
-        if measured.is_some_and(|at| now.duration_since(at) < MEASURE) {
+        let since = self.shares.measured.map(|at| now.duration_since(at));
+        if since.is_some_and(|since| since < MEASURE) {
             return;
         }
+        let seconds = since.unwrap_or(MEASURE).as_secs_f32();
         self.shares.measured = Some(now);
         let mut told = Vec::new();
         for (slot, share) in &mut self.shares.shares {
             share.quality.tick(now, share.running.as_deref());
+            let (bytes, frames) = (&share.sent.bytes, &share.sent.frames);
+            share.sending = Sending {
+                width: share.sent.width.load(Ordering::Relaxed),
+                height: share.sent.height.load(Ordering::Relaxed),
+                fps: frames.swap(0, Ordering::Relaxed) as f32 / seconds,
+                bitrate: (bytes.swap(0, Ordering::Relaxed) as f32 * 8.0 / seconds) as u64,
+            };
             if let Some(running) = &share.running {
                 let minimized = running.stats().minimized;
                 if minimized && !share.minimized {
@@ -1038,6 +1121,13 @@ mod tests {
         assert_eq!(room.state(), Some(OwnState::Live));
         room.source.send(0, 1);
         assert_eq!(room.sent.try_recv().unwrap().data.as_ref(), [1]);
+        let now = Instant::now();
+        room.actor.shares_tick(now);
+        let sending = room.actor.shares.views()[0].sending.clone();
+        assert_eq!((sending.width, sending.height), (2, 2));
+        assert_eq!((sending.fps, sending.bitrate), (1.0, 8));
+        room.actor.shares_tick(now + MEASURE * 2);
+        assert_eq!(room.actor.shares.views()[0].sending.bitrate, 0);
 
         let broken = || CaptureError::Backend("device lost".to_owned());
         room.source.fail(broken());

@@ -162,6 +162,19 @@ pub struct StatusExpiryRecord {
     pub expires_at: i64,
 }
 
+/// The screen or window that was shared last, to find it again.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharedSource {
+    pub window: bool,
+    /// Of the picker; windows get a new one each time.
+    pub id: String,
+    pub exe: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// One entry of the connect history (max 10, no passwords).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentServer {
@@ -425,6 +438,8 @@ pub struct Settings {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub recent_channels: BTreeMap<String, Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_shared_source: Option<SharedSource>,
     pub auto_away_minutes: i32,
     pub auto_away_message: String,
     pub onboarding_done: bool,
@@ -672,6 +687,7 @@ pub fn default_settings() -> Settings {
         hide_lobby_presence: false,
         user_notes: BTreeMap::new(),
         recent_channels: BTreeMap::new(),
+        last_shared_source: None,
         auto_away_minutes: 15,
         auto_away_message: DEFAULT_AUTO_AWAY_MESSAGE.to_string(),
         onboarding_done: false,

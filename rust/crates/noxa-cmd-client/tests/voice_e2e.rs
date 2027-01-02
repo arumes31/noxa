@@ -1804,6 +1804,7 @@ async fn cameras_and_screens_reach_those_who_watch() {
         audio: AudioMode::System,
         quality: SharePreset::Hd,
         ceiling: 0,
+        region: None,
     });
     until("both are offered", clients, |all| {
         let call = first_call(&all[3]);

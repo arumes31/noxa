@@ -688,16 +688,43 @@ fn member_status_text(member: &MemberEntry) -> &'static str {
 
 /// How this user hears another person.
 #[derive(Clone, Copy)]
-struct Hearing {
-    percent: i32,
-    muted: bool,
+pub(super) struct Hearing {
+    pub percent: i32,
+    pub muted: bool,
+}
+
+/// The volume and the switch for the sound `key`, and what the user changed.
+/// While dragging the new value is only kept here, it is saved once.
+pub(super) fn hearing_controls(
+    ui: &mut Ui,
+    key: impl std::hash::Hash + std::fmt::Debug,
+    name: &'static str,
+    mut hearing: Hearing,
+) -> (Option<i32>, Option<bool>) {
+    let id = egui::Id::unique(key);
+    if let Some(dragged) = ui.data(|d| d.get_temp::<i32>(id)) {
+        hearing.percent = dragged;
+    }
+    let slider = egui::Slider::new(&mut hearing.percent, 0..=200).suffix("%");
+    let response = ui.add_enabled(!hearing.muted, slider);
+    let percent = hearing.percent;
+    response.widget_info(move || WidgetInfo::slider(true, f64::from(percent), name));
+    let mut chosen = None;
+    if response.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, percent));
+    } else if response.changed() || response.drag_stopped() {
+        ui.data_mut(|d| d.remove_temp::<i32>(id));
+        chosen = Some(percent);
+    }
+    let switched = ui.checkbox(&mut hearing.muted, "Mute for me").changed();
+    (chosen, switched.then_some(hearing.muted))
 }
 
 fn render_hearing(
     ui: &mut Ui,
     theme: &Theme,
     member: &MemberEntry,
-    mut hearing: Hearing,
+    hearing: Hearing,
     actions: &mut Vec<UiAction>,
 ) {
     ui.add_space(10.0);
@@ -706,29 +733,18 @@ fn render_hearing(
             .size(theme.typography.xs)
             .color(theme.colors.text_dim),
     );
-    // While dragging the new value is only kept here, it is saved once.
-    let id = egui::Id::unique(("user-volume", &member.unique_id));
-    if let Some(dragged) = ui.data(|d| d.get_temp::<i32>(id)) {
-        hearing.percent = dragged;
-    }
-    let slider = egui::Slider::new(&mut hearing.percent, 0..=200).suffix("%");
-    let response = ui.add_enabled(!hearing.muted, slider);
-    let percent = hearing.percent;
-    response
-        .widget_info(move || WidgetInfo::slider(true, f64::from(percent), "Volume of this person"));
-    if response.dragged() {
-        ui.data_mut(|d| d.insert_temp(id, percent));
-    } else if response.changed() || response.drag_stopped() {
-        ui.data_mut(|d| d.remove_temp::<i32>(id));
+    let key = ("user-volume", &member.unique_id);
+    let (percent, muted) = hearing_controls(ui, key, "Volume of this person", hearing);
+    if let Some(percent) = percent {
         actions.push(UiAction::Voice(VoiceAction::SetUserVolume {
             unique_id: member.unique_id.clone(),
             percent,
         }));
     }
-    if ui.checkbox(&mut hearing.muted, "Mute for me").changed() {
+    if let Some(muted) = muted {
         actions.push(UiAction::Voice(VoiceAction::SetUserMuted {
             unique_id: member.unique_id.clone(),
-            muted: hearing.muted,
+            muted,
         }));
     }
 }
