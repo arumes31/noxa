@@ -282,6 +282,45 @@ impl FakeChatAndContentStore {
 }
 
 #[async_trait]
+impl noxa_server::ServerSettingsStore for FakeChatAndContentStore {
+    async fn get_plain_server_settings(
+        &self,
+        keys: &[&str],
+    ) -> Result<HashMap<String, String>, BackendError> {
+        let all = self.settings.lock().unwrap();
+        Ok(keys
+            .iter()
+            .filter_map(|k| all.get(*k).map(|(v, _)| (k.to_string(), v.clone())))
+            .collect())
+    }
+    async fn set_server_settings(
+        &self,
+        values: &HashMap<String, String>,
+        key_id: u32,
+    ) -> Result<(), BackendError> {
+        let mut all = self.settings.lock().unwrap();
+        for (k, v) in values {
+            all.insert(k.clone(), (v.clone(), key_id));
+        }
+        Ok(())
+    }
+    async fn get_server_setting(&self, key: &str) -> Result<(String, u32), BackendError> {
+        let all = self.settings.lock().unwrap();
+        Ok(all.get(key).cloned().unwrap_or_default())
+    }
+    async fn set_server_setting(
+        &self,
+        key: &str,
+        value: &str,
+        key_id: u32,
+    ) -> Result<(), BackendError> {
+        let mut all = self.settings.lock().unwrap();
+        all.insert(key.to_string(), (value.to_string(), key_id));
+        Ok(())
+    }
+}
+
+#[async_trait]
 impl ChatStore for FakeChatAndContentStore {
     async fn store_chat_message(
         &self,
@@ -1481,7 +1520,7 @@ struct FakeHooks {
 
 #[async_trait]
 impl ContentServerHooks for FakeHooks {
-    fn conversation_call_snapshot(&self) -> Vec<CallSession> {
+    async fn conversation_call_snapshot(&self) -> Vec<CallSession> {
         self.calls.lock().unwrap().clone()
     }
 
@@ -1503,6 +1542,7 @@ impl ContentServerHooks for FakeHooks {
 
 struct TestHarness {
     server: Arc<TcpServer>,
+    bc: Broadcaster,
     ext: Arc<ChatContentExtension>,
     store: Arc<FakeChatAndContentStore>,
     keys: Arc<ChatKeyManager>,
@@ -1681,9 +1721,10 @@ fn make_harness_with_cfg(rules: Option<Arc<dyn RulesBackend>>, cfg: Config) -> T
     let deps = Deps {
         auth: Some(Arc::clone(&auth) as Arc<dyn AuthBackend>),
         state: Some(Arc::clone(&state)),
-        broadcast: Some(bc),
+        broadcast: Some(bc.clone()),
         audit: Some(Arc::clone(&audit) as Arc<dyn AuditStore>),
-        chat_key_sealer: Some(Arc::clone(&keys) as Arc<dyn ChatKeySealer>),
+        chat_keys: Some(Arc::clone(&keys)),
+        settings: Some(Arc::clone(&store) as Arc<dyn noxa_server::ServerSettingsStore>),
         rules,
         authority: Some(Arc::clone(&authority) as Arc<dyn noxa_server::RoleAuthorityBackend>),
         extension_dispatcher: Some(Arc::clone(&ext) as Arc<dyn ExtensionDispatcher>),
@@ -1693,6 +1734,7 @@ fn make_harness_with_cfg(rules: Option<Arc<dyn RulesBackend>>, cfg: Config) -> T
     server.mark_running_for_external();
     TestHarness {
         server,
+        bc,
         ext,
         store,
         keys,
@@ -3098,6 +3140,163 @@ async fn channel_message_pushes_to_an_offline_account_mentioned_by_nickname() {
     assert_eq!(*push.sent.lock().unwrap(), ["https://push.example.com/u-1"]);
 }
 
+#[tokio::test]
+async fn poke_pushes_to_a_sleeping_web_client() {
+    let h = make_harness(None);
+    let push = Arc::new(OfflinePush::default());
+    let server = TcpServer::new(
+        Config::default(),
+        Deps {
+            auth: Some(Arc::clone(&h.auth) as Arc<dyn AuthBackend>),
+            state: Some(Arc::clone(&h.state)),
+            broadcast: Some(h.bc.clone()),
+            authority: Some(Arc::clone(&h.authority) as Arc<dyn RoleAuthorityBackend>),
+            push_store: Some(Arc::clone(&push) as Arc<dyn noxa_server::PushStore>),
+            push_sender: Some(Arc::clone(&push) as Arc<dyn noxa_server::PushSender>),
+            ..Default::default()
+        },
+    );
+    server.mark_running_for_external();
+    let mut admin = attach_client(&h, "c-admin", "u-1", "Admin", 1, "203.0.113.1:5000", false);
+    h.auth.users.lock().unwrap().insert(
+        "u-2".into(),
+        User {
+            id: 2,
+            unique_id: "u-2".into(),
+            nickname: "Alice".into(),
+            display_name: "Alice".into(),
+            is_bot: false,
+        },
+    );
+    let (mut page, server_side) = duplex(256 * 1024);
+    let srv = Arc::clone(&server);
+    tokio::spawn(async move {
+        let info = noxa_server::ExternalConnInfo::web_socket(
+            "203.0.113.2:5000",
+            "https://voice.example.com",
+        );
+        let _ = srv.serve_external_conn(server_side, info).await;
+    });
+    let login = encode(
+        noxa_netproto::MSG_AUTHENTICATE,
+        &noxa_netproto::Authenticate {
+            client_version: "0.7.1".into(),
+            username: "Alice".into(),
+            password: "pw".into(),
+            authorization_models: vec![noxa_netproto::AUTHORIZATION_MODEL_ROLES_V1.into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    noxa_server::write_frame_async(&mut page, &login)
+        .await
+        .unwrap();
+    let auth: noxa_netproto::AuthResponse =
+        decode(Some(&read_next_frame(&mut page).await)).unwrap();
+    assert!(auth.ok, "{}", auth.reason);
+    send_msg(
+        &server,
+        &admin.client,
+        noxa_netproto::MSG_POKE,
+        &noxa_netproto::Poke {
+            ack_requested: true,
+            client_id: auth.client_id,
+            message: "hi".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        read_next_frame(&mut admin.rx).await.msg_type,
+        noxa_netproto::MSG_POKE_ACCEPTED.raw()
+    );
+    for _ in 0..100 {
+        if !push.sent.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        *push.sent.lock().unwrap(),
+        [format!("https://push.example.com/{}", auth.unique_id)]
+    );
+}
+
+/// A key the hub rotates (a member left) is the one the chat handler accepts.
+#[tokio::test]
+async fn chat_accepts_the_key_the_hub_rotated() {
+    // Exercise immediate rotation without the normal coalescing delay.
+    let mut cfg = Config::default();
+    cfg.chat_key_rotate_min_secs = 0;
+    let h = make_harness_with_cfg(None, cfg);
+    let mut alice = attach_client(&h, "c-alice", "u-2", "Alice", 2, "203.0.113.2:5000", false);
+    h.state.move_client("c-alice", 10).unwrap();
+    let (old_id, _) = h.keys.ensure_scope(10).await.unwrap();
+    h.server.rotate_scope_key(10).await;
+    let (key_id, key) = h.keys.current(10).await.unwrap();
+    assert!(key_id > old_id);
+    send_msg(
+        &h.server,
+        &alice.client,
+        MSG_CHAT_SEND,
+        &ChatSend {
+            ack_requested: true,
+            channel_id: "10".into(),
+            text: seal_scope_body(&key, "after the rotation").unwrap(),
+            enc: true,
+            key_id,
+            client_msg_id: "m-1".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let reply = read_next_frame(&mut alice.rx).await;
+    assert_eq!(
+        reply.msg_type,
+        MSG_CHAT_ACCEPTED.raw(),
+        "{}",
+        String::from_utf8_lossy(&reply.payload)
+    );
+}
+
+/// Joining a channel names the member's own move in the next snapshot, and the
+/// event carries the committed presence token.
+#[tokio::test]
+async fn own_join_is_named_in_snapshot_and_event_has_presence_token() {
+    let h = make_harness(None);
+    let mut alice = attach_client(&h, "c-alice", "u-2", "Alice", 2, "203.0.113.2:5000", false);
+    let mut events = h.bc.register("c-alice").unwrap();
+    send_msg(
+        &h.server,
+        &alice.client,
+        MSG_JOIN_CHANNEL,
+        &JoinChannel {
+            channel_id: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    let token = h.state.get_client("c-alice").unwrap().presence_token;
+    assert!(!token.is_empty());
+    let mut moved = String::new();
+    while let Ok(raw) = events.try_recv() {
+        let text = std::str::from_utf8(&raw).unwrap();
+        if text.contains("user_moved") {
+            moved = text.to_owned();
+        }
+    }
+    assert!(moved.contains(&token), "{moved}");
+
+    h.server.send_snapshot(&alice.client).await.unwrap();
+    let snapshot = loop {
+        let f = read_next_frame(&mut alice.rx).await;
+        if f.msg_type == noxa_netproto::MSG_SNAPSHOT.raw() {
+            break serde_json::from_slice::<serde_json::Value>(&f.payload).unwrap();
+        }
+    };
+    assert_eq!(snapshot["own_channel_move"]["channel_id"], 10);
+    assert_ne!(snapshot["own_channel_move"]["forced"], true);
+}
+
 // =========================================================================
 // 3. Chat Send, Ack, Filters, Slow Mode, Anti-Spam, Mentions, History, Edit,
 //    Delete, Pins, Reactions, Typing, Emoji, Sealed Settings Tests
@@ -3602,7 +3801,7 @@ async fn dm_spooling_replay_ack_and_custom_emoji_crud() {
     let dm_ack: ChatAccepted = decode(Some(&f_dm_ack)).unwrap();
     assert_eq!(dm_ack.disposition, CHAT_QUEUED);
 
-    // Bob logs in with matching key -> deliver_spooled replays offline DM, then ChatDelivered marks it delivered.
+    // Bob publishes his key after login -> the offline DM is replayed, then ChatDelivered marks it delivered.
     let (bob_w, mut bob_rx) = duplex(64 * 1024);
     let bob_client = noxa_server::Client::new(
         "c-bob".into(),
@@ -3622,9 +3821,23 @@ async fn dm_spooling_replay_ack_and_custom_emoji_crud() {
         e2e_public_key: bob_pub_b64,
         ..Default::default()
     });
-    h.ext.deliver_spooled(&h.server, &bob_client, 3).await;
-    let f_replayed = read_next_frame(&mut bob_rx).await;
+    send_msg(
+        &h.server,
+        &bob_client,
+        noxa_netproto::MSG_KEY_PUBLISH,
+        &noxa_netproto::KeyPublish {
+            public_key: BASE64_STANDARD.encode(bob_pub),
+        },
+    )
+    .await;
+    let f_replayed = loop {
+        let f = read_next_frame(&mut bob_rx).await;
+        if f.msg_type != noxa_netproto::MSG_CHANNEL_KEY.raw() {
+            break f;
+        }
+    };
     assert_eq!(f_replayed.msg_type, MSG_EVENT.raw());
+    assert!(String::from_utf8_lossy(&f_replayed.payload).contains("e2e-cipher-for-bob"));
     assert!(h.store.delivered_spool.lock().unwrap().is_empty());
 
     send_msg(
@@ -3732,9 +3945,12 @@ async fn dm_spooling_replay_ack_and_custom_emoji_crud() {
         .set_server_setting_and_announce(&h.server, "motd", "Secret MOTD", "u-1")
         .await
         .unwrap();
-    assert_eq!(h.ext.server_setting_plain_open("motd").await, "Secret MOTD");
+    assert_eq!(
+        h.server.server_setting_plain("motd").await.unwrap(),
+        "Secret MOTD"
+    );
     let (new_g, _) = h.keys.rotate(GLOBAL_CHAT_SCOPE).await.unwrap();
-    let (ct, resealed_g) = h.ext.server_setting_sealed_reseal("motd").await.unwrap();
+    let (ct, resealed_g) = h.server.server_setting_sealed("motd").await.unwrap();
     assert_eq!(resealed_g, new_g);
     assert_eq!(
         h.keys
@@ -4555,9 +4771,7 @@ async fn live_sessions_move_mute_disconnect_kick_and_ban() {
             Some(Arc::clone(&state)),
             Observers::default(),
         )),
-        scope_keys: Some(scope_keys),
-        chat_kek: Some(kek),
-        chat_key_sealer: Some(Arc::clone(&keys) as Arc<dyn ChatKeySealer>),
+        chat_keys: Some(Arc::clone(&keys)),
         authority: Some(authority),
         extension_dispatcher: Some(composite),
         ..Default::default()

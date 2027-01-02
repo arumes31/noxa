@@ -25,6 +25,7 @@ use crate::hub::{
     Client, DispatchError, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_UNAVAILABLE,
     EVENT_USER_LEFT, TcpServer, UserEvent, event_envelope, system_time_to_go,
 };
+use crate::push_extras::{PUSH_KIND_POKE, PushNotice};
 use crate::session_resume::RESUME_GRACE_WINDOW;
 
 /// Broadcast event type for presence status updates.
@@ -591,7 +592,7 @@ impl TcpServer {
                 None,
             );
         } else {
-            self.broadcast_event(
+            self.broadcast_user_event(
                 EVENT_USER_LEFT,
                 &UserEvent {
                     client_id: client_id.to_string(),
@@ -884,6 +885,19 @@ impl TcpServer {
                 .send_metadata_error_for(client, origin, ERR_CODE_NOT_FOUND, "target unreachable")
                 .await;
         }
+        // An installed web client sleeps: its page never shows the event.
+        if target.is_web_transport() {
+            self.push_notify(
+                target.unique_id(),
+                PushNotice {
+                    kind: PUSH_KIND_POKE.to_string(),
+                    tag: format!("poke:{}", client.unique_id()),
+                    from: client.nickname(),
+                    ..Default::default()
+                },
+            );
+        }
+        tracing::debug!(from = %client.id(), to = %target.id(), "poke relayed");
         if msg.ack_requested {
             return self
                 .write_metadata_reply(

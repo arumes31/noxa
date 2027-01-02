@@ -19,7 +19,6 @@ use noxa_authorization::{
 };
 use noxa_broadcast::Broadcaster;
 use noxa_channels::ChannelManager;
-use noxa_chatcrypto::KekRing;
 use noxa_metrics::Sink as MetricsSink;
 use noxa_netproto::{AuthResponse, ChannelKey, ConversationMember, Frame, IceServer, MessageType};
 use noxa_olmdir::{Bundle as OlmBundle, Reset as OlmReset};
@@ -46,6 +45,7 @@ use noxa_webpush::{
 use noxa_webrtc::Voice as WebRtcVoice;
 use time::OffsetDateTime;
 
+use crate::chat_keys::ChatKeyManager;
 use crate::hub::{Client, TcpServer};
 
 /// Backend error type used across server dependency traits.
@@ -1459,9 +1459,13 @@ impl RecorderServiceBackend {
 
 impl RecordingBackend for RecorderServiceBackend {
     fn stop(&self, channel_id: i64) -> Result<(), BackendError> {
-        self.inner
-            .stop(channel_id)
-            .map_err(|e| BackendError::Internal(e.to_string()))
+        self.inner.stop(channel_id).map_err(|e| {
+            if e.is(noxa_recorder::ErrorKind::NotRecording) {
+                BackendError::NotFound
+            } else {
+                BackendError::Internal(e.to_string())
+            }
+        })
     }
 
     fn close(&self) -> Result<(), BackendError> {
@@ -2291,8 +2295,9 @@ pub struct Deps {
     pub audit: Option<Arc<dyn AuditStore>>,
     pub ban_admin: Option<Arc<dyn BanAdminStore>>,
     pub settings: Option<Arc<dyn ServerSettingsStore>>,
-    pub scope_keys: Option<Arc<dyn ScopeKeyStore>>,
-    pub chat_kek: Option<Arc<KekRing>>,
+    /// The one chat key manager. It caches the current generation of every
+    /// scope, so the content extension must be given this same instance.
+    pub chat_keys: Option<Arc<ChatKeyManager>>,
     pub chat_key_sealer: Option<Arc<dyn ChatKeySealer>>,
     pub rules: Option<Arc<dyn RulesBackend>>,
     pub authority: Option<Arc<dyn RoleAuthorityBackend>>,

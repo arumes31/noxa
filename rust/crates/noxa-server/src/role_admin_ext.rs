@@ -32,7 +32,6 @@ use crate::role_management::{
 use crate::role_reconcile::{
     ChannelManagerReconciler, ReconcileMediaHooks, RecordingOwnershipTracker, RoleChannelReconciler,
 };
-use crate::sync_utils::ContextMutex;
 
 /// Bundles all Wave 6E-1 role administration, reconciliation, and integration
 /// backend hooks and implements [`ExtensionDispatcher`] for `TcpServer`.
@@ -60,7 +59,6 @@ pub struct RolesAdminExtension {
     pub voice_diagnostics: Option<Arc<dyn VoiceDiagnosticsHook>>,
 
     pub recordings: Arc<RecordingOwnershipTracker>,
-    pub(crate) server_text_mu: ContextMutex,
 }
 
 impl Default for RolesAdminExtension {
@@ -97,7 +95,6 @@ impl RolesAdminExtension {
             avatar_hook: None,
             voice_diagnostics: None,
             recordings: Arc::new(RecordingOwnershipTracker::new()),
-            server_text_mu: ContextMutex::new(),
         }
     }
 

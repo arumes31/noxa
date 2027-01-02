@@ -32,7 +32,7 @@ use crate::conversations::{
 };
 use crate::deps::ExtensionDispatcher;
 use crate::hub::{Client, DispatchError, TcpServer};
-use crate::sync_utils::{ContextMutex, SlidingRateLimiter};
+use crate::sync_utils::SlidingRateLimiter;
 
 /// Bundles all Wave 6C-1 stores, managers, and runtime trackers and implements
 /// [`ExtensionDispatcher`] for `TcpServer`.
@@ -53,7 +53,6 @@ pub struct ChatContentExtension {
     pub(crate) chat_slow: Arc<SlowTracker>,
     pub(crate) typing_rate: TypingTracker,
     pub(crate) chat_filters: ChatFilterCache,
-    pub(crate) server_text_mu: ContextMutex,
     pub(crate) channel_password_limiter: Arc<LoginFailureLimiter>,
     pub(crate) conversation_read_rate: SlidingRateLimiter,
     pub(crate) conversation_signal_rate: SlidingRateLimiter,
@@ -92,10 +91,9 @@ impl ChatContentExtension {
             chat_slow: Arc::new(SlowTracker::new()),
             typing_rate: TypingTracker::new(),
             chat_filters: ChatFilterCache::default(),
-            server_text_mu: ContextMutex::new(),
             channel_password_limiter: LoginFailureLimiter::new(LoginFailureLimiterConfig::default()),
-            conversation_read_rate: SlidingRateLimiter::new(30, Duration::from_secs(3)),
-            conversation_signal_rate: SlidingRateLimiter::new(30, Duration::from_secs(3)),
+            conversation_read_rate: SlidingRateLimiter::new(32, Duration::from_secs(1)),
+            conversation_signal_rate: SlidingRateLimiter::new(8, Duration::from_secs(4)),
             conversation_activity: ConversationActivityRevocations::new(),
             conversation_files: Arc::new(ConversationFileAccess::new()),
             spool_await: StdMutex::new(HashMap::new()),

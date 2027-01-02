@@ -30,6 +30,9 @@ use crate::sync_utils::SlidingRateLimiter;
 /// Broadcast invalidation event type for private call state changes.
 pub const EVENT_PRIVATE_CALL: &str = "private_call";
 
+/// Call starts and call history pages an account may request per chat rate window.
+const CALL_ACTIONS_PER_WINDOW: usize = 4;
+
 /// Directed signaling relay event type for encrypted private call signals.
 pub const EVENT_PRIVATE_CALL_SIGNAL: &str = "private_call_signal";
 
@@ -322,7 +325,6 @@ pub struct PrivateCallsManager {
     state: Arc<tokio::sync::Mutex<PrivateCallsState>>,
     pending: Arc<Mutex<PendingCallOps>>,
     dm_key_records: Mutex<HashMap<String, String>>,
-    call_action_rate: SlidingRateLimiter,
     call_signal_rate: SlidingRateLimiter,
     ring_timeout: Duration,
     retire_delay: Duration,
@@ -346,10 +348,7 @@ impl PrivateCallsManager {
             state: Arc::new(tokio::sync::Mutex::new(PrivateCallsState::default())),
             pending: Arc::new(Mutex::new(PendingCallOps::default())),
             dm_key_records: Mutex::new(HashMap::new()),
-            // Matches Go's allowLimit(..., 4) over a 10s window.
-            call_action_rate: SlidingRateLimiter::new(4, Duration::from_secs(10)),
-            // Generous signal rate limit for ICE/SDP bursts (120 per 10s).
-            call_signal_rate: SlidingRateLimiter::new(120, Duration::from_secs(10)),
+            call_signal_rate: SlidingRateLimiter::new(32, Duration::from_secs(1)),
             ring_timeout,
             retire_delay,
         }
@@ -604,7 +603,10 @@ impl PrivateCallsManager {
 
         if request.action == "history" {
             let key = format!("call-history:{}", client.unique_id());
-            if !self.call_action_rate.allow(&key, Instant::now()) {
+            if !server
+                .chat_rate
+                .allow_limit(&key, Instant::now(), CALL_ACTIONS_PER_WINDOW)
+            {
                 return server
                     .send_error_for(
                         client,
@@ -621,7 +623,10 @@ impl PrivateCallsManager {
 
         if request.action == "start" {
             let key = format!("call:{}", client.unique_id());
-            if !self.call_action_rate.allow(&key, Instant::now()) {
+            if !server
+                .chat_rate
+                .allow_limit(&key, Instant::now(), CALL_ACTIONS_PER_WINDOW)
+            {
                 return server
                     .send_error_for(
                         client,
@@ -1818,6 +1823,17 @@ impl PrivateCallsManager {
             )
             .await;
         }
+    }
+
+    /// The running private group calls, for the call counts of the group list
+    /// (`conversationCallSnapshot` in `conversation_call_summary.go`).
+    pub async fn conversation_call_snapshot(&self) -> Vec<CallSession> {
+        let st = self.state.lock().await;
+        st.calls
+            .values()
+            .filter(|c| !c.conversation_id.is_empty() && c.ended_at == 0)
+            .cloned()
+            .collect()
     }
 
     /// Revokes `uid`'s participation in any active private group call for

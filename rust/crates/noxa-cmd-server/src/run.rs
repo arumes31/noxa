@@ -296,11 +296,16 @@ impl RuntimeResources {
         if let Some(channel_mgr) = self.channel_mgr.take() {
             channel_mgr.close();
         }
-        if let Some(traffic_history) = self.traffic_history.take()
-            && let Err(err) =
-                tokio::time::timeout(Duration::from_secs(5), traffic_history.close()).await
-        {
-            tracing::warn!(error = %err, "traffic checkpoint timed out during shutdown");
+        if let Some(traffic_history) = self.traffic_history.take() {
+            match tokio::time::timeout(Duration::from_secs(5), traffic_history.close()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "traffic checkpoint failed during shutdown");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "traffic checkpoint timed out during shutdown");
+                }
+            }
         }
     }
 }
@@ -1106,10 +1111,7 @@ async fn run_with_store_inner(
             settings: Some(
                 Arc::clone(&pg_store_backend) as Arc<dyn noxa_server::ServerSettingsStore>
             ),
-            scope_keys: None,
-            chat_kek: None,
-            // One manager for all. With `scope_keys` and `chat_kek` the server
-            // makes its own, and the two do not see each other's rotations.
+            chat_keys: Some(Arc::clone(&chat_key_mgr)),
             chat_key_sealer: Some(Arc::clone(&chat_key_mgr) as Arc<dyn noxa_server::ChatKeySealer>),
             rules: Some(Arc::clone(&rules_adapter) as Arc<dyn noxa_server::RulesBackend>),
             authority: Some(

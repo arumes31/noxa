@@ -1287,7 +1287,7 @@ impl RolesAdminExtension {
         if hidden {
             server.broadcast_to_admins(EVENT_USER_MOVED, &ev, &target.unique_id(), Some(evaluator));
         } else {
-            server.broadcast_event(EVENT_USER_MOVED, &ev);
+            server.broadcast_user_event(EVENT_USER_MOVED, &ev);
         }
         if let Some(audit) = server.deps.audit.as_ref() {
             audit_with_detail(
@@ -1516,7 +1516,7 @@ impl RolesAdminExtension {
         if hidden {
             server.broadcast_to_admins(EVENT_USER_MOVED, &ev, &target.unique_id(), Some(evaluator));
         } else {
-            server.broadcast_event(EVENT_USER_MOVED, &ev);
+            server.broadcast_user_event(EVENT_USER_MOVED, &ev);
         }
         Ok(())
     }

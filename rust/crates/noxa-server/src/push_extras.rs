@@ -18,18 +18,17 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use image::{ImageFormat, Limits as ImageLimits};
 use noxa_authorization::{Capability, Error as AuthzError};
 use noxa_netproto::{
-    ASSET_CHUNK_SIZE, AssetChunk, AssetChunkRequest, AssetMutationSaved, AvatarData, AvatarGet,
-    AvatarSet, ChannelIconData, ChannelIconGet, ChannelIconSet, ClientInfoQuery,
-    ClientInfoResponse, Complaint, ComplaintClear, ComplaintEntry, ComplaintList, Complaints,
-    DEVICE_ACTION_ACTIVITY, DEVICE_ACTION_PUSH_PREFERENCES, DEVICE_ACTION_PUSH_SUBSCRIBE,
-    DEVICE_ACTION_PUSH_UNSUBSCRIBE, DEVICE_ACTION_READ, DEVICE_EVENT_READ, DeviceEvent,
-    DeviceRequest, DeviceResult, Frame, MSG_ASSET_MUTATION_SAVED, MSG_AVATAR_DATA, MSG_AVATAR_SET,
-    MSG_CHANNEL_ICON_DATA, MSG_CLIENT_INFO_RESPONSE, MSG_COMPLAINTS, MSG_DEVICE_RESULT,
-    MSG_ROLE_CHANNEL_ICON_SAVED, MSG_SERVER_BANNER_DAT, MSG_SERVER_BANNER_SET,
-    MSG_SERVER_ICON_DATA, MSG_SERVER_ICON_SET, MediaControlSaved, MessageType, PushFilters,
-    PushPreferences, READ_SCOPE_CHANNEL, READ_SCOPE_DM, ReadMarker, RoleChannelIconSaved,
-    ScreenShare, ServerBannerData, ServerBannerGet, ServerBannerSet, ServerIconData, ServerIconGet,
-    ServerIconSet, WireDecode, WireEncode, clock_minutes, decode,
+    AssetMutationSaved, AvatarData, AvatarGet, AvatarSet, ChannelIconData, ChannelIconGet,
+    ChannelIconSet, ClientInfoQuery, ClientInfoResponse, Complaint, ComplaintClear, ComplaintEntry,
+    ComplaintList, Complaints, DEVICE_ACTION_ACTIVITY, DEVICE_ACTION_PUSH_PREFERENCES,
+    DEVICE_ACTION_PUSH_SUBSCRIBE, DEVICE_ACTION_PUSH_UNSUBSCRIBE, DEVICE_ACTION_READ,
+    DEVICE_EVENT_READ, DeviceEvent, DeviceRequest, DeviceResult, Frame, MSG_ASSET_MUTATION_SAVED,
+    MSG_AVATAR_DATA, MSG_AVATAR_SET, MSG_CHANNEL_ICON_DATA, MSG_CLIENT_INFO_RESPONSE,
+    MSG_COMPLAINTS, MSG_DEVICE_RESULT, MSG_ROLE_CHANNEL_ICON_SAVED, MSG_SERVER_BANNER_DAT,
+    MSG_SERVER_BANNER_SET, MSG_SERVER_ICON_DATA, MSG_SERVER_ICON_SET, MediaControlSaved,
+    MessageType, PushFilters, PushPreferences, READ_SCOPE_CHANNEL, READ_SCOPE_DM, ReadMarker,
+    RoleChannelIconSaved, ScreenShare, ServerBannerData, ServerBannerGet, ServerBannerSet,
+    ServerIconData, ServerIconGet, ServerIconSet, WireDecode, WireEncode, clock_minutes, decode,
 };
 use noxa_store::PushSubscription;
 use noxa_webpush::{
@@ -42,6 +41,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use url::Url;
 
+use crate::asset_handlers::asset_reply;
 use crate::deps::BackendError;
 use crate::hub::{
     Client, DispatchError, ERR_CODE_MALFORMED, ERR_CODE_NOT_FOUND, ERR_CODE_PERMISSION_DENIED,
@@ -701,31 +701,6 @@ async fn remove_asset_image_async(
         }
     })
     .await;
-}
-
-fn asset_reply(raw: &[u8], req: AssetChunkRequest) -> Option<(String, AssetChunk)> {
-    if !req.chunked {
-        return Some((STANDARD.encode(raw), AssetChunk::default()));
-    }
-    let total = raw.len() as i64;
-    if req.offset < 0 || (req.offset > 0 && req.offset >= total) {
-        return None;
-    }
-    let start = req.offset as usize;
-    let end = (start + ASSET_CHUNK_SIZE).min(raw.len());
-    let sha = if start == 0 {
-        hex::encode(Sha256::digest(raw))
-    } else {
-        String::new()
-    };
-    Some((
-        STANDARD.encode(&raw[start..end]),
-        AssetChunk {
-            offset: req.offset,
-            total,
-            sha256: sha,
-        },
-    ))
 }
 
 /// Reports whether `c` is a Unicode combining mark (Mn/Mc/Me common blocks)
@@ -1536,7 +1511,10 @@ impl TcpServer {
             return;
         }
         let mut targets: HashSet<String> = HashSet::new();
-        let accounts = store.push_accounts().await.ok().unwrap_or_default();
+        let accounts = store.push_accounts().await.unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "loading push accounts failed");
+            Vec::new()
+        });
         let account_user_ids: HashMap<&str, i64> = accounts
             .iter()
             .map(|a| (a.principal.as_str(), a.user_id))
@@ -1757,7 +1735,7 @@ impl TcpServer {
                 }
             };
         if changed {
-            self.broadcast_event(
+            self.broadcast_user_event(
                 EVENT_AVATAR_CHANGED,
                 &UserEvent {
                     client_id: client.id(),
@@ -2095,15 +2073,15 @@ impl TcpServer {
             &serde_json::json!({ "channel_id": msg.channel_id }),
         );
         if let Some(audit) = self.deps.audit.as_ref() {
-            audit
-                .audit_scoped(
-                    &client.unique_id(),
-                    "channel_icon_set",
-                    &name,
-                    "",
-                    &[msg.channel_id],
-                )
-                .await;
+            crate::shield::audit_with_detail(
+                audit,
+                &client.unique_id(),
+                "channel_icon_set",
+                &name,
+                "",
+                &[msg.channel_id],
+            )
+            .await;
         }
         if acknowledge {
             return self

@@ -54,7 +54,24 @@ pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_ROLE_STREAM_SLOTS: usize = 64;
 pub const MAX_ROLE_STREAMS_PER_ACCOUNT: usize = 8;
 
+/// A silent connection is asked for a sign of life this often.
+const KEEPALIVE_TIME: Duration = Duration::from_secs(2 * 60);
+/// How long the answer may take before the connection counts as dead.
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub const MODEL_HEADER: &str = "noxa-authorization-model";
+
+/// Ends when the peer leaves a ping unanswered. Without this a client whose
+/// machine vanished would keep its event stream slot for the whole lifetime.
+async fn peer_gone(mut ping_pong: h2::PingPong, every: Duration, answer_within: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        let ping = ping_pong.ping(h2::Ping::opaque());
+        if !matches!(timeout(answer_within, ping).await, Ok(Ok(_))) {
+            return;
+        }
+    }
+}
 
 /// Shared login brute-force limiter trait (implemented for [`noxa_query::Server`]).
 pub trait LoginLimiter: Send + Sync {
@@ -696,6 +713,8 @@ impl Server {
             return;
         };
 
+        let ping_pong = conn.ping_pong().expect("taken once per connection");
+        let mut peer_gone = std::pin::pin!(peer_gone(ping_pong, KEEPALIVE_TIME, KEEPALIVE_TIMEOUT));
         let mut stop_rx = self.stop_accept_tx.subscribe();
         let mut goaway_sent = false;
         if *stop_rx.borrow() {
@@ -714,6 +733,10 @@ impl Server {
                     goaway_sent = true;
                     conn.graceful_shutdown();
                     continue;
+                }
+                () = &mut peer_gone => {
+                    debug!(remote = %peer, "grpc connection dropped: keepalive ping not answered");
+                    return;
                 }
                 item = conn.accept() => item,
             };
@@ -1488,4 +1511,58 @@ pub fn parse_status_from_headers(headers: &HeaderMap, trailers: Option<&HeaderMa
         .map(crate::status::percent_decode_grpc_message)
         .unwrap_or_default();
     Status::new(code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn keepalive_ends_only_when_the_peer_stops_answering() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, server) = tokio::join!(
+            h2::client::handshake(client_io),
+            h2::server::handshake(server_io)
+        );
+        // Holding the sender keeps the client connection open.
+        let (_sender, client_conn) = client.expect("client handshake");
+        let mut server_conn = server.expect("server handshake");
+        let gone = peer_gone(
+            server_conn.ping_pong().expect("first take"),
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+        );
+        let driver = tokio::spawn(async move { while server_conn.accept().await.is_some() {} });
+        let mut gone = std::pin::pin!(gone);
+
+        let answering = tokio::spawn(client_conn);
+        assert!(
+            timeout(Duration::from_millis(1500), &mut gone)
+                .await
+                .is_err(),
+            "a peer that answers must stay connected"
+        );
+        // A stalled client: the connection is alive but nobody answers.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, server) = tokio::join!(
+            h2::client::handshake(client_io),
+            h2::server::handshake(server_io)
+        );
+        let _stalled = client.expect("client handshake");
+        let mut stalled_conn = server.expect("server handshake");
+        let gone = peer_gone(
+            stalled_conn.ping_pong().expect("first take"),
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+        );
+        let stalled_driver =
+            tokio::spawn(async move { while stalled_conn.accept().await.is_some() {} });
+        timeout(Duration::from_secs(5), gone)
+            .await
+            .expect("a silent peer must be dropped");
+        for task in [driver, stalled_driver] {
+            task.abort();
+        }
+        answering.abort();
+    }
 }

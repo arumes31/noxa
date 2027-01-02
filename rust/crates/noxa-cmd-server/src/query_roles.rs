@@ -56,6 +56,17 @@ impl QueryBackend {
     }
 }
 
+/// Runs a write in its own task. The Query and gRPC servers drop the call on a
+/// timeout or a forced stop; a write dropped between its commit and its effect
+/// on the live server would leave access closed or a banned member connected.
+async fn run_to_end<T: Send + 'static>(
+    write: impl Future<Output = Result<T, BackendError>> + Send + 'static,
+) -> Result<T, BackendError> {
+    tokio::spawn(write)
+        .await
+        .unwrap_or_else(|err| Err(BackendError::Other(err.to_string())))
+}
+
 #[async_trait]
 impl RoleIntegrationBackend for QueryBackend {
     fn role_integrations_enabled(&self) -> bool {
@@ -109,8 +120,12 @@ impl RoleManagementBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         change: RoleChange,
     ) -> Result<RoleChangeResult, BackendError> {
-        RoleManagementBackend::change_integration_roles(self.bridge.as_ref(), principal, change)
-            .await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleManagementBackend::change_integration_roles(bridge.as_ref(), &principal, change)
+                .await
+        })
+        .await
     }
 }
 
@@ -169,8 +184,12 @@ impl RoleChannelBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         change: RoleChannelChange,
     ) -> Result<RoleChannelResult, BackendError> {
-        RoleChannelBackend::change_integration_channel(self.bridge.as_ref(), principal, change)
-            .await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleChannelBackend::change_integration_channel(bridge.as_ref(), &principal, change)
+                .await
+        })
+        .await
     }
 }
 
@@ -181,11 +200,15 @@ impl RoleVoiceModerationBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: MemberVoiceSet,
     ) -> Result<MemberVoiceState, BackendError> {
-        RoleVoiceModerationBackend::set_integration_member_voice(
-            self.bridge.as_ref(),
-            principal,
-            request,
-        )
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleVoiceModerationBackend::set_integration_member_voice(
+                bridge.as_ref(),
+                &principal,
+                request,
+            )
+            .await
+        })
         .await
     }
 }
@@ -197,8 +220,12 @@ impl RoleMemberMoveBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: MoveClient,
     ) -> Result<(), BackendError> {
-        RoleMemberMoveBackend::move_integration_member(self.bridge.as_ref(), principal, request)
-            .await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleMemberMoveBackend::move_integration_member(bridge.as_ref(), &principal, request)
+                .await
+        })
+        .await
     }
 }
 
@@ -209,11 +236,15 @@ impl RoleMemberDisconnectBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: MemberDisconnect,
     ) -> Result<MemberDisconnectResult, BackendError> {
-        RoleMemberDisconnectBackend::disconnect_integration_member(
-            self.bridge.as_ref(),
-            principal,
-            request,
-        )
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleMemberDisconnectBackend::disconnect_integration_member(
+                bridge.as_ref(),
+                &principal,
+                request,
+            )
+            .await
+        })
         .await
     }
 }
@@ -225,8 +256,12 @@ impl RoleMemberRemovalBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: MemberKick,
     ) -> Result<MemberKickResult, BackendError> {
-        RoleMemberRemovalBackend::kick_integration_member(self.bridge.as_ref(), principal, request)
-            .await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleMemberRemovalBackend::kick_integration_member(bridge.as_ref(), &principal, request)
+                .await
+        })
+        .await
     }
 
     async fn ban_integration_member(
@@ -234,8 +269,12 @@ impl RoleMemberRemovalBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: MemberBan,
     ) -> Result<MemberBanResult, BackendError> {
-        RoleMemberRemovalBackend::ban_integration_member(self.bridge.as_ref(), principal, request)
-            .await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleMemberRemovalBackend::ban_integration_member(bridge.as_ref(), &principal, request)
+                .await
+        })
+        .await
     }
 }
 
@@ -310,8 +349,12 @@ impl RoleComplaintBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: ComplaintClear,
     ) -> Result<ComplaintClearResult, BackendError> {
-        RoleComplaintBackend::clear_integration_complaints(self.bridge.as_ref(), principal, request)
-            .await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleComplaintBackend::clear_integration_complaints(bridge.as_ref(), &principal, request)
+                .await
+        })
+        .await
     }
 }
 
@@ -373,8 +416,12 @@ impl RoleConfigBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         config: ServerConfig,
     ) -> Result<ServerConfig, BackendError> {
-        RoleConfigBackend::set_integration_server_config(self.bridge.as_ref(), principal, config)
-            .await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleConfigBackend::set_integration_server_config(bridge.as_ref(), &principal, config)
+                .await
+        })
+        .await
     }
 }
 
@@ -394,8 +441,12 @@ impl RoleFilterBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         patch: ChatFilterSet,
     ) -> Result<ChatFilterResponse, BackendError> {
-        RoleFilterBackend::set_integration_chat_filters(self.bridge.as_ref(), principal, patch)
-            .await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleFilterBackend::set_integration_chat_filters(bridge.as_ref(), &principal, patch)
+                .await
+        })
+        .await
     }
 }
 
@@ -406,7 +457,11 @@ impl RoleTextBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: ServerTextSet,
     ) -> Result<ServerTextResult, BackendError> {
-        RoleTextBackend::set_integration_server_text(self.bridge.as_ref(), principal, request).await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleTextBackend::set_integration_server_text(bridge.as_ref(), &principal, request).await
+        })
+        .await
     }
 }
 
@@ -417,8 +472,12 @@ impl RoleBroadcastBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: ServerBroadcast,
     ) -> Result<ServerBroadcastResult, BackendError> {
-        RoleBroadcastBackend::broadcast_integration_alert(self.bridge.as_ref(), principal, request)
-            .await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleBroadcastBackend::broadcast_integration_alert(bridge.as_ref(), &principal, request)
+                .await
+        })
+        .await
     }
 }
 
@@ -436,11 +495,15 @@ impl RoleIngressShieldBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: IngressShieldSet,
     ) -> Result<IngressShieldStatus, BackendError> {
-        RoleIngressShieldBackend::set_integration_ingress_shield(
-            self.bridge.as_ref(),
-            principal,
-            request,
-        )
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleIngressShieldBackend::set_integration_ingress_shield(
+                bridge.as_ref(),
+                &principal,
+                request,
+            )
+            .await
+        })
         .await
     }
 }
@@ -465,11 +528,15 @@ impl RoleMediaLimitsBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         limits: MediaLimits,
     ) -> Result<MediaLimitsSaved, BackendError> {
-        RoleMediaLimitsBackend::set_integration_media_limits(
-            self.bridge.as_ref(),
-            principal,
-            limits,
-        )
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleMediaLimitsBackend::set_integration_media_limits(
+                bridge.as_ref(),
+                &principal,
+                limits,
+            )
+            .await
+        })
         .await
     }
 }
@@ -496,11 +563,15 @@ impl RoleCustomMetadataBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         change: CustomMetadataChange,
     ) -> Result<CustomMetadataResult, BackendError> {
-        RoleCustomMetadataBackend::change_integration_custom_metadata(
-            self.bridge.as_ref(),
-            principal,
-            change,
-        )
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleCustomMetadataBackend::change_integration_custom_metadata(
+                bridge.as_ref(),
+                &principal,
+                change,
+            )
+            .await
+        })
         .await
     }
 }
@@ -512,8 +583,12 @@ impl RoleBotBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: MessageBulkDelete,
     ) -> Result<MessageBulkDeleteResult, BackendError> {
-        RoleBotBackend::bulk_delete_integration_messages(self.bridge.as_ref(), principal, request)
-            .await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleBotBackend::bulk_delete_integration_messages(bridge.as_ref(), &principal, request)
+                .await
+        })
+        .await
     }
 
     async fn get_integration_scopes(
@@ -529,7 +604,11 @@ impl RoleBotBackend for QueryBackend {
         principal: &IntegrationPrincipal,
         request: IntegrationScopesSet,
     ) -> Result<IntegrationScopes, BackendError> {
-        RoleBotBackend::set_integration_scopes(self.bridge.as_ref(), principal, request).await
+        let (bridge, principal) = (Arc::clone(&self.bridge), principal.clone());
+        run_to_end(async move {
+            RoleBotBackend::set_integration_scopes(bridge.as_ref(), &principal, request).await
+        })
+        .await
     }
 }
 
@@ -649,5 +728,30 @@ impl EventBusRoleBackend for QueryBackend {
         deliver: noxa_eventbus::role_ws::EventDeliver<'a>,
     ) -> EventBusFuture<'a, Result<(), RoleBackendError>> {
         EventBusRoleBackend::with_integration_event(self.bridge.as_ref(), principal, event, deliver)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_dropped_call_does_not_stop_its_write() {
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let write = run_to_end(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = done.send(());
+            Ok(())
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), write)
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(5), finished)
+            .await
+            .expect("the write must go on")
+            .expect("the write must finish");
     }
 }

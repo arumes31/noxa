@@ -638,7 +638,7 @@ impl TcpServer {
         if parked.status == "invisible" {
             self.broadcast_to_admins(EVENT_USER_LEFT, &event, &entry.unique_id, None);
         } else {
-            self.broadcast_event(EVENT_USER_LEFT, &event);
+            self.broadcast_user_event(EVENT_USER_LEFT, &event);
         }
     }
 
@@ -817,6 +817,11 @@ impl TcpServer {
         }
         if let Some(voice) = self.deps.voice.as_ref() {
             voice.join_channel(&cid, channel_id);
+        }
+        if let Some(ext) = self.deps.extension_dispatcher.as_ref()
+            && let Some(server) = self.self_arc()
+        {
+            ext.on_channel_joined(&server, &cid);
         }
     }
 

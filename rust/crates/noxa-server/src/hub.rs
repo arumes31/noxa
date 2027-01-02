@@ -41,7 +41,7 @@ use crate::config_overview::{
 };
 use crate::deps::{Deps, RoleAuthorityBackend, RolePolicyLease};
 use crate::devices::{DeviceLinks, DeviceSessionIndex};
-use crate::e2e_handlers::{ChatKeyManager, KEY_LOOKUP_WINDOW, KEY_LOOKUPS_PER_WINDOW};
+use crate::e2e_handlers::{KEY_LOOKUP_WINDOW, KEY_LOOKUPS_PER_WINDOW};
 use crate::olm::{MediaSeatTracker, OlmBudgets, OlmDoorbells};
 use crate::passkeys::PasskeyCeremony;
 use crate::presence::{
@@ -1380,6 +1380,11 @@ impl Client {
             }
             Ok(Err(err)) => {
                 let reason = noxa_netproto::control_write_close_reason(&err);
+                tracing::warn!(
+                    reason = reason.as_str(),
+                    msg_type = %MessageType(frame.msg_type),
+                    "write error"
+                );
                 self.mark_close_cause(reason);
                 *guard = None;
                 drop(guard);
@@ -1387,6 +1392,11 @@ impl Client {
                 Err(DispatchError::Write(err))
             }
             Err(_) => {
+                tracing::warn!(
+                    reason = CONTROL_CLOSE_WRITE_TIMEOUT.as_str(),
+                    msg_type = %MessageType(frame.msg_type),
+                    "write error"
+                );
                 self.mark_close_cause(CONTROL_CLOSE_WRITE_TIMEOUT);
                 *guard = None;
                 drop(guard);
@@ -1541,6 +1551,7 @@ pub struct TcpServer {
     pub(crate) cfg: RwLock<Config>,
     pub(crate) deps: Deps,
     pub(crate) config_save_mu: ContextMutex,
+    pub(crate) server_text_mu: ContextMutex,
     pub(crate) role_metadata_mu: Arc<tokio::sync::Mutex<()>>,
     pub(crate) shield: IngressShield,
     pub(crate) presence: PresenceTracker,
@@ -1554,7 +1565,6 @@ pub struct TcpServer {
     pub(crate) speech_synth_rate: SlidingRateLimiter,
     pub(crate) links: DeviceLinks,
     pub(crate) device_sessions: DeviceSessionIndex,
-    pub(crate) chat_keys: Option<Arc<ChatKeyManager>>,
     pub(crate) rot_pending: Arc<Mutex<HashSet<i64>>>,
     pub(crate) olm_budget: OlmBudgets,
     pub(crate) olm_doorbell: OlmDoorbells,
@@ -1597,18 +1607,12 @@ impl TcpServer {
         let (active_conns_tx, _) = watch::channel(0usize);
         let (shield_audits_tx, _) = watch::channel(0usize);
 
-        let chat_keys = match (deps.scope_keys.as_ref(), deps.chat_kek.as_ref()) {
-            (Some(sk), Some(kek)) => Some(Arc::new(ChatKeyManager::new(
-                Arc::clone(sk),
-                Arc::clone(kek),
-            ))),
-            _ => None,
-        };
         let server = Arc::new(Self {
             self_weak: OnceLock::new(),
             cfg: RwLock::new(cfg),
             deps,
             config_save_mu: ContextMutex::new(),
+            server_text_mu: ContextMutex::new(),
             role_metadata_mu: Arc::new(tokio::sync::Mutex::new(())),
             shield: IngressShield::new(),
             presence: PresenceTracker::new(),
@@ -1625,7 +1629,6 @@ impl TcpServer {
             ),
             links: DeviceLinks::new(),
             device_sessions: DeviceSessionIndex::new(),
-            chat_keys,
             rot_pending: Arc::new(Mutex::new(HashSet::new())),
             olm_budget: OlmBudgets::new(),
             olm_doorbell: OlmDoorbells::new(),
@@ -1810,12 +1813,6 @@ impl TcpServer {
 
     pub(crate) fn weak_self(&self) -> Option<Weak<TcpServer>> {
         self.self_weak.get().cloned()
-    }
-
-    /// Accesses the built-in `ChatKeyManager` (when `scope_keys` + `chat_kek` are wired).
-    #[must_use]
-    pub fn chat_key_manager(&self) -> Option<&Arc<ChatKeyManager>> {
-        self.chat_keys.as_ref()
     }
 
     /// Accesses the Web Push state (for tests and inspection).
@@ -2176,15 +2173,47 @@ impl TcpServer {
         }
     }
 
-    pub(crate) async fn server_setting_plain(&self, key: &str) -> Option<String> {
+    /// Reads a server setting as text, decrypting the sealed ones
+    /// (`serverSetting` and `serverSettingPlain` in `chatx.go`).
+    pub async fn server_setting_plain(&self, key: &str) -> Option<String> {
         let settings = self.deps.settings.as_ref()?;
         let (val, key_id) = settings.get_server_setting(key).await.ok()?;
-        if key_id == 0 { Some(val) } else { None }
+        if key_id == 0 {
+            return Some(val);
+        }
+        let keys = self.deps.chat_keys.as_ref()?;
+        keys.open(GLOBAL_CHAT_SCOPE, key_id, &val).await.ok()
     }
 
-    pub(crate) async fn server_setting_sealed(&self, key: &str) -> Option<(String, u32)> {
+    /// Returns a sealed setting `(ciphertext, key_id)` under the current global
+    /// generation, sealing it again when it is older or still plain text
+    /// (`serverSettingSealed` in `chatx.go`). A client only holds the current
+    /// generation when it signs in, and plain text is never handed out.
+    pub async fn server_setting_sealed(&self, key: &str) -> Option<(String, u32)> {
         let settings = self.deps.settings.as_ref()?;
-        settings.get_server_setting(key).await.ok()
+        let _guard = self
+            .server_text_mu
+            .lock_timeout(Duration::from_secs(5))
+            .await?;
+        let (val, key_id) = settings.get_server_setting(key).await.ok()?;
+        if val.is_empty() {
+            return None;
+        }
+        let keys = self.deps.chat_keys.as_ref()?;
+        let (current_id, _) = keys.current(GLOBAL_CHAT_SCOPE).await.ok()?;
+        if key_id == current_id {
+            return Some((val, key_id));
+        }
+        let plain = if key_id == 0 {
+            val
+        } else {
+            keys.open(GLOBAL_CHAT_SCOPE, key_id, &val).await.ok()?
+        };
+        let (id, sealed) = keys.seal(GLOBAL_CHAT_SCOPE, &plain).await.ok()?;
+        if let Err(err) = settings.set_server_setting(key, &sealed, id).await {
+            tracing::warn!(key, error = %err, "persisting re-sealed server setting failed");
+        }
+        Some((sealed, id))
     }
 
     // --- Framing & Acknowledgement Write Helpers (tcp.go + acknowledgements.go) ---
@@ -2527,10 +2556,35 @@ impl TcpServer {
         let Some(bc) = self.deps.broadcast.as_ref() else {
             return;
         };
-        let Ok(raw) = serde_json::to_vec(payload) else {
-            return;
+        let raw = match serde_json::to_vec(payload) {
+            Ok(raw) => raw,
+            Err(err) => {
+                tracing::error!(event_type, error = %err, "failed to marshal event payload");
+                return;
+            }
         };
         bc.broadcast_event(event_type, &raw);
+    }
+
+    /// Broadcasts a membership event with the member's committed presence token,
+    /// the same one role-filtered snapshots carry.
+    pub fn broadcast_user_event(&self, event_type: &str, event: &UserEvent) {
+        let token = self
+            .deps
+            .state
+            .as_ref()
+            .and_then(|sm| sm.get_client(&event.client_id))
+            .map(|c| c.presence_token);
+        match token {
+            Some(presence_token) => self.broadcast_event(
+                event_type,
+                &UserEvent {
+                    presence_token,
+                    ..event.clone()
+                },
+            ),
+            None => self.broadcast_event(event_type, event),
+        }
     }
 
     /// Sends an invisible member's event only to sessions allowed to see it.
@@ -2794,6 +2848,8 @@ impl TcpServer {
             .is_ok()
     }
 
+    /// Builds the snapshot `client` may see, with its own last channel move and
+    /// presence grace (`roleSnapshotWithOwnMove` in `role_own_channel_move.go`).
     pub(crate) fn build_decorated_role_snapshot(
         &self,
         client: &Client,
@@ -3467,7 +3523,7 @@ impl TcpServer {
                 if was_invisible {
                     self.broadcast_to_admins(EVENT_USER_LEFT, &ev, &client.unique_id(), None);
                 } else {
-                    self.broadcast_event(EVENT_USER_LEFT, &ev);
+                    self.broadcast_user_event(EVENT_USER_LEFT, &ev);
                 }
             }
         }

@@ -142,7 +142,7 @@ impl TcpServer {
             MSG_KEY_PUBLISH => self.handle_key_publish(client, mt, frame).await,
             MSG_KEY_REQUEST => self.handle_key_request(client, mt, frame).await,
             MSG_CHAT_KEY_REQUEST => {
-                if self.chat_keys.is_none()
+                if self.deps.chat_keys.is_none()
                     && let Some(ext) = self.deps.extension_dispatcher.as_ref()
                     && ext.dispatch(self, client, mt, frame).await?
                 {
