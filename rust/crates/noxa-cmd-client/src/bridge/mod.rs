@@ -122,6 +122,13 @@ enum PendingConfirmAction {
         tab_id: String,
         msg_id: u64,
     },
+    /// The owner was captured before the question, so another tab or identity
+    /// never loses its history.
+    DeleteDmHistory {
+        owner: noxa_client::e2ee::DmHistoryContext,
+        peer: String,
+        name: String,
+    },
     OpenInvite(invite_links::Invite),
     /// Leaves the voice channel for a private call.
     StartCall {
@@ -407,6 +414,7 @@ pub struct ClientUiBridge {
     channel_history_in_flight: HashSet<(String, i64)>,
     preview_queues: HashMap<String, previews::PreviewQueue>,
     dm_history_loaded_tabs: HashSet<String>,
+    dm_history_revision: u64,
     conversations_loaded_tabs: HashSet<String>,
     conversation_history_loaded: HashSet<(String, String)>,
     replaying_tabs: HashSet<String>,
@@ -920,6 +928,7 @@ impl ClientUiBridge {
             channel_history_in_flight: HashSet::new(),
             preview_queues: HashMap::new(),
             dm_history_loaded_tabs: HashSet::new(),
+            dm_history_revision: 0,
             conversations_loaded_tabs: HashSet::new(),
             conversation_history_loaded: HashSet::new(),
             replaying_tabs: HashSet::new(),

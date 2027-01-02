@@ -185,6 +185,15 @@ pub enum ChatOutcome {
         title: &'static str,
         result: Result<(), String>,
     },
+    /// The stored history of a private chat was deleted, or not.
+    DmHistoryCleared {
+        owner: noxa_client::e2ee::DmHistoryContext,
+        peer: String,
+        name: String,
+        /// What the chat held when the user confirmed.
+        shown: Vec<u64>,
+        result: Result<(), String>,
+    },
     SizeLimit {
         tab_id: String,
         bytes: usize,
@@ -671,6 +680,13 @@ impl ClientUiBridge {
                 let text = sanitize_display_text(&error);
                 self.push_toast(title, &text, ToastTone::Error);
             }
+            ChatOutcome::DmHistoryCleared {
+                owner,
+                peer,
+                name,
+                shown,
+                result,
+            } => self.outcome_dm_history_cleared(&owner, &peer, &name, &shown, result),
             ChatOutcome::SizeLimit { tab_id, bytes } => {
                 if let Some(srv) = self.chat_tab_mut(&tab_id) {
                     srv.chat_max_bytes = bytes;

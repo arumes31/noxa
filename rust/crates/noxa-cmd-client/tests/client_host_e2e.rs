@@ -4408,12 +4408,44 @@ async fn wave_c1_erase_cleared_archive_removes_ratchet_plaintext() {
     );
 
     hooks.install_ratchet_manager_for_test(Arc::clone(&cm), Arc::clone(&mgr));
-    ratchet_hook.erase_cleared_archive(&cm, &bob_uid);
+    let store_for = |id: &Identity| {
+        noxa_client::e2ee::DmHistoryStore::for_identity(
+            data_dir.join("dmhistory"),
+            id,
+            id_mgr.deletion_fence(),
+        )
+        .unwrap()
+    };
+    let other = store_for(&Identity::generate("other").unwrap());
+    other
+        .clear_locked(&std::sync::Mutex::new(()), &bob_uid)
+        .unwrap();
+    ratchet_hook.erase_cleared_archive(&cm, &bob_uid, &other);
+    assert_eq!(consumer.history().unwrap()[0].body, rec.body);
+
+    let store = store_for(&cm.identity().unwrap());
+    store
+        .clear_locked(&std::sync::Mutex::new(()), &bob_uid)
+        .unwrap();
+    let mut later = rec.clone();
+    later.key = "delivery-clear-2".to_owned();
+    later.logical_id = "after-clear".to_owned();
+    later.stored_at = store.load(&bob_uid).unwrap().cleared_at + 1.0;
+    consumer
+        .seed_inbox_record_for_test(&later.key, &later)
+        .unwrap();
+    ratchet_hook.erase_cleared_archive(&cm, &bob_uid, &store);
 
     let after = consumer.history().expect("history after erase");
     assert!(
+        after
+            .iter()
+            .any(|r| r.logical_id == later.logical_id && r.body == later.body)
+    );
+    assert!(
         !after
             .iter()
+            .filter(|r| r.logical_id == rec.logical_id)
             .any(|r| String::from_utf8_lossy(&r.body).contains("top-secret text to erase")),
         "erase_cleared_archive must redact persisted ratchet plaintext for cleared peer"
     );

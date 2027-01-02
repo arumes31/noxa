@@ -5259,6 +5259,28 @@ fn click_label(
 }
 
 #[test]
+fn a_private_chat_but_no_group_offers_to_delete_its_history() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut shell = NoxaUiShell::default();
+    let mut state = sample_workspace_state(2);
+    // The sample connection toast covers the conversation menu.
+    state.toasts.clear();
+    let srv = &mut state.servers[0];
+    srv.center_mode = CenterViewMode::DirectMessages;
+    srv.active_dm_id = Some("dm-bob".to_owned());
+    click_label(&ctx, &mut shell, &mut state, "More conversation options");
+    let acts = click_label(&ctx, &mut shell, &mut state, "Delete history…");
+    let asked = |a: &UiAction| matches!(a, UiAction::ClearDmHistory(id) if id == "dm-bob");
+    assert!(acts.iter().any(asked));
+
+    state.servers[0].dm_conversations[0].is_group = true;
+    let input = raw_input_sized(1400.0, 900.0);
+    let (out, _) = run_shell_frame(&ctx, &mut shell, &mut state, input, 0.5);
+    assert!(find_ak_node_rect(&out, "More conversation options").is_none());
+}
+
+#[test]
 fn profile_blocks_kicks_and_bans_only_as_far_as_the_user_may() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();

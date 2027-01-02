@@ -262,6 +262,7 @@ pub enum BridgeAsyncOutcome {
         result: Result<ChatHistoryResponse, String>,
     },
     LocalDmHistoryLoaded {
+        revision: u64,
         tab_id: String,
         result: Result<Vec<(DmPeer, Vec<DmEntry>)>, String>,
     },

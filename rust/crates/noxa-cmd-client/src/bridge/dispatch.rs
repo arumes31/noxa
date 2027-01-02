@@ -352,7 +352,16 @@ impl ClientUiBridge {
                 before_id,
                 result,
             } => self.outcome_channel_history_loaded(tab_id, channel_id, before_id, result),
-            BridgeAsyncOutcome::LocalDmHistoryLoaded { tab_id, result } => {
+            BridgeAsyncOutcome::LocalDmHistoryLoaded {
+                tab_id,
+                revision,
+                result,
+            } => {
+                if revision != self.dm_history_revision {
+                    self.dm_history_loaded_tabs.remove(&tab_id);
+                    self.ensure_dm_and_conversations_loaded(&tab_id);
+                    return;
+                }
                 self.outcome_local_dm_history_loaded(tab_id, result)
             }
             BridgeAsyncOutcome::ConversationsLoaded { tab_id, result } => {
@@ -605,6 +614,7 @@ impl ClientUiBridge {
             UiAction::ChannelAccess(action) => self.action_channel_access(action),
             UiAction::OpenDirectMessages => self.action_open_direct_messages(),
             UiAction::SelectDmConversation(dm_id) => self.action_select_dm_conversation(dm_id),
+            UiAction::ClearDmHistory(dm_id) => self.action_clear_dm_history(&dm_id),
             UiAction::StartNewDm => self.action_start_new_dm(),
             UiAction::ToggleDetailsPanel => self.action_toggle_details_panel(already_toggled),
             UiAction::CollapseAllChannels(collapsed) => {

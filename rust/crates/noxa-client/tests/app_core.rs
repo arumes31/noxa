@@ -4163,7 +4163,7 @@ async fn dm_history_clear_erases_ratchet_archive_on_both_paths() {
         erased: Mutex<Vec<(String, String)>>,
     }
     impl RatchetAppHook for ArchiveEraseHook {
-        fn erase_cleared_archive(&self, cm: &ConnManager, peer: &str) {
+        fn erase_cleared_archive(&self, cm: &ConnManager, peer: &str, _store: &DmHistoryStore) {
             self.erased
                 .lock()
                 .unwrap()
