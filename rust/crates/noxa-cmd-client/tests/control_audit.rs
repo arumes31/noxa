@@ -231,6 +231,7 @@ controls! {
     UiAction::DismissAnnouncement, UiAction::DismissAnnouncement, |c| tab(c).announcement = Some(text("news")), Changes("disk.settings.json");
     UiAction::OpenQuickSwitcher, UiAction::OpenQuickSwitcher, none, Changes("ui.dialog");
     UiAction::OpenUnifiedSearch, UiAction::OpenUnifiedSearch, none, Changes("ui.dialog");
+    UiAction::SearchMessages, UiAction::SearchMessages, |c| ui(c).unified_search.query = text("hello"), Sends(MSG_CHAT_HISTORY);
     UiAction::OpenSettings(_), UiAction::OpenSettings(SettingsTab::default()), none, Changes("ui.dialog");
     UiAction::OpenAdminPanel(_), UiAction::OpenAdminPanel(AdminTab::Roles), none, Changes("ui.dialog");
     UiAction::OpenUpdaterModal, UiAction::OpenUpdaterModal, none, Changes("ui.dialog");
@@ -407,7 +408,6 @@ controls! {
         tab_id: String::new(), message_id: MESSAGE, key: PreviewKey { provider: PreviewProvider::YouTube, resource: String::new() },
     }, none, Elsewhere("link_previews.rs");
     UiAction::OpenLinkUrl(_), UiAction::OpenLinkUrl(text("https://example.org/")), none, Changes("host.opened_urls");
-    UiAction::JumpToSearchHit { .. }, UiAction::JumpToSearchHit { channel_id: CHANNEL, message_id: MESSAGE }, none, Changes("ui.servers.0.active_channel_id");
 
     // Settings
     UiAction::ApplyTheme(_), UiAction::ApplyTheme(ThemeId::ConsoleDark), none, Changes("ui.settings_draft.settings.theme");

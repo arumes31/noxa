@@ -527,6 +527,7 @@ impl ClientUiBridge {
     }
 
     fn dispatch_action_inner(&mut self, action: UiAction, already_toggled: bool) {
+        self.sync_search_owner();
         self.sync_admin_panel_active_tab();
         match action {
             // Window chrome (ADR-001)
@@ -794,10 +795,7 @@ impl ClientUiBridge {
                 message_id,
                 key,
             } => self.action_load_link_preview(tab_id, message_id, key),
-            UiAction::JumpToSearchHit {
-                channel_id,
-                message_id,
-            } => self.action_jump_to_search_hit(channel_id, message_id),
+            UiAction::SearchMessages => self.action_search_messages(),
 
             // Settings
             UiAction::ApplyTheme(theme_id) => self.action_apply_theme(theme_id),

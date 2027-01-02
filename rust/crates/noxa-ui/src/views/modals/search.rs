@@ -61,14 +61,30 @@ pub(super) fn render_unified_search_modal(
             });
             ui.add_space(6.0);
 
-            search_input(
-                ui,
-                theme,
-                "unified-search-query",
-                &mut state.unified_search.query,
-                "Search across channels and direct messages…",
-                "Unified search query",
-            );
+            let mut search = false;
+            ui.horizontal(|ui| {
+                let field = vec2((ui.available_width() - 100.0).max(120.0), 32.0);
+                ui.allocate_ui(field, |ui| {
+                    let typed = search_input(
+                        ui,
+                        theme,
+                        "unified-search-query",
+                        &mut state.unified_search.query,
+                        "Search messages, files, members and channels…",
+                        "Unified search query",
+                    );
+                    search = typed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                });
+                search |= button(ui, theme, "Search", ButtonVariant::Primary).clicked();
+            });
+            let private = state.active_server().is_some_and(|srv| {
+                srv.center_mode == CenterViewMode::DirectMessages && srv.active_dm_id.is_some()
+            });
+            let everywhere = if private {
+                "This conversation"
+            } else {
+                "All channels"
+            };
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Author:");
@@ -94,7 +110,7 @@ pub(super) fn render_unified_search_modal(
                             .find(|(cid, _)| *cid == id)
                             .map(|(_, name)| format!("#{name}"))
                     })
-                    .unwrap_or_else(|| "All channels".to_owned());
+                    .unwrap_or_else(|| everywhere.to_owned());
                 egui::ComboBox::from_id_salt("unified-search-channel")
                     .selected_text(selected_ch_label)
                     .width(150.0)
@@ -102,11 +118,12 @@ pub(super) fn render_unified_search_modal(
                         if ui
                             .selectable_label(
                                 state.unified_search.channel_filter.is_none(),
-                                "All channels",
+                                everywhere,
                             )
                             .clicked()
                         {
                             state.unified_search.channel_filter = None;
+                            search = true;
                         }
                         for (cid, name) in &channel_options {
                             if ui
@@ -117,6 +134,7 @@ pub(super) fn render_unified_search_modal(
                                 .clicked()
                             {
                                 state.unified_search.channel_filter = Some(*cid);
+                                search = true;
                             }
                         }
                     });
@@ -129,7 +147,51 @@ pub(super) fn render_unified_search_modal(
                     "Only messages with attachments",
                 );
                 ui.label("Has attachment");
+
+                ui.add_space(8.0);
+                let days = &mut state.unified_search.days;
+                let ranges = [
+                    (0, "Any date"),
+                    (1, "Last day"),
+                    (7, "Last 7 days"),
+                    (30, "Last 30 days"),
+                ];
+                let shown = ranges.iter().find(|(d, _)| d == days);
+                egui::ComboBox::from_id_salt("unified-search-days")
+                    .selected_text(shown.map_or("Any date", |(_, label)| label))
+                    .show_ui(ui, |ui| {
+                        for (range, label) in ranges {
+                            ui.selectable_value(days, range, label);
+                        }
+                    });
+                let oldest = &mut state.unified_search.oldest_first;
+                egui::ComboBox::from_id_salt("unified-search-order")
+                    .selected_text(if *oldest {
+                        "Oldest first"
+                    } else {
+                        "Newest first"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(oldest, false, "Newest first");
+                        ui.selectable_value(oldest, true, "Oldest first");
+                    });
             });
+            if search && !state.unified_search.query.trim().is_empty() {
+                actions.push(UiAction::SearchMessages);
+            }
+            let found = state.unified_search.query.trim() == state.unified_search.searched;
+            let status = if found {
+                &state.unified_search.status
+            } else {
+                "Press Enter to search in messages."
+            };
+            if !status.is_empty() && !state.unified_search.query.trim().is_empty() {
+                ui.label(
+                    egui::RichText::new(status)
+                        .size(theme.typography.sm)
+                        .color(c.text_dim),
+                );
+            }
             ui.separator();
 
             let q = state.unified_search.query.trim().to_ascii_lowercase();
@@ -173,8 +235,15 @@ pub(super) fn render_unified_search_modal(
             let include_members = matches!(scope_tab, SearchScopeTab::Members);
             let include_channels = matches!(scope_tab, SearchScopeTab::Channels);
 
-            if include_messages || scope_tab == SearchScopeTab::Files {
+            if found && (include_messages || scope_tab == SearchScopeTab::Files) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |now| now.as_millis() as i64);
+                let days = i64::from(state.unified_search.days);
                 for (i, hit) in state.unified_search.hits.iter().enumerate() {
+                    if days > 0 && hit.sent_at_ms < now - days * 86_400_000 {
+                        continue;
+                    }
                     if state.unified_search.has_attachment && !hit.has_attachment {
                         continue;
                     }
@@ -182,14 +251,7 @@ pub(super) fn render_unified_search_modal(
                         continue;
                     }
                     if let Some(cid) = ch_filter
-                        && hit.channel_id != cid
-                    {
-                        continue;
-                    }
-                    if !q.is_empty()
-                        && !hit.snippet.to_ascii_lowercase().contains(&q)
-                        && !hit.author_name.to_ascii_lowercase().contains(&q)
-                        && !hit.channel_name.to_ascii_lowercase().contains(&q)
+                        && hit.target.channel_id != cid
                     {
                         continue;
                     }
@@ -200,6 +262,18 @@ pub(super) fn render_unified_search_modal(
                     }
                     results.push(SearchRowItem::Message { hit_idx: i });
                 }
+                // The hits are in the order they were found, channel by channel.
+                results.sort_by_key(|row| match row {
+                    SearchRowItem::Message { hit_idx } => {
+                        let at = state.unified_search.hits[*hit_idx].sent_at_ms;
+                        if state.unified_search.oldest_first {
+                            at
+                        } else {
+                            -at
+                        }
+                    }
+                    _ => 0,
+                });
             }
             if include_files && let Some(srv) = state.active_server() {
                 for m in &srv.messages {
@@ -285,7 +359,8 @@ pub(super) fn render_unified_search_modal(
 
             ui.horizontal_top(|ui| {
                 // Left column: results list (non-overlapping click selection + action button)
-                ui.allocate_ui(vec2(left_w, col_h), |ui| {
+                let down = egui::Layout::top_down(egui::Align::Min);
+                ui.allocate_ui_with_layout(vec2(left_w, col_h), down, |ui| {
                     ScrollArea::vertical()
                         .id_salt("unified-search-hits")
                         .max_height(col_h)
@@ -357,10 +432,7 @@ pub(super) fn render_unified_search_modal(
                                                         )
                                                         .clicked()
                                                         {
-                                                            jump = Some((
-                                                                hit.channel_id,
-                                                                hit.message_id,
-                                                            ));
+                                                            jump = Some(hit.target.clone());
                                                         }
                                                     },
                                                 );
@@ -656,7 +728,7 @@ pub(super) fn render_unified_search_modal(
                                                 )
                                                 .clicked()
                                                 {
-                                                    jump = Some((hit.channel_id, hit.message_id));
+                                                    jump = Some(hit.target.clone());
                                                 }
                                             }
                                             Some(SearchRowItem::File {
@@ -820,12 +892,9 @@ pub(super) fn render_unified_search_modal(
             });
 
             state.unified_search.selected_hit = next_selected;
-            if let Some((channel_id, message_id)) = jump {
+            if let Some(target) = jump {
                 state.dialog = DialogState::None;
-                actions.push(UiAction::JumpToSearchHit {
-                    channel_id,
-                    message_id,
-                });
+                actions.push(UiAction::OpenSavedMessage(target));
             } else if let Some(att_id) = open_file {
                 state.dialog = DialogState::None;
                 actions.push(UiAction::OpenAttachment(att_id));

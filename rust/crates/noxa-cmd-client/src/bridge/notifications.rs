@@ -303,15 +303,6 @@ impl ClientUiBridge {
         }
     }
 
-    pub(super) fn action_jump_to_search_hit(&mut self, channel_id: i64, message_id: u64) {
-        self.jump_to_message(noxa_client::app::SavedMessageReference {
-            kind: "channel".to_owned(),
-            channel_id,
-            message_id: i64::try_from(message_id).unwrap_or(0),
-            ..Default::default()
-        });
-    }
-
     /// Shows a pop-up; do not disturb only lists it in the notification center.
     pub(super) fn push_toast(&mut self, title: &str, body: &str, tone: ToastTone) {
         if dnd_active(&self.app.get_settings(), current_unix_ms()) {

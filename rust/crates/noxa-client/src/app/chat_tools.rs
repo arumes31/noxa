@@ -1030,6 +1030,18 @@ impl App {
         self.dm_guard.load_for_context(self, owner, peer)
     }
 
+    /// Searches `peer`'s DM log strictly under `owner` (`DMSearchForContext`).
+    pub fn dm_search_for_context(
+        &self,
+        owner: &DmHistoryContext,
+        peer: &str,
+        query: &str,
+        max_messages: usize,
+    ) -> Result<DmSearchResult, String> {
+        self.dm_guard
+            .search_for_context(self, owner, peer, query, max_messages)
+    }
+
     /// Appends one DM entry strictly under `owner` (`DMHistoryAppendForContext`).
     pub fn dm_history_append_for_context(
         &self,

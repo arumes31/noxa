@@ -1,17 +1,18 @@
 //! Active dialog, unified search, notifications, confirmations and toasts.
 
-use noxa_client::app::ContactVerification;
+use noxa_client::app::{ContactVerification, SavedMessageReference};
 use noxa_client::e2ee::E2eeDiagnostics;
 use serde::{Deserialize, Serialize};
 
 /// One search result in the Unified Search modal.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
-    pub message_id: u64,
-    pub channel_id: i64,
+    /// Where it is, for the jump.
+    pub target: SavedMessageReference,
     pub channel_name: String,
     pub author_name: String,
     pub timestamp: String,
+    pub sent_at_ms: i64,
     pub snippet: String,
     pub has_attachment: bool,
 }
@@ -55,6 +56,14 @@ pub struct UnifiedSearchState {
     pub author_filter: String,
     pub channel_filter: Option<i64>,
     pub has_attachment: bool,
+    /// Only messages of the last days; 0 for all.
+    pub days: u32,
+    pub oldest_first: bool,
+    /// The words the hits were searched for.
+    pub searched: String,
+    pub searching: bool,
+    /// How far the search got, or why it failed.
+    pub status: String,
     pub hits: Vec<SearchHit>,
     pub selected_hit: Option<usize>,
 }

@@ -8,6 +8,7 @@ use egui::{
     Color32, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId,
     accesskit::Role, vec2,
 };
+use noxa_client::app::SavedMessageReference;
 use noxa_client::e2ee::DeviceWarning;
 use noxa_client::{Bookmark, RecentServer, Settings, TrustStatus, validate_settings};
 use noxa_ui::{
@@ -674,13 +675,12 @@ fn headless_renders_workspace_10k_messages_dm_stage_and_all_modals() {
 
     // 6. Unified Search, Quick Switcher, Updater phases, Confirm, About
     state.unified_search.hits.push(SearchHit {
-        message_id: 1,
-        channel_id: 1,
         channel_name: "Lobby".to_owned(),
         author_name: "Alice".to_owned(),
         timestamp: "14:22".to_owned(),
         snippet: "architecture.pdf".to_owned(),
         has_attachment: true,
+        ..Default::default()
     });
     state.dialog = DialogState::UnifiedSearch;
     run_shell_frame(
@@ -2821,13 +2821,12 @@ fn wave4_arctic_settings_overlay_grid_spotlight_search_2col_admin_notifications_
 
     // 3. 2-Column Unified Search with 5 scope tabs + right Context Preview Pane
     state.unified_search.hits.push(SearchHit {
-        message_id: 1,
-        channel_id: 1,
         channel_name: "lobby".to_owned(),
         author_name: "Alice".to_owned(),
         timestamp: "14:22".to_owned(),
         snippet: "Release checklist ready".to_owned(),
         has_attachment: true,
+        ..Default::default()
     });
     state.dialog = DialogState::UnifiedSearch;
     let _ = run_shell_frame(
@@ -3055,13 +3054,17 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
 
     // 4. Unified Search: per-row "Jump" works + scope tabs (Files / Members / Channels) render distinct views
     state.unified_search.hits = vec![SearchHit {
-        message_id: 42,
-        channel_id: 1,
+        target: SavedMessageReference {
+            kind: "channel".to_owned(),
+            channel_id: 1,
+            message_id: 42,
+            ..Default::default()
+        },
         channel_name: "lobby".to_owned(),
         author_name: "Alice".to_owned(),
         timestamp: "14:22".to_owned(),
         snippet: "Ship Wave 4".to_owned(),
-        has_attachment: false,
+        ..Default::default()
     }];
     state.unified_search.scope_tab = noxa_ui::SearchScopeTab::All;
     state.dialog = DialogState::UnifiedSearch;
@@ -3089,10 +3092,7 @@ fn wave4_review_regressions_device_safety_search_jump_admin_invites_dnd_and_smal
     );
     assert!(jump_acts.iter().any(|a| matches!(
         a,
-        UiAction::JumpToSearchHit {
-            channel_id: 1,
-            message_id: 42
-        }
+        UiAction::OpenSavedMessage(to) if (to.channel_id, to.message_id) == (1, 42)
     )));
 
     // Scope tabs: Members & Channels produce their own distinct preview actions

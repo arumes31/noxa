@@ -365,7 +365,13 @@ mod tests {
         bridge
             .older_messages
             .insert(key.clone(), OlderMessages::Loading);
-        bridge.action_jump_to_search_hit(1, 5);
+        let target = |message_id| SavedMessageReference {
+            kind: "channel".to_owned(),
+            channel_id: 1,
+            message_id,
+            ..Default::default()
+        };
+        bridge.jump_to_message(target(5));
         let mark = |b: &ClientUiBridge| b.ui_state.active_server().unwrap().highlighted_msg_id;
         assert_eq!(mark(&bridge), None);
 
@@ -379,7 +385,7 @@ mod tests {
         assert_eq!(mark(&bridge), Some(5));
         assert!(bridge.ui_state.toasts.is_empty());
 
-        bridge.action_jump_to_search_hit(1, 4);
+        bridge.jump_to_message(target(4));
         assert_eq!(bridge.ui_state.toasts[0].title, "Message not found");
     }
 }

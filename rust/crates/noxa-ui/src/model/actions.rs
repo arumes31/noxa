@@ -283,10 +283,8 @@ pub enum UiAction {
         message_id: u64,
         key: PreviewKey,
     },
-    JumpToSearchHit {
-        channel_id: i64,
-        message_id: u64,
-    },
+    /// Search messages for the words and the channel in the search dialog.
+    SearchMessages,
 
     // Settings
     ApplyTheme(ThemeId),
@@ -693,14 +691,7 @@ impl fmt::Debug for UiAction {
                 .field("message_id", message_id)
                 .field("key", key)
                 .finish(),
-            Self::JumpToSearchHit {
-                channel_id,
-                message_id,
-            } => f
-                .debug_struct("JumpToSearchHit")
-                .field("channel_id", channel_id)
-                .field("message_id", message_id)
-                .finish(),
+            Self::SearchMessages => f.write_str("SearchMessages"),
             Self::ApplyTheme(v) => f.debug_tuple("ApplyTheme").field(v).finish(),
             Self::SaveSettings(v) => f.debug_tuple("SaveSettings").field(v).finish(),
             Self::ReloadSettingsBaseline => f.write_str("ReloadSettingsBaseline"),
