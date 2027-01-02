@@ -81,7 +81,7 @@ determine the available voice, camera and notification tools.
 - **Share:** Preview a screen, window or area before sharing it. Adjust quality while live and set the volume for each stream you watch. Camera, application or system audio, Studio mixing and private calls are also available.
 - **Chat:** direct messages, private groups, channel chat and forums with replies, reactions, polls, pins, voice messages, markdown, file sharing with resumable uploads, search.
 - **Run a community:** named roles, per-channel access rules with an access checker, moderation tools, word and domain filters, an anti-raid shield, audit log, invites.
-- **Automate:** incoming webhooks, the ServerQuery text protocol, gRPC, an event WebSocket.
+- **Automate:** incoming webhooks, the ServerQuery text protocol, gRPC, an event WebSocket. ServerQuery and gRPC close stalled connections after a write timeout.
 - **On the desktop:** several servers in tabs, a speaker overlay for games, global hotkeys, Windows notifications with inline reply, signed automatic updates.
 
 More detail: [Features](docs/guide/features.md) and the other [guides](#documentation).

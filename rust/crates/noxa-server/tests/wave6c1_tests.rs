@@ -3224,7 +3224,10 @@ async fn poke_pushes_to_a_sleeping_web_client() {
 /// A key the hub rotates (a member left) is the one the chat handler accepts.
 #[tokio::test]
 async fn chat_accepts_the_key_the_hub_rotated() {
-    let h = make_harness(None);
+    // Exercise immediate rotation without the normal coalescing delay.
+    let mut cfg = Config::default();
+    cfg.chat_key_rotate_min_secs = 0;
+    let h = make_harness_with_cfg(None, cfg);
     let mut alice = attach_client(&h, "c-alice", "u-2", "Alice", 2, "203.0.113.2:5000", false);
     h.state.move_client("c-alice", 10).unwrap();
     let (old_id, _) = h.keys.ensure_scope(10).await.unwrap();
@@ -3276,9 +3279,9 @@ async fn own_join_is_named_in_snapshot_and_event_has_presence_token() {
     assert!(!token.is_empty());
     let mut moved = String::new();
     while let Ok(raw) = events.try_recv() {
-        let text = String::from_utf8(raw).unwrap();
+        let text = std::str::from_utf8(&raw).unwrap();
         if text.contains("user_moved") {
-            moved = text;
+            moved = text.to_owned();
         }
     }
     assert!(moved.contains(&token), "{moved}");

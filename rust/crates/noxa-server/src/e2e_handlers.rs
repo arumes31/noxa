@@ -3,7 +3,7 @@
 //! (port of `internal/server/e2e.go`, `prekeys.go`, and `chatkeys.go`).
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
