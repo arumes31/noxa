@@ -3,11 +3,14 @@
 
 mod support;
 
+use noxa_authorization::{Capability, ChannelPolicy, Role, RolePolicy};
 use noxa_client::app::SavedMessageReference;
 use noxa_client::e2ee::seal_scope;
 use noxa_netproto::*;
+use noxa_server::StaticRoleAuthority;
 use noxa_state::Channel;
 use noxa_ui::UiAction;
+use std::sync::Arc;
 use support::{CHANNEL, Reply, TestClient};
 
 const NOTES: i64 = 11;
@@ -22,8 +25,35 @@ async fn all_channels_are_searched_and_a_hit_leads_to_its_message() {
                 name: "Notes".to_owned(),
                 ..Default::default()
             });
+            let policy = |channel_id| ChannelPolicy {
+                channel_id,
+                ..Default::default()
+            };
+            deps.authority = Some(Arc::new(StaticRoleAuthority::new(RolePolicy {
+                revision: 1,
+                owner_id: 42,
+                everyone_id: 1,
+                roles: vec![Role {
+                    id: 1,
+                    name: "@everyone".to_owned(),
+                    permissions: vec![Capability::CONNECT, Capability::VIEW_CHANNEL],
+                    ..Default::default()
+                }],
+                channels: vec![policy(CHANNEL), policy(NOTES)],
+                ..Default::default()
+            })));
         })
         .await;
+    assert!(
+        client
+            .bridge
+            .ui_state()
+            .active_server()
+            .unwrap()
+            .channels
+            .iter()
+            .any(|ch| ch.id == NOTES)
+    );
     let cm = client.bridge.app().tab_cm_by_id(&tab).unwrap();
     cm.scope_keys().put(NOTES, 1, [7; 32]);
     let sealed = |id: i64, text: &str| ChatHistoryEntry {
