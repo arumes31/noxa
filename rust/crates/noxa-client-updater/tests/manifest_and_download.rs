@@ -965,14 +965,22 @@ async fn https_transport_downloads_over_real_tls13_using_noxa_tlscert() {
     srv.abort();
 }
 
+trait Tunnel: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Tunnel for T {}
+
 /// A company network: only the proxy reaches GitHub, and it wants a login.
-#[tokio::test]
-async fn https_goes_through_the_proxy() {
+/// `serve` answers one request for a tunnel and says whether it opened it.
+async fn download_through_proxy<F, T>(scheme: &str, answers: usize, serve: F) -> Vec<String>
+where
+    F: Fn(usize, Box<dyn Tunnel>) -> T + Send + 'static,
+    T: Future<Output = Option<Box<dyn Tunnel>>> + Send,
+{
     use noxa_client_updater::HttpsUpdateTransport;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let cert_dir = TempTestDir::new("proxy-cert");
-    let (cert_key, _) = noxa_tlscert::ensure(cert_dir.path(), None, None, &["github.com"]).unwrap();
+    let names = ["github.com", "127.0.0.1"];
+    let (cert_key, _) = noxa_tlscert::ensure(cert_dir.path(), None, None, &names).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_key.chain[0].clone()).unwrap();
     let server_cfg =
@@ -985,13 +993,58 @@ async fn https_goes_through_the_proxy() {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let encrypted = scheme == "https";
     let proxy = tokio::spawn(async move {
-        for answer in [
-            "407 Proxy Authentication Required",
-            "200 Connection established",
-        ] {
-            let (mut stream, _) = listener.accept().await.unwrap();
+        for number in 0..answers {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream: Box<dyn Tunnel> = if encrypted {
+                Box::new(acceptor.accept(stream).await.unwrap())
+            } else {
+                Box::new(stream)
+            };
+            let Some(tunnel) = serve(number, stream).await else {
+                continue;
+            };
+            let mut tls = acceptor.accept(tunnel).await.unwrap();
+            let _ = tls.read(&mut [0u8; 1024]).await.unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = tls.shutdown().await;
+        }
+    });
+
+    let transport = HttpsUpdateTransport::with_root_store(roots)
+        .with_proxy(&format!("{scheme}://u:p@127.0.0.1:{port}"));
+    let client =
+        UpdateHttpClient::with_transport(UpdateUrlPolicy::production(), Arc::new(transport));
+    let cancel = CancelToken::new();
+    let mut results = Vec::new();
+    for _ in 0..answers {
+        let request = client.get("https://github.com/x", None, None, &cancel);
+        let answer = tokio::time::timeout(Duration::from_secs(10), request);
+        results.push(
+            match answer.await.expect("the proxy got what it waits for") {
+                Ok(answer) => {
+                    let body = UpdateHttpClient::read_limited(answer.body, 16, &cancel).await;
+                    String::from_utf8(body.unwrap()).unwrap()
+                }
+                Err(error) => error.to_string(),
+            },
+        );
+    }
+    proxy.await.unwrap();
+    results
+}
+
+#[tokio::test]
+async fn https_goes_through_an_http_proxy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // An https:// proxy gets the request and the password encrypted.
+    for scheme in ["http", "https"] {
+        let results = download_through_proxy(scheme, 2, |number, mut stream| async move {
             let mut head = Vec::new();
             while !head.ends_with(b"\r\n\r\n") {
                 head.push(stream.read_u8().await.unwrap());
@@ -1005,63 +1058,77 @@ async fn https_goes_through_the_proxy() {
                 head.contains("\r\nProxy-Authorization: Basic dTpw\r\n"),
                 "{head}"
             );
-            stream
-                .write_all(format!("HTTP/1.1 {answer}\r\nX: y\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
-            if !answer.starts_with("200") {
-                continue;
-            }
-            let mut tls = acceptor.accept(stream).await.unwrap();
-            let _ = tls.read(&mut [0u8; 1024]).await.unwrap();
-            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .await
-                .unwrap();
-            let _ = tls.shutdown().await;
-        }
-    });
-
-    let transport =
-        HttpsUpdateTransport::with_root_store(roots).with_proxy(&format!("http://u:p@{addr}"));
-    let client =
-        UpdateHttpClient::with_transport(UpdateUrlPolicy::production(), Arc::new(transport));
-    let cancel = CancelToken::new();
-    let err = client
-        .get("https://github.com/x", None, None, &cancel)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("407"), "{err}");
-    let answer = client
-        .get("https://github.com/x", None, None, &cancel)
-        .await
-        .unwrap();
-    let body = UpdateHttpClient::read_limited(answer.body, 16, &cancel)
-        .await
-        .unwrap();
-    assert_eq!(body, b"ok");
-    proxy.await.unwrap();
+            let answer = ["407 Proxy Authentication Required", "200 OK"][number];
+            let answer = format!("HTTP/1.1 {answer}\r\nX: y\r\n\r\n");
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            (number == 1).then_some(stream)
+        })
+        .await;
+        assert!(results[0].contains("407"), "{results:?}");
+        assert_eq!(results[1], "ok");
+    }
 }
 
 #[tokio::test]
-async fn nothing_is_sent_to_a_proxy_that_expects_tls() {
-    use noxa_client_updater::HttpsUpdateTransport;
+async fn https_goes_through_a_socks5_proxy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let transport = HttpsUpdateTransport::with_root_store(rustls::RootCertStore::empty())
-        .with_proxy(&format!("https://u:p@{addr}"));
-    let client =
-        UpdateHttpClient::with_transport(UpdateUrlPolicy::production(), Arc::new(transport));
-    // The proxy never answers, so without the refusal this would wait for it.
-    let cancel = CancelToken::new();
-    let request = client.get("https://github.com/x", None, None, &cancel);
-    let err = tokio::time::timeout(Duration::from_secs(5), request)
-        .await
-        .expect("refused at once")
-        .unwrap_err();
-    assert!(err.to_string().contains("https:// address"), "{err}");
-    let connection = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
-    assert!(connection.is_err(), "the proxy was contacted");
+    for scheme in ["socks5", "socks5h"] {
+        let results = download_through_proxy(scheme, 4, |number, mut stream| async move {
+            let mut hello = [0; 4];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 2, 0, 2]);
+            if number == 0 {
+                stream.write_all(&[5, 0xff]).await.unwrap();
+                return None;
+            }
+            stream.write_all(&[5, 2]).await.unwrap();
+            let mut login = [0; 5];
+            stream.read_exact(&mut login).await.unwrap();
+            assert_eq!(login, [1, 1, b'u', 1, b'p']);
+            if number == 1 {
+                stream.write_all(&[1, 1]).await.unwrap();
+                return None;
+            }
+            stream.write_all(&[1, 0]).await.unwrap();
+            // The proxy gets the name, not an address.
+            let mut request = [0; 17];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"\x05\x01\x00\x03\x0agithub.com\x01\xbb");
+            if number == 2 {
+                stream.write_all(&[5, 2, 0, 1]).await.unwrap();
+                stream.write_all(&[0; 6]).await.unwrap();
+                return None;
+            }
+            stream
+                .write_all(b"\x05\x00\x00\x03\x03abc\x00\x50")
+                .await
+                .unwrap();
+            Some(stream)
+        })
+        .await;
+        assert!(results[0].contains("login"), "{results:?}");
+        assert!(results[1].contains("password"), "{results:?}");
+        assert!(results[2].contains("not allowed"), "{results:?}");
+        assert_eq!(results[3], "ok");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_proxy_is_refused_and_never_passed_by() {
+    for (proxy, expected) in [
+        ("socks4://127.0.0.1:1", "SOCKS5 proxies are supported"),
+        ("unsupported://127.0.0.1:1", "invalid update proxy"),
+    ] {
+        let transport = noxa_client_updater::HttpsUpdateTransport::new().with_proxy(proxy);
+        let client =
+            UpdateHttpClient::with_transport(UpdateUrlPolicy::production(), Arc::new(transport));
+        let cancel = CancelToken::new();
+        let request = client.get("https://github.com/x", None, None, &cancel);
+        let err = request.await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
 }
 
 #[tokio::test]
