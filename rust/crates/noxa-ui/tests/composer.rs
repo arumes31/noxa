@@ -569,6 +569,10 @@ fn zen_mode_leaves_only_channels_and_voice() {
     assert_eq!(texts(&mut screen), before);
 
     screen.state.zen_mode = true;
+    screen.srv().link_previews.lightbox = Some(noxa_ui::PreviewKey {
+        provider: noxa_ui::PreviewProvider::Image,
+        resource: "test".to_owned(),
+    });
     screen.frame(vec![]);
     screen.frame(vec![Event::Key {
         key: Key::Escape,

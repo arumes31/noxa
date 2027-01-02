@@ -175,6 +175,20 @@ impl ClientUiBridge {
     /// The window came to the front: the user sees what the badges counted.
     pub(super) fn pump_focus(&mut self) {
         let focused = self.is_window_focused();
+        if self.ui_state.zen_mode {
+            self.cues.was_zen = true;
+        } else if focused
+            && std::mem::take(&mut self.cues.was_zen)
+            && let Some(srv) = self.ui_state.active_server()
+            && let Some(scope) = current_view_scope(srv)
+        {
+            let target = match scope {
+                ChatScope::Dm(id) => ToastTarget::Direct(id),
+                ChatScope::Channel(id) => ToastTarget::Channel(id),
+            };
+            let tab_id = srv.tab_id.clone();
+            self.mark_toast_target_read(self.ui_state.active_server_idx, &tab_id, &target);
+        }
         if focused && !self.cues.was_focused {
             self.cues.unseen.clear();
             self.tray.clear_mentions();
@@ -204,7 +218,7 @@ impl ClientUiBridge {
         let Some(srv) = self.ui_state.active_server().filter(|s| s.tab_id == tab_id) else {
             return;
         };
-        let open = current_view_scope(srv).as_ref() == Some(&scope);
+        let open = !self.ui_state.zen_mode && current_view_scope(srv).as_ref() == Some(&scope);
         let direct = matches!(scope, ChatScope::Dm(_));
         if !(open || direct) || self.is_window_focused() || self.replaying_tabs.contains(tab_id) {
             return;

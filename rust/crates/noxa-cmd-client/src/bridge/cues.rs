@@ -95,6 +95,8 @@ pub(super) struct Cues {
     /// "Disconnected" is still to be said.
     pub(super) farewell: bool,
     pub(super) was_focused: bool,
+    pub(super) was_zen: bool,
+    pub(super) zen_background: bool,
     /// What came while the window was in the background, by tab,
     /// conversation and author.
     pub(super) unseen: HashMap<(String, ChatScope, String), Unseen>,
@@ -125,6 +127,8 @@ impl Cues {
             updating: false,
             farewell: false,
             was_focused: false,
+            was_zen: false,
+            zen_background: false,
             unseen: HashMap::new(),
             call_toast: None,
         }

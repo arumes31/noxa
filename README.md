@@ -174,6 +174,7 @@ domain with a trusted certificate, see [Mobile web app](docs/guide/configuration
 In the desktop client, **View → Zen mode** hides chat and room details while
 keeping channels and voice controls visible. Press **Esc** to return. You can
 assign global shortcuts for Zen and Compact mode in the hotkey settings.
+The default Zen shortcut, **Ctrl+Shift+Z**, works only when noXa has focus.
 
 The published desktop build is for Windows x64. Linux and macOS code exists in
 the source but no builds are published; use the web app there. More in the

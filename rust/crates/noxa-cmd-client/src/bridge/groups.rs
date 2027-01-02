@@ -547,6 +547,16 @@ mod tests {
         assert!(bridge.is_reading_dm(TAB, "g"));
         bridge.ui_state.zen_mode = true;
         assert!(!bridge.is_reading_dm(TAB, "g"));
+        bridge.pump_focus();
+        news(&mut bridge, 2, "bob", 2);
+        assert_eq!(bridge.ui_state.servers[0].unread_count, 2);
+        bridge.ui_state.zen_mode = false;
+        bridge.pump_focus();
+        assert_eq!(bridge.ui_state.servers[0].unread_count, 0);
+        assert_eq!(
+            bridge.ui_state.servers[0].dm_conversations[0].unread_count,
+            0
+        );
         bridge.shutdown().await;
     }
 

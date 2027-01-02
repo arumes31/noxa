@@ -329,7 +329,10 @@ impl ClientUiBridge {
                     "deafen_toggle" => self.dispatch_ui_action(UiAction::ToggleDeafen),
                     "compact_toggle" => self.action_toggle_compact_mode(false),
                     // The usual keys are also "redo" in a text field.
-                    "zen_toggle" if !self.is_typing_in_window() => {
+                    "zen_toggle"
+                        if (self.is_window_focused() || self.cues.zen_background)
+                            && !self.is_typing_in_window() =>
+                    {
                         self.ui_state.zen_mode = !self.ui_state.zen_mode;
                     }
                     _ => {}
@@ -360,6 +363,10 @@ impl ClientUiBridge {
                 }
             }
             HotkeyEvent::Binding(binding) => {
+                if binding.action == "zen_toggle" {
+                    self.cues.zen_background = !binding.spec.is_empty()
+                        && !binding.spec.eq_ignore_ascii_case("Ctrl+Shift+Z");
+                }
                 if !suspended && binding.spec.trim().is_empty() {
                     self.ui_state
                         .settings_draft
@@ -2314,7 +2321,6 @@ mod tests {
             bridge.apply_hotkey_event(HotkeyEvent::Triggered("zen_toggle".to_owned()));
             bridge.ui_state().zen_mode
         };
-        assert!(press_zen());
         assert!(!press_zen());
         // The key belongs to a text field that has the focus, but only while
         // the window has it too.
@@ -2335,8 +2341,10 @@ mod tests {
         frame(true);
         assert!(!press_zen());
         frame(false);
-        assert!(press_zen());
         assert!(!press_zen());
+        bridge.cues.zen_background = true;
+        bridge.apply_hotkey_event(HotkeyEvent::Triggered("zen_toggle".to_owned()));
+        assert!(bridge.ui_state().zen_mode);
         *repaint_ctx.lock().unwrap() = None;
 
         // 5. SaveSettings rejects an ungranted changed download_folder via FileGrantStore.
