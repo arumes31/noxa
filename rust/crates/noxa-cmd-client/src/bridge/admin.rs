@@ -290,11 +290,10 @@ impl ClientUiBridge {
         };
         self.audit_serial += 1;
         let serial = self.audit_serial;
-        self.ui_state.admin_panel.audit_loading = true;
         let app = Arc::clone(&self.app);
         let tx = self.event_tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
-        let _ = self.spawn_task(async move {
+        self.ui_state.admin_panel.audit_loading = self.spawn_task(async move {
             let result = app.audit_log_for_tab(&tab_id, before_id, 100).await;
             let outcome = BridgeAsyncOutcome::AuditLogLoaded {
                 serial,
@@ -1210,5 +1209,8 @@ mod tests {
         bridge.audit_serial += 1;
         bridge.outcome_audit_log_loaded(bridge.audit_serial - 1, 0, "tab", page(&[9]));
         assert_eq!(bridge.ui_state().admin_panel.audit_entries[0].id, 10);
+        // No runtime in this test, so no task can deliver a result.
+        bridge.action_load_older_audit_log();
+        assert!(!bridge.ui_state().admin_panel.audit_loading);
     }
 }
