@@ -1024,13 +1024,15 @@ where
     for _ in 0..answers {
         let request = client.get("https://github.com/x", None, None, &cancel);
         let answer = tokio::time::timeout(Duration::from_secs(10), request);
-        results.push(match answer.await.expect("the proxy got what it waits for") {
-            Ok(answer) => {
-                let body = UpdateHttpClient::read_limited(answer.body, 16, &cancel).await;
-                String::from_utf8(body.unwrap()).unwrap()
-            }
-            Err(error) => error.to_string(),
-        });
+        results.push(
+            match answer.await.expect("the proxy got what it waits for") {
+                Ok(answer) => {
+                    let body = UpdateHttpClient::read_limited(answer.body, 16, &cancel).await;
+                    String::from_utf8(body.unwrap()).unwrap()
+                }
+                Err(error) => error.to_string(),
+            },
+        );
     }
     proxy.await.unwrap();
     results
@@ -1099,7 +1101,10 @@ async fn https_goes_through_a_socks5_proxy() {
                 stream.write_all(&[0; 6]).await.unwrap();
                 return None;
             }
-            stream.write_all(b"\x05\x00\x00\x03\x03abc\x00\x50").await.unwrap();
+            stream
+                .write_all(b"\x05\x00\x00\x03\x03abc\x00\x50")
+                .await
+                .unwrap();
             Some(stream)
         })
         .await;
@@ -1112,14 +1117,18 @@ async fn https_goes_through_a_socks5_proxy() {
 
 #[tokio::test]
 async fn an_unknown_proxy_is_refused_and_never_passed_by() {
-    let transport = noxa_client_updater::HttpsUpdateTransport::new()
-        .with_proxy("socks4://127.0.0.1:1");
-    let client =
-        UpdateHttpClient::with_transport(UpdateUrlPolicy::production(), Arc::new(transport));
-    let cancel = CancelToken::new();
-    let request = client.get("https://github.com/x", None, None, &cancel);
-    let err = request.await.unwrap_err();
-    assert!(err.to_string().contains("SOCKS5 proxies are supported"), "{err}");
+    for (proxy, expected) in [
+        ("socks4://127.0.0.1:1", "SOCKS5 proxies are supported"),
+        ("unsupported://127.0.0.1:1", "invalid update proxy"),
+    ] {
+        let transport = noxa_client_updater::HttpsUpdateTransport::new().with_proxy(proxy);
+        let client =
+            UpdateHttpClient::with_transport(UpdateUrlPolicy::production(), Arc::new(transport));
+        let cancel = CancelToken::new();
+        let request = client.get("https://github.com/x", None, None, &cancel);
+        let err = request.await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
 }
 
 #[tokio::test]

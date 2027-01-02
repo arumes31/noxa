@@ -370,7 +370,9 @@ async fn socks5_connect(
             6 => "timed out",
             _ => "general failure",
         };
-        return Err(io::Error::other(format!("refused the connection: {reason}")));
+        return Err(io::Error::other(format!(
+            "refused the connection: {reason}"
+        )));
     }
     // The address that the proxy uses, of no interest here.
     let address = match answer[3] {
@@ -473,7 +475,12 @@ impl HttpsUpdateTransport {
                 .parse::<http::Uri>()
                 .map_err(|e| Error::Http(format!("invalid update URL: {e}")))?;
             match &self.proxy {
-                Some(fixed) => fixed.intercept(&target).map(|p| (p, false)),
+                Some(fixed) => {
+                    let proxy = fixed
+                        .intercept(&target)
+                        .ok_or_else(|| Error::Http("invalid update proxy".into()))?;
+                    Some((proxy, false))
+                }
                 // Read every time: a laptop changes between networks.
                 None => match Matcher::from_env().intercept(&target) {
                     Some(proxy) => Some((proxy, false)),
